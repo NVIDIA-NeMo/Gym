@@ -4,18 +4,22 @@
 """Resources-backed single-agent environment server."""
 
 import asyncio
+import json
 import logging
-from collections.abc import Callable, Sequence
-from typing import Any, Literal
+import shlex
+from collections.abc import Callable, Mapping, Sequence
+from time import time
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
+    AGENT_EPISODE_STEP_LIMIT_HEADER,
     AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
@@ -24,14 +28,19 @@ from nemo_gym.agents import (
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     OutcomeAction,
+    RolloutStopRequest,
+    RolloutStopResponse,
     agent_outcome_policy,
     confirmed_policy_response_timeout,
     verification_failure_fields,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_path_prefix
 from nemo_gym.config import (
+    AGENT_SESSION_AGENT_TYPES,
+    ROLLOUT_STOP_AGENT_TYPES,
     SKIP_VERIFICATION_KEY_NAME,
     SKIP_VERIFICATION_REWARD_KEY_NAME,
+    STEP_DRIVEN_AGENT_TYPES,
     TOKEN_CAPTURE_BLOCK,
     TOKEN_CAPTURE_PATH_SEGMENT,
     AgentServerRef,
@@ -41,8 +50,12 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_RUN_ERROR,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
+    SAVED_FAILURE_REPORT_KEY,
+    SESSION_LOST,
     FailureBoundary,
     FailureReport,
     FailureReportRow,
@@ -51,14 +64,23 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NgFailureEvent,
     RequestFailureLog,
+    accumulate_response_usage,
     model_sampling_path_segment,
+    observe_scored_despite_failure,
     rebuild_failure,
+    restore_saved_failure_report,
+    with_saved_failure_report,
 )
 from nemo_gym.metrics import add_perf_metrics
+from nemo_gym.sandbox import SandboxAccess, SandboxConfig
 from nemo_gym.server_runtime import (
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
+    NG_SANDBOX_ACCESS_KEY,
+    RESOURCES_TASK_STATE_PATH,
+    RESOURCES_TASK_STATE_RELEASE_PATH,
     BaseEnvironmentServer,
     BaseEnvironmentServerConfig,
+    CheckpointMode,
     CleanupContext,
     CleanupHandle,
     DirectHTTPToolAccess,
@@ -67,6 +89,7 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
+    ResourcesTaskState,
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
     SingleAgentTurnResult,
@@ -92,6 +115,22 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 LOGGER = logging.getLogger(__name__)
 
+# Provider label values stay within the common 63-character limit.
+_LABEL_LIMIT = 63
+
+# end_on_task_state for an agent that runs its own loop: how long one watching read of the task state waits for the
+# task to end (GET /task_state's wait_s), and the least time between two reads, for a resources server that answers at
+# once. Once the run of an ended task is stopped, how long its activation is waited for, from the time the stop is
+# sent, before the call that ended the task is answered anyway: the stop's own bound (ROLLOUT_STOP_TIMEOUT_SECONDS)
+# and the harness's grace after it.
+TASK_STATE_WAIT_SECONDS = 30.0
+TASK_STATE_POLL_SECONDS = 1.0
+RUN_STOP_WAIT_SECONDS = 120.0
+# The reply metadata of a run whose stop was not confirmed: its activation still ran when the call that ended its task
+# was answered, RUN_STOP_WAIT_SECONDS after the stop was sent, so the run may have gone on after its task ended.
+TASK_END_STOP_METADATA_KEY = "ng_task_end_stop"
+TASK_END_STOP_UNCONFIRMED = "unconfirmed"
+
 
 class ToolSession(BaseModel):
     """An episode's session on a tool server, a Resources server whose MCP tools the agent is granted."""
@@ -115,6 +154,9 @@ class SessionHandles(BaseModel):
     # Whether the agent borrows a sandbox the resources server lent in its seed reply.
     # A restore rebuilds that sandbox under a new id, so the replacement attempt seeds both sessions again.
     borrowed_sandbox: bool = False
+    # Whether this server started the attempt's sandbox and lent it to the agent, because the Resources Server lent
+    # none.
+    attempt_sandbox: bool = False
 
     @classmethod
     def new(cls, tool_servers: Sequence[str] = ()) -> "SessionHandles":
@@ -124,6 +166,32 @@ class SessionHandles(BaseModel):
             agent_session_id=f"agent-session-{uuid4().hex}",
             tool_sessions={name: ToolSession(session_id=f"tool-session-{uuid4().hex}") for name in tool_servers},
         )
+
+
+class AttemptSandboxConfig(SandboxConfig):
+    """The sandbox the Environment Server starts for an attempt whose Resources Server lends none.
+
+    The agent borrows it for its turn, and the Resources Server borrows it for ``/verify``; this server stops it after
+    the episode. ``network`` must name a rule, so no attempt starts with the provider's default egress by accident:
+    ``model_only``, with ``model_server`` set to the agent's model server, for an agent that only calls the model;
+    ``model_and_tools`` with ``tool_servers`` naming every server whose tools the episode grants. A rule allows a
+    server's whole host. On providers that enforce it, ``ttl_s`` bounds the sandbox's lifetime. Allow time for
+    the episode, its cleanup and any checkpoint pauses.
+
+    Attributes:
+        image: The sandbox image.
+        workdir: The working directory the agent and the verifier run in.
+    """
+
+    image: str
+    workdir: str
+    ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _explicit_network(self) -> "AttemptSandboxConfig":
+        if self.network is None:
+            raise ValueError("an attempt sandbox needs a network rule, such as network: model_only")
+        return self
 
 
 class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
@@ -144,6 +212,49 @@ class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # A pairing moved off the legacy_agent relay then keeps skipping as its agent's /run did.
     skip_verification: bool | None = None
     skip_verification_reward: float | None = None
+    max_episode_steps: PositiveInt | None = Field(
+        default=None,
+        description=(
+            "Drive the agent one step per activation (one model call and the tool calls it makes), up to this many "
+            "steps in the episode. The agent must be of a type that takes one step per such activation, whatever its "
+            "own step limit (STEP_DRIVEN_AGENT_TYPES: the simple agent), and run the tools it calls; the server "
+            "checks at startup. The episode ends after the first step in which the model called no tool or that did "
+            "not complete, and with end_on_task_state once the resources server reports that the task ended. Its "
+            "episodes take part in checkpoints as restarts. Unset, the agent runs its own loop in one activation."
+        ),
+    )
+    end_on_task_state: bool = Field(
+        default=False,
+        description=(
+            "End the episode once the resources session reports that its task has ended "
+            f"(GET {RESOURCES_TASK_STATE_PATH}, ResourcesTaskState), before the next model call. With "
+            "max_episode_steps the state is read after each step. Without it the agent runs its own loop, so the "
+            "server watches the session while the agent runs and stops the run once the task has ended "
+            "(POST /rollouts/{rollout_id}/stop, as completed); the resources server answers the call that ended the "
+            f"task only after the run has stopped ({RESOURCES_TASK_STATE_RELEASE_PATH}), so no model call follows it. "
+            "The agent must then be of a type whose run can be stopped in flight (ROLLOUT_STOP_AGENT_TYPES), which "
+            "the server checks at startup. For a resources server whose task ends through its state rather than "
+            "through one tool's call"
+        ),
+    )
+    # The provider block that starts an attempt's sandbox when the Resources Server lends none, and that sandbox's
+    # settings. Both or neither: unset, this server starts no sandbox and lends only what Resources lends.
+    sandbox_provider: str | None = None
+    sandbox_config: AttemptSandboxConfig | None = None
+
+    @model_validator(mode="after")
+    def _sandbox_provider_and_config_together(self) -> "SingleAgentTurnEnvironmentServerConfig":
+        if (self.sandbox_provider is None) != (self.sandbox_config is None):
+            raise ValueError("set sandbox_provider and sandbox_config together, or neither")
+        if self.sandbox_config is not None and self.default_episode_timeout_seconds is not None:
+            # This is a lower bound. Checkpoints pause the episode deadline while the provider's TTL keeps counting.
+            lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
+            if self.sandbox_config.ttl_s <= lifetime:
+                raise ValueError(
+                    f"sandbox_config.ttl_s ({self.sandbox_config.ttl_s}) must exceed default_episode_timeout_seconds "
+                    f"plus cleanup_timeout_seconds ({lifetime}). Allow additional time for checkpoint pauses."
+                )
+        return self
 
 
 class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequest, SingleAgentTurnResponse]):
@@ -154,6 +265,37 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     checkpoint_mode = "exported"
     applies_model_sampling = True
     response_model = SingleAgentTurnResponse
+    # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
+    # refuses a provider no other process can connect to, such as the local provider that runs commands on this host.
+    lends_sandboxes: ClassVar[bool] = True
+    # It starts the attempt sandbox from sandbox_config through self.sandboxes, so startup checks that block's network
+    # rule against sandbox_provider.
+    owned_sandbox_blocks: ClassVar[Mapping[str, str]] = {"sandbox_config": "sandbox_provider"}
+
+    def check_sandbox_provider(self) -> None:
+        """Refuse at startup an attempt sandbox the provider cannot start, apply the rule to, or lend.
+
+        Beyond the base checks, the network rule must allow every server whose tools an episode grants, since a harness
+        in the sandbox calls them from there, and the provider is built now, so a bad provider block fails startup
+        instead of every attempt.
+
+        Raises:
+            ValueError: Naming the first need the configuration or the provider cannot meet.
+        """
+        super().check_sandbox_provider()
+        config = self.config.sandbox_config
+        if config is None:
+            return
+        granted = {*([self.config.resources_server.name] if self.config.resources_tool_transports else [])}
+        granted.update(self.tool_server_names)
+        # inherit leaves egress open, and hosts_only names hosts rather than servers, so neither can be checked here.
+        missing = sorted(granted - set(config.tool_servers))
+        if missing and config.network in ("no_network", "model_only", "model_and_tools"):
+            raise ValueError(
+                f"sandbox_config network {config.network!r} does not allow {missing}, whose tools the episode grants; "
+                "use network: model_and_tools with these servers in tool_servers"
+            )
+        self.sandboxes  # noqa: B018 - builds the provider, which raises for a bad provider block
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -161,6 +303,66 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         for name in self.tool_server_names:
             self._check_tool_server(name, self.config.resources_server.name)
         self._check_mcp_server_names()
+        if self.config.max_episode_steps is not None:
+            self._check_step_driven_agent()
+        elif self.config.end_on_task_state:
+            self._check_stoppable_agent()
+
+    def checkpoint_mode_in_effect(self) -> CheckpointMode:
+        # The step loop records no boundary between steps, so an episode it drives starts over after a crash.
+        return "restart_only" if self.config.max_episode_steps is not None else self.checkpoint_mode
+
+    def _check_step_driven_agent(self) -> None:
+        """Refuse to drive an agent one step per activation that cannot take its steps so: its type must take one step
+        per activation that names the episode's step limit (``STEP_DRIVEN_AGENT_TYPES``, which keep an agent session),
+        and it must run the tools it calls, or a step taken after the task ended, within the same activation, would
+        count. ``execute_tools`` is read as the agent's config reads it, so a string ``"false"`` is false."""
+        name = self.config.agent_server.name
+        agent_type = self._bound_agent_type()
+        config = get_first_server_config_dict(self.server_client.global_config_dict, name) if agent_type else {}
+        problems = []
+        if agent_type not in AGENT_SESSION_AGENT_TYPES:
+            problems.append(f"its type {agent_type!r} keeps no agent session")
+        elif agent_type not in STEP_DRIVEN_AGENT_TYPES:
+            problems.append(
+                f"its type {agent_type!r} does not take one step per activation "
+                f"(STEP_DRIVEN_AGENT_TYPES: {', '.join(sorted(STEP_DRIVEN_AGENT_TYPES))})"
+            )
+        if not TypeAdapter(bool).validate_python(config.get("execute_tools", True)):
+            problems.append("it does not run the tools it calls (execute_tools: false)")
+        if problems:
+            raise ValueError(
+                f"Environment Server {self.config.name!r} drives {name!r} one step per activation "
+                f"(max_episode_steps: {self.config.max_episode_steps}), but " + "; ".join(problems)
+            )
+        if config.get("max_steps") is not None:
+            # The agent's own step limit loads but bounds nothing here, so an override that raises it says so.
+            LOGGER.warning(
+                "Environment Server %r drives %r one step per activation, so its max_steps (%s) is not used: "
+                "max_episode_steps (%s) bounds the episode",
+                self.config.name,
+                name,
+                config.get("max_steps"),
+                self.config.max_episode_steps,
+            )
+
+    def _check_stoppable_agent(self) -> None:
+        """Refuse to end on the task state an agent that runs its own loop whose run cannot be stopped in flight: its
+        type must be one whose run ``POST /rollouts/{rollout_id}/stop`` ends (``ROLLOUT_STOP_AGENT_TYPES``), or the run
+        would go on after its task has ended."""
+        agent_type = self._bound_agent_type()
+        if agent_type not in ROLLOUT_STOP_AGENT_TYPES:
+            raise ValueError(
+                f"Environment Server {self.config.name!r} ends {self.config.agent_server.name!r}'s run once its task "
+                f"has ended (end_on_task_state without max_episode_steps), but its type {agent_type!r} cannot stop a "
+                f"run in flight (ROLLOUT_STOP_AGENT_TYPES: {', '.join(sorted(ROLLOUT_STOP_AGENT_TYPES))})"
+            )
+
+    def _bound_agent_type(self) -> str | None:
+        """The type of the agent server this server binds, as its config names it (None if it names no one type)."""
+        instance = self.server_client.global_config_dict.get(self.config.agent_server.name)
+        agents = instance.get("responses_api_agents") if isinstance(instance, (dict, DictConfig)) else None
+        return next(iter(agents), None) if isinstance(agents, (dict, DictConfig)) and len(agents) == 1 else None
 
     def _check_mcp_server_names(self) -> None:
         """Refuse a pairing that grants two MCP endpoints listed under one name: every harness names a tool after
@@ -272,6 +474,15 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             SingleAgentTurnResult.model_validate(continuation["result"]) if continuation.get("result") else None
         )
 
+        # A verify boundary is written after the unclassified-failure event below is observed, so a continuation
+        # that saved a report already holds it.
+        saved_before_verify = stage == "verify" and SAVED_FAILURE_REPORT_KEY in continuation
+        if stage in ("close_agent", "verify", "return"):
+            # The diagnostics observed before this boundary (the agent's own, carried by its reply) were not
+            # observed by this replacement request. Their events keep their ids, so a replay adds each once, and
+            # no failure is selected. An event raised after the boundary is raised again by the step that raises it.
+            restore_saved_failure_report(dict(continuation))
+
         # Register cleanup before seeding so a lost seed reply cannot hide the caller-assigned session ID.
         # Final cleanup runs after run() returns, outside the episode deadline.
         resources_cleanup = cleanup.register_cleanup(
@@ -281,6 +492,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cleanup.register_cleanup(
                 f"{name} tool session", lambda name=name: self._close_tool_session(request, handles, name)
             )
+        if self.config.sandbox_provider is not None:
+            # Before the agent's cleanup, so cleanup closes the agent session before it stops the sandbox the agent
+            # borrows; and before the seed, so a cancelled start still stops what it created.
+            cleanup.register_cleanup("attempt sandbox", lambda: self._stop_attempt_sandbox(handles))
         closed_agent: list[AgentCloseSessionResponse] = []
 
         async def close_agent() -> None:
@@ -342,7 +557,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     "next": "close_agent",
                     "handles": handles.model_dump(),
                     "response": agent_response.model_dump(mode="json"),
-                },
+                }
+                | with_saved_failure_report({}),
             )
             # Closing returns the agent's observations and final resources cookies exactly once,
             # so a checkpoint waits for it and records them.
@@ -369,6 +585,20 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "verify":
             action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
             cause = self._agent_failure(agent_response)
+            if (
+                agent_response.status == "failed"
+                and AGENT_OUTCOME_METADATA_KEY not in (agent_response.metadata or {})
+                and not saved_before_verify
+            ):
+                # An agent that reports failure without a classified outcome is verified like any other reply. The
+                # rollout is recorded as scored despite that failure, so it is not mistaken for a normal run.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=(agent_response.error.message if agent_response.error else None)
+                    or "The agent reported failure without a classified outcome",
+                    stage="agent",
+                )
             if agent_response.status == "failed" and AGENT_OUTCOME_METADATA_KEY in (agent_response.metadata or {}):
                 extra = agent_response.model_extra or {}
                 report = extra.get("failure_report")
@@ -417,7 +647,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     "response": agent_response.model_dump(mode="json"),
                     "observations": dumped_observations(),
                     "trajectory": dumped_trajectory(),
-                },
+                }
+                | with_saved_failure_report({}),
             )
             skipped_reward = self._skipped_verification_reward()
             if skipped_reward is None:
@@ -436,13 +667,17 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # and park before the final cleanup, so a replacement restored here does not end before resume.
         await self.checkpoint_boundary(
             request,
-            lambda: {
-                "next": "return",
-                "handles": handles.model_dump(),
-                "result": verification.model_dump(mode="json"),
-                "observations": dumped_observations(),
-                "trajectory": dumped_trajectory(),
-            },
+            lambda: (
+                {
+                    "next": "return",
+                    "handles": handles.model_dump(),
+                    "result": verification.model_dump(mode="json"),
+                    "observations": dumped_observations(),
+                    "trajectory": dumped_trajectory(),
+                }
+                # Kept outside the result, which collection rejects reserved diagnostic keys in.
+                | with_saved_failure_report({})
+            ),
         )
 
         # Keep one bounded retry in final unwind without erasing a completed verdict.
@@ -470,17 +705,85 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     ) -> CleanupHandle | None:
         """Seed the episode's resources and tool server sessions, then its agent session with what they lent.
 
+        With ``sandbox_provider`` set, this server owns the attempt's sandbox: it starts it and lends it to the agent,
+        and a resources seed that lends a sandbox of its own fails the attempt, since a Resources Server only borrows.
+        Without it, a sandbox the resources seed lends is lent on to the agent.
         ``register_agent_cleanup`` runs before the agent seed, so a lost agent seed reply is still closed;
         its result is returned.
         An episode whose agent holds resources MCP grants restarts after a crash
         unless the agent borrows a sandbox the resources seed lent and re-binds them;
-        one that grants a tool server's MCP tools always does.
+        one that grants a tool server's MCP tools, or borrows a sandbox this server started, always does.
         """
         seed = await self._seed_resources(request, handles)
+        if seed.sandbox_access is not None and self.config.sandbox_provider is not None:
+            raise self._failure(
+                stage="seed",
+                failure_reason=(
+                    f"Resources Server {self.config.resources_server.name!r} lent a sandbox, but Environment Server "
+                    f"{self.config.name!r} starts the attempt's sandbox itself (sandbox_provider is set); a "
+                    "Resources Server only borrows the sandbox the Environment Server lends"
+                ),
+                terminal=True,
+            )
         tool_accesses = await self._seed_tool_servers(request, handles)
+        sandbox_access = None
+        if self.config.sandbox_provider is not None:
+            sandbox_access = await self._start_attempt_sandbox(request, handles)
         registered = register_agent_cleanup() if register_agent_cleanup is not None else None
-        await self._seed_agent(request, handles, seed, tool_accesses)
+        await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=sandbox_access)
         return registered
+
+    async def _start_attempt_sandbox(
+        self, request: SingleAgentTurnRequest, handles: "SessionHandles"
+    ) -> SandboxAccess:
+        """Start the attempt's sandbox from ``sandbox_config`` and return the access the agent borrows it with.
+
+        A sandbox that cannot start, or whose provider cannot apply its network rule, fails the attempt as a
+        retryable infrastructure failure: the agent never runs, nothing runs on this host, and no reward is recorded.
+        A checkpoint cannot rebuild this sandbox, so the episode starts over after a crash.
+        """
+        config = self.config.sandbox_config
+        assert config is not None  # the config validator sets it with sandbox_provider
+        # Marked before the sandbox and the agent session exist, so no checkpoint exports an episode that holds them.
+        await self.checkpoint_restart(request)
+        key = self._attempt_sandbox_key(handles)
+        try:
+            spec = self.sandboxes.spec(
+                config,
+                image=config.image,
+                workdir=config.workdir,
+                metadata={
+                    "task_id": request.task.task_id.task_id[:_LABEL_LIMIT],
+                    "rollout_id": request.episode_id.capture_key[:_LABEL_LIMIT],
+                },
+            )
+            sandbox = await self.sandboxes.create(key, spec)
+            # Some providers pass the workdir to exec without creating it. Prepare it before lending the sandbox.
+            made = await sandbox.exec(f"mkdir -p {shlex.quote(config.workdir)}", cwd="/")
+            if made.error_type is not None or made.return_code != 0:
+                output = (made.stderr or made.stdout or "").strip()[:500]
+                raise RuntimeError(
+                    f"the working directory {config.workdir!r} could not be created "
+                    f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
+                )
+            handles.attempt_sandbox = True
+            return await self.sandboxes.access(key, workdir=config.workdir)
+        except Exception as error:
+            raise dependency_failure(error, stage="seed", terminal=False, name_error_type=True) from error
+
+    async def _stop_attempt_sandbox(self, handles: "SessionHandles") -> None:
+        """Stop the attempt's sandbox; a no-op when none was started, so cleanup may repeat it.
+
+        An episode whose Resources Server lent the sandbox never builds this server's provider here.
+        """
+        owned = self._owned_sandboxes.get("sandbox_provider")
+        if owned is not None:
+            await owned.stop(self._attempt_sandbox_key(handles))
+
+    @staticmethod
+    def _attempt_sandbox_key(handles: "SessionHandles") -> str:
+        # The agent session is unique to the attempt and assigned before seeding, as the sandbox's key must be.
+        return f"attempt/{handles.agent_session_id}"
 
     async def reseed_after_restore(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> None:
         """Seed both sessions again for a replacement attempt that continues a checkpoint before the agent closed.
@@ -598,7 +901,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         handles: "SessionHandles",
         seed: ResourcesSeedSessionResponse,
         tool_server_accesses: Sequence[ToolAccess] = (),
+        *,
+        sandbox_access: SandboxAccess | None = None,
     ) -> None:
+        """Seed the agent session with the episode's tool grants and a sandbox to borrow.
+
+        The sandbox is ``sandbox_access``, the one this server started, or else the one the resources seed lent.
+        """
+        sandbox_access = sandbox_access or seed.sandbox_access
         resources_base_url = self.server_client._resolve_base_url(self.config.resources_server.name).rstrip("/")
         tool_accesses: list[ToolAccess] = []
         if "direct_http" in self.config.resources_tool_transports:
@@ -620,7 +930,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
         if "mcp" in self.config.resources_tool_transports:
             tool_accesses.append(self._mcp_tool_access(self.config.resources_server.name, seed))
-            if seed.sandbox_access is None:
+            if sandbox_access is None:
                 # The MCP session token names this attempt, and only a restore's re-seed hands the agent the token
                 # of the attempt that replaces it. A restore re-seeds only an episode whose agent borrows a sandbox,
                 # so without one the agent would keep a token the Resources Server refuses, whatever it declares:
@@ -638,7 +948,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     episode_id=request.episode_id,
                     task_id=request.task.task_id,
                     tool_accesses=tool_accesses,
-                    sandbox_access=seed.sandbox_access,
+                    sandbox_access=sandbox_access,
                     agent_context=request.task.task_input.agent_seed_context,
                 ).model_dump(mode="json"),
             )
@@ -674,15 +984,257 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             params = params.model_copy(
                 update={"input": [*input_items, NeMoGymEasyInputMessage(role="user", content=handles.observation)]}
             )
+        if self.config.max_episode_steps is not None:
+            return await self._run_steps(request, handles, params)
+        if self.config.end_on_task_state:
+            return await self._run_to_task_end(request, handles, params)
+        # The episode's only activation.
+        # A restore before its reply invokes it again, and the agent gives the reply it already gave.
+        return await self._activate_agent(request, handles, params, activation=1)
+
+    async def _run_steps(
+        self, request: SingleAgentTurnRequest, handles: "SessionHandles", params: Any
+    ) -> NeMoGymResponse:
+        """Drive the agent one step per activation, up to ``max_episode_steps``.
+
+        Each activation continues the conversation with every step before it. The episode ends after the first step
+        in which the model called no tool or that did not complete, as the agent's own loop ends, and with
+        ``end_on_task_state`` once the resources session reports that its task ended. The reply carries every step's
+        output and their summed usage, as one activation's would; each step's failure report is saved as it arrives.
+        An episode that runs out of steps says so in its reply's metadata (``ng_termination_reason``), and a failure
+        after a step completed keeps the steps before it as its partial response.
+        """
+        limit = self.config.max_episode_steps
+        conversation = (
+            ([NeMoGymEasyInputMessage(role="user", content=params.input)] if params.input else [])
+            if isinstance(params.input, str)
+            else list(params.input)
+        )
+        outputs: list[Any] = []
+        usage = None
+        response = None
+        try:
+            for step in range(1, limit + 1):
+                response = await self._activate_agent(
+                    request,
+                    handles,
+                    params.model_copy(update={"input": [*conversation, *outputs]}),
+                    activation=step,
+                    # The agent then takes one step, counts it as completed below the limit, and keeps one record of
+                    # the episode's invocation.
+                    headers={AGENT_EPISODE_STEP_LIMIT_HEADER: str(limit)},
+                )
+                outputs.extend(response.output)
+                usage = accumulate_response_usage(usage, response.usage)
+                # A step that did not complete ends the episode, as a step without a tool call does. A reply may omit
+                # its status (a model server may send none, and the simple agent passes that on), so only a status
+                # other than completed, or truncation, counts as not completing.
+                if (
+                    response.status not in (None, "completed")
+                    or response.incomplete_details is not None
+                    or not any(item.type == "function_call" for item in response.output)
+                ):
+                    break
+                # The episode ends after its last step either way, so the task state is not read after that one.
+                if step < limit and self.config.end_on_task_state and await self._task_ended(handles):
+                    break
+            else:
+                # Every step called a tool and none ended the episode: it stopped at its step limit. Only the metadata
+                # says so, as the simple agent marks how its own loop ended. The status stays the last step's, since
+                # an incomplete reply would read as malformed to rollout recovery, and incomplete_details names only
+                # the model's own cutoffs.
+                response = response.model_copy(
+                    update={"metadata": {**(response.metadata or {}), "ng_termination_reason": "max_episode_steps"}}
+                )
+                # The agent leaves this limit to its caller and records nothing at it, so the episode's one record
+                # is made here, once. The reward and the response sent to verification are unchanged.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_LIMIT,
+                    failure_reason=f"The episode reached max_episode_steps ({limit}) with tool calls still pending",
+                    stage="agent",
+                )
+        except NgFailureEvent as error:
+            # A failure after a step completed keeps the steps before it, with their usage, as its partial response.
+            # A failure before the first reply has none, and a partial response the failure already carries is newer.
+            if (
+                is_handled_episode_failure(error)
+                and response is not None
+                and error.episode_evidence.get("partial_response") is None
+            ):
+                error.episode_evidence["partial_response"] = response.model_copy(
+                    update={"output": outputs, "usage": usage}
+                )
+            raise
+        return response.model_copy(update={"output": outputs, "usage": usage})
+
+    async def _run_to_task_end(
+        self, request: SingleAgentTurnRequest, handles: "SessionHandles", params: Any
+    ) -> NeMoGymResponse:
+        """Run the agent's own loop in the episode's one activation, and stop the run once its task has ended.
+
+        The resources session is watched before the agent runs (``GET /task_state?watch=true``), so the resources
+        server answers the call that ends the task only once this server releases it. Once the task has ended, the run
+        is stopped as completed (``POST /rollouts/{rollout_id}/stop``), and the call is released only after the
+        activation has answered, the run over: the agent never reads that call's answer while its run could go on, so
+        no model call follows the call that ended the task. A run that ends first leaves nothing to stop. A failed read
+        or stop fails the episode, as a failed read fails a step-driven one.
+
+        A task that has already ended, or a session the resources server no longer holds, when the session is first
+        watched starts no run: the episode goes on to verification with a reply that has no output. The call is
+        released at most ``RUN_STOP_WAIT_SECONDS`` after the stop is sent; a run still going then is logged, and its
+        reply's metadata says the stop was not confirmed (``TASK_END_STOP_METADATA_KEY``).
+        """
+        if await self._read_task_state(handles, watch=True):
+            await self._release_task_end(handles)
+            return _reply_without_run(params)
+        activation = asyncio.create_task(self._activate_agent(request, handles, params, activation=1))
+        watcher = asyncio.create_task(self._wait_for_task_end(handles, activation))
+        released = False
+        unconfirmed = False
+        try:
+            await asyncio.wait({activation, watcher}, return_when=asyncio.FIRST_COMPLETED)
+            if not activation.done() and watcher.result():
+                try:
+                    async with asyncio.timeout(RUN_STOP_WAIT_SECONDS):
+                        if await self._stop_run(request):
+                            # Cancelling this wait at the deadline must leave the activation alive to return its reply.
+                            await asyncio.wait({activation})
+                except TimeoutError:
+                    unconfirmed = not activation.done()
+                    if unconfirmed:
+                        LOGGER.warning(
+                            "The run of rollout %s still runs %ss after its stop was sent; the call that ended its "
+                            "task is answered anyway, so the run may go on",
+                            request.episode_id.capture_key,
+                            RUN_STOP_WAIT_SECONDS,
+                        )
+                finally:
+                    released = True
+                    await self._release_task_end(handles)
+            response = await activation
+            if unconfirmed:
+                response = response.model_copy(
+                    update={
+                        "metadata": {
+                            **(response.metadata or {}),
+                            TASK_END_STOP_METADATA_KEY: TASK_END_STOP_UNCONFIRMED,
+                        }
+                    }
+                )
+            return response
+        finally:
+            for task in (watcher, activation):
+                task.cancel()
+            await asyncio.gather(watcher, activation, return_exceptions=True)
+            if not released:
+                await self._release_task_end(handles)
+
+    async def _wait_for_task_end(self, handles: "SessionHandles", activation: "asyncio.Task[Any]") -> bool:
+        """Watch the resources session while the activation runs: True once its task has ended, False if the
+        activation ends first. A server that answers a read at once is read again no sooner than
+        TASK_STATE_POLL_SECONDS later."""
+        loop = asyncio.get_running_loop()
+        while not activation.done():
+            started = loop.time()
+            if await self._read_task_state(handles, watch=True, wait_s=TASK_STATE_WAIT_SECONDS):
+                return True
+            await asyncio.sleep(max(0.0, TASK_STATE_POLL_SECONDS - (loop.time() - started)))
+        return False
+
+    async def _stop_run(self, request: SingleAgentTurnRequest) -> bool:
+        """Stop the agent's run of the episode as completed, its task having ended (``POST /rollouts/{rollout_id}/stop``
+        with the episode's rollout): whether the agent server holds a run of the rollout, which the caller then waits
+        for. A run it did not stop (``stopped: false``, such as one a stop already ends) is still waited for.
+
+        A 404, no run of the rollout open there any more, stops nothing. A 501, a sandbox whose provider cannot stop a
+        running harness, fails the episode for good, since every attempt would fail the same way; any other failure
+        fails the episode. The stop goes over the reserved control pool, so it never waits for a connection that a
+        running activation holds.
+        """
+        stop_http_response = None
+        try:
+            stop_http_response = await self.server_client.post(
+                server_name=self.config.agent_server.name,
+                url_path=f"/rollouts/{request.episode_id.capture_key}/stop",
+                json=RolloutStopRequest(reason="task_ended", completed=True),
+                _control=True,
+            )
+            content = await stop_http_response.read()
+            if stop_http_response.status == 404:
+                return False
+            await raise_boundary_failure(stop_http_response, content=content)
+            RolloutStopResponse.model_validate_json(content)
+            return True
+        except Exception as error:
+            unsupported = stop_http_response is not None and stop_http_response.status == 501
+            raise dependency_failure(error, stage="agent", terminal=True if unsupported else None) from error
+
+    async def _release_task_end(self, handles: "SessionHandles") -> None:
+        """Release the call that ended the task, if one waits, and stop watching the session
+        (``RESOURCES_TASK_STATE_RELEASE_PATH``), over the reserved control pool, as the stop goes. A failure is logged:
+        verification and close release it too."""
+        try:
+            release_http_response = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path=RESOURCES_TASK_STATE_RELEASE_PATH,
+                cookies=handles.resources_cookies,
+                _control=True,
+            )
+            content = await release_http_response.read()
+            await raise_boundary_failure(release_http_response, content=content)
+        except Exception:
+            LOGGER.warning(
+                "Could not release the task end of resources session %s", handles.resources_session_id, exc_info=True
+            )
+
+    async def _task_ended(self, handles: "SessionHandles") -> bool:
+        """Whether the episode's task has ended, as its resources session reports it (``RESOURCES_TASK_STATE_PATH``)."""
+        return await self._read_task_state(handles)
+
+    async def _read_task_state(self, handles: "SessionHandles", *, watch: bool = False, wait_s: float = 0.0) -> bool:
+        """Whether the episode's task has ended, as its resources session reports it (``RESOURCES_TASK_STATE_PATH``):
+        with ``watch`` as the server that stops the session's run once it has, and waiting up to ``wait_s`` for it.
+
+        A session the resources server no longer holds (404 with ``failure_kind: session_lost``) ends the episode too:
+        it goes on to ``/verify``, which masks it, as when a tool call finds the session gone. Any other failed read
+        fails the episode.
+        """
+        query = {**({"watch": "true"} if watch else {}), **({"wait_s": f"{wait_s:g}"} if wait_s else {})}
+        try:
+            state_http_response = await self.server_client.get(
+                server_name=self.config.resources_server.name,
+                url_path=RESOURCES_TASK_STATE_PATH,
+                cookies=handles.resources_cookies,
+                **({"_long_poll": True} if watch else {}),
+                **({"params": query} if query else {}),
+            )
+            content = await state_http_response.read()
+            if state_http_response.status == 404 and _names_lost_session(content):
+                return True
+            await raise_boundary_failure(state_http_response, content=content)
+            return ResourcesTaskState.model_validate_json(content).task_ended
+        except Exception as error:
+            # Read during the agent's turn, between its steps.
+            raise dependency_failure(error, stage="agent") from error
+
+    async def _activate_agent(
+        self,
+        request: SingleAgentTurnRequest,
+        handles: "SessionHandles",
+        params: Any,
+        *,
+        activation: int,
+        headers: dict[str, str] | None = None,
+    ) -> NeMoGymResponse:
+        """One activation of the agent session, number ``activation``; the failure report its reply carries is saved."""
         try:
             agent_http_response = await self.server_client.post(
                 server_name=self.config.agent_server.name,
                 url_path=self._agent_responses_path(request),
                 json=params,
                 cookies=handles.agent_cookies,
-                # The episode's only activation.
-                # A restore before its reply invokes it again, and the agent gives the reply it already gave.
-                headers={AGENT_ACTIVATION_HEADER: "1"},
+                headers={AGENT_ACTIVATION_HEADER: str(activation), **(headers or {})},
             )
             await raise_boundary_failure(agent_http_response)
             response_cookies = _cookies(agent_http_response)
@@ -757,6 +1309,26 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         trajectory: TrajectoryRecord | None = None,
     ) -> SingleAgentTurnResult:
         verifier_invocations = None
+        sandbox_field = {}
+        if handles.attempt_sandbox:
+            # The sandbox this server started for the attempt, lent to the verifier now that the agent has closed
+            # (NG_SANDBOX_ACCESS_KEY). A sandbox that cannot be described any more is an infrastructure
+            # failure: the attempt is retried, never graded without it.
+            try:
+                access = await self.sandboxes.access(
+                    self._attempt_sandbox_key(handles), workdir=self.config.sandbox_config.workdir
+                )
+            except Exception as error:
+                raise dependency_failure(
+                    error,
+                    stage="verification",
+                    terminal=False,
+                    name_error_type=True,
+                    partial_response=agent_response,
+                    agent_observations=observations,
+                    trajectory=trajectory,
+                ) from error
+            sandbox_field = {NG_SANDBOX_ACCESS_KEY: access.model_dump(mode="json")}
         try:
             verify_http_response = await self.server_client.post(
                 server_name=self.config.resources_server.name,
@@ -764,6 +1336,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 # The session cookie identifies the episode.
                 json=self._verify_body(request, agent_response)
                 | verification_failure_fields(agent_response)
+                | sandbox_field
                 | (
                     {"ng_trajectory": trajectory.model_dump(mode="json")}
                     if self.config.forward_agent_evidence and trajectory is not None
@@ -790,6 +1363,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
                 raise
             await raise_boundary_failure(verify_http_response, content=await verify_http_response.read())
+            # A verifier that echoes its request body back must not store the lent sandbox's access in the result.
+            if isinstance(payload, dict):
+                payload.pop(NG_SANDBOX_ACCESS_KEY, None)
             return SingleAgentTurnResult.model_validate(payload)
         except Exception as error:
             raise dependency_failure(
@@ -805,10 +1381,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     def _verify_body(request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:
         """The Resources Server's own flat verify body, as an Agent's /run sends it."""
         task_input = request.task.task_input
-        return task_input.task_data | {
+        body = task_input.task_data | {
             "responses_create_params": task_input.responses_create_params.model_dump(mode="json", exclude_unset=True),
             "response": agent_response.model_dump(mode="json"),
         }
+        # Only the attempt's owner can supply verifier access, after the task fields have been assembled.
+        body.pop(NG_SANDBOX_ACCESS_KEY, None)
+        return body
 
     @staticmethod
     def _agent_failure(response: NeMoGymResponse) -> NgFailureEvent | None:
@@ -961,6 +1540,33 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
 def _cookies(response: Any) -> dict[str, str]:
     return {str(name): str(morsel.value) for name, morsel in response.cookies.items()}
+
+
+def _reply_without_run(params: Any) -> NeMoGymResponse:
+    """The reply of an episode whose task ended, or whose resources session was lost, before its run started: no
+    output, and metadata that says why (``ng_termination_reason: task_ended_before_run``)."""
+    return NeMoGymResponse(
+        id=f"resp_{uuid4().hex}",
+        created_at=int(time()),
+        object="response",
+        model=params.model or "",
+        output=[],
+        status="completed",
+        parallel_tool_calls=False,
+        tool_choice="auto",
+        tools=[],
+        metadata={"ng_termination_reason": "task_ended_before_run"},
+    )
+
+
+def _names_lost_session(content: bytes) -> bool:
+    """Whether a reply's body is a ``ResourcesSessionLostError`` naming a lost session (``session_lost``)."""
+    try:
+        body = json.loads(content)
+    except ValueError:
+        return False
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, dict) and detail.get("failure_kind") == SESSION_LOST
 
 
 if __name__ == "__main__":

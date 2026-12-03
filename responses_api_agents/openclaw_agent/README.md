@@ -43,6 +43,13 @@ on the Gym model server.
 Existing local callers may still supply their own OpenClaw provider configuration
 when `model_server` is unset.
 
+To let the model see its earlier reasoning after a tool call, add
+`--config responses_api_agents/openclaw_agent/configs/profiles/replay_reasoning.yaml` after your
+OpenClaw and vLLM model configs. This preset keeps OpenClaw’s `thinking` set to `off` and uses the
+reasoning effort configured on the model server. Omit the preset to keep the default behavior.
+If your model’s chat template discards historical reasoning, enable history in the template as well
+(for example, `chat_template_kwargs.truncate_history_thinking: false` for templates supporting that option).
+
 Compared with the previous shipped YAML, the fixed `nvinf` provider/model block
 is removed. `workspace_root`, `openclaw_agent_id`, `thinking`, `system_prompt`,
 `extra_args`, `env`, and `concurrency` now use class defaults unless overridden.
@@ -67,6 +74,8 @@ Session install/close timeouts default to 600/60 seconds.
   requests less when its estimate of the input leaves less room in `context_window`. When unset,
   OpenClaw 2026.11.5 requests half of `context_window`, at least 8,192 and at most 32,768 tokens (32,768 with
   the assumed window); 2026.6.11 requested 8,192.
+- `model_compat`: flags merged into the generated model entry's `compat` block (OpenClaw's
+  `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs.
 - `image_input`: declare image support in sandbox sessions without prompt images (default `false`);
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted
@@ -83,9 +92,10 @@ Session install/close timeouts default to 600/60 seconds.
   a stopped run's history.
 - `env`: extra env vars for the subprocess (e.g. provider API keys)
 - `openclaw_config`: deep-merged into the generated `openclaw.json`
-- `openclaw_version`: exact version to pin on install (npm ranges such as `^2026.9.0`
-  are rejected); overridden by the `OPENCLAW_VERSION` env var, and falls back to
-  `setup_openclaw.DEFAULT_OPENCLAW_VERSION`. An already-installed `openclaw` is only
+- `openclaw_version`: exact OpenClaw release or `"latest"`, resolved once at Gym startup.
+  Wrapped agents accept the setting under `agent_kwargs`. The concrete version reaches the task installer.
+  The host installer honors `OPENCLAW_VERSION` and falls back to `setup_openclaw.DEFAULT_OPENCLAW_VERSION`.
+  An already-installed `openclaw` is only
   reused when `openclaw --version` reports exactly the resolved version; anything else
   is reinstalled on first local use after a restart. The `node` it would run must also satisfy the
   release's `engines.node` range, since 2026.11.5 prints its version on an unsupported Node but refuses to run.
@@ -120,6 +130,8 @@ until the first call rather than startup. Concurrent callers share one backgroun
 attempt; it does not block the event loop, and failed installs can be retried.
 Sandbox sessions use their separate in-sandbox installer and the exact
 configured `openclaw_version`; host environment overrides do not change that runtime.
+`sandbox_runtime_upload` prepares that runtime on the host instead; see
+[Upload the runtime from the Agent Server host](#upload-the-runtime-from-the-agent-server-host).
 
 `configs/openclaw_agent.yaml` supports both paths: an agent session selects sandbox
 execution; no agent session selects the local CLI. Invalid or closed sessions are
@@ -196,13 +208,85 @@ when running as root; otherwise preinstall Bash. Existing tools are preserved. N
 `/tmp/nemo-gym-openclaw-node-24.22.3-<version>`. Node archives are checked against upstream SHA-256
 sums; the installed package version is verified before caching and when reusing a cached runtime.
 OpenClaw 2026.11.5 runs exec-tool commands through a compiled process helper whose glibc build needs glibc 2.33 or
-newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. The installer checks that the helper
-loads, and session setup refuses an image where it does not with HTTP 422 instead of letting every `exec` call fail.
+newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. For an image with an older glibc, such
+as Debian 11 or Ubuntu 20.04, both installers put Debian 12's glibc 2.36 beside the runtime and point OpenClaw's
+Node.js alone at it with patchelf; both downloads are pinned by SHA-256. The image's own libraries, and the commands
+the agent runs, stay as they are. The in-sandbox installer needs `dpkg-deb` to unpack that glibc; with
+`sandbox_runtime_upload` the host prepares it and the sandbox needs nothing more; the host downloads it only for
+a release that ships the helper, so a release without one (2026.6.11) is served from a warm host cache with no
+network. Where the helper still does not
+load, such as an image without `dpkg-deb` or a preinstalled `sandbox_runtime_dir`, session setup refuses the image
+with HTTP 422 instead of letting every `exec` call fail.
+The refusal's failure report carries a harness failure of kind `agent_runtime_unsupported` (stage `seed`, operation
+`openclaw.setup`), so a reader of the failed rollout can tell this case from other refused seeds.
 A version-scoped `flock` serializes runtime installation and cache validation across session setup
 attempts. Missing `flock`, `curl`, CA certificates, `tar`, `gzip`, `sha256sum`, and `awk` are installed with `apt-get` or `apk` only when
 running as root. Other images receive an actionable prerequisite error. Installation errors include
 the failed command, exit status, provider error, stdout, and stderr. Supporting these architectures does not establish
 validation on every task image; record the actual image digest and runtime versions with each run.
+
+### Upload the runtime from the Agent Server host
+
+The in-sandbox installer needs `curl`, a CA bundle, `tar`, `gzip`, `sha256sum`, `awk`, `flock` and network access to
+nodejs.org and the npm registry inside the task sandbox, and it adds missing tools only as root, with `apt-get` or
+`apk`. A task image that runs as a non-root user without `curl`, or a sandbox without network access, cannot install
+the runtime. Set `sandbox_runtime_upload: true` for those:
+
+```yaml
+openclaw_agent:
+  responses_api_agents:
+    openclaw_agent:
+      sandbox_runtime_upload: true
+```
+
+It is off by default, and the in-sandbox installer stays the default. With it on, installing needs only Bash,
+`tar` and `gzip` in the sandbox, and a `/tmp` its user can write: no `curl`, no network, no root and no package
+manager. Running is another matter: the image must hold the shared libraries the official Node.js build links to,
+such as `libstdc++.so.6`, as it must for the in-sandbox installer. Setup cannot add them.
+
+- **Host.** On the first seed for a sandbox platform, the Agent Server host downloads the pinned Node 24.22.3 build
+  for that platform, the release the in-sandbox installer installs, and checks it against a SHA-256 pinned in
+  `sandbox_runtime.py`. It then installs `openclaw@<openclaw_version>` with that build's own npm, the one the
+  in-sandbox installer runs, so both resolve the same tree. A release whose `engines.node` range does not accept that
+  Node is refused with a 422. Both archives are cached under `openclaw_sandbox_runtime` in Gym's `cache_dir` and
+  reused by later seeds: about 245 MB per platform for 2026.11.5 and about 120 MB for 2026.6.11, which each seed
+  uploads. The host needs HTTPS access to nodejs.org and to the npm registry until the cache is warm; a host without
+  it can be given the archives in that directory. No npmrc file shapes the install. Of the host's `npm_config_*`
+  environment variables, only those that say where packages come from apply (`registry`, `proxy`, `https_proxy`,
+  `noproxy`, `cafile`, `strict_ssl`), along with proxy variables such as `HTTPS_PROXY`. Seeds of one worker share one
+  download or build; each worker with a cold cache runs its own. A build is stopped after 30 minutes so that a stalled
+  one does not hold later seeds; the next seed starts it again.
+- **Sandbox.** Each seed uploads both archives, unpacks them in a private directory beside the runtime directory,
+  runs the packages' install scripts with `npm rebuild --offline`, checks that the CLI runs and that the package
+  declares `openclaw_version`, and renames the result to
+  `/tmp/nemo-gym-openclaw-runtime-node-24.22.3-openclaw-<version>` in one step. A concurrent seed sees a whole
+  runtime or none, and a runtime that is already there is kept without uploading anything. Setup then applies the
+  same check as for `sandbox_runtime_dir`: the package version, its Node engine range, and that the exec tool's
+  compiled process helper loads. The two settings cannot be combined.
+
+The `openclaw` package tree is not portable across platforms. npm selects per-platform packages that hold prebuilt
+binaries (in 2026.11.5, among others, `@openclaw/proc-safe-<os>-<cpu>-<libc>`, `@lydell/node-pty-<os>-<cpu>` and
+`@esbuild/<os>-<cpu>`), and some packages have install scripts; `esbuild`'s checks its platform binary. The host
+therefore installs with `--os linux`, `--cpu` and `--libc` set to the sandbox's platform, never to
+its own, and with `--ignore-scripts`; the scripts run in the sandbox, on the platform they are for.
+
+Platform limits:
+
+- **Sandbox:** Linux with glibc 2.28 or newer, on x86_64/aarch64. Other platforms are refused at seed with a 422.
+  That includes musl: the in-sandbox installer adds or privately replaces the C++ runtime its musl Node build needs,
+  as root, and nothing is installed into the image here. Use the in-sandbox installer or `sandbox_runtime_dir` for
+  a musl image. OpenClaw 2026.11.5's exec tool needs glibc 2.33 or newer, as with the other ways to install: on an
+  older glibc the runtime is uploaded, the check after it finds that the process helper does not load, and the seed
+  is refused with a 422. Pin 2026.6.11 for such images.
+- **Host:** npm needs a Node.js that runs on the host. The sandbox's build is used where it runs, a glibc Linux host
+  of the sandbox's architecture. Otherwise the pinned Node 24.22.3 build for the host is downloaded too, on macOS
+  and glibc Linux, x86_64/arm64. So a macOS/arm64 host can prepare a Linux x86_64 runtime. On any other host, such
+  as Windows or musl Linux, the seed fails with an error that names the cache directory to fill.
+- **Packages:** the install scripts run in the sandbox whatever npm settings the task image carries: its
+  `npm_config_*` variables and npmrc files do not apply to the rebuild. `--offline` keeps npm itself from fetching
+  packages. It does not keep an install script from making network calls of its own; whether a script can download
+  depends on the sandbox's network policy. No script of 2026.6.11 or 2026.11.5 compiles or downloads on the
+  supported platforms.
 
 The runner uses ordinary sandbox `exec`; no PTY/session API is required. Its internal deadline
 leaves time for harness termination before the provider deadline. Session close requests a stop and
@@ -223,6 +307,18 @@ their per-request timeout. Before the agent runs, the adapter connects to each g
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
 grant under `servers` with no diagnostic for it.
+A task's own MCP servers and skills directory reach OpenClaw too. In a borrowed task sandbox the adapter reads
+the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.json`) at seed. Each MCP server the
+task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
+says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
+that does not connect fails the activation before any model call. A server the environment server also grants
+(Harbor's `task_mcp_grants`), under the same name and for the same streamable HTTP endpoint, is configured once: the
+grant's entry, with its headers and timeout, and it must connect whether or not the grant is required. The task's
+skills directory is loaded through
+`skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
+skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
+for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
+listed) refuses the seed, and a context file or skill file the sandbox cannot read fails it.
 Each probe runs under the same process supervisor as the agent, with its own directory and cleanup receipt, so a
 probe that exceeds its 120-second limit is stopped inside the sandbox (some providers stop only their local client on
 an exec timeout). The agent starts only after the probe's termination is confirmed, and session close stops a probe
@@ -231,7 +327,10 @@ starts; OpenClaw then logs `failed to start server "<grant>"` and runs on withou
 from the run's stderr: a required grant fails the activation with HTTP 502, and an optional one is reported as an
 `mcp_server_skipped` gap. A probe failure in a 502 or a gap names only the error kind, an HTTP status, a bootstrap
 class (such as a missing executable) and the configured server's URL origin; the probe's own output, which can
-echo server responses, stays in its files in the session directory. OpenClaw's internal `gateway`
+echo server responses, stays in its files in the session directory. Either 502 carries a failure report that
+selects a harness failure of kind `agent_route_failed` at stage `agent`, with the operation `openclaw.mcp_probe` for
+a server that failed its probe and `openclaw.mcp_startup` for one that failed when the agent started; a failure of
+the sandbox provider below a probe is linked as its cause. OpenClaw's internal `gateway`
 exec host refers to the embedded CLI process inside the borrowed sandbox.
 
 Sandbox request support is deliberately explicit:
@@ -281,6 +380,19 @@ output, usage, and `ng_agent_outcome`. HTTP errors retain their upstream status 
 `model_request_error`; unrecognized causes remain `unknown`. The environment decides whether
 to verify, retry, or fail using its outcome policy. Runtime, cancellation, and cleanup failures
 still raise errors, with transcript evidence retained by close.
+
+Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
+
+| Ending | Reported cause |
+| --- | --- |
+| The model's context window is exceeded | `model_context_limit` |
+| A connection error, a terminated request, or a model idle timeout | `model_transport_error` |
+| A model response stream that opens and delivers no event before the first-event timeout | `model_transport_error` |
+| OpenClaw stops the turn because the model repeated a tool call with invalid arguments, or to a tool that does not exist | `agent_invalid_output` |
+
+A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
+A run OpenClaw's reply watchdog stops ("Reply operation stalled") stays a runtime failure: the stop does not say
+whether the model or a tool made no progress.
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
 messages carrying cumulative usage do not count again or override the model's terminal status.
@@ -346,6 +458,7 @@ Resources-owned sandbox, since agent-owned sandboxes are gone before verificatio
 OpenSandbox policy is set when the sandbox is created, so a session that borrows a task sandbox rejects any value
 other than `inherit` (the default, the provider's network), and it cannot be combined with
 `sandbox_config.provider_options.network_policy`. Such a sandbox cannot download the runtime: set
+`sandbox_runtime_upload: true`, or
 `sandbox_runtime_dir` to an absolute sandbox path that holds `node/` and `openclaw/` as the installer lays them out.
 Build it into the image with `bash install_openclaw_runtime.sh <dir> <openclaw_version>`; the image also needs `bash`,
 since the session prepare step would otherwise run `apk` or `apt-get`, which the policy blocks. Instead of installing,
@@ -370,7 +483,9 @@ harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), whic
 instance name, `openclaw_agent.responses_api_agents.openclaw_agent.sandbox_config`.
 It sets `network_access: model_only`, so the sandbox reaches only the model server; a search preset
 overrides it with `model_and_tools`. A restricted sandbox cannot download OpenClaw, so supply
-`sandbox_runtime_dir`.
+`sandbox_runtime_dir`. To upload the runtime instead, set `sandbox_runtime_upload: true` and
+`sandbox_runtime_dir: null` under the profile's own instance name: the profile requires a value for
+`sandbox_runtime_dir`, and the two cannot both be set.
 
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a

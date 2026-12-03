@@ -787,12 +787,14 @@ def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: boo
     # Preserve only verifier inputs, not rewards or failure bookkeeping. SciCode's /verify grades the accumulated
     # per-sub-step solutions an agent sent, which a masked row keeps (the response holds only the last step), with the
     # usage accounting that travels through the verifier.
+    # MCP-Atlas judges the saved answer again under the rollout's own environment record.
     for key in (
         "deliverables_dir",
         "reference_ids",
         "solutions",
         "token_usage_version",
         "step_usage",
+        "mcp_atlas_environment",
         # A verifier that grades a saved source again needs the source, its SHA256 and its binding.
         "source_artifact",
         "source_sha256",
@@ -2076,7 +2078,12 @@ class RolloutReverificationHelper(BaseModel):
                 if no_persist and config.input_format != "atif":
                     # kill_shaped: don't write anywhere. Set-difference on resume
                     # naturally re-dispatches; per-task timeout bounds wallclock.
-                    pass
+                    # Say so as it happens, so the rollout is not an unexplained absence from the output. It is not
+                    # counted as dropped, because a resume grades it again.
+                    tqdm.write(
+                        "[rollout_reverification] rollout not recorded (kill-shaped); a resume verifies it again: "
+                        f"row={json.dumps(_rollout_request_debug_summary(row), sort_keys=True)}"
+                    )
                 elif no_persist or failure_class is not None:
                     # Ordinary failures go to the sidecar. ATIF also persists
                     # kill-shaped diagnostics because that mode cannot resume.

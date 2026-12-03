@@ -239,6 +239,14 @@ class BaseRunRequest(BaseModel):
     )
 
 
+# The /verify body field that lends the verifier operate-scope access (SandboxAccess) to the sandbox the episode ran
+# in, when the Environment Server started it (single_agent_turn with sandbox_provider). A verifier that grades in it
+# declares it on its own verify request model, excluded from dumps, and borrows it with borrow(); its owner stops it
+# after the episode. It is not a field of BaseVerifyRequest, so no verify response or episode result type carries a
+# sandbox descriptor.
+NG_SANDBOX_ACCESS_KEY = "ng_sandbox_access"
+
+
 class BaseVerifyRequest(BaseRunRequest):
     response: NeMoGymResponse
 
@@ -432,6 +440,35 @@ class ResourcesCloseSessionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     resources_session_id: str
+
+
+# A resources server whose task ends through its state, rather than through one tool's call, answers this route for
+# an episode's resources session (its session cookie) with ResourcesTaskState. single_agent_turn's step loop
+# (end_on_task_state) reads it between steps and ends the episode once the task has ended.
+#
+# An agent that runs its own loop cannot be stopped between steps, so single_agent_turn (end_on_task_state without
+# max_episode_steps) watches the session instead: a read with ``watch=true`` says the caller stops the session's run
+# once its task ends, and the server then answers the call that ends the task only after the caller releases it
+# (RESOURCES_TASK_STATE_RELEASE_PATH), so no model call can follow that call. ``wait_s`` makes a read wait up to that
+# many seconds for the task to end.
+RESOURCES_TASK_STATE_PATH = "/task_state"
+# The watching environment server posts here, with the session cookie, once the session's run has stopped or it stops
+# watching: the server answers the call that ended the task, if one waits, and holds none of the session's calls again.
+RESOURCES_TASK_STATE_RELEASE_PATH = "/task_state/release"
+
+
+class ResourcesTaskState(BaseModel):
+    """``GET /task_state``: whether the resources session's task has ended. A server may add fields of its own."""
+
+    model_config = ConfigDict(extra="allow")
+
+    task_ended: bool
+
+
+class ResourcesTaskStateRelease(BaseModel):
+    """``POST /task_state/release``: whether a call that ended the session's task was waiting to be answered."""
+
+    released: bool
 
 
 class ResourcesSeedRejectedError(HTTPException, ValueError):
@@ -971,7 +1008,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         app.post("/verify")(
             traced_verify_endpoint(
                 observe_verifier(
-                    judge_failsafe(self.verify),
+                    judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
                     enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
                     verifier_name=self.config.name,
                     uninstrumented_models=self.grading_may_use_uninstrumented_model,
@@ -979,6 +1016,10 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
                 static_attributes={"nemo.gym.server.name": self.config.name},
             )
         )
+
+    def judge_failure_placeholder_reward(self) -> float:
+        """The placeholder reward on a row judge_failsafe masks after a judge failure; 0.0 unless overridden."""
+        return 0.0
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         """How this instance takes part in checkpoints; the class's ``checkpoint_mode`` unless an override knows better.
