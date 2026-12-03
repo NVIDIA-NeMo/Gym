@@ -401,6 +401,41 @@ omitted keys are frozen. Changing or removing that policy on `--resume` fails
 closed; start a fresh output path if you intentionally want a different
 calibration decision.
 
+## GDPval-AA v2.1
+
+`gdpval/aa_v2_1` (`aa_v2_1/config.yaml`) is GDPVal scored as an Elo against the models of Artificial Analysis's
+[GDPval-AA v2.1 leaderboard](https://artificialanalysis.ai/evaluations/gdpval-aa). Its runs record the taskset
+`gdpval/aa_v2_1`, so they are never mixed with `gdpval`'s rubric scores. It keeps `config.yaml`'s tasks, prompt,
+Stirrup agent and time limit, and sets:
+
+- `reward_mode: comparison` against 17 `reference_models`, each with its leaderboard Elo as the anchor.
+- Multi-stage Elo: 45 tasks against all references, then all 220 against the 4 closest, with `retry_inprocess` and
+  a `partial_completion` policy on both stages (overall floors 0.9 and 0.95, per reference 0.5,
+  `tolerate_unresolved: true`).
+- `judge_sampling_seed: 42`, and the default judge panel except that Claude uses `thinking: {type: enabled}`.
+
+The reference deliverables are not in the repository. Set `GDPVAL_REFS_ROOT` to a folder (or
+`s3://` prefix) with one subfolder per reference id in `aa_v2_1/config.yaml`, each laid out as in
+[comparison mode](#run-comparison-mode-pairwise-elo-vs-a-reference-model):
+
+```bash
+export GDPVAL_REFS_ROOT=/path/to/references
+export PERSIST_DELIVERABLES_DIR=$PWD/output/gdpval_aa_v2_1/deliverables
+gym eval prepare --benchmark gdpval/aa_v2_1
+gym eval run \
+    --model-type vllm_model \
+    --benchmark gdpval/aa_v2_1 \
+    --split benchmark \
+    --output results/gdpval_aa_v2_1.jsonl \
+    --model-url <vllm_base_url> \
+    --model-api-key <vllm_api_key> \
+    --model <served_model_name>
+```
+
+The headline is `comparison/eval_elo`, the eval model's Elo with the references' ratings held fixed (see
+[Aggregate metrics](#aggregate-metrics)). It is on the leaderboard's scale only while the anchors match the
+leaderboard, so update the `elo` values and the references together.
+
 ## Agent settings
 
 The benchmark config sets these Stirrup agent keys on
@@ -415,8 +450,15 @@ The benchmark config sets these Stirrup agent keys on
 | `prompt_estimator_truncate_history_thinking` | unset | unset | Prompt estimator only; never sent to the model. Set it to `true` for checkpoints whose chat template drops reasoning from assistant turns before the last user turn, so the estimate matches. |
 | `min_compaction_summary_words` | `50` | `1` | Minimum words in a context-compaction summary, which rejects near-empty summaries that would erase progress on long sessions. After 3 rejected attempts the agent raises an error instead of replacing its history. |
 | `truncation_recovery` | `true` | `false` | After a call spends its whole completion budget without a usable tool call, run the next call with thinking disabled and a one-time instruction to act now. The budget is unchanged and the instruction is not recorded in the trajectory. Disabling thinking needs a model server that forwards request `chat_template_kwargs` (`forward_request_chat_template_kwargs: true` on `vllm_model`); otherwise only the instruction is sent. |
+| `sandbox_runner_timeout_seconds` | `12600` | `12600` | GDPVal's time limit per task: how long the run may take after Stirrup's install. Every preset uses the same limit (see [Run another harness](#run-another-harness)). |
 
 ## Run another harness
+
+Every preset gives a task the same time limit, 12,600 s for the harness run, so that scores under `gdpval` differ
+only by the harness: Stirrup's and NOOA's `sandbox_runner_timeout_seconds`, and the `timeout` of Codex, OpenClaw,
+OpenCode, OpenHands and Pi. The environment server's `default_episode_timeout_seconds` (18,000 s) bounds the whole
+episode, so the remaining 5,400 s cover starting the sandbox, the harness install before the run and the judging
+after it.
 
 `benchmarks/gdpval/pi.yaml` runs [Pi](../../responses_api_agents/pi_agent/README.md) in place of Stirrup, with the
 same resources server, judges and multi-stage driver as `config.yaml`:
