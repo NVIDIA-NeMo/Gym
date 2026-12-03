@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 from pydantic import BaseModel, Field, model_validator
 
 from nemo_gym.client.server_client import apply_rollout_prefix
@@ -90,13 +90,38 @@ class ModelSidecarConfig(BaseModel):
 def _block(resolved_config: Mapping[str, Any], name: str) -> Any:
     """One top-level setting of the resolved config as plain data, or None when the run sets none."""
     value = resolved_config.get(name)
-    return OmegaConf.to_container(value, resolve=True) if isinstance(value, DictConfig) else value
+    return OmegaConf.to_container(value, resolve=True) if isinstance(value, (DictConfig, ListConfig)) else value
 
 
 def _capture_config(resolved_config: Mapping[str, Any]) -> ModelCallCaptureConfig:
     """The run's model-call capture settings, read without resolving the rest of the config."""
-    names = ("observability_enabled", "model_call_capture_dir", "trajectory_schema_version")
-    return ModelCallCaptureConfig.model_validate({n: resolved_config[n] for n in names if n in resolved_config})
+    names = (
+        "observability_enabled",
+        "model_call_capture_dir",
+        "trajectory_schema_version",
+        "model_call_capture_servers",
+        "model_call_capture_sample_every",
+        "model_call_capture_min_free_gib",
+    )
+    return ModelCallCaptureConfig.model_validate(
+        {n: _block(resolved_config, n) for n in names if n in resolved_config}
+    )
+
+
+def _records_policy_calls(capture: ModelCallCaptureConfig) -> bool:
+    """Whether the run records the calls of `policy_model`, the server the sidecar runs."""
+    return capture.observability_enabled and capture.records_server("policy_model")
+
+
+def _has_free_space(root: Path, min_free_gib: float) -> bool:
+    """The free-space floor of the host's capture gate, for records the sidecar adds to the run's directory."""
+    if not min_free_gib:
+        return True
+    try:
+        stat = os.statvfs(root)
+    except OSError:
+        return False
+    return stat.f_bavail * stat.f_frsize >= int(min_free_gib * 2**30)
 
 
 def model_only_config(resolved_config: Mapping[str, Any], config: ModelSidecarConfig) -> dict[str, Any]:
@@ -140,12 +165,15 @@ def model_only_config(resolved_config: Mapping[str, Any], config: ModelSidecarCo
     if block is not None and "policy_model" in ModelCallSamplingConfig.model_validate(block).required_model_servers:
         staged[MODEL_CALL_SAMPLING_BLOCK] = {"required_model_servers": ["policy_model"]}
     capture = _capture_config(resolved_config)
-    if capture.observability_enabled:
+    if _records_policy_calls(capture):
         # Records land in the sidecar; start_model_sidecar copies them to the run's capture directory at shutdown.
+        # The sidecar samples by the same rollout key as the host's servers. The free-space floor guards the host's
+        # disk, so the export checks it there.
         staged.update(
             observability_enabled=True,
             trajectory_schema_version=capture.trajectory_schema_version,
             model_call_capture_dir=f"{config.remote_dir}/capture",
+            model_call_capture_sample_every=capture.model_call_capture_sample_every,
         )
     return staged
 
@@ -291,7 +319,7 @@ async def start_model_sidecar(
     origin = sidecar.url(config.port)
     run: asyncio.Task[SandboxExecResult] | None = None
     capture = _capture_config(resolved_config)
-    host_store = CaptureStore(capture.model_call_capture_dir) if capture.observability_enabled else None
+    host_store = CaptureStore(capture.model_call_capture_dir) if _records_policy_calls(capture) else None
     serving = False
     process_exited = False
 
@@ -325,7 +353,17 @@ async def start_model_sidecar(
             )
             _check_exec(probe, "capture probe")
             found = json.loads(probe.stdout or "{}")
-            if found["records"]:
+            if found["records"] and not await asyncio.to_thread(
+                _has_free_space, host_store.root, capture.model_call_capture_min_free_gib
+            ):
+                # As the host's servers do below the floor: no records, and the rollout's capture is incomplete.
+                _LOG.warning(
+                    "Model-sidecar capture of %s not exported: free space is below the %.1f GiB floor.",
+                    rollout_id,
+                    capture.model_call_capture_min_free_gib,
+                )
+                await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
+            elif found["records"]:
                 with TemporaryDirectory(prefix="nemo-gym-model-sidecar-") as local:
                     records = Path(local) / "records.jsonl"
                     await sidecar.download(found["path"], records)

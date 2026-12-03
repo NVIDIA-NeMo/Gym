@@ -10,6 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
@@ -473,6 +474,29 @@ def test_local_url_keeps_every_segment_the_activation_carries():
         sidecar.local_url("http://host.invalid:8000/v1")
 
 
+@pytest.mark.parametrize(
+    "servers, records", [(None, True), (["judge_model", "policy_model"], True), (["judge_model"], False)]
+)
+def test_the_sidecar_records_policy_calls_only_as_the_host_would(tmp_path, servers, records):
+    resolved = OmegaConf.create(
+        {
+            "policy_model": {"responses_api_models": {"vllm_model": {"model": "fake"}}},
+            "observability_enabled": True,
+            "model_call_capture_dir": str(tmp_path),
+            "model_call_capture_servers": servers,
+            "model_call_capture_sample_every": 4,
+            "model_call_capture_min_free_gib": 50,
+        }
+    )
+    config = ModelSidecarConfig(image="local-only", upstream_base_url="https://inference.invalid/v1")
+    staged = model_only_config(resolved, config)
+    # The host's server selection and rollout sampling apply in the sidecar.
+    assert staged.get("observability_enabled", False) is records
+    assert staged.get("model_call_capture_sample_every") == (4 if records else None)
+    # The floor guards the host's disk, which the export checks, not the sidecar's own.
+    assert "model_call_capture_min_free_gib" not in staged
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "shutdown",
@@ -484,6 +508,7 @@ def test_local_url_keeps_every_segment_the_activation_carries():
         "failed-fsync",
         "marker-failure",
         "lost-observation",
+        "host-disk-full",
     ],
 )
 async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
@@ -521,6 +546,8 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
         "model_call_sampling": {"required_model_servers": ["policy_model", "judge_model"]},
         "observability_enabled": True,
         "model_call_capture_dir": str(capture_dir),
+        "model_call_capture_servers": ["policy_model", "judge_model"],
+        "model_call_capture_min_free_gib": 0.001,
     }
     lost = shutdown == "lost-observation"
     sandbox = LocalSidecarSandbox(config=config, lose_observation=lost)
@@ -615,6 +642,11 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
                         with pytest.raises(OSError, match="synthetic fsync failure"):
                             await runtime.shutdown()
                 else:
+                    if shutdown == "host-disk-full":
+                        # The run's capture filesystem is below the floor when the sidecar's records arrive.
+                        monkeypatch.setattr(
+                            model_sidecar.os, "statvfs", lambda path: SimpleNamespace(f_bavail=0, f_frsize=4096)
+                        )
                     await runtime.shutdown()
                     if sandbox.process_waiter is not None:
                         await asyncio.wait_for(asyncio.shield(sandbox.process_waiter), 5)
@@ -622,8 +654,9 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
             await runner.cleanup()
 
     store = CaptureStore(capture_dir, create=False)
-    assert len(store.read("ep.2")) == activations
-    assert store.is_incomplete("ep.2") == (shutdown in {"forced", "cancel-export", "failed-fsync"})
+    assert len(store.read("ep.2")) == (0 if shutdown == "host-disk-full" else activations)
+    incomplete = {"forced", "cancel-export", "failed-fsync", "host-disk-full"}
+    assert store.is_incomplete("ep.2") == (shutdown in incomplete)
     assert sandbox.launch.returncode == int(shutdown in {"forced", "marker-failure"}), sandbox.results
 
 
