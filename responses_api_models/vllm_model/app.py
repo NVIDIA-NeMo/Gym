@@ -279,6 +279,10 @@ _REFIT_MARGIN_TOKENS = 16
 # ``_length_refusal_category`` can tell a prompt that fills the window from a budget that does when the refusal states
 # no prompt length.
 _MEASURED_PROMPT_TOKENS_ATTRIBUTE = "nemo_gym_measured_prompt_tokens"
+# Where ``_refit_output_budget`` marks a refusal it kept, with a refit enabled for the call, because the prompt leaves
+# the window no output token past the margin. Only a shorter prompt can then make the call fit, as when the prompt
+# alone fills the window.
+_PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE = "nemo_gym_prompt_leaves_no_refit_room"
 
 # The output budget keys the engine reads, in precedence order: chat takes ``max_completion_tokens`` before
 # ``max_tokens``, and /v1/completions has only ``max_tokens``.
@@ -402,6 +406,27 @@ def _prompt_tokens_floor(message: str) -> int | None:
     return int(at_least) if at_least is not None else int(upper_bound) + 1
 
 
+def _prompt_is_at_fault(error: ClientResponseError, message: str) -> bool:
+    """Whether what is known of a refused call's prompt puts the refusal on the prompt, so that only a shorter prompt
+    would make the call fit.
+
+    Either the prompt alone fills the window ``message`` names, by its length or vLLM's lower bound on it in
+    ``message`` or by the ``/tokenize`` count ``_refit_output_budget`` took of it, or that method found, with a refit
+    enabled for the call, that the prompt leaves no output token past the refit's margin.
+    """
+    window = _CONTEXT_WINDOW_SIZE.search(message)
+    if window is None:
+        return False
+    if getattr(error, _PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE, False):
+        return True
+    prompt_counts = [
+        count
+        for count in (_prompt_tokens_floor(message), getattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, None))
+        if count is not None
+    ]
+    return bool(prompt_counts) and max(prompt_counts) >= int(window.group(1))
+
+
 def _length_refusal_category(
     error: ClientResponseError, outbound: Dict[str, Any], *, completions_api: bool = False
 ) -> str:
@@ -410,26 +435,19 @@ def _length_refusal_category(
 
     The budget is the one the engine received: on chat, ``max_completion_tokens`` before ``max_tokens``. A message that
     names no window does not prove the budget wrong, so that refusal stays an overflow. Neither does a prompt that
-    alone fills the window, whether the message shows it (by its length or by vLLM's lower bound on it) or the
-    ``/tokenize`` count ``_refit_output_budget`` took of the refused call does: no budget would make that prompt fit,
-    and NeMo RL's chat engine behind a Dynamo frontend refuses such a prompt before it applies the output cap.
+    alone fills the window (``_prompt_is_at_fault``), whether the message shows it (by its length or by vLLM's lower
+    bound on it) or ``_refit_output_budget`` found it: no budget would make that prompt fit, and NeMo RL's chat engine
+    behind a Dynamo frontend refuses such a prompt before it applies the output cap. With a refit enabled, a prompt
+    that leaves no output token past the refit's margin counts too, since a shorter prompt is then the only fix.
     """
     key = _effective_budget_key(outbound, _COMPLETIONS_BUDGET_KEYS if completions_api else _CHAT_BUDGET_KEYS)
     budget = None if key is None else outbound[key]
     message, _, _ = context_overflow_error_fields(error)
     window = _CONTEXT_WINDOW_SIZE.search(message)
-    if window is None:
-        return "context_length_exceeded"
-    window_tokens = int(window.group(1))
-    prompt_counts = [
-        count
-        for count in (_prompt_tokens_floor(message), getattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, None))
-        if count is not None
-    ]
-    if prompt_counts and max(prompt_counts) >= window_tokens:
+    if window is None or _prompt_is_at_fault(error, message):
         return "context_length_exceeded"
     # A budget equal to the window is at fault too: it leaves no token for a prompt, however short.
-    if type(budget) is int and budget >= window_tokens:
+    if type(budget) is int and budget >= int(window.group(1)):
         return "invalid_output_token_parameter"
     return "context_length_exceeded"
 
@@ -439,16 +457,20 @@ def _mark_propagated_overflow(error: ClientResponseError, category: str) -> str 
 
     The code follows ``category``, the one ``_length_refusal_category`` recorded for the call, so
     the harness and the trial read the refusal alike. A refusal recorded as
-    ``context_length_exceeded`` whose body names the context window gets OpenAI's
-    ``context_length_exceeded``, which tells an OpenAI-compatible harness to compact its history
-    and retry. A refusal recorded as ``invalid_output_token_parameter``, an output budget that
-    alone fills the window, gets no code, nor does a body that only names the output-token
-    parameter: compaction would not help, so the harness sees an ordinary invalid request with
-    the engine's own message. The attribute's presence is the mark, so the ``None`` code marks
-    the error all the same.
+    ``context_length_exceeded`` gets OpenAI's ``context_length_exceeded``, which tells an
+    OpenAI-compatible harness to compact its history and retry, when its body names the context
+    window or the prompt is shown to be at fault (``_prompt_is_at_fault``), as by a ``/tokenize``
+    count after vLLM's "max_tokens=N cannot be greater than max_model_len". A refusal recorded as
+    ``invalid_output_token_parameter``, an output budget that alone fills the window, gets no
+    code, nor does a body that only names the output-token parameter with no such evidence:
+    compaction would not help, so the harness sees an ordinary invalid request with the engine's
+    own message. The attribute's presence is the mark, so the ``None`` code marks the error all
+    the same.
     """
     message = error.response_content.decode(errors="replace")
-    overflow = category == "context_length_exceeded" and _names_context_window(message)
+    overflow = category == "context_length_exceeded" and (
+        _names_context_window(message) or _prompt_is_at_fault(error, context_overflow_error_fields(error)[0])
+    )
     code = CONTEXT_LENGTH_EXCEEDED_ERROR_CODE if overflow else None
     setattr(error, PROPAGATED_REFUSAL_CODE_ATTRIBUTE, code)
     return code
@@ -1143,12 +1165,16 @@ class VLLMModel(SimpleResponsesAPIModel):
         the prompt is lowered only when ``refit_output_budget_to_prompt`` is on; with it off the call keeps the
         ``context_length_exceeded`` refusal, the cue for a harness to compact. Nothing changes when the
         setting for the refusal's case is off, when ``error`` is not a length refusal naming the window, when the call
-        has no budget, when the window minus the prompt minus the margin leaves no output token (a prompt that alone
-        fills the window), or when the lowered budget would not be lower. Calls admitted by an external capture worker
-        are left alone: the worker has settled the refused call, so a second send under the same call id is not this
-        server's to make. Through a Dynamo frontend, which has no ``/tokenize``, a refusal that states no prompt length
-        is left alone too. A ``/tokenize`` count is left on ``error`` for ``_length_refusal_category``, so a refusal
-        kept because the counted prompt alone fills the window is recorded as the prompt's overflow.
+        has no budget, when the window minus the prompt minus the margin leaves no output token, or when the lowered
+        budget would not be lower. Calls admitted by an external capture worker are left alone: the worker has settled
+        the refused call, so a second send under the same call id is not this server's to make. Through a Dynamo
+        frontend, which has no ``/tokenize``, a refusal that states no prompt length is left alone too.
+
+        A refusal whose stated prompt length, or vLLM's lower bound on it, already leaves no output token past the
+        margin is not counted with ``/tokenize``. A ``/tokenize`` count is left on ``error``, and so is a mark when the
+        prompt leaves no output token past the margin, for ``_length_refusal_category`` and the propagated code: such
+        a refusal is recorded, and propagated, as the prompt's overflow, since only a shorter prompt would let the
+        refit fit the call.
         """
         if not (
             self.config.refit_output_budget_to_window or self.config.refit_output_budget_to_prompt
@@ -1163,11 +1189,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         window = _CONTEXT_WINDOW_SIZE.search(message)
         if type(budget) is not int or window is None:
             return False
+        window_tokens = int(window.group(1))
         if not (
             self.config.refit_output_budget_to_window
-            if budget >= int(window.group(1))
+            if budget >= window_tokens
             else self.config.refit_output_budget_to_prompt
         ):
+            return False
+        known_prompt_tokens = _prompt_tokens_floor(message)
+        if known_prompt_tokens is not None and window_tokens - known_prompt_tokens - _REFIT_MARGIN_TOKENS < 1:
+            # The refusal already shows a prompt too long for any refit; a /tokenize count would not change that.
+            setattr(error, _PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE, True)
             return False
         prompt_tokens = _stated_prompt_tokens(message)
         if prompt_tokens is None:
@@ -1179,8 +1211,11 @@ class VLLMModel(SimpleResponsesAPIModel):
             if prompt_tokens is None:
                 return False
             setattr(error, _MEASURED_PROMPT_TOKENS_ATTRIBUTE, prompt_tokens)
-        applied = int(window.group(1)) - prompt_tokens - _REFIT_MARGIN_TOKENS
-        if applied < 1 or applied >= budget:
+        applied = window_tokens - prompt_tokens - _REFIT_MARGIN_TOKENS
+        if applied < 1:
+            setattr(error, _PROMPT_LEAVES_NO_REFIT_ROOM_ATTRIBUTE, True)
+            return False
+        if applied >= budget:
             return False
         outbound[key] = applied
         execution.update(
@@ -1188,7 +1223,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             applied_max_tokens=applied,
             output_budget_refit={
                 "requested_max_tokens": budget,
-                "window": int(window.group(1)),
+                "window": window_tokens,
                 "applied_max_tokens": applied,
             },
         )

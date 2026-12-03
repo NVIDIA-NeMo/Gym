@@ -10797,22 +10797,90 @@ async def test_a_budget_equal_to_the_window_is_refitted_by_default_from_a_tokeni
     assert "error_category" not in execution
 
 
+# How vLLM refuses a budget over its window with the window named only as ``max_model_len``: the message states no
+# prompt length and names no context window in words.
+_REFIT_NO_PROMPT_COUNT_MAX_TOTAL_TOKENS = (
+    "max_tokens=131072 cannot be greater than max_model_len=max_total_tokens=8192. Please request fewer output tokens. "
+    "(parameter=max_tokens, value=131072)"
+)
+
+
 @mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
 @mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
-@mark.parametrize("counted", [_REFIT_WINDOW, 9000], ids=["prompt-equal-to-window", "prompt-over-window"])
-async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overflow(
-    monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, counted: int
+@mark.parametrize(
+    ("budget", "message"),
+    [(_REFIT_WINDOW, _REFIT_BUDGET_FILLS_WINDOW_V029), (131072, _REFIT_NO_PROMPT_COUNT_MAX_TOTAL_TOKENS)],
+    ids=["budget-equal-to-window", "budget-over-window-max-model-len"],
+)
+@mark.parametrize(
+    "counted",
+    [8180, _REFIT_WINDOW, 9000],
+    ids=["prompt-inside-the-refit-margin", "prompt-equal-to-window", "prompt-over-window"],
+)
+async def test_a_tokenize_count_that_leaves_no_output_token_records_the_prompts_overflow(
+    monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, budget: int, message: str, counted: int
 ) -> None:
-    """A budget equal to the window, refused with no prompt length, is counted with /tokenize. When the counted prompt
-    fills the window too, no budget would make it fit: the call is not resent, and the refusal is recorded, and
-    propagated, as the prompt's overflow, which is the cue for a harness to compact."""
+    """A budget that fills the window, refused with no prompt length, is counted with /tokenize. When the counted
+    prompt leaves the window no output token past the refit's 16-token margin, only a shorter prompt would let the
+    call fit: it is not resent, and the refusal is recorded, and propagated with the ``context_length_exceeded`` code,
+    as the prompt's overflow, which is the cue for a harness to compact. This holds when the refusal's message names
+    the window only as ``max_model_len``."""
     model = _refit_model(monkeypatch, use_completions_api)
     model.config.propagate_context_overflow_errors = propagate
-    refusal = _engine_bad_request_error(_REFIT_BUDGET_FILLS_WINDOW_V029)
+    refusal = _engine_bad_request_error(message)
     client = _refit_engine(refusal, _refit_served(use_completions_api))
     client.create_tokenize = AsyncMock(
         return_value={"count": counted, "max_model_len": _REFIT_WINDOW, "tokens": list(range(counted))}
     )
+    model._clients = [client]
+    request = _refit_request()
+
+    if propagate:
+        with raises(ClientResponseError) as raised:
+            await model.chat_completions(request, _refit_body({"max_tokens": budget}))
+        assert raised.value is refusal
+        assert getattr(refusal, PROPAGATED_REFUSAL_CODE_ATTRIBUTE) == "context_length_exceeded"
+    else:
+        result = await model.chat_completions(request, _refit_body({"max_tokens": budget}))
+        assert result.choices[0].finish_reason == "length"
+
+    assert [call["max_tokens"] for call in _generation_calls(client, use_completions_api)] == [budget]
+    client.create_tokenize.assert_awaited_once()
+    execution = request.state.nemo_gym_model_execution
+    assert execution["error_category"] == "context_length_exceeded"
+    assert "output_budget_refit" not in execution
+
+
+# vLLM 0.29 refusing a budget equal to the window for a prompt that leaves no output token past the refit's margin.
+_REFIT_STATED_PROMPT_INSIDE_MARGIN = (
+    "This model's maximum context length is 8192 tokens. However, you requested 8192 output tokens and your prompt "
+    "contains 8180 input tokens, for a total of 16372 tokens. Please reduce the length of the input prompt or the "
+    "number of requested output tokens."
+)
+
+
+@mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+@mark.parametrize(
+    "message",
+    [
+        "This model's maximum context length is 8192 tokens. However, you requested 8192 output tokens and your "
+        "prompt contains at least 8193 input tokens, for a total of at least 16385 tokens. Please reduce the length "
+        "of the input prompt or the number of requested output tokens.",
+        _REFIT_STATED_PROMPT_INSIDE_MARGIN,
+    ],
+    ids=["vllm-lower-bound-over-window", "stated-prompt-inside-the-refit-margin"],
+)
+async def test_a_refusal_that_shows_the_prompt_leaves_no_output_token_is_not_counted(
+    monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, message: str
+) -> None:
+    """A refusal of a budget equal to the window that already shows the prompt leaving no output token past the refit's
+    margin, by its stated length or vLLM's lower bound on it, is not counted with /tokenize, since no count would let
+    a refit fit the call. It is recorded, and propagated, as the prompt's overflow."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    model.config.propagate_context_overflow_errors = propagate
+    refusal = _engine_bad_request_error(message)
+    client = _refit_engine(refusal, _refit_served(use_completions_api))
     model._clients = [client]
     request = _refit_request()
 
@@ -10826,7 +10894,7 @@ async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overfl
         assert result.choices[0].finish_reason == "length"
 
     assert [call["max_tokens"] for call in _generation_calls(client, use_completions_api)] == [_REFIT_WINDOW]
-    client.create_tokenize.assert_awaited_once()
+    client.create_tokenize.assert_not_awaited()
     execution = request.state.nemo_gym_model_execution
     assert execution["error_category"] == "context_length_exceeded"
     assert "output_budget_refit" not in execution
@@ -10844,6 +10912,7 @@ async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overfl
         (131072, _REFIT_STATED_PROMPT_SGLANG, "invalid_output_token_parameter"),
         (131072, _REFIT_STATED_PROMPT_DYNAMO, "invalid_output_token_parameter"),
         (131072, _REFIT_SGLANG_INPUT_CAP, "context_length_exceeded"),
+        (_REFIT_WINDOW, _REFIT_STATED_PROMPT_INSIDE_MARGIN, "invalid_output_token_parameter"),
     ],
     ids=[
         "budget-over-window",
@@ -10854,6 +10923,7 @@ async def test_a_tokenize_count_that_fills_the_window_records_the_prompts_overfl
         "sglang-budget-over-window",
         "dynamo-frontend-budget-over-window",
         "sglang-input-cap",
+        "prompt-inside-the-refit-margin",
     ],
 )
 async def test_a_propagated_length_refusal_carries_the_code_of_its_recorded_category(
@@ -10861,7 +10931,8 @@ async def test_a_propagated_length_refusal_carries_the_code_of_its_recorded_cate
 ) -> None:
     """With window refitting off, the harness and the trial read a propagated length refusal alike. A budget that
     alone fills the window is recorded ``invalid_output_token_parameter`` and reaches the harness with no code, since
-    compacting its history would not help; an overflow of the prompt is ``context_length_exceeded`` in both."""
+    compacting its history would not help, even when the prompt would leave no room for a refit's margin; an overflow
+    of the prompt is ``context_length_exceeded`` in both."""
     model = _refit_model(monkeypatch, use_completions_api)
     model.config.propagate_context_overflow_errors = True
     model.config.refit_output_budget_to_window = False
