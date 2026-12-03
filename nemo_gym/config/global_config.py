@@ -1750,7 +1750,8 @@ For example, on the command line:
                 # Iterate without resolving so a missing ('???') element doesn't raise mid-swap (it's
                 # a scalar, so it's skipped here and reported later by raise_on_missing_values).
                 for i in range(len(v)):
-                    if isinstance(v, ListConfig) and OmegaConf.is_missing(v, i):
+                    # An interpolated item is not resolved here: it may need a value the planning process lacks.
+                    if isinstance(v, ListConfig) and (OmegaConf.is_missing(v, i) or OmegaConf.is_interpolation(v, i)):
                         continue
                     inner_v = v[i]
                     if isinstance(inner_v, (DictConfig, dict)):
