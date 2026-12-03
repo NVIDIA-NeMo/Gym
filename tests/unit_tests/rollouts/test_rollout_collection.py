@@ -868,6 +868,8 @@ class TestRolloutCollection:
             result["response"] = {"output": []}
 
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "enrich_run_result", rewrite_response)
+        metric_exporter = MagicMock()
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "export_metrics", metric_exporter)
         assessor_factory = MagicMock(wraps=nemo_gym.rollouts.rollout_collection.LoopingAssessor)
         monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "LoopingAssessor", assessor_factory)
         await RolloutCollectionHelper().run_from_config(config)
@@ -880,6 +882,10 @@ class TestRolloutCollection:
         assert len(saved) == 8
         assert all(row["is_looping"] is True for row in saved)
         assert all(row["reward"] == 1.0 and row["response"] == {"output": []} for row in saved)
+        stats = orjson.loads((tmp_path / "output_looping_assessment.json").read_bytes())
+        assert stats["looping/attempted_total"] == stats["looping/assessment_labeled_total"] == 8
+        assert stats["looping/timeout_budget_exceeded"] == 0
+        metric_exporter.assert_any_call(stats)
 
         def identity(row: dict) -> tuple[str, int, int, int]:
             extra_body = json.loads(row["responses_create_params"]["metadata"]["extra_body"])

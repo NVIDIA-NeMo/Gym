@@ -138,7 +138,7 @@ from nemo_gym.rollouts.batch_status import (
     disable_run_status,
 )
 from nemo_gym.rollouts.health.types import RunHealthConfig
-from nemo_gym.rollouts.looping import LoopingAssessor
+from nemo_gym.rollouts.looping import LoopingAssessmentConfig, LoopingAssessor
 from nemo_gym.rollouts.model_calls import (
     CaptureSnapshot,
     await_model_call_capture_quiescence,
@@ -1756,16 +1756,13 @@ def _normalize_health_check_ignored_checks(value) -> List[str]:
 
 
 class SharedRolloutCollectionConfig(
-    RemovedRolloutOptionsMixin, UploadRolloutsConfigMixin, RunHealthConfig, BaseNeMoGymCLIConfig
+    RemovedRolloutOptionsMixin,
+    UploadRolloutsConfigMixin,
+    RunHealthConfig,
+    LoopingAssessmentConfig,
+    BaseNeMoGymCLIConfig,
 ):
     output_jsonl_fpath: str = Field(description="The output data jsonl file path.")
-    assess_looping: bool = Field(
-        default=False,
-        description="Check returned assistant and reasoning text for severe repetition; disabled by default.",
-    )
-    looping_workers: int = Field(
-        default=1, ge=1, description="CPU processes for looping assessment in this collection."
-    )
     batch_manifest_fpath: Optional[str] = Field(
         default=None,
         description=(
@@ -2711,7 +2708,8 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
         ge=0,
         description=(
             "Print the run timing summary every this many seconds while rollouts are collected. "
-            "Requires dispatch_start_report_within_s; 0 or null disables the periodic print."
+            "Run timing requires dispatch_start_report_within_s. Looping assessment uses the same interval "
+            "when enabled. 0 or null disables periodic summaries."
         ),
     )
     timed_out_max_fraction: float = Field(
@@ -3473,6 +3471,12 @@ AGENT_COMPLETE_SCHEMA_VERSION = "1"
 # An early /aggregate_metrics call, or the optional one of an incomplete run, past this is recorded as an aggregation
 # error: the run waits for it.
 AGENT_COMPLETE_AGGREGATION_TIMEOUT_S = 1800.0
+
+
+async def _report_looping_progress(assessor: LoopingAssessor, interval_s: float) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        print(assessor.stats.summary(), flush=True)
 
 
 async def _cancel_and_join(tasks: List[asyncio.Task]) -> None:
@@ -4968,6 +4972,11 @@ executions → not run again (left to recovery)
             looping_assessor = LoopingAssessor(max_workers=config.looping_workers) if config.assess_looping else None
             if looping_assessor is not None:
                 output_files.callback(looping_assessor.close)
+                if config.timing_summary_interval_s:
+                    heartbeat = asyncio.create_task(
+                        _report_looping_progress(looping_assessor, config.timing_summary_interval_s)
+                    )
+                    output_files.push_async_callback(_cancel_and_join, [heartbeat])
             output_files.push_async_callback(_cancel_and_join, agent_complete_tasks)
 
             def write_final_status() -> None:
@@ -5357,6 +5366,19 @@ executions → not run again (left to recovery)
                 await asyncio.gather(*agent_complete_tasks)
 
             collection_succeeded = True
+
+        if looping_assessor is not None:
+            print(looping_assessor.stats.summary(), flush=True)
+            assessment_metrics = looping_assessor.stats.metrics()
+            assessment_path = output_fpath.with_name(f"{output_fpath.stem}_looping_assessment.json")
+            try:
+                _atomic_write_json(assessment_path, assessment_metrics)
+            except OSError:
+                logger.exception("Could not write looping assessment summary %s.", assessment_path)
+            try:
+                export_metrics(assessment_metrics)
+            except Exception:
+                logger.exception("Could not export looping assessment metrics.")
 
         # The collection API already retains returned results. Reuse those
         # objects instead of rereading another copy of every saved trajectory.

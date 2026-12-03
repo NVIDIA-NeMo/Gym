@@ -9,13 +9,15 @@ from random import Random
 from unittest.mock import Mock
 
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.eval.comparison.loading import LoadedRun
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.metrics.looping import LoopingLimits, assess_text, collect_response_text
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
-from nemo_gym.rollouts.looping import LoopingAssessor
-from nemo_gym.rollouts.rollout_collection import _counted_failure_row
+from nemo_gym.orchestration.api import BenchmarkRunConfig
+from nemo_gym.rollouts.looping import LoopingAssessmentStats, LoopingAssessor
+from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, _counted_failure_row
 
 
 @pytest.mark.parametrize("period", [1, 73, 4096])
@@ -62,6 +64,7 @@ async def test_spawned_assessment_recovers_after_worker_crash():
         assert (await assessor.assess({"output": []})) is False
         assert assessor._pool is not broken_pool
         assert (await assessor.assess({})) is None
+        assert assessor.stats.outcomes == {"labeled": 2, "worker_error": 1, "input_unavailable": 1}
     finally:
         if assessor._pool is not None:
             processes.update((assessor._pool._processes or {}).values())
@@ -91,7 +94,7 @@ async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monk
     monkeypatch.setattr(module.logger, "warning", Mock())
     exception_handler = Mock()
     monkeypatch.setattr(asyncio.get_running_loop(), "call_exception_handler", exception_handler)
-    assessor = LoopingAssessor(timeout_s=30 if cancel else 0)
+    assessor = LoopingAssessor(max_workers=1, timeout_s=30 if cancel else 0)
     task = asyncio.create_task(assessor.assess({"output": []}))
     await asyncio.sleep(0)
     if cancel:
@@ -117,6 +120,72 @@ async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monk
     gc.collect()
     await asyncio.sleep(0)
     exception_handler.assert_not_called()
+
+
+def test_collection_preflight_checks_worker_defaults_and_capacity(tmp_path):
+    config = {
+        "input_jsonl_fpath": str(tmp_path / "inputs.jsonl"),
+        "output_jsonl_fpath": str(tmp_path / "rollouts.jsonl"),
+        "looping_capacity": {
+            "inflight_prompt_groups": 1024,
+            "replicas": 16,
+            "generations_per_prompt": 16,
+            "assessment_cpus": 4,
+        },
+    }
+    assert not RolloutCollectionConfig(**config, looping_workers=1).assess_looping
+    assert RolloutCollectionConfig(**config, assess_looping=True).looping_workers == 4
+    with pytest.raises(ValidationError, match="at least 4 looping workers per replica or at least 32 replicas"):
+        RolloutCollectionConfig(**config, assess_looping=True, looping_workers=2)
+    with pytest.raises(ValidationError, match="exceeds the assessment CPU budget of 4"):
+        RolloutCollectionConfig(**config, assess_looping=True, looping_workers=5)
+
+    config["looping_capacity"]["inflight_prompt_groups"] = 1025
+    with pytest.raises(ValidationError, match="1040 nominal in-flight responses"):
+        RolloutCollectionConfig(**config, assess_looping=True)
+    with pytest.raises(ValidationError, match="1040 nominal in-flight responses"):
+        BenchmarkRunConfig(run={"assess_looping": True, "looping_capacity": config["looping_capacity"]})
+
+
+async def test_classifies_timeouts_before_and_after_acquiring_a_slot(monkeypatch):
+    pending = Future()
+    pool = Mock()
+    pool.submit.return_value = pending
+    monkeypatch.setattr("nemo_gym.rollouts.looping.ProcessPoolExecutor", Mock(return_value=pool))
+    assessor = LoopingAssessor(max_workers=1, timeout_s=0)
+    try:
+        assert await assessor.assess({"output": []}) is None
+        assert await assessor.assess({"output": []}) is None
+        assert await assessor.assess(None) is None
+        pool.submit.assert_called_once()
+        metrics = assessor.stats.metrics()
+        assert metrics["looping/attempted_total"] == 2
+        assert metrics["looping/execution_timeout_total"] == 1
+        assert metrics["looping/queue_timeout_total"] == 1
+        assert metrics["looping/timeout_rate"] == 1
+        assert metrics["looping/timeout_budget_exceeded"] == 1
+    finally:
+        pending.set_result(False)
+        assessor.close()
+        await asyncio.sleep(0)
+
+
+def test_timeout_budget_uses_merged_attempts_and_keeps_missing_labels_separate():
+    stats = LoopingAssessmentStats()
+    for _ in range(98):
+        stats.record("labeled", queue_wait_ms=8)
+    stats.record("search_budget", queue_wait_ms=5)
+    stats.record("queue_timeout", queue_wait_ms=30_000)
+    assert stats.metrics()["looping/timeout_budget_exceeded"] == 0
+    assert stats.metrics()["looping/assessment_coverage"] == 0.98
+    other = LoopingAssessmentStats()
+    other.record("execution_timeout", queue_wait_ms=5)
+    stats.merge(other)
+    metrics = stats.metrics()
+    assert metrics["looping/timeout_rate"] == pytest.approx(2 / 101)
+    assert metrics["looping/timeout_budget_exceeded"] == 1
+    assert metrics["looping/p95_queue_wait_ms"] == 10
+    assert "degraded" in stats.summary()
 
 
 def test_metrics_include_masked_outputs_and_exclude_imputed_zeros():

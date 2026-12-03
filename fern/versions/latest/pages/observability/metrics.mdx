@@ -114,11 +114,15 @@ looping_workers: 4
 
 Enable this option in the collection config, or pass `++assess_looping=true` on the command line, to check assistant and reasoning text for severe repetition. It is off by default.
 
-`looping_workers` sets the number of CPU processes used for these checks and defaults to one. Finished rollouts share this persistent pool; several checks can run concurrently while HTTP generation slots remain available. Size the pool within the collection process's CPU budget. The 30-second assessment deadline includes waiting for a worker; excessive queueing reduces coverage.
+`looping_workers` sets the number of CPU processes used for these checks and defaults to four. Finished rollouts share a persistent pool, and checks run concurrently with HTTP requests. The 30-second assessment deadline includes waiting for a worker.
+
+For a deployment that routes prompt groups across replicas, supply `looping_capacity` with `inflight_prompt_groups`, `replicas`, and `generations_per_prompt` for the shard. The preflight limit is 256 nominal in-flight responses per worker, rounded up to a whole prompt group per replica. You can also supply `assessment_cpus` to validate the worker count against the CPU budget.
 
 Each saved row gets `is_looping`: `true` means severe repetition was detected, `false` means the checks finished without detecting it, and `null` means unreadable text, a resource limit, or an assessment failure prevented a result. Verifier scores are unchanged.
 
-`looping/rate` is the fraction of checked outputs with severe repetition. `looping/coverage` is the fraction of completed outputs that were checked. The counts are saved as `looping/flagged_total`, `looping/assessed_total`, and `looping/completed_total`. A completed output with `null` or no saved assessment is unchecked. Completed outputs excluded from quality scores by a mask still count; failed attempts and missing outputs assigned a zero score do not.
+`looping/rate` is the fraction of checked outputs with severe repetition. `looping/coverage` is the fraction of completed outputs that were checked. The counts are saved as `looping/flagged_total`, `looping/assessed_total`, and `looping/completed_total`. A completed output with `null` or no saved assessment is unchecked. Completed outputs excluded from quality scores by a mask still count. Failed attempts and missing outputs assigned a zero score are excluded.
+
+Collection saves operational metrics from the current invocation in `<output_stem>_looping_assessment.json` and sends them to configured exporters. The summary includes assessment attempts, queue and execution timeouts, unavailable input, exhausted search budgets, worker errors, and an upper bound on p95 queue wait. A timeout rate above 1% marks the assessment as degraded. Collection still saves rollout results and computes scores.
 
 Combined reports add the counts before computing these fractions. Rate is omitted when no outputs were checked; coverage is omitted when none completed.
 
