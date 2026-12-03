@@ -55,7 +55,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, field_validator
 
 from nemo_gym._moved_paths import moved_names_getattr
 
@@ -78,15 +78,11 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 # What a benchmark's directory (`<run dir>/<benchmark>/`) holds, by name. The executors create it, the job script
 # writes into it and the exports read from it, so the names live in one place.
 LOGS_DIRNAME = "logs"
-ARTIFACTS_DIRNAME = "artifacts"
-EXPORTS_DIRNAME = "exports"
 ROLLOUTS_FILENAME = "rollouts.jsonl"
 # The exit code of `gym eval run`, which is also the job's.
 EVAL_EXIT_FILENAME = "eval.exit"
 # Created by the export tail when the evaluation succeeded; one file per attempt, so `.<Slurm job id>` follows.
 EVAL_SUCCEEDED_FILENAME = "eval.succeeded"
-# `<exports dir>/<exporter><suffix>`: the outcome of one export.
-EXPORT_RESULT_SUFFIX = ".result.json"
 
 
 # State files a job writes into its job directory. An executor returns the ones it can read in
@@ -213,6 +209,7 @@ class SubmissionRecord(BaseModel):
     # is the executor's business; a reader keys off `executor` before reading it.
     executor_metadata: dict[str, str] = {}
     environment: SubmissionEnvironment | None = Field(default=None, exclude_if=lambda value: value is None)
+    provenance: dict[str, JsonValue] = Field(default_factory=dict)
     schema_version: int = SCHEMA_VERSION
 
     @property

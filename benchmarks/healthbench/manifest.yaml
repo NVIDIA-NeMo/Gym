@@ -7,10 +7,30 @@ kind: benchmark
 integration_profile: custom-gym-verifier
 domain: knowledge
 description: healthbench clinical conversations scored by a rubric LLM judge.
-modality: text
+modality:
+- text
 licensing: MIT
 authors:
 - cparisien
+maintainers:
+- jin-nvidia
+capabilities:
+- knowledge
+- knowledge/expert_knowledge
+- safety
+- safety/high_risk_domain_safety
+- knowledge/knowledge_uncertainty
+- human_ai_interaction
+- human_ai_interaction/clarification_and_assumption_management
+- human_ai_interaction/empathic_and_supportive_dialogue
+- writing_and_editing
+- writing_and_editing/general_qa
+domains:
+- medicine
+primary_metric: overall_score
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0
@@ -25,7 +45,7 @@ prompt_source: prepared
 state: none
 adopted_from:
   source: https://huggingface.co/datasets/openai/healthbench
-  ref: 40ee1968852fc57f625934251ac22be47077a8fb
+  ref: 40ee1968852fc57f625934251ac22be47077a8fb  # pragma: allowlist secret
   reconciled: '2026-10-14'
 datasets:
 - name: healthbench

@@ -224,9 +224,33 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   started, is in neither and is not counted. Context compaction is missing, since Claude Code leaves
   it out of its transcripts (each compaction is one call over the whole context, about 0.5% of a
   long run's input).
+- With model-call capture, a sandbox activation and the agent's own `/run` take their usage from the
+  captured calls that their observations name. These are the calls of the assistant records and the
+  summary calls of the compactions: the call whose answer is the persisted summary, and the requests
+  for a summary whose answers Claude Code did not use. A run cut off at the timeout then counts its
+  compactions too. The usage stays Claude Code's own count, and the observations hold the gap
+  `model_usage_reconciliation_unavailable`, in five cases. A completed compaction has no captured
+  summary call. A call that an invocation names is not captured exactly once. The capture holds a
+  request for a summary that used tokens, that no invocation names and that states the session of
+  one of the activation's invocations, or no session. The invocations name no call. A named call
+  lacks a token count. A request for a summary used tokens where it was answered. A request that was
+  not answered is taken to have used tokens too where the model server began an answer with a
+  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
+  without its last event, raised or was cancelled. A refused request does not leave the usage
+  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
+  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  one whose answer Claude Code did not use only where the run has one invocation, that invocation
+  has a compaction, and the request states the invocation's session in `metadata.user_id`. The
+  requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
+  not answered and that used tokens. It arises with a request that states such a session in a run
+  with several invocations, such as a run with a subagent, and in a run that states no compaction.
+  It also arises with a request that states no session, which can be a request of this activation or
+  of another one, because the capture of a rollout holds the calls of every activation. A request
+  that states the session of another activation does not leave the usage unreconciled.
 - Through a Gym model server, the Anthropic Messages responses carry the cache reads in
   `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
-- Usage is Claude Code's own count. Against vLLM it counts a call's prompt twice when the call's
+- Without model-call capture, and in a run whose usage stays unreconciled, usage is Claude Code's
+  own count. Against vLLM it counts a call's prompt twice when the call's
   final usage reports no uncached input: Claude Code then keeps the prompt total it was sent when
   the call started and adds the cache reads and writes to it. With DeepSeek V4.1 Flash that is
   about 1 call in 135, or 0.7% extra input.
@@ -371,3 +395,29 @@ include `bash`.
 HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: their judges serve no tools, so their
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
+
+### Task-container settings
+
+These settings are off by default. They run Claude Code the way a harness started in the task
+container runs it, for benchmarks that grade such a harness.
+
+- `instruction_on_stdin` (sandbox sessions): pass the instruction on the CLI's stdin, as Harbor 0.24's
+  claude-code agent pipes it, instead of as an argument. It then never appears on a command line that an
+  agent's `pkill -f <word from its task>` could match.
+- `reasoning_effort`: passed to `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), as Harbor passes
+  its reasoning effort.
+- `max_output_tokens`: the per-call output cap, as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (null keeps the CLI's
+  default).
+- `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:
+  "1000000"}`. The variables the agent sets itself (endpoint, credentials, model, `CLAUDE_CONFIG_DIR`, the
+  output cap) are rejected.
+- `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
+  `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
+- `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
+  system-dependency step for its claude-code agent: curl, bash, nodejs, npm and procps, each installed with
+  the first package manager found (apt-get, dnf, yum, apk) when its commands are missing. Agents under
+  Harbor therefore have `node`, `npm`, `ps` and `pkill` even where the task image lacks them. As in
+  Harbor, a failed install (a nonzero package-manager exit, or the step's time limit,
+  `system_dependencies_timeout_seconds`, default 1800) fails session setup, so the episode is retried rather
+  than graded without those tools. With no supported package manager, Harbor only warns, and so does this
+  step.

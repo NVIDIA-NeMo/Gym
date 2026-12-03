@@ -158,6 +158,25 @@ def test_strip_hosted_only_tool_fields_pops_strict() -> None:
     VLLMModel._strip_hosted_only_tool_fields({})
 
 
+def test_tokenize_chat_body_omits_null_message_fields() -> None:
+    """A tool-call-only assistant turn reaches /tokenize without `content`, not with `content: None`."""
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    body = VLLMModel._get_tokenize_chat_body(
+        {
+            "model": "m",
+            "temperature": 0.5,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            ],
+        }
+    )
+    assert body == {
+        "model": "m",
+        "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": [tool_call]}],
+    }
+
+
 def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: MonkeyPatch) -> None:
     server = TestApp()._setup_server(monkeypatch)
     body_dict = {
@@ -8413,7 +8432,9 @@ class TestPrefixSupply:
     """
 
     @staticmethod
-    def _server(monkeypatch: MonkeyPatch, *, enabled: bool) -> VLLMModel:
+    def _server(
+        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+    ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
             port=8081,
@@ -8423,8 +8444,10 @@ class TestPrefixSupply:
             entrypoint="",
             name="",
             return_token_id_information=enabled,
-            uses_reasoning_parser=False,
+            uses_reasoning_parser=match_chat_tool_reasoning,
+            match_chat_tool_reasoning=match_chat_tool_reasoning,
             supply_prefix_token_ids=enabled,
+            **config_overrides,
         )
         get_global_config_dict_mock = MagicMock(return_value={})
         monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", get_global_config_dict_mock)
@@ -8452,6 +8475,45 @@ class TestPrefixSupply:
                 return_token_id_information=False,
                 uses_reasoning_parser=False,
                 supply_prefix_token_ids=True,
+            )
+
+    @mark.parametrize(
+        ("enabled", "dialect", "extra_body", "expected"),
+        [
+            (False, "chat", None, False),
+            (True, "chat", None, True),
+            (True, "chat", "{}", True),
+            (True, "chat", '{"seed": 1}', True),
+            (True, "chat", '{"messages": []}', True),
+            (True, "responses", None, False),
+        ],
+    )
+    def test_reasoning_equivalence_capture_is_opt_in_for_chat(
+        self, monkeypatch, tmp_path, enabled, dialect, extra_body, expected
+    ) -> None:
+        server = self._server(monkeypatch, enabled=False, match_chat_tool_reasoning=enabled)
+        context = self._armed("reasoning", tmp_path)
+        if dialect == "chat":
+            body = NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[{"role": "user", "content": "Use a tool"}],
+                metadata={"extra_body": extra_body} if extra_body is not None else None,
+            )
+        else:
+            body = NeMoGymResponseCreateParamsNonStreaming(input="Use a tool")
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_chat_tool_reasoning is expected
+        finally:
+            reset_token_sink(token)
+
+    def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
+        with raises(ValueError, match="no messages override"):
+            self._server(
+                monkeypatch,
+                enabled=False,
+                match_chat_tool_reasoning=True,
+                sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
@@ -9219,6 +9281,24 @@ def test_a_backend_without_a_control_url_fails_its_cut_instead_of_guessing_a_roo
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+# Codex's tools for subagents, which a chat engine is offered as `collaboration__<name>`.
+COLLABORATION_TOOLS = {
+    "type": "namespace",
+    "name": "collaboration",
+    "description": "Tools for spawning and managing subagents.",
+    "tools": [
+        {
+            "type": "function",
+            "name": name,
+            "description": "Manage a subagent.",
+            "strict": False,
+            "parameters": {"type": "object", "properties": {}},
+        }
+        for name in ("spawn_agent", "wait_agent")
+    ],
+}
+
+
 class TestCodexRequests:
     """Options that let the chat-backed Responses path serve the Codex CLI's requests as sent."""
 
@@ -9789,6 +9869,120 @@ class TestCodexRequests:
         assert self._events(response.text)[-1]["type"] == "response.failed"
         client.create_chat_completion.assert_not_awaited()
 
+    SPAWN_CALL = {
+        "type": "function_call",
+        "call_id": "call_spawn",
+        "namespace": "collaboration",
+        "name": "spawn_agent",
+        "arguments": json.dumps({"task_name": "check", "message": "Check the result."}),
+    }
+    SPAWN_OUTPUT = {"type": "function_call_output", "call_id": "call_spawn", "output": '{"task_name":"/root/check"}'}
+    WAIT_CALL = {
+        "type": "function_call",
+        "call_id": "call_wait",
+        "namespace": "collaboration",
+        "name": "wait_agent",
+        "arguments": "{}",
+    }
+    WAIT_OUTPUT = {
+        "type": "function_call_output",
+        "call_id": "call_wait",
+        "output": '{"message":"Wait completed.","timed_out":false}',
+    }
+    # The reasoning item of a response whose tool call Codex discarded, as Codex sends it back.
+    WAIT_REASONING = {
+        "type": "reasoning",
+        "id": "rs_wait",
+        "summary": [{"type": "summary_text", "text": "I wait for the subagent."}],
+        "content": None,
+        "encrypted_content": None,
+    }
+    TASK_TEXT = "Message Type: NEW_TASK\nTask name: /root/check\nSender: /root\nPayload:\nCheck the result."
+    # The task as Codex sends it: the payload is the `message` argument of the spawn call.
+    TASK = {
+        "type": "agent_message",
+        "author": "/root",
+        "recipient": "/root/check",
+        "content": [
+            {"type": "input_text", "text": TASK_TEXT.removesuffix("Check the result.")},
+            {"type": "encrypted_content", "encrypted_content": "Check the result."},
+        ],
+    }
+    ANSWER_TEXT = "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nThe result holds."
+    ANSWER = {
+        "type": "agent_message",
+        "author": "/root/check",
+        "recipient": "/root",
+        "content": [{"type": "input_text", "text": ANSWER_TEXT}],
+    }
+
+    @staticmethod
+    def _developer(text: str) -> dict[str, Any]:
+        """Return a developer message that holds ``text`` in one ``input_text`` part."""
+        return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+
+    def _chat_messages(self, server: VLLMModel, client: MagicMock, input_items: list[dict[str, Any]]) -> list[dict]:
+        """Send a Codex request with the subagent tools and return the messages that reach the engine."""
+        client.create_chat_completion = AsyncMock(
+            return_value=self._completion({"role": "assistant", "content": "done"})
+        )
+        body = {**self._codex_body(input_items), "tools": [COLLABORATION_TOOLS]}
+        response = TestClient(server.setup_webserver()).post("/v1/responses", json=body)
+        assert response.status_code == 200
+        assert self._events(response.text)[-1]["type"] == "response.completed"
+        return client.create_chat_completion.await_args.kwargs["messages"]
+
+    @mark.parametrize(
+        ("settings", "role"),
+        [({}, "developer"), ({"replace_developer_role_with_system": True}, "system")],
+        ids=["default", "developer-as-system"],
+    )
+    def test_subagent_request_ends_with_its_task(self, settings: dict[str, bool], role: str) -> None:
+        """A spawned agent's first request holds its parent's conversation, which Codex passes on by default.
+
+        Codex's developer messages follow that conversation. They reach the engine with the developer role, or
+        as system messages when that role is replaced.
+        """
+        server, client = self._server(**self.CODEX_FIELDS, **settings)
+        inherited = [self.USER, self.SPAWN_CALL, {**self.SPAWN_OUTPUT, "output": "aborted"}]
+        developer_messages = [
+            self._developer("You are now a newly spawned child agent."),
+            self._developer("Report to /root."),
+        ]
+
+        messages = self._chat_messages(server, client, [*inherited, *developer_messages, self.TASK])
+
+        assert [message["role"] for message in messages] == ["system", "user", "assistant", "tool", role, role, "user"]
+        assert messages[2]["tool_calls"][0]["function"]["name"] == "collaboration__spawn_agent"
+        assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": self.TASK_TEXT}]}
+
+    def _messages_since_the_spawn(self, later_items: list[dict[str, Any]]) -> list[dict]:
+        """Return the messages that a parent's later request adds to those of its request after the spawn."""
+        server, client = self._server(**self.CODEX_FIELDS)
+        thread = [self.USER, self.SPAWN_CALL, self.SPAWN_OUTPUT]
+        before = self._chat_messages(server, client, thread)
+        after = self._chat_messages(server, client, [*thread, *later_items])
+        # The later items extend the thread: the earlier messages reach the engine unchanged.
+        assert after[: len(before)] == before
+        return after[len(before) :]
+
+    def test_parent_request_carries_the_answer_after_the_wait(self) -> None:
+        added = self._messages_since_the_spawn([self.WAIT_CALL, self.WAIT_OUTPUT, self.ANSWER])
+
+        assert [message["role"] for message in added] == ["assistant", "tool", "user"]
+        assert added[-1] == {"role": "user", "content": [{"type": "text", "text": self.ANSWER_TEXT}]}
+
+    def test_parent_request_carries_the_answer_after_a_discarded_response(self) -> None:
+        """Codex discards the tool call of a parent response that it reads while the answer arrives."""
+        added = self._messages_since_the_spawn([self.WAIT_REASONING, self.ANSWER])
+
+        # The reasoning that Codex keeps is an assistant turn of its own, without text and without a call.
+        reasoning = self.WAIT_REASONING["summary"][0]["text"]
+        assert added == [
+            {"role": "assistant", "content": "", "reasoning": reasoning, "reasoning_content": reasoning},
+            {"role": "user", "content": [{"type": "text", "text": self.ANSWER_TEXT}]},
+        ]
+
 
 def _custom_tool_config(**overrides: Any) -> VLLMModelConfig:
     return VLLMModelConfig(
@@ -9813,6 +10007,82 @@ def test_get_converter_forwards_the_custom_tool_strategy() -> None:
         server_client=MagicMock(spec=ServerClient),
     )
     assert model.get_converter().custom_tool_strategy == "function_bridge"
+
+
+def test_get_converter_forwards_the_tool_parameter_types() -> None:
+    types = {"write_stdin": {"session_id": "integer"}}
+    model = VLLMModel(
+        config=_custom_tool_config(tool_parameter_types=types),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    assert model.get_converter().tool_parameter_types == types
+    default = VLLMModel(config=_custom_tool_config(), server_client=MagicMock(spec=ServerClient))
+    assert default.get_converter().tool_parameter_types == {}
+
+
+def test_responses_returns_the_listed_parameters_of_an_undeclared_tool_typed(monkeypatch: MonkeyPatch) -> None:
+    # The request declares only `exec`, so the engine's tool parser has no schema for `write_stdin`
+    # and returns its parameters as strings. `/v1/responses` returns the listed ones as integers.
+    monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", MagicMock(return_value={}))
+    upstream_arguments = json.dumps({"session_id": "86902", "chars": "12\n", "yield_time_ms": "1000"})
+    chat_completion = NeMoGymChatCompletion(
+        id="chtcmpl-123",
+        object="chat.completion",
+        created=FIXED_TIME,
+        model="dummy_model",
+        choices=[
+            NeMoGymChoice(
+                index=0,
+                finish_reason="tool_calls",
+                message=NeMoGymChatCompletionMessage(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        NeMoGymChatCompletionMessageToolCall(
+                            id="call_1",
+                            function=NeMoGymFunction(name="write_stdin", arguments=upstream_arguments),
+                            type="function",
+                        )
+                    ],
+                ),
+            )
+        ],
+    )
+    monkeypatch.setattr(VLLMModel, "chat_completions", AsyncMock(return_value=chat_completion))
+    body = {
+        "input": "continue",
+        "tools": [
+            {
+                "type": "function",
+                "name": "exec",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+                "strict": False,
+            }
+        ],
+    }
+
+    def served_arguments(**overrides: Any) -> str:
+        model = VLLMModel(
+            config=_custom_tool_config(**overrides),
+            server_client=MagicMock(spec=ServerClient, global_config_dict={}),
+        )
+        response = TestClient(model.setup_webserver()).post("/v1/responses", json=body)
+        assert response.status_code == 200
+        calls = [item for item in response.json()["output"] if item["type"] == "function_call"]
+        assert [call["name"] for call in calls] == ["write_stdin"]
+        return calls[0]["arguments"]
+
+    typed = served_arguments(
+        tool_parameter_types={"write_stdin": {"session_id": "integer", "yield_time_ms": "integer"}}
+    )
+    assert json.loads(typed) == {"session_id": 86902, "chars": "12\n", "yield_time_ms": 1000}
+    # Without the setting the call is returned as the engine sent it.
+    assert served_arguments() == upstream_arguments
+
+
+def test_tool_parameter_types_are_refused_on_the_native_responses_route() -> None:
+    with raises(ValueError, match="tool_parameter_types is not supported with is_responses_native=true"):
+        _custom_tool_config(tool_parameter_types={"write_stdin": {"session_id": "integer"}}, is_responses_native=True)
 
 
 def test_function_bridge_is_rejected_with_the_native_responses_route() -> None:
@@ -10616,6 +10886,19 @@ async def test_a_context_refusal_after_the_reply_started_propagates() -> None:
 
     assert raised.value is error
     assert [message["status"] for message in sent] == [200]
+
+
+def test_transport_log_uses_capture_identity_over_trace_headers():
+    from starlette.requests import Request
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(b"x-nemo-gym-log-rollout-id", b"untrusted")],
+            "state": {"nemo_gym_model_call_identity": {"rollout_id": "0-0", "model_call_id": "unique-call"}},
+        }
+    )
+    assert _transport_log_context(request) == {"rollout_id": "0-0", "model_call_id": "unique-call"}
 
 
 def _capture_vllm_messages(tmp_path: Path, *, stream: bool, completions: bool, finish: str, stop: str | int | None):
