@@ -669,6 +669,7 @@ class TestEvalSubmitResolveOnly:
             "search.tool_access": {"cookies": {"sid": literal_key}},
             "judge.api_key": "${oc.env:GYM_TEST_JUDGE_KEY}",
             "judge.deferred_api_key": "\\${oc.env:JUDGE_API_KEY}",
+            "judge.decoded_api_key": "\\${oc.decode:synthetic-password}",
         }
         raw = {
             "services": {"svc": SERVICE},
@@ -701,17 +702,21 @@ class TestEvalSubmitResolveOnly:
         assert record["driver"]["env"] == {"JUDGE_API_KEY": "****", "DB_PASSWORD": "****"}
         assert record["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] == "****"
         assert record["driver"]["benchmarks"]["gsm8k"]["run"]["judge.deferred_api_key"] == "${oc.env:JUDGE_API_KEY}"
+        assert record["driver"]["benchmarks"]["gsm8k"]["run"]["judge.decoded_api_key"] == "****"
+        assert "synthetic-password" not in record_text
         assert written[RESOLVED_CONFIG_SECRETS_NAME][1] == {"private": True}
         private = yaml.safe_load(written[RESOLVED_CONFIG_SECRETS_NAME][0])
         assert {"path": ["driver", "benchmarks", "gsm8k", "run", "judge.api_key"], "value": "${DOLLARS}"} in private
-        assert len(private) == 5
+        decoded = {"path": ["driver", "benchmarks", "gsm8k", "run", "judge.decoded_api_key"]}
+        assert {**decoded, "value": "${oc.decode:synthetic-password}"} in private
+        assert len(private) == 6
 
         capsys.readouterr()
         _eval_submit(_args(config_path, resolve_only=True), overrides=[])
         assert capsys.readouterr().out == record_text + "\n"
         _eval_submit(_args(config_path, resolve_only=True, json_output=True), overrides=[])
         json_out = capsys.readouterr().out
-        assert literal_key not in json_out and "DOLLARS" not in json_out
+        assert literal_key not in json_out and "DOLLARS" not in json_out and "synthetic-password" not in json_out
         assert json.loads(json_out)["driver"]["env"] == {"JUDGE_API_KEY": "****", "DB_PASSWORD": "****"}
 
     def test_overrides_are_applied_before_printing(self, tmp_path, monkeypatch, capsys):

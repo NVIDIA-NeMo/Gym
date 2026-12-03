@@ -81,9 +81,10 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 RESOLVED_CONFIG_SECRETS_NAME = "resolved-config.secrets.yaml"
 # In an `env` mapping the prefix names a value's source: `host:`/`runtime:` are references, `lit:` a literal.
 _REFERENCE_PREFIXES = ("host:", "runtime:")
-# Elsewhere a deferred reference: a value the submit config wrote as one escaped `\${...}` without a default, which
-# the job resolves. Resolved, it reads `${...}`, as a host value resolved at submit may too, so only its source tells.
-_REFERENCE = r"\$\{[^${}\\,]+\}"
+# Elsewhere a deferred reference: a value the submit config wrote as one escaped `\${oc.env:NAME}`, which the job
+# resolves. It names a variable and holds nothing; another resolver's arguments or a default can hold the secret itself.
+# Resolved, it reads `${oc.env:NAME}`, as a host value resolved at submit may too, so only its source tells.
+_REFERENCE = r"\$\{oc\.env:[A-Za-z_][A-Za-z0-9_]*\}"
 _DEFERRED_REFERENCE = re.compile(_REFERENCE)
 _ESCAPED_REFERENCE = re.compile(r"\\" + _REFERENCE)
 
@@ -147,7 +148,8 @@ def _is_literal_credential(path: list[object], value: object, deferred: frozense
 
 
 def deferred_references_in_submit_config(raw: object) -> frozenset[tuple[object, ...]]:
-    """The credential paths of an unresolved submit config that hold a deferred reference (an escaped `\${...}`)."""
+    """The credential paths of an unresolved submit config that hold a deferred reference: an escaped
+    `\\${oc.env:NAME}`."""
     return frozenset(
         tuple(path)
         for path, value in _credential_leaves(raw)

@@ -710,6 +710,7 @@ def test_a_reference_stays_readable_only_where_its_source_says_so():
                         "judge.api_key": "${oc.env:JUDGE_API_KEY}",
                         "judge.other_api_key": "${judge.api_key}",
                         "judge.host_resolved_api_key": "${DOLLARS}",
+                        "judge.decoded_api_key": "${oc.decode:synthetic-password}",
                         "judge.default_api_key": "${oc.env:JUDGE_API_KEY,sk-default}",
                         "judge.header_api_key": "Bearer ${oc.env:JUDGE_API_KEY}",
                         "judge.prefixed_api_key": "host:not-a-reference-here",
@@ -718,9 +719,16 @@ def test_a_reference_stays_readable_only_where_its_source_says_so():
             },
         },
     }
+    # Marked as the CLI marks escaped values; only `${oc.env:NAME}` names a source without holding anything.
     deferred = frozenset(
         (*run, key)
-        for key in ("judge.api_key", "judge.other_api_key", "judge.default_api_key", "judge.header_api_key")
+        for key in (
+            "judge.api_key",
+            "judge.other_api_key",
+            "judge.decoded_api_key",
+            "judge.default_api_key",
+            "judge.header_api_key",
+        )
     )
 
     masked, secrets = mask_record_credentials(record, deferred)
@@ -729,13 +737,14 @@ def test_a_reference_stays_readable_only_where_its_source_says_so():
     assert masked["driver"]["env"] == {"DB_PASSWORD": "****", "JUDGE_API_KEY": "host:JUDGE_API_KEY"}
     assert masked["driver"]["benchmarks"]["b"]["run"] == {
         "judge.api_key": "${oc.env:JUDGE_API_KEY}",
-        "judge.other_api_key": "${judge.api_key}",
+        "judge.other_api_key": "****",
         "judge.host_resolved_api_key": "****",
+        "judge.decoded_api_key": "****",
         "judge.default_api_key": "****",
         "judge.header_api_key": "****",
         "judge.prefixed_api_key": "****",
     }
-    assert deferred_references_in_record(masked) == {(*run, "judge.api_key"), (*run, "judge.other_api_key")}
+    assert deferred_references_in_record(masked) == {(*run, "judge.api_key")}
     assert mask_record_credentials(record)[0]["driver"]["benchmarks"]["b"]["run"]["judge.api_key"] == "****"
     assert restore_record_credentials(masked, secrets) == []
     assert masked == record
@@ -752,6 +761,8 @@ def test_a_deferred_reference_is_one_the_submit_config_escaped():
                         "judge.host_api_key": "${oc.env:JUDGE_API_KEY}",
                         "judge.default_api_key": "\\${oc.env:JUDGE_API_KEY,sk-default}",
                         "judge.url": "\\${oc.env:JUDGE_URL}",
+                        "judge.decoded_api_key": "\\${oc.decode:synthetic-password}",
+                        "judge.node_api_key": "\\${judge.api_key}",
                     }
                 }
             },
