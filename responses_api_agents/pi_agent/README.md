@@ -283,6 +283,10 @@ detail, not a separate endpoint or a setup step users must run.
   `model_only`, or `model_and_tools`; OpenSandbox only
 - `sandbox_bash_timeout_seconds`: maximum runtime of each sandbox bash tool call (default 900);
   shorter tool-requested deadlines are preserved
+- `max_turns`: in sandbox sessions, the most model calls a run makes, compaction calls and retries included
+  (default none). Before the next call `max-turns.mjs` ends the run instead, aborting that request before Pi
+  sends it; the response is `incomplete`, with the turns made and `metadata.stop_reason: max_turns`, as
+  Stirrup's runs stop at `agent_max_turns`. A run without an agent session refuses it (422)
 - `sandbox_mcp_timeout_seconds`: maximum time of each call to a granted MCP tool (default 300)
 - `finish_tool_names`: granted MCP tools whose successful call ends a sandbox session's run; only one required
   grant may offer each (default none; uses Pi's `terminate`, available from Pi 0.69.0)
