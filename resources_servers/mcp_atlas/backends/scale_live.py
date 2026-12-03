@@ -47,6 +47,7 @@ try:
         BackendTransportError,
         EnvironmentDestroyedError,
         MCPAtlasBackend,
+        ProgramDeadlineExceededError,
         ToolOutcome,
         ToolResult,
     )
@@ -60,6 +61,7 @@ except ImportError:
         BackendTransportError,
         EnvironmentDestroyedError,
         MCPAtlasBackend,
+        ProgramDeadlineExceededError,
         ToolOutcome,
         ToolResult,
     )
@@ -120,6 +122,8 @@ MODEL_RESULT_SERVERS = frozenset(
 # These tools run model-written programs or commands inside the sandbox, so they can end its own server. A
 # transport failure after one of them is scored (see EnvironmentDestroyedError) only when the provider still
 # runs commands in the sandbox and the server's port refuses connections; the call order alone is not evidence.
+# A call to one of them that gets no reply within its deadline is scored (see ProgramDeadlineExceededError) only
+# when the provider still runs commands in the sandbox and the server answers.
 PROCESS_SERVERS = frozenset({"cli-mcp-server", "desktop-commander", "mcp-code-executor", "mcp-server-code-runner"})
 PROBE_TIMEOUT_S = 30
 # Services a deployment's egress may be unable to reach. Such a reply is a tool result the model sees and the
@@ -251,7 +255,9 @@ class ScaleLiveBackend(MCPAtlasBackend):
             handle.process_tool_calls += 1
         try:
             status, payload = await call_sandbox_tool(handle, tool_name, arguments, timeout_s=timeout_s)
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError as exc:
+            if server in PROCESS_SERVERS and await self._answers_after_deadline(handle):
+                raise ProgramDeadlineExceededError(f"no reply within {timeout_s:g} s") from exc
             raise
         except (ClientError, OSError, SandboxError) as exc:
             if handle.destroyed or await self._destroyed_from_inside(handle):
@@ -272,16 +278,30 @@ class ScaleLiveBackend(MCPAtlasBackend):
         ask, a sandbox no program ran in has no model-caused explanation, and a server that still answers (a
         transient provider or transport error) was not destroyed.
         """
-        if not handle.process_tool_calls or handle.sandbox is None or handle.stopped:
+        if not handle.process_tool_calls or not await self._provider_runs_commands(handle):
+            return False
+        return await sandbox_server_answers(handle) is False
+
+    async def _answers_after_deadline(self, handle: AtlasSandbox) -> bool:
+        """Whether the environment is still working after a call ran past its deadline: the provider still runs
+        commands in the sandbox and its server answers ``/health``.
+
+        Then the sandbox, the provider and the server are not what held the reply back, and the call was to a
+        tool that runs a model-written program or command. Every other case stays an infrastructure failure: a
+        shared development environment has no provider to ask, and a probe that fails or cannot tell does not
+        show the environment was working.
+        """
+        return await self._provider_runs_commands(handle) and await sandbox_server_answers(handle) is True
+
+    async def _provider_runs_commands(self, handle: AtlasSandbox) -> bool:
+        if handle.sandbox is None or handle.stopped:
             return False
         try:
             result = await handle.sandbox.exec("true", timeout_s=PROBE_TIMEOUT_S)
         except Exception as exc:
-            logger.info("MCP-Atlas sandbox probe failed after a transport error; provider loss: %s", exc)
+            logger.info("MCP-Atlas sandbox probe failed; provider loss: %s", exc)
             return False
-        if result.error_type is not None or result.return_code != 0:
-            return False
-        return await sandbox_server_answers(handle) is False
+        return result.error_type is None and result.return_code == 0
 
     def classify_tool_error(
         self, handle: AtlasSandbox, task: BackendTask, tool_name: str, status: int, diagnostic: str

@@ -43,6 +43,13 @@ class EnvironmentDestroyedError(BackendTransportError):
     scores every tool failure; only a loss the provider itself reports stays an infrastructure failure."""
 
 
+class ProgramDeadlineExceededError(RuntimeError):
+    """A call to a tool that runs a model-written program or command got no reply within its deadline, while
+    the backend confirms the tools still answer. The program outran the deadline; the model sees the error and
+    the rollout is scored, as upstream's harness returns a timed-out call to the model as a tool error. A deadline the backend cannot
+    attribute this way stays ``asyncio.TimeoutError``, an infrastructure failure."""
+
+
 class ToolOutcome(StrEnum):
     """How the server treats a tool error the backend returned."""
 
@@ -128,8 +135,9 @@ class MCPAtlasBackend(ABC):
     async def call_tool(
         self, handle: BackendHandle, task: BackendTask, tool_name: str, arguments: dict[str, Any], *, timeout_s: float
     ) -> ToolResult:
-        """Call one task tool. Raises asyncio.TimeoutError past ``timeout_s`` and BackendTransportError when the
-        call did not reach the tools; a tool's own error comes back as a result with a non-200 status."""
+        """Call one task tool. Raises asyncio.TimeoutError past ``timeout_s``, or ProgramDeadlineExceededError
+        when the backend confirms a model-written program outran it, and BackendTransportError when the call
+        did not reach the tools; a tool's own error comes back as a result with a non-200 status."""
 
     @abstractmethod
     def classify_tool_error(

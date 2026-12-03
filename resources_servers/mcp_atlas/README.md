@@ -14,19 +14,21 @@ at revision `8c563b55`) with the servers of the upstream agent-environment image
   on sandbox-local loopback through the host's OpenSandbox exec connection, with no declared MCP port and
   caching off. This transport alone does not establish outbound network isolation. Except for configuration
   failures described below, a tool error reaches the model as the sandbox's error text and an empty result
-  as `success`. Bridge/provider transport timeouts are infrastructure failures.
+  as `success`. Bridge/provider transport timeouts are infrastructure failures, except a program that outruns
+  the deadline in a working sandbox (see [Who failed](#who-failed)).
 - **Limits.** 256 model turns (`max_steps`, the upstream harness default; reference runs of the credentialed
   benchmark used 100, so override `max_steps` to compare with them) and 100 tool calls; calls past the 100th
   return an error that asks for the final answer. The [pinned upstream evaluation driver](https://github.com/scaleapi/mcp-atlas/blob/5c11ac44e96d31b91b92a0affad5f2648255907a/run_eval.py#L344-L345)
   uses a default 1800 s per-task request deadline and records a timeout as an `ERROR` response. This
-  resources server sets no per-task wall-clock deadline. Its bridge timeout defaults to 1860 s, giving a
-  response the upstream task budget plus 60 s of transport headroom; this is not a tool execution limit.
-  The bridge timeout and sandbox TTL do not enforce the upstream task deadline.
+  resources server sets no per-task wall-clock deadline. Each tool call gets `tool_call_timeout_s`, 60 s by
+  default, the [upstream harness's per-call deadline](https://github.com/scaleapi/mcp-atlas/blob/5c11ac44e96d31b91b92a0affad5f2648255907a/services/agent-harness/src/config.ts#L25).
+  The tools enforce no execution limit of their own, so this is what ends a call to a program that never
+  finishes. The per-call deadline and sandbox TTL do not enforce the upstream task deadline.
 - **Concurrency.** Tool calls within one rollout are serialized under its session lock. Verification waits
   for the active call; a close or a retirement ends it instead (the model-visible result is an error and the
   rollout is masked), so an abandoned episode frees its sandbox without waiting for the bridge deadline. A
   close naming another episode than the one that seeded the session is refused with HTTP 409.
-  `tool_call_timeout_s` is a fresh per-call bridge/provider budget (1860 s by default); cancellation
+  `tool_call_timeout_s` is a fresh per-call bridge/provider budget (60 s by default); cancellation
   cleanup can add delay, and the sandbox's
   remaining TTL can expire earlier. Different rollouts can run concurrently.
 - **Answer.** The final answer is the last assistant message with non-empty text.
@@ -71,7 +73,7 @@ model outcomes:
 | `failure_kind` | Meaning | Masked |
 |---|---|---|
 | `mcp_atlas:sandbox_start_failed` | The sandbox did not start or never became healthy. | always |
-| `mcp_atlas:sandbox_unreachable` | A bridge/provider request failed or exceeded its transport deadline. | always |
+| `mcp_atlas:sandbox_unreachable` | A bridge/provider request failed, or exceeded its transport deadline without evidence that a model-written program caused it. | always |
 | `mcp_atlas:tools_missing` | A server of the task did not come up, so some task tools were missing. | always |
 | `mcp_atlas:session_lost` | Verify found no seeded session. | always |
 | `mcp_atlas:service_error` | A service answered with a quota, rate-limit, TLS or server error. | if `mask_service_errors` |
@@ -111,7 +113,17 @@ observation and is scored normally. Returned errors from `calculator`, `cli-mcp-
 `desktop-commander`, `filesystem`, `git`, `memory`, `mcp-code-executor` and `mcp-server-code-runner` are
 also scored, even when their text says `Client failed to connect` or `session was closed`: model code
 and files can produce arbitrary text. An actual bridge or provider transport timeout is instead
-`mcp_atlas:sandbox_unreachable`, an infrastructure failure. A legacy saved `tool_timeout` marker does not
+`mcp_atlas:sandbox_unreachable`, an infrastructure failure, with one exception. When a call to a tool of
+`cli-mcp-server`, `desktop-commander`, `mcp-code-executor` or `mcp-server-code-runner` gets no reply within
+`tool_call_timeout_s`, `scale_live` asks the provider: if the sandbox still answers an `exec` probe and its
+server answers `/health`, the environment was working and the model's own program or command outran the
+deadline, for example code that waits on its standard input, which these tools leave open. That rollout
+records `program_deadline_exceeded` in `service_errors`, the model sees `Tool call timed out after 60s` and
+can go on, and the rollout is scored without a `failure_kind`, as the
+[upstream harness](https://github.com/scaleapi/mcp-atlas/blob/5c11ac44e96d31b91b92a0affad5f2648255907a/services/agent-harness/src/mcp-agent/helpers/mcp-client/sandbox-client.ts#L293-L299)
+returns a timed-out call to the model as a tool error. The program is left running in the sandbox, as
+upstream leaves it. A probe that fails or cannot tell, a shared development environment, and a deadline
+on any other tool stay `mcp_atlas:sandbox_unreachable`. A legacy saved `tool_timeout` marker does not
 establish that a model program timed out; it retains its historical service-failure masking policy.
 Calling a program tool before a transport failure does not by itself establish that the program caused the
 failure: provider loss, sandbox TTL expiry and a terminated bridge can report the same error. So after a
@@ -239,6 +251,9 @@ development transport may be used for benchmark scores.
 - The upstream harness stops at the 100th tool call; here the model gets an error and may still answer.
 - The upstream evaluation driver's default per-task request deadline is 1800 s (linked above); this
   resources server sets no per-task wall-clock deadline.
+- The upstream harness returns every timed-out tool call to the model and scores the task. Here that holds
+  for a program or command tool in a sandbox that still answers; any other timed-out call is masked as
+  `mcp_atlas:sandbox_unreachable`.
 - Recognized service-authentication failures reject configuration before judging, instead of becoming
   scored model observations or masked service failures.
 - Upstream feeds every tool failure back to the model and scores the task, including a sandbox that
