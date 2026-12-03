@@ -24,20 +24,18 @@ BOT = "@svcnvidia-nemo-ci"
 PROTECTED_PATTERNS = {".github/", ".gitlab/", "/docker/", "/pyproject.toml", "/uv.lock"}
 
 
-SUGGESTED_HEADER = "# ── Suggested"
 TEAM_PREFIX = "@nvidia-nemo/"
 
 
 def enforced_rules(text: str) -> dict[str, list[str]]:
     """Map each enforced CODEOWNERS pattern to its owners.
 
-    Parsing stops at the advisory Suggested section and drops inline comments. A repeated pattern
-    keeps its last owners, as GitHub applies the last matching line.
+    Comment lines, including the advisory ``# suggest:`` entries, and inline comments are dropped,
+    wherever they sit in the file. A repeated pattern keeps its last owners, as GitHub applies the
+    last matching line.
     """
     rules: dict[str, list[str]] = {}
     for raw in text.splitlines():
-        if raw.startswith(SUGGESTED_HEADER):
-            break
         line = raw.split("#", 1)[0].strip()
         if line:
             pattern, *owners = line.split()
@@ -52,9 +50,21 @@ def _lower(owners: list[str]) -> set[str]:
     return {owner.lower() for owner in owners}
 
 
-def test_parser_skips_comments_and_the_suggested_section() -> None:
-    text = "# note\n/a/ @org/team @bot # inline\n\n# ── Suggested (advisory)\n/b/ @org/other\n"
-    assert enforced_rules(text) == {"/a/": ["@org/team", "@bot"]}
+def test_parser_skips_comments_but_reads_active_rules_after_the_suggested_heading() -> None:
+    text = (
+        "# note\n/a/ @org/team @bot # inline\n\n# ── Suggested (advisory)\n"
+        "# suggest: /s/ @org/advisory\n/b/ @org/other\n/a/ @org/last\n"
+    )
+    assert enforced_rules(text) == {"/a/": ["@org/last"], "/b/": ["@org/other"]}
+
+
+@pytest.mark.parametrize(
+    "appended", [".github/ @svcnvidia-nemo-ci\n", "/new-enforced/ @nvidia-nemo/gym_maintainers\n"]
+)
+def test_a_rule_appended_below_the_suggested_heading_is_still_checked(appended: str) -> None:
+    text = (REPO_ROOT / ".github" / "CODEOWNERS").read_text() + appended
+    pattern = appended.split()[0]
+    assert pattern in enforced_rules(text)
 
 
 def test_some_enforced_rule_is_not_protected() -> None:
