@@ -338,8 +338,8 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "Forward the effort of an Anthropic Messages request (`output_config.effort`) to the backend as the "
             "Responses `reasoning.effort`, as a /v1/responses request states it. Off by default, which drops the "
             "effort: the Claude Code CLI states one in every request, `high` unless configured, and a backend can "
-            "refuse a level that it does not serve. Servers that send their backend no reasoning effort refuse the "
-            "setting at startup."
+            "refuse a level that it does not serve. Servers that do not send their backend the reasoning effort of "
+            "a request refuse the setting at startup."
         ),
     )
     anthropic_nonleading_system_note: str | None = Field(
@@ -402,7 +402,7 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
     checkpoint: ModelCheckpointConfig = Field(default_factory=ModelCheckpointConfig)
 
     def reasoning_effort_unsupported_reason(self) -> str | None:
-        """Why this configuration's server sends its backend no reasoning effort, or None when it sends one.
+        """Why the server does not send its backend the reasoning effort of a request, or None when it does.
 
         A configuration whose server drops the ``reasoning.effort`` of a Responses request overrides this and
         returns the reason, and ``forward_anthropic_reasoning_effort`` is refused with it at startup.
