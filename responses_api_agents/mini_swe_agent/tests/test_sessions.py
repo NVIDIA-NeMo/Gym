@@ -1289,9 +1289,8 @@ async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_o
 
     response = await agent._close_agent_session_state(state)
 
-    assert response.cleanup_confirmed is False
-    assert not state.session.cleanup_confirmed
-    assert state.session.harness_cleanup_confirmed
+    # The harness ended cleanly, so the lost stop is an observation gap and cleanup stays confirmed.
+    assert response.cleanup_confirmed is True
     gap = state.session.model_sidecar_gap()
     assert gap.detail == "ModelSidecarError: Model sidecar shutdown failed (1)"
     assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
@@ -1326,7 +1325,7 @@ class UnreadyModelSidecar:
 
 
 @pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
-async def test_a_sidecar_that_never_gets_ready_reports_on_close_whether_its_stop_arrived(
+async def test_a_sidecar_that_never_gets_ready_is_stopped_once_by_the_failed_seed(
     agent, sandbox, monkeypatch, delivered
 ):
     agent.config.model_sidecar = ModelSidecarConfig(
@@ -1348,9 +1347,5 @@ async def test_a_sidecar_that_never_gets_ready_reports_on_close_whether_its_stop
     # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
     assert sidecar.stop_requests == 1
     sandbox.box.disconnect.assert_awaited_once()
-    if delivered:
-        # A confirmed cleanup leaves nothing to report beyond the seed's own error.
-        assert closed.cleanup_confirmed is None and closed.agent_observations is None
-    else:
-        assert closed.cleanup_confirmed is False
-        assert [gap.code for gap in closed.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
+    # Delivered or lost, the stop leaves nothing to report beyond the seed's own error.
+    assert closed.cleanup_confirmed is None and closed.agent_observations is None

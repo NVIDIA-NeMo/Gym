@@ -1465,17 +1465,14 @@ async def test_sidecar_close_shuts_down_before_release(session, owned, fails):
     assert session.artifacts is settled
     collect.assert_awaited_once()
     stop_helper.assert_awaited_once()
-    assert session.harness_cleanup_confirmed
+    # The harness ended cleanly, so a lost sidecar stop is an observation gap and cleanup stays confirmed.
+    assert session.closed and session.cleanup_confirmed
     if owned:
         session.sandbox.stop.assert_awaited_once()
         session.sandbox.disconnect.assert_not_awaited()
-        assert session.closed and session.cleanup_confirmed
     else:
         session.sandbox.stop.assert_not_awaited()
         session.sandbox.disconnect.assert_awaited_once()
-        # A sidecar that did not stop is an infrastructure failure on the receipt, and the client is still released.
-        assert session.closed is not fails
-        assert session.cleanup_confirmed is not fails
     assert (session.model_sidecar_gap() is not None) is fails
     if fails:
         assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
@@ -1514,7 +1511,6 @@ async def test_unconfirmed_termination_with_a_failed_sidecar_stop_still_releases
 
     await session.close(timeout=1)
 
-    assert not session.harness_cleanup_confirmed
     assert not session.cleanup_confirmed
     assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
     stop_helper.assert_awaited_once()

@@ -364,18 +364,15 @@ class SandboxSession[Artifacts]:
     def closed(self) -> bool:
         """Whether sandbox release completed successfully."""
         task = self._close_task
-        return (
-            task is not None
-            and task.done()
-            and not task.cancelled()
-            and task.exception() is None
-            and (self.model_sidecar_stopped or self.sandbox_stopped)
-        )
+        return task is not None and task.done() and not task.cancelled() and task.exception() is None
 
     @property
     def cleanup_confirmed(self) -> bool:
         """Whether no launch occurred, termination was witnessed, or owned sandbox stopped."""
-        return self.sandbox_stopped or (self.harness_cleanup_confirmed and self.model_sidecar_stopped)
+        return self.sandbox_stopped or (
+            self.termination_error is None
+            and (not self.launch_started or bool(self.cleanup and self.cleanup["cleanup_confirmed"]))
+        )
 
     @property
     def root_dir(self) -> str:
@@ -1079,14 +1076,6 @@ class SandboxSession[Artifacts]:
         ) and self._exec_task is not None:
             await self._cancel_and_wait(self._exec_task, timeout=timeout)
 
-    @property
-    def harness_cleanup_confirmed(self) -> bool:
-        """Whether the task harness stopped, independently of auxiliary model cleanup."""
-        return self.sandbox_stopped or (
-            self.termination_error is None
-            and (not self.launch_started or bool(self.cleanup and self.cleanup["cleanup_confirmed"]))
-        )
-
     def hold_model_sidecar(self, sidecar: ModelSidecar) -> None:
         """Hold ``sidecar`` from before its process starts, so that close also reports the stop of a failed start."""
         self.model_sidecar = sidecar
@@ -1099,8 +1088,8 @@ class SandboxSession[Artifacts]:
     def model_sidecar_gap(self) -> ObservationGap | None:
         """The sidecar's shutdown error with its exception type, or None. The run's outcome stays as it was settled.
 
-        An exited sidecar keeps the error as a diagnosis. Only a sidecar whose exit was not seen leaves cleanup
-        unconfirmed.
+        An exited sidecar keeps the error as a diagnosis. A sidecar whose exit was not seen is an observation gap and
+        leaves ``cleanup_confirmed``, which reports harness termination, as it was.
         """
         error = self.model_sidecar_error
         if error is None:
@@ -1135,11 +1124,10 @@ class SandboxSession[Artifacts]:
             try:
                 await self.model_sidecar.shutdown()
             except Exception as error:
-                # The close response reports it, so a dead sidecar or a lost capture is not only a log line.
+                # The close response reports it as an observation gap, so a dead sidecar or a lost capture is not
+                # only a log line. The owner's teardown removes the sidecar, and a borrowed client is released below.
                 self.model_sidecar_error = error
                 LOG.exception("%s model sidecar shutdown could not be confirmed", self.harness)
-                # The failure stays on the receipt through cleanup_confirmed and the observation gap.
-                # A borrowed client is still released below, as when harness termination is unconfirmed.
         if self.owns_sandbox:
             if not self.sandbox_stopped:
                 try:

@@ -82,8 +82,8 @@ Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings 
 `upstream_base_url` is the task's own network-authorized route to the model, and the host's API key and default
 headers never reach the sidecar. `max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and
 `session_close_timeout_seconds`, and a run that captures training tokens is refused because the sidecar cannot export
-them. The sidecar stops before the sandbox is released. A stop that fails leaves the close's cleanup unconfirmed with a
-`model_sidecar_shutdown_failed` gap, and the sandbox owner's teardown removes the sidecar.
+them. The sidecar stops before the sandbox is released. A stop that fails is reported as a
+`model_sidecar_shutdown_failed` observation gap, and the sandbox owner's teardown removes the sidecar.
 
 ### Web tools
 
