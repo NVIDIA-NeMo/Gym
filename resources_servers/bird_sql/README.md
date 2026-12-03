@@ -51,8 +51,10 @@ a query also matched a question whose gold result is empty.
   the server refuses to start without it, since it runs the startup probe and every grade that no group is lent for.
   The shipped `verifier_sandbox.provider` names the same block. Spark and PostgreSQL need no provider block.
 - **Python and SQLite.** The runner runs on a pinned Python, not the image's: the python-build-standalone CPython
-  3.13.14 build (SQLite 3.53.1) that uv also gives this server's environment, so a query gets the functions (`IF()`,
-  `median`, two-argument `IIF`) and the query planner the grader had on the server. The server downloads it once
+  3.13.14 build (SQLite 3.53.1) that uv installs for this server's environment, so a query gets the functions
+  (`IF()`, `median`, two-argument `IIF`) and the query planner the grader had on the server. That holds when uv
+  installed its managed Python; a server environment built on a system Python 3.13.14 graded with the system's SQLite,
+  so scores from before this change can differ there. The server downloads it once
   (about 35 MB, checked against its pinned SHA-256, cached under Gym's `cache_dir`; `UV_PYTHON_INSTALL_MIRROR` names
   a mirror) and uploads it into each sandbox or lent group, where it unpacks to about 104 MB under `/tmp`; on local
   Docker that adds about 1.4 s per grade. `sandbox_config.image` (default `python:3.13.14-slim-trixie`) then needs
