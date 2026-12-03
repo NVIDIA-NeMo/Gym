@@ -44,15 +44,22 @@ Regenerate prepared JSONL when upgrading from the relay-based configs. The
 prepare scripts now put harness inputs in `agent_context`, with scoring labels
 in `verifier_metadata`.
 
-Some upstream perception scorers evaluate model output as Python. They must
-run inside the provided Bubblewrap isolation boundary, with a clean environment,
-no network, no credentials, read-only source/runtime, and a single read-only
-dataset file. `score_in_bwrap.sh` and the resource server require explicit
-paths for the executable, source, dataset, virtual environment, and Python
-installation. The serving model and credential-bearing driver stay outside
-the scorer sandbox. A supported, executable Bubblewrap installation and user
-namespace support are deployment prerequisites; this integration does not
-install or automatically qualify them.
+The environment server starts an offline task sandbox for the author worker.
+The agent borrows it and relays author requests to the Gym model server.
+Perception receives a separate offline verifier sandbox whose image contains
+the pinned perception data. The environment server owns cleanup for both
+sandboxes. Configure the `sandbox` provider, `VS_BENCH_TASK_IMAGE` and
+`VS_BENCH_VERIFIER_IMAGE` before running these recipes. Use the pinned author
+runtime in both images, with author source at `/opt/vs-bench/author` and the
+verified data at `/opt/vs-bench/dataset` in the verifier image only.
+Build both images from source verified against the manifest. Configure
+`VS_BENCH_AUTHOR_SOURCE_VARIANT` to match the image contents and pin the
+image references by digest. Gym uses the supplied image identity at runtime.
+Select a real Gym sandbox provider such as Docker in the deployment config.
+
+The three board scorers accept one literal numeric board of the exact game
+dimensions. Malformed boards score zero. Results record
+`literal_numeric_board_v1` for these games and `author` otherwise.
 
 ## Coverage and metrics
 
@@ -78,6 +85,15 @@ The supported entrypoints are `vs_bench_reasoning`, `vs_bench_perception`, and
 entrypoints are retained only at their historical revisions; use those recorded
 revisions to reproduce the corresponding parallel experiments. The canonical
 gameplay entrypoint retains the full paper schedule and per-hand resume identity.
+
+For example, the Simple Push anchors in Table 6 (−16.3 and 0) map the
+paper's o3 raw return of −6.5 to approximately 60.1. Table 4 reports 37.2.
+The implementation uses the printed anchors.
+
+Metrics are computed per repeat. Gym can count missing or failed rollouts as
+zero in its standard aggregate. Those records do not contribute an author
+grade to the VS-Bench breakdown, and an incomplete repeat suppresses the
+full-coverage headline.
 
 ## Qualification and limitations
 

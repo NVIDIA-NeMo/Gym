@@ -14,32 +14,41 @@ import math
 import os
 from dataclasses import asdict
 from pathlib import Path
+from shlex import quote
 from typing import Any
 
-from pydantic import ConfigDict, PrivateAttr
+from fastapi import HTTPException
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from benchmarks.vs_bench.normalize_gameplay import normalized_gameplay_approx, normalized_pong_approx
 from benchmarks.vs_bench.paper_gameplay_schedule import paper_competitive_episodes
-from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION, GAMES, validate_source
+from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION, GAMES
 from benchmarks.vs_bench.reference_identity import validate_author_checkout
+from benchmarks.vs_bench.sandbox_transport import RUNTIME_ENV, check, stage_scripts
 from benchmarks.vs_bench.session import get_evidence
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME
+from nemo_gym.sandbox import SandboxAccess, upload_text
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesSeedSessionRequest,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    borrow,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import VerifierFixture
 
 
 class VSBenchReferenceConfig(BaseResourcesServerConfig):
-    author_root: str
-    author_python: str
-    bwrap_path: str | None = None
-    dataset_root: str | None = None
-    author_venv: str | None = None
-    author_python_root: str | None = None
+    author_root: str | None = None
+    author_python: str | None = None
+    author_source_variant: str = "upstream"
+    verifier_image: str | None = None
+    verifier_author_root: str = "/opt/vs-bench/author"
+    verifier_python: str = "python3"
+    verifier_dataset_root: str = "/opt/vs-bench/dataset"
     max_scorers: int = 8
     scorer_timeout_seconds: float = 60
 
@@ -48,6 +57,7 @@ class VSBenchReasoningRequest(BaseVerifyRequest):
     model_config = ConfigDict(extra="allow")
     verifier_metadata: dict[str, Any]
     author_answer: str | None = None
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 class VSBenchSessionVerifyResponse(BaseVerifyResponse):
@@ -69,66 +79,64 @@ class VSBenchReferenceServer(SimpleResourcesServer):
         super().model_post_init(context)
         if self.config.max_scorers < 1 or self.config.scorer_timeout_seconds <= 0:
             raise ValueError("Scorer concurrency and timeout must be positive")
-        self._author_source_variant = validate_author_checkout(self.config.author_root, self.config.author_python)
-        sandbox_fields = (
-            self.config.bwrap_path,
-            self.config.dataset_root,
-            self.config.author_venv,
-            self.config.author_python_root,
-        )
-        if any(sandbox_fields):
-            if not all(sandbox_fields) or any(not Path(path).is_absolute() for path in sandbox_fields if path):
-                raise ValueError("Perception requires all absolute sandbox runtime paths")
-            if not Path(self.config.bwrap_path).is_file():
-                raise ValueError("Bubblewrap executable is missing")
-            validate_source(Path(self.config.dataset_root), ("perception",), GAMES)
+        self._author_source_variant = self.config.author_source_variant
+        if self.config.author_root is not None and self.config.author_python is not None:
+            self._author_source_variant = validate_author_checkout(self.config.author_root, self.config.author_python)
         self._scorer_semaphore = asyncio.Semaphore(self.config.max_scorers)
 
-    async def score_perception(self, metadata: dict[str, Any], answer: str) -> float:
-        if not all(
-            (self.config.bwrap_path, self.config.dataset_root, self.config.author_venv, self.config.author_python_root)
-        ):
-            raise ValueError("Perception sandbox is not configured")
+    def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
+        declaration = super().sandbox_declaration(body)
+        if body.task_data.get("verifier_metadata", {}).get("track") == "perception":
+            if not self.config.verifier_image:
+                raise HTTPException(422, "VS-Bench perception needs a verifier image")
+            declaration.update(
+                verifier_mode="separate",
+                verifier_group=SandboxGroupSpec(image=self.config.verifier_image, workdir="/tmp"),
+            )
+        return declaration
+
+    async def score_perception(
+        self,
+        metadata: dict[str, Any],
+        answer: str | None,
+        access: SandboxAccess | None,
+    ) -> dict[str, Any]:
+        if access is None:
+            raise HTTPException(422, "VS-Bench perception requires an offline verifier sandbox loan")
         game, index = metadata.get("game"), metadata.get("row_index")
         limit = 300 if game == "knights_archers_zombies" else 400
         if game not in GAMES or not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < limit:
             raise ValueError("Invalid perception game or row")
-        adapter = Path(__file__).resolve().parents[2] / "benchmarks/vs_bench"
-        env = {
-            "PATH": os.defpath,
-            "BWRAP": self.config.bwrap_path,
-            "AUTHOR_ROOT": self.config.author_root,
-            "DATASET_ROOT": self.config.dataset_root,
-            "AUTHOR_VENV": self.config.author_venv,
-            "AUTHOR_PYTHON_ROOT": self.config.author_python_root,
-            "ADAPTER_ROOT": str(adapter),
-            "VS_BENCH_GAME": game,
-        }
-        async with self._scorer_semaphore:
-            process = await asyncio.create_subprocess_exec(
-                "/bin/bash",
-                str(adapter / "score_in_bwrap.sh"),
-                env=env,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+        async with (
+            self._scorer_semaphore,
+            await borrow(access, named_configs=self.server_client.global_config_dict) as sandbox,
+        ):
+            directory = "/tmp/vsbench-verifier"
+            await stage_scripts(sandbox, directory, "reference_perception_score.py", "reference_reasoning.py")
+            await upload_text(
+                sandbox,
+                path=f"{directory}/answer.json",
+                text=json.dumps({"game": game, "row_index": index, "answer": answer}),
             )
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    process.communicate(json.dumps({"game": game, "row_index": index, "answer": answer}).encode()),
-                    timeout=self.config.scorer_timeout_seconds,
+            command = " ".join(
+                map(
+                    quote,
+                    (
+                        self.config.verifier_python,
+                        f"{directory}/reference_perception_score.py",
+                        self.config.verifier_author_root,
+                        self.config.verifier_dataset_root,
+                    ),
                 )
-            finally:
-                if process.returncode is None:
-                    process.kill()
-                    await process.wait()
-        if process.returncode:
-            raise RuntimeError(
-                f"Isolated author perception scorer failed for {game} row {index} "
-                f"(exit {process.returncode}); the track is incomplete: {stderr.decode(errors='replace')[-2000:]}"
             )
-        result = json.loads(stdout)
-        return float(result["reward"])
+            result = await sandbox.exec(
+                f"{command} < {directory}/answer.json",
+                timeout_s=self.config.scorer_timeout_seconds,
+                env=RUNTIME_ENV,
+            )
+            check(result, "grade perception")
+            score = json.loads(result.stdout or "")
+            return {**score, "author_verifier_sandbox_id": sandbox.sandbox_id}
 
     async def score_attempt(self, metadata: dict[str, Any], answer: str) -> dict[str, Any]:
         if metadata.get("track") != "reasoning":
@@ -137,6 +145,8 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             raise ValueError("Wrong reference revision")
         if metadata.get("dataset_revision") != DATASET_REVISION:
             raise ValueError("Wrong dataset revision")
+        if self.config.author_root is None or self.config.author_python is None:
+            raise HTTPException(422, "Standalone reasoning verification requires a local parser fixture")
         worker = Path(__file__).resolve().parents[2] / "benchmarks/vs_bench/reference_reasoning.py"
         payload = {
             "game": metadata["game"],
@@ -169,7 +179,7 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             finally:
                 if process.returncode is None:
                     process.kill()
-                    await process.wait()
+                    await process.communicate()
         if process.returncode:
             raise RuntimeError(
                 f"Unmodified VS-Bench reasoning parser failed: {stderr.decode(errors='replace')[-2000:]}"
@@ -198,13 +208,15 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             if metadata.get("dataset_revision") != DATASET_REVISION:
                 raise ValueError("Wrong dataset revision")
             if metadata["track"] == "perception":
-                reward = await self.score_perception(metadata, evidence["author_answer"])
+                score = await self.score_perception(metadata, evidence["author_answer"], body.ng_sandbox_access)
+                reward = score["reward"]
+                evidence = evidence | score
             elif metadata["track"] == "reasoning":
                 reward = float(evidence["action"] in metadata["next_action"])
             else:
                 raise ValueError("Unknown VS-Bench track")
             result_fields = {key: value for key, value in evidence.items() if key != "author_answer"}
-            return VSBenchSessionVerifyResponse(**data, reward=reward, **result_fields)
+            return VSBenchSessionVerifyResponse.model_validate(data | result_fields | {"reward": reward})
         if metadata.get("track") == "perception":
             if (
                 metadata.get("author_revision") != AUTHOR_REVISION
@@ -212,10 +224,9 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             ):
                 raise ValueError("Wrong reference revision")
             answer = body.author_answer if body.author_answer is not None else body.response.output_text
-            return VSBenchReasoningResponse(
-                **body.model_dump(),
-                reward=await self.score_perception(metadata, answer),
-                author_source_variant=self._author_source_variant,
+            score = await self.score_perception(metadata, answer, body.ng_sandbox_access)
+            return VSBenchSessionVerifyResponse.model_validate(
+                body.model_dump() | score | {"author_source_variant": self._author_source_variant}
             )
         result = await self.score_attempt(body.verifier_metadata, body.response.output_text)
         if result["outcome"] == "retryable_format_error":
@@ -374,10 +385,56 @@ class VSBenchReferenceServer(SimpleResourcesServer):
             )
         return metrics
 
+    def compute_repeat_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        observed = []
+        unobserved = 0
+        for task in tasks:
+            if len(task) != 1:
+                raise ValueError("Duplicate VS-Bench task within a repeat")
+            row = task[0]
+            # Metric-input copies of counted infrastructure failures and missing rows
+            # do not have a completed author response or its grading evidence.
+            track = (row.get("verifier_metadata") or {}).get("track")
+            completion_field = "terminal_returns" if track == "gameplay" else "author_source_variant"
+            if row.get(completion_field) is None and row.get("reward") == 0:
+                unobserved += 1
+                continue
+            observed.append(task)
+        if observed and observed[0][0]["verifier_metadata"]["track"] == "gameplay":
+            result = self._gameplay_metrics(observed)
+        else:
+            result = self._reference_metrics(observed)
+        if unobserved:
+            result["vs_bench/unobserved_counted_as_zero"] = unobserved
+            for key in tuple(result):
+                if key.endswith("/full_coverage"):
+                    result[key] = False
+                elif "/macro_" in key or key.endswith("/normalized_equal_game_mean_approx"):
+                    del result[key]
+        return result
+
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
-        if tasks and tasks[0][0]["verifier_metadata"]["track"] == "gameplay":
-            return self._gameplay_metrics(tasks)
-        return self._reference_metrics(tasks)
+        passes: dict[int, list[list[dict[str, Any]]]] = {}
+        for task in tasks:
+            by_repeat: dict[int, list[dict[str, Any]]] = {}
+            for row in task:
+                index = row.get(ROLLOUT_INDEX_KEY_NAME, 0)
+                by_repeat.setdefault(index, []).append(row)
+            for index, rows in by_repeat.items():
+                passes.setdefault(index, []).append(rows)
+        metrics = [self.compute_repeat_metrics(rows) for rows in passes.values()]
+        combined = {}
+        for name in sorted({name for result in metrics for name in result}):
+            values = [result[name] for result in metrics if name in result]
+            if name == "vs_bench/unobserved_counted_as_zero":
+                combined[name] = sum(values)
+            elif all(isinstance(value, bool) for value in values):
+                combined[name] = len(values) == len(metrics) and all(values)
+            elif len(values) == len(metrics) or (
+                "/macro_" not in name and not name.endswith("/normalized_equal_game_mean_approx")
+            ):
+                combined[name] = sum(values) / len(values) if len(values) > 1 else values[0]
+        return combined
 
     def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
         keys = (

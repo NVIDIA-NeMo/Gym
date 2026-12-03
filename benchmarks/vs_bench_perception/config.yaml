@@ -5,10 +5,7 @@ vs_bench_perception_resources_server:
   _inherit_from: vs_bench_reference_resources_server
   resources_servers:
     vs_bench_reference:
-      bwrap_path: ${vs_bench_bwrap_path}
-      dataset_root: ${vs_bench_dataset_root}
-      author_venv: ${vs_bench_author_venv}
-      author_python_root: ${vs_bench_author_python_root}
+      verifier_image: ${vs_bench_verifier_image}
 
 vs_bench_perception_agent:
   _inherit_from: vs_bench_reference_agent

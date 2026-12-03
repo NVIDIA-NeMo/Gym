@@ -84,8 +84,8 @@ def model_request(payload: dict, author_call: dict) -> dict:
     return {
         **payload,
         "input": messages,
-        "temperature": author_call["temperature"],
-        "max_output_tokens": author_call["max_completion_tokens"],
+        "temperature": payload.get("temperature", author_call["temperature"]),
+        "max_output_tokens": min(author_call["max_completion_tokens"], payload.get("max_output_tokens", float("inf"))),
     }
 
 
@@ -113,4 +113,4 @@ async def author_process(*, python: str, root: str, worker: str) -> AsyncIterato
     finally:
         if process.returncode is None:
             process.kill()
-            await process.wait()
+            await process.communicate()

@@ -5,7 +5,7 @@
 import pytest
 
 from benchmarks.vs_bench.prepare import GAMES
-from resources_servers.vs_bench_reference.app import VSBenchReferenceServer
+from resources_servers.vs_bench_reference.app import VSBenchReferenceConfig, VSBenchReferenceServer
 
 
 def sample(game, index, reward, track="reasoning"):
@@ -47,3 +47,22 @@ def test_aggregate_rejects_mixed_source_variants():
     second[0]["author_source_variant"] = "upstream"
     with pytest.raises(ValueError, match="source variant"):
         VSBenchReferenceServer._reference_metrics(None, [first, second])
+
+
+def test_repeats_keep_the_same_row_and_unobserved_zero_is_not_an_author_grade():
+    server = VSBenchReferenceServer.model_construct(
+        config=VSBenchReferenceConfig(name="vs_bench_reference", host="127.0.0.1", port=8000, entrypoint="")
+    )
+    first = sample("kuhn_poker", 0, 1.0)[0] | {"_ng_rollout_index": 0}
+    second = sample("kuhn_poker", 0, 0.0)[0] | {"_ng_rollout_index": 1}
+    other = sample("kuhn_poker", 1, 1.0)[0]
+    counted_failure = {
+        "reward": 0.0,
+        "verifier_metadata": other["verifier_metadata"],
+        "_ng_rollout_index": 1,
+        "response": {"status": "incomplete"},
+    }
+    metrics = server.compute_metrics([[first, second], [other, counted_failure]])
+    assert metrics["vs_bench/reasoning/kuhn_poker/accuracy"] == 0.5
+    assert metrics["vs_bench/reasoning/full_coverage"] is False
+    assert metrics["vs_bench/unobserved_counted_as_zero"] == 1

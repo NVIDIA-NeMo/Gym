@@ -5,6 +5,7 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientConnectionError
 
+from benchmarks.vs_bench.author_transport import author_process, read_frame, write_frame
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION
 from benchmarks.vs_bench.tests.session_http import episode_client, run_row
 from nemo_gym.client import ServerClient
@@ -47,6 +49,7 @@ def gameplay_agent(tmp_path):
     return VSBenchGameplayAgent(config=config, server_client=client)
 
 
+@pytest.mark.skipif(not os.getenv("VS_BENCH_TEST_TASK_IMAGE"), reason="requires the Docker task image")
 def test_gameplay_runs_actual_author_suite_with_fixture_policy(gameplay_agent):
     calls = []
     action = '{"action":"<PASS>"}'
@@ -184,8 +187,44 @@ def test_gameplay_runs_actual_author_suite_with_fixture_policy(gameplay_agent):
             assert bt.json()["reward"] in (-1, 1)
 
 
+class LocalWorker:
+    """Keep tests of task-group and retry semantics independent of Docker."""
+
+    def __init__(self, process):
+        self.process = process
+
+    async def send(self, frame):
+        await write_frame(self.process.stdin, frame)
+
+    async def receive(self):
+        return await read_frame(self.process.stdout)
+
+    async def wait(self):
+        return await self.process.wait()
+
+
+@pytest.fixture
+def pipe_worker(monkeypatch):
+    @asynccontextmanager
+    async def run_author(_sandbox, *, timeout, **kwargs):
+        async with author_process(**kwargs) as process:
+            yield LocalWorker(process)
+
+    @asynccontextmanager
+    async def sandbox():
+        yield SimpleNamespace(sandbox_id="fixture")
+
+    async def borrow(_self, _request):
+        return sandbox()
+
+    monkeypatch.setattr(gameplay_app, "sandbox_author_process", run_author)
+    monkeypatch.setattr(VSBenchGameplayAgent, "borrow_task_sandbox", borrow)
+
+
 @pytest.mark.parametrize("cancel_request", [False, True], ids=["route_failure", "request_cancelled"])
-async def test_taskgroup_cancels_sibling_calls_and_reaps_worker(gameplay_agent, monkeypatch, cancel_request):
+async def test_taskgroup_cancels_sibling_calls_and_reaps_worker(
+    gameplay_agent, monkeypatch, cancel_request, pipe_worker
+):
     original_spawn = asyncio.create_subprocess_exec
     children = []
     active, cancelled = set(), set()
@@ -249,6 +288,7 @@ async def test_taskgroup_cancels_sibling_calls_and_reaps_worker(gameplay_agent, 
 # without changing source files, production retry counts, or waiting for backoff.
 SINGLE_ATTEMPT_BOOTSTRAP = """
 import asyncio, runpy, sys, types
+from contextlib import asynccontextmanager
 from pathlib import Path
 worker, author = map(Path, sys.argv[1:])
 sys.path[:0] = [str(worker.parent), str(author)]
@@ -270,17 +310,19 @@ runpy.run_path(str(worker), run_name='__main__')
 """
 
 
-async def test_exhausted_author_transport_retry_rejects_suite_with_successful_calls(gameplay_agent, monkeypatch):
+async def test_exhausted_author_transport_retry_rejects_suite_with_successful_calls(
+    gameplay_agent, monkeypatch, pipe_worker
+):
     original_spawn = asyncio.create_subprocess_exec
-    original_read = gameplay_app.read_frame
+    original_read = LocalWorker.receive
     complete = []
     calls = 0
 
     async def spawn(executable, worker, author, **kwargs):
         return await original_spawn(executable, "-c", SINGLE_ATTEMPT_BOOTSTRAP, worker, author, **kwargs)
 
-    async def read_frame(reader):
-        frame = await original_read(reader)
+    async def receive(worker):
+        frame = await original_read(worker)
         if frame["type"] == "complete":
             complete.append(frame)
         return frame
@@ -321,7 +363,7 @@ async def test_exhausted_author_transport_retry_rejects_suite_with_successful_ca
         return reply
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(gameplay_app, "read_frame", read_frame)
+    monkeypatch.setattr(LocalWorker, "receive", receive)
     gameplay_agent.server_client.post = AsyncMock(side_effect=policy)
     from benchmarks.vs_bench.session import GameplayContext
 

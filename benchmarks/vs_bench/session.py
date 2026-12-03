@@ -17,6 +17,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.core import NeMoGymResponse
+from nemo_gym.server_runtime import BorrowedSandbox, borrow
 
 
 EVIDENCE_KEY = "vs_bench_evidence"
@@ -41,20 +42,29 @@ class GameplayContext(BaseModel):
 
 class VSBenchSessionAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AgentSessionState:
-        if body.sandbox_access is not None or self.effective_tool_accesses(body):
-            raise AgentSeedRejectedError("VS-Bench does not accept tool or sandbox grants")
+        if body.sandbox_access is None or self.effective_tool_accesses(body):
+            raise AgentSeedRejectedError("VS-Bench requires a task sandbox and accepts no tool grants")
         return AgentSessionState(request=body)
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         return AgentCloseSessionResponse(agent_session_id=state.request.agent_session_id)
 
-    def session_context(self, request: Request) -> BaseModel:
+    def session_request(self, request: Request) -> AgentSeedSessionRequest:
         session_id = self._agent_session_id_from_request(request)
         if session_id is None:
             raise AgentSessionConflictError("Seed a VS-Bench session before inference")
-        context = self.parse_agent_context(self._require_agent_session(session_id).request)
+        return self._require_agent_session(session_id).request
+
+    def session_context(self, request: Request) -> BaseModel:
+        context = self.parse_agent_context(self.session_request(request))
         assert context is not None
         return context
+
+    async def borrow_task_sandbox(self, request: Request) -> BorrowedSandbox:
+        access = self.session_request(request).sandbox_access
+        if access is None:
+            raise AgentSessionConflictError("VS-Bench session has no sandbox loan")
+        return await borrow(access, named_configs=self.server_client.global_config_dict)
 
 
 def with_evidence(response: NeMoGymResponse, **evidence: JsonValue) -> NeMoGymResponse:

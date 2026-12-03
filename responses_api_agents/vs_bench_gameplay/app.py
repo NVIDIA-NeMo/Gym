@@ -19,15 +19,16 @@ from aiohttp import ClientError
 from fastapi import Body, Request
 from pydantic import PrivateAttr
 
-from benchmarks.vs_bench.author_transport import author_process, model_request, read_frame, write_frame
+from benchmarks.vs_bench.author_transport import model_request
 from benchmarks.vs_bench.paper_gameplay_schedule import paper_competitive_episodes
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION, GAMES
-from benchmarks.vs_bench.reference_identity import validate_author_checkout
+from benchmarks.vs_bench.sandbox_transport import sandbox_author_process
 from benchmarks.vs_bench.session import GameplayContext, VSBenchSessionAgent, with_evidence
 from nemo_gym.agents import BaseResponsesAPIAgentConfig
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, accumulate_response_usage
+from nemo_gym.sandbox import download_dir
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
@@ -52,7 +53,6 @@ class VSBenchGameplayAgent(VSBenchSessionAgent):
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
-        validate_author_checkout(self.config.author_root, self.config.author_python)
         root = Path(self.config.episode_root)
         if not root.is_absolute() or not root.is_dir():
             raise ValueError("Provide an existing, explicitly placed gameplay artifact directory")
@@ -80,7 +80,8 @@ class VSBenchGameplayAgent(VSBenchSessionAgent):
                 raise ValueError("Invalid paper episode identity")
         elif meta.get("protocol") == "paper_competitive_v1" and game in ("kuhn_poker", "breakthrough"):
             raise ValueError("Missing paper episode identity")
-        episode_dir = str(Path(self.config.episode_root) / f"{game}-{uuid4().hex}")
+        episode_name = f"{game}-{uuid4().hex}"
+        episode_dir = f"/tmp/{episode_name}"
         task = {
             "mode": "episode" if episode is not None else "suite",
             "paper_episode": episode,
@@ -95,8 +96,13 @@ class VSBenchGameplayAgent(VSBenchSessionAgent):
         payload = body.model_dump(mode="json", exclude_none=True)
         async with (
             self._author_processes,
-            author_process(
-                python=self.config.author_python, root=self.config.author_root, worker="reference_gameplay_agent.py"
+            await self.borrow_task_sandbox(request) as sandbox,
+            sandbox_author_process(
+                sandbox,
+                timeout=21600,
+                python=self.config.author_python,
+                root=self.config.author_root,
+                worker="reference_gameplay_agent.py",
             ) as process,
         ):
             writer_lock = asyncio.Lock()
@@ -142,12 +148,12 @@ class VSBenchGameplayAgent(VSBenchSessionAgent):
                 except (ClientError, asyncio.TimeoutError, ValueError):
                     result = {"type": "model_error", "request_id": frame["request_id"]}
                 async with writer_lock:
-                    await write_frame(process.stdin, result)
+                    await process.send(result)
 
-            await write_frame(process.stdin, task)
+            await process.send(task)
             async with asyncio.TaskGroup() as calls:
                 while True:
-                    frame = await asyncio.wait_for(read_frame(process.stdout), self.config.frame_timeout_seconds)
+                    frame = await asyncio.wait_for(process.receive(), self.config.frame_timeout_seconds)
                     if frame["type"] == "complete":
                         break
                     if frame["type"] != "model_request":
@@ -162,6 +168,11 @@ class VSBenchGameplayAgent(VSBenchSessionAgent):
                 returns, steps = [returns], [steps]
             if not returns or not seats or len(returns) != len(steps):
                 raise ValueError("Original runner did not return complete episode results")
+            artifact = Path(self.config.episode_root) / episode_name
+            source_path = Path(frame["source_results_path"]).relative_to(episode_dir)
+            if ".." in source_path.parts:
+                raise ValueError("Invalid author result path")
+            await download_dir(sandbox, episode_dir, artifact)
             return with_evidence(
                 NeMoGymResponse.model_validate(
                     {
@@ -195,7 +206,8 @@ class VSBenchGameplayAgent(VSBenchSessionAgent):
                 model_seats=seats,
                 episode_steps=steps,
                 author_model_calls=frame["model_calls"],
-                source_results_path=frame["source_results_path"],
+                author_worker_sandbox_id=sandbox.sandbox_id,
+                source_results_path=str(artifact / source_path),
             )
 
 

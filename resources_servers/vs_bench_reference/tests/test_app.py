@@ -95,8 +95,7 @@ def test_actual_gym_verifier_uses_author_parser_and_rejects_retry_case():
         asyncio.run(server.score_attempt(metadata, answer))
 
 
-@pytest.mark.parametrize("track", ["reasoning", "perception"])
-def test_cancelled_scorer_kills_and_reaps_child(monkeypatch, track):
+def test_cancelled_scorer_kills_and_reaps_child(monkeypatch):
     import sys
     from types import SimpleNamespace
 
@@ -122,10 +121,6 @@ def test_cancelled_scorer_kills_and_reaps_child(monkeypatch, track):
         monkeypatch.setattr(VSBenchReferenceServer, "model_post_init", lambda self, context: None)
         server = VSBenchReferenceServer.model_construct(
             config=SimpleNamespace(
-                bwrap_path="/test/bwrap",
-                dataset_root="/test/data",
-                author_venv="/test/venv",
-                author_python_root="/test/python",
                 author_python=sys.executable,
                 author_root="/test/author",
                 scorer_timeout_seconds=60,
@@ -135,7 +130,7 @@ def test_cancelled_scorer_kills_and_reaps_child(monkeypatch, track):
         from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION
 
         meta = {
-            "track": track,
+            "track": "reasoning",
             "game": "kuhn_poker",
             "row_index": 0,
             "author_revision": AUTHOR_REVISION,
@@ -143,7 +138,7 @@ def test_cancelled_scorer_kills_and_reaps_child(monkeypatch, track):
             "next_legal_actions": {},
             "next_action": [],
         }
-        call = server.score_perception(meta, "{}") if track == "perception" else server.score_attempt(meta, "{}")
+        call = server.score_attempt(meta, "{}")
         task = asyncio.create_task(call)
         await asyncio.wait_for(started.wait(), 5)
         task.cancel()

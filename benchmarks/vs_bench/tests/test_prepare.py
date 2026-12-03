@@ -87,7 +87,7 @@ class PreparedRowsTest(unittest.TestCase):
                 else:
                     self.assertEqual(converted["verifier_metadata"]["label"], raw["label"])
 
-    def test_streamed_preparation_is_bounded_and_never_overwrites(self):
+    def test_streamed_preparation_is_bounded_and_replaces_atomically(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "offline.jsonl"
             prepare.prepare(DATASET, output, tracks=("reasoning", "perception"), games=("kuhn_poker",), limit=2)
@@ -97,9 +97,8 @@ class PreparedRowsTest(unittest.TestCase):
                 [(r["verifier_metadata"]["track"], r["verifier_metadata"]["row_index"]) for r in result],
                 [("reasoning", 0), ("reasoning", 1), ("perception", 0), ("perception", 1)],
             )
-            with self.assertRaises(FileExistsError):
-                prepare.prepare(DATASET, output, tracks=("reasoning",), games=("kuhn_poker",), limit=1)
-            self.assertEqual(output.read_bytes(), original)
+            prepare.prepare(DATASET, output, tracks=("reasoning",), games=("kuhn_poker",), limit=1)
+            self.assertEqual(output.read_bytes(), original.splitlines(keepends=True)[0])
 
     def test_reasoning_bridge_invokes_author_parser_on_all_games(self):
         worker = Path(prepare.__file__).with_name("reference_reasoning.py")
@@ -323,7 +322,7 @@ class PreparedRowsTest(unittest.TestCase):
             timeout=60,
             check=True,
         )
-        self.assertEqual(json.loads(result.stdout), {"reward": 1.0})
+        self.assertEqual(json.loads(result.stdout), {"reward": 1.0, "scoring_variant": "author"})
 
     def test_fixed_kaz_scorer_handles_released_numpy_labels(self):
         import pandas as pd

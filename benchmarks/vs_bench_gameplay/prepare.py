@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Create one task per original VS-Bench game configuration."""
 
-import json
 from dataclasses import asdict
 from pathlib import Path
 
 from benchmarks.vs_bench.paper_gameplay_schedule import paper_competitive_episodes
-from benchmarks.vs_bench.prepare import AUTHOR_REVISION, GAMES
+from benchmarks.vs_bench.prepare import AUTHOR_REVISION, GAMES, write_prepared_rows
 
 
 OUTPUT = Path("benchmarks/vs_bench_gameplay/data/vs_bench_gameplay.jsonl")
@@ -20,11 +19,8 @@ def prepare(output_fpath=OUTPUT, games=GAMES):
         raise ValueError("Invalid gameplay game selection")
     if output_fpath == OUTPUT and games != GAMES:
         raise ValueError("A partial selection needs a distinct output path")
-    output_fpath.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output_fpath.with_suffix(output_fpath.suffix + ".partial")
-    if output_fpath.exists() or temporary.exists():
-        raise FileExistsError(f"Refusing to overwrite prepared data: {output_fpath}")
-    with temporary.open("x", encoding="utf-8") as stream:
+
+    def records():
         for game in games:
             episodes = paper_competitive_episodes(game) if game in ("kuhn_poker", "breakthrough") else (None,)
             for episode in episodes:
@@ -41,6 +37,6 @@ def prepare(output_fpath=OUTPUT, games=GAMES):
                     "verifier_metadata": metadata,
                     "agent_context": {"agent": {"values": metadata}},
                 }
-                stream.write(json.dumps(record) + "\n")
-    temporary.rename(output_fpath)
-    return output_fpath
+                yield record
+
+    return write_prepared_rows(output_fpath, records())

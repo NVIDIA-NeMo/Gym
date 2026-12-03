@@ -5,14 +5,17 @@
 import asyncio
 import json
 import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pyarrow.parquet as pq
 import pytest
+from aiohttp import ClientSession
 
-from benchmarks.vs_bench.prepare import convert_row
+from benchmarks.vs_bench.prepare import convert_row, validate_source
 from benchmarks.vs_bench.tests.session_http import episode_client, run_row
 from nemo_gym.client import ServerClient
 from responses_api_agents.vs_bench_reference.app import VSBenchAgentConfig, VSBenchReferenceAgent
@@ -22,12 +25,35 @@ AUTHOR = Path(os.environ.get("VS_BENCH_TEST_UPSTREAM", "/nonexistent"))
 DATA = Path(os.environ.get("VS_BENCH_TEST_DATASET", "/nonexistent"))
 PYTHON = os.environ.get("VS_BENCH_TEST_AUTHOR_PYTHON", "")
 pytestmark = pytest.mark.skipif(
-    not AUTHOR.is_dir() or not DATA.is_dir() or not Path(PYTHON).is_file(),
-    reason="Pinned author checkout, dataset and 3.10 runtime required",
+    not AUTHOR.is_dir()
+    or not DATA.is_dir()
+    or not Path(PYTHON).is_file()
+    or not os.getenv("VS_BENCH_TEST_TASK_IMAGE"),
+    reason="Pinned author checkout, dataset, 3.10 runtime and Docker image required",
 )
 
 
-def test_gym_run_routes_author_calls_and_preserves_length_retry():
+@pytest.fixture
+def unavailable_policy():
+    class Unavailable(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Unavailable) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/v1/responses"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("max_errors", [2, 5])
+def test_gym_run_routes_author_calls_and_preserves_length_retry(unavailable_policy, max_errors):
+    validate_source(DATA, ("reasoning",), ("kuhn_poker",))
     raw = next(pq.ParquetFile(DATA / "reasoning/kuhn_poker.parquet").iter_batches(batch_size=1)).to_pylist()[0]
     prepared = convert_row("reasoning", "kuhn_poker", 0, raw)
     prepared["responses_create_params"]["top_p"] = 0.75
@@ -37,7 +63,12 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
 
     async def policy_post(**kwargs):
         model_calls.append(kwargs)
-        truncated = len(model_calls) == 1
+        if len(model_calls) == 1:
+            async with ClientSession() as session:
+                reply = await session.post(unavailable_policy, json=kwargs["json"].model_dump(mode="json"))
+                await reply.read()
+                return reply
+        truncated = len(model_calls) == 2
         result = {
             "id": f"resp-{len(model_calls)}",
             "created_at": 0,
@@ -75,11 +106,17 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
         author_python=PYTHON,
         max_response_tokens=16384,
         max_reasoning_tokens=32000,
+        max_errors=max_errors,
     )
     agent = VSBenchReferenceAgent(config=config, server_client=client)
     with episode_client(agent) as (http, _):
         response = run_row(http, prepared)
         assert response.status_code == 200, response.text
+        if max_errors == 2:
+            assert response.json()["_ng_failure_stage"] == "agent"
+            assert "reward" not in response.json()
+            assert len(model_calls) == 2
+            return
         assert "reward" in response.json(), response.text
         aggregate = http.post("/aggregate_metrics", json={"verify_responses": [response.json()]})
         assert aggregate.status_code == 200, aggregate.text
@@ -91,25 +128,28 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry():
     assert result["reward"] == 1.0
     assert result["author_source_variant"] == agent._author_source_variant
     assert result["action"] in raw["next_action"]
-    assert result["author_model_calls"] == 2
-    assert result["author_exception_types"] == ["MaxTokenLimit"]
+    assert result["author_model_calls"] == 3
+    assert result["author_exception_types"][-1] == "MaxTokenLimit"
     requests = [call["json"].model_dump(mode="json", exclude_none=True) for call in model_calls]
-    assert [req["max_output_tokens"] for req in requests] == [24192, 48384]
-    assert requests[0]["input"] == requests[1]["input"]
-    assert [req["temperature"] for req in requests] == [1.0, 1.0]
-    assert [req["top_p"] for req in requests] == [0.75, 0.75]
-    assert model_calls[1]["cookies"]["policy_session"] == "1"
+    assert [req["max_output_tokens"] for req in requests] == [24192, 24192, 48384]
+    assert requests[0]["input"] == requests[1]["input"] == requests[2]["input"]
+    assert [req["temperature"] for req in requests] == [1.0, 1.0, 1.0]
+    assert [req["top_p"] for req in requests] == [0.75, 0.75, 0.75]
+    assert model_calls[2]["cookies"]["policy_session"] == "2"
+    assert result["response"]["usage"] is None
 
 
 def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch):
     from resources_servers.vs_bench_reference.app import VSBenchReferenceServer
 
+    validate_source(DATA, ("perception",), ("kuhn_poker",))
+
     raw = next(pq.ParquetFile(DATA / "perception/kuhn_poker.parquet").iter_batches(batch_size=1)).to_pylist()[0]
     prepared = convert_row("perception", "kuhn_poker", 0, raw)
 
-    async def score_fixture_only(_server, metadata, answer):
-        # This bypass is exclusively for the known constant fixture; the HSG
-        # integration executes the actual scorer under Bubblewrap instead.
+    async def score_fixture_only(_server, metadata, answer, access):
+        # The standalone perception smoke covers the real verifier sandbox.
+        assert access is not None
         assert answer == "{}"
         worker = Path(__file__).resolve().parents[3] / "benchmarks/vs_bench/reference_perception_score.py"
         proc = await asyncio.create_subprocess_exec(
@@ -125,7 +165,7 @@ def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch)
             json.dumps({"game": metadata["game"], "row_index": metadata["row_index"], "answer": answer}).encode()
         )
         assert proc.returncode == 0, err.decode()
-        return json.loads(out)["reward"]
+        return json.loads(out)
 
     monkeypatch.setattr(VSBenchReferenceServer, "score_perception", score_fixture_only)
     client = MagicMock(spec=ServerClient)

@@ -31,12 +31,16 @@ separately from the Python dependency lock; a shared artifact still needs the
 deployment's provenance review. Record the
 container identity, build logs, `installed.txt`, and lock digest with releases.
 
-The Python interpreter and venv paths must be visible inside the evaluation and
-Bubblewrap environments. Separately prepare the pinned author source, dataset,
-and KAZ scorer variant as described in the adapter instructions above. Perception also
-requires a working Bubblewrap executable and user namespaces on the deployment.
-Run real gameplay, scorer, and containment checks on the target image before
-using this runtime for a reported result.
+Package the prepared interpreter, venv and verified author source into the
+task image. Preserve absolute interpreter paths and put the source at
+`/opt/vs-bench/author`. Package the same source variant and runtime into a
+separate verifier image with the verified perception parquet files at
+`/opt/vs-bench/dataset`. Set `VS_BENCH_TASK_IMAGE` and
+`VS_BENCH_VERIFIER_IMAGE` to the resulting image references. The operator
+should pin image digests for repeatable evaluation. Gym's sandbox provider
+starts the images without network access and owns their teardown.
+Run real gameplay, scorer, and cancellation checks on the target provider
+and images before using this runtime for a reported result.
 
 ## Reference source and data
 
@@ -72,6 +76,6 @@ print(path)
 ```
 
 Set `VS_BENCH_DATASET_ROOT` to that snapshot, not its parent cache directory.
-If the files are copied elsewhere, provide the dataset provenance and checksum
-receipts required by `benchmarks.vs_bench.prepare.validate_source`. The released
+The prepare script checks the parquet bytes against the released file hashes
+even when the source directory is named after the pinned revision. The released
 KAZ perception file has 300 examples; the other nine have 400 each.

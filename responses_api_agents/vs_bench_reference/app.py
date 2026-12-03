@@ -14,14 +14,14 @@ from aiohttp import ClientError
 from fastapi import Body, Request
 from pydantic import PrivateAttr
 
-from benchmarks.vs_bench.author_transport import author_process, model_request, read_frame, write_frame
+from benchmarks.vs_bench.author_transport import model_request
 from benchmarks.vs_bench.prepare import AUTHOR_REVISION, DATASET_REVISION, GAMES
-from benchmarks.vs_bench.reference_identity import validate_author_checkout
+from benchmarks.vs_bench.sandbox_transport import sandbox_author_process
 from benchmarks.vs_bench.session import ReferenceContext, VSBenchSessionAgent, with_evidence
 from nemo_gym.agents import BaseResponsesAPIAgentConfig
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, accumulate_response_usage
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
 
@@ -30,6 +30,7 @@ class VSBenchAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef | None = None
     author_root: str
     author_python: str
+    author_source_variant: str = "upstream"
     reasoning_model: bool = True
     temperature: float = 1.0
     max_response_tokens: int
@@ -47,7 +48,7 @@ class VSBenchReferenceAgent(VSBenchSessionAgent):
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
-        self._author_source_variant = validate_author_checkout(self.config.author_root, self.config.author_python)
+        self._author_source_variant = self.config.author_source_variant
         if (
             min(
                 self.config.max_author_processes,
@@ -102,20 +103,26 @@ class VSBenchReferenceAgent(VSBenchSessionAgent):
             task["dataset_row"]["next_legal_actions"] = meta["next_legal_actions"]
         async with (
             self._author_processes,
-            author_process(
-                python=self.config.author_python, root=self.config.author_root, worker="reference_reasoning_agent.py"
+            await self.borrow_task_sandbox(request) as sandbox,
+            sandbox_author_process(
+                sandbox,
+                timeout=21600,
+                python=self.config.author_python,
+                root=self.config.author_root,
+                worker="reference_reasoning_agent.py",
             ) as process,
         ):
             last_response = None
-            last_call_failed = False
+            total_usage = None
+            usage_complete = True
             cookies = request.cookies
-            await write_frame(process.stdin, task)
+            await process.send(task)
             while True:
-                frame = await asyncio.wait_for(read_frame(process.stdout), self.config.child_message_timeout_seconds)
+                frame = await asyncio.wait_for(process.receive(), self.config.child_message_timeout_seconds)
                 if frame["type"] == "complete":
                     break
                 if frame["type"] != "model_request":
-                    raise RuntimeError("Author process failed")
+                    raise RuntimeError(f"Author process failed: {frame.get('error_type', 'invalid frame')}")
                 author_call = frame["request"]
                 model_call = model_request(payload, author_call)
                 try:
@@ -129,10 +136,9 @@ class VSBenchReferenceAgent(VSBenchSessionAgent):
                     last_response = NeMoGymResponse.model_validate(await get_response_json(reply))
                     cookies = reply.cookies
                 except (ClientError, asyncio.TimeoutError):
-                    last_call_failed = True
-                    await write_frame(process.stdin, {"type": "model_error"})
+                    usage_complete = False
+                    await process.send({"type": "model_error"})
                     continue
-                last_call_failed = False
                 if last_response.status == "incomplete":
                     details = last_response.incomplete_details
                     if details is None or details.reason != "max_output_tokens":
@@ -143,8 +149,9 @@ class VSBenchReferenceAgent(VSBenchSessionAgent):
                 else:
                     raise RuntimeError("Model response did not complete")
                 usage = last_response.usage
-                await write_frame(
-                    process.stdin,
+                usage_complete &= usage is not None
+                total_usage = accumulate_response_usage(total_usage, usage)
+                await process.send(
                     {
                         "type": "model_response",
                         "finish_reason": finish_reason,
@@ -153,13 +160,18 @@ class VSBenchReferenceAgent(VSBenchSessionAgent):
                         "completion_tokens": usage.output_tokens if usage else None,
                     },
                 )
-            if await process.wait() != 0 or last_response is None or last_call_failed:
+            if (
+                await process.wait() != 0
+                or last_response is None
+                or (frame["exhausted"] and frame["transport_errors"])
+            ):
                 raise RuntimeError("Author agent did not complete a model call")
             return with_evidence(
-                last_response,
+                last_response.model_copy(update={"usage": total_usage if usage_complete else None}),
                 action=frame.get("action"),
                 author_answer=frame.get("answer"),
                 author_model_calls=frame["model_calls"],
+                author_worker_sandbox_id=sandbox.sandbox_id,
                 author_exception_types=frame["exception_types"],
                 author_source_variant=self._author_source_variant,
             )

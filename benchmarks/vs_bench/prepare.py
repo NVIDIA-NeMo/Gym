@@ -15,6 +15,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Iterator
 
 import pyarrow.parquet as pq
@@ -41,35 +42,37 @@ DEFAULT_OUTPUT = Path(__file__).parent / "data" / "vs_bench_offline.jsonl"
 
 
 def validate_source(dataset_root: Path, tracks: tuple[str, ...], games: tuple[str, ...]) -> None:
-    """Reject a local dataset unless its exact source revision is identified."""
-    if dataset_root.name == DATASET_REVISION:
-        # Hugging Face's snapshot directory is addressed by the pinned commit.
-        return
-    receipt_path, manifest_path = dataset_root / "READY.json", dataset_root / "DOWNLOAD_MANIFEST.json"
-    if not receipt_path.is_file() or not manifest_path.is_file():
-        raise ValueError("Provide the pinned HF snapshot or a verified dataset with provenance receipts")
-    receipt = json.loads(receipt_path.read_text())
-    manifest = json.loads(manifest_path.read_text())
-    if (receipt.get("repo"), receipt.get("revision"), receipt.get("complete")) != (
-        DATASET_REPO,
-        DATASET_REVISION,
-        True,
-    ):
-        raise ValueError("Dataset receipt does not identify the pinned release")
-    if (manifest.get("repo"), manifest.get("revision")) != (DATASET_REPO, DATASET_REVISION):
-        raise ValueError("Dataset manifest does not identify the pinned release")
-    files = {item["rfilename"]: item for item in manifest["files"]}
+    """Check the release hashes recorded from the pinned Hugging Face tree."""
+    identities = json.loads(Path(__file__).with_name("dataset-file-identity.json").read_text())
     for track in tracks:
         for game in games:
             relative = f"{track}/{game}.parquet"
-            entry = files[relative]
+            entry = identities[relative]
             path = dataset_root / relative
-            digest = hashlib.sha256()
             with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-                    digest.update(block)
-            if path.stat().st_size != entry["size"] or digest.hexdigest() != entry["lfs"]["sha256"]:
-                raise ValueError(f"Dataset file does not match its receipt: {relative}")
+                digest = hashlib.file_digest(stream, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else None
+                if digest is None:  # The author tooling also runs on Python 3.10.
+                    sha = hashlib.sha256()
+                    for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                        sha.update(block)
+                    digest = sha.hexdigest()
+            if path.stat().st_size != entry["size"] or digest != entry["sha256"]:
+                raise ValueError(f"Dataset file differs from the pinned release: {relative}")
+
+
+def write_prepared_rows(output: Path, records: Iterator[dict]) -> Path:
+    """Replace a completed dataset atomically after all rows have been serialized."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=output.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            for row in records:
+                stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+            stream.close()
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return output
 
 
 def source_messages(prompt: dict, *, reasoning_model: bool = True) -> list[dict]:
@@ -191,17 +194,9 @@ def prepare(
             )
         )
     validate_source(Path(dataset_root), tracks, games)
-    output_fpath = Path(output_fpath)
-    output_fpath.parent.mkdir(parents=True, exist_ok=True)
-    # Never turn a partial write into an apparently complete prepared dataset.
-    temporary = output_fpath.with_suffix(output_fpath.suffix + ".partial")
-    if output_fpath.exists() or temporary.exists():
-        raise FileExistsError(f"Refusing to overwrite prepared dataset: {output_fpath}")
-    with temporary.open("x", encoding="utf-8") as stream:
-        for row in rows(Path(dataset_root), tracks, games, limit, reasoning_model=reasoning_model):
-            stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-    temporary.rename(output_fpath)
-    return output_fpath
+    return write_prepared_rows(
+        Path(output_fpath), rows(Path(dataset_root), tracks, games, limit, reasoning_model=reasoning_model)
+    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 config_paths:
-  - resources_servers/vs_bench_reference/configs/vs_bench_reference.yaml
+  - resources_servers/vs_bench_reference/configs/vs_bench_shared.yaml
 
 vs_bench_gameplay_agent:
   responses_api_agents:
@@ -20,6 +20,12 @@ vs_bench_gameplay_agent:
 vs_bench_gameplay_environment_server:
   environment_servers:
     single_agent_turn_legacy:
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: ${vs_bench_task_image}
+        workdir: /tmp
+        network: no_network
+        ttl_s: 25200
       resources_server:
         type: resources_servers
         name: vs_bench_reference_resources_server

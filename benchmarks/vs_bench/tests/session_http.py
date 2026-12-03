@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from types import SimpleNamespace
@@ -19,15 +20,23 @@ from resources_servers.vs_bench_reference.app import VSBenchReferenceConfig, VSB
 @contextmanager
 def episode_client(agent):
     client = MagicMock(spec=ServerClient)
-    client.global_config_dict = {"agent": {"responses_api_agents": {"vs_bench": {}}}}
+    client.global_config_dict = {
+        "agent": {"responses_api_agents": {"vs_bench": {}}},
+        "sandbox": {"docker": {"create": {"use_init": True}}},
+    }
+    agent.server_client.global_config_dict = client.global_config_dict
+    task_image = os.environ["VS_BENCH_TEST_TASK_IMAGE"]
+    author_root, author_python = agent.config.author_root, agent.config.author_python
+    agent.config.author_root, agent.config.author_python = "/opt/vs-bench/author", "python3"
     resources = VSBenchReferenceServer(
         config=VSBenchReferenceConfig(
             name="resource",
             host="127.0.0.1",
             port=8002,
             entrypoint="",
-            author_root=agent.config.author_root,
-            author_python=agent.config.author_python,
+            author_root=author_root,
+            author_python=author_python,
+            verifier_image=task_image,
         ),
         server_client=client,
     )
@@ -58,6 +67,7 @@ def episode_client(agent):
                 headers=headers,
                 cookies=cookies,
                 read=AsyncMock(return_value=result.content),
+                content=SimpleNamespace(read=AsyncMock(return_value=result.content)),
             )
 
         client.post = AsyncMock(side_effect=post)
@@ -70,6 +80,8 @@ def episode_client(agent):
                 entrypoint="",
                 agent_server={"type": "responses_api_agents", "name": "agent"},
                 resources_server={"type": "resources_servers", "name": "resource"},
+                sandbox_provider="sandbox",
+                sandbox_config={"image": task_image, "workdir": "/tmp", "network": "no_network", "ttl_s": 25200},
             ),
             server_client=client,
         )

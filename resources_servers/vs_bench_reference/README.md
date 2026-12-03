@@ -1,8 +1,8 @@
 # VS-Bench reference resources server
 
 This verifier delegates strategic reasoning and perception scoring to the
-pinned VS-Bench reference source. Perception runs in a Bubblewrap sandbox:
-the upstream scorer evaluates model output as Python. See the
+pinned VS-Bench reference source. Gym runs perception scoring in a separate offline verifier sandbox. The board
+grades require literal numeric grids of the expected dimensions. See the
 [benchmark README](../../benchmarks/vs_bench/README.md) for source identity,
 the separately identified KAZ correction, deployment prerequisites, and
 scoring limitations.
@@ -34,6 +34,7 @@ reads the completed setup receipt and validates source identity without network
 access. Test setup reuses that receipt on subsequent runs. It never installs
 dependencies during normal server startup.
 
-To use an explicitly provisioned runtime instead, set both
-`VS_BENCH_AUTHOR_ROOT` to a validated source export and
-`VS_BENCH_AUTHOR_PYTHON` to its Python 3.10 interpreter. Partial overrides fail.
+For deployed perception, set `VS_BENCH_VERIFIER_IMAGE` to the offline image
+containing the pinned author runtime and perception data. The standalone
+reasoning-parser fixture accepts `VS_BENCH_AUTHOR_ROOT` and
+`VS_BENCH_AUTHOR_PYTHON` as a pair for a provisioned local runtime.

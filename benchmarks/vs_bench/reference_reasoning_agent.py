@@ -47,13 +47,15 @@ async def run(author_root, task, incoming, outgoing):
     importlib.import_module("envs." + task["game"])
     environment = object.__new__(BaseEnv._registry[task["game"]])
     calls = 0
+    transport_errors = 0
 
     async def create(**kwargs):
-        nonlocal calls
+        nonlocal calls, transport_errors
         calls += 1
         send(outgoing, {"type": "model_request", "request": kwargs})
         reply = receive(incoming)
         if reply.get("type") != "model_response":
+            transport_errors += 1
             raise RuntimeError("Model bridge did not return a response")
         return chat_response(reply)
 
@@ -65,16 +67,19 @@ async def run(author_root, task, incoming, outgoing):
     agent.max_errors = task["max_errors"]
     if task.get("track", "reasoning") == "reasoning":
         action, info = await agent.predict(task["dataset_row"], environment.regex_patterns)
-        result = {"action": action}
+        failures = list(info["exception"].values())
+        exhausted = action == -99999999 and bool(failures) and failures[-1]["type"] != "ValueError"
+        result = {"action": action, "exhausted": exhausted}
     elif task["track"] == "perception":
         response, info = await agent.perception(task["dataset_row"]["prompt"], environment.schema)
-        result = {"answer": response}
+        result = {"answer": response, "exhausted": response is None}
     else:
         raise ValueError("Unknown benchmark track")
     return {
         "type": "complete",
         **result,
         "model_calls": calls,
+        "transport_errors": transport_errors,
         "exception_types": [item["type"] for item in info["exception"].values()],
     }
 
