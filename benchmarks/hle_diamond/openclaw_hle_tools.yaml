@@ -77,7 +77,9 @@ hle_diamond_openclaw_reference_agent:
         image: ${oc.env:OPENCLAW_REFERENCE_SANDBOX_IMAGE,gym-hle-reference-bare:local}
         # The TTL starts when the seed creates the sandbox, so it covers the ready wait (ready_timeout_s, 1,200 s,
         # which bounds the image pull), the runtime upload (sandbox_install_timeout_seconds) and the run budget:
-        # 1,200 + 1,800 + 14,400.
+        # 1,200 + 1,800 + 14,400. The sum is nominal, not a hard bound: the install timeout applies to each
+        # setup step (prepare, upload, version check) and is counted once, and no time is left after a run that
+        # uses its full budget (README, Agent sessions > Sandbox, "Known limit").
         ttl_s: 17400
         workdir: /workspace
         entrypoint:
