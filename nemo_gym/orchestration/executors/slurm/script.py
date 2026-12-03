@@ -872,8 +872,21 @@ exited) echo "  {name} died during startup."; exit 1 ;;
 esac"""
 _COLLECTOR_STARTS = 5
 
-# A port a raw flag sets for a service, such as Ray's `--dashboard-port=8266` or `--dashboard-port 8266`.
-_PORT_FLAG = re.compile(r"--[\w-]*port(?:=|\s+)(\d+)\b")
+
+def _raw_flag_ports(text: str) -> set[int]:
+    """Ports that raw flags set, read as the shell passes them on: `--dashboard-port=8266`, `--dashboard-port '8266'`."""
+    try:
+        words = shlex.split(text)
+    except ValueError:  # Not one shell command line, such as an unbalanced quote: drop the quotes instead.
+        words = re.sub(r"[\"']", "", text).split()
+    ports = set()
+    for word, following in zip(words, [*words[1:], ""]):
+        flag, assigned, value = word.partition("=")
+        if flag == "--port" or (flag.startswith("--") and flag.endswith(("-port", "_port"))):
+            value = value if assigned else following
+            if value.isascii() and value.isdigit():
+                ports.add(int(value))
+    return ports
 
 
 def _collector_reserved_ports(config: SubmitConfig) -> list[int]:
@@ -894,7 +907,7 @@ def _collector_reserved_ports(config: SubmitConfig) -> list[int]:
             for item in value:
                 collect(item)
         elif isinstance(value, str):
-            ports.update(int(port) for port in _PORT_FLAG.findall(value))
+            ports.update(_raw_flag_ports(value))
 
     for service in config.deployed_services.values():
         collect(service.model_dump())

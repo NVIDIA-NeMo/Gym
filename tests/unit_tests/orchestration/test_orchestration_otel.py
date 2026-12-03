@@ -48,7 +48,11 @@ from nemo_gym.orchestration.executors.slurm import chain as slurm_chain
 from nemo_gym.orchestration.executors.slurm import executor as slurm_executor
 from nemo_gym.orchestration.executors.slurm import judge_job as slurm_judge_job
 from nemo_gym.orchestration.executors.slurm.resume_script import render_resume_epilogue
-from nemo_gym.orchestration.executors.slurm.script import _collector_command, build_sbatch_script
+from nemo_gym.orchestration.executors.slurm.script import (
+    _collector_command,
+    _collector_reserved_ports,
+    build_sbatch_script,
+)
 from nemo_gym.orchestration.jobs import RESOLVED_CONFIG_NAME
 
 
@@ -770,9 +774,21 @@ def test_the_collector_leaves_the_ports_of_the_jobs_own_services_free():
     assert picked == (5439, 5440, 5441)
 
 
-@pytest.mark.parametrize("flag", ["--dashboard-port=4322", "--dashboard-port 4322"])
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--dashboard-port=4322",
+        "--dashboard-port 4322",
+        '--dashboard-port="4322"',
+        "--dashboard-port '4322'",
+        "'--dashboard-port=4322'",
+        # Not valid shell: the quotes are dropped and the flag still counts.
+        '--dashboard-port=4322 --note "unclosed',
+    ],
+)
 def test_the_collector_leaves_a_port_a_raw_flag_sets_free(flag):
     # Job id 426 starts at the slot 4320-4322, and the Ray head binds its dashboard on 4322 after the collector starts.
+    # The shell passes Ray the port without the quotes.
     services = {
         "policy": {"type": "vllm", "container": "vllm:latest", "model": "/checkpoint", "port": 8000},
         "head": {"type": "ray", "container": "ray:latest", "extra_args": f"--include-dashboard=true {flag}"},
@@ -780,6 +796,13 @@ def test_the_collector_leaves_a_port_a_raw_flag_sets_free(flag):
     picked = _picked_collector_ports(_script(_config(services=services)), 426)
     assert 4322 not in picked
     assert picked == (4323, 4324, 4325)
+
+
+@pytest.mark.parametrize("flag", ["--dashboard-port=$PORT", "--dashboard-port", "--dashboard-port=", "--import 4322"])
+def test_a_raw_flag_without_a_literal_port_reserves_nothing(flag):
+    services = {"head": {"type": "ray", "container": "ray:latest", "extra_args": f"--include-dashboard=true {flag}"}}
+    driver = {"container": "gym:latest", "benchmarks": {"scicode": {}}}
+    assert 4322 not in _collector_reserved_ports(_config(services=services, driver=driver))
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/net/tcp"), reason="reads the node's sockets from /proc")
