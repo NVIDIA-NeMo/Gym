@@ -77,6 +77,7 @@ from nemo_gym.models.model_call_capture import (
     _with_report_field,
     _with_stream_report,
     install_model_call_capture,
+    note_stream_failure,
 )
 from nemo_gym.models.responses_streaming import (
     NamespaceMap,
@@ -710,6 +711,10 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 served = await self._serve_responses_sse(request, pending.result(), ns_map, include_created=False)
             except Exception as exc:
                 # The stream is already open, so only a terminal event can report the failure.
+                if isinstance(exc, (ClientResponseError, HTTPException)):
+                    # Capture saves these as before the stream opens, where only they keep their HTTP status
+                    # (``_stream_buffered_responses``).
+                    note_stream_failure(request, exc)
                 code, message = self._streamed_responses_failure(exc)
                 report = _stream_report(failure_log, exc)
                 for event in synthesize_responses_failure_sse(
@@ -838,6 +843,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 try:
                     completion = await pending
                 except Exception as exc:
+                    note_stream_failure(request, exc)
                     if is_propagated_refusal(exc):
                         # Headers are committed, so the refusal the server chose to propagate is
                         # reported as an SSE error carrying the same OpenAI envelope the HTTP path
