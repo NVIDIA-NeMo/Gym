@@ -9,6 +9,9 @@ solvers, OCR) for `benchmarks/hle_diamond/opencode_reference.yaml` (Tavily tools
 `benchmarks/hle_diamond/opencode_hle_tools_full.yaml` (the same tools over all 1000 rows), whose README
 carries the fidelity table of what the presets match and still do not reproduce.
 
+This directory also builds the image targets for Pi, OpenCode 2, Codex and a harness-free image (sections
+below); it lives under `opencode_sandboxed_agent` because the OpenCode image was its first target.
+
 **Protocol source.** [`centerforaisafety/hle`](https://github.com/centerforaisafety/hle) at commit
 `22ed3074b1e7b134bcbc09028d0ba320839b0655`: <!-- pragma: allowlist secret -->
 
@@ -69,7 +72,7 @@ A build without `--target` still produces the OpenCode image above, unchanged.
 
 | Layer | Pin | Why |
 | --- | --- | --- |
-| Node 22.23.2 at `/opt/node` | the release tarball and SHA-256 the OpenCode build stage already pins | Pi runs on Node; `pi_agent` calls it by absolute path, so it is not on `PATH` |
+| Node 22.23.2 at `/opt/node` | the release tarball and SHA-256 of the Dockerfile's `node` build stage, which also runs npm for the OpenCode plugin and Codex stages | Pi runs on Node; `pi_agent` calls it by absolute path, so it is not on `PATH` |
 | Pi at `/opt/pi` | [`pi/package-lock.json`](pi/package-lock.json), identical to `../../pi_sandboxed_agent/offline_science_image`, installed with `npm ci --ignore-scripts` | the harness, at the preset's `sandbox_runtime_dir` (`/opt`); the build checks its version |
 
 It has no OpenCode binary, no OpenCode plugin directory and no `ripgrep`. Unlike the OpenCode image it
@@ -93,7 +96,8 @@ The OpenSandbox section below applies to this target as well.
 same environment with the OpenCode 2.3.2 release binary at `/usr/local/bin/opencode-2.3.2`, for
 `benchmarks/hle_diamond/opencode2_hle_tools.yaml`. The tarball is the `x64-baseline` asset, checked against
 the digest `opencode_agent/runtime.py` pins; `ripgrep` is added as in the OpenCode 1 image. It has no
-OpenCode 1 binary and no plugin directory.
+OpenCode 1 binary and no plugin directory. The build also checks the installed binary against the SHA-256
+that the preset passes as `sandbox_executable_sha256`, and a test holds the two values equal.
 
 Offline verification, run on 2026-11-26 against the local build (image id
 `sha256:3772a22e528a18c8d87a0dea8c2da9d034eaabe82b47fb5a54d7cc12a551f592`, <!-- pragma: allowlist secret -->
@@ -110,6 +114,20 @@ environment with Codex CLI 0.144.4 for `benchmarks/hle_diamond/codex_hle_tools.y
 with `npm ci --ignore-scripts` from the lock in `codex/` (its binary comes as a platform package), laid out
 as `codex_agent`'s `sandbox_runtime_dir` expects: `/opt/codex-runtime/node` and `/opt/codex-runtime/codex`.
 Node stays off `PATH`.
+
+This is not the route `codex_agent/README.md` documents for building the runtime into an image, which is
+`bash install_codex_runtime.sh <dir> <codex_version>`:
+
+| | `install_codex_runtime.sh` | this target |
+| --- | --- | --- |
+| Node | 22.19.0, checked against the `SHASUMS256.txt` it downloads | 22.23.2, the `node` build stage's release, checked against the SHA-256 in the Dockerfile |
+| Codex install | `npm install @openai/codex@<version>`, no lockfile, install scripts not disabled | `npm ci --ignore-scripts --omit=dev` from [`codex/package-lock.json`](codex/package-lock.json), every package fixed by its integrity hash |
+| Runtime directory | `node/`, `codex/`, plus the installer's `home/`, `cache/`, `install.lock` and `ready` | `node/` and `codex/` only |
+
+With `sandbox_runtime_dir` set, `codex_agent` does not run the installer: it runs the directory's
+`codex.js --version` under its `node/bin/node` and requires `codex-cli <codex_version>`, here 0.144.4.
+Codex 0.144.4 on Node 22.23.2 has passed that check at build time and in one benchmark row (OpenSandbox
+cell runs, below). It has not been compared with a runtime built by the installer on Node 22.19.0.
 
 Offline verification, run on 2026-11-30 against the local build (image id
 `sha256:567884207f1c95429f522ed92e90b44810212f8c9bd9b59ce2ffcf1234cc26ca`, <!-- pragma: allowlist secret -->
@@ -134,6 +152,13 @@ listed exactly the 34 distributions of `requirements.lock`; none of
 `node npm opencode rg pi curl git gcc sage lean z3` is on `PATH`.
 
 The OpenSandbox section below applies to this target as well.
+
+## Rebuild check
+
+On 2026-12-03 the Dockerfile gained the shared `node` build stage (the Pi and Codex stages no longer
+start from the OpenCode plugin stage) and the OpenCode 2 binary digest check. All five targets were then
+rebuilt on the machine that holds the layer cache of the builds above, and each kept the image id recorded
+in its section. A build without that cache was not tried.
 
 ## Refreshing the lock
 
