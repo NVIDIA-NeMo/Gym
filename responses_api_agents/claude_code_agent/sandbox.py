@@ -25,7 +25,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.sandbox import read_text, upload_text
+from nemo_gym.sandbox import SandboxAccess, read_text, upload_text
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from responses_api_agents.claude_code_agent.observability import (
     ClaudeCodeTranscripts,
@@ -39,6 +39,19 @@ LOG = logging.getLogger(__name__)
 # ANTHROPIC_ and CLAUDE_CODE_ begin the names of Claude Code's own settings, among them the model endpoint and
 # the credentials. NEMO_GYM_ begins the names of the variables that Gym sets for the harness.
 _RESERVED_ACCESS_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_", "NEMO_GYM_")
+
+
+def unreserved_access_env(access: SandboxAccess | None) -> dict[str, str]:
+    """The SandboxAccess.env entries whose names begin with no reserved prefix.
+
+    The seed checks these entries. The activation forwards them to Claude Code, apart from PWD and the names that
+    the adapter sets itself.
+    """
+    return {
+        key: value
+        for key, value in (access.env if access else {}).items()
+        if not key.startswith(_RESERVED_ACCESS_ENV_PREFIXES)
+    }
 
 
 class HarnessProcessInfo(BaseModel):
@@ -198,28 +211,20 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             stdin = f"{directory}/prompt.txt"
             await upload_text(self.session.sandbox, path=stdin, text=prompt)
         command, env = payload["command"], payload["env"]
-        access = self.request.sandbox_access
-        access_env = {
-            key: value
-            for key, value in (access.env if access else {}).items()
-            if not key.startswith(_RESERVED_ACCESS_ENV_PREFIXES)
-        }
-        if access_env:
-            # shell_assignments rejects an entry whose name is not a shell variable name. env(1), which sets the
-            # entries below, could take such a name for an option or for an assignment to another variable.
-            shell_assignments({"access_env": access_env})
-            # env(1) sets the entries for the CLI alone. An entry replaces a variable of the same name of the
-            # sandbox. No entry becomes a variable of the runner's shell, where one named like a runner parameter,
-            # such as ``command``, would replace it. The names in ``env`` are left out, so the adapter's own
-            # variables keep their values, and so is PWD, which the runner's ``cd`` sets.
-            assignments = [f"{key}={value}" for key, value in access_env.items() if key not in env and key != "PWD"]
-            if assignments:
-                if "PATH" in env:
-                    # The runner searches the PATH of its shell for env(1). That PATH stays the sandbox's, and
-                    # env(1) sets the adapter's PATH for the CLI.
-                    assignments.append(f"PATH={env['PATH']}")
-                    env = {key: value for key, value in env.items() if key != "PATH"}
-                command = ["env", *assignments, *command]
+        access_env = unreserved_access_env(self.request.sandbox_access)
+        # env(1) sets the entries for the CLI alone. The seed has refused an entry whose name is not a shell variable
+        # name. An entry replaces a variable of the same name of the sandbox. No entry becomes a variable of the
+        # runner's shell, where one named like a runner parameter, such as ``command``, would replace it. The names
+        # in ``env`` are left out, so the adapter's own variables keep their values, and so is PWD, which the
+        # runner's ``cd`` sets.
+        assignments = [f"{key}={value}" for key, value in access_env.items() if key not in env and key != "PWD"]
+        if assignments:
+            if "PATH" in env:
+                # The runner searches the PATH of its shell for env(1). That PATH stays the sandbox's, and env(1)
+                # sets the adapter's PATH for the CLI.
+                assignments.append(f"PATH={env['PATH']}")
+                env = {key: value for key, value in env.items() if key != "PATH"}
+            command = ["env", *assignments, *command]
         # Regular files avoid waiting for detached task services to close inherited pipes.
         params = {
             "cwd": payload["cwd"],

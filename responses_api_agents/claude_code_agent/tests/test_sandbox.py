@@ -238,6 +238,33 @@ async def test_unusable_network_access_is_rejected_before_connecting(monkeypatch
     constructor.connect.assert_not_awaited()
 
 
+@pytest.mark.parametrize(("name", "value"), [("BAD-NAME", "secret"), ("-i", "secret"), ("TASK_TOKEN", "secret\0")])
+def test_invalid_sandbox_access_env_entry_is_a_terminal_seed_refusal(monkeypatch, name, value):
+    # The sandbox would accept the runtime setup, so a seed that is not refused answers HTTP 200.
+    remote = SimpleNamespace(sandbox_id="sandbox-actual", exec=AsyncMock(return_value=result()), upload=AsyncMock())
+    constructor = MagicMock()
+    constructor.connect = AsyncMock(return_value=remote)
+    monkeypatch.setattr(app, "AsyncSandbox", constructor)
+    create_provider = MagicMock()
+    monkeypatch.setattr(app, "create_provider", create_provider)
+    monkeypatch.setattr(app, "install_sandbox_runtime", AsyncMock())
+    instance = agent()
+    body = seed()
+    # Claude Code does not receive the second entry, so the seed does not check it.
+    body.sandbox_access.env = {name: value, "ANTHROPIC_BAD-NAME": "secret"}
+    with TestClient(instance.setup_webserver()) as client:
+        refused = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+    # An input another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500 at activation.
+    assert refused.status_code == 422, refused.text
+    # The refusal lists names only: a value can be a credential.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {[name]}")
+    assert "secret" not in detail
+    create_provider.assert_not_called()
+    constructor.connect.assert_not_awaited()
+    assert body.agent_session_id not in instance._session_records
+
+
 def test_setup_without_bash_names_it(tmp_path):
     # A non-root image without bash must fail at setup with a message, not with a bare 127 later.
     bindir = tmp_path / "bin"

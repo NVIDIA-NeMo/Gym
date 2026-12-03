@@ -182,11 +182,6 @@ def test_adapter_path_without_env_still_starts_claude_with_the_entries(tmp_path)
     assert (tmp_path / "events.jsonl").read_text() == f"{path}\nx\nit's set\n"
 
 
-def test_sandbox_access_env_entry_with_an_invalid_name_is_rejected(tmp_path):
-    with pytest.raises(ValueError, match="Invalid environment variable names"):
-        stage(tmp_path, ["true"], access_env={"-i": "value"})
-
-
 @pytest.mark.parametrize(
     "access_env",
     [None, {"ANTHROPIC_BASE_URL": "http://must-not-apply"}, {"GYM_VALUE": "must-not-apply"}, {"PWD": "/nowhere"}],
