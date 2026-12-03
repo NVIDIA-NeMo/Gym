@@ -2,7 +2,8 @@
 # with the OpenCode 2 release that opencode_agent pins (runtime.py, OPENCODE_V2_VERSION) instead of the
 # offline_science profile's OpenCode 1 release. The binary comes from the `opencode2` target of the HLE-Diamond
 # reference image (responses_api_agents/opencode_sandboxed_agent/hle_reference_image,
-# `docker build --target opencode2`), which holds upstream's Python environment, ripgrep and that binary.
+# `docker build --target opencode2`), which holds upstream's Python environment, ripgrep and that binary; the
+# image build checks the installed binary against the sandbox_executable_sha256 set below.
 #
 # The agent keeps its name (hle_diamond_opencode_reference_agent), so sandbox_docker_local.yaml refuses this
 # preset too unless HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is set. Like opencode_hle_tools.yaml it redeclares no

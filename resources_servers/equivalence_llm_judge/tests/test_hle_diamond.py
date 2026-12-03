@@ -1253,15 +1253,16 @@ class TestLocalDockerOverride:
 
 class TestReferencePreset:
     """opencode_reference.yaml: opencode_search.yaml on the reference image under upstream's egress policy
-    (docs/evaluation-with-tools.md), which sandbox_docker_local.yaml may lift only when acknowledged."""
+    (docs/evaluation-with-tools.md). TestLocalDockerOverride checks that sandbox_docker_local.yaml lifts that
+    policy only when acknowledged."""
 
     # The presets on the reference agent: the Tavily tools, upstream's web_tools, and web_tools over the full set.
     PRESETS = ["opencode_reference.yaml", "opencode_hle_tools.yaml", "opencode_hle_tools_full.yaml"]
 
     @staticmethod
-    def _agents(monkeypatch, *files: str, preset: str = "opencode_reference.yaml"):
+    def _agents(monkeypatch, *, preset: str = "opencode_reference.yaml"):
         monkeypatch.delenv("OPENCODE_REFERENCE_SANDBOX_IMAGE", raising=False)
-        resolved = _resolve(preset, *files)
+        resolved = _resolve(preset)
         return resolved, get_first_server_config_dict(resolved, REFERENCE_AGENT)
 
     def test_reference_agent_is_the_search_agent_on_the_reference_image_with_enforced_egress(self, monkeypatch):
@@ -1318,10 +1319,10 @@ class TestPiHleToolsPreset:
     PRESET = "pi_hle_tools.yaml"
 
     @staticmethod
-    def _agent(monkeypatch, *files: str):
+    def _agent(monkeypatch):
         monkeypatch.delenv("PI_REFERENCE_SANDBOX_IMAGE", raising=False)
         monkeypatch.setenv("PI_SANDBOX_IMAGE", "gym-pi-science:local")
-        resolved = _resolve(TestPiHleToolsPreset.PRESET, *files)
+        resolved = _resolve(TestPiHleToolsPreset.PRESET)
         return resolved, get_first_server_config_dict(resolved, PI_REFERENCE_AGENT)
 
     def test_agent_is_the_pi_search_agent_on_the_reference_image_with_the_upstream_tools(self, monkeypatch):
@@ -1450,9 +1451,9 @@ class TestHermesHleToolsPreset:
     PRESET = "hermes_hle_tools.yaml"
 
     @staticmethod
-    def _agent(monkeypatch, *files: str):
+    def _agent(monkeypatch):
         monkeypatch.delenv("HERMES_REFERENCE_SANDBOX_IMAGE", raising=False)
-        resolved = _resolve(TestHermesHleToolsPreset.PRESET, *files)
+        resolved = _resolve(TestHermesHleToolsPreset.PRESET)
         return resolved, get_first_server_config_dict(resolved, HERMES_REFERENCE_AGENT)
 
     def test_agent_is_a_hermes_session_bound_to_the_judge_with_the_upstream_tools_only(self, monkeypatch):
@@ -1520,11 +1521,10 @@ class TestCodexAndOpenClawHleToolsPresets:
     wiring, the config class and the sandbox lifetime; TestReasoningEffort that the presets set no effort."""
 
     CASES = [
-        # preset, agent, harness, image env var, default image, tool names as the harness shows them
+        # preset, agent, image env var, default image, tool names as the harness shows them
         (
             "codex_hle_tools.yaml",
             CODEX_REFERENCE_AGENT,
-            "codex_agent",
             "CODEX_REFERENCE_SANDBOX_IMAGE",
             "gym-codex-hle-reference:local",
             "mcp__web_tools__web_search and mcp__web_tools__web_fetch",
@@ -1532,16 +1532,15 @@ class TestCodexAndOpenClawHleToolsPresets:
         (
             "openclaw_hle_tools.yaml",
             OPENCLAW_REFERENCE_AGENT,
-            "openclaw_agent",
             "OPENCLAW_REFERENCE_SANDBOX_IMAGE",
             "gym-hle-reference-bare:local",
             "web_tools__web_search and web_tools__web_fetch",
         ),
     ]
 
-    @pytest.mark.parametrize(("preset", "agent_name", "harness", "image_env", "image", "tool_names"), CASES)
+    @pytest.mark.parametrize(("preset", "agent_name", "image_env", "image", "tool_names"), CASES)
     def test_agent_is_bound_to_the_judge_with_opencode_hle_tools_settings(
-        self, preset, agent_name, harness, image_env, image, tool_names, monkeypatch
+        self, preset, agent_name, image_env, image, tool_names, monkeypatch
     ):
         monkeypatch.delenv(image_env, raising=False)
         resolved, opencode = _resolve(preset), _resolve("opencode_hle_tools.yaml")
