@@ -165,6 +165,28 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
     default_action: OutcomeAction = OutcomeAction.FAIL
 
 
+# Statuses with which a model endpoint refuses the caller's credentials.
+CREDENTIAL_REJECTION_STATUS_CODES = frozenset({401, 403})
+
+
+def agent_outcome_credentials_rejected(response: "NeMoGymResponse") -> bool:
+    """Whether a failed reply's outcome is a model endpoint that refused the credentials (HTTP 401 or 403).
+
+    The outcome is a plain ``model_request_error`` with a status, and the default policy ends the episode on it like
+    any other unretryable status. No retry can succeed until the credentials are fixed, so the environment reports
+    ``PROVIDER_CREDENTIALS_REJECTED`` for it: the kind that makes the collector stop the evaluation with the recover
+    hint (``gym eval resubmit --recover``), instead of masking the remaining tasks one by one.
+    """
+    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
+    if response.status != "failed" or raw is None:
+        return False
+    try:
+        outcome = AgentOutcome.model_validate_json(raw)
+    except ValidationError:
+        return False
+    return outcome.failure_kind == MODEL_REQUEST_ERROR and outcome.status_code in CREDENTIAL_REJECTION_STATUS_CODES
+
+
 def agent_outcome_policy(
     response: "NeMoGymResponse",
     *,

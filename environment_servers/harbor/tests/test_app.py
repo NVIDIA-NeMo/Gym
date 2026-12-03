@@ -1537,6 +1537,20 @@ class TestAgentStage:
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes
 
+    @pytest.mark.parametrize("status_code, rejected", [(401, True), (403, True), (404, False)])
+    async def test_a_model_endpoint_that_refuses_the_credentials_fails_with_the_kind_that_stops_the_evaluation(
+        self, tmp_path, monkeypatch, status_code, rejected
+    ):
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        server.server_client.turn_response = self.failed_turn(
+            f'{{"failure_kind":"model_request_error","status_code":{status_code}}}'
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure.stage == "agent" and response.failure.terminal is True
+        assert (response.failure.failure_kind == "provider_credentials_rejected") is rejected
+
     async def test_failed_agent_response_with_a_verify_cause_is_scored(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         server.server_client.turn_response = self.failed_turn('{"failure_kind":"agent_limit"}')
