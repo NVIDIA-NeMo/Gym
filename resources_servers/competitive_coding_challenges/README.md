@@ -221,14 +221,14 @@ Where each part runs:
    CPUs when its template is built and ignores `resources`, so build the template with at least
    `test_batch_size` CPUs. The runner also compares its own cgroup's OOM-kill and refused-fork
    counts before and after grading. The grade is scored as graded either way, as the official judge
-   scores it, so this check never masks a row: a submission that forks until the sandbox refuses, or
-   runs it out of memory, scores 0. When a count rose, the Resources Server logs a warning that names
-   the counters, because a sandbox too small in memory or process slots scores correct code 0 the
-   same way. Such warnings across many rows mean the sandbox needs more memory or a higher process
-   limit, or a lower `test_batch_size`. A test that goes over its own memory limit fails without a
-   kill and logs nothing. On Linux 6.11 or later, a fork refused by a parent cgroup's limit, such as
-   a Kubernetes pod limit, is not counted in the sandbox's own cgroup, so it logs nothing; Docker's
-   `--pids-limit` is the sandbox's own.
+   scores it, so this check never masks a row, and a submission that exhausts the sandbox scores what
+   it earned. When a count rose, the Resources Server logs a warning that names the counters, because
+   a sandbox too small in memory or process slots scores correct code 0 the same way. Such warnings
+   across many rows mean the sandbox needs more memory or a higher process limit, or a lower
+   `test_batch_size`. A test that goes over its own memory limit fails without a kill and logs
+   nothing. On Linux 6.11 or later, a fork refused by a parent cgroup's limit, such as a Kubernetes
+   pod limit, is not counted in the sandbox's own cgroup, so it logs nothing; Docker's `--pids-limit`
+   is the sandbox's own.
 
    **Concurrency.** `num_parallel_requests` (16) caps the grades each server worker runs at once,
    in lent verifier sandboxes and in its own. The shipped pairing admits at most
