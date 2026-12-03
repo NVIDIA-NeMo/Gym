@@ -155,10 +155,11 @@ def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: py
     # Resources lends its no-network task sandbox; the agent never creates one.
     assert agent_config.sandbox_provider is None
     assert agent_config.opencode_config["permission"]["bash"]["*git fetch*"] == "deny"
-    settings = get_first_server_config_dict(config, "deepswe_opencode_agent")
-    assert [(dataset.name, dataset.num_repeats) for dataset in settings.datasets] == [("deepswe_v1_1", 10)]
     resources = get_first_server_config_dict(config, "deepswe_opencode_resources_server")
-    assert agent_config.resources_server.name == "deepswe_opencode_resources_server"
+    assert [(dataset.name, dataset.num_repeats) for dataset in resources.datasets] == [("deepswe_v1_1", 10)]
+    # The Environment Server routes the deepswe taskset to the resources server; the agent has no binding of its own.
+    assert agent_config.resources_server is None
+    assert config.environment_server_routes == {"deepswe": "deepswe_environment_server"}
     # DeepSWE has one manifest, so its resources server admits OpenCode and every harness preset's agent.
     assert list(resources.allowed_agents) == [
         "opencode_agent",
@@ -171,8 +172,8 @@ def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: py
     assert resources.enforce_agent_no_network is True
     assert resources.sandbox_model_server.name == agent_config.model_server.name
     environment = config.deepswe_environment_server.environment_servers
-    assert list(environment) == ["single_agent_turn_legacy"]
-    episode = environment.single_agent_turn_legacy
+    assert list(environment) == ["single_agent_turn"]
+    episode = environment.single_agent_turn
     assert episode.agent_server.name == "deepswe_opencode_agent"
     assert episode.resources_server.name == "deepswe_opencode_resources_server"
     # An episode ends before the provider reclaims its agent sandbox.
@@ -190,8 +191,8 @@ def test_nemotron_overlays_bind_deepswe_opencode_sessions(staged: bool, monkeypa
     assert agent_config.sandbox_executable_sha256 == (
         "0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded"  # pragma: allowlist secret
     )
-    settings = get_first_server_config_dict(config, "deepswe_opencode_agent")
-    assert [(dataset.name, dataset.num_repeats) for dataset in settings.datasets] == (
+    resources = get_first_server_config_dict(config, "deepswe_opencode_resources_server")
+    assert [(dataset.name, dataset.num_repeats) for dataset in resources.datasets] == (
         [("deepswe_v1_1", 5)] if staged else []
     )
     environment = get_first_server_config_dict(config, "deepswe_environment_server")
