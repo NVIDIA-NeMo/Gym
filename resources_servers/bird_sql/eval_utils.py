@@ -412,10 +412,7 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
     statements = [s for s in parsed if s is not None and not isinstance(s, exp.Semicolon)]
     if len(statements) != 1 or not isinstance(statements[0], exp.Query):
         return "not_a_single_query"
-    # `WITH total(x) AS ...` and `FROM "t" AS string_agg(y)` are no calls: a CTE or table alias with its column list.
-    cte_names = {cte.alias.upper() for cte in statements[0].find_all(exp.CTE)} | {
-        a.name.upper() for a in statements[0].find_all(exp.TableAlias) if a.columns
-    }
+    cte_names = {cte.alias.upper() for cte in statements[0].find_all(exp.CTE)}  # `WITH total(x) AS ...` is no call
     for i, tok in enumerate(tokens[:-1]):
         nxt = tokens[i + 1]
         if tok.token_type != TokenType.IDENTIFIER and nxt.token_type == TokenType.L_PAREN:
@@ -655,9 +652,7 @@ async def execute_snowflake_async(
         def on_start() -> None:
             loop.call_soon_threadsafe(lambda: started.done() or started.set_result(time.monotonic()))
 
-        worker = asyncio.ensure_future(
-            asyncio.to_thread(execute_snowflake, snowflake, db_id, sql, connections, cancelled, on_start)
-        )
+        worker = _start_snowflake_thread(loop, snowflake, db_id, sql, connections, cancelled, on_start)
         try:
             await asyncio.wait(
                 {worker, started}, timeout=_SNOWFLAKE_SETUP_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED
@@ -676,17 +671,50 @@ async def execute_snowflake_async(
                 return None
         except asyncio.CancelledError:
             # The request was cancelled: stop the query and wait for its thread before the slot is released, even if
-            # cancelled again meanwhile or the engine's interrupt fails, then let the cancellation through. A thread
-            # that never ends (a connect that never returns) keeps its slot: the limit holds over finishing.
-            stop = asyncio.ensure_future(_stop_snowflake_worker(snowflake, worker, connections, cancelled))
-            while not stop.done():
+            # cancelled again meanwhile (the stop then starts over) or the engine's interrupt fails, then let the
+            # cancellation through. A thread that never ends (a connect that never returns) keeps its slot: the limit
+            # holds over finishing.
+            while not worker.done():
                 try:
-                    await asyncio.wait({stop})
+                    await _stop_snowflake_worker(snowflake, worker, connections, cancelled)
                 except asyncio.CancelledError:
                     continue
-            if not stop.cancelled():
-                stop.exception()  # retrieved here: the caller sees the cancellation
+                except Exception:
+                    break  # raised only once the thread has ended; the caller sees the cancellation
             raise
+
+
+def _start_snowflake_thread(
+    loop: asyncio.AbstractEventLoop,
+    snowflake: Any,
+    db_id: str,
+    sql: str,
+    connections: list[Any],
+    cancelled: threading.Event,
+    on_start: Callable[[], None],
+) -> asyncio.Future:
+    """Run ``execute_snowflake`` on its own thread and return a future for its outcome, done only once the thread has
+    ended. A plain future, not a task: cancelling every task (``asyncio.run`` shutting down) can't mark it done while
+    the thread still runs, as it could a ``to_thread`` task."""
+    outcome: asyncio.Future = loop.create_future()
+
+    def settle(value: Any, error: BaseException | None) -> None:
+        if not outcome.done():
+            outcome.set_exception(error) if error is not None else outcome.set_result(value)
+
+    def run() -> None:
+        value, error = None, None
+        try:
+            value = execute_snowflake(snowflake, db_id, sql, connections, cancelled, on_start)
+        except BaseException as e:  # handed to the awaiting request
+            error = e
+        try:
+            loop.call_soon_threadsafe(settle, value, error)
+        except RuntimeError:
+            pass  # the event loop has closed: nobody is waiting
+
+    threading.Thread(target=run, name="bird-sql-snowflake", daemon=True).start()
+    return outcome
 
 
 async def _stop_snowflake_worker(
@@ -700,8 +728,9 @@ async def _stop_snowflake_worker(
         for conn in list(connections):
             try:
                 snowflake.interrupt(conn)
-            except Exception as e:  # keep the slot until the thread ends anyway; raised once it has
-                failure = failure or e
+                failure = None
+            except Exception as e:  # keep the slot until the thread ends anyway; raised once it has, if still failing
+                failure = e
         await asyncio.wait({worker}, timeout=_SNOWFLAKE_INTERRUPT_RETRY_S)
     if not worker.cancelled():
         worker.exception()  # retrieved here; the caller sees the timeout or failure instead

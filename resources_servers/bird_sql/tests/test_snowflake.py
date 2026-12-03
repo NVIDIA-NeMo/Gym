@@ -270,11 +270,14 @@ async def test_a_setup_that_never_finishes_is_an_engine_failure(monkeypatch):
 
 
 class _BlockingEngine(_SlowEngine):
-    """A query that runs until interrupted (at most ``max_s``); ``interrupt`` raises on its first ``fail_first`` calls."""
+    """A query that runs until interrupted (at most ``max_s``); ``interrupt`` raises on its first ``fail_first`` calls;
+    closing the connection waits for ``closing`` (set by default), so a test can hold a worker thread mid-drain."""
 
-    def __init__(self, fail_first=0, max_s=10.0):
-        super().__init__()
+    def __init__(self, fail_first=0, max_s=10.0, connect_s=0.0):
+        super().__init__(connect_s=connect_s)
         self.stop, self.max_s, self.fail_first, self.interrupts = threading.Event(), max_s, fail_first, 0
+        self.closing = threading.Event()
+        self.closing.set()
 
     def execute(self, sql):
         self.executed += 1
@@ -285,6 +288,10 @@ class _BlockingEngine(_SlowEngine):
         if self.interrupts <= self.fail_first:
             raise RuntimeError("interrupt failed")
         self.stop.set()
+
+    def close(self):
+        self.closing.wait(self.max_s)
+        super().close()
 
 
 async def _until(condition, timeout_s=5.0):
@@ -300,23 +307,45 @@ async def _until(condition, timeout_s=5.0):
 async def test_a_cancelled_request_holds_its_slot_until_its_query_stops(fail_first):
     # Review on #6483: cancelling the request (a client gone, a server shutting down) must stop and drain the worker
     # before the semaphore slot is released, or the next query runs beside a still-running one. The query here ends
-    # only when interrupted, so the slot can't come free by the query finishing on its own; an interrupt that fails
-    # once is retried, and the slot is still held until the thread ends.
+    # only when interrupted, and its connection closes only when the test lets it, so the second cancel provably lands
+    # while the first request is still draining; an interrupt that fails is retried.
     from resources_servers.bird_sql.eval_utils import execute_snowflake_async
 
     engine = _BlockingEngine(fail_first=fail_first)
+    engine.closing.clear()
     sem, sql = asyncio.Semaphore(1), 'SELECT "x" FROM "t"'
     first = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
     await _until(lambda: engine.executed == 1)
     first.cancel()
     second = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
-    await asyncio.sleep(0.05)  # the drain is running
-    first.cancel()  # a second cancel while it drains doesn't release the slot early either
+    await _until(lambda: engine.stop.is_set())  # interrupted; the thread now waits to close its connection
+    first.cancel()  # cancelled again mid-drain
+    await asyncio.sleep(0.1)
+    assert not first.done() and engine.executed == 1 and engine.active == 1  # slot still held, second still queued
+    engine.closing.set()
     with pytest.raises(asyncio.CancelledError):
         await first
-    assert engine.interrupts == fail_first + 1  # interrupted (again after a failed interrupt) to free the slot
-    assert await second == [(1,)]  # the second query ran only once the first's thread had ended
+    assert engine.interrupts >= fail_first + 1
+    assert await second == [(1,)]
     assert (engine.executed, engine.most_active, engine.active) == (2, 1, 0)
+
+
+@requires_fakesnow
+@pytest.mark.asyncio
+async def test_a_request_cancelled_while_connecting_holds_its_slot_until_the_thread_ends():
+    from resources_servers.bird_sql.eval_utils import execute_snowflake_async
+
+    engine = _SlowEngine(connect_s=0.5)
+    sem, sql = asyncio.Semaphore(1), 'SELECT "x" FROM "t"'
+    first = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
+    await _until(lambda: engine.active == 1)  # connecting
+    first.cancel()
+    second = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert await second == [(1,)]
+    # The cancelled worker never ran its query, and the two connections never overlapped.
+    assert (engine.executed, engine.most_active, engine.active) == (1, 1, 0)
 
 
 @requires_fakesnow
@@ -456,7 +485,10 @@ _TABLES = {
         ('SELECT "X" FROM "t" AS a("X")', None),
         ('SELECT "x" FROM "t" AS a("X")', "unknown_column:x"),  # renamed away, though DuckDB folds case
         ('SELECT a.y FROM "t" AS a(y, z)', "alias_columns:A"),  # more names than columns
-        ('SELECT string_agg.y FROM "t" AS string_agg(y)', None),  # an alias with a column list is no function call
+        # An alias named like a refused function still trips the token scan (a known, contrived false positive):
+        # exempting alias names would let a real call of that name through anywhere in the statement.
+        ('SELECT string_agg.y FROM "t" AS string_agg(y)', "duckdb_function:STRING_AGG"),
+        ('SELECT STRING_AGG("STRING_AGG"."x", \',\') FROM "t" AS "STRING_AGG"("x")', "duckdb_function:STRING_AGG"),
     ],
 )
 def test_snowflake_rejection(sql, reason):
