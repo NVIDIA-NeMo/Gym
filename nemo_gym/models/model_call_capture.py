@@ -41,7 +41,7 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import orjson
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
@@ -126,6 +126,16 @@ def note_finish_reason(request: Request, finish_reason: str | None) -> None:
     if not isinstance(execution, dict):
         execution = start_model_execution(request, upstream_attempted=True)
     execution["finish_reason"] = finish_reason
+
+
+def note_stream_failure(request: Request, failure: BaseException) -> None:
+    """Note the failure that a route reports in the terminal event of a stream, which capture saves with the call.
+
+    Such a stream sent its HTTP status 200 before the backend call failed. Capture saves the call as it saves one
+    whose route raises the failure: with the failure's category and failure report, and with the HTTP status of the
+    backend beside the 200.
+    """
+    request.state.nemo_gym_stream_failure = failure
 
 
 class ModelCallCaptureConfig(BaseModel):
@@ -850,6 +860,11 @@ def _classify_exception(exc: BaseException) -> str:
     return "exception"
 
 
+def _classify_failure(exc: BaseException, status_code: Optional[int]) -> str:
+    """Normalized error_category of a failed call: from its HTTP status, or from ``exc`` without an error status."""
+    return (_classify_status(status_code) if isinstance(status_code, int) else None) or _classify_exception(exc)
+
+
 def _exception_http_details(exc: BaseException) -> tuple[Optional[int], bytes]:
     def read_attr(value: Any, name: str) -> Any:
         try:
@@ -1106,9 +1121,13 @@ def _record(
     response_raw: Optional[str] = None,
     execution: Optional[ModelExecutionOutcome] = None,
     failure: BaseException | None = None,
+    upstream_status_code: Optional[int] = None,
     caller_server: Optional[str] = None,
 ) -> None:
-    """Append one exchange (success or failure). Best-effort: never raises."""
+    """Append one exchange (success or failure). Best-effort: never raises.
+
+    ``upstream_status_code`` is saved where ``execution`` states no status of the backend.
+    """
     request_body = None
     request_raw = None
     if request_bytes:
@@ -1148,6 +1167,8 @@ def _record(
             exchange.update(execution)
             if execution["local_response_reason"] == "context_length_exceeded":
                 exchange["error_category"] = "context_length_exceeded"
+        if exchange.get("upstream_status_code") is None and upstream_status_code is not None:
+            exchange["upstream_status_code"] = upstream_status_code
         if client_assistant_message_id is not None:
             exchange["client_assistant_message_id"] = client_assistant_message_id
         if request_raw is not None:
@@ -1543,8 +1564,7 @@ class _CaptureMiddleware:
             exception_status, exception_body = _exception_http_details(exc)
             upstream_status = state["status"] or exception_status
             upstream_body = bytes(state["body"]) or exception_body
-            error_category = _classify_status(upstream_status) if isinstance(upstream_status, int) else None
-            error_category = error_category or _classify_exception(exc)
+            error_category = _classify_failure(exc, upstream_status)
             # Offload the blocking write+fsync so it never stalls the event loop. Shielded: a cancel that
             # lands while the write is still queued behind busy threads would drop it, and its claim with it.
             try:
@@ -1594,6 +1614,7 @@ class _CaptureMiddleware:
         ttft_ms = state["ttft_ms"]
         request_bytes = bytes(request_body)
         model_server_name = self._model_server_name
+        stream_failure: BaseException | None = request_state.get("nemo_gym_stream_failure")
 
         def _parse_and_record() -> None:
             # Off the event loop: body parse + SSE reassembly is best-effort and fully guarded, so a
@@ -1612,6 +1633,13 @@ class _CaptureMiddleware:
                 except Exception:
                     response_body = None
             error_category = _classify_status(status) if status is not None else None
+            upstream_status = None
+            if error_category is None and stream_failure is not None:
+                # The route reported this failure in the stream; save it as a failure that a route raises.
+                failure_status, _ = _exception_http_details(stream_failure)
+                error_category = _classify_failure(stream_failure, failure_status)
+                # The status of an HTTPException is this server's own; every other status is the backend's.
+                upstream_status = None if isinstance(stream_failure, HTTPException) else failure_status
             if error_category is None:
                 error_category = {
                     "error": "upstream_error",
@@ -1648,6 +1676,8 @@ class _CaptureMiddleware:
                 ttft_ms=ttft_ms,
                 response_raw=response_raw,
                 execution=request_state.get("nemo_gym_model_execution"),
+                failure=stream_failure,
+                upstream_status_code=upstream_status,
                 caller_server=caller_server,
             )
 

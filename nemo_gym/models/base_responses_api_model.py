@@ -77,6 +77,7 @@ from nemo_gym.models.model_call_capture import (
     _with_report_field,
     _with_stream_report,
     install_model_call_capture,
+    note_stream_failure,
 )
 from nemo_gym.models.responses_streaming import (
     NamespaceMap,
@@ -1059,6 +1060,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                     response = await pending
                 except Exception as exc:
                     # The stream is already open, so only an event can report the failure.
+                    note_stream_failure(request, exc)
                     error = _ANTHROPIC_CONVERTER.anthropic_error_to_sse(*self._streamed_messages_failure(exc))
                     yield _with_stream_report(error, _stream_report(failure_log, exc))
                     return
