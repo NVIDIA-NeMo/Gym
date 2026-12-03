@@ -1099,7 +1099,26 @@ async def _check_reverify_mode(server_client: "ServerClient", agent_to_rs: Dict[
     return sorted(unsupported)
 
 
-async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[str]:
+def _selected_verify_payloads(config: RolloutReverificationConfig) -> Iterator[Dict]:
+    """The rows a full native re-verification selects, built from its sources before any output is prepared."""
+    rollouts_jsonl_fpath = resolve_rollout_path(
+        _resolve_under_cwd_or_install(config.rollouts_jsonl_fpath), read_only=True
+    )
+    store = RolloutStore.read(rollouts_jsonl_fpath, import_legacy=False)
+    for pair in _yield_inputs_and_rollouts_paired(
+        _resolve_under_cwd_or_install(config.materialized_inputs_jsonl_fpath),
+        rollouts_jsonl_fpath,
+        limit=config.limit,
+        **({"selected_rollouts": _selected_rescoring_rows(store)} if store is not None else {}),
+    ):
+        yield _build_verify_payload(pair, forward_agent_evidence=config.forward_agent_evidence)
+
+
+async def _guard_reverify_mode(
+    config: RolloutReverificationConfig,
+    *,
+    selected_rows: Callable[[], Iterable[Dict[str, Any]]] | None = None,
+) -> Optional[str]:
     """Check reverify_mode for every RS in the config before reverification starts.
 
     Returns a warning string when the user runs full re-verification (not judge-failed-only) and force=True and at least one RS is UNSUPPORTED or UNKNOWN (caller must
@@ -1111,6 +1130,14 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
+    if (
+        selected_rows is not None
+        and not _agent_to_rs_mapping_from_agent_blocks(server_client.global_config_dict)
+        and len(_resources_server_names(server_client.global_config_dict)) > 1
+    ):
+        # Without agent routes a row routes only by its own stamps: route every selected row before outputs change.
+        for row in selected_rows():
+            _rs_for_row(row, agent_to_rs, server_client.global_config_dict)
     # A row's task_source or environment server stamp can route it to any declared resources server, whatever the
     # agent routes say, so check them all.
     agent_to_rs = {
@@ -1900,7 +1927,7 @@ class RolloutReverificationHelper(BaseModel):
         force_warning: Optional[str] = None
         output_name_prefix = ""
         if config.input_format != "atif":
-            force_warning = await _guard_reverify_mode(config)
+            force_warning = await _guard_reverify_mode(config, selected_rows=lambda: _selected_verify_payloads(config))
             if force_warning:
                 print(force_warning)
                 output_name_prefix = "unsafe_"

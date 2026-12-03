@@ -3407,6 +3407,72 @@ class TestRunFromConfigVerifierSafety:
         assert (tmp_path / "output.jsonl").exists()
         assert not (tmp_path / "unsafe_output.jsonl").exists()
 
+    @staticmethod
+    def _shared_agent_config() -> dict:
+        """No agent routes: one agent paired with two stateless verifiers by two environment servers."""
+
+        def pair(resources_server: str) -> dict:
+            return {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "agent_server": {"type": "responses_api_agents", "name": "shared_agent"},
+                        "resources_server": {"type": "resources_servers", "name": resources_server},
+                    }
+                }
+            }
+
+        return {
+            "first": {"resources_servers": {"impl_first": {}}},
+            "second": {"resources_servers": {"impl_second": {}}},
+            "shared_agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "first_episode": pair("first"),
+            "second_episode": pair("second"),
+        }
+
+    def _patch_selected_rows(self, monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> None:
+        pairs = [InputRolloutPair(input={}, rollout=row) for row in rows]
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification._yield_inputs_and_rollouts_paired", lambda *_a, **_kw: iter(pairs)
+        )
+
+    async def test_unroutable_row_is_refused_before_outputs_change(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        unstamped = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        self._patch_selected_rows(monkeypatch, [{**unstamped, "response": {}}])
+        output = tmp_path / "output.jsonl"
+        failures = failures_path_for(output)
+        output.write_text('{"kept": "output"}\n')
+        failures.write_text('{"kept": "failure"}\n')
+
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
+
+        assert verified == []
+        assert output.read_text() == '{"kept": "output"}\n'
+        assert failures.read_text() == '{"kept": "failure"}\n'
+
+    async def test_stamped_row_routes_when_no_agent_is_routed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        stamped = {
+            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode",
+            AGENT_REF_KEY_NAME: {"name": "shared_agent"},
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+        }
+        self._patch_selected_rows(monkeypatch, [{**stamped, "response": {}}])
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", lambda *_a, **_kw: [stamped])
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
+
+        assert verified == ["second"]
+        assert (tmp_path / "output.jsonl").exists()
+
     async def test_config_without_resources_servers_fails_before_outputs_change(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
