@@ -1547,7 +1547,7 @@ class _FakeLentSandbox:
             return SandboxExecResult(stdout="", stderr="", return_code=0)
         if self.error_type is not None:
             return SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type=self.error_type)
-        python, flag, script, request = shlex.split(command)
+        python, flag, script, request = shlex.split(command.partition("; rc=$?")[0])
         completed = subprocess.run(
             [sys.executable, flag, str(self.local(script)), str(self.local(request))],
             capture_output=True,
@@ -1631,7 +1631,7 @@ class _ShellOnlyProvider:
 
     async def exec(self, handle: SandboxHandle, command: str, *, timeout_s: float | None = None, **kwargs: Any):
         self.commands.append(command)
-        words = shlex.split(command)
+        words = shlex.split(command.partition("; rc=$?")[0])
         if words[:2] == ["mkdir", "-p"]:
             self.local(words[2]).mkdir(parents=True, exist_ok=True)
             return SandboxExecResult(stdout="", stderr="", return_code=0)
@@ -1750,7 +1750,7 @@ class TestLentSandboxCheck:
 
         assert (response.reward, response.library_reward, response.mask_sample) == (reward, reward, False)
         assert response.extracted_answer == ("4" if reward else "5")
-        python, flag, script, request = shlex.split(sandbox.commands[-1])
+        python, flag, script, request = shlex.split(sandbox.commands[-1].partition("; rc=$?")[0])
         assert (python, flag) == (_InstalledRuntime.python, "-I")
         assert (
             sandbox.local(script).read_text()
@@ -1776,10 +1776,10 @@ class TestLentSandboxCheck:
         response = await server.verify(self._request("\\boxed{4}"))
 
         assert (response.reward, response.mask_sample) == (1.0, False)
-        _, flag, script, request = shlex.split(provider.commands[-1])
+        _, flag, script, request = shlex.split(provider.commands[-1].partition("; rc=$?")[0])
         assert (flag, Path(script).name, Path(request).name) == ("-I", "library_check.py", "request.json")
 
-    def test_a_request_without_a_loan_is_graded_in_a_fresh_sandbox_of_its_own(
+    def test_eight_requests_without_a_loan_share_one_owned_sandbox(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
         from fastapi.testclient import TestClient
@@ -1805,9 +1805,11 @@ class TestLentSandboxCheck:
         row = self._request("\\boxed{4}").model_dump(mode="json")
         assert "ng_sandbox_access" not in row
 
-        response = TestClient(server.setup_webserver()).post("/verify", json=row)
-
-        assert response.status_code == 200 and response.json()["reward"] == 1.0
+        with TestClient(server.setup_webserver()) as client:
+            for index in range(8):
+                response = client.post("/verify", json=row)
+                assert response.status_code == 200 and response.json()["reward"] == 1.0
+                assert providers[0].closed == ([] if index < 7 else ["own-1"])
         ((spec,),) = [provider.created for provider in providers]
         assert (spec.image, spec.workdir, spec.provider_options["network"]) == (
             server.config.verifier_sandbox_image,
@@ -1857,6 +1859,7 @@ class TestLentSandboxCheck:
         server.config = server.config.model_copy(
             update={
                 "name": "math_with_judge",
+                "verifier_sandbox_max_uses": 1,
                 "own_verifier_sandbox": VerifierSandboxConfig(provider="grader_sandbox", ttl_s=60),
             }
         )
@@ -2128,7 +2131,9 @@ async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> No
 
     assert reply.verifier_mode == "separate"
     assert reply.sandbox_group is None
-    assert reply.verifier_group == SandboxGroupSpec(image="python:3.13-slim", workdir="/workspace")
+    assert reply.verifier_group == SandboxGroupSpec(
+        image="python:3.13-slim", workdir="/workspace", max_verifier_uses=8
+    )
     wire = reply.model_dump()
     assert wire["verifier_mode"] == "separate"
     assert wire["verifier_group"]["image"] == "python:3.13-slim"
@@ -2174,13 +2179,16 @@ async def test_the_check_runs_for_real_in_a_lent_docker_sandbox() -> None:
             async with asyncio.timeout(900):
                 config = VerifierSandboxConfig(provider="sandbox", ttl_s=900)
                 workdir = math_with_judge_app.VERIFIER_SANDBOX_WORKDIR
-                await owner.create(
+                sandbox = await owner.create(
                     "verify", owner.spec(config, image=server.config.verifier_sandbox_image, workdir=workdir)
                 )
                 access = await owner.access("verify", workdir=workdir)
 
                 right = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{0.5}.")
                 wrong = await server._verify_answer_in_lent_sandbox(access, "\\frac{1}{2}", "So it is \\boxed{2}.")
+                checks = f"{math_with_judge_app.LIBRARY_CHECK_RUNTIME.directory}/checks"
+                remaining = await sandbox.exec(f"ls -A {shlex.quote(checks)}", cwd="/")
+                assert remaining.return_code == 0 and remaining.stdout.strip() == ""
         finally:
             await owner.aclose()
 

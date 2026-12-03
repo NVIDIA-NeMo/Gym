@@ -111,6 +111,37 @@ def _spec() -> SandboxSpec:
     return SandboxSpec(image="image", ttl_s=60)
 
 
+async def test_overlapping_verifier_checkouts_are_exclusive_and_failed_uses_are_retired(providers) -> None:
+    owner = _server(sandbox_provider="opensandbox").sandboxes
+    async with owner.verifier_use(_spec(), max_uses=8) as first:
+        async with owner.verifier_use(_spec(), max_uses=8) as other:
+            assert other.key != first.key
+            other.reusable = True
+        assert owner.get(first.key) is first.sandbox
+        # Simulate a masked verification by leaving this checkout unmarked.
+    assert owner.get(first.key) is None
+    with pytest.raises(asyncio.CancelledError):
+        async with owner.verifier_use(_spec(), max_uses=8) as again:
+            assert (again.key, again.uses) == (other.key, 2)
+            again.reusable = True
+            raise asyncio.CancelledError
+    assert owner.keys == []
+
+
+async def test_expired_verifier_is_replaced_and_shutdown_stops_partial_batches(providers) -> None:
+    owner = _server(sandbox_provider="opensandbox").sandboxes
+    async with owner.verifier_use(_spec(), max_uses=8) as first:
+        first.reusable = True
+    first.expires_at = time.monotonic() - 1
+    async with owner.verifier_use(_spec(), max_uses=8) as second:
+        assert second.key != first.key
+        assert owner.get(first.key) is None
+        second.reusable = True
+    assert owner.keys == [second.key]
+    await owner.aclose()
+    assert owner.keys == []
+
+
 def test_the_sandboxes_are_created_once_from_the_servers_provider(providers) -> None:
     server = _server(sandbox_provider="opensandbox")
 

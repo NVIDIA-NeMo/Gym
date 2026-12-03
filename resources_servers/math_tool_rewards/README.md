@@ -8,7 +8,7 @@ Select `resources_servers: { math_tool_rewards: { entrypoint: app.py } }` and se
 `forward_agent_evidence: true` on the paired `single_agent_turn` environment.
 The Resources Server declares a separate verifier and requires the Environment Server to lend its
 network-isolated grading sandbox. The tool-free rows in `configs/example.yaml` use `verifier_sandbox`.
-For tool-bearing training, pair the harness's agent sandbox with a fresh verifier group; the adapter grades the
+For tool-bearing training, pair the harness's agent sandbox with a dedicated verifier group; the adapter grades the
 original trajectory evidence and applies its tool penalties after symbolic grading.
 The shipped defaults are OpenCode-compatible. Other harnesses must provide canonical
 execution observations and set `tool_rewards.shell_tool_name` for one shell, or

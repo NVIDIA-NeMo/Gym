@@ -19,10 +19,16 @@ gym env start \
 ```
 
 The tool-free Simple Agent and LangGraph math pairings call the model directly. Their Environment Server
-uses `verifier_sandbox` to start a fresh, network-disabled group just before grading and release it afterward.
-The Resources Server runs the Math-Verify check in that group. Select a provider named `sandbox` that can apply `no_network`, such as
-`nemo_gym/sandbox/providers/docker/configs/docker.yaml` or an OpenSandbox one. Enroot cannot apply `no_network`, so it
-is unsupported. A direct `/verify` call without a lent sandbox receives HTTP 422 before grading.
+lends the Resources Server a network-disabled verifier sandbox for each episode. Training and evaluation
+receive each reward as soon as its answer is graded. By default an idle sandbox can serve up to eight
+requests sequentially. Concurrent requests can start additional sandboxes. The owner stops a sandbox after
+its eighth use, a failed or masked verification, or server shutdown. Each library check runs in a new process
+and removes its request files. The installed runtime and the rest of the container filesystem persist between uses.
+Set `verifier_sandbox_max_uses: 1` on the Resources Server when answers need a fresh container each time.
+
+Select a provider named `sandbox` that enforces `no_network`, such as Docker or OpenSandbox.
+For saved-answer regrading, configure `own_verifier_sandbox` on the Resources Server. It then owns the
+sandboxes and applies the same use limit. A direct `/verify` without either a loan or this block returns HTTP 422.
 
 The OpenMathReasoning download below and `--download` under "Prepare for trajectory collection" fetch from the
 GitLab model registry. They need the `mlflow` extra (`uv sync --extra mlflow`) and `mlflow_tracking_uri` and

@@ -1,6 +1,6 @@
 # Math harness sandbox images
 
-The Environment Server lends each agent a fresh sandbox for its harness and tools. Its only allowed network destination is the Gym Model Server host. Keep the agent, Resources Server and Gym Head Server on loopback, and expose the Model Server on an address the sandbox can reach. After the agent closes, Math-Verify grades the answer in a fresh network-disabled sandbox using the Resources Server's grader image and working directory.
+The Environment Server lends each agent a fresh sandbox for its harness and tools. Its only allowed network destination is the Gym Model Server host. Keep the agent, Resources Server and Gym Head Server on loopback, and expose the Model Server on an address the sandbox can reach. After the agent closes, Math-Verify grades the answer in a dedicated network-disabled sandbox using the Resources Server's grader image and working directory.
 
 Use a deployment that enforces OpenSandbox policies at the packet level. Set `OPENSANDBOX_DOMAIN`, `OPENSANDBOX_API_KEY` and `OPENSANDBOX_ENFORCES_NETWORK_POLICY=true`. Set `MATH_HARNESS_SANDBOX_IMAGE` to an image available to that deployment. The image must have a writable `/workspace`, Bash, standard Linux tools and Python for the task's calculations. Prepare dependencies at image build time or use the harness's host-side uploader. Start the environment and collect the `example.jsonl` from its README.
 

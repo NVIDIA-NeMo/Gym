@@ -113,11 +113,12 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     # uname, bash, tar with gzip, an executable /tmp, and musl or glibc 2.17 or later that getconf or ldd reports, on
     # x86_64 or aarch64.
     verifier_sandbox_image: str = "python:3.13-slim"
+    # The owner lends each offline verifier exclusively for this many requests before stopping it.
+    verifier_sandbox_max_uses: PositiveInt = 8
     # Bounds building (on the first check) and installing the check's Python runtime in the verifier's sandbox.
     sandbox_install_timeout_seconds: PositiveFloat = 900.0
-    # For a /verify that lends no sandbox, such as a re-verification: each check runs in a fresh sandbox this server
-    # starts from this block, with no network, from verifier_sandbox_image unless the block names an image, and stops
-    # after the check. Unset, such a request is refused with HTTP 422.
+    # For a /verify without a loan, such as re-verification, this server owns the offline verifier.
+    # The block may override verifier_sandbox_image. Without it a loanless request receives HTTP 422.
     own_verifier_sandbox: VerifierSandboxConfig | None = None
 
 
@@ -470,7 +471,7 @@ class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
     checkpoint_verify = "replay"
     # Math-Verify parses LaTeX with latex2sympy2's ANTLR parser and passes SymPy's parse_expr only digits and
     # arithmetic operators. An answer can still exhaust CPU or memory, as 9^9^9 does, and a parser change could widen
-    # what reaches parse_expr. So the Environment Server lends /verify a fresh sandbox with no network (separate), from
+    # what reaches parse_expr. So the Environment Server lends /verify an exclusive sandbox with no network (separate), from
     # the image verifier_group() declares, and the check runs there. /verify itself and the judge stay here.
     verifier_mode: ClassVar[VerifierMode] = "separate"
     # These judge messages are adapted from ones used in Arena Hard.
@@ -531,7 +532,11 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
     def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's sandbox starts from ``verifier_sandbox_image``; the check's runtime is uploaded into it."""
-        return SandboxGroupSpec(image=self.config.verifier_sandbox_image, workdir=VERIFIER_SANDBOX_WORKDIR)
+        return SandboxGroupSpec(
+            image=self.config.verifier_sandbox_image,
+            workdir=VERIFIER_SANDBOX_WORKDIR,
+            max_verifier_uses=self.config.verifier_sandbox_max_uses,
+        )
 
     def refuse_without_verifier_sandbox(self, access: SandboxAccess | None) -> None:
         """Refuse a /verify that lends no sandbox when this server has no own_verifier_sandbox to grade in.
@@ -644,7 +649,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
     async def _verify_answer_in_own_sandbox(
         self, expected_answer: str, generated_answer: str
     ) -> tuple[float, str | None]:
-        """Run the Math-Verify check in a fresh sandbox of this server's own (own_verifier_sandbox), then stop it.
+        """Run the Math-Verify check in this server's own offline verifier sandbox.
 
         It is the lent sandbox's check otherwise, with the same limits and the same errors.
         """
@@ -709,26 +714,23 @@ Example output: "My final verdict is different [[A!=B]]"."""
     ) -> tuple[float, str | None, str]:
         config = self.config.own_verifier_sandbox
         assert config is not None
-        key = f"verify/{uuid4().hex}"
-        try:
-            owner = self._sandboxes_on(_OWN_VERIFIER_SANDBOX_PROVIDER)
-            image = config.image or self.config.verifier_sandbox_image
-            sandbox = await owner.create(
-                key, owner.spec(config, image=image, workdir=config.workdir or VERIFIER_SANDBOX_WORKDIR)
-            )
-        except Exception as error:
-            # The Environment Server's rule for a sandbox that cannot start: its configuration fails for good.
-            if is_sandbox_config_error(error):
-                raise HTTPException(422, f"Cannot start a verifier sandbox: {error!r}") from error
-            raise InconclusiveCheck(PROVIDER_UNAVAILABLE, f"starting a verifier sandbox failed: {error!r}") from error
-        try:
-            return await self._check_in_sandbox(sandbox, expected_answer, generated_answer)
-        finally:
-            # A failed stop must not replace the grade or the error above it; the sandbox's ttl_s ends it.
+        async with contextlib.AsyncExitStack() as cleanup:
             try:
-                await owner.stop(key)
-            except Exception:
-                LOG.warning("math_with_judge could not stop its verifier sandbox %s", key, exc_info=True)
+                owner = self._sandboxes_on(_OWN_VERIFIER_SANDBOX_PROVIDER)
+                image = config.image or self.config.verifier_sandbox_image
+                spec = owner.spec(config, image=image, workdir=config.workdir or VERIFIER_SANDBOX_WORKDIR)
+                use = await cleanup.enter_async_context(
+                    owner.verifier_use(spec, max_uses=self.config.verifier_sandbox_max_uses)
+                )
+            except Exception as error:
+                if is_sandbox_config_error(error):
+                    raise HTTPException(422, f"Cannot start a verifier sandbox: {error!r}") from error
+                raise InconclusiveCheck(
+                    PROVIDER_UNAVAILABLE, f"starting a verifier sandbox failed: {error!r}"
+                ) from error
+            result = await self._check_in_sandbox(use.sandbox, expected_answer, generated_answer)
+            use.reusable = True
+            return result
 
     async def _check_in_sandbox(
         self, sandbox: AsyncSandbox, expected_answer: str, generated_answer: str
@@ -782,7 +784,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
             # later) providers run an argument list.
             check = [LIBRARY_CHECK_RUNTIME.python, "-I", f"{directory}/library_check.py", f"{directory}/request.json"]
             result = await sandbox.exec(
-                shlex.join(check),
+                f"{shlex.join(check)}; rc=$?; rm -rf -- {shlex.quote(directory)} || exit 1; exit $rc",
                 cwd="/",
                 timeout_s=self.config.library_verifier_timeout_seconds + _SANDBOX_CHECK_STARTUP_SECONDS,
             )

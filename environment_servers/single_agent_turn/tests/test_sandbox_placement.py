@@ -79,6 +79,31 @@ def _assert_refused_before_agent(result: Any, client: Any) -> None:
     assert "/verify" not in _paths(client)
 
 
+async def test_an_offline_verifier_is_returned_after_each_episode_and_replaced_after_eight() -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    replies = client.responses.copy()
+    replies[0] = _seed_reply(
+        verifier_mode="separate", verifier_group={"image": "grader:1", "workdir": "/grade", "max_verifier_uses": 8}
+    )
+    for index in range(9):
+        request = _request()
+        request.episode_id = request.episode_id.model_copy(update={"rollout_id": f"rollout-{index}"})
+        client.responses = replies.copy()
+        client.calls.clear()
+        result = await server.run_request(request)
+        assert result.failure is None, result.failure
+        assert result.result.reward == 1.0 and not result.result.mask_sample
+        verify_options = next(kwargs for _, path, kwargs in client.calls if path == "/verify")
+        assert verify_options["_resend_after_disconnect"] is False
+        access = SandboxAccess.model_validate(verify_options["json"][NG_SANDBOX_ACCESS_KEY])
+        sandbox_id = "sb-1" if index < 8 else "sb-2"
+        assert access.connection.descriptor["sandbox_id"] == sandbox_id
+        assert provider.running() == ([] if index == 7 else [sandbox_id])
+    await server.sandboxes.aclose()
+    assert provider.running() == []
+
+
 @pytest.mark.parametrize("tools", [False, True], ids=["no tools", "with tools"])
 async def test_a_separate_verifier_gets_a_fresh_group_after_the_agent_group_stops(tools: bool) -> None:
     provider = _Provider()

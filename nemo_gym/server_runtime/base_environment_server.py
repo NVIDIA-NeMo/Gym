@@ -11,7 +11,7 @@ import re
 import shlex
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from time import perf_counter
 from types import MappingProxyType
@@ -73,7 +73,7 @@ from nemo_gym.server_runtime.episode_tokens import (
     episode_token_secret,
 )
 from nemo_gym.server_runtime.episode_tools import EpisodeToolset, ToolArgumentsError, ToolCallRecord, ToolSpec
-from nemo_gym.server_runtime.owned_sandboxes import check_network_rule, is_sandbox_config_error
+from nemo_gym.server_runtime.owned_sandboxes import VerifierSandboxUse, check_network_rule, is_sandbox_config_error
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import (
@@ -245,6 +245,18 @@ class CleanupContext:
         observed.__cause__ = error
         # Cleanup is an observation, never a replacement for the episode's result or primary failure.
         self.failure_report = self.failure_report.merged(failure_report_for(observed))
+
+
+async def _ensure_group_workdir(sandbox: AsyncSandbox, workdir: str) -> None:
+    # Every borrower runs its commands in the working directory, and a provider need not create the one it
+    # starts a sandbox with; where it does, this is a no-op.
+    made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
+    if made.error_type is not None or made.return_code != 0:
+        output = (made.stderr or made.stdout or "").strip()[:500]
+        raise RuntimeError(
+            f"the working directory {workdir!r} could not be created "
+            f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
+        )
 
 
 def handled_episode_failure(
@@ -974,6 +986,75 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             ) from error
         return await self.start_attempt_sandbox(request, attempt, stage="verification", for_verifier=True, **evidence)
 
+    def _attempt_group_spec(
+        self, attempt: AttemptSandbox, *, for_verifier: bool, metadata: dict[str, str]
+    ) -> SandboxSpec:
+        settings = self._attempt_sandbox_settings()
+        assert settings is not None
+        config = (settings.verifier_sandbox if for_verifier else None) or settings.sandbox_config
+        assert config is not None  # The plan has a configuration for the group being started.
+        group = attempt.group or SandboxGroupSpec()
+        image, workdir = attempt.image, attempt.workdir
+        if for_verifier and attempt.verifier_group is not None:
+            group = attempt.verifier_group
+            assert group.image and group.workdir  # Checked at seed.
+            image, workdir = group.image, group.workdir
+            if settings.sandbox_config is not None:
+                # A separately declared grader receives only its own environment and files. Agent provider options
+                # can include mounts or runtime settings specific to the harness.
+                config = config.model_copy(update={"env": {}, "provider_options": {}})
+        if for_verifier:
+            # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
+            config = type(config).model_validate(
+                config.model_dump()
+                | {"network": "no_network", "model_server": None, "tool_servers": [], "allowed_hosts": []}
+            )
+        provider = self.sandboxes.provider
+        sidecars = tuple(
+            sidecar.spec(provider_options=provider.network_options(sidecar.network, sidecar.egress_hosts, {}))
+            for sidecar in ([] if for_verifier else group.sidecars)
+        )
+        spec = self.sandboxes.spec(
+            config,
+            image=image,
+            workdir=workdir,
+            metadata=metadata,
+            files=group.files,
+        )
+        return dataclasses.replace(spec, env=spec.env | group.env, sidecars=sidecars)
+
+    @asynccontextmanager
+    async def verifier_checkout(
+        self, request: EpisodeRequestT, attempt: AttemptSandbox | None, **evidence: Any
+    ) -> AsyncIterator[tuple[SandboxAccess | None, VerifierSandboxUse | None]]:
+        """Lend a verifier for one request. Only explicitly reusable separate groups can cross attempts."""
+        group = attempt.verifier_group if attempt is not None else None
+        if attempt is None or attempt.verifier_mode != "separate" or group is None or group.max_verifier_uses == 1:
+            yield await self.verifier_sandbox_access(request, attempt, **evidence), None
+            return
+        async with AsyncExitStack() as cleanup:
+            try:
+                await self.sandboxes.stop(attempt.key)
+                # A shared container spans attempts, so its metadata cannot identify one task or rollout.
+                spec = self._attempt_group_spec(attempt, for_verifier=True, metadata={})
+                use = await cleanup.enter_async_context(
+                    self.sandboxes.verifier_use(spec, max_uses=group.max_verifier_uses)
+                )
+                workdir = spec.workdir or "/"
+                if use.uses == 1:
+                    await _ensure_group_workdir(use.sandbox, workdir)
+                access = await self.sandboxes.access(use.key, workdir=workdir)
+            except Exception as error:
+                raise dependency_failure(
+                    error,
+                    stage="verification",
+                    terminal=is_sandbox_config_error(error),
+                    failure_kind=PROVIDER_SETUP_FAILED,
+                    name_error_type=True,
+                    **evidence,
+                ) from error
+            yield access, use
+
     async def start_attempt_sandbox(
         self,
         request: EpisodeRequestT,
@@ -1000,54 +1081,20 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         preserve the turn evidence and can be retried. A failed prepare is retried when the Resources
         Server's error is.
         """
-        settings = self._attempt_sandbox_settings()
-        assert settings is not None
-        config = (settings.verifier_sandbox if for_verifier else None) or settings.sandbox_config
-        assert config is not None  # The plan has a configuration for the group being started.
-        group = attempt.group or SandboxGroupSpec()
-        image, workdir = attempt.image, attempt.workdir
-        if for_verifier and attempt.verifier_group is not None:
-            group = attempt.verifier_group
-            assert group.image and group.workdir  # Checked at seed.
-            image, workdir = group.image, group.workdir
-            if settings.sandbox_config is not None:
-                # A separately declared grader receives only its own environment and files. Agent provider options
-                # can include mounts or runtime settings specific to the harness.
-                config = config.model_copy(update={"env": {}, "provider_options": {}})
         key = attempt.verifier_key if for_verifier else attempt.key
-        if for_verifier:
-            # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
-            config = type(config).model_validate(
-                config.model_dump()
-                | {"network": "no_network", "model_server": None, "tool_servers": [], "allowed_hosts": []}
-            )
+        group = attempt.group or SandboxGroupSpec()
         try:
-            provider = self.sandboxes.provider
-            sidecars = tuple(
-                sidecar.spec(provider_options=provider.network_options(sidecar.network, sidecar.egress_hosts, {}))
-                for sidecar in ([] if for_verifier else group.sidecars)
-            )
-            spec = self.sandboxes.spec(
-                config,
-                image=image,
-                workdir=workdir,
+            spec = self._attempt_group_spec(
+                attempt,
+                for_verifier=for_verifier,
                 metadata={
                     "task_id": request.task.task_id.task_id[:_LABEL_LIMIT],
                     "rollout_id": request.episode_id.capture_key[:_LABEL_LIMIT],
                 },
-                files=group.files,
             )
-            spec = dataclasses.replace(spec, env=spec.env | group.env, sidecars=sidecars)
+            workdir = spec.workdir or "/"
             sandbox = await self.sandboxes.create(key, spec)
-            # Every borrower runs its commands in the working directory, and a provider need not create the one it
-            # starts a sandbox with; where it does, this is a no-op.
-            made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
-            if made.error_type is not None or made.return_code != 0:
-                output = (made.stderr or made.stdout or "").strip()[:500]
-                raise RuntimeError(
-                    f"the working directory {workdir!r} could not be created "
-                    f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
-                )
+            await _ensure_group_workdir(sandbox, workdir)
             access = await self.sandboxes.access(key, workdir=workdir)
         except Exception as error:
             raise dependency_failure(

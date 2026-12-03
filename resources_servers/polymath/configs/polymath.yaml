@@ -38,7 +38,7 @@ polymath_environment_server:
       agent_server:
         type: responses_api_agents
         name: polymath_simple_agent
-      # The agent only calls the model. Allocate a fresh, network-disabled sandbox when Math-Verify grades.
+      # The agent only calls the model. Lend a network-disabled sandbox when Math-Verify grades.
       verifier_sandbox:
         provider: sandbox
         ttl_s: 25200  # above the episode timeout plus the cleanup timeout
