@@ -142,9 +142,13 @@ class TestPlanHarborBenchmark:
                 },
                 ("model-sidecar",),
             ),
+            (
+                {"harbor_tool_server": {"resources_servers": {"tools": {"tool_sidecar": "${sidecar}"}}}},
+                ("tool-sidecar",),
+            ),
         ],
     )
-    def test_the_plan_names_the_model_sidecar_the_served_run_asks_for(
+    def test_the_plan_names_the_sidecars_the_served_run_asks_for(
         self, harbor: Path, tmp_path: Path, overrides: dict, required_images: tuple
     ) -> None:
         # The sidecar's image comes from the runtime environment, which planning does not have.

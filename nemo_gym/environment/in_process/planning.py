@@ -43,7 +43,8 @@ class PlannedBenchmark:
     rows: list[dict[str, Any]]
     harbor: Optional[HarborRun] = None
     # The supporting images the runtime has to provide, by name: "model-sidecar" when an agent or environment
-    # server runs the policy model as a sidecar of the task sandbox. Planning only reads the setting, never the image.
+    # server runs the policy model as a sidecar of the task sandbox, then "tool-sidecar" when a Resources Server
+    # runs its tools as one. Planning only reads the settings, never the images.
     required_images: tuple[str, ...] = ()
 
     def task_ids(self) -> list[str]:
@@ -154,27 +155,39 @@ def _plan_harbor_benchmark(
 
 
 def _required_images(global_config_dict: Mapping[str, Any]) -> tuple[str, ...]:
-    """The images the runtime must provide: "model-sidecar" when an agent or environment server sets `model_sidecar`.
+    """The images the runtime must provide, in a fixed order.
 
-    Each `model_sidecar` is selected as a node, which follows an alias to it but resolves none of its children: the
-    sidecar's image may come from the runtime environment, which planning does not have.
+    "model-sidecar" comes first when an agent or environment server sets `model_sidecar`, then "tool-sidecar" when a
+    Resources Server sets `tool_sidecar`. Each setting is selected as a node, which follows an alias to it but
+    resolves none of its children: the sidecar's image may come from the runtime environment, which planning does
+    not have.
     """
     config = global_config_dict if isinstance(global_config_dict, DictConfig) else OmegaConf.create(global_config_dict)
+    sidecars = (
+        ("model-sidecar", "model_sidecar", ("responses_api_agents", "environment_servers")),
+        ("tool-sidecar", "tool_sidecar", ("resources_servers",)),
+    )
+    return tuple(
+        image
+        for image, setting, server_types in sidecars
+        if any(_sets(config, server_type, setting) for server_type in server_types)
+    )
+
+
+def _sets(config: DictConfig, server_type: str, setting: str) -> bool:
+    """Whether any server of this type sets `setting` to something other than null."""
     for instance, instance_config in OmegaConf.to_container(config, resolve=False).items():
-        if not isinstance(instance_config, Mapping):
+        servers = instance_config.get(server_type) if isinstance(instance_config, Mapping) else None
+        if not isinstance(servers, Mapping):
             continue
-        for server_type in ("responses_api_agents", "environment_servers"):
-            servers = instance_config.get(server_type)
-            if not isinstance(servers, Mapping):
-                continue
-            for server, server_config in servers.items():
-                if (
-                    isinstance(server_config, Mapping)
-                    and "model_sidecar" in server_config
-                    and OmegaConf.select(config[instance][server_type][server], "model_sidecar") is not None
-                ):
-                    return ("model-sidecar",)
-    return ()
+        for server, server_config in servers.items():
+            if (
+                isinstance(server_config, Mapping)
+                and setting in server_config
+                and OmegaConf.select(config[instance][server_type][server], setting) is not None
+            ):
+                return True
+    return False
 
 
 def _benchmark_config(config_path: str, overrides: Optional[Mapping[str, Any]]) -> DictConfig:

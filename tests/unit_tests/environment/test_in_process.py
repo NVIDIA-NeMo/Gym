@@ -694,6 +694,21 @@ class TestPlanBenchmark:
                 ("model-sidecar",),
             ),
             ({"environment_servers": {"env": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            ({"resources_servers": {"res": {"tool_sidecar": None}}}, ()),
+            ({"resources_servers": {"res": {"tool_sidecar": "${no_sidecar}"}}}, ()),
+            ({"resources_servers": {"res": {"tool_sidecar": "${sidecar}"}}}, ("tool-sidecar",)),
+            (
+                {"resources_servers": {"res": {"tool_sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}}}},
+                ("tool-sidecar",),
+            ),
+            # Both are named, the model sidecar first, whichever server comes first in the config.
+            (
+                {
+                    "resources_servers": {"res": {"tool_sidecar": "${sidecar}"}},
+                    "environment_servers": {"env": {"model_sidecar": "${sidecar}"}},
+                },
+                ("model-sidecar", "tool-sidecar"),
+            ),
         ],
     )
     def test_the_plan_names_the_images_the_servers_ask_for(
