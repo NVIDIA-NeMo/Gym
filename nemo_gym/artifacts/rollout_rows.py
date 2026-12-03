@@ -83,7 +83,9 @@ def _without_inline_media(row: dict[str, Any]) -> dict[str, Any]:
 
     Every attempt of a rollout saves its own failure row, and a trajectory repeats an image in each model request after
     the one that added it, so inline media can grow one row to hundreds of megabytes. The task's own media stay in the
-    run's materialized inputs. Values under a saved-answer key are kept exactly, at any depth.
+    run's materialized inputs; media a tool returned during the attempt keep only their reference. Only a string that
+    is itself a data URL is replaced, not one inside a longer string such as a tool reply saved as JSON text. Values
+    under a saved-answer key are kept exactly, at any depth.
     """
     references: dict[str, str] = {}
 
