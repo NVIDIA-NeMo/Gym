@@ -9,6 +9,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from resources_servers.gdpval.app import GDPValResourcesServerConfig, JudgePanelMember
+from resources_servers.gdpval.multistage_orchestrator import parse_multistage_config
 from responses_api_models.openai_model.app import SimpleModelServerConfig
 
 
@@ -19,6 +20,7 @@ KIMI_SERVING = REPO / "responses_api_models/local_vllm_model/configs/moonshotai/
 MINIMAX_OVERLAY = REPO / "resources_servers/gdpval/configs/gdpval_minimax_selfhosted_judge.yaml"
 MULTISTAGE_OVERLAY = REPO / "resources_servers/gdpval/configs/gdpval_minimax_multistage_judge.yaml"
 STANDALONE = REPO / "resources_servers/gdpval/configs/gdpval.yaml"
+AA_V2_1 = REPO / "benchmarks/gdpval/aa_v2_1/config.yaml"
 
 
 def _resolved(*paths: Path) -> dict:
@@ -125,6 +127,50 @@ def test_multistage_overlay_switches_to_comparison_against_the_anchored_referenc
         assert reference.elo > 0
     proxy = config[gdpval.judge_model_server.name]["responses_api_models"]["openai_model"]
     assert proxy["openai_base_url"] == "http://judge.invalid:5000/v1"
+
+
+def test_aa_v2_1_changes_only_the_scoring_of_the_gdpval_config(judge_env, monkeypatch):
+    monkeypatch.setenv("GDPVAL_REFS_ROOT", "/refs")
+    base = _resolved(BENCHMARK)
+    config = _resolved(BENCHMARK, AA_V2_1)
+    gdpval = _gdpval_config(config)
+
+    assert gdpval.reward_mode == "comparison"
+    assert gdpval.num_comparison_trials == 4
+    assert gdpval.judge_sampling_seed == 42
+    assert len(gdpval.reference_models) == 17
+    for name, reference in gdpval.reference_models.items():
+        assert reference.deliverables_dir == f"/refs/{name}"
+    stages = parse_multistage_config(config["multistage"])
+    assert stages.retry_inprocess is True
+    assert [(stage.num_tasks, stage.num_models) for stage in stages.stages] == [(45, None), (220, 4)]
+    assert [stage.partial_completion.min_success_fraction for stage in stages.stages] == [0.9, 0.95]
+
+    # The panel is config.yaml's, except that Claude thinks with `thinking: {type: enabled}`.
+    own = config["gdpval_resources_server"]["resources_servers"]["gdpval"]
+    canonical = base["gdpval_resources_server"]["resources_servers"]["gdpval"]
+    claude_overrides = {"extra_body": {"thinking": {"type": "enabled"}}}
+    expected_panel = [
+        {**member, "create_params_overrides": claude_overrides} if member["name"] == "claude-opus-4.8" else member
+        for member in canonical["judge_panel"]
+    ]
+    assert own["judge_panel"] == expected_panel
+    # Only the scoring differs from config.yaml: tasks, prompt, agent, sandbox, limits and endpoints carry over.
+    assert {key for key in own.keys() | canonical.keys() if own.get(key) != canonical.get(key)} == {
+        "reward_mode",
+        "judge_sampling_seed",
+        "judge_panel",
+        "reference_models",
+    }
+    shared = (base.keys() | config.keys()) - {"config_paths", "multistage", "gdpval_resources_server"}
+    assert {key for key in shared if config.get(key) != base.get(key)} == {"gdpval_stirrup_agent"}
+    agent = config["gdpval_stirrup_agent"]["responses_api_agents"]["stirrup_agent"]
+    canonical_agent = base["gdpval_stirrup_agent"]["responses_api_agents"]["stirrup_agent"]
+    (dataset,) = agent.pop("datasets")
+    (canonical_dataset,) = canonical_agent.pop("datasets")
+    assert agent == canonical_agent
+    # Its runs record this entry's taskset, never `gdpval`.
+    assert dataset == {**canonical_dataset, "taskset": "gdpval/aa_v2_1"}
 
 
 @pytest.mark.parametrize("legacy", [True, False])

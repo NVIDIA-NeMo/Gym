@@ -1,0 +1,149 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# GDPval-AA v2.1: GDPVal with Stirrup, scored as an Elo against the models of Artificial Analysis's GDPval-AA v2.1
+# leaderboard (https://artificialanalysis.ai/evaluations/gdpval-aa). Each deliverable is judged pairwise against one
+# reference model's deliverable for the same task, in two multi-stage stages, and the headline
+# comparison/eval_elo is the eval model's Elo fit with the references' leaderboard ratings held fixed.
+# Everything else (tasks, prompt, agent, sandbox, time limit, judge endpoints) comes from
+# benchmarks/gdpval/config.yaml.
+#
+# Run:
+#   export GDPVAL_REFS_ROOT=/path/to/references  # one <reference id>/ folder per reference below (required)
+#   export PERSIST_DELIVERABLES_DIR=/path/to/deliverables
+#   gym eval prepare --benchmark gdpval/aa_v2_1
+#   gym eval run \
+#     --model-type vllm_model --benchmark gdpval/aa_v2_1 \
+#     --split benchmark \
+#     --output results/gdpval_aa_v2_1.jsonl
+# See "GDPval-AA v2.1" in benchmarks/gdpval/README.md.
+config_paths:
+  - benchmarks/gdpval/config.yaml
+
+# Two stages: 45 tasks against all references for a rough Elo, then all 220 tasks against the 4 references closest to
+# it. Each stage accepts a partial result above these coverage floors (README: "Accepting partial calibration after
+# timeouts" and "Accepting a partial final stage").
+multistage:
+  enabled: true
+  retry_inprocess: true
+  stages:
+    - num_tasks: 45
+      partial_completion:
+        min_success_fraction: 0.9
+        min_per_reference_success_fraction: 0.5
+        min_successful_rows_per_reference: 1
+        tolerate_unresolved: true
+    - num_tasks: 220
+      num_models: 4
+      partial_completion:
+        min_success_fraction: 0.95
+        min_per_reference_success_fraction: 0.5
+        min_successful_rows_per_reference: 1
+        tolerate_unresolved: true
+
+gdpval_resources_server:
+  resources_servers:
+    gdpval:
+      reward_mode: comparison
+      # num_comparison_trials stays at config.yaml's 4.
+      judge_sampling_seed: 42
+      # config.yaml's panel, except that Claude thinks with `thinking: {type: enabled}` in place of adaptive thinking
+      # at high effort. A list replaces config.yaml's whole list, so every member is repeated here.
+      judge_panel:
+        - name: gpt-5.5
+          model: ${oc.env:JUDGE_GPT_MODEL,openai/openai/gpt-5.5}
+          model_server: {type: responses_api_models, name: gdpval_gpt55_judge_model}
+          media_mode: images_and_text
+          create_params_overrides: {reasoning_effort: medium}
+          raster_dpi_tiers: [144, 120, 108, 96, 90, 84, 81, 80, 72]
+          max_total_image_base64_bytes: 12000000
+          max_serialized_request_bytes: 30000000
+        - name: gemini-3.1-pro
+          model: ${oc.env:JUDGE_GEMINI_MODEL,gcp/google/gemini-3.1-pro-preview}
+          model_server: {type: responses_api_models, name: gdpval_gemini31_judge_model}
+          media_mode: native_pdf_overflow_images
+          create_params_overrides: {extra_body: {reasoning_effort: high}}
+          handles_audio: true
+          handles_video: true
+          max_video_files: 10
+          max_native_pdf_pages: 1000
+          max_native_pdf_bytes: 50000000
+          max_native_pdf_bytes_per_document: 50000000
+          max_serialized_request_bytes: 495000000
+        - name: claude-opus-4.8
+          model: ${oc.env:JUDGE_CLAUDE_MODEL,aws/anthropic/bedrock-claude-opus-4-8}
+          model_server: {type: responses_api_models, name: gdpval_claude48_judge_model}
+          media_mode: native_pdf
+          create_params_overrides: {extra_body: {thinking: {type: enabled}}}
+          max_native_pdf_pages: 100
+          max_native_pdf_documents: 5
+          max_native_pdf_bytes: 25165824
+          max_image_base64_bytes: 5242880
+          max_serialized_request_bytes: 440401920
+      # Reference id: the model's deliverables, in GDPVAL_REFS_ROOT/<reference id>/task_<task_id>/,
+      # and its GDPval-AA v2.1 leaderboard Elo, read 2026-11-09 and extended later.
+      reference_models:
+        deepseek_v4_pro:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/deepseek_v4_pro
+          elo: 1166
+        glm51_fp8:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/glm51_fp8
+          elo: 1125
+        kimi_k26:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/kimi_k26
+          elo: 1047
+        nemotron3_ultra:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/nemotron3_ultra
+          elo: 1021
+        qwen36_35b:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/qwen36_35b
+          elo: 899
+        qwen35_397b:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/qwen35_397b
+          elo: 801
+        gptoss_120b:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/gptoss_120b
+          elo: 616
+        gemma4_26b:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/gemma4_26b
+          elo: 573
+        qwen3_30b_thinking:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/qwen3_30b_thinking
+          elo: 75
+        deepseek_v4_flash_0731:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/deepseek_v4_flash_0731
+          elo: 1441
+        inkling_small:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/inkling_small
+          elo: 1133
+        qwen35_122b:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/qwen35_122b
+          elo: 822
+        kimi_k3_max:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/kimi_k3_max
+          elo: 1543
+        qwen38_27b_medium:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/qwen38_27b_medium
+          elo: 1389
+        gpt55_high:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/gpt55_high
+          elo: 1336
+        minimax_m3:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/minimax_m3
+          elo: 1250
+        deepseek_v4_pro_0813_max:
+          deliverables_dir: ${oc.env:GDPVAL_REFS_ROOT}/deepseek_v4_pro_0813_max
+          elo: 1457
+
+# config.yaml's dataset, under this entry's taskset. A list replaces config.yaml's, so the `gdpval` taskset does not
+# carry over.
+gdpval_stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      datasets:
+        - name: gdpval
+          type: benchmark
+          taskset: gdpval/aa_v2_1
+          jsonl_fpath: benchmarks/gdpval/data/gdpval_benchmark.jsonl
+          prompt_config: benchmarks/gdpval/prompts/default-stirrup.yaml
+          prepare_script: benchmarks/gdpval/prepare.py
+          num_repeats: 1
