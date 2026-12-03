@@ -414,17 +414,28 @@ class TestUsableCpus:
         usable = _load_runner().usable_cpus(mount, proc_cgroup)
         assert usable == (self._HOST if expected is None else min(self._HOST, expected))
 
+    @pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="CPU affinity is Linux-only")
+    def test_the_cpu_affinity_bounds_the_cpus_on_a_host_with_more(self, tmp_path: Path, monkeypatch) -> None:
+        """A process pinned to fewer CPUs than the host has (taskset, a cpuset) may use only those."""
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0})
+        mount = tmp_path / "cgroup"
+        mount.mkdir()
+        assert _load_runner().usable_cpus(mount, tmp_path / "no_proc_cgroup") == 1.0
+
+    @pytest.mark.parametrize("lent", [False, True], ids=["fresh", "lent"])
     @pytest.mark.parametrize("cpus", [2.0, 3.5, 4.0, 8.0])
     def test_the_runner_grades_only_with_at_least_test_batch_size_cpus(
-        self, tmp_path: Path, monkeypatch, cpus: float
+        self, tmp_path: Path, monkeypatch, cpus: float, lent: bool
     ) -> None:
         runner = _load_runner()
         monkeypatch.setattr(runner, "usable_cpus", lambda: cpus)
         request = tmp_path / "request.json"
         problem = str(tmp_path / "absent.jsonl")
-        request.write_text(
-            json.dumps({"entry": {"problem_id": "toy"}, "problem_file": problem, "config": {"test_batch_size": 4}})
-        )
+        payload = {"entry": {"problem_id": "toy"}, "problem_file": problem, "config": {"test_batch_size": 4}}
+        if lent:
+            # A lent group's CPUs are its owner's, which this server's config does not know.
+            payload["lock_path"] = str(tmp_path / ".grade.lock")
+        request.write_text(json.dumps(payload))
 
         if cpus < 4:
             with pytest.raises(SystemExit, match=rf"the sandbox has {cpus:g} CPUs, fewer than test_batch_size \(4\)"):
