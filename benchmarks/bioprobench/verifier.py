@@ -5,6 +5,7 @@
 
 import json
 import re
+from collections import defaultdict, deque
 from itertools import combinations
 
 from nemo_gym.verifiers import final_text
@@ -38,7 +39,7 @@ def verify(response: dict | None, task_data: dict) -> dict[str, float]:
     if not matches:
         return invalid
     if task_type == "PQA":
-        answer, separator, confidence = matches[0].partition("&")
+        answer, separator, confidence = matches[0].rpartition("&")
         confidence = confidence.strip()
         if not separator or not re.fullmatch(r"[0-9]{1,3}", confidence) or int(confidence) > 100:
             return invalid
@@ -60,17 +61,17 @@ def verify(response: dict | None, task_data: dict) -> dict[str, float]:
     ):
         return invalid
     predicted = [displayed[index] for index in indices]
-    expected_positions = {step: index for index, step in enumerate(reference)}
-    predicted_positions = {step: index for index, step in enumerate(predicted)}
-    concordant = discordant = 0
-    for first, second in combinations(expected_positions, 2):
-        expected_first = expected_positions[first] < expected_positions[second]
-        predicted_first = predicted_positions[first] < predicted_positions[second]
-        concordant += expected_first == predicted_first
-        discordant += expected_first != predicted_first
+    # Match the nth occurrence of each text in the prediction to its nth
+    # occurrence in the reference. Swapping identical text has no effect.
+    positions: dict[str, deque[int]] = defaultdict(deque)
+    for index, step in enumerate(reference):
+        positions[step].append(index)
+    ranks = [positions[step].popleft() for step in predicted]
+    discordant = sum(first > second for first, second in combinations(ranks, 2))
+    pair_count = len(ranks) * (len(ranks) - 1) // 2
     return {
         "reward": float(predicted == reference),
         "parsed": 1.0,
-        "concordant_pairs": float(concordant),
+        "concordant_pairs": float(pair_count - discordant),
         "discordant_pairs": float(discordant),
     }

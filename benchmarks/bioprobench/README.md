@@ -12,8 +12,7 @@ folders and the `direct_text_agent` harness.
 | Total | 3,561 | Report each taskset separately | 17,805 |
 
 [Dataset](https://huggingface.co/datasets/BioProBench/BioProBench/tree/dec67450c8040250ea7751c7a3e77b3ac1e2e853) ·
-[Paper](https://arxiv.org/abs/2505.07889) ·
-[Recorded demo and scoring audit](demo-2026-12-02.md)
+[Paper](https://arxiv.org/abs/2505.07889)
 
 The source data is **CC BY-NC 4.0**, attributed to the BioProBench authors.
 Generated task folders remain outside Git. The verifier is independently
@@ -162,6 +161,10 @@ create a fresh `run_root` for each selection.
 
 ## 5. Inspect results
 
+The [example rollouts](data/example_rollouts.jsonl) show one GPT-5 mini
+rollout each for ERR, PQA, and ORD. Each row contains the task ID, final
+assistant answer, token counts, and verifier result. All three scored 1.0.
+
 All outputs of the run block are under the printed `run_root`:
 
 | Path relative to `run_root` | Contents |
@@ -191,6 +194,20 @@ Existing local folders such as `ord_full_*`, `pqa_full_*`, `err_full_*`, and
 artifacts from commands that used Gym's default output roots. These folders
 are gitignored run outputs, not source files or prerequisites.
 
+### Example full-dataset scores
+
+These GPT-5 mini scores come from replaying saved policy answers with the
+current verifier. The original runs used five repeats per task on the pinned
+test split. Policy metrics are computed over parsed answers.
+
+| Taskset | References passed | Parsed policy answers | Policy metrics |
+| --- | ---: | ---: | --- |
+| ERR | 1,200/1,200 | 5,956/6,000 | Accuracy 69.88%, precision 70.53%, recall 67.77%, F1 69.12% |
+| PQA | 1,200/1,200 | 5,994/6,000 | Accuracy 68.10%, Brier score 0.238642 |
+| ORD | 1,161/1,161 | 5,665/5,805 | Exact match 47.80%, pooled Kendall's tau 0.776272 |
+
+The policy runs had zero masked, failed, or missing rollouts.
+
 ## Scoring
 
 The Harbor environment server owns the sandbox and runs the deterministic
@@ -211,14 +228,17 @@ accuracy and Brier score. The agent's default output budget is 4,096 tokens and
 its model-request timeout is 600 seconds; task folders set a 600-second agent
 budget and 60-second verifier budget.
 
-The metric formulas match the official scripts on the same parsed population,
-but the prompts and parsers are not identical. Gym requires a JSON permutation
-for ORD, a standalone Boolean for ERR, and `&` plus integer confidence for PQA.
-Upstream accepts additional formats. The [scoring audit](demo-2026-12-02.md#comparison-with-official-scoring)
-records concrete differences and comparisons against a pinned upstream commit.
-`gym eval reverify` currently requires a resources server and does not directly
-replay this Harbor-only pairing; the audit explains the offline replay used
-for the saved demo.
+ERR and PQA use the official metric formulas on the same parsed answers. ORD
+uses the same pooled Kendall's tau formula. Gym matches repeated steps by
+occurrence, and the official ORD script uses the last position for each step
+text.
+
+Gym requires a JSON permutation for ORD, a standalone Boolean for ERR, and
+integer confidence after the final ampersand for PQA. The official parsers
+accept additional formats. [Official scoring scripts](https://github.com/YuyangSunshine/bioprotocolbench/tree/cf00fecd62583b98350cc48e26a29c92d3f21e5d/Metrics)
+
+`gym eval reverify` currently requires a resources server. Use the taskset
+report above to aggregate saved Harbor verifier scores.
 
 ## Tests
 

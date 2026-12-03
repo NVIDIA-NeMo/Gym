@@ -1,1 +1,2 @@
-/data/
+/data/*
+!/data/example_rollouts.jsonl

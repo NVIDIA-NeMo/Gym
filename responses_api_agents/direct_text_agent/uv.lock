@@ -10,6 +10,45 @@ resolution-markers = [
     "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[manifest]
+constraints = [
+    { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "grpcio", specifier = ">=1.84.1,!=1.85.0rc1" },
+    { name = "msgpack", specifier = ">=1.2.1" },
+    { name = "pyarrow", specifier = ">=25.0.1" },
+    { name = "transformers", specifier = ">=5.17.0" },
+]
+overrides = [
+    { name = "gprof2dot", marker = "sys_platform == 'never'" },
+    { name = "opencv-python-headless", marker = "sys_platform == 'never'" },
+    { name = "pathspec", marker = "sys_platform == 'never'" },
+    { name = "pycountry", marker = "sys_platform == 'never'" },
+    { name = "pynvvideocodec", marker = "sys_platform == 'never'" },
+    { name = "spacy", specifier = ">=3.8.13" },
+    { name = "torchaudio", marker = "sys_platform == 'never'" },
+    { name = "torchcodec", marker = "sys_platform == 'never'" },
+    { name = "torchvision", marker = "sys_platform == 'never'" },
+    { name = "wcwidth", marker = "sys_platform == 'never'" },
+]
+excludes = [
+    "alembic",
+    "blinker",
+    "diskcache",
+    "fasttext-wheel",
+    "flask",
+    "flask-cors",
+    "graphene",
+    "graphql-core",
+    "graphql-relay",
+    "gunicorn",
+    "huey",
+    "prettytable",
+    "skops",
+    "sqlalchemy",
+    "waitress",
+    "werkzeug",
+]
+
 [[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"

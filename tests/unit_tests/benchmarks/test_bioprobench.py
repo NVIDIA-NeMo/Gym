@@ -69,6 +69,42 @@ def test_order_scoring_compares_text_and_requires_a_permutation():
     assert result == {"reward": 0.0, "parsed": 0.0}
 
 
+@pytest.mark.parametrize(
+    ("steps", "indices", "reward", "concordant", "discordant"),
+    [
+        (["A", "B", "A"], [1, 0, 2], 0.0, 2.0, 1.0),
+        (["A", "B", "A"], [2, 1, 0], 1.0, 3.0, 0.0),
+        (["A", "B", "C"], [2, 0, 1], 0.0, 1.0, 2.0),
+    ],
+)
+def test_order_pair_counts_include_duplicate_occurrences(steps, indices, reward, concordant, discordant):
+    fields = {"task_type": "ORD", "displayed": steps, "reference": steps}
+    score = verify(_response(f"[ANSWER_START]{indices}[ANSWER_END]"), fields)
+    assert score == {
+        "reward": reward,
+        "parsed": 1.0,
+        "concordant_pairs": concordant,
+        "discordant_pairs": discordant,
+    }
+
+
+@pytest.mark.parametrize("confidence", ["", " & -1", " & 75.5", " & 101"])
+def test_question_answer_with_ampersand_round_trips_and_requires_integer_confidence(confidence):
+    row = {
+        "id": "choice",
+        "question": "Choose a song title.",
+        "choices": ["Rock & Roll", "Jazz"],
+        "answer": "Rock & Roll",
+    }
+    _, fields, answer = render_task("PQA", row)
+    score = verify(_response(answer), fields)
+    assert (score["reward"], score["parsed"], score["brier"]) == (1.0, 1.0, 0.0)
+    assert verify(_response(f"[ANSWER_START]Rock & Roll{confidence}[ANSWER_END]"), fields) == {
+        "reward": 0.0,
+        "parsed": 0.0,
+    }
+
+
 def test_order_report_pools_pairs_and_counts_parse_failures():
     first = {"reward": 1.0, "parsed": 1.0, "concordant_pairs": 3, "discordant_pairs": 0}
     second = {"reward": 0.0, "parsed": 1.0, "concordant_pairs": 0, "discordant_pairs": 6}
