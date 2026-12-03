@@ -32,8 +32,6 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
-    TrajectoryRecord,
-    TrajectoryTurn,
 )
 
 
@@ -376,8 +374,6 @@ def extract_claude_code_observations(
     root_duration_ms: float | None = None,
     root_error_type: str | None = None,
     compaction_attempts: list[dict[str, str]] | None = None,
-    trajectory: TrajectoryRecord | None = None,
-    returned_response_ids: list[str | None] | None = None,
 ) -> AgentObservationBundle:
     """Extract exact relationships available in one ``CLAUDE_CONFIG_DIR``.
 
@@ -435,7 +431,6 @@ def extract_claude_code_observations(
     conversations: dict[str, list[Any]] = defaultdict(list)
     model_calls: dict[str, list[ModelCallRef]] = defaultdict(list)
     compactions = attempts
-    kept_turns: list[tuple[int, TrajectoryTurn]] = []
 
     for invocation_id, entries in events_by_invocation.items():
         items = conversations[invocation_id]
@@ -445,7 +440,6 @@ def extract_claude_code_observations(
             gaps.append(_gap(code, invocation_id=invocation_id, detail=detail))
 
         seen_response_ids: set[str] = set()
-        turns_by_response: dict[str, TrajectoryTurn] = {}
         last_model_call: ModelCallRef | None = None
         pending_compactions: list[ContextCompactionObservation] = []
         previous_compaction: tuple[int, bool, ContextCompactionObservation] | None = None
@@ -482,7 +476,6 @@ def extract_claude_code_observations(
             content = message.get("content")
 
             if role == "assistant":
-                output_start = len(items)
                 response_id = message.get("id")
                 model_call = None
                 if not isinstance(response_id, str) or not response_id:
@@ -542,30 +535,6 @@ def extract_claude_code_observations(
                             "unsupported_assistant_content_block",
                             block_type if isinstance(block_type, str) else None,
                         )
-
-                if trajectory is not None and event.get("isApiErrorMessage") is not True:
-                    key = response_id if isinstance(response_id, str) and response_id else f"missing:{ordinal}"
-                    turn = turns_by_response.get(key)
-                    if turn is None:
-                        turn_no = len(turns_by_response) + 1
-                        turn = TrajectoryTurn(
-                            invocation_id=invocation_id,
-                            task_id=trajectory.task_id,
-                            rollout_id=trajectory.rollout_id,
-                            turn_no=turn_no,
-                            timestamp=_timestamp(event.get("timestamp")) or 0.0,
-                            step_count=turn_no,
-                            answer=[],
-                            reasoning_content=[],
-                            model_calls=[ModelCallRef(model_ref=model_ref, response_id=response_id)]
-                            if model_ref is not None and isinstance(response_id, str) and response_id
-                            else [],
-                        )
-                        turns_by_response[key] = turn
-                        kept_turns.append((ordinal, turn))
-                    for item in items[output_start:]:
-                        target = turn.reasoning_content if getattr(item, "type", None) == "reasoning" else turn.answer
-                        target.append(item.model_dump(mode="json"))
 
             elif role in {"user", "system", "developer"}:
                 if isinstance(content, str):
@@ -730,39 +699,6 @@ def extract_claude_code_observations(
         )
 
     ordered_ids = sorted(all_invocation_ids, key=lambda invocation_id: (first_seen[invocation_id], invocation_id))
-    if trajectory is not None:
-        trajectory.turns = [turn for _, turn in sorted(kept_turns, key=lambda pair: pair[0])]
-        trajectory.invocations = [invocations_by_id[invocation_id] for invocation_id in ordered_ids]
-        if returned_response_ids is not None:
-            positions = {identity: index for index, identity in enumerate(returned_response_ids) if identity}
-            counts = Counter(returned_response_ids)
-            known = {ref.response_id for turn in trajectory.turns for ref in turn.model_calls}
-            missing = [identity for identity in returned_response_ids if identity not in known]
-            if missing:
-                owner = trajectory.rollout_id + ".unattributed"
-                trajectory.invocations.append(AgentInvocation(invocation_id=owner))
-                for index, _ in enumerate(missing, 1):
-                    trajectory.turns.append(
-                        TrajectoryTurn(
-                            invocation_id=owner,
-                            task_id=trajectory.task_id,
-                            rollout_id=trajectory.rollout_id,
-                            turn_no=index,
-                            timestamp=0.0,
-                            step_count=index,
-                        )
-                    )
-            for turn in trajectory.turns:
-                if not turn.model_calls or counts[turn.model_calls[0].response_id] != 1:
-                    turn.model_calls = []
-                    trajectory.gaps.append(
-                        ObservationGap(code="turn_order_unavailable", invocation_id=turn.invocation_id)
-                    )
-            trajectory.turns.sort(
-                key=lambda turn: positions.get(turn.model_calls[0].response_id, len(positions))
-                if turn.model_calls
-                else len(positions)
-            )
 
     return AgentObservationBundle(
         source=SOURCE,
