@@ -3734,10 +3734,10 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
 @pytest.mark.parametrize(
     ("env", "rejected"),
     [
-        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, "OPENAI_BASE_URL"),
-        ({"CODEX_HOME": "/codex-home-value"}, "CODEX_HOME"),
-        ({"OPENAI_API_KEY": "openai-key-value"}, "OPENAI_API_KEY"),  # pragma: allowlist secret
-        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, "NEMO_GYM_SUPERVISOR"),
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"CODEX_HOME": "/codex-home-value"}, ["CODEX_HOME"]),
+        ({"OPENAI_API_KEY": "openai-key-value"}, ["OPENAI_API_KEY"]),  # pragma: allowlist secret
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
         (
             {
                 "OPENAI_BASE_URL": "http://model.invalid",
@@ -3745,25 +3745,30 @@ def test_sandbox_access_env_reaches_codex(setup) -> None:
                 "NEMO_GYM_SUPERVISOR": "supervisor-value",
                 "CODEX_OTHER": "codex-other-value",
             },
-            "CODEX_OTHER, NEMO_GYM_SUPERVISOR, OPENAI_BASE_URL",
+            ["CODEX_OTHER", "NEMO_GYM_SUPERVISOR", "OPENAI_BASE_URL"],
         ),
+        ({"HOME": "/task-home", "BAD-NAME": "task-value"}, ["BAD-NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
     ],
-    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted"],
+    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted", "invalid_name", "nul_value"],
 )
-def test_sandbox_access_env_with_reserved_names_is_rejected_before_connecting(setup, env, rejected) -> None:
+def test_sandbox_access_env_that_codex_cannot_take_is_rejected_before_connecting(setup, env, rejected) -> None:
     agent, sandbox = setup
     request = seed()
     request.sandbox_access.env = env
     with (
+        patch("responses_api_agents.codex_agent.app.create_provider") as create_provider,
         patch("responses_api_agents.codex_agent.app.AsyncSandbox") as factory,
         TestClient(agent.setup_webserver()) as client,
     ):
         factory.connect = AsyncMock(return_value=sandbox)
         refused = client.post("/v1/agent_sessions", json=request.model_dump(mode="json"))
     assert refused.status_code == 422, refused.text
-    # The refusal names only the reserved variables, in sorted order, and none of the values.
-    assert refused.json()["detail"].endswith(f": {rejected}")
-    assert not any(value in refused.text for value in env.values())
+    # The refusal names only the rejected entries, in sorted order, and no part of a value.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
     factory.connect.assert_not_awaited()
     sandbox.exec.assert_not_awaited()
     assert request.agent_session_id not in agent._session_records
