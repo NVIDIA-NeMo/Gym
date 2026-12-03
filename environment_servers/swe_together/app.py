@@ -926,7 +926,9 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         state.directory.mkdir()
         state.task_metadata = load_task(state.task_dir, task)
         # The failed judge's evidence stays on the settled row's predecessor, never beside the new verdict.
+        # Reverification aggregates this reply itself, grouped by task_id.
         result = dict.fromkeys(JUDGE_EVIDENCE_KEYS) | {
+            "task_id": task.task_id,
             "response": body["response"],
             "reward": 0.0,
             "judge_score": None,

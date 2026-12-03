@@ -14,6 +14,7 @@ from environment_servers.swe_together import app
 from environment_servers.swe_together.app import SWETEnvironmentServer
 from environment_servers.swe_together.evaluation import JudgeMeasurementError
 from environment_servers.swe_together.tests.test_environment import activation, server, state
+from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.trajectory import VerifierInvocation
 
 
@@ -204,6 +205,19 @@ async def test_verify_judges_the_saved_answer_again_from_the_kept_archive(tmp_pa
     calls.runtime.release.assert_awaited_once_with(session)
     calls.access.revoke.assert_awaited_once()
     assert json.loads((judged["artifact_dir"] / "verification.json").read_text())["reward"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_reverification_aggregates_the_rejudged_reply_by_its_task(tmp_path, monkeypatch):
+    # Reverification aggregates the /verify replies themselves, not the settled rows.
+    _, body = saved_episode(tmp_path)
+    environment, _ = rejudge_server(tmp_path, monkeypatch, judge=AsyncMock(return_value={"judge_score": 0.9}))
+
+    reply = await environment.verify(body)
+    metrics = await environment.aggregate_metrics(AggregateMetricsRequest(verify_responses=[reply]))
+
+    assert reply["task_id"] == "task"
+    assert metrics.agent_metrics["graded"] == 1 and metrics.agent_metrics["MeanJudge"] == 0.9
 
 
 @pytest.mark.asyncio
