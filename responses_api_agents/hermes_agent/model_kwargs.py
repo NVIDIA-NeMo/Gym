@@ -31,14 +31,20 @@ def _served_message(raw: Any) -> dict[str, Any]:
 def _send_served_messages(api_messages: list[Any]) -> None:
     """Send each earlier assistant turn back as it was served, in this request only.
 
-    Hermes's stored history and its result keep its own text. Tool calls are left as Hermes sends them.
+    Hermes's stored history and its result keep its own text. Tool calls are left as Hermes sends them. A row that
+    Hermes rewrote after storing it, for example a context compression summary merged into it, goes as Hermes sends
+    it: the served copy is sent only while the row still holds the text that Hermes stored.
     """
     for index, message in enumerate(api_messages):
         if not isinstance(message, dict) or _SERVED_MESSAGE_KEY not in message:
             continue
         message = {**message}
         served = message.pop(_SERVED_MESSAGE_KEY)
-        if isinstance(served, dict) and message.get("role") == "assistant":
+        if (
+            isinstance(served, dict)
+            and message.get("role") == "assistant"
+            and message.get("content") == served.get("stored_content", message.get("content"))
+        ):
             # Capture reads a null and an empty content the same way; a string is valid without tool calls too.
             message["content"] = served.get("content") or ""
             for key in _SERVED_REASONING_FIELDS:
@@ -220,7 +226,10 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         provider_data = assistant_message.provider_data or {}
         message.update(provider_data.get("gym_training", {}))
         if _SERVED_MESSAGE_KEY in provider_data:
-            message[_SERVED_MESSAGE_KEY] = provider_data[_SERVED_MESSAGE_KEY]
+            message[_SERVED_MESSAGE_KEY] = {
+                **provider_data[_SERVED_MESSAGE_KEY],
+                "stored_content": message.get("content"),
+            }
         return message
 
     def handle_max_iterations(messages: list[dict[str, Any]], api_call_count: int) -> str:
