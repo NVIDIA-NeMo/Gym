@@ -772,6 +772,7 @@ def _observed_trial_operations(
             observed = row["ng_trial_observations"]
             verifiers, calls = observed["verifier_invocations"], observed.get("model_calls")
             judge_calls = None
+            rejected_judge_calls = []
             failed_attempts = []
             single = verifiers[0] if isinstance(verifiers, list) and len(verifiers) == 1 else None
             graded = single.get("grading_operations") if isinstance(single, dict) else None
@@ -813,6 +814,19 @@ def _observed_trial_operations(
                     if sum(1 for item in owned if matches(item, hit[0])) != 1:
                         return False
                     judge_calls.append(hit[0])
+                rejected_refs = graded[0].get("rejected_dependencies")
+                if rejected_refs is not None:
+                    if not isinstance(rejected_refs, list):
+                        return False
+                    for ref in rejected_refs:
+                        hit = [call for call in judge_calls if matches(ref, call)]
+                        if len(hit) != 1 or any(hit[0] is seen for seen in rejected_judge_calls):
+                            return False
+                        rejected_judge_calls.append(hit[0])
+                    if graded[0].get("outcome") == _COMPLETED_GRADE_OUTCOME and len(rejected_judge_calls) >= len(
+                        judge_calls
+                    ):
+                        return False
                 # An owned call the grading does not depend on is a judge request the verifier retried: it counts
                 # as a recovered grading attempt when it failed and is wholly recorded, anything else is unknown.
                 retried = [item for item in owned if not any(matches(item, call) for call in judge_calls)]
@@ -877,20 +891,34 @@ def _observed_trial_operations(
                 grading_ids.add(grade["operation_id"])
             if verifier is not None:
                 populations[3].add(verifier["invocation_id"])
-            # A completed grade that rests on a judge reply cut by its output cap or a content filter has no valid
-            # verdict behind it: where the caller counts those, it is an observed grading without a valid verdict.
+            # A completed grade that rests on an accepted judge reply cut by its output cap or a content filter has no
+            # valid verdict behind it: where the caller counts those, it is an observed grading without a valid verdict.
+            # Replies the verifier itself rejected before retrying are excluded from this check.
+            accepted_judge_calls = (
+                [call for call in judge_calls if not any(call is rej for rej in rejected_judge_calls)]
+                if judge_calls is not None
+                else None
+            )
             cut_reply = (
                 grade is not None
-                and judge_calls is not None
+                and accepted_judge_calls is not None
                 and grade["outcome"] == "completed"
                 and grading_failures is not None
-                and any(_cut_judge_reply(call) for call in judge_calls)
+                and any(_cut_judge_reply(call) for call in accepted_judge_calls)
             )
             if (
                 grade is not None
                 and judge_calls is not None
                 and not all(
-                    completed_once(call, judge=True, valid_grade=grade["outcome"] == "completed" and not cut_reply)
+                    completed_once(
+                        call,
+                        judge=True,
+                        valid_grade=(
+                            grade["outcome"] == "completed"
+                            and not cut_reply
+                            and not any(call is rej for rej in rejected_judge_calls)
+                        ),
+                    )
                     for call in judge_calls
                 )
             ):
