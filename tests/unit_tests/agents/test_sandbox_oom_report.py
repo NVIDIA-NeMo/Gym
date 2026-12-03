@@ -31,11 +31,12 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_OOM_KILLED,
     PROVIDER_STATUS_UNAVAILABLE,
 )
-from nemo_gym.core.failure_records import FailureReport, SandboxFailureDetails
+from nemo_gym.core.failure_records import FailureReport
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
 from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_SANDBOX_OBSERVATION_KEY,
@@ -52,6 +53,8 @@ SEED = {
 }
 CLOSE = {"agent_session_id": "agent-session", "episode_id": {"rollout_id": "rollout"}}
 ACTIVATION = {"input": "Fix the code", "model": "policy"}
+# The sandbox that every failure of these tests names.
+SANDBOX = {"provider": "opensandbox", "sandbox_id": "task-5"}
 OK = SandboxExecResult(stdout="", stderr="", return_code=0)
 # The answer to the check a session runs after its launch command raised: the launch's supervisor never started.
 NOT_STARTED = SandboxExecResult(stdout="", stderr="", return_code=1)
@@ -62,16 +65,6 @@ def confirmed_cleanup(monkeypatch):
     """The supervisor's receipt that a launch which ran has ended, for the sessions whose sandbox still answers."""
     receipt = {"cleanup_confirmed": True, "return_code": 0, "timed_out": False, "error": None}
     monkeypatch.setattr(supervisor_client, "read_text", AsyncMock(return_value=json.dumps(receipt)))
-
-
-def sandbox_failure(kind: str, *, operation: str = "exec") -> NgFailureEvent:
-    return NgFailureEvent(
-        boundary="sandbox",
-        failure_kind=kind,
-        failure_reason=f"sandbox {operation} failed",
-        operation=operation,
-        details=SandboxFailureDetails(provider="opensandbox", sandbox_id="task-5"),
-    )
 
 
 @dataclass
@@ -145,9 +138,9 @@ class _UnstoppableAgent(_Agent):
         return state.session
 
 
-def serve(agent_class: type[_Agent], *, report: bool, exec_results: list, stage_activation=None):
-    """An agent of ``agent_class`` and its client. Its sandbox answers its commands with ``exec_results`` in turn,
-    and every later command with success."""
+def serve(agent_class: type[_Agent], *, report: bool, exec_results: list, stage_activation=None) -> TestClient:
+    """A client of an agent of ``agent_class``. The agent's sandbox answers its commands with ``exec_results`` in
+    turn, and every later command with success."""
     sandbox = AsyncMock(spec=AsyncSandbox)
     sandbox.exec.side_effect = chain(exec_results, repeat(OK))
     agent = agent_class(
@@ -160,16 +153,16 @@ def serve(agent_class: type[_Agent], *, report: bool, exec_results: list, stage_
     )
     app = agent.setup_webserver()
     agent.setup_exception_middleware(app)
-    return agent, TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, raise_server_exceptions=False)
 
 
 def confirmed_kill(confirmation: str) -> tuple[NgFailureEvent, list]:
     """The provider's confirmation of the kill, and the answers of the sandbox's commands that lead to it."""
-    kill = sandbox_failure(PROVIDER_OOM_KILLED)
+    kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
     if confirmation == "launch":
         return kill, [kill]
     # The launch's status becomes unavailable, and the provider confirms the kill on every ask of the start check.
-    lost = sandbox_failure(PROVIDER_STATUS_UNAVAILABLE, operation="command status")
+    lost = sandbox_failure(operation="command status", failure_kind=PROVIDER_STATUS_UNAVAILABLE, **SANDBOX)
     return kill, [lost, kill, kill, kill]
 
 
@@ -189,7 +182,7 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(
     reply and the close hold the sandbox's `oom` observation, and every reply to the activation is the same."""
     monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", AsyncMock())
     kill, exec_results = confirmed_kill(confirmation)
-    agent, client = serve(agent_class, report=True, exec_results=exec_results)
+    client = serve(agent_class, report=True, exec_results=exec_results)
     with client:
         assert client.post("/v1/agent_sessions", json=SEED).status_code == 200
         reply = client.post("/v1/responses", json=ACTIVATION)
@@ -201,14 +194,7 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(
 
     response = NeMoGymResponse.model_validate(reply.json())
     assert (response.status, response.output, response.usage, response.model) == ("failed", [], None, "policy")
-    observation = SandboxObservation(
-        role="agent",
-        provider="opensandbox",
-        sandbox_id="task-5",
-        outcome="oom",
-        stage="agent",
-        failure_id=kill.event_id,
-    )
+    observation = SandboxObservation(role="agent", outcome="oom", stage="agent", failure_id=kill.event_id, **SANDBOX)
     assert response.metadata == {
         NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(exclude_none=True),
         AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=PROVIDER_OOM_KILLED).model_dump_json(exclude_none=True),
@@ -232,8 +218,8 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(
 
 
 def test_without_the_setting_the_kill_is_the_activations_error() -> None:
-    kill = sandbox_failure(PROVIDER_OOM_KILLED)
-    agent, client = serve(_StoppableAgent, report=False, exec_results=[kill])
+    kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
+    client = serve(_StoppableAgent, report=False, exec_results=[kill])
     with client:
         assert client.post("/v1/agent_sessions", json=SEED).status_code == 200
         reply = client.post("/v1/responses", json=ACTIVATION)
@@ -252,9 +238,10 @@ def test_with_the_setting_other_failures_stay_the_activations_error(case) -> Non
     """The reply is only for the kill that the agent's sandbox session recorded while the harness ran. A sandbox
     failure of another kind, a kill before the launch, and the kill of an agent that returns no sandbox session to
     the base all end the activation with the failure, as without the setting."""
-    failure = sandbox_failure(PROVIDER_IO_TIMEOUT if case == "another kind" else PROVIDER_OOM_KILLED)
+    kind = PROVIDER_IO_TIMEOUT if case == "another kind" else PROVIDER_OOM_KILLED
+    failure = sandbox_failure(operation="exec", failure_kind=kind, **SANDBOX)
     staging = case == "kill while staging"
-    agent, client = serve(
+    client = serve(
         _Agent if case == "no sandbox session" else _StoppableAgent,
         report=True,
         exec_results=[] if staging else [failure, NOT_STARTED],
@@ -278,7 +265,7 @@ def test_report_sandbox_oom_adds_the_outcome_and_the_observation_to_a_failed_rep
         config=BaseResponsesAPIAgentConfig(host="", port=0, entrypoint="", name="agent"),
         server_client=MagicMock(spec=ServerClient),
     )
-    kill = sandbox_failure(PROVIDER_OOM_KILLED)
+    kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
     response = NeMoGymResponse(
         id="resp_1",
         created_at=0,
@@ -313,7 +300,7 @@ def test_the_close_adds_no_second_oom_observation_of_the_agent_sandbox(own) -> N
     observation = SandboxObservation(role="agent", outcome="oom", stage="agent", failure_id="kill")
     records = [SandboxObservation(role="verifier", outcome="oom")]
     if own is not None:
-        records.append(SandboxObservation(role="agent", provider="opensandbox", sandbox_id="task-5", outcome=own))
+        records.append(SandboxObservation(role="agent", outcome=own, **SANDBOX))
     result = AgentCloseSessionResponse(
         agent_session_id="agent-session", agent_observations=AgentObservationBundle(source="test", records=records)
     )
