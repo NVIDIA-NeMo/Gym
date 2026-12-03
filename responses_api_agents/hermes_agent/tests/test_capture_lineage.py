@@ -130,6 +130,13 @@ def test_every_hermes_call_after_the_first_resolves_to_the_call_before_it(tmp_pa
     assert decisions == [("root", None, "")] + [
         ("resolved", f"call-{index}", "") for index in range(len(replies) - 1)
     ], json.dumps([message for message in model.requests[-1]["messages"] if message["role"] != "system"], indent=1)
+    # The Model Server served the reasoning inline, so no replayed turn carries a reasoning key.
+    assert not [
+        message
+        for request in model.requests
+        for message in request["messages"]
+        if message["role"] == "assistant" and {"reasoning", "reasoning_content"} & message.keys()
+    ]
 
 
 @pytest.mark.parametrize("gym_config", [True, False])
