@@ -125,22 +125,30 @@ def usable_cpus(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SELF
     return min([cpus, *_cgroup_cpu_quotas(cgroup_root, proc_cgroup)])
 
 
-def _cgroup_cpu_quotas(cgroup_root: Path, proc_cgroup: Path) -> list[float]:
-    """The CPU quotas, in CPUs, set on this process's cgroup and its ancestors up to the cgroup mount."""
-    unified_path, cpu_path = "/", "/"
+def _cgroup_paths(proc_cgroup: Path) -> dict[str, str]:
+    """This process's cgroup paths from ``/proc/self/cgroup``: ``""`` for cgroup v2, else each v1 controller's."""
     try:
         lines = proc_cgroup.read_text().splitlines()
     except OSError:
-        lines = []  # Without /proc, the mount's own quota is all there is to read.
+        lines = []  # Without /proc, the mount's own files are all there is to read.
+    paths: dict[str, str] = {}
     for line in lines:
         fields = line.split(":", 2)
         if len(fields) != 3:
             continue
         hierarchy, controllers, path = fields
         if hierarchy == "0" and not controllers:
-            unified_path = path
-        elif "cpu" in controllers.split(","):
-            cpu_path = path
+            paths[""] = path
+        for controller in controllers.split(","):
+            if controller:
+                paths[controller] = path
+    return paths
+
+
+def _cgroup_cpu_quotas(cgroup_root: Path, proc_cgroup: Path) -> list[float]:
+    """The CPU quotas, in CPUs, set on this process's cgroup and its ancestors up to the cgroup mount."""
+    paths = _cgroup_paths(proc_cgroup)
+    unified_path, cpu_path = paths.get("", "/"), paths.get("cpu", "/")
     quotas = []
     for directory in _up_to_mount(cgroup_root, unified_path):
         try:
@@ -157,6 +165,35 @@ def _cgroup_cpu_quotas(cgroup_root: Path, proc_cgroup: Path) -> list[float]:
         except (OSError, ValueError):
             continue
     return quotas
+
+
+def cgroup_kills(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SELF_CGROUP) -> int:
+    """OOM kills and refused forks counted on this process's own cgroup, its descendants included.
+
+    cgroup v2 counts them in ``memory.events`` (``oom_kill``) and ``pids.events`` (``max``); v1 in the memory
+    controller's ``memory.oom_control`` and the pids controller's ``pids.events``. Only the own cgroup is read: with
+    Docker's ``--cgroupns=host`` an ancestor's counters include other containers. A counter that is not there is 0.
+    """
+    paths = _cgroup_paths(proc_cgroup)
+    counters = (
+        (cgroup_root, paths.get("", "/"), "memory.events", "oom_kill"),
+        (cgroup_root, paths.get("", "/"), "pids.events", "max"),
+        (cgroup_root / "memory", paths.get("memory", "/"), "memory.oom_control", "oom_kill"),
+        (cgroup_root / "pids", paths.get("pids", "/"), "pids.events", "max"),
+    )
+    kills = 0
+    for mount, cgroup_path, name, field in counters:
+        # The own cgroup, or the mount itself when it is the own cgroup (cgroup v1 in Docker, see _up_to_mount).
+        levels = _up_to_mount(mount, cgroup_path)
+        own = levels[0] if levels[0].is_dir() else levels[-1]
+        try:
+            for line in (own / name).read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key == field:
+                    kills += int(value)
+        except (OSError, ValueError):
+            continue
+    return kills
 
 
 def _up_to_mount(mount: Path, cgroup_path: str) -> list[Path]:
@@ -198,6 +235,9 @@ def main(request_path: Path, result_path: Path) -> None:
         # or that ran on another worker) finishes before this one's tests start their wall-clock limits. The lock is
         # held until this process exits; the tests do not inherit it.
         fcntl.flock(os.open(request["lock_path"], os.O_RDWR | os.O_CREAT, 0o600), fcntl.LOCK_EX)
+    # Counted once this runner holds the sandbox: a kill during its grade is the sandbox's size, not the submission's
+    # score (a test's own memory limit is its ulimit, which fails the test without a kill).
+    kills_before = cgroup_kills()
     # Absolute: ccc_eval cds into per-test directories and exports TMPDIR relative to this path.
     work_dir = request_path.resolve().parent / "work"
     work_dir.mkdir(exist_ok=True)
@@ -214,6 +254,13 @@ def main(request_path: Path, result_path: Path) -> None:
     finally:
         if evaluator.pool is not None:
             evaluator.pool.shutdown(wait=True)
+    if cgroup_kills() > kills_before:
+        # A compile or test killed for the sandbox's memory, or a fork it refused, scores the submission 0. Fail the
+        # grade, which the server masks, as for too few CPUs.
+        sys.exit(
+            "the sandbox ran out of memory or process slots while grading (its cgroup counted an OOM kill or a refused "
+            "fork): give the grading sandbox more memory or a higher process limit, or lower test_batch_size"
+        )
     # Publish atomically so the server never reads a partially written result.
     pending = result_path.with_name(result_path.name + ".pending")
     pending.write_text(json.dumps(result), encoding="utf-8")

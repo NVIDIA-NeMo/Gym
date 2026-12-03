@@ -437,6 +437,80 @@ class TestUsableCpus:
         assert not (tmp_path / "result.json").exists()
 
 
+class TestCgroupKills:
+    """A grade during which the sandbox killed a process for its memory, or refused a fork, is the sandbox's size."""
+
+    @pytest.mark.parametrize(
+        "proc, files, expected",
+        [
+            ("0::/\n", {"memory.events": "low 0\nhigh 0\nmax 0\noom 1\noom_kill 1\n", "pids.events": "max 2\n"}, 3),
+            # Docker's --cgroupns=host: the own cgroup sits under the host's root; an ancestor's counters are others'.
+            (
+                "0::/system.slice/docker-abc.scope\n",
+                {
+                    "system.slice/docker-abc.scope/memory.events": "oom_kill 1\n",
+                    "system.slice/memory.events": "oom_kill 5\n",
+                },
+                1,
+            ),
+            (
+                "9:memory:/docker/abc\n8:pids:/docker/abc\n",
+                {
+                    "memory/docker/abc/memory.oom_control": "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n",
+                    "pids/docker/abc/pids.events": "max 1\n",
+                },
+                3,
+            ),
+            # cgroup v1 in Docker: the mount is the container's own cgroup, which /proc names from the host's root.
+            ("9:memory:/docker/abc\n", {"memory/memory.oom_control": "oom_kill 4\n"}, 4),
+            ("0::/\n", {}, 0),
+        ],
+        ids=["v2", "v2-host-cgroupns", "v1-nested", "v1-mount-is-own", "none"],
+    )
+    def test_kills_are_counted_on_the_own_cgroup_only(self, tmp_path: Path, proc: str, files: dict, expected) -> None:
+        mount = tmp_path / "cgroup"
+        mount.mkdir()
+        for name, text in files.items():
+            (mount / name).parent.mkdir(parents=True, exist_ok=True)
+            (mount / name).write_text(text)
+        proc_cgroup = tmp_path / "proc_self_cgroup"
+        proc_cgroup.write_text(proc)
+        assert _load_runner().cgroup_kills(mount, proc_cgroup) == expected
+
+    @pytest.mark.parametrize("killed", [False, True])
+    def test_a_grade_the_sandbox_killed_in_fails_instead_of_scoring(
+        self, tmp_path: Path, monkeypatch, killed: bool
+    ) -> None:
+        runner = _load_runner()
+        monkeypatch.setattr(runner, "usable_cpus", lambda: 8.0)
+        counts = iter([3, 4 if killed else 3])  # before and after the grade
+        monkeypatch.setattr(runner, "cgroup_kills", lambda: next(counts))
+
+        class _Evaluator:
+            pool = None
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            async def eval_single(self, _entry: dict) -> dict:
+                return {"score": 0.0}  # what a killed compile or test scores
+
+        monkeypatch.setattr(runner, "CCCEvaluator", _Evaluator)
+        request = tmp_path / "request.json"
+        request.write_text(
+            json.dumps({"entry": {"problem_id": "toy"}, "problem_file": "unused", "config": {"test_batch_size": 1}})
+        )
+        result = tmp_path / "result.json"
+
+        if killed:
+            with pytest.raises(SystemExit, match="ran out of memory or process slots"):
+                runner.main(request, result)
+            assert not result.exists()
+        else:
+            runner.main(request, result)
+            assert json.loads(result.read_text()) == {"score": 0.0}
+
+
 class TestThreadCaps:
     """In a lent group, the runner sets the thread caps a fresh sandbox gets, from the group's own CPUs."""
 
