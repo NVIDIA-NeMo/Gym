@@ -377,11 +377,11 @@ class AnthropicConverter:
         """Return ``messages`` with each ``system`` message after the first message of another role as a user message.
 
         The user message begins with ``note`` as a text block of its own, followed by the blocks of the system
-        message. The system messages that open the conversation keep their role. A converted message that
-        precedes tool results is placed after the last of them, so the results still follow their tool calls. A
-        user message that holds more than tool results is split there, so the converted message precedes the
-        rest of it. A message whose content is neither a string nor a list keeps its role, so the conversion of
-        the messages handles it as it does without a note.
+        message (``_system_message_blocks``). The system messages that open the conversation keep their role. A
+        converted message that precedes tool results is placed after the last of them, so the results still
+        follow their tool calls. A user message that holds more than tool results is split there, so the
+        converted message precedes the rest of it. A message whose content is neither a string nor a list keeps
+        its role, so the conversion of the messages handles it as it does without a note.
         """
         converted: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
@@ -389,7 +389,7 @@ class AnthropicConverter:
         for message in messages:
             role, content = message.get("role"), message.get("content", "")
             if role == "system" and not leading and isinstance(content, (str, list)):
-                blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+                blocks = self._system_message_blocks(content)
                 pending.append({"role": "user", "content": [{"type": "text", "text": note}, *blocks]})
                 continue
             leading = leading and role == "system"
@@ -405,6 +405,26 @@ class AnthropicConverter:
             pending = []
             converted.append(message)
         return converted + pending
+
+    def _system_message_blocks(self, content: str | list[Any]) -> list[Any]:
+        """Return the ``content`` of a system message as the content blocks of a user message.
+
+        A string becomes one text block. The text blocks that a ``mid_conv_system`` block wraps take its place,
+        because the conversion of the messages refuses that block type. Every other block is passed on as it is.
+        """
+        if isinstance(content, str):
+            return [{"type": "text", "text": content}]
+        blocks: list[Any] = []
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "mid_conv_system"
+                and isinstance(block.get("content"), list)
+            ):
+                blocks += block["content"]
+            else:
+                blocks.append(block)
+        return blocks
 
     def _leading_tool_result_count(self, content: Any) -> int:
         """The number of ``tool_result`` blocks with which the ``content`` of a message begins."""

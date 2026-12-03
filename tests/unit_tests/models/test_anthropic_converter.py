@@ -233,11 +233,30 @@ class TestAnthropicRequestToResponses:
             "NEXT",
         ]
 
+    def test_note_precedes_the_text_that_a_mid_conv_system_block_wraps(self) -> None:
+        wrapped = [{"type": "text", "text": "the environment"}, {"type": "text", "text": "a rule"}]
+        system_content = [{"type": "mid_conv_system", "content": wrapped}, {"type": "text", "text": "a reminder"}]
+        body = {
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": system_content}],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+
+        # The text blocks of the mid_conv_system block take its place, in their order.
+        assert params.input[1].role == "user"
+        assert [part["text"] for part in params.input[1].content] == [
+            "An operator wrote:",
+            "the environment",
+            "a rule",
+            "a reminder",
+        ]
+
     @pytest.mark.parametrize(
         ("first", "malformed"),
         [
             ("hi", {"role": "system", "content": None}),
             ("hi", {"role": "system", "content": ["text"]}),
+            ("hi", {"role": "system", "content": [{"type": "mid_conv_system", "content": "text"}]}),
             ("hi", {"role": "user", "content": ["text"]}),
             ("hi", {"content": "no role"}),
             # The conversion refuses the first message before it reaches the block that is no mapping.
@@ -246,6 +265,7 @@ class TestAnthropicRequestToResponses:
         ids=[
             "no content",
             "a system block that is no mapping",
+            "a mid_conv_system block whose content is no list",
             "a user block that is no mapping",
             "no role",
             "a user block that is no mapping behind a refused block",
