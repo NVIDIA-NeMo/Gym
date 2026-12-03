@@ -12,26 +12,23 @@ from time import time
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
-from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, model_validator
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_EPISODE_STEP_LIMIT_HEADER,
-    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
-    AgentOutcome,
     AgentOutcomePolicyConfig,
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     OutcomeAction,
     RolloutStopRequest,
     RolloutStopResponse,
-    agent_outcome_policy,
-    confirmed_policy_response_timeout,
+    decide_agent_turn,
+    observe_scored_agent_failure,
     verification_failure_fields,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, rollout_path_prefix
@@ -51,15 +48,12 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     AGENT_LIMIT,
-    AGENT_RUN_ERROR,
     MODEL_POLICY_RESPONSE_TIMEOUT,
-    MODEL_REQUEST_ERROR,
     SAVED_FAILURE_REPORT_KEY,
     SESSION_LOST,
     FailureBoundary,
     FailureReport,
     FailureReportRow,
-    ModelFailureDetails,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NgFailureEvent,
@@ -67,7 +61,6 @@ from nemo_gym.core import (
     accumulate_response_usage,
     model_sampling_path_segment,
     observe_scored_despite_failure,
-    rebuild_failure,
     restore_saved_failure_report,
     with_saved_failure_report,
 )
@@ -583,36 +576,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             return trajectory.model_dump(mode="json") if trajectory else None
 
         if stage == "verify":
-            action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
-            cause = self._agent_failure(agent_response)
-            if (
-                agent_response.status == "failed"
-                and AGENT_OUTCOME_METADATA_KEY not in (agent_response.metadata or {})
-                and not saved_before_verify
-            ):
-                # An agent that reports failure without a classified outcome is verified like any other reply. The
-                # rollout is recorded as scored despite that failure, so it is not mistaken for a normal run.
-                observe_scored_despite_failure(
-                    boundary=FailureBoundary.AGENT,
-                    failure_kind=AGENT_RUN_ERROR,
-                    failure_reason=(agent_response.error.message if agent_response.error else None)
-                    or "The agent reported failure without a classified outcome",
-                    stage="agent",
-                )
-            if agent_response.status == "failed" and AGENT_OUTCOME_METADATA_KEY in (agent_response.metadata or {}):
-                extra = agent_response.model_extra or {}
-                report = extra.get("failure_report")
-                # A report that selects nothing (e.g. a provider 400 without a Gym failure) keeps the policy action.
-                unselected = (
-                    isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
-                )
-                if cause is None and "failure_report" in extra and not unselected:
-                    action = OutcomeAction.FAIL
-                elif cause is not None and cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
-                    action = self._timeout_action(action)
-                elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
-                    # An enclosing HTTP 500 is not a provider verdict or evidence of an unexecuted request.
-                    action = action if self._model_request_not_sent(agent_response) else OutcomeAction.FAIL
+            decision = decide_agent_turn(agent_response, config=self.config.agent_outcome_policy)
+            action, cause = decision.action, decision.cause
+            if decision.scored_despite_failure and not saved_before_verify:
+                observe_scored_agent_failure(agent_response)
+            if cause is not None and cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
+                action = self._timeout_action(action)
             if action == OutcomeAction.COUNT_AS_ZERO:
                 # Explicit policy completion is not a verifier execution.
                 report = FailureReport.model_validate(agent_response.model_extra["failure_report"])
@@ -1388,70 +1357,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # Only the attempt's owner can supply verifier access, after the task fields have been assembled.
         body.pop(NG_SANDBOX_ACCESS_KEY, None)
         return body
-
-    @staticmethod
-    def _agent_failure(response: NeMoGymResponse) -> NgFailureEvent | None:
-        """Rebuild only the cause selected by this failed reply and matching its outcome."""
-        if response.status != "failed":
-            return None
-        try:
-            outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
-            report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
-        except (ValidationError, TypeError):
-            return None
-        if report.omitted or report.failure_id is None:
-            return None
-        selected = report.events[report.failure_id]
-        if selected.failure_kind != outcome.failure_kind:
-            return None
-        if selected.http_status is not None and selected.http_status != outcome.status_code:
-            return None
-        if selected.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
-            if (
-                selected.boundary != FailureBoundary.AGENT
-                or selected.operation != "agent.policy_request"
-                or not selected.operation_id
-                or selected.cause_id is None
-                or report.events[selected.cause_id].operation_id != selected.operation_id
-                or not confirmed_policy_response_timeout(report.model_copy(update={"failure_id": selected.cause_id}))
-            ):
-                return None
-        return rebuild_failure(report)
-
-    @staticmethod
-    def _model_request_not_sent(response: NeMoGymResponse) -> bool:
-        """A selected connector failure is safe only if every attempt of that operation never connected.
-
-        A connection that was refused and one that timed out connecting were both never made.
-        """
-        report = FailureReport.model_validate(response.model_extra["failure_report"])
-        selected = report.events[report.failure_id]
-        if (
-            selected.boundary != FailureBoundary.MODEL
-            or selected.operation != "model_request"
-            or not selected.operation_id
-            or not selected.attempt_id
-        ):
-            return False
-        observed = [
-            event
-            for event in report.events.values()
-            if event.boundary == FailureBoundary.MODEL and event.operation == "model_request"
-        ]
-        if any(not event.operation_id or not event.attempt_id for event in observed):
-            return False
-        attempts = [event for event in observed if event.operation_id == selected.operation_id]
-        unconnected_types = {
-            f"{error_type.__module__}.{error_type.__qualname__}"
-            for error_type in (ClientConnectorError, ConnectionTimeoutError)
-        }
-        return len({event.attempt_id for event in attempts}) == len(attempts) and all(
-            isinstance(event.details, ModelFailureDetails)
-            and event.details.request_upload_complete is False
-            and event.foreign_error is not None
-            and event.foreign_error.exception_type in unconnected_types
-            for event in attempts
-        )
 
     def _timeout_action(self, fallback: OutcomeAction) -> OutcomeAction:
         """Keep the migrated agent's explicit timeout rule unless the environment overrides policy."""

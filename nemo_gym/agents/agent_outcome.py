@@ -3,15 +3,18 @@
 
 """Agent-reported causes, independent of environment grading and retry policy."""
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
-from aiohttp import ClientResponseError
+from aiohttp import ClientConnectorError, ClientResponseError, ConnectionTimeoutError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_RUN_ERROR,
     FAILURE_KINDS,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
@@ -32,14 +35,14 @@ from nemo_gym.core.failure_kinds import (
     is_configuration_refusal,
 )
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent, FailureReport, ModelFailureDetails
-from nemo_gym.core.failure_transport import FailureHeader
+from nemo_gym.core.failure_transport import FailureHeader, observe_scored_despite_failure
 
 # Compatibility imports for existing agent/environment policy consumers.
 from nemo_gym.core.outcome_policy import OutcomeAction as OutcomeAction
 from nemo_gym.core.outcome_policy import OutcomePolicyConfig as OutcomePolicyConfig
 from nemo_gym.core.outcome_policy import choose_action as choose_action
 from nemo_gym.core.outcome_policy import failure_outcome_policy as failure_outcome_policy
-from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for, rebuild_failure
 from nemo_gym.server_runtime.base_environment_server import is_retryable_dependency_status
 
 
@@ -121,6 +124,44 @@ def report_rejected_request(report: FailureReport) -> FailureReport:
     )
 
 
+def attach_agent_outcome(
+    response: "NeMoGymResponse", outcome: AgentOutcome, *, failure: NgFailureEvent | None = None
+) -> "NeMoGymResponse":
+    """``response`` carrying ``outcome`` (``ng_agent_outcome``) and a ``failure_report`` that selects its failure.
+
+    A report that already selects a failure keeps it, and a malformed report stays as it is: the Environment Server
+    checks either against the outcome (``agent_turn_cause``). Otherwise ``failure``, the event the adapter observed for
+    this cause, or else a harness-boundary event of the outcome's kind and status, is added and selected; every
+    original event keeps its id. An ``unknown`` outcome is selected as ``agent_run_error``. A policy response timeout
+    is not selected: only Gym's own record of the model call establishes one.
+    """
+    update: dict[str, object] = {
+        "metadata": {
+            **(response.metadata or {}),
+            AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+        }
+    }
+    raw = (response.model_extra or {}).get("failure_report")
+    try:
+        report = FailureReport.model_validate(raw) if raw is not None else FailureReport()
+    except ValidationError:
+        return response.model_copy(update=update)
+    if report.failure_id is None and outcome.failure_kind != MODEL_POLICY_RESPONSE_TIMEOUT:
+        if failure is None:
+            # ``model_copy(update=...)`` keeps an ``error`` given as a dict unvalidated.
+            error = response.error
+            message = error.get("message") if isinstance(error, Mapping) else getattr(error, "message", None)
+            failure = NgFailureEvent(
+                boundary=FailureBoundary.HARNESS,
+                failure_kind=AGENT_RUN_ERROR if outcome.failure_kind == "unknown" else outcome.failure_kind,
+                failure_reason=(message or "The harness reported a failure")[:2000],
+                http_status=outcome.status_code,
+                stage="agent",
+            )
+        update["failure_report"] = failure_report_for(failure).merged(report).model_dump(mode="json")
+    return response.model_copy(update=update)
+
+
 class AgentOutcomePolicyConfig(OutcomePolicyConfig):
     """Existing Environment Server defaults for classified failed agent responses."""
 
@@ -194,6 +235,126 @@ def agent_outcome_policy(
             http_status=outcome.status_code,
             config=classification or config.classification,
         ),
+    )
+
+
+@dataclass(frozen=True)
+class AgentTurnDecision:
+    """What an Environment Server does with an agent's reply before verification.
+
+    ``cause`` is the failure the reply's report selects when it agrees with the reply's outcome (``agent_turn_cause``):
+    the episode failure names its kind and is raised from it. ``scored_despite_failure`` marks a failed reply that
+    reported no outcome and is verified anyway (``observe_scored_agent_failure``).
+    """
+
+    action: OutcomeAction
+    cause: NgFailureEvent | None = None
+    scored_despite_failure: bool = False
+
+
+def decide_agent_turn(response: "NeMoGymResponse", *, config: AgentOutcomePolicyConfig) -> AgentTurnDecision:
+    """The policy's action for ``response`` (``agent_outcome_policy``), checked against the reply's report.
+
+    A failed reply without an outcome is verified and marked scored despite failure. A reply whose report selects a
+    failure its outcome does not name fails, whatever the policy says: the two disagree about what went wrong. A model
+    request error without an HTTP status keeps its action only if the request was never sent
+    (``model_request_not_sent``); an enclosing HTTP 500 is not evidence of either.
+    """
+    action = agent_outcome_policy(response, config=config)
+    if response.status != "failed":
+        return AgentTurnDecision(action)
+    if AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {}):
+        return AgentTurnDecision(action, scored_despite_failure=True)
+    cause = agent_turn_cause(response)
+    extra = response.model_extra or {}
+    report = extra.get("failure_report")
+    # A report that selects nothing (e.g. a provider 400 without a Gym failure) keeps the policy action.
+    unselected = isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
+    if cause is None and "failure_report" in extra and not unselected:
+        action = OutcomeAction.FAIL
+    elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
+        action = action if model_request_not_sent(response) else OutcomeAction.FAIL
+    return AgentTurnDecision(action, cause)
+
+
+def observe_scored_agent_failure(response: "NeMoGymResponse") -> None:
+    """Record that a failed reply without an outcome is verified, so its rollout is not mistaken for a normal run."""
+    observe_scored_despite_failure(
+        boundary=FailureBoundary.AGENT,
+        failure_kind=AGENT_RUN_ERROR,
+        failure_reason=(response.error.message if response.error else None)
+        or "The agent reported failure without a classified outcome",
+        stage="agent",
+    )
+
+
+def agent_turn_cause(response: "NeMoGymResponse") -> NgFailureEvent | None:
+    """The failure a failed reply's report selects, rebuilt with its causes, when it matches the reply's outcome.
+
+    The kind must match (``agent_run_error`` for an ``unknown`` outcome, as ``attach_agent_outcome`` selects it); an
+    HTTP status, when the event has one, must be the outcome's; and a policy response timeout must be the agent's policy
+    request over a model operation that timed out on every attempt. A missing, omitted or unselected report gives
+    ``None``.
+    """
+    if response.status != "failed":
+        return None
+    try:
+        outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY, ""))
+        report = FailureReport.model_validate((response.model_extra or {}).get("failure_report"))
+    except (ValidationError, TypeError):
+        return None
+    if report.omitted or report.failure_id is None:
+        return None
+    selected = report.events[report.failure_id]
+    if selected.failure_kind != (AGENT_RUN_ERROR if outcome.failure_kind == "unknown" else outcome.failure_kind):
+        return None
+    if selected.http_status is not None and selected.http_status != outcome.status_code:
+        return None
+    if selected.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
+        if (
+            selected.boundary != FailureBoundary.AGENT
+            or selected.operation != POLICY_TIMEOUT_OPERATION
+            or not selected.operation_id
+            or selected.cause_id is None
+            or report.events[selected.cause_id].operation_id != selected.operation_id
+            or not confirmed_policy_response_timeout(report.model_copy(update={"failure_id": selected.cause_id}))
+        ):
+            return None
+    return rebuild_failure(report)
+
+
+def model_request_not_sent(response: "NeMoGymResponse") -> bool:
+    """Whether the reply's selected model request failure never connected, on every attempt of that operation.
+
+    A connection that was refused and one that timed out connecting were both never made.
+    """
+    report = FailureReport.model_validate(response.model_extra["failure_report"])
+    selected = report.events[report.failure_id]
+    if (
+        selected.boundary != FailureBoundary.MODEL
+        or selected.operation != "model_request"
+        or not selected.operation_id
+        or not selected.attempt_id
+    ):
+        return False
+    observed = [
+        event
+        for event in report.events.values()
+        if event.boundary == FailureBoundary.MODEL and event.operation == "model_request"
+    ]
+    if any(not event.operation_id or not event.attempt_id for event in observed):
+        return False
+    attempts = [event for event in observed if event.operation_id == selected.operation_id]
+    unconnected_types = {
+        f"{error_type.__module__}.{error_type.__qualname__}"
+        for error_type in (ClientConnectorError, ConnectionTimeoutError)
+    }
+    return len({event.attempt_id for event in attempts}) == len(attempts) and all(
+        isinstance(event.details, ModelFailureDetails)
+        and event.details.request_upload_complete is False
+        and event.foreign_error is not None
+        and event.foreign_error.exception_type in unconnected_types
+        for event in attempts
     )
 
 

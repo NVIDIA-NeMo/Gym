@@ -824,7 +824,14 @@ cause. Report a context-limit stop as `status="incomplete"` with this reason: th
 partial work proceeds to verification without an automatic episode retry.
 
 The helper writes JSON to `response.metadata.ng_agent_outcome`; `status_code` is the
-upstream model request's status, not the agent endpoint's HTTP status. The
+upstream model request's status, not the agent endpoint's HTTP status. It also makes the
+reply's `failure_report` select the reported failure: a report that already selects one keeps
+it, and otherwise a `harness` event of the outcome's kind and status is added and selected, with
+`agent_run_error` for `unknown`. Every original event keeps its id. A `model_policy_response_timeout`
+is never selected this way, because only Gym's record of the model call establishes it. An adapter
+that builds its own failed response instead of calling `report_outcome` passes it to
+`attach_agent_outcome(response, outcome, failure=...)`, where `failure` is the `NgFailureEvent`
+it observed for that cause, if any. The
 `single_agent_turn` and `harbor` Environment Servers apply this default policy to classified
 failed responses after closing the agent:
 
@@ -838,9 +845,11 @@ failed responses after closing the agent:
 | Other failures, including 401/403/404 or malformed metadata | No | No |
 
 The environment server classifies and closes one attempt. Failed attempts retain their partial
-response and observations. On `harbor`, an excluded attempt whose cause is `model_request_rejected`
-reports that `failure_kind`. Other excluded causes remain environment failures. Responses without
-this metadata keep their existing grading behavior, and completed or incomplete responses remain gradable.
+response and observations. Both servers make the same decision (`decide_agent_turn`): an excluded
+attempt reports the `failure_kind` of the failure its reply's `failure_report` selects, and the
+episode failure is raised from that failure. A reply whose selected failure disagrees with its
+outcome fails without verification or retry. A failed response without this metadata is verified
+as before and recorded as scored despite failure; completed or incomplete responses remain gradable.
 
 The collector can redispatch an eligible episode on resume within its rollout attempt budget. A
 request retry inside a harness or the HTTP client has a separate scope. Dependency errors with

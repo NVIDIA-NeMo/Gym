@@ -21,6 +21,7 @@ from aiohttp import ClientResponseError, RequestInfo
 from fastapi.testclient import TestClient
 from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import OmegaConf
+from pydantic import ValidationError
 from yarl import URL
 
 import environment_servers.harbor.overlay as overlay
@@ -73,7 +74,13 @@ from environment_servers.harbor.verifier import (
     summing_components,
     verifier_command,
 )
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, OutcomeAction
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentOutcome,
+    AgentOutcomePolicyConfig,
+    OutcomeAction,
+    attach_agent_outcome,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import ModelCallSampling, NgFailureEvent, RequestFailureLog, encode_model_sampling, failure_kinds
@@ -1493,21 +1500,26 @@ class TestAgentStage:
 
     @staticmethod
     def failed_turn(outcome: str) -> dict:
-        response = agent_response().model_dump(mode="json")
-        response.update(
-            status="failed",
-            error={"code": "server_error", "message": "stream disconnected before completion"},
-            metadata={AGENT_OUTCOME_METADATA_KEY: outcome},
+        """A failed reply whose outcome an adapter reported (``attach_agent_outcome``); a malformed one is as written."""
+        response = agent_response().model_copy(
+            update={
+                "status": "failed",
+                "error": {"code": "server_error", "message": "stream disconnected before completion"},
+            }
         )
-        return response
+        try:
+            response = attach_agent_outcome(response, AgentOutcome.model_validate_json(outcome))
+        except ValidationError:
+            response = response.model_copy(update={"metadata": {AGENT_OUTCOME_METADATA_KEY: outcome}})
+        return response.model_dump(mode="json")
 
     @pytest.mark.parametrize(
         ("outcome", "terminal", "kind"),
         [
-            ('{"failure_kind":"unknown"}', False, None),
-            ('{"failure_kind":"model_transport_error"}', False, None),
+            ('{"failure_kind":"unknown"}', False, "agent_run_error"),
+            ('{"failure_kind":"model_transport_error"}', False, "model_transport_error"),
             ('{"failure_kind":"model_request_rejected"}', True, "model_request_rejected"),
-            ('{"failure_kind":"model_request_error","status_code":503}', False, None),
+            ('{"failure_kind":"model_request_error","status_code":503}', False, "model_request_error"),
             ("{", True, None),
         ],
         ids=[
@@ -1529,15 +1541,37 @@ class TestAgentStage:
         assert response.result is None
         assert not any(event.operation == "scored_despite_failure" for event in log.report.events.values())
         assert response.failure.stage == "agent" and response.failure.terminal is terminal
-        # Only a rejected request is named; any other cause stays the environment-side failure it always was.
+        # The harness's reported failure names the episode failure and is its cause; a malformed outcome names none.
         assert response.failure.failure_kind == kind
-        selected = response.failure_report.events[response.failure_report.failure_id]
-        assert (selected.failure_kind, selected.http_status) == (kind or "environment_episode_failed", None)
+        report = response.failure_report
+        selected = report.events[report.failure_id]
+        assert selected.failure_kind == kind or "environment_episode_failed"
+        if kind is not None:
+            cause = report.events[selected.cause_id]
+            assert (cause.boundary, cause.failure_kind) == ("harness", kind)
         assert response.failure.failure_reason == "stream disconnected before completion"
         assert response.failure.partial_response.status == "failed"
         assert response.failure.agent_observations is not None
         assert not any("test.sh" in call["command"] for call in sandbox.execs)
         assert sandbox.stopped and not server._sandboxes
+
+    async def test_an_unclassified_failed_reply_is_scored_and_recorded_as_scored_despite_failure(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
+        response = agent_response().model_dump(mode="json")
+        response.update(status="failed", error={"code": "server_error", "message": "harness exited with status 3"})
+        server.server_client.turn_response = response
+
+        with RequestFailureLog.capture() as log:
+            result = await run_episode(server, task)
+
+        assert result.failure is None and result.result.reward == 1.0
+        recorded = [event for event in log.report.events.values() if event.operation == "scored_despite_failure"]
+        assert [(event.boundary.value, event.failure_kind, event.failure_reason) for event in recorded] == [
+            ("agent", "agent_run_error", "harness exited with status 3")
+        ]
+        assert log.report.failure_id is None
 
     async def test_failed_agent_response_with_a_verify_cause_is_scored(self, tmp_path, monkeypatch):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)

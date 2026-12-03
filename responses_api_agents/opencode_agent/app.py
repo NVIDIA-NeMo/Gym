@@ -40,7 +40,6 @@ from openai.types.responses.response import IncompleteDetails
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_COMMAND_NOT_STARTED,
     HARNESS_RUNNER_FAILED,
@@ -66,6 +65,7 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     abandon_launch,
+    attach_agent_outcome,
     check_restored,
     exec_idempotent,
     is_harness_termination_failure,
@@ -3849,10 +3849,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 outcome=OpenCodeRunOutcome(status="failed", error_type="server_error"),
             )
             response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY] = observation.model_dump_json(exclude_none=True)
-            response.metadata[AGENT_OUTCOME_METADATA_KEY] = AgentOutcome(
-                failure_kind=execution_oom.failure_kind
-            ).model_dump_json()
-            return response
+            return attach_agent_outcome(
+                response, AgentOutcome(failure_kind=execution_oom.failure_kind), failure=execution_oom
+            )
         if failure is not None:
             raise failure
         if error and not reported_error:
