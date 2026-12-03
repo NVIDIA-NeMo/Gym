@@ -182,3 +182,7 @@ At seed, the Resources Server may declare what the group holds, as `sandbox_grou
 A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. The Environment Server deliberately marks episodes using its groups for restart at seed. After a crash the replacement attempt starts from its input with a fresh group.
 
 For SWE environments that currently checkpoint a Resources-owned task sandbox, moving to an Environment Server group means losing mid-episode continuation until this lifecycle exports and restores its groups. On the existing Resources-owned path, `OwnedSandboxes` restores the main sandbox from its snapshot with the saved environment. A fork starts each sidecar from its image, with fresh process state.
+
+### Resume with an Environment Server workspace
+
+Set `checkpoint_workspace: true` on a `single_agent_turn` Environment Server that owns an agent workspace. The configured provider must support snapshots, the checkpoint store must be enabled, and the participating agent and Resources Server must support continuation. A saved attempt resumes at its recorded episode boundary with a fork of the workspace. The Environment Server lends new access to the same agent session. It waits for seed and grading operations before committing a checkpoint. Groups with mutable sidecars need their own state restoration contract.

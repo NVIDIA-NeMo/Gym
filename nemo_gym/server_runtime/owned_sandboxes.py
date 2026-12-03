@@ -1417,6 +1417,18 @@ class OwnedSandboxes:
 
     # -- release ------------------------------------------------------------------------------------------------
 
+    async def retain_snapshots(self, checkpoint_id: str, snapshot_ids: Iterable[str]) -> None:
+        """Keep snapshots carried forward by a checkpoint taken before a restored episode resumed."""
+        ids = set(snapshot_ids)
+        if not ids:
+            return
+        if self._index is None:
+            raise RuntimeError("Retaining snapshots requires checkpoint.state_dir")
+        async with self._index.locked():
+            references = _SnapshotIndex(self._index.root.with_name(self._index.root.name + ".references"))
+            for snapshot_id in ids:
+                await asyncio.to_thread(references.mark, checkpoint_id, snapshot_id)
+
     async def delete_snapshots(self, kept: frozenset[str]) -> None:
         """Delete the snapshots of every checkpoint outside ``kept``; returns once every delete was tried.
 
@@ -1449,19 +1461,27 @@ class OwnedSandboxes:
         provider = self._provider
         if not isinstance(provider, SupportsSandboxSnapshot):
             return 0
+        references = _SnapshotIndex(index.root.with_name(index.root.name + ".references"))
+        referenced = await asyncio.to_thread(references.snapshot_ids)
+        pinned = {snapshot for owner, snapshots in referenced.items() if owner in kept for snapshot in snapshots}
         deleted = await asyncio.gather(
             *(
                 self._delete_snapshot(index, checkpoint_id, snapshot_id)
                 for checkpoint_id, snapshot_ids in dropped.items()
                 for snapshot_id in snapshot_ids
+                if snapshot_id not in pinned
             )
         )
         for checkpoint_id in dropped:
             await asyncio.to_thread(index.remove_if_empty, checkpoint_id)
         # Every dropped checkpoint's id, deleted or not: a delete that failed above is not tried again here.
         swept = await self._sweep_unindexed(
-            index, kept, {snapshot_id for ids in dropped.values() for snapshot_id in ids}
+            index, kept, pinned | {snapshot_id for ids in dropped.values() for snapshot_id in ids}
         )
+        for owner, snapshots in referenced.items():
+            if owner not in kept:
+                for snapshot_id in snapshots:
+                    await asyncio.to_thread(references.unmark, owner, snapshot_id)
         return deleted.count(False) + swept.count(False)
 
     async def _sweep_unindexed(self, index: _SnapshotIndex, kept: frozenset[str], indexed: set[str]) -> list[bool]:

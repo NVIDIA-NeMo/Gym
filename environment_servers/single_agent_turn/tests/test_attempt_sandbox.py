@@ -474,3 +474,62 @@ def test_the_attempt_sandbox_must_outlive_the_episode_and_its_cleanup() -> None:
                 "default_episode_timeout_seconds": 3600,
             }
         )
+
+
+async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp_path) -> None:
+    from nemo_gym.core import EpisodeId
+    from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
+    from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
+
+    provider = FakeSnapshotProvider()
+
+    def environment(*, delay=0.0):
+        server, client = _lending_server(
+            None,
+            agent_delay_s=delay,
+            checkpoint_workspace=True,
+            sandbox_config=_attempt_sandbox_config(network="inherit", model_server=None),
+        )
+        server._owned_sandboxes["sandbox_provider"] = OwnedSandboxes(
+            provider,
+            state_dir=tmp_path,
+            server_name="environment",
+            provider_config_ref="attempt_sandboxes",
+            global_config=client.global_config_dict,
+        )
+        server._checkpoint = EnvironmentParticipant(mode="exported", sandbox_owner=lambda: server.sandboxes)
+        return server, client
+
+    original, client = environment(delay=1)
+    request = _request()
+    running = asyncio.create_task(original.run_request(request))
+    try:
+        async with asyncio.timeout(5):
+            while not any(path == client.slow_path for _, path, _ in client.calls):
+                if running.done():
+                    pytest.fail(str(running.result()))
+                await asyncio.sleep(0.01)
+        [key] = original.sandboxes.keys
+        first = original.sandboxes.get(key)
+        await first.exec("recorded before crash")
+        [record] = await original._checkpoint.export([request.episode_id], checkpoint_id="checkpoint1")
+        assert record.boundary["next"] == "invoke_agent"
+        first_id = first.sandbox_id
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+    fresh, fresh_client = environment()
+    fresh._checkpoint.restore_records([record])
+    await fresh._checkpoint.open_admission()
+    request.episode_id = EpisodeId(rollout_id=request.episode_id.rollout_id, attempt=request.episode_id.attempt + 1)
+    result = await fresh.run_request(request)
+    assert result.failure is None, result.failure
+    grant = next(kw["json"]["sandbox_access"] for _, path, kw in fresh_client.calls if path == "/v1/agent_sessions")
+    restored_id = grant["connection"]["descriptor"]["sandbox_id"]
+    assert restored_id != first_id
+    assert provider.files(restored_id).count("recorded before crash") == 1
+    assert not fresh.sandboxes.keys
+    assert provider.boxes[restored_id]["state"] == "stopped"
+    await fresh._checkpoint.release(frozenset())
+    assert not provider.snapshots

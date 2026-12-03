@@ -580,6 +580,15 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cleanup.register_cleanup(
                 "attempt sandbox", lambda: self.stop_attempt_sandbox(self._attempt_sandbox_key(handles))
             )
+        if snapshot := continuation.get("sandbox_snapshot"):
+            if not self.checkpoints_attempt_workspace or self._checkpoint is None or handles.attempt_sandbox is None:
+                raise ValueError("The saved workspace requires its checkpoint-enabled Environment Server")
+            key = self._attempt_sandbox_key(handles)
+            if key != handles.attempt_sandbox.key:
+                raise ValueError("The saved workspace is bound to another agent session")
+            await self.sandboxes.restore({key: snapshot})
+            self._checkpoint.track_sandbox(request.episode_id, key)
+
         closed_agent: list[AgentCloseSessionResponse] = []
 
         async def close_agent() -> None:
@@ -597,7 +606,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "seed":
             await self.checkpoint_boundary(request, {"next": "seed", "handles": handles.model_dump()})
             # Seeds are idempotent for a caller-assigned session ID, so a checkpoint need not wait for them.
-            async with self.checkpoint_step(request, "replay"):
+            async with self.checkpoint_step(request, "wait" if self.checkpoints_attempt_workspace else "replay"):
                 agent_cleanup = await self.seed_episode_sessions(
                     request,
                     handles,
@@ -746,7 +755,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
             skipped_reward = self._skipped_verification_reward()
             if skipped_reward is None:
-                async with self.checkpoint_step(request, handles.resources_verify_step_type):
+                async with self.checkpoint_step(
+                    request, "wait" if self.checkpoints_attempt_workspace else handles.resources_verify_step_type
+                ):
                     try:
                         verification = await self._verify(request, handles, agent_response, observations, trajectory)
                     finally:
@@ -881,6 +892,16 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         the agent re-binds its restored session to that sandbox and to this attempt's tool grants.
         Without a borrowed sandbox nothing changed hands, and nothing is seeded.
         """
+        if handles.attempt_sandbox is not None and self.checkpoints_attempt_workspace:
+            seed = await self._seed_resources(request, handles)
+            if seed.sandbox_access is not None:
+                raise self._attempt_sandbox_refusal(
+                    "The restored workspace already belongs to this Environment Server"
+                )
+            access = await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
+            tool_accesses = await self._seed_tool_servers(request, handles)
+            await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=access)
+            return
         if not handles.borrowed_sandbox:
             return
         LOGGER.info(
