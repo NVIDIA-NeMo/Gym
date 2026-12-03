@@ -70,6 +70,12 @@ OpenSandbox only; see [Multi-Container Tasks](/main/data/task-folders/compose-ta
 `timeout_sec` (default `28800`) is the agent's budget. `user` is the user the agent runs as; unset, the
 Dockerfile's final `USER`, else the image's.
 
+`network_mode` and `allowed_hosts` (`public`, none) are the agent phase's network: `no-network`, or `allowlist` with
+`allowed_hosts`. Unset, `[environment]`'s apply. Gym creates the agent's sandbox under that policy, so it holds from
+the seed on, an overlay Dockerfile's `RUN` lines included. It
+needs OpenSandbox, a single-step task without Compose and a verifier in separate mode; an allowlist fails at seed if
+the deployment's `network_policy` denies by default.
+
 A numeric user is looked up by name in the image first. A bare numeric `USER` with no passwd entry runs as that
 integer user ID on Docker and on OpenSandbox's plain exec; other providers, and OpenSandbox's PTY and bash sessions,
 need a named user. A `uid:gid` pair runs only on Docker.
@@ -199,7 +205,8 @@ publishing refuses Python verifiers that read `response` or grade in separate mo
 ### Current limitations
 
 - Windows and TPU tasks are not supported.
-- Network restrictions apply only to a verifier in separate mode, on OpenSandbox.
+- Network restrictions need OpenSandbox. The agent phase's needs a single-step task without Compose whose verifier is
+  in separate mode; the verifier's needs separate mode.
 - Compose tasks run only on OpenSandbox.
 - A task that seeds the agent with a transcript (`trajectory.json`, or `steps/<first step>/trajectory.json` in a
   multi-step task) runs only with the oracle.
@@ -214,7 +221,7 @@ When no task loads at all, it prints the error instead of a table and exits 2.
 | --- | --- |
 | Missing files | No `instruction.md` (single-step), no `tests/` folder (single-step, without a dataset `verifier.py`), or a step with no `steps/<name>/` folder, `instruction.md` there, or `test.sh` in its own or the task's `tests/`. A folder without `task.toml` is never refused: Gym searches it for task folders. |
 | Missing images | A build-mode Dockerfile, base image or `tests/Dockerfile` with no record from prepare, or a separate verifier with no image. |
-| Unsupported settings | Windows, TPU, network restrictions outside separate-mode `[verifier]` (and a single-step task's `[verifier.environment]`), a `[verifier]` policy that differs from a restricted `[verifier.environment]`, or a shared verifier with its own environment. |
+| Unsupported settings | Windows, TPU, network restrictions outside separate-mode `[verifier]` (and a single-step task's `[verifier.environment]`) and the agent phase of a single-step task without Compose in separate verifier mode, a `[verifier]` policy that differs from a restricted `[verifier.environment]`, or a shared verifier with its own environment. |
 | Invalid values | A malformed `task.toml` or override, a bad `inputs` entry, an MCP server without an endpoint, or an artifact whose source is `/` or under `/tests` or `/logs/verifier`, whose path has a `..` part, or whose `destination` is absolute. |
 | Dataset settings | `type = "example"`, a harness outside `allowed_agents` (without `--allow-unsupported-pairing`), or a `[gym.tasks]` table naming no task. These stop the whole command. |
 

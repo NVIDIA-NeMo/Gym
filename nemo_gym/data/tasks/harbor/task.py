@@ -437,6 +437,13 @@ def _verifier_network_from_its_environment(path: Path, config: HarborTaskConfig)
     return config.model_copy(update={"verifier": verifier.model_copy(update={**inherited, "environment": public})})
 
 
+def _agent_policy_holds(path: Path, config: HarborTaskConfig) -> bool:
+    """Whether the agent phase's network policy can be the agent's sandbox's for its whole life: a single-turn task
+    without Compose whose verifier runs in a sandbox of its own. A multi-step task's steps and a shared verifier would
+    need the policy switched in a running sandbox, which OpenSandbox cannot do."""
+    return not config.steps and not has_compose_file(path) and not config.is_shared_verifier
+
+
 def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[str, Any] | None = None) -> HarborTask:
     """Read ``path`` as one task. Raises :class:`HarborTaskError` when it is not one.
 
@@ -491,10 +498,14 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
     for name, phase in phases.items():
         if phase.network_mode in (None, "public") and not phase.allowed_hosts:
             continue
+        if name in ("environment", "agent") and _agent_policy_holds(path, config):
+            # The agent's sandbox is created under the agent phase's policy ([agent]'s, else [environment]'s;
+            # OpenSandbox, `sandboxes.py`) and keeps it for its whole life: a single-turn task in its own sandbox.
+            continue
         if name != "verifier":
-            # The agent's sandbox is created public and a running sandbox's egress policy cannot be switched, so
-            # only the separate verifier's own sandbox can carry a phase policy (multi-step tasks verify in the
-            # agent's sandbox).
+            # A running sandbox's egress policy cannot be switched, so a phase policy that would have to change
+            # mid-sandbox (an [agent] one, a step's) is refused; only the separate verifier's own sandbox and, for
+            # a single-turn task, the agent's sandbox at creation carry one.
             raise HarborTaskError(f"{path}: {name} network restrictions are not supported yet")
         # The task-wide [verifier] restriction applies to every grader that runs: for a multi-step task those are the
         # steps' verifiers in their resolved modes (the task-level default is never run by itself), for a task without
