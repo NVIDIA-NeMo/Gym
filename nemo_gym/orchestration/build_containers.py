@@ -24,7 +24,19 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 from nemo_gym.config.global_config import get_global_config_dict
 
 
-class GymConfig(BaseNeMoGymCLIConfig):
+class GitSourceConfig(BaseNeMoGymCLIConfig):
+    """Select a branch, or an immutable commit fetched and verified during the build."""
+
+    repo: str
+    branch: str
+    commit: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{40}$",
+        description="Exact source commit. Takes precedence over branch; the build fails if it cannot be fetched.",
+    )
+
+
+class GymConfig(GitSourceConfig):
     """Install Gym in /opt/Gym_venv and prefetch server environments in /opt/uv_venvs.
 
     args accepts the same argv list or shell-style string as run.args. Config paths
@@ -57,7 +69,7 @@ class GymConfig(BaseNeMoGymCLIConfig):
         return value
 
 
-class FlashInferConfig(BaseNeMoGymCLIConfig):
+class FlashInferConfig(GitSourceConfig):
     repo: str
     branch: str
     invalidate_modules: List[str]
@@ -65,20 +77,25 @@ class FlashInferConfig(BaseNeMoGymCLIConfig):
     cpus_per_task: int
 
 
-class VLLMConfig(BaseNeMoGymCLIConfig):
+class VLLMConfig(GitSourceConfig):
     """Install vLLM Python and Rust sources while reusing a compatible CUDA/C++ wheel."""
 
     repo: str
     branch: str
     version: str
     precompiled_wheel_commit: str
+    precompiled_wheel_sha: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{40}$",
+        description="Expected commit for the native wheel ref. Reject a moved tag before installing packages.",
+    )
     dependency_overrides: List[str] = Field(
         default_factory=list,
         description="Requirements installed alongside vLLM and overriding its transitive dependency pins.",
     )
 
 
-class MooncakeConfig(BaseNeMoGymCLIConfig):
+class MooncakeConfig(GitSourceConfig):
     """Build Mooncake's CUDA 13 Transfer Engine and Store from source."""
 
     repo: str
@@ -88,7 +105,7 @@ class MooncakeConfig(BaseNeMoGymCLIConfig):
     extra_apt_packages: Optional[List[str]] = None
 
 
-class VLLMRouterConfig(BaseNeMoGymCLIConfig):
+class VLLMRouterConfig(GitSourceConfig):
     """Build and install the router with the worker load-accounting fix."""
 
     repo: str
@@ -264,7 +281,7 @@ async def _run_command(command: str, log_fpath: Path) -> CommandOutput:
 
 
 class BaseBuilder(BaseModel):
-    config: BaseNeMoGymCLIConfig
+    config: GitSourceConfig
 
     # Log file is separate from the config so that we dont have the duplicate this log file property on every config.
     log_file: Path
@@ -312,6 +329,12 @@ class BaseBuilder(BaseModel):
         """
         Returns the head sha
         """
+
+        if self.config.commit is not None:
+            # A branch may advance or disappear after a source freeze. Each build
+            # fetches this exact object and verifies the checked-out commit.
+            print(f"Pinned source for {repo}: {self.config.commit} (branch label: {branch})")
+            return self.config.commit
 
         ref = f"refs/heads/{branch}"
         command_output = await _run_command(f"git ls-remote --exit-code {quote(repo)} {quote(ref)}", self.log_file)
@@ -454,6 +477,7 @@ class FlashInferBuilder(BaseBuilder):
             git -C "$BUILD_DIR/source" remote add origin "$FLASHINFER_REPO"
             git -C "$BUILD_DIR/source" fetch --depth=1 origin "$FLASHINFER_HEAD_SHA"
             git -C "$BUILD_DIR/source" checkout --detach FETCH_HEAD
+            test "$(git -C "$BUILD_DIR/source" rev-parse HEAD)" = "$FLASHINFER_HEAD_SHA"
             git -C "$BUILD_DIR/source" submodule update --init --recursive --depth=1
 
             command -v uv >/dev/null || "$BUILD_PYTHON" -m pip install uv
@@ -687,6 +711,10 @@ class VLLMBuilder(BaseBuilder):
             # allowed metadata/documentation changes can differ from that wheel.
             git fetch --depth=1 https://github.com/vllm-project/vllm.git "$VLLM_PRECOMPILED_WHEEL_COMMIT"
             precompiled_base_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+            if [[ -n "${VLLM_PRECOMPILED_WHEEL_SHA:-}" && "$precompiled_base_sha" != "$VLLM_PRECOMPILED_WHEEL_SHA" ]]; then
+                echo "ERROR: native wheel ref resolved to $precompiled_base_sha, expected $VLLM_PRECOMPILED_WHEEL_SHA" >&2
+                exit 1
+            fi
             changed_files=$(git diff --name-only "$precompiled_base_sha" HEAD --)
             unsupported_changes=$(
                 printf '%s\n' "$changed_files" | grep -Ev \
@@ -699,7 +727,14 @@ class VLLMBuilder(BaseBuilder):
             fi
 
             export VLLM_USE_PRECOMPILED=1
+            # setup.py accepts a 40-character SHA. A tag here silently triggers
+            # its search for a different published wheel commit.
+            VLLM_PRECOMPILED_WHEEL_COMMIT="$precompiled_base_sha"
             export VLLM_PRECOMPILED_WHEEL_COMMIT
+            if [[ -n "${VLLM_PRECOMPILED_WHEEL_SHA:-}" ]]; then
+                # A container-level wheel URL must not bypass an explicit pin.
+                unset VLLM_PRECOMPILED_WHEEL_LOCATION
+            fi
             export SETUPTOOLS_SCM_PRETEND_VERSION="$VLLM_VERSION"
             # Constraints cannot replace a conflicting torch dependency pin. Use
             # overrides, and request them explicitly so refit-only packages are installed too.
@@ -810,6 +845,7 @@ class VLLMBuilder(BaseBuilder):
             "VLLM_HEAD_SHA": self._head_sha,
             "VLLM_VERSION": self.config.version,
             "VLLM_PRECOMPILED_WHEEL_COMMIT": self.config.precompiled_wheel_commit,
+            "VLLM_PRECOMPILED_WHEEL_SHA": self.config.precompiled_wheel_sha or "",
         }
 
     def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:

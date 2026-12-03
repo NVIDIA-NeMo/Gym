@@ -31,6 +31,7 @@ from nemo_gym.orchestration.build_containers import (
     CommandOutput,
     FlashInferBuilder,
     FlashInferConfig,
+    GitSourceConfig,
     GymConfig,
     MooncakeBuilder,
     MooncakeConfig,
@@ -271,7 +272,8 @@ def test_flashinfer_command_requires_preflight(builder):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("git") is None, reason="Requires git")
-async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_config, tmp_path, monkeypatch, pinned):
     monkeypatch.chdir(tmp_path)
     repo = tmp_path / builder.config.repo
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
@@ -294,6 +296,9 @@ async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_co
     subprocess.run(commit, check=True)
     expected = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     builder.config.repo = str(repo)
+    if pinned:
+        builder.config.commit = expected
+        subprocess.run([*commit[:-1], "moved before preflight"], check=True)
     await builder.perform_preflight_checks()
     # Moving the branch after preflight must not change the queued command's SHA.
     subprocess.run([*commit[:-1], "second"], check=True)
@@ -304,10 +309,21 @@ async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_co
     assert env["FLASHINFER_INVALIDATE_MODULES"] == ",".join(builder.config.invalidate_modules)
     assert not (tmp_path / "INJECTED").exists()
     builder.config.branch = "missing"
+    if pinned:
+        # A frozen source remains usable even after its branch label disappears.
+        await builder.perform_preflight_checks()
+        assert builder.get_srun_env_vars(container_config)["FLASHINFER_HEAD_SHA"] == expected
+        builder.config.commit = None
     with pytest.raises(RuntimeError, match="Preflight git repo"):
         await builder.perform_preflight_checks()
     with pytest.raises(RuntimeError, match="preflight"):
         builder.get_srun_command_str()
+
+
+@pytest.mark.parametrize("commit", ["main", "a" * 7, "a" * 39, "a" * 41, "A" * 40, "a" * 39 + ";"])
+def test_source_pins_require_full_commit_ids(commit: str) -> None:
+    with pytest.raises(ValidationError):
+        GitSourceConfig(repo="repo", branch="main", commit=commit)
 
 
 @pytest.mark.parametrize("selection", [[], ["checkpointing_ssu_*", "replayssm_materialize_*"]])
@@ -720,7 +736,9 @@ def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overri
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "path = os.environ.get('UV_OVERRIDE')\n"
-        "print(json.dumps({'args': sys.argv[1:], 'overrides': Path(path).read_text() if path else None}))\n"
+        "print(json.dumps({'args': sys.argv[1:], 'overrides': Path(path).read_text() if path else None, "
+        "'wheel_commit': os.environ.get('VLLM_PRECOMPILED_WHEEL_COMMIT'), "
+        "'wheel_location': os.environ.get('VLLM_PRECOMPILED_WHEEL_LOCATION')}))\n"
     )
     uv.chmod(0o755)
     env = {key: value for key, value in os.environ.items() if key != "UV_OVERRIDE"}
@@ -731,6 +749,10 @@ def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overri
             "BUILD_DIR": str(tmp_path),
             "TARGET_PYTHON": "/opt/worker with spaces/bin/python",
             "VLLM_VERSION": "0.32.0",
+            "precompiled_base_sha": "b" * 40,
+            "VLLM_PRECOMPILED_WHEEL_COMMIT": "v0.32.0",
+            "VLLM_PRECOMPILED_WHEEL_SHA": "b" * 40,
+            "VLLM_PRECOMPILED_WHEEL_LOCATION": "/some/other/wheel.whl",
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
         },
         capture_output=True,
@@ -738,6 +760,8 @@ def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overri
         check=True,
     )
     call = json.loads(result.stdout)
+    assert call["wheel_commit"] == "b" * 40  # Never pass a tag to setup.py's wheel resolver.
+    assert call["wheel_location"] is None
     assert call["args"] == [
         "pip",
         "install",
@@ -832,9 +856,10 @@ def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
     assert resolved.run is None
 
 
-@pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg"])
+@pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg", "moved-wheel-tag"])
 def test_vllm_build_guard_and_rust_install(vllm_builder, container_config, tmp_path, unsupported):
     vllm_builder._head_sha = "a" * 40
+    vllm_builder.config.precompiled_wheel_sha = "c" * 40 if unsupported == "moved-wheel-tag" else "b" * 40
     argv = shlex.split(vllm_builder.get_srun_command_str())
     subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
     for block in argv[2].split("<<'PY'\n")[1:]:
@@ -914,7 +939,7 @@ elif tool == "python3":
     assert ["rev-parse", "FETCH_HEAD^{commit}"] in git_args
     if unsupported:
         assert result.returncode == 1, result.stderr
-        assert unsupported in result.stderr
+        assert ("native wheel ref resolved" if unsupported == "moved-wheel-tag" else unsupported) in result.stderr
         assert not any(call["tool"] in {"uv", "record-rust"} for call in calls)
         assert not list(installed.iterdir())
     else:

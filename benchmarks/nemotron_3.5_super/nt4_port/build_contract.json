@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "scope": "NT4 port starting sources and build prerequisites; does not certify NT4 serving",
+  "sources": {
+    "gym": {
+      "directory": "Gym",
+      "repo": "https://github.com/NVIDIA-NeMo/Gym",
+      "branch": "bxyu/harness-benchmark-agnostic",
+      "commit": "8ba054836440f0a9a1b2af3273b03a427368b916"
+    },
+    "vllm": {
+      "directory": "vllm",
+      "repo": "https://github.com/bxyu-nvidia/vllm.git",
+      "branch": "bxyu/v0.32.0-nt4",
+      "commit": "f7d99d425614f5a08e5a1a6c0f9c0b13f5dd7e57"
+    },
+    "flashinfer": {
+      "directory": "flashinfer",
+      "repo": "https://github.com/bxyu-nvidia/flashinfer",
+      "branch": "bxyu/v0.7.0.post1-nt4",
+      "commit": "4fcd604cffbe98079d88c58e4c4a6ea6a1299ad5"
+    },
+    "vllm_router": {
+      "directory": "router",
+      "repo": "https://github.com/bxyu-nvidia/router",
+      "branch": "bxyu/nemo-rl-pd",
+      "commit": "7ed5944c51a0a5eea8bb50a1d10ac4cfe8d83136"
+    },
+    "mooncake": {
+      "directory": "Mooncake",
+      "repo": "https://github.com/bxyu-nvidia/Mooncake.git",
+      "branch": "bxyu/v0.3.13.post1-rl",
+      "commit": "ce49df3a5fde58ce8958811f15feed8a4c513786"
+    }
+  },
+  "donors": [
+    {
+      "directory": "vllm",
+      "repo": "https://gitlab-master.nvidia.com/azuker/vllm",
+      "ref": "azuker/oargov/nm4-plumbing",
+      "commit": "b409b72f996dbf2c2080350541c20bf13f9b8957"
+    },
+    {
+      "directory": "flashinfer",
+      "repo": "https://gitlab-master.nvidia.com/azuker/flashinfer",
+      "ref": "azuker/main",
+      "commit": "a74370ac97212f0d6cf9b0a621343dc435ca7032"
+    },
+    {
+      "directory": "flashinfer",
+      "repo": "https://github.com/flashinfer-ai/flashinfer",
+      "ref": "GDP reference",
+      "commit": "b7a92c0e402eb93411191d79fbd382a59487241f"
+    }
+  ],
+  "native_wheel": {
+    "repo": "https://github.com/vllm-project/vllm.git",
+    "ref": "v0.32.0",
+    "commit": "5df63a7203cdb9328d824a27b682e77c7b9928be",
+    "variant": "cu130",
+    "metadata_url": "https://wheels.vllm.ai/5df63a7203cdb9328d824a27b682e77c7b9928be/cu130/vllm/metadata.json"
+  },
+  "runtime_requirements": [
+    "torch==2.13.0",
+    "triton==3.7.1",
+    "nvidia-cutlass-dsl[cu13]==4.8.0",
+    "apache-tvm-ffi==0.1.11",
+    "nvidia-cudnn-frontend[cutedsl]==1.31.0",
+    "flash-attn-4==4.0.0b34",
+    "nvidia-nccl-cu13==2.30.7",
+    "nccl4py==0.6.0",
+    "cuda-bindings==13.4.4",
+    "cuda-core==1.2.2",
+    "cuda-pathfinder==1.8.3",
+    "cuda-python==13.4.4",
+    "cuda-toolkit==13.0.3.0",
+    "nvidia-cudnn-cu13==9.20.0.48",
+    "nvidia-cutlass-dsl-libs-base==4.8.0",
+    "nvidia-cutlass-dsl-libs-core==4.8.0",
+    "nvidia-cutlass-dsl-libs-cu12==4.8.0",
+    "nvidia-cutlass-dsl-libs-cu13==4.8.0",
+    "quack-kernels==0.6.5",
+    "nvidia-cuda-nvcc==13.4.92",
+    "nvidia-nvjitlink==13.4.92",
+    "nvidia-cuda-runtime==13.0.96",
+    "nvidia-cuda-nvrtc==13.0.88",
+    "nvidia-cuda-cupti==13.0.85",
+    "nvidia-cublas==13.1.1.3",
+    "nvidia-cufft==12.0.0.61",
+    "nvidia-curand==10.4.0.35",
+    "nvidia-cusolver==12.0.4.66",
+    "nvidia-cusparse==12.6.3.3",
+    "nvidia-cusparselt-cu13==0.8.1",
+    "nvidia-nvshmem-cu13==3.4.5",
+    "nvidia-cufile==1.15.1.6",
+    "nvidia-nvtx==13.0.85",
+    "torch-c-dlpack-ext==0.1.5",
+    "nvidia-cuda-crt==13.4.92",
+    "nvidia-nvvm==13.4.92"
+  ],
+  "installed_requirements": [
+    "vllm==0.32.0",
+    "flashinfer-python==0.7.0.post1",
+    "flashinfer-cubin==0.7.0.post1",
+    "flashinfer-jit-cache==0.7.0.post1+cu130"
+  ],
+  "cuda": "13.0",
+  "gpu_count": 4,
+  "compute_capability": [
+    10,
+    3
+  ],
+  "nccl_runtime": 23007,
+  "nccl_scope": "Standalone current_sota_aga base. The separate NeMo RL trainer image uses NCCL 2.32.6; align every trainer/generator runtime before a collective refit across images.",
+  "feature_recipe": {
+    "path": "benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh",
+    "sha256": "dc7375680e8d15c3d7d19444346eaddef87d8e5dfccdb80351bc391bba9e25d6"
+  },
+  "port_inventory": {
+    "vllm_new": [
+      "vllm/model_executor/models/nemotron4.py",
+      "vllm/model_executor/models/nemotron4_mtp.py",
+      "vllm/model_executor/models/nemotron4_vl.py",
+      "vllm/transformers_utils/configs/nemotron4.py",
+      "vllm/transformers_utils/processors/nemotron4.py",
+      "vllm/model_executor/layers/attention/sdsa_attention.py",
+      "vllm/model_executor/layers/attention/sdsa_prefill.py",
+      "vllm/model_executor/layers/attention/sdsa_mask.py",
+      "vllm/v1/attention/backends/sdsa.py",
+      "vllm/model_executor/layers/fused_moe/experts/nemotron4.py",
+      "vllm/model_executor/layers/fused_moe/experts/nemotron4_kernels.py",
+      "vllm/nm4_switches.py"
+    ],
+    "flashinfer_azuker": [
+      "flashinfer/sdsa/",
+      "flashinfer/topk_varlen/"
+    ],
+    "flashinfer_upstream": [
+      "flashinfer/gdp_prefill.py",
+      "flashinfer/cake_gdp.py",
+      "flashinfer/cake_gdp_backend/",
+      "flashinfer/cudnn/linear_attention.py",
+      "flashinfer/trace/templates/gdp.py",
+      "flashinfer/jit/core.py: gen_jit_spec(use_fast_math=False); preserve numerical flags"
+    ],
+    "local_adaptations": [
+      "Model/config/processor and Rust frontend registration",
+      "Adapt staged MoE interfaces without replacing local DWDP/refit behavior",
+      "Online NVFP4 with exact NT4 activation and pre-down routing weights in Prims/TRTLLM",
+      "GDP ReplaySSM, accepted-token state, and prefix materialization",
+      "SDSA 64-token kernel pages with 128-token cache/prefix boundaries",
+      "GDP/SDSA NIXL and Mooncake state layout",
+      "MTP registration and target/drafter weight reload",
+      "FlashInfer package data, transitive imports and kernel cache invalidation"
+    ]
+  },
+  "constraints": [
+    "Do not load the full checkpoint with BF16 experts.",
+    "Retain the Super 3.5 feature recipe; NT4 model-specific adaptations are explicit.",
+    "No blanket donor dependency upgrade; validate each required API against this runtime.",
+    "Native changes must fail the thin-wheel guard and require a source build.",
+    "Warmup and serving are disabled in the step-1 build overlay."
+  ],
+  "dependency_findings": {
+    "gdp_jit": "Unmodified Cake donor fails because the local gen_jit_spec lacks use_fast_math. A probe-only adapter removing -use_fast_math compiled and passed GDP MTP/prefill references; backport the API in step 2.",
+    "torch": "No PyTorch upgrade was needed for the tested FA4, GDP and native quantization kernels. This does not certify unported model/runner APIs.",
+    "transitive_cuda": "Pin the tested CUDA Python and native libraries: an unconstrained resolver proposed newer CUDA bindings/pathfinder/nvJitLink.",
+    "unported_features": "NT4 model registration, GDP ReplaySSM, online NVFP4 Prims/TRTLLM adapters, and complete PD/refit validation remain later steps."
+  }
+}
