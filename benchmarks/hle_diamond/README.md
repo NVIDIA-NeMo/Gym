@@ -162,21 +162,23 @@ was probed per model (Responses API, `reasoning.effort` low against high on the 
    the pilot rows for the mean-output-token comparison only.
 
 On the no-tools path the effort travels on Gym's Responses request. On the sandboxed path it does
-not: `++responses_create_params.reasoning.effort` decorates only Gym's run request, while OpenCode
-and Pi build their own model calls inside the sandbox (a model-call capture of the stock preset
-showed no `reasoning_effort`, so the gateway default, medium, applied). How each preset requests
-high effort:
+not: `++responses_create_params.reasoning.effort` decorates only Gym's run request, while each
+harness (OpenCode, Pi, Hermes, Codex, OpenClaw) builds its own model calls inside the sandbox (a
+model-call capture of the stock preset showed no `reasoning_effort`, so the gateway default, medium,
+applied). How each preset requests high effort:
 
-- The agent-session presets (`opencode`, `opencode_search`, `opencode_hle_tools`, `opencode_hle_tools_full`,
-  `opencode_reference`, `pi`, `pi_search`): through the model server, not the preset. Neither session agent can put an effort on its harness's
-  calls (a session's `opencode_config` takes no model options, and `pi_agent`'s generated provider
-  declares no `reasoning_effort` support, so Pi's `--thinking` level never leaves the sandbox), and
-  both refuse a request `reasoning` field with 422, so `++responses_create_params.reasoning.effort` must
-  not be passed to them. Add the effort to every chat-completions body the policy model server sends
-  with its `extra_body`, for example
+- The agent-session presets (`opencode`, `opencode_search`, `opencode_hle_tools`,
+  `opencode_hle_tools_full`, `opencode_reference`, `opencode2_hle_tools`, `pi`, `pi_search`,
+  `pi_hle_tools`, `hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`): through the model
+  server, not the preset. No preset puts an effort on its harness's calls (the table below names each
+  harness's own setting and what the presets do with it), and all five session agents refuse a
+  request `reasoning` field with 422, so `++responses_create_params.reasoning.effort` must not be
+  passed to them. Add the effort to every body the policy model server sends with its `extra_body`,
+  for example
   `++policy_model.responses_api_models.vllm_model.extra_body.reasoning_effort=high` or
   `++policy_model.responses_api_models.litellm_model.extra_body.reasoning_effort=high` (the key follows
-  `--model-type`). A value the harness sends itself would win over `extra_body`; neither sends one.
+  `--model-type`). A value the harness sends itself would win over `extra_body`; none of the captured
+  calls in the table below carried a `reasoning_effort`.
   The override covers every call through that model server, so compose `judge_openai.yaml` (as the
   documented commands do): with the default judge, which is the policy model, the judge calls would
   run at high effort too.
@@ -195,6 +197,31 @@ high effort:
   `pi_sandboxed_agent`: `thinking: high`, which that agent passes as `--thinking high`. Pi's
   `openai-completions` path emits `reasoning_effort` only when its provider declares support, and the
   generated provider does not, so the level is not transmitted.
+
+**What the saved captures confirm on the session presets.** The model-call capture records each
+request as the harness sent it, before the model server adds `extra_body`, so a capture never shows
+the effort the server added. Only a response that reports the effort can confirm it. Every run in the
+table put `extra_body.reasoning_effort=high` on the policy model server (`litellm_model`, GPT-6
+Astra), which its resolved configuration records. The counts are policy calls: each capture file also
+holds the row's judge call, which is not counted.
+
+| Harness | Its own effort setting, and what the presets do with it | Captured policy calls read | Request the harness sent | Effort that reached the model |
+| --- | --- | --- | --- | --- |
+| OpenCode 1 | `opencode_agent`'s `reasoning_effort`, left unset; a session's `opencode_config` takes no model options | 5,087 (the 728 text rows of the 2026-11-18 pilot of `opencode_hle_tools`) and 5 (long-reply row, 2026-12-01) | chat completions, no `reasoning_effort` or `reasoning` field | not shown: the responses report no effort |
+| OpenCode 2 | none: an OpenCode 2 session refuses `reasoning_effort` | 8 (2-row run, 2026-11-26) and 7 (long-reply row, 2026-12-01) | chat completions, no `reasoning_effort` or `reasoning` field | not shown: the responses report no effort |
+| Pi | `pi_agent`'s `thinking`, left unset; the generated provider declares no `reasoning_effort` support unless `provider_compat` turns it on, which no preset does | 9 (2-row run, 2026-11-26) and 5 (long-reply row, 2026-12-01) | chat completions, no `reasoning_effort` or `reasoning` field | not shown: the responses report no effort |
+| Hermes | none: `hermes_agent` has no effort setting | 12 (2-row run, 2026-11-26) and 7 (long-reply row, 2026-12-01) | chat completions, no `reasoning_effort` or `reasoning` field | not shown: the responses report no effort |
+| OpenClaw | `openclaw_agent`'s `thinking`, left at its default, `off` | 5 (1-row run, 2026-11-30) and 7 (long-reply row, 2026-12-01) | chat completions, no `reasoning_effort` or `reasoning` field | not shown: the responses report no effort |
+| Codex | `codex_agent`'s `reasoning_effort`, left unset; a sandbox session refuses it unless `model_server_forwards_reasoning_effort` is set | 12 (2-row run, 2026-11-30) and 4 (long-reply row, 2026-12-01) | Responses API, `reasoning: null` | `high`: every response reports `reasoning.effort: high` |
+
+So the captures confirm high effort for Codex only, and there it did not come from Codex, whose own
+requests carried `reasoning: null`; the only effort setting of those runs was the model server's
+`extra_body`. For the five chat-completions harnesses the captures neither confirm nor refute that
+the effort reached the model. The one recorded look at the model server's outgoing bodies is the
+2026-11-10 logging-proxy smoke on OpenCode and Pi sessions (Reading sandboxed results > Confirm
+effort). That smoke predates `opencode2_hle_tools`, and no such check is recorded for Hermes or
+OpenClaw; their requests take the same path through the model server. No run of this benchmark
+with one of the harness-side settings in the table is recorded here.
 
 ## Dataset format
 
@@ -989,8 +1016,16 @@ equal to `hle`'s apart from those two keys:
 - Sandbox: the judge lends none, so every session creates its own through the `sandbox` (OpenSandbox)
   provider, with the image, resources and entrypoint of the sandboxed presets, and destroys it on
   close. Its lifetime (`ttl_s`) is 16,200 s: it starts when the seed creates the sandbox, while the
-  14,400 s run budget starts only after the seed, which may wait up to 1,200 s for the sandbox to
-  be ready.
+  14,400 s run budget starts only after the seed. The 1,800 s between the two is 1,200 s for the
+  wait until the sandbox is ready (`ready_timeout_s`) plus 600 s for setup in the started sandbox
+  (`sandbox_install_timeout_seconds`, which limits each setup command). Known limit: the
+  OpenSandbox provider can wait longer than 1,200 s. It gives one create attempt up to 2,430 s (the
+  create request, which stays open while the sandbox is placed, for up to 1,200 s; then the
+  readiness wait of up to 1,200 s; then 30 s of slack), and the lifetime runs from the create
+  request. When create and setup together take longer than the 1,800 s, a run that uses its full
+  budget outlives its sandbox. The same limit applies to every session preset, the three that set
+  `ttl_s` themselves included (`hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`), and has
+  not been seen in a run.
 - Egress: `network_access: model_only` (code-only) or `model_and_tools` (search), as before; the
   policy allows the model server's host and, for `model_and_tools`, each granted tool server's host.
   Such a sandbox cannot download a runtime, so OpenCode runs the science image's
@@ -1467,11 +1502,14 @@ The agent is `hle_diamond_pi_reference_agent`, renamed for the reason the refere
 `sandbox_docker_local.yaml` refuses it unless `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted`
 is exported.
 
-**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
-offered exactly `read`, `bash`, `edit`, `write`, `web_tools_web_search` and `web_tools_web_fetch`; the
+**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress, host networking and a
+1,800 s run budget in place of the preset's 14,400 s (GPT-6 Astra, `high` effort requested on the model
+server, judge `azure/openai/o3-mini`). Both rows completed and were judged. Each of the 9 captured policy
+calls offered exactly `read`, `bash`, `edit`, `write`, `web_tools_web_search` and `web_tools_web_fetch`
+(the capture files also hold the 2 judge calls, which are not counted); the
 rows made 1 and 4 `web_search` calls and no `web_fetch` call. This shows the preset runs; it is not a
-score. One row has also run on an OpenSandbox cell
+score. The captures do not show whether the effort reached the model (Prompting > Reasoning effort).
+One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). A reply at the 60,000-character cap reaches the model whole
 (Long `web_fetch` replies). Not yet shown: the image rows.
 
@@ -1510,11 +1548,13 @@ What differs:
 The agent is `hle_diamond_hermes_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
 `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
 
-**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort requested on the model server, judge `azure/openai/o3-mini`). Both rows completed and were judged.
-The captured model calls offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`,
+**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress, host networking and a
+1,800 s run budget in place of the preset's 14,400 s (GPT-6 Astra, `high` effort requested on the model
+server, judge `azure/openai/o3-mini`). Both rows completed and were judged.
+The 12 captured policy calls offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`,
 `search_files` and the two
-`mcp__web_tools__*` tools, and carried no temperature. The rows made 5 `web_search` and 2 `web_fetch`
+`mcp__web_tools__*` tools, and carried no temperature (the capture files also hold the 2 judge calls,
+which are not counted). The rows made 5 `web_search` and 2 `web_fetch`
 calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
 runs; it is not a score. One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). Not yet shown: the image rows.
@@ -1558,9 +1598,12 @@ What differs:
 The agent is `hle_diamond_codex_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
 `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
 
-**Evidence so far (2026-11-30):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort, judge `openai/openai/gpt-5.6-luna` at `medium`). Both rows completed and were judged. The rows
-made 3 `web_search` and 1 `web_fetch` calls through the namespace tool, and 5 `exec_command` calls. This
+**Evidence so far (2026-11-30):** a 2-row run on local Docker with open egress, host networking and a
+1,800 s run budget in place of the preset's 14,400 s (GPT-6 Astra, `high` effort requested on the model
+server and reported by every response, judge `openai/openai/gpt-5.6-luna` at `medium`). Both rows
+completed and were judged. The rows
+made 3 `web_search` and 1 `web_fetch` calls through the namespace tool, and 5 `exec_command` calls. The
+capture files hold 12 policy calls and the 2 judge calls. This
 shows the preset runs; it is not a score. One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). Codex cuts a reply at the 60,000-character cap to about 12,000
 characters (Long `web_fetch` replies). Not yet shown: the image rows.
@@ -1609,11 +1652,13 @@ What differs:
 The agent is `hle_diamond_openclaw_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
 `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
 
-**Evidence so far (2026-11-30):** a 1-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort requested on the model server, judge `openai/openai/gpt-5.6-luna` at `medium`). The row completed
-and was judged. The captured model calls offered `apply_patch`, `edit`, `exec`, `process`, `read`,
-`write` and the two `web_tools__*`
-tools; the row made 5 `web_search` and 3 `exec` calls and no `web_fetch` call. This shows the preset runs;
+**Evidence so far (2026-11-30):** a 1-row run on local Docker with open egress, host networking and a
+1,800 s run budget in place of the preset's 14,400 s, `model_timeout_seconds` lowered with it (GPT-6
+Astra, `high` effort requested on the model server, judge `openai/openai/gpt-5.6-luna` at `medium`). The
+row completed and was judged. The 5 captured policy calls offered `apply_patch`, `edit`, `exec`,
+`process`, `read`, `write` and the two `web_tools__*`
+tools (the capture file also holds the row's judge call, which is not counted); the row made 5
+`web_search` and 3 `exec` calls and no `web_fetch` call. This shows the preset runs;
 it is not a score. One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). A reply at the 60,000-character cap reaches the model whole
 (Long `web_fetch` replies). Not yet shown: the image rows.
@@ -1643,14 +1688,18 @@ The tool-call timeout (`mcp_tool_timeout_seconds: 300`) and the sandbox lifetime
 1,200 s ready wait plus `opencode_agent`'s default 600 s for setup plus the 14,400 s run budget) are
 `opencode_hle_tools`' own, inherited unchanged.
 
-**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
-offered `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `write` and the two `web_tools_*`
-tools; one row made a `web_search` call and neither a `web_fetch` call. This shows the preset runs; it
-is not a score. One row has also run on an OpenSandbox cell
+**Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress, host networking and a
+1,800 s run budget in place of the preset's 14,400 s (GPT-6 Astra, `high` effort requested on the model
+server, judge `azure/openai/o3-mini`). Both rows completed and were judged. Each of the 8 captured policy
+calls offered `edit`, `glob`, `grep`, `question`, `read`, `shell`, `skill`, `write` and the two
+`web_tools_*` tools (the capture files also hold the 2 judge calls, which are not counted); one row made
+a `web_search` call and neither a `web_fetch` call. This shows the preset runs; it
+is not a score. The captures do not show whether the effort reached the model (Prompting > Reasoning
+effort). One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). OpenCode 2 shows the first 50 KiB of a reply at the
-60,000-character cap and saves the rest to a file (Long `web_fetch` replies). Not yet shown: the image rows, and whether the
-`skill` tool offered despite `skill: deny` can do anything.
+60,000-character cap and saves the rest to a file (Long `web_fetch` replies). Not yet shown: the image
+rows, and what a call to the `skill` tool returns. Known limitations (`skill` and `question` on
+`opencode2_hle_tools`) explains from OpenCode's source why the tool is offered despite `skill: deny`.
 
 ### OpenSandbox cell runs
 
@@ -1667,12 +1716,20 @@ tools from inside the restricted sandbox, and gets judged. They are not scores.
 | `codex_hle_tools` | completed, judged | 3 `web_search`, 3 `exec_command`, 1 `update_plan` |
 | `openclaw_hle_tools` | completed, judged | 4 `web_search`, 1 `web_fetch`, 3 `exec` |
 
-All six rows ran on 2026-11-30 at one commit. Common settings: GPT-6 Astra at `high` effort through
-`--model-type litellm_model`, `judge_openai.yaml` with its default judge (`openai/openai/gpt-5.6-luna` at
-`medium`), `--limit 1`, each image pulled by digest from a private registry, a 1,800 s run budget in place of the
+All six rows ran on 2026-11-30 at one commit. Common settings: GPT-6 Astra through
+`--model-type litellm_model` with `high` effort requested on the model server
+(`extra_body.reasoning_effort=high`), `judge_openai.yaml` with its default judge
+(`openai/openai/gpt-5.6-luna` at `medium`), `--limit 1`, each image pulled by digest from a private
+registry, a 1,800 s run budget in place of the
 preset's 14,400 s, and Gym launched from a cluster node the cell can reach (`++default_host=<node IP>`).
 A cell cannot connect back to a workstation behind the corporate network, so a run launched from one
 fails at the tool server with a connect timeout.
+
+Reasoning effort on these rows: `high` is the configured effort, set the same way on all six by the one
+launch script. The effort that reached the model was not read from these rows' captures. Going by the
+local runs of the same presets (Prompting > Reasoning effort), a capture could show it on the Codex row
+only, where each response reports the effort: the Pi, OpenCode 1, OpenCode 2, Hermes and OpenClaw
+harnesses send chat-completions requests with no effort, and the responses report none.
 
 Egress check, 2026-11-26, same cell: inside a sandbox created with `network_access: model_and_tools`, a
 direct fetch of a public site failed at name resolution, a connection to a raw public IP address on
@@ -1689,9 +1746,11 @@ and the full-set presets.
 `web_fetch` returns at most 60,000 characters of a page and ends a cut page with
 `[Content truncated at 60,000 characters; N characters omitted]`. Each harness then applies its own limit on
 tool output, so the same reply does not reach the model the same way. Measured on 2026-12-01, one row per
-preset on local Docker with open egress: the note told the model to fetch one page of about 503,000
-characters, so the tool's reply was 61,742 characters with its JSON wrapper, and the captured model calls
-show what the model was sent.
+preset on local Docker with open egress, host networking and a 1,800 s run budget in place of the presets'
+14,400 s: the note told the model to fetch one page of about 503,000
+characters, so the tool's reply was 61,742 characters with its JSON wrapper, and the captured policy calls
+show what the model was sent (each capture file also holds the row's judge call, which is not a policy
+call).
 
 | Preset | What the model was sent for that reply | Rest of the reply |
 | --- | --- | --- |
