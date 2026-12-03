@@ -35,7 +35,6 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -51,11 +50,9 @@ from nemo_gym.agents import (
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
-    observe_sandbox_oom,
     resolve_agent_timeout,
     restrict_sandbox_network,
     stage_skills,
-    verification_failure_fields,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import (
@@ -80,7 +77,6 @@ from nemo_gym.core import (
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseReasoningItem,
     NeMoGymResponseUsage,
-    NgFailureEvent,
     UnsupportedContentError,
     split_text_and_media,
 )
@@ -94,13 +90,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
 )
 from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse, MCPToolAccess
-from nemo_gym.trajectory import (
-    NG_AGENT_SANDBOX_OBSERVATION_KEY,
-    AgentInvocation,
-    AgentObservationBundle,
-    ObservationGap,
-    ToolCallObservation,
-)
+from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, ToolCallObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.codex_agent.observability import (
     TESTED_CODEX_VERSION,
@@ -693,11 +683,6 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # the sandbox's exec daemon or the supervisor. Docker's equivalent daemon runs outside the
     # container's memory cgroup, so there the agent's processes are the only candidates.
     raise_oom_score_adj: bool = False
-    # Sandbox sessions: a run whose sandbox the provider reports killed at its memory limit returns
-    # a `failed` response of the failure kind `provider_oom_killed`. The Environment Server's
-    # `agent_outcome_policy` decides that response, and its default verifies it. False raises the
-    # provider's failure as the run's error, which bypasses verification.
-    report_agent_sandbox_oom: bool = False
     # Required: every config pins an explicit npm version so auto-install is reproducible and cannot
     # silently drift as new Codex releases land. Version bumps are then explicit, tested changes.
     codex_version: str
@@ -1645,10 +1630,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
                     "foreign_signals": foreign_signals,
                 },
             )
-        # The sandbox session's record of the provider's report that the sandbox was killed at its memory limit.
-        oom = state.session.execution_oom if self.config.report_agent_sandbox_oom else None
-        if oom is not None and failure is oom:
-            return self._sandbox_oom_response(state, body, oom, timeout=timeout)
         if failure is not None:
             raise failure
         if error and not reported_model_error:
@@ -1690,53 +1671,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response
         return self.report_outcome(response, terminal)
-
-    def _sandbox_oom_response(
-        self,
-        state: CodexSandboxSession,
-        body: NeMoGymResponseCreateParamsNonStreaming,
-        oom: NgFailureEvent,
-        *,
-        timeout: float,
-    ) -> NeMoGymResponse:
-        """The reply to a run whose sandbox the provider reports killed at its memory limit, with
-        report_agent_sandbox_oom set.
-
-        The run's events and usage were lost with the sandbox, so the reply is `failed` with no output and no usage.
-        Its metadata states the failure kind `provider_oom_killed`, which the Environment Server's
-        `agent_outcome_policy` acts on, and the sandbox's `oom` observation, which the session's close also returns.
-        The run's `AgentInvocation` record, which the close returns, states `failed` too. The kill is recorded as an
-        observed failure. The reply carries it in its `failure_report` and its failure header, neither of which makes
-        it the reply's own failure.
-        """
-        observation = observe_sandbox_oom(oom)
-        # The run's own record states what the reply states.
-        for record in state.observations.records:
-            if isinstance(record, AgentInvocation) and record.invocation_id == state.request.episode_id.capture_key:
-                record.status, record.error_type = "failed", "server_error"
-        state.observations.records.append(observation)
-        response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
-            created_at=int(time()),
-            model=self._effective_model(),
-            object="response",
-            output=[],
-            status="failed",
-            tool_choice=body.tool_choice,
-            tools=body.tools,
-            parallel_tool_calls=body.parallel_tool_calls,
-            metadata={
-                "harness_execution": "sandbox",
-                "codex_version": self.config.codex_version,
-                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
-                NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(exclude_none=True),
-                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=oom.failure_kind).model_dump_json(
-                    exclude_none=True
-                ),
-            },
-        )
-        fields = verification_failure_fields()
-        return response.model_copy(update=fields) if fields["failure_report"] is not None else response
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
         """The end of Codex's stderr, with the session's MCP grant headers redacted; empty if unreadable.
@@ -2203,10 +2137,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             elif body != state.activation_request:
                 raise AgentSessionConflictError("Codex sessions support one activation; retry the same request")
             # The invocation belongs to the session; a disconnected waiter cannot cancel it.
-            response = (await asyncio.shield(state.task)).model_copy(deep=True)
-            # A retried request gets the same reply, whose failure header then carries the reply's failure events too.
-            verification_failure_fields(response)
-            return response
+            return (await asyncio.shield(state.task)).model_copy(deep=True)
         return await self._create_response(body)
 
     async def run(self, request: Request, body: CodexAgentRunRequest) -> CodexAgentVerifyResponse:

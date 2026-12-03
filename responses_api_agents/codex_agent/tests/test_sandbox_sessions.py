@@ -46,6 +46,7 @@ from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
+    PROVIDER_STATUS_UNAVAILABLE,
     EpisodeId,
     FailureHeader,
     FailureReport,
@@ -2093,11 +2094,14 @@ async def test_lost_execution_is_never_graded(setup):
 
 
 @pytest.mark.parametrize("owned", [False, True])
-def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, owned):
+@pytest.mark.parametrize("confirmation", ["launch", "next command"])
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, monkeypatch, owned, confirmation):
     """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
-    `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. The reply
-    and the close keep the kill as the sandbox's observation, and every reply to the activation keeps it as a failure
-    event. The close's record of the run is `failed` too."""
+    `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. That holds
+    when the launch command reports the kill, and when the launch's status becomes unavailable and the provider
+    confirms the kill on the next command for the sandbox. The reply and the close keep the kill as the sandbox's
+    observation, and every reply to the activation keeps it as a failure event. The close's record of the run is
+    `failed` too."""
     agent, sandbox = setup
     agent.config.report_agent_sandbox_oom = True
     body = seed()
@@ -2109,7 +2113,23 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setu
     error = sandbox_failure(
         operation="exec", failure_kind=PROVIDER_OOM_KILLED, provider="opensandbox", sandbox_id="resources-owned"
     )
-    sandbox.launch.side_effect = error
+    if confirmation == "launch":
+        sandbox.launch.side_effect = error
+    else:
+        # The session asks again at once when its check of the supervisor's start fails.
+        pause = asyncio.sleep
+        monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", lambda delay: pause(0))
+
+        async def lose_status(**kwargs):
+            sandbox.exec.side_effect = error
+            raise sandbox_failure(
+                operation="command status",
+                failure_kind=PROVIDER_STATUS_UNAVAILABLE,
+                provider="opensandbox",
+                sandbox_id="resources-owned",
+            )
+
+        sandbox.launch.side_effect = lose_status
     webapp = agent.setup_webserver()
     agent.setup_exception_middleware(webapp)
     with (
@@ -2141,13 +2161,7 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setu
         stage="agent",
         failure_id=error.event_id,
     )
-    assert response.metadata == {
-        "harness_execution": "sandbox",
-        "codex_version": agent.config.codex_version,
-        AGENT_TIMEOUT_METADATA_KEY: str(float(agent.config.timeout)),
-        NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(exclude_none=True),
-        AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
-    }
+    assert set(response.metadata) == {NG_AGENT_SANDBOX_OBSERVATION_KEY, AGENT_OUTCOME_METADATA_KEY}
     assert retried.json() == reply.json()
     # Both replies carry the kill as an observed failure that they do not select, in the body and in the header.
     for report in (
@@ -2174,20 +2188,31 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setu
 
 
 @pytest.mark.parametrize("report, kind", [(False, PROVIDER_OOM_KILLED), (True, PROVIDER_IO_TIMEOUT)])
-async def test_an_unreported_kill_and_other_sandbox_failures_stay_errors(setup, report, kind):
-    """By default the failure of a sandbox killed at its memory limit ends the activation with that error. With the
-    setting, a sandbox failure of another kind still does."""
+def test_an_unreported_kill_and_other_sandbox_failures_stay_errors(setup, report, kind):
+    """By default the failure of a sandbox killed at its memory limit ends the activation with that error, and the
+    close's record of the run stays `incomplete`. With the setting, a sandbox failure of another kind still ends the
+    activation with its error."""
     agent, sandbox = setup
     agent.config.report_agent_sandbox_oom = report
     error = sandbox_failure(operation="exec", failure_kind=kind, provider="opensandbox", sandbox_id="resources-owned")
     sandbox.launch.side_effect = error
-    request = Request({"type": "http", "session": {}, "path_params": {"rollout_id": "codex-smoke-a2"}})
-    await agent.seed_agent_session(request, seed())
+    webapp = agent.setup_webserver()
+    agent.setup_exception_middleware(webapp)
+    with TestClient(webapp) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        reply = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        if kind == PROVIDER_OOM_KILLED:
+            # A sandbox that was killed is released without the supervisor's receipt, so its session closes.
+            closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+            assert closed.status_code == 200, closed.text
+            records = closed.json()["agent_observations"]["records"]
+            assert [(record["kind"], record["status"]) for record in records] == [("agent_invocation", "incomplete")]
 
-    with pytest.raises(NgFailureEvent) as raised:
-        await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
-
-    assert raised.value is error
+    assert reply.status_code == 500 and reply.json() == repr(error)
+    # The route's own failure is the reply's failure, and the provider's failure is its cause.
+    failure = FailureHeader.decode(reply.headers)
+    assert failure.events[failure.failure_id].cause_id == error.event_id
 
 
 async def test_install_failure_disconnects_without_stopping_owner(setup):
