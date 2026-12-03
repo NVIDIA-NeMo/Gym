@@ -33,8 +33,10 @@ of the `test` split and downloads it at run time. Nothing from the dataset is co
 | `hle_diamond/opencode2_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on OpenCode 2: the same agent, `web_tools` server, enforced egress, judge settings and environment note, with OpenCode 2.3.2 in the OpenCode 2 target of the reference image; needs the OpenSandbox provider; selectable with `--benchmark`, not listed (see Upstream web tools on OpenCode 2) |
 | `hle_diamond/opencode_legacy_agent`, `hle_diamond/opencode_search_legacy_agent`, `hle_diamond/pi_legacy_agent`, `hle_diamond/pi_search_legacy_agent`, `hle_diamond/opencode_reference_legacy_agent` | 728 | `prompts/opencode.yaml` | deprecated: the text presets above as they ran before agent sessions, on `opencode_sandboxed_agent` / `pi_sandboxed_agent` |
 
-Two composable overrides live next to the presets and are not benchmarks (no dataset, not listed by
-`gym list benchmarks`): [`judge_openai.yaml`](judge_openai.yaml) (dedicated judge, see Scoring) and
+Three composable overrides live next to the presets and are not benchmarks (no dataset, not listed by
+`gym list benchmarks`): [`judge_openai.yaml`](judge_openai.yaml) (dedicated judge, see Scoring),
+[`judge_openai_no_reasoning.yaml`](judge_openai_no_reasoning.yaml) (removes the reasoning parameter from
+that judge's request, see Scoring > Dedicated judge) and
 [`sandbox_docker_local.yaml`](sandbox_docker_local.yaml) (sandboxed presets on a local Docker host,
 see Quickstart).
 
@@ -120,8 +122,9 @@ keeping the Gym paraphrase for consistency with the other HLE benchmarks loses t
   `equivalence_llm_judge` label parser, is reused unchanged. Upstream's `run_judge_results.py` parses
   a structured object (`extracted_final_answer, reasoning, correct: yes|no, confidence, strict`);
   Gym's file renames the fields to `Reasoning:` / `Judgement:` / `Confidence:` and the verdict is the
-  `Judgement: yes|no` string found in free text, with unparseable judge output tracked by
-  `judgement_parsing_issue_rate`. The grading criteria are the same.
+  `Judgement: yes|no` string found in free text. A judge reply that holds neither label, or that was cut
+  off, gives no grade and masks the row (`failure_kind: judge_unparseable`); conflicting or repeated
+  verdicts are counted by `judgement_parsing_issue_rate` (Scoring). The grading criteria are the same.
 
 Image questions: upstream attaches the image as `image_url` with no `detail` setting (the provider
 default); Gym's shared builder requests `detail: high`, which changes image tiling and token counts
@@ -223,11 +226,13 @@ all 1000 rows with `prompts/opencode.yaml` to `hle_diamond_benchmark_opencode_fu
 
 ## Scoring
 
-`reward` is 1.0 when the judge answers `Judgement: yes` and 0.0 otherwise: `equivalence_llm_judge`
-with the HLE labels, no swap check, no regex extraction and no per-record regex, the same judge
-settings as `benchmarks/hle/config.yaml` except for the case rule below (see Prompting for how the
-judge prompt differs from upstream's structured output). An empty final answer scores 0 without a
-judge call (`failure_reason: empty_final_answer`). The judge defaults to the policy model, as in
+`reward` is 1.0 when the judge answers `Judgement: yes` and 0.0 when it answers `Judgement: no`:
+`equivalence_llm_judge` with the HLE labels, no swap check, no regex extraction and no per-record regex,
+the same judge settings as `benchmarks/hle/config.yaml` except for the case rule below (see Prompting for
+how the judge prompt differs from upstream's structured output). A judge reply that holds neither label,
+or that was cut off, is no grade: the row is masked, not scored 0 (Judge replies without a grade, below).
+An empty final answer scores 0 without a judge call (`failure_reason: empty_final_answer`). The judge
+defaults to the policy model, as in
 `benchmarks/hle`, so the model under test grades itself unless `judge_openai.yaml` is composed in;
 self-judged numbers are not comparable with the published table (see Quickstart).
 
@@ -237,7 +242,8 @@ italic and code marks and the spacing around colons ignored, so `Judgement: **no
 `Judgement: no`; the recorded `verdict_label` is always the configured spelling). Upstream reads a structured
 `correct: yes|no` field whose case cannot vary, whereas Gym finds the label in free text, and on the
 gold sweep (Harness validation) o3-mini wrote `Judgement: Yes` on 1 of 1000 rows, which the byte-exact
-default scored 0 as `no_verdict`. The knob is off by default; `hle` and `hle_verified` turn it on as well.
+default scored 0 as `no_verdict` (a reply without a verdict masks the row now, see below). The knob is off
+by default; `hle` and `hle_verified` turn it on as well.
 When it is on, labels that differ only in case or markup are rejected at config time.
 
 Judge request: the presets' own judge call carries no `max_output_tokens` and no reasoning parameter
@@ -246,18 +252,38 @@ dedicated judge override adds `reasoning.effort` (medium by default) or, with
 `judge_openai_no_reasoning.yaml`, no reasoning parameter (see Dedicated judge); without that override the
 judge model runs at its default effort. Upstream caps the judge at `max_completion_tokens=4096`. The
 divergence is deliberate: a long reasoning trace must not cut the verdict off, because a judge reply that
-is cut off or holds no verdict gives no grade. The row is then masked as `judge_unparseable` and routed to
-the failures sidecar for re-judging, not scored 0 (only a length stop with zero output tokens still scores
-0; see `resources_servers/equivalence_llm_judge/README.md`). The `*_hle_tools` presets
+is cut off gives no grade (next paragraph). The `*_hle_tools` presets
 (`opencode_hle_tools`, `opencode_hle_tools_full`, `opencode2_hle_tools`, `pi_hle_tools`,
 `hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`) do cap the judge: it runs as upstream's,
 `max_output_tokens: 4096` and a `question_extract_regex` that hands the judge the bare question rather than
 the question plus the folded answer-format instruction; on the full set's image rows the judge joins the
 text parts of the multimodal user turn before the regex applies (Sandboxed agents (with tools) > Upstream
-web tools). The judge's reasoning tokens count against that cap, and how often the default judge at medium
-effort reaches it has not been measured.
+web tools). The judge's reasoning tokens count against that cap. With the default judge at medium effort
+no reply was cut in 1,250 capped calls on 2026-12-03 (1,000 gold rows, 100 wrong-reference rows and the 150
+real-rollout judge prompts whose earlier replies were longest). The largest reply was 3,254 output tokens,
+79 % of the cap, and reply length varies between calls on the same prompt, so a cut on a rare contested
+answer is not excluded (Harness validation > Judge agreement on gold).
 
-Headline metric: `mean/reward`, accuracy over every evaluated row. Additional metrics:
+Judge replies without a grade: a judge reply that was cut off (`status: incomplete`, or
+`incomplete_details` set) or that holds neither label is not scored 0. `/verify` answers HTTP 200 with the
+row masked: `mask_sample: true`, `failure_kind: judge_unparseable`, failure class `judge_failed`, `reward`
+0.0 as a placeholder, a `failure_reason` that quotes the end of the judge text, and no `judge_evaluations`.
+A label written before the cut is not used, and the reply is not retried within the call (the judge call
+retries only HTTP 408, 429 and 5xx, timeouts and lost connections). `gym eval aggregate` leaves a masked
+row out of `mean/reward` and counts it under `coverage/masked_rollouts`, next to
+`coverage/measured_rollouts`, the number of rows the mean is over. The row does not appear in
+`judgement_parsing_issue_rate`, which reads `judge_evaluations`. One reply of this kind still scores 0
+without masking: a stop at `max_output_tokens` with zero output tokens. Under `gym eval run` the collector
+puts a row masked this way in the failures sidecar as `judge_failed` and judges it again from the saved
+answer when the run ends; `gym eval reverify --judge-failed-only` does the same later
+(`resources_servers/equivalence_llm_judge/README.md`). This is the behaviour since
+[#6673](https://github.com/NVIDIA-NeMo/Gym/pull/6673) (commit `11c6f883d7`, 2026-12-02); every run
+recorded in this README with judge o3-mini predates it and scored such a reply 0. The masked row and its
+place in the aggregate were observed on 2026-12-03 on three rows judged with the cap lowered to 16 output
+tokens (Harness validation > Judge agreement on gold). The sidecar routing and the re-judge at the end of
+a run are read from the code, not run here: that check posted to `/verify` directly.
+
+Headline metric: `mean/reward`, accuracy over every evaluated row that is not masked. Additional metrics:
 
 - `slices/partition/reasoning/mean/reward` and `slices/partition/knowledge/mean/reward`: accuracy per
   partition, also promoted to `key_metrics`, with `question_count` and `rollout_count` next to each
@@ -270,12 +296,16 @@ Headline metric: `mean/reward`, accuracy over every evaluated row. Additional me
   [#4658](https://github.com/NVIDIA-NeMo/Gym/pull/4658) adds `category`, `raw_subject` and modality
   slices under `domains/...` for HLE; the two hooks are additive, the fields this benchmark carries
   are the ones that PR reads, and that PR needs the same echo to see them in a real run.
-- `judgement_parsing_issue_rate` and its per-kind rates: the fraction of judged rollouts whose judge
-  output had no, conflicting or repeated verdicts.
+- `judgement_parsing_issue_rate` and its per-kind rates: the fraction of judged rollouts (rows that carry
+  `judge_evaluations`) whose judge output had conflicting or repeated verdicts. A reply with no verdict
+  and a cut reply mask the row instead, so they are not in this rate: count the rows masked as
+  `judge_unparseable` next to it. Two exceptions still show here as `no_verdict` or
+  `truncated_judge_output`: the zero-token stop above, and rollouts saved before #6673.
 - Coverage: the upstream harness divides by all 1000 questions and counts a failed API call or a
   missing judge verdict as incorrect, whereas `mean/reward` is over the rows present in the rollouts
-  file (a failed `/run` ends the run by default, or is dropped from the score with
-  `++route_failures_to_sidecar=true`). `++count_missing_rollouts_as_zero=true` counts a rollout that left
+  file and not masked (a failed `/run` ends the run by default, or is dropped from the score with
+  `++route_failures_to_sidecar=true`; a row masked as `judge_unparseable` is left out until it is judged
+  again). `++count_missing_rollouts_as_zero=true` counts a rollout that left
   no row as wrong and reports the count as `coverage/imputed`; a failed rollout recorded in the failures
   sidecar stays out of `mean/reward` (`coverage/failed/<class>`) unless its class is named in
   `count_failure_classes_as_zero`. The upstream denominator is reached only when every row is scored:
@@ -327,8 +357,16 @@ longer available for use"). The default is now GPT-5.6 Luna at medium effort, th
 Artificial Analysis uses for HLE-Diamond with the unchanged official judge prompt
 ([Intelligence Index v5.0.2 methodology](https://artificialanalysis.ai/methodology/intelligence-benchmarking),
 read 2026-11-30; their runs are without tools, so only the judge is shared with theirs). Every run
-recorded in this README with judge o3-mini predates the change, and no row has been regraded with the new
-judge, so numbers from the two judges are not comparable. `openai/openai/gpt-5.6-luna` is a gateway alias
+recorded in this README with judge o3-mini predates the change, and its numbers are o3-mini's verdicts.
+The two judges have been compared on the same rows. On 2026-10-27, 6,799 stored judge prompts from real
+rollouts (4,643 HLE-Diamond, 2,156 HLE) were replayed to GPT-5.6 Luna at medium effort, and its verdict
+matched the recorded o3-mini verdict on 6,678 of them (98.2 %); 50 rows went from no to yes and 71 from
+yes to no. (An earlier count of 6,871 judge calls for that replay included 72 rows that had no stored
+judge evaluation and were not judged.) That replay used the `azure/openai/gpt-5.6-luna` route; the default
+is the `openai/openai/gpt-5.6-luna` route, on which the gold sweep and one negative control were rerun on
+2026-12-03 and scored 1000/1000 and 0/100 (Harness validation > Judge agreement on gold). The verdicts
+differ on 121 of 6,799 rows (1.8 %), so numbers from the two judges are not interchangeable: label every
+number with its judge. `openai/openai/gpt-5.6-luna` is a gateway alias
 whose served snapshot is not pinned and cannot be read from `judge_evaluations[*].response.model` (the
 gateway echoes the requested id). Record the alias, the effort and the run date next to every number.
 
@@ -367,8 +405,10 @@ Model-free checks that have been run (commands below, from the repository root):
   full set is composed through the same CLI translation: the three `--config` files land in
   command-line order so the judge override wins, and the collection command carries the
   sidecar routing, `reasoning.effort=high`, one repeat and no sampling flag.
-- `resources_servers/equivalence_llm_judge/tests/test_app.py`, the case rule: `Judgement: Yes` scores
-  1.0 with `judge_labels_case_insensitive` and `no_verdict` / 0.0 without; a text holding both
+- `resources_servers/equivalence_llm_judge/tests/test_app.py`, the case rule: `Judgement: Yes` is read
+  as the equal verdict with `judge_labels_case_insensitive` and as no verdict (`no_verdict`) without; in
+  the same file, a reply with no verdict and a cut reply, even with a label before the cut, mask the row
+  as `judge_unparseable`, and a zero-token stop at the output limit scores 0; a text holding both
   `Judgement: yes` and `JUDGEMENT: No` still follows the last-verdict rule with `conflicting_verdicts`;
   matches return the configured labels; legacy rollouts are re-parsed with the same setting; labels
   differing only in case are rejected when the knob is on. Mutation-checked: removing the folding,
@@ -418,42 +458,121 @@ on every saved row.
 
 ### Judge agreement on gold (a judge property, not a model score)
 
-The same gold sweep through the dedicated judge (`judge_openai.yaml`, alias `azure/openai/o3-mini`,
-2026-10-16, default effort, no output cap) scored 997/1000 (reasoning 497/500, knowledge 500/500)
-with `judgement_parsing_issue_rate` 0.001, mean judge output 180 tokens, mean latency 3.1 s and 100 s
-wall at concurrency 32. The three misses:
+The same gold sweep through the dedicated judge (`judge_openai.yaml`), once with each default judge. The
+judge prompts are byte-identical between the two dates on 1000/1000 rows.
 
-1. `675f556ede1b5c57f5efbf6a`: the judge wrote `Judgement: Yes`; the byte-exact label match returned
-   `no_verdict` and reward 0. A verifier-side false negative, since removed by
-   `judge_labels_case_insensitive` (Scoring).
-2. `671360871b12bd5183fec91a`: the judge dropped a parenthesis while extracting a lambda-calculus
-   answer and judged its own extraction wrong. A judge-model error.
+| | `azure/openai/o3-mini` (default until 2026-11-27) | `openai/openai/gpt-5.6-luna`, `reasoning.effort: medium` (default now) |
+| --- | --- | --- |
+| Run | 2026-10-16, default effort, no output cap | 2026-12-03, Gym `0d3904dc1d`, two runs: one with no output cap, one with the judge as the `*_hle_tools` presets send it (`max_output_tokens: 4096` and their `question_extract_regex`) |
+| Rows scored 1.0 | 997/1000 (reasoning 497/500, knowledge 500/500) | 1000/1000 in both runs (reasoning 500/500, knowledge 500/500; exactMatch 796/796, multipleChoice 204/204) |
+| `judgement_parsing_issue_rate` | 0.001 (one `no_verdict`) | 0.0 in both runs |
+| Replies cut off or left incomplete | 0 | 0 in both runs; no row masked |
+| Judge output tokens, reasoning included | mean 180, median 183, p95 314, max 684 | no cap: mean 57, median 45, p95 101, max 592; capped: mean 56, median 45, p95 96, max 415 |
+| Of which reasoning tokens | mean 116, median 128, max 576 | no cap: mean 10, median 0, max 413, in 343 of 1000 replies; capped: mean 10, median 0, max 347, in 339 of 1000 |
+| Mean latency per request | 3.1 s | 2.7 s and 2.6 s |
+| Wall time at concurrency 32 | 100 s | 88 s and 84 s |
+
+The 2026-12-03 runs posted each row to the real HTTP `/verify` path of servers started with `gym env start`
+and then ran `gym eval aggregate`; the collector was not used. Every judge request carried
+`reasoning: {effort: medium}` and every reply echoed the model `openai/openai/gpt-5.6-luna`. The capped
+run did not compose a `*_hle_tools` preset, which would have started its agent and tool server: the judge
+block of `opencode_hle_tools.yaml` was passed as an override between `config.yaml` and `judge_openai.yaml`,
+over the rows of `hle_diamond_benchmark_opencode_full.jsonl` so that the regex was exercised. Its judge
+prompts are byte-identical to the uncapped run's on 1000/1000 rows, so the two runs are two passes over
+the same prompts, without and with the cap. One pass each; the judge is not deterministic.
+
+The three rows o3-mini missed, and what GPT-5.6 Luna did with them:
+
+1. `675f556ede1b5c57f5efbf6a`: o3-mini wrote `Judgement: Yes`; the byte-exact label match returned
+   `no_verdict` and reward 0 (the row would be masked now). A verifier-side false negative, since removed
+   by `judge_labels_case_insensitive` (Scoring). GPT-5.6 Luna wrote `Judgement: yes` or `Judgement: no` in
+   lower case in all 2,100 replies of the two gold runs and the control below.
+2. `671360871b12bd5183fec91a`: o3-mini dropped a parenthesis while extracting a lambda-calculus
+   answer and judged its own extraction wrong. A judge-model error. GPT-5.6 Luna extracted the answer
+   whole and scored it 1.0 in both runs.
 3. `67c0f062afa64ff0bf4ecf55`: rubric-style reference ("Any five 5-letter words that are headwords
-   ...") that even the reference text fed back verbatim fails. A dataset property (Known limitations).
+   ...") that even the reference text fed back verbatim failed with o3-mini. A dataset property (Known
+   limitations). GPT-5.6 Luna scored it 1.0 in both runs, with its longest reply of each run (592 and 415
+   output tokens).
 
-Negative controls through the same judge on a stratified 100-row sample (80 exactMatch, 20
-multipleChoice):
+Every row o3-mini scored 1.0 was also scored 1.0 by GPT-5.6 Luna in both runs.
 
-- `Answer: None`: 2/100 scored 1.0, both multiple-choice items whose correct option begins with
+Negative controls on a stratified 100-row sample (80 exactMatch, 20 multipleChoice). Only the second has
+been rerun with GPT-5.6 Luna; the other three have not, and their numbers are o3-mini's.
+
+- `Answer: None` (o3-mini): 2/100 scored 1.0, both multiple-choice items whose correct option begins with
   "None" / "none" (Known limitations); the control is confounded on such items and clean on the
   rest.
 - another sampled row's reference of the same answer type (rows grouped by `answer_type`, the donor
-  being the next row by `uuid` whose reference differs from the row's own): 0/100 scored 1.0
-  (exactMatch 0/80, multipleChoice 0/20; reasoning 0/50, knowledge 0/50), 100 judge calls with
-  `judge_labels_case_insensitive` on, 0 parsing issues, mean judge output 241 tokens, 22 s wall at
-  concurrency 16 (2026-10-16). This is the judge's false-positive rate on genuinely wrong answers
-  for this sample.
-- the reference with a `_wrong` suffix: 14/100 scored 1.0, all on exactMatch rows (14/80); o3-mini
-  treats the suffix as an annotation of the right answer. A weak control, kept because 14/80 bounds
+  being the next row by `uuid` whose reference differs from the row's own). This is the judge's
+  false-positive rate on genuinely wrong answers for this sample.
+  - o3-mini, 2026-10-16: 0/100 scored 1.0 (exactMatch 0/80, multipleChoice 0/20; reasoning 0/50,
+    knowledge 0/50), 100 judge calls with `judge_labels_case_insensitive` on, 0 parsing issues, mean judge
+    output 241 tokens, 22 s wall at concurrency 16.
+  - GPT-5.6 Luna at medium effort, 2026-12-03, the same rows and donors with byte-identical judge prompts
+    on 100/100 rows, the judge capped at 4096 output tokens: 0/100 scored 1.0 (exactMatch 0/80,
+    multipleChoice 0/20; reasoning 0/50, knowledge 0/50), 0 parsing issues, no reply cut off, no row
+    masked, mean judge output 91 tokens (median 86.5, p95 143, max 260), 23 s wall at concurrency 16.
+- the reference with a `_wrong` suffix (o3-mini): 14/100 scored 1.0, all on exactMatch rows (14/80);
+  o3-mini treats the suffix as an annotation of the right answer. A weak control, kept because 14/80 bounds
   the judge's leniency towards decorated right answers from above; it is not a wrong-answer rate.
-- a different option letter on the multiple-choice rows: 0/20 scored 1.0.
+- a different option letter on the multiple-choice rows (o3-mini): 0/20 scored 1.0.
+
+Reply length against the 4096-token cap of the `*_hle_tools` presets, on real model answers. Gold replies
+are too short to test the cap (the longest was 592 output tokens), and reasoning tokens count against it.
+
+- 6,799 stored judge prompts from real rollouts (4,643 HLE-Diamond, 2,156 HLE), replayed on 2026-10-27 to
+  `azure/openai/gpt-5.6-luna` at medium effort with no cap: judge output median 84 tokens, p95 223, p99 458,
+  max 2,243. No reply exceeded 4096 tokens, 2 exceeded 2048 and 9 exceeded 1024; the visible text never
+  exceeded 324 tokens, so the long replies are long in reasoning. All 6,799 replies completed with a
+  parsed verdict, which agreed with the recorded o3-mini verdict on 6,678 rows (98.2 %); 50 rows went from
+  no to yes and 71 from yes to no. This replay used the `azure/` route, not the default `openai/openai/`
+  route; both are gateway aliases and neither reports its snapshot.
+- The 150 HLE-Diamond rows with the longest judge replies in that replay (259 output tokens or more),
+  judged again on 2026-12-03 from the stored model answers by the default `openai/openai/gpt-5.6-luna`
+  with the cap: no reply cut off, no row masked, 0 parsing issues; median 315 tokens, p95 1,136, max 3,254
+  (3,106 of them reasoning), 9 replies above 1024 and one above 2048. Reply length is not stable between
+  calls: the row that took 3,254 tokens took 1,542 on 2026-10-27 with a byte-identical prompt, and another
+  went from 303 to 1,490. These rows were selected for long replies, so they are the contested ones and not
+  a sample of the benchmark: on the 96 whose prompt was byte-identical (the no-tools rows; the 54
+  with-tools rows were judged on the bare question this time), the verdict matched the judge's own
+  2026-10-27 verdict on 84 and o3-mini's on 76.
+
+No judge reply was cut off in the 1,250 capped calls above (1,000 gold, 100 control, 150 real-rollout
+prompts). The largest reply is 79 % of the cap, so a cut on a rare contested answer is not excluded; its
+measured rate is 0 in 1,250.
+
+What a cut reply does was observed on three gold rows judged with the cap lowered to 16 output tokens,
+which is not a preset setting. Each came back from `/verify` with HTTP 200 and masked: `mask_sample: true`,
+`failure_kind: judge_unparseable`, failure class `judge_failed`, placeholder `reward` 0.0, no
+`judge_evaluations`, and a `failure_reason` such as "equivalence judge reply was cut off
+(max_output_tokens), parsing issues ['truncated_judge_output', 'no_verdict']" followed by the end of the
+judge text. `gym eval aggregate` over those three rows and five scored gold rows gave `mean/reward` 1.0
+over the five measured rows (0.625 if the masked rows counted as 0), `coverage/measured_rollouts` 5,
+`coverage/masked_rollouts` 3 and `judgement_parsing_issue_rate` 0.0. A cut reply therefore lowers the
+number of measured rows, not `mean/reward`, and does not show in the parsing-issue rate (Scoring). Not
+run: the collector's routing of such a row to the failures sidecar, and
+`gym eval reverify --judge-failed-only`.
 
 ## Known limitations
 
 - `67c0f062afa64ff0bf4ecf55` carries a rubric-style reference ("Any five 5-letter words that are
   headwords ..."): the judge prompt asks whether the extracted answer matches `[correct_answer]`, so
-  even the reference fed back verbatim scores 0 with o3-mini. The row is kept because upstream keeps
-  it; expect at most 999/1000 on gold with that judge.
+  even the reference fed back verbatim scored 0 with o3-mini (2026-10-16), which could reach at most
+  999/1000 on gold. GPT-5.6 Luna, the default judge now, scored the row 1.0 in both gold runs of
+  2026-12-03 (Judge agreement on gold); two passes do not show that it accepts the row every time. The row
+  is kept because upstream keeps it.
+- The `*_hle_tools` presets cap the judge at 4096 output tokens, reasoning included, as upstream does. No
+  reply was cut in 1,250 capped calls with the default judge, but the largest took 3,254 tokens and reply
+  length varies between calls on the same prompt (Judge agreement on gold). A cut reply masks the row
+  (Scoring), so it lowers the number of measured rows and not `mean/reward`, where upstream counts the
+  unjudged row as wrong until its judge is rerun: check `coverage/masked_rollouts` and the failures sidecar
+  for `judge_unparseable` rows before comparing with upstream's denominator.
+- The gold sweep and the negative controls measure the judge on reference answers and on decorated or
+  swapped references, not on model answers. With GPT-5.6 Luna only the gold sweep and the wrong-reference
+  control have been run on the default route; the `Answer: None`, `_wrong` suffix and option-letter
+  controls are o3-mini's, and the 6,799-row comparison with o3-mini on real rollouts used the `azure/`
+  route (Judge agreement on gold).
 - At least 11 of the 204 multiple-choice rows have a correct option that begins with "None",
   matched case-insensitively (read from the prepared rows: the option line of the reference letter
   starts with "None" on ten rows and with "none" on `66ebefa090db075818df99a9`; the judge treats
@@ -462,7 +581,8 @@ multipleChoice):
   `672422631fac8550679c4bd6`, `66e8e1056c0b8ace336996ea`, `67253c33ad98e94b47ea3477`,
   `66ebefa090db075818df99a9`, `670d122102e9032e4a224628`, `67cbde9e89f4b433f1de1ada`). A model
   answering "None" on them is right, so an `Answer: None` control over the whole set has a floor of
-  about 11/1000, and the two false positives of the 100-row control were two of these rows. The
+  about 11/1000, and the two false positives of the 100-row control (o3-mini; not rerun with GPT-5.6
+  Luna) were two of these rows. The
   carried `answer_type` and `uuid` let you separate them.
 - On the relay presets (`*_legacy_agent`, `opencode_full`, `opencode_search_full`), which go
   through the `legacy_agent` relay, the aggregate carries
@@ -639,7 +759,10 @@ Before treating a run as comparable, check on the pilot rows:
   evidence either way.
 - The judge is the dedicated one: `judge_evaluations[*].response.model` echoes the requested alias
   (`openai/openai/gpt-5.6-luna` by default; the served snapshot is not verifiable, so record the alias,
-  the effort and the run date), and `judgement_parsing_issue_rate` is near zero.
+  the effort and the run date), `judgement_parsing_issue_rate` is near zero, and no more than a few rows
+  are masked with `failure_kind: judge_unparseable`. Those are judge replies that were cut off or hold no
+  verdict; they are absent from that rate and from `mean/reward`, and show as `coverage/masked_rollouts`
+  or as `judge_failed` rows in the failures sidecar (Scoring). Report their count.
 - Coverage: rows evaluated / 1000 (`coverage/scored`), with `coverage/imputed` and `coverage/failed/<class>`
   when not every row is scored (see Scoring).
 
@@ -1282,8 +1405,8 @@ all at upstream commit `22ed3074b1e7b134bcbc09028d0ba320839b0655`: <!-- pragma: 
 | §4 Run each model through its provider's harness (Claude Code 2.1.278/2.1.280, Codex CLI 0.155.1, Gemini CLI 0.60.0, Muse Code 1.3.0) | cannot match (this preset) / other release (`codex_hle_tools`) | This preset runs OpenCode 1.17.11 (binary digest checked in the sandbox and at image build) for every model, with OpenCode's own system prompt ahead of the instruction. Of the presets that run this setup on other harnesses, only `codex_hle_tools` runs one upstream used, at Codex CLI 0.144.4 where upstream ran 0.155.1. The harness mapping below lists both sides. |
 | `run_model_predictions.py`: `SYSTEM_PROMPT` verbatim | matched (text) / cannot match (placement) | The text is byte-exact (tested). Upstream sends it as the system message with the bare question as the user message; here it follows the question in one user message behind OpenCode's native prompt. Upstream's with-tools runs went through vendor CLIs whose prompt delivery is undocumented, so no placement is provably theirs; this one is stated. |
 | `run_judge_results.py`: `JUDGE_PROMPT`, structured `correct: yes\|no` | matched (criteria) / cannot match (parse) | `benchmarks/hle/prompts/judge.txt` carries the same criteria with three label renames (`Judgement:`, `Reasoning:`, `Confidence:`), upstream's `0\|\%\|` / `100\|\%\|` spelled `0%` / `100%`, and one blank line fewer; the verdict is the last `Judgement: yes\|no` label in free text, case-insensitive, not a schema-enforced field. |
-| Judge model `o3-mini-2025-01-31` | cannot match (snapshot) | Compose `judge_openai.yaml` (every documented run line does); the gateway stopped serving o3-mini on 2026-11-28, so `HLE_DIAMOND_JUDGE_MODEL` defaults to the gateway alias `openai/openai/gpt-5.6-luna` at medium effort (the Artificial Analysis answer matcher), whose served snapshot is neither pinned nor echoed. Record alias, effort and run date. Without the override the policy grades itself. |
-| Judge call: `max_completion_tokens=4096`, one user message, no system message; `[question]` is `question['question']` | matched (this preset) | `judge_responses_create_params.max_output_tokens: 4096`, `judge_system_message: ""`, and `question_extract_regex` cuts the folded instruction so the judge sees the bare question. A reply cut off by the cap is not retried: with no label it scores 0 (`truncated_judge_output`, plus `no_verdict`, or `unparseable_judge_output` when the cut falls in the reasoning), and a label written before the cut counts. Upstream's structured parse raises on a length finish, so the row stays unjudged (wrong in that pass) until the judge is rerun. |
+| Judge model `o3-mini-2025-01-31` | cannot match (snapshot) | Compose `judge_openai.yaml` (every documented run line does); the gateway stopped serving o3-mini on 2026-11-28, so `HLE_DIAMOND_JUDGE_MODEL` defaults to the gateway alias `openai/openai/gpt-5.6-luna` at medium effort (the Artificial Analysis answer matcher), whose served snapshot is neither pinned nor echoed. Record alias, effort and run date. On 6,799 stored judge prompts from real rollouts its verdict matched o3-mini's on 98.2 % (2026-10-27, `azure/` route; Judge agreement on gold). Without the override the policy grades itself. |
+| Judge call: `max_completion_tokens=4096`, one user message, no system message; `[question]` is `question['question']` | matched (this preset) | `judge_responses_create_params.max_output_tokens: 4096`, `judge_system_message: ""`, and `question_extract_regex` cuts the folded instruction so the judge sees the bare question. A reply cut off by the cap gives no grade, with or without a label before the cut: the row is masked as `judge_unparseable`, left out of `mean/reward` and judged again from the saved answer (Scoring); only a cut with zero output tokens scores 0. Upstream's structured parse raises on a length finish, so the row stays unjudged (wrong in that pass) until the judge is rerun. Until it is judged again, the row is out of Gym's denominator and counted wrong in upstream's. With the default judge no reply was cut in 1,250 capped calls, the largest at 3,254 tokens (Judge agreement on gold). |
 | `[response]` is the model's whole completion | harness analogue | The last assistant message of the OpenCode session (upstream does not say what text was judged for the CLI harnesses). |
 | Confidence extracted by the judge; calibration error reported | cannot match | Not computed; `reward` is the accuracy only. |
 | Accuracy over every question (`n` = all rows; a failed call counts as wrong); Wald 95 % half-width | matched when every row is scored / own interval | Upstream reruns failed calls and divides by all questions; here resume the run until every row is scored and report `coverage/scored` / 1000. `++count_missing_rollouts_as_zero=true` imputes only rollouts that left no row: a failed session rollout is a failures-sidecar row (`environment_server_failed` or the agent's failure kind, not `agent_run_error`), stays out of `mean/reward` and shows under `coverage/failed/<class>`. Gym's reward profile emits its own confidence interval, not upstream's Wald half-width. |
@@ -1421,15 +1544,17 @@ score 0 and the pilot 1, 5 the reverse) and from the regrade on 16 (9 and 7). Si
 those 9, are the same rows with one cause: the judge read the answer-format instruction folded after the
 question (`prompts/opencode.yaml`; on the image rows, the prepared dataset) as part of `[question]`,
 replied in that format (`Answer: yes`, no `Judgement:` line) and was scored 0 as `no_verdict` on an
-answer it had called correct. All 18 `no_verdict` calls are that failure (6 `Answer: yes`, 9
+answer it had called correct (such a reply masks the row now, Scoring). All 18 `no_verdict` calls are
+that failure (6 `Answer: yes`, 9
 `Answer: no`, 3 `Answer: None`; the 12 without a yes score 0 in every pass); the bare question removes
 it, 0 of 999 in both passes. That leaves 7 and 10 differing rows, comparable to the 7 between the two
 same-settings passes; 5 rows differ from both of those passes (2 down, 3 up), each a borderline
 equivalence call under a normal `Judgement:` line, none decided on format. The cap changed no verdict:
 no judge call under this preset's settings came within 1,900 tokens of it and none ended incomplete. One
 uncapped call spent 4,702 tokens (4,480 of reasoning) on a row all three passes score correct, so a
-cut-off reply is possible under the cap, as it is upstream, and was not observed (the handling differs:
-here the reply is scored at once, upstream leaves the row unjudged until a rerun). The earlier settings
+cut-off reply is possible under the cap, as it is upstream, and was not observed (the handling differed
+when this regrade ran: the reply was scored at once here, where upstream leaves the row unjudged until a
+rerun; a cut reply masks the row now and it is judged again, Scoring). The earlier settings
 have one pass, so the 2- to 3-row difference in the totals is not itself significant; the `no_verdict`
 mechanism is. Every other OpenCode and Pi preset (session, full and legacy) leaves
 `question_extract_regex` unset and sends the judge the same folded message as the third row.

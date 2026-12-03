@@ -45,11 +45,11 @@ hle_diamond_opencode_reference_agent:
 # - the judge's [question] is the bare dataset question. prompts/opencode.yaml folds the answer-format instruction
 #   after the question in the one user message, so the regex cuts it off (first capture group; no match leaves
 #   the text whole, so a bare question passes through unchanged);
-# - the judge call is capped at 4096 output tokens (upstream: max_completion_tokens=4096). A reply cut off by
-#   the cap is not retried: with no label it scores 0 (truncated_judge_output, plus no_verdict, or
-#   unparseable_judge_output when the cut falls in the reasoning), and a label written before the cut counts.
-#   Upstream's structured parse raises on a length finish, so the row stays unjudged (wrong in that pass)
-#   until the judge is rerun.
+# - the judge call is capped at 4096 output tokens (upstream: max_completion_tokens=4096), reasoning tokens
+#   included. A reply cut off by the cap gives no grade, with or without a label before the cut: the row is
+#   masked (failure_kind judge_unparseable), left out of mean/reward and judged again from the saved answer;
+#   only a cut with zero output tokens scores 0. Upstream's structured parse raises on a length finish, so
+#   the row stays unjudged (wrong in that pass) until the judge is rerun.
 # The judge server itself stays on loopback on every preset (config.yaml pins its host, judge_openai.yaml its
 # judge model's): absolute_ip_server_types moves every Resources server to the routable address so the sandbox
 # can reach web_tools, and a server's own host wins over that.
