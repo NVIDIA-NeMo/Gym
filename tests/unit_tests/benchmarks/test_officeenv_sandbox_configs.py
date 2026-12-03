@@ -147,6 +147,16 @@ def test_stirrups_run_ends_once_its_task_has_ended() -> None:
     assert "stirrup_agent" in ROLLOUT_STOP_AGENT_TYPES
 
 
+@pytest.mark.parametrize("harness", ["codex", "opencode"])
+def test_codex_and_opencode_state_the_rows_date_not_the_sandboxes(harness: str) -> None:
+    """A row's prompt states its time ("It is now <time>;"). Codex and OpenCode state a date of their own with every
+    model call, the sandbox clock's unless pin_task_date has them state the date of the row's time."""
+    _, _, resolved = resolve(harness_config(harness), DOCKER)
+
+    agent_type = HARNESSES[harness][1]
+    assert resolved[f"officeenv_sandbox_{harness}_agent"]["responses_api_agents"][agent_type]["pin_task_date"] is True
+
+
 def test_the_harness_configs_compose_in_one_run_without_overriding_each_other() -> None:
     started, config, resolved = resolve(*(harness_config(harness) for harness in HARNESSES), DOCKER)
 
