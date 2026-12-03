@@ -480,9 +480,33 @@ K=8 and K=32; do not compare arms run at different K.
 ## Data
 
 Rows are not committed (`benchmarks/.gitignore` excludes `*.jsonl`) -- rebuild
-them with the prepare scripts. Each row carries its benchmark's schema plus the
-block below; an AutomationBench row names a file that holds it instead
-(`agent_context`, under `data/automationbench_prefixes/`, also not committed):
+them with the prepare scripts. Rows built before the SWE arms moved to agent
+sessions carry their prefix inline and must be rebuilt. The full
+`prefix_pass_k` block below lives in a prefix file, one per row, that the row
+names in its `agent_context` (prefixes run to over 1 MB, past agent_context's
+inline limit); the agent reads it at seed from its `agent_context_root`. None of
+these files are committed.
+
+- **SWE rows** (Verified, DeepSWE, Pro) keep the block without its replayed
+  steps (`prefix`, `target`, `suffix`), so a row still names its trial and
+  decisive turn. The prefix file sits in a directory per output, named relative
+  to the rows' directory, which is every SWE arm's `agent_context_root`
+  (`benchmarks/prefix_pass_k/data`):
+
+  ```
+  prefix_pass_k: {batch, trial, task_id, target_turn, n_prefix_turns, ...}
+  agent_context:
+    agent:
+      artifacts:
+        prefix_pass_k:
+          path: prefix_pass_k_deepswe_benchmark_prefixes/row-0000.json
+  ```
+
+- **AutomationBench rows** carry no `prefix_pass_k` block at all, and name
+  `task-<task_idx>.json` under `data/automationbench_prefixes/`, that arm's
+  `agent_context_root`.
+
+The prefix file's block:
 
 ```
 prefix_pass_k:

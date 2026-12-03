@@ -1024,10 +1024,50 @@ def _split_block(row, output):
     from benchmarks.prefix_pass_k.prepare import PREFIX_BODY_KEYS, prefix_dir_for
 
     path = row["agent_context"]["agent"]["artifacts"]["prefix_pass_k"]["path"]
-    block = json.loads((prefix_dir_for(output) / path).read_text())
+    assert path.startswith(f"{prefix_dir_for(output).name}/")
+    block = json.loads((output.parent / path).read_text())
     assert row["prefix_pass_k"] == {key: value for key, value in block.items() if key not in PREFIX_BODY_KEYS}
     assert "prefix" in block and "prefix" not in row["prefix_pass_k"]
     return block
+
+
+def test_two_pools_in_one_data_directory_each_load_their_own_prefixes(tmp_path):
+    """Rows of two pools built side by side, materialized as the Environment Server does, read their own prefixes."""
+    from collections import Counter
+
+    from benchmarks.prefix_pass_k.prepare import write_rows
+    from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnTaskInput
+
+    def row(trial, command):
+        return {
+            "responses_create_params": {"input": [{"role": "user", "content": "task"}]},
+            "prefix_pass_k": {
+                "trial": trial,
+                "target_turn": 2,
+                "prefix": [{"turn": 1, "action": command, "content": f"```mswea_bash_command\n{command}\n```"}],
+                "target": {"turn": 2, "action": "pwd", "content": "```mswea_bash_command\npwd\n```"},
+            },
+        }
+
+    pools = {
+        "prefix_pass_k_deepswe_benchmark.jsonl": [row("broad120-task__trial", "ls broad120")],
+        "prefix_pass_k_deepswe_v2_benchmark.jsonl": [row("v2-task__trial", "ls v2")],
+    }
+    for name, rows in pools.items():
+        write_rows(rows, Counter(), tmp_path / name)
+    agent = _bare_agent(wire="backticks", agent_context_root=str(tmp_path))
+    for name, rows in pools.items():
+        (written,) = [json.loads(line) for line in (tmp_path / name).read_text().splitlines()]
+        task = SingleAgentTurnTaskInput.model_validate(written)
+        seed = AGENT.AgentSeedSessionRequest(
+            agent_session_id="s",
+            episode_id={"rollout_id": "r"},
+            task_id={"taskset": "t", "task_id": "0"},
+            agent_context=task.agent_seed_context.model_dump(mode="json"),
+        )
+        spec, _ = agent._seed_prefix(seed)
+        assert spec["trial"] == rows[0]["prefix_pass_k"]["trial"]
+        assert spec["prefix"] == rows[0]["prefix_pass_k"]["prefix"]
 
 
 def _write_decisive_capture(root, batch, bisect, traces):
@@ -1887,6 +1927,72 @@ class TestSandboxSession:
         )
         assert sandbox.disconnects == 1
 
+    def test_close_during_a_turn_stops_it_before_confirming_cleanup(self, monkeypatch, sandbox_prefix_root):
+        """A pending model call is cancelled and joined: no model call or git step runs after the close."""
+        sandbox = LentSandbox(_result("abc\n"), _result("file\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        state = _seed_sandbox_session(agent)
+        calls = []
+
+        async def scenario():
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def pending_generate(request, messages, body):
+                calls.append("model")
+                entered.set()
+                await release.wait()
+                return SUBMIT, False
+
+            object.__setattr__(agent, "_generate", pending_generate)
+            object.__setattr__(agent, "_agent_session_id_from_request", lambda request: "agent-session-0")
+            object.__setattr__(agent, "_require_agent_session", lambda session_id: state)
+            body = AGENT.NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
+            turn = asyncio.ensure_future(agent.responses(SimpleNamespace(cookies={}), body))
+            await entered.wait()
+            commands_at_close = list(sandbox.commands)
+            close = await agent._close_agent_session_state(state)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+            await asyncio.sleep(0)
+            return close, commands_at_close
+
+        close, commands_at_close = asyncio.run(scenario())
+        assert close.cleanup_confirmed is True and sandbox.disconnects == 1
+        assert calls == ["model"] and sandbox.commands == commands_at_close
+        again = asyncio.run(agent._close_agent_session_state(state))
+        assert again.cleanup_confirmed is True and sandbox.disconnects == 1
+        with pytest.raises(AGENT.AgentSessionConflictError, match="closing"):
+            _activate_sandbox(agent, state)
+
+    def test_a_turn_that_will_not_stop_leaves_cleanup_unconfirmed(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result("abc\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        state = _seed_sandbox_session(agent)
+        monkeypatch.setattr(AGENT, "TURN_STOP_TIMEOUT_S", 0.05)
+
+        async def scenario():
+            async def stubborn():
+                while True:
+                    try:
+                        await asyncio.sleep(1)
+                    except asyncio.CancelledError:
+                        continue
+
+            state.turn = asyncio.ensure_future(stubborn())
+            await asyncio.sleep(0)
+            close = await agent._close_agent_session_state(state)
+            return close
+
+        loop = asyncio.new_event_loop()
+        try:
+            close = loop.run_until_complete(scenario())
+        finally:
+            for task in asyncio.all_tasks(loop):
+                task.cancel()
+            loop.close()
+        assert close.cleanup_confirmed is False and sandbox.disconnects == 1
+
     def test_outside_a_session_the_agent_refuses(self):
         agent = _bare_agent()
         object.__setattr__(agent, "_agent_session_id_from_request", lambda request: None)
@@ -1925,9 +2031,14 @@ class TestSandboxSession:
 
 
 @pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
+@pytest.mark.parametrize("prior_commit", [False, True])
 @pytest.mark.parametrize("reject_commit", [False, True])
-def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit):
-    """A successful commit leaves the candidate's work committed; a rejected one is recorded and left to grade."""
+def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit, prior_commit):
+    """A successful commit leaves the candidate's work committed; a rejected one is declared a counted zero.
+
+    `prior_commit`: the candidate committed a fix itself before the required commit was rejected. A
+    committed-only verifier would pass it, so the counted zero must not depend on what HEAD holds.
+    """
     repo = LentRepo(tmp_path / "repo")
     repo.cwd.mkdir()
     initialized = repo.run("git init -q && printf base > tracked && git add tracked && git commit -qm base")
@@ -1941,10 +2052,11 @@ def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit):
     state = _seed_sandbox_session(agent)
 
     def edit():
-        """The candidate's work: a staged edit and a new file, and optionally a broken Git identity."""
+        """The candidate's work: a staged edit and a new file, maybe its own commit, maybe a broken identity."""
         (repo.cwd / "tracked").write_text("candidate change")
+        if prior_commit:
+            assert repo.run("git commit -qam fix").returncode == 0
         (repo.cwd / "new-file").write_text("untracked change")
-        assert repo.run("git add tracked").returncode == 0
         if reject_commit:
             assert repo.run("git config --local user.name ''").returncode == 0
 
@@ -1955,14 +2067,15 @@ def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit):
     object.__setattr__(agent, "_uncommit_worktree", uncommit)
     response = _activate_sandbox(agent, state, before_generate=edit)
     stats = _stats(response)
-    # count_as_zero, the default for a rejection, is verified as the rollout left the sandbox.
-    assert response.status != "failed"
     if reject_commit:
-        assert stats["failure_kind"] == "git_worktree_commit_rejected"
+        assert response.status == "failed"
+        assert response.model_extra["failure_outcome_action"] == "count_as_zero"
+        assert json.loads(response.metadata[AGENT.AGENT_OUTCOME_METADATA_KEY])["failure_kind"] == (
+            "git_worktree_commit_rejected"
+        )
         assert "worktree commit rejected" in stats["failure_reason"]
-        assert repo.run("git show HEAD:tracked").stdout == "base"
     else:
-        assert "failure_kind" not in stats
+        assert response.status != "failed" and "failure_kind" not in stats
         assert repo.run("git show HEAD:tracked").stdout == "candidate change"
         assert repo.run("git show HEAD:new-file").stdout == "untracked change"
 
@@ -1985,7 +2098,15 @@ def test_failed_required_commit_reports_a_classified_failure(monkeypatch, tmp_pa
     assert json.loads(response.metadata[AGENT.AGENT_OUTCOME_METADATA_KEY])["failure_kind"] == kind
     assert (stats["exec_errors"], stats["failure_kind"], stats["failure_outcome_action"]) == (1, kind, "fail")
     assert "worktree commit failed" in stats["failure_reason"]
-    assert response.model_extra["failure_report"]["failure_id"] is not None
+    report = response.model_extra["failure_report"]
+    selected = report["events"][report["failure_id"]]
+    # The event an Environment Server checks against the outcome: same kind, the agent's commit operation.
+    assert (selected["boundary"], selected["operation"], selected["failure_kind"]) == (
+        "agent",
+        "agent.git_worktree_commit",
+        kind,
+    )
+    assert "failure_outcome_action" not in response.model_extra
 
 
 def test_successful_required_commit_completes():
@@ -2049,9 +2170,9 @@ def _run_commit_attempt(monkeypatch, root, failure, *, policy=None):
     return response, _stats(response), log.report
 
 
-@pytest.mark.parametrize("action,failed", [("count_as_zero", False), ("fail", True)])
-def test_commit_rejection_policy_is_saved_with_failure_report(monkeypatch, tmp_path, action, failed):
-    """A configured rejection decision survives JSON persistence: count_as_zero is verified, fail is not."""
+@pytest.mark.parametrize("action", ["count_as_zero", "fail"])
+def test_commit_rejection_policy_is_saved_with_failure_report(monkeypatch, tmp_path, action):
+    """A configured rejection decision survives JSON persistence, and only count_as_zero is declared."""
     from nemo_gym.core import FailureReportRow
 
     policy = _commit_policy_config(
@@ -2062,7 +2183,8 @@ def test_commit_rejection_policy_is_saved_with_failure_report(monkeypatch, tmp_p
     response, stats, observed = _run_commit_attempt(
         monkeypatch, tmp_path, _result(return_code=128, stderr="identity rejected"), policy=policy
     )
-    assert (response.status == "failed", stats["failure_outcome_action"]) == (failed, action)
+    assert (response.status, stats["failure_outcome_action"]) == ("failed", action)
+    assert response.model_extra.get("failure_outcome_action") == (action if action == "count_as_zero" else None)
     assert stats["failure_outcome_attribution"] == "model"
     report = FailureReportRow.report(stats)
     event = report.events[report.failure_id]
@@ -2086,7 +2208,8 @@ def test_rejection_attribution_is_independent_of_action(monkeypatch, tmp_path):
         }
     ).outcome_policy
     response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, _result(return_code=1), policy=policy)
-    assert response.status != "failed"
+    assert response.model_extra["failure_outcome_action"] == "count_as_zero"
+    assert response.model_extra["failure_outcome_attribution"] == "unknown"
     assert (stats["failure_outcome_action"], stats["failure_outcome_attribution"]) == ("count_as_zero", "unknown")
 
 
@@ -2149,7 +2272,10 @@ def test_known_origin_selects_agent_policy_instead_of_verification_policy(monkey
         stage="agent",
     )
     response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, failure, policy=policy)
-    assert (response.status != "failed", stats["failure_outcome_action"]) == (True, "count_as_zero")
+    assert (response.model_extra["failure_outcome_action"], stats["failure_outcome_action"]) == (
+        "count_as_zero",
+        "count_as_zero",
+    )
     assert stats["failure_outcome_attribution"] == "evaluation"
 
 

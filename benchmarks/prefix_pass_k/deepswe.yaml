@@ -77,8 +77,9 @@ prefix_pass_k_agent_deepswe:
   _inherit_from: prefix_pass_k_agent
   responses_api_agents:
     prefix_pass_k_agent:
-      # Where the rows' prefix files are (prepare.write_rows); relative to the Gym root.
-      agent_context_root: benchmarks/prefix_pass_k/data/prefix_pass_k_deepswe_benchmark_prefixes
+      # The rows' directory: each row names its prefix file under it (prepare.write_rows). Relative to
+      # the Gym root; shared by every SWE arm, so pools built side by side keep their own files.
+      agent_context_root: benchmarks/prefix_pass_k/data
       wire: function_calling
       resources_server:
         type: resources_servers

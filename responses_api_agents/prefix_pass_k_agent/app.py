@@ -45,6 +45,7 @@ container (AutomationBench): every call, replayed or generated, goes to the
 turn.
 """
 
+import asyncio
 import json
 import math
 import re
@@ -92,7 +93,6 @@ from nemo_gym.core import (
     OutcomeDecision,
     StageOutcomePolicyConfig,
     StagePolicyConfig,
-    agent_route_failure,
     choose_stage_outcome,
     failure_report_for,
     observe_failure,
@@ -131,6 +131,9 @@ SUBMIT_SENTINEL = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 # max_tokens alone exceeds the window is a config error and must still raise --
 # vLLM words that one without "context length".
 CONTEXT_OVERFLOW = re.compile(r"context length", re.IGNORECASE)
+
+# How long a session's close waits for its cancelled turn to stop before reporting cleanup unconfirmed.
+TURN_STOP_TIMEOUT_S = 30.0
 
 # A chat model server folds a reasoning model's thinking into the reply as a
 # leading <think> block. The harness keeps only the reply -- mini stores
@@ -685,6 +688,10 @@ class PrefixPassKSession(AgentSessionState):
     # image need not sit at the row's `base_commit`, and the question is what the rollout changed.
     initial_head: Optional[str] = None
     activated: bool = False
+    # The activation's work, cancelled and joined at close so nothing runs after cleanup is confirmed.
+    turn: Optional[asyncio.Task] = None
+    closing: bool = False
+    released: bool = False
 
 
 class PrefixPassKAgent(SimpleResponsesAPIAgent):
@@ -776,14 +783,26 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
         assert isinstance(state, PrefixPassKSession)
-        # Nothing runs between activations, and the resources session is the Environment Server's to close.
+        # No new turn starts, and one still running (an episode deadline, a lost activation request) is cancelled
+        # and joined, so nothing this session started runs after it confirms cleanup.
+        state.closing = True
+        stopped = True
+        if state.turn is not None and not state.turn.done():
+            state.turn.cancel()
+            done, _ = await asyncio.wait({state.turn}, timeout=TURN_STOP_TIMEOUT_S)
+            stopped = bool(done)
+        # The resources session is the Environment Server's to close.
         if isinstance(state.tools, BorrowedSandbox):
-            # The resources server started the sandbox and stops it; this agent only releases its client.
-            await state.tools.disconnect()
-            return AgentCloseSessionResponse(agent_session_id=state.request.agent_session_id, cleanup_confirmed=True)
+            # The resources server started the sandbox and stops it; this agent only releases its client, once.
+            if not state.released:
+                await state.tools.disconnect()
+                state.released = True
+            return AgentCloseSessionResponse(
+                agent_session_id=state.request.agent_session_id, cleanup_confirmed=stopped
+            )
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
-            cleanup_confirmed=True,
+            cleanup_confirmed=stopped,
             resources_cookies=state.tools.cookies,
         )
 
@@ -1018,7 +1037,15 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         )
         observed = failure
         if failure.operation != "agent.git_worktree_commit" or failure.boundary != FailureBoundary.AGENT:
-            observed = agent_route_failure(failure, operation="agent.git_worktree_commit", stage=stage)
+            # The agent's commit operation is the selected event, under the cause's kind, so the outcome it reports
+            # names the same failure an Environment Server reads from the report; the cause stays beneath it.
+            observed = NgFailureEvent(
+                boundary=FailureBoundary.AGENT,
+                failure_kind=failure.failure_kind,
+                failure_reason=f"Agent operation agent.git_worktree_commit failed: {type(failure).__name__}",
+                operation="agent.git_worktree_commit",
+                stage=stage,
+            )
             observed.__cause__ = failure
         observe_failure(observed)
         stats.update(
@@ -1188,10 +1215,19 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
 
         state = self._require_agent_session(agent_session_id)
         assert isinstance(state, PrefixPassKSession)
+        if state.closing:
+            raise AgentSessionConflictError("prefix_pass_k_agent session is closing")
         if state.activated:
             # One turn per episode: a second would replay the prefix onto a world that already holds it.
             raise AgentSessionConflictError("prefix_pass_k_agent runs one activation per agent session")
         state.activated = True
+        state.turn = asyncio.ensure_future(self._activate(request, body, state))
+        return await state.turn
+
+    async def _activate(
+        self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming, state: PrefixPassKSession
+    ) -> NeMoGymResponse:
+        """The session's one turn: replay, hand over, and on a lent sandbox take the grading-side git steps."""
         response, stats = await self._run_turn(request, body, state.tools, state.spec, state.max_forwards)
         if stats.get("exec_errors"):
             # A tool call the server never answered may have changed the world: the state /verify would score
@@ -1202,23 +1238,24 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             # The Environment Server verifies after this session closes, so the grading-side git steps run now,
             # while the sandbox is still lent.
             decision = await self._prepare_worktree(state.tools, state.initial_head, stats)
-        metadata = {**(response.metadata or {}), "prefix_pass_k": json.dumps(stats)}
-        if decision is not None and decision.action != OutcomeAction.COUNT_AS_ZERO:
-            # The commit failed and `outcome_policy` leaves the attempt ungraded: report the classified failure,
-            # and the Environment Server's agent outcome policy retries the episode (a provider failure) or fails
-            # it. An agent turn cannot set the reward, so count_as_zero is verified as the rollout left the
-            # sandbox instead: the committed-only grader the commit serves reads none of the uncommitted work.
-            return response.model_copy(
-                update={
-                    "status": "failed",
-                    "metadata": metadata
-                    | {AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=stats["failure_kind"]).model_dump_json()},
-                    "failure_report": FailureReportRow.report(stats).model_dump(mode="json"),
-                }
-            )
         # The rollout keeps the agent's account of the turn (forwards, replay fidelity, raw candidate turns) in
         # the response it verifies, as one JSON string: response metadata values are strings.
-        return response.model_copy(update={"metadata": metadata})
+        metadata = {**(response.metadata or {}), "prefix_pass_k": json.dumps(stats)}
+        if decision is None:
+            return response.model_copy(update={"metadata": metadata})
+        # A failed required commit: the turn fails with its classified cause and failure report. With
+        # count_as_zero the turn also declares that decision (`outcome_policy` is this agent's), and the
+        # Environment Server records the counted zero without verifying, as no verifier may score the work a
+        # rejected commit left behind. Otherwise its agent outcome policy retries the episode or fails it.
+        update = {
+            "status": "failed",
+            "metadata": metadata
+            | {AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=stats["failure_kind"]).model_dump_json()},
+            "failure_report": FailureReportRow.report(stats).model_dump(mode="json"),
+        }
+        if decision.action == OutcomeAction.COUNT_AS_ZERO:
+            update |= {"failure_outcome_action": decision.action, "failure_outcome_attribution": decision.attribution}
+        return response.model_copy(update=update)
 
     async def _run_turn(
         self,

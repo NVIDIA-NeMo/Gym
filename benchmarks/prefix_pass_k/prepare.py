@@ -269,7 +269,11 @@ PREFIX_BODY_KEYS = ("prefix", "target", "suffix")
 
 
 def prefix_dir_for(output_fpath: Path) -> Path:
-    """Where the rows written to `output_fpath` keep their prefix files: the arm's `agent_context_root`."""
+    """Where the rows written to `output_fpath` keep their prefix files, one directory per output.
+
+    The rows name each file relative to their own directory, which is the arms' `agent_context_root`, so
+    several pools (DeepSWE's broad120 and deepswe_v2) can share one data directory without colliding.
+    """
     return output_fpath.with_name(f"{output_fpath.stem}_prefixes")
 
 
@@ -294,7 +298,7 @@ def write_rows(rows: list[dict[str, Any]], skipped: Counter, output_fpath: Path)
     with output_fpath.open("w") as handle:
         for index, row in enumerate(rows):
             file_name = f"row-{index:04d}.json"
-            row, spec = split_prefix(row, file_name)
+            row, spec = split_prefix(row, f"{prefix_dir.name}/{file_name}")
             (prefix_dir / file_name).write_text(json.dumps(spec))
             handle.write(json.dumps(row) + "\n")
 
