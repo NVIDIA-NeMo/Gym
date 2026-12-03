@@ -485,8 +485,17 @@ def _extraction_result(task: MagicMock, result: SandboxExecResult) -> None:
 
 
 def _start_through_the_real_create_sandbox(server, monkeypatch: pytest.MonkeyPatch, box: MagicMock) -> None:
-    """Run the real ``_create_sandbox`` (the fixture stubs it) against a provider-level fake ``box``."""
+    """Run the real ``_create_sandbox`` (the fixture stubs it) against a provider-level fake ``box``.
+
+    ``box`` stands in for the task sandbox too, which the real path registers through ``new_task_sandbox``.
+    """
     server._create_sandbox = type(server)._create_sandbox.__get__(server)
+
+    def task_sandbox(session_id: str, spec: object) -> MagicMock:
+        server._session_id_to_sandbox[session_id] = box
+        return box
+
+    object.__setattr__(server, "new_task_sandbox", task_sandbox)
     server._make_test_spec.return_value = SimpleNamespace(
         repo="repo", base_commit="base", instance_id="task", instance_image_key="image:key"
     )
@@ -640,9 +649,10 @@ def test_task_data_matches_the_instance_request():
 
     wire = mod.SWEBenchInstanceRequest.model_fields
     assert set(TaskData.model_fields) == set(wire)
-    # image_assets is the one optional field: only SWE-bench Multimodal rows carry it.
-    assert {n for n, f in TaskData.model_fields.items() if f.is_required()} == set(wire) - {"image_assets"}
-    assert not TaskData.model_fields["image_assets"].is_required()
+    # The optional fields: image_assets, which only SWE-bench Multimodal rows carry, and a row's own evaluation.
+    optional = {"image_assets", "image", "eval_script", "log_parser", "eval_type"}
+    assert {n for n, f in TaskData.model_fields.items() if f.is_required()} == set(wire) - optional
+    assert not any(TaskData.model_fields[name].is_required() for name in optional)
     assert {n: f.annotation for n, f in TaskData.model_fields.items()} == {n: f.annotation for n, f in wire.items()}
 
 
