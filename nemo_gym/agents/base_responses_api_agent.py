@@ -1825,8 +1825,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         the OOM kill that took its whole sandbox while the harness ran (``SandboxSession.execution_oom``).
 
         The harness's events and usage were lost with the sandbox, so the reply is ``failed`` with no output and no
-        usage. It names the request's model and tools, and ``report_sandbox_oom`` adds the outcome. The session's
-        record keeps the reply: a retried request gets the same one, and the close reports its observation.
+        usage. It names the request's tools and the request's model, which is empty when the request names none, and
+        ``report_sandbox_oom`` adds the outcome. The session's record keeps the reply: a retried request gets the
+        same one, and the close reports its observation.
         """
         if not self.config.report_agent_sandbox_oom:
             return None

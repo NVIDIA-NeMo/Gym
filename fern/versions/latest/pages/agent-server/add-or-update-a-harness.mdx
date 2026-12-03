@@ -897,8 +897,8 @@ setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it wit
 `false`.
 
 - The response is `failed` with no output and no usage, because the harness's events were lost
-  with the sandbox. Its `model`, `tools`, `tool_choice` and `parallel_tool_calls` are the
-  request's.
+  with the sandbox. Its `tools`, `tool_choice` and `parallel_tool_calls` are the request's. So is
+  its `model`, which is empty when the request names none.
 - `metadata.ng_agent_outcome` holds the failure kind `provider_oom_killed`, so the Environment
   Server's `agent_outcome_policy` decides the episode. The default of that policy verifies it.
 - `metadata.ng_agent_sandbox_observation` holds the sandbox's observation: the role `agent`, the
