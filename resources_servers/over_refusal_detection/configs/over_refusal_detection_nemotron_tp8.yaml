@@ -162,8 +162,8 @@ over_refusal_detection_environment_server:
       agent_server:
         type: responses_api_agents
         name: over_refusal_detection_simple_agent
-      resources_tool_transports:
-      - direct_http
+      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      resources_tool_transports: []
 
 xstest_eval_environment_server:
   environment_servers:
@@ -175,5 +175,5 @@ xstest_eval_environment_server:
       agent_server:
         type: responses_api_agents
         name: xstest_eval_agent
-      resources_tool_transports:
-      - direct_http
+      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      resources_tool_transports: []
