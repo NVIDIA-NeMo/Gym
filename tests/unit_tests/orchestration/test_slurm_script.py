@@ -2206,6 +2206,18 @@ def test_driver_bench_dir_uses_bound_path_instead_of_host_pwd(tmp_path, command)
     assert "NEMO_GYM_BENCH_DIR=${PWD}" not in script
 
 
+@pytest.mark.parametrize("command", [None, "harness"])
+def test_driver_env_runtime_pwd_names_the_mounted_job_dir(tmp_path, command):
+    # A benchmark that writes to `runtime:PWD` (GDPVal's PERSIST_DELIVERABLES_DIR) must write under the path the driver
+    # container mounts. The host `$PWD` can be the resolved path of a symlinked job dir, which is not mounted, so the
+    # files would land in the container's discarded overlay.
+    script = _render_command(tmp_path, command, env={"PERSIST_DELIVERABLES_DIR": "runtime:PWD"})
+    bench_dir = tmp_path / "jobs" / "x" / "osworld"
+    assert f"PERSIST_DELIVERABLES_DIR={bench_dir}" in script
+    assert "PERSIST_DELIVERABLES_DIR=${PWD}" not in script
+    assert f"{bench_dir}:{bench_dir}" in script
+
+
 def test_a_command_still_runs_prepare_first(tmp_path):
     config = SubmitConfig.model_validate(
         {

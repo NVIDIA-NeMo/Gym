@@ -1286,7 +1286,12 @@ def build_sbatch_script(
     output_path = f"+output_jsonl_fpath={remote_bench_dir}/{ARTIFACTS_DIRNAME}/{ROLLOUTS_FILENAME}"
     policy_type = config.driver.policy_model_type
     extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if config.driver.policy_model and policy_type else []
-    driver_env = dict(config.driver.env)
+    # The host `$PWD` can be the resolved path of a symlinked job dir, which the driver container does not mount, so a
+    # `runtime:PWD` value names the mounted job directory instead.
+    driver_env = {
+        key: str(remote_bench_dir) if value == f"{RUNTIME_ENV_PREFIX}PWD" else value
+        for key, value in config.driver.env.items()
+    }
     if instrumented:
         driver_env = {
             **driver_telemetry_env(
