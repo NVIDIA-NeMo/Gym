@@ -1880,6 +1880,17 @@ class SharedRolloutCollectionConfig(
         ),
     )
 
+    judge_access_denied_stop_after: int = Field(
+        default=3,
+        ge=0,
+        description=(
+            "Stop the run when this many results in a row ended with a judge reply of HTTP 401 or 403. The grading "
+            "provider then refuses every call (a refused key, a model the key cannot use, or a blocked provider "
+            "account), so the run stops with provider_credentials_rejected. One such reply stays a per-call judge "
+            "failure. 0 turns the stop off."
+        ),
+    )
+
     route_failures_to_sidecar: bool = Field(
         default=False,
         description=(
@@ -2025,6 +2036,30 @@ def _credentials_rejected_stop(failures: Sequence[Mapping[str, Any]]) -> Incompl
         f"EVAL STOPPED: the provider refused the credentials ({PROVIDER_CREDENTIALS_REJECTED}) on {rejected} "
         "rollout(s); another attempt cannot succeed until they are fixed. Fix the credentials, then continue "
         "with gym eval resubmit --recover.",
+        retryable=False,
+        failure_kind=PROVIDER_CREDENTIALS_REJECTED,
+    )
+
+
+def _judge_access_denied_status(row: Mapping[str, Any]) -> int | None:
+    """The HTTP 401 or 403 a grading provider answered to this result's judge call; None for any other outcome."""
+    if row.get(NG_FAILURE_CLASS_KEY) != JUDGE_FAILED:
+        return None
+    report = FailureReportRow.report(row)
+    event = report.events.get(report.failure_id) if report.failure_id is not None else None
+    if event is None or event.boundary != FailureBoundary.RESOURCES_SERVER or event.failure_kind != JUDGE_FAILED:
+        return None
+    return event.http_status if event.http_status in (401, 403) else None
+
+
+def _judge_access_denied_stop(statuses: Sequence[int]) -> IncompleteEvaluationError:
+    """The end of a run whose grading provider denied access to every judge call in a row."""
+    named = "/".join(str(status) for status in sorted(set(statuses)))
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: the grading provider denied access (HTTP {named}) to the last {len(statuses)} judge calls in "
+        f"a row ({PROVIDER_CREDENTIALS_REJECTED}); every later grading is refused too. Fix the key or the judge "
+        "route, or wait for the provider to restore access, then continue with gym eval resubmit --recover, which "
+        "grades the saved answers again and runs the tasks not yet started.",
         retryable=False,
         failure_kind=PROVIDER_CREDENTIALS_REJECTED,
     )
@@ -5043,7 +5078,8 @@ executions → not run again (left to recovery)
             elif hasattr(dispatches, "close"):
                 output_files.callback(dispatches.close)
             pending_results = iter(dispatches)
-            quota_stop = None
+            provider_stop = None
+            denied_in_a_row: list[int] = []
             while (future := next(pending_results, None)) is not None:
                 completed = await future
                 row, result, rollout_latency_ms = completed.row, completed.result, completed.rollout_latency_ms
@@ -5167,7 +5203,7 @@ executions → not run again (left to recovery)
                         f"of {len(input_rows)} dispatched rollouts have no result; saved evidence governs resume admission.",
                         flush=True,
                     )
-                    if quota_stop is None:
+                    if provider_stop is None:
                         raise completed.run_error
                     continue
                 if not sources_dropped:
@@ -5250,14 +5286,20 @@ executions → not run again (left to recovery)
                 server_violations[dispatch_name] += failure_class == ENVIRONMENT_PROTOCOL_VIOLATION
                 stop_after = min(config.environment_protocol_violation_stop_after, server_requests[dispatch_name])
                 if (
-                    quota_stop is None
+                    provider_stop is None
                     and stop_after
                     and server_answers[dispatch_name] >= stop_after
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
-                if quota_stop is None and _status_failure_kind(result) == PROVIDER_QUOTA_EXHAUSTED:
-                    quota_stop = _quota_exhausted_stop([result])
+                denied_status = _judge_access_denied_status(result)
+                denied_in_a_row = [*denied_in_a_row, denied_status] if denied_status else []
+                denied_stop_after = config.judge_access_denied_stop_after
+                if provider_stop is None and (
+                    _status_failure_kind(result) == PROVIDER_QUOTA_EXHAUSTED
+                    or (denied_stop_after and len(denied_in_a_row) >= denied_stop_after)
+                ):
+                    provider_stop = _quota_exhausted_stop([result]) or _judge_access_denied_stop(denied_in_a_row)
                     # Stop admission and persist settled siblings through the same bookkeeping as every other row.
                     drained = await dispatches.aclose_and_drain() if hasattr(dispatches, "aclose_and_drain") else ()
                     pending_results = (task for task in drained if not task.cancelled())
@@ -5351,8 +5393,14 @@ executions → not run again (left to recovery)
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
 
-            if quota_stop is not None:
-                raise _quota_exhausted_stop(store.failures()) or quota_stop
+            if provider_stop is not None:
+                # A quota stop is counted over every saved failure; an access stop names the calls in a row.
+                quota_stop = (
+                    _quota_exhausted_stop(store.failures())
+                    if provider_stop.failure_kind == PROVIDER_QUOTA_EXHAUSTED
+                    else None
+                )
+                raise quota_stop or provider_stop
 
             # Completion files are written before the run-wide aggregate, which they must not race.
             if agent_complete_tasks:

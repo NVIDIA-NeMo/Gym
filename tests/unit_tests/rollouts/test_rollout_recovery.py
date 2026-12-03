@@ -2480,6 +2480,75 @@ async def test_a_grading_provider_stop_ends_the_run_without_a_retry(
         assert "resets at 2026-11-07 21:33 UTC" in str(raised.value)
 
 
+def _judge_failed_row(status: int) -> dict:
+    """The row judge_failsafe returns when the judge's own reply was HTTP ``status``."""
+    from nemo_gym.core.failure_transport import FailureReportRow
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.verification.judge import judge_call_failed
+
+    failure = judge_call_failed(
+        f"ClientResponseError: {status}; reply: Your resource has been temporarily blocked",
+        operation="judge.request",
+        operation_id="op",
+        attempt_id="op-1",
+        http_status=status,
+    )
+    return {
+        "_ng_failure_class": "judge_failed",
+        "failure_kind": "judge_failed",
+        "mask_sample": True,
+        "reward": 0,
+        "response": {},
+        **FailureReportRow.fields(failure_report_for(failure)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("replies", "stop_after", "dispatched", "stopped"),
+    [
+        pytest.param("ddddddd", 3, 3, True, id="three-in-a-row"),
+        pytest.param("ddodddd", 3, 6, True, id="a-graded-row-resets-the-count"),
+        pytest.param("dfddddd", 3, 5, True, id="another-judge-failure-resets-the-count"),
+        pytest.param("doooooo", 3, 7, False, id="one-denied-call-stays-a-per-call-failure"),
+        pytest.param("ddddddd", 0, 7, False, id="off"),
+    ],
+)
+async def test_a_judge_that_denies_every_call_stops_the_run(
+    runner_config, monkeypatch, replies, stop_after, dispatched, stopped
+):
+    """A judge answered with 401 or 403 call after call refuses every later grading too, so the collector stops."""
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    source = Path(runner_config.input_jsonl_fpath)
+    source.write_text("".join(json.dumps(failing_row(task) | {"task": task}) + "\n" for task in range(len(replies))))
+    runner_config.judge_access_denied_stop_after = stop_after
+    calls = []
+
+    async def post(**kwargs):
+        calls.append(kwargs["json"])
+        reply = replies[len(calls) - 1]
+        if reply == "o":
+            return FakeResponse(200, {"reward": 1.0, "response": {}})
+        return FakeResponse(200, _judge_failed_row(403 if reply == "d" else 500))
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    try:
+        await RolloutCollectionHelper().run_from_config(runner_config)
+        error = None
+    except IncompleteEvaluationError as raised:
+        error = raised
+
+    assert len(calls) == dispatched
+    if stopped:
+        assert error is not None and error.failure_kind == "provider_credentials_rejected" and error.exit_code == 76
+        assert "denied access (HTTP 403) to the last 3 judge calls in a row" in str(error)
+    else:
+        assert error is None or "denied access" not in str(error)
+    # Each denied call stays a per-call judge failure, which a recovery grades again from its saved answer.
+    saved = list(read_records(collection.failures_path_for(Path(runner_config.output_jsonl_fpath))))
+    assert {row["failure_kind"] for row in saved} <= {"judge_failed"}
+
+
 @pytest.mark.parametrize("old_terminal_stamp", [False, True])
 async def test_a_quota_stop_ends_the_run_at_the_first_exhausted_rollout(
     runner_config, monkeypatch, old_terminal_stamp
