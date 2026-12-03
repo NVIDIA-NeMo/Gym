@@ -398,6 +398,31 @@ response. Claude Code 2.1.312 wrote that event after four replies with the stop 
 reply and three that answered its request to resume. The activation is returned `incomplete` with
 `incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
 
+A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
+Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+request with the status 400 and a message that names the maximum context length or the maximum model length, such as
+`This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
+text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that
+names the window can also state the request's output budget, which is the number of output tokens that the request
+asked for. An example is `40000 in the completion` for a window of 32768 tokens. No prompt fits a request whose output
+budget exceeds the whole window, so the engine refused a parameter. When the agent reads such a budget and window from
+the message, the turn stays `failed` with `model_request_error`. So does a turn whose request the engine refused with
+the status 400 for another reason, such as an unsupported parameter value.
+
+When Claude Code calls Gym's vLLM model server, that server decides whether a refusal that names the window reaches
+it. The model server can first send the refused call to the engine once more with a lower output budget. With its
+defaults it does that only for an output budget above the whole window (`refit_output_budget_to_window`), not for one
+that fits the window (`refit_output_budget_to_prompt`). For an output budget above the whole window it sends no second
+call when `refit_output_budget_to_window` is `false`, and in a few other cases, such as a prompt that leaves no output
+token. After a second call, Claude Code gets the engine's reply to it, or the model server answers the second refusal
+as the next sentences describe. It passes a refusal on to Claude Code when `propagate_context_overflow_errors` is
+`true`, and with either value for a call under token capture with `token_id_capture.parent_resolution: source_history`.
+Otherwise it answers the request with an empty reply that has the stop reason `max_tokens`. The turn then ends at the
+per-call output cap, as the paragraph about that cap describes. A refusal from an endpoint behind `anthropic_base_url`
+reaches Claude Code as that endpoint sends it.
+
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
 agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
