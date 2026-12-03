@@ -829,7 +829,7 @@ class TestConfigs:
 
 class TestReasoningEffort:
     """D4 on the sandboxed path: Gym's ++responses_create_params.reasoning.effort decorates only Gym's run
-    request, and OpenCode and Pi build their own model calls inside the sandbox."""
+    request, and every session harness builds its own model calls inside the sandbox."""
 
     @pytest.mark.parametrize(
         ("config_file", "agent_name"),
@@ -841,15 +841,21 @@ class TestReasoningEffort:
             ("pi.yaml", "hle_diamond_pi_agent"),
             ("pi_search.yaml", "hle_diamond_pi_agent"),
             ("pi_hle_tools.yaml", PI_REFERENCE_AGENT),
+            ("hermes_hle_tools.yaml", HERMES_REFERENCE_AGENT),
+            ("codex_hle_tools.yaml", CODEX_REFERENCE_AGENT),
+            ("openclaw_hle_tools.yaml", OPENCLAW_REFERENCE_AGENT),
         ],
     )
     def test_session_presets_leave_the_effort_to_the_model_server(self, config_file, agent_name):
-        """Neither session agent can put an effort on its harness's calls (OpenCode's session config takes no
-        model options; Pi's generated provider declares no reasoning_effort support, so --thinking never leaves
-        the sandbox), so the README documents the model server's extra_body instead."""
+        """No preset puts an effort on its harness's calls, so the README documents the model server's extra_body
+        instead. OpenCode's session config takes no model options; Pi's generated provider declares no
+        reasoning_effort support, so --thinking never leaves the sandbox; hermes_agent has no effort setting;
+        codex_agent refuses reasoning_effort in a sandbox session unless the model server is declared to forward
+        it; and OpenClaw's thinking stays at its default, off. A null value sets nothing (codex_agent.yaml
+        carries reasoning_effort: null)."""
         agent = get_first_server_config_dict(_resolve(config_file), agent_name)
 
-        assert not {"reasoning_effort", "thinking", "provider_compat"} & set(agent)
+        assert not [key for key in ("reasoning_effort", "thinking", "provider_compat") if agent.get(key) is not None]
         readme = README.read_text(encoding="utf-8")
         for model_type in ("vllm_model", "litellm_model"):
             assert f"++policy_model.responses_api_models.{model_type}.extra_body.reasoning_effort=high" in readme
@@ -886,12 +892,16 @@ SESSION_PRESETS = [
     ("pi_search.yaml", "hle_diamond_pi_agent", "pi_agent"),
     ("pi_hle_tools.yaml", PI_REFERENCE_AGENT, "pi_agent"),
     ("opencode2_hle_tools.yaml", REFERENCE_AGENT, "opencode_agent"),
+    ("hermes_hle_tools.yaml", HERMES_REFERENCE_AGENT, "hermes_agent"),
+    ("codex_hle_tools.yaml", CODEX_REFERENCE_AGENT, "codex_agent"),
+    ("openclaw_hle_tools.yaml", OPENCLAW_REFERENCE_AGENT, "openclaw_agent"),
 ]
 
 
 class TestAgentSessions:
-    """The text presets run opencode_agent / pi_agent in agent sessions through single_agent_turn_legacy, each
-    session in a sandbox the agent creates under the egress policy of the sandboxed presets they replace."""
+    """The text presets run a session harness (opencode_agent, pi_agent, hermes_agent, codex_agent or
+    openclaw_agent) in agent sessions through single_agent_turn_legacy, each session in a sandbox the agent
+    creates under the egress policy of the sandboxed presets they replace."""
 
     @pytest.mark.parametrize(("config_file", "agent_name", "harness"), SESSION_PRESETS)
     def test_session_presets_route_episodes_through_the_environment_server(self, config_file, agent_name, harness):
@@ -909,20 +919,36 @@ class TestAgentSessions:
 
         agent = get_first_server_config_dict(resolved, agent_name)
         assert agent["resources_server"]["name"] == JUDGE_SERVER
-        # The sandbox TTL starts at the seed and the run budget after it, so the TTL leaves room for the ready wait;
-        # a sandbox lost before the deadline would make the row an execution error instead of a graded run.
-        assert agent["sandbox_config"]["ttl_s"] >= agent["timeout"] + agent["sandbox_config"]["ready_timeout_s"]
 
     @pytest.mark.parametrize(("config_file", "agent_name", "harness"), SESSION_PRESETS)
-    def test_session_agents_validate_against_their_harness_config(self, config_file, agent_name, harness, monkeypatch):
+    def test_session_agents_validate_and_their_sandboxes_outlive_the_session(
+        self, config_file, agent_name, harness, monkeypatch
+    ):
+        from responses_api_agents.codex_agent.app import CodexAgentConfig
+        from responses_api_agents.hermes_agent.app import HermesAgentConfig
+        from responses_api_agents.openclaw_agent.app import OpenClawAgentConfig
         from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig
         from responses_api_agents.pi_agent.app import PiAgentConfig
 
         monkeypatch.setenv("OPENCODE_SANDBOX_IMAGE", "gym-opencode-science:local")
         monkeypatch.setenv("PI_SANDBOX_IMAGE", "gym-pi-science:local")
         agent = OmegaConf.to_container(get_first_server_config_dict(_resolve(config_file), agent_name), resolve=True)
-        config_class = {"opencode_agent": OpenCodeAgentConfig, "pi_agent": PiAgentConfig}[harness]
-        config_class.model_validate(agent | {"name": agent_name})
+        config_class = {
+            "opencode_agent": OpenCodeAgentConfig,
+            "pi_agent": PiAgentConfig,
+            "hermes_agent": HermesAgentConfig,
+            "codex_agent": CodexAgentConfig,
+            "openclaw_agent": OpenClawAgentConfig,
+        }[harness]
+        config = config_class.model_validate(agent | {"name": agent_name})
+
+        # The sandbox TTL starts when the seed creates the sandbox, so the ready wait, the setup in the started
+        # sandbox (each harness's sandbox_install_timeout_seconds, read with its default) and the run budget all
+        # count against it; a sandbox lost before the deadline would make the row an execution error instead of a
+        # graded run. Every preset sets ttl_s: the TTL hermes_agent derives leaves 600 s for the ready wait.
+        run_budget = config.sandbox_runner_timeout_seconds if harness == "hermes_agent" else config.timeout
+        sandbox = config.sandbox_config
+        assert sandbox["ttl_s"] >= sandbox["ready_timeout_s"] + config.sandbox_install_timeout_seconds + run_budget
 
     @pytest.mark.parametrize(
         ("config_file", "agent_name", "hle_agent_name"),
@@ -1376,7 +1402,8 @@ class TestOpenCode2HleToolsPreset:
 
 class TestHermesHleToolsPreset:
     """hermes_hle_tools.yaml: opencode_hle_tools' tool server, egress policy, judge settings and note on Hermes,
-    in the harness-free target of the reference image."""
+    in the harness-free target of the reference image. TestAgentSessions checks the session wiring, the config
+    class and the sandbox lifetime; TestReasoningEffort that the preset sets no effort."""
 
     PRESET = "hermes_hle_tools.yaml"
 
@@ -1387,24 +1414,16 @@ class TestHermesHleToolsPreset:
         return resolved, get_first_server_config_dict(resolved, HERMES_REFERENCE_AGENT)
 
     def test_agent_is_a_hermes_session_bound_to_the_judge_with_the_upstream_tools_only(self, monkeypatch):
-        from responses_api_agents.hermes_agent.app import HermesAgentConfig
-
         resolved, agent = self._agent(monkeypatch)
 
-        assert list(resolved[HERMES_REFERENCE_AGENT]["responses_api_agents"]) == ["hermes_agent"]
-        HermesAgentConfig.model_validate(
-            OmegaConf.to_container(agent, resolve=True) | {"name": HERMES_REFERENCE_AGENT}
-        )
-        assert agent["resources_server"]["name"] == JUDGE_SERVER
         assert [dataset["name"] for dataset in agent["datasets"]] == ["hle_diamond_text"]
         assert (agent["network_access"], agent["sandbox_provider"]) == ("model_and_tools", "sandbox")
         assert [(t["type"], t["name"]) for t in agent["tool_servers"]] == [("resources_servers", "web_tools")]
         # Hermes's own web, browser, code-execution and delegation toolsets stay off: web_tools is the only
         # route to the web (a granted MCP server is added to this list by the agent).
         assert list(agent["enabled_toolsets"]) == ["terminal", "file"]
-        # Gym sends no temperature of its own, as on the other presets, and no effort key on the agent.
+        # Gym sends no temperature of its own, as on the other presets.
         assert agent["temperature"] is None
-        assert not {"reasoning_effort", "thinking", "provider_compat"} & set(agent)
         # The run budget and window of the OpenCode preset.
         opencode = get_first_server_config_dict(_resolve("opencode_hle_tools.yaml"), REFERENCE_AGENT)
         assert agent["sandbox_runner_timeout_seconds"] == opencode["timeout"]
@@ -1416,13 +1435,6 @@ class TestHermesHleToolsPreset:
             get_first_server_config_dict(_resolve(self.PRESET), HERMES_REFERENCE_AGENT)["sandbox_config"]["image"]
             == "registry/reference@sha256:abc"
         )
-        # Routed through the Environment Server, with no simple agent and no unbound hermes_agent left to start.
-        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
-        assert list(env_server) == ["single_agent_turn_legacy"]
-        assert env_server["single_agent_turn_legacy"]["agent_server"]["name"] == HERMES_REFERENCE_AGENT
-        assert "direct_http" not in env_server["single_agent_turn_legacy"].get("resources_tool_transports", [])
-        for absent in ("hle_diamond_equivalence_llm_judge_simple_agent", "hermes_agent"):
-            assert absent not in resolved or resolved[absent] is None
 
     def test_tool_server_judge_and_hosts_are_opencode_hle_tools_and_the_note_differs_only_in_tool_names(
         self, monkeypatch
@@ -1473,7 +1485,8 @@ class TestHermesHleToolsPreset:
 class TestCodexAndOpenClawHleToolsPresets:
     """codex_hle_tools.yaml and openclaw_hle_tools.yaml: opencode_hle_tools' tool server, egress policy, judge
     settings and note on Codex (in the codex target of the reference image) and on OpenClaw (in the
-    harness-free target, with the runtime uploaded from the Gym host)."""
+    harness-free target, with the runtime uploaded from the Gym host). TestAgentSessions checks the session
+    wiring, the config class and the sandbox lifetime; TestReasoningEffort that the presets set no effort."""
 
     CASES = [
         # preset, agent, harness, image env var, default image, tool names as the harness shows them
@@ -1495,16 +1508,6 @@ class TestCodexAndOpenClawHleToolsPresets:
         ),
     ]
 
-    @staticmethod
-    def _config_type(harness):
-        if harness == "codex_agent":
-            from responses_api_agents.codex_agent.app import CodexAgentConfig
-
-            return CodexAgentConfig
-        from responses_api_agents.openclaw_agent.app import OpenClawAgentConfig
-
-        return OpenClawAgentConfig
-
     @pytest.mark.parametrize(("preset", "agent_name", "harness", "image_env", "image", "tool_names"), CASES)
     def test_agent_is_bound_to_the_judge_with_opencode_hle_tools_settings(
         self, preset, agent_name, harness, image_env, image, tool_names, monkeypatch
@@ -1514,9 +1517,6 @@ class TestCodexAndOpenClawHleToolsPresets:
         agent = get_first_server_config_dict(resolved, agent_name)
         theirs = get_first_server_config_dict(opencode, REFERENCE_AGENT)
 
-        assert list(resolved[agent_name]["responses_api_agents"]) == [harness]
-        self._config_type(harness).model_validate(OmegaConf.to_container(agent, resolve=True) | {"name": agent_name})
-        assert agent["resources_server"]["name"] == JUDGE_SERVER
         assert [dataset["name"] for dataset in agent["datasets"]] == ["hle_diamond_text"]
         assert (agent["network_access"], agent["sandbox_provider"]) == ("model_and_tools", "sandbox")
         assert [(t["type"], t["name"]) for t in agent["tool_servers"]] == [("resources_servers", "web_tools")]
@@ -1538,13 +1538,9 @@ class TestCodexAndOpenClawHleToolsPresets:
             get_first_server_config_dict(_resolve(preset), agent_name)["sandbox_config"]["image"]
             == "registry/reference@sha256:abc"
         )
-        # Routed through the Environment Server on loopback, with no simple agent and no unbound agent left.
+        # The Environment Server stays on loopback.
         env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
-        assert list(env_server) == ["single_agent_turn_legacy"]
-        assert env_server["single_agent_turn_legacy"]["agent_server"]["name"] == agent_name
         assert env_server["single_agent_turn_legacy"]["host"] == "127.0.0.1"
-        for absent in ("hle_diamond_equivalence_llm_judge_simple_agent", harness):
-            assert absent not in resolved or resolved[absent] is None
 
     def test_codex_runs_the_pinned_release_from_the_image(self, monkeypatch):
         monkeypatch.delenv("CODEX_REFERENCE_SANDBOX_IMAGE", raising=False)
@@ -1571,8 +1567,9 @@ class TestCodexAndOpenClawHleToolsPresets:
         assert agent["sandbox_runtime_upload"] is True and agent["sandbox_runtime_dir"] is None
         # A model call may run as long as the whole budget.
         assert agent["model_timeout_seconds"] == agent["timeout"]
-        # With mcp_tool_timeout_seconds set, the adapter writes a `timeout` key OpenClaw 2026.11.5 rejects and
-        # every granted tool server fails to start (seen 2026-11-28), so the preset must leave it unset.
+        # A workaround, to delete once openclaw_agent is fixed: the adapter writes mcp_tool_timeout_seconds as a
+        # `timeout` key, which OpenClaw 2026.11.5 rejects (its key is requestTimeoutMs), so every granted tool
+        # server fails to start. With the fix, the preset sets 300 as the other presets do and this line goes.
         assert agent.get("mcp_tool_timeout_seconds") is None
 
     @pytest.mark.parametrize(("preset", "agent_name", "harness", "image_env", "image", "tool_names"), CASES)

@@ -61,11 +61,13 @@ hle_diamond_hermes_reference_agent:
       max_turns: 100000
       # The run budget of the OpenCode and Pi presets (their offline_science profiles).
       sandbox_runner_timeout_seconds: 14400
-      # Covers a cold image pull and the upload of Hermes's runtime.
+      # Bounds the installation of Hermes's runtime in the started sandbox: the build on the Gym host, the upload
+      # and the unpacking. The image pull is not part of it (sandbox_config.ready_timeout_s bounds that).
       sandbox_install_timeout_seconds: 1800
       terminal_timeout: 120
       # The served window of the OpenCode and Pi presets. Unset, Hermes probes the endpoint, which the Gym model
-      # server does not answer, and assumes 128,000 tokens.
+      # server does not answer, and falls back to its built-in window for a model name it recognizes, else
+      # 256,000 tokens.
       context_length: 262144
       # opencode_hle_tools.yaml's note with the tool names as Hermes shows them (mcp__<grant>__<tool>).
       system_prompt: |
@@ -74,6 +76,11 @@ hle_diamond_hermes_reference_agent:
       sandbox_config:
         # The harness-free target of the reference image.
         image: ${oc.env:HERMES_REFERENCE_SANDBOX_IMAGE,gym-hle-reference-bare:local}
+        # The TTL starts when the seed creates the sandbox, so it covers the ready wait (ready_timeout_s, 1,200 s,
+        # which bounds the image pull), the runtime installation (sandbox_install_timeout_seconds) and the run
+        # budget: 1,200 + 1,800 + 14,400. Set here because the TTL hermes_agent derives (installation + run
+        # budget + 600 s) leaves only 600 s for the ready wait.
+        ttl_s: 17400
         workdir: /workspace
         entrypoint:
         - sleep

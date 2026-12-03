@@ -50,13 +50,12 @@ hle_diamond_codex_reference_agent:
       tool_servers:
       - type: resources_servers
         name: web_tools
-      # The release codex_agent tests, at the path the image's codex target installs it.
+      # The release codex_agent pins and tests (upstream ran Codex CLI 0.155.1), at the path the image's codex
+      # target installs it.
       codex_version: 0.144.4
       sandbox_runtime_dir: /opt/codex-runtime
       # The run budget of the OpenCode and Pi presets.
       timeout: 14400
-      # Covers a cold image pull.
-      sandbox_install_timeout_seconds: 1800
       mcp_tool_timeout_seconds: 300  # as on opencode_hle_tools.yaml
       # The served window of the Pi and Hermes presets.
       model_context_window: 262144
@@ -67,7 +66,9 @@ hle_diamond_codex_reference_agent:
       sandbox_config:
         # The Codex target of the reference image.
         image: ${oc.env:CODEX_REFERENCE_SANDBOX_IMAGE,gym-codex-hle-reference:local}
-        # The TTL starts at the seed and the run budget after it (up to the 1,200 s ready wait).
+        # The TTL starts when the seed creates the sandbox, so it covers the ready wait (ready_timeout_s, 1,200 s,
+        # which bounds the image pull), setup in the started sandbox (sandbox_install_timeout_seconds, 600 s by
+        # default: the runtime is in the image) and the run budget: 1,200 + 600 + 14,400.
         ttl_s: 16200
         workdir: /workspace
         entrypoint:
