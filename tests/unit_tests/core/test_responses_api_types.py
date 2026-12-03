@@ -2525,6 +2525,146 @@ def test_chat_request_drops_cache_control_from_messages_and_content_parts() -> N
     assert params.messages[1]["content"] == [{"type": "text", "text": "hi"}]
 
 
+def test_chat_request_drops_cache_control_from_tool_call_function_without_mutating_input() -> None:
+    payload = {
+        "messages": [
+            {"role": "user", "content": "check status"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path": "a.txt"}'},
+                    },
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": '{"cmd": "ls"}',
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                    },
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "ok"},
+            {"role": "tool", "tool_call_id": "call_1", "content": "a.txt"},
+        ],
+        "model": "anthropic/claude-sonnet-4-6",
+    }
+    original = deepcopy(payload)
+
+    params = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(payload)
+
+    tool_calls = params.messages[1]["tool_calls"]
+    assert tool_calls[0]["function"] == {"name": "read_file", "arguments": '{"path": "a.txt"}'}
+    assert tool_calls[1]["function"] == {"name": "bash", "arguments": '{"cmd": "ls"}'}
+    assert "cache_control" not in params.model_dump(exclude_unset=True)["messages"][1]["tool_calls"][1]["function"]
+    assert payload == original
+
+    clean_payload = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "call_0", "type": "function", "function": {"name": "bash", "arguments": "{}"}},
+                ],
+            }
+        ]
+    }
+    assert NeMoGymChatCompletionCreateParamsNonStreaming.drop_harness_message_hints(clean_payload) is clean_payload
+
+
+def test_streaming_chat_request_drops_cache_control_from_tool_call_function() -> None:
+    from nemo_gym.models.chat_streaming import sanitize_streaming_chat_body
+
+    body = {
+        "messages": [
+            {"role": "user", "content": "run a tool"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": "{}",
+                            "cache_control": {"type": "ephemeral"},
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "done"},
+        ],
+        "model": "anthropic/claude-sonnet-4-6",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    original = deepcopy(body)
+
+    cleaned, include_usage = sanitize_streaming_chat_body(body)
+    params = NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(cleaned)
+
+    assert include_usage is True
+    assert params.messages[1]["tool_calls"][0]["function"] == {"name": "bash", "arguments": "{}"}
+    assert body == original
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{}",
+                "cache_control": {"type": "ephemeral"},
+                "not_a_real_field": 1,
+            },
+        },
+        {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "arguments": "{}",
+                "cache_control": {"type": "ephemeral"},
+            },
+            "not_a_real_field": 1,
+        },
+        {
+            "id": "call_1",
+            "type": "custom",
+            "custom": {
+                "name": "shell",
+                "input": "ls",
+                "not_a_real_field": 1,
+            },
+        },
+    ],
+)
+def test_chat_request_tool_call_function_cache_control_still_rejects_unknown_fields(
+    tool_call: dict[str, Any],
+) -> None:
+    payload = {
+        "messages": [
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        ],
+        "model": "anthropic/claude-sonnet-4-6",
+    }
+
+    with pytest.raises(ValidationError) as exc_info:
+        NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(payload)
+
+    assert any(err["type"] == "extra_forbidden" for err in exc_info.value.errors())
+
+
 def test_chat_request_drops_litellm_provider_specific_fields_from_history() -> None:
     from nemo_gym.core.responses_api_types import NeMoGymChatCompletionCreateParamsNonStreaming
 
