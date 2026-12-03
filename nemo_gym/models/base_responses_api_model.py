@@ -37,7 +37,7 @@ from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
 
 from nemo_gym.config.global_config import model_call_sampling_config
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
@@ -338,7 +338,8 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "Forward the effort of an Anthropic Messages request (`output_config.effort`) to the backend as the "
             "Responses `reasoning.effort`, as a /v1/responses request states it. Off by default, which drops the "
             "effort: the Claude Code CLI states one in every request, `high` unless configured, and a backend can "
-            "refuse a level that it does not serve."
+            "refuse a level that it does not serve. Servers that send their backend no reasoning effort refuse the "
+            "setting at startup."
         ),
     )
     stream_keepalive_s: Optional[float] = Field(
@@ -387,6 +388,21 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
     )
     # This instance's part in partial-rollout checkpoints, which the global ``checkpoint`` block turns on.
     checkpoint: ModelCheckpointConfig = Field(default_factory=ModelCheckpointConfig)
+
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        """Why this configuration's server sends its backend no reasoning effort, or None when it sends one.
+
+        A configuration whose server drops the ``reasoning.effort`` of a Responses request overrides this and
+        returns the reason, and ``forward_anthropic_reasoning_effort`` is refused with it at startup.
+        The reason reads as the end of the sentence "forward_anthropic_reasoning_effort is not supported: <reason>".
+        """
+        return None
+
+    @model_validator(mode="after")
+    def _validate_forward_anthropic_reasoning_effort(self) -> "BaseResponsesAPIModelConfig":
+        if self.forward_anthropic_reasoning_effort and (reason := self.reasoning_effort_unsupported_reason()):
+            raise ValueError(f"forward_anthropic_reasoning_effort is not supported: {reason}")
+        return self
 
 
 class BaseResponsesAPIModel(BaseServer):

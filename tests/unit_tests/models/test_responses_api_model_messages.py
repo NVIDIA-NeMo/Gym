@@ -152,6 +152,18 @@ class TestDefaultMessagesRoute:
         assert result.status_code == 200
         assert server.last_params.model_dump(exclude_unset=True).get("reasoning") == reasoning
 
+    def test_forwarding_the_effort_is_refused_where_the_server_would_drop_it(self) -> None:
+        class _TextOnlyConfig(BaseResponsesAPIModelConfig):
+            def reasoning_effort_unsupported_reason(self) -> str:
+                return "the backend takes a prompt only"
+
+        settings = {"host": "0.0.0.0", "port": 8099, "entrypoint": "", "name": ""}
+        assert not _TextOnlyConfig(**settings).forward_anthropic_reasoning_effort
+        with pytest.raises(
+            ValueError, match="forward_anthropic_reasoning_effort is not supported: the backend takes a prompt only"
+        ):
+            _TextOnlyConfig(**settings, forward_anthropic_reasoning_effort=True)
+
     def test_messages_route_registered_alongside_openai_routes(self) -> None:
         server = _BodyOnlyModel(config=_config(), server_client=MagicMock(spec=ServerClient, global_config_dict={}))
         paths = {route.path for route in server.setup_webserver().routes}
