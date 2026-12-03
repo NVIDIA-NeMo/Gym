@@ -13,7 +13,7 @@ Stirrup runs only in agent sessions, seeded by an environment server with these 
   version, built on the agent's host, to a directory outside the working directory, and stages `sandbox_runner.py`
   with the modules it imports. The sandbox needs no network access or Python of its own.
 - At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`
-  needs it.
+  needs it, unless its only tools are the web tools the runner answers itself (see [Web tools](#web-tools)).
 
 The sandbox must be x86_64 or aarch64 Linux with glibc 2.28 or newer, `bash`, and `tar` with gzip. musl images, such as
 Alpine, and older glibc are not supported: `imageio-ffmpeg` publishes no musllinux wheel, and the Pillow version in
@@ -66,6 +66,7 @@ it writes anything (during the seed, before the activation or while the runner s
 | `sandbox_runner_timeout_seconds` | `12600` | Bound on one episode; a request's `metadata.agent_timeout_sec` (as Harbor task rows carry) can shorten it, never extend it, and the response metadata records the applied `agent_timeout_sec`. At the limit the response carries the turns completed so far, with `status: incomplete` and `metadata.stop_reason: wall_time`. |
 | `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
 | `model_sidecar` | `null` | Serve the policy model from a sidecar of the task sandbox; see [Model server sidecar](#model-server-sidecar). |
+| `web_tools` | `null` | Answer the request's web search and page fetch tools in the runner over Exa's API shapes; see [Web tools](#web-tools). |
 | `completion_token_buffer` | `1000` | Safety margin (in tokens) reserved when sizing `max_completion_tokens` per call. |
 | `image_token_estimate` | `1536` | Prompt tokens counted per image when sizing `max_completion_tokens`; the base64 bytes are not counted. |
 
@@ -77,6 +78,20 @@ as the GDPVal resources server does with `sandbox_config.sidecars` (see `resourc
 `max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and `session_close_timeout_seconds`.
 [Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
 requirements and what a stop that fails reports.
+
+### Web tools
+
+With `web_tools` set, the runner answers the request's `web_search` and `fetch_web_page` tools itself (the names are
+`search_tool` and `fetch_tool`), so they need no route to the resources server. It sends Exa's `/search` and
+`/contents` request shapes to `base_url`, and the replies keep the shape of the GDPVal resources server's tools.
+`web_tools` takes no API key and the runner sends none, so no search key reaches the sandbox: `base_url` must be an
+endpoint that adds the key itself, such as a search proxy the sandbox can reach. A `base_url` that is a path, such as
+`/exa`, is a route of the resources server behind the session's tool access, called with its cookies.
+
+Search sends `numResults` (5), `type` (`auto`), highlights and `exclude_domains`. Page fetch asks for at most
+`max_characters` of text. `exclude_domains`, `blocked_patterns` and `blocked_url_substrings` refuse a query or URL, and
+search drops the results that match. `exclusions_fpath` adds the rules of an exclusion file in the format of
+`benchmarks/hle/search_exclusions.json`, such as `resources_servers/gdpval/search_exclusions.json`.
 
 ## Dynamic `max_completion_tokens` sizing
 
