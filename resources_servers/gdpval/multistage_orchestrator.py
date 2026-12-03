@@ -106,6 +106,7 @@ from nemo_gym.rollouts import (
     manifest_path_for,
     merge_model_call_capture_into_record,
     model_call_capture_dirs_from_config,
+    model_call_payloads_from_config,
     observed_elapsed,
     record_resubmit_offset,
 )
@@ -2787,6 +2788,7 @@ async def run_e2e_multistage(
     latency_tracker = DispatchLatencyTracker()
     dispatch_started_at = time.monotonic()
     capture_dirs = model_call_capture_dirs_from_config(global_config_dict)
+    model_call_payloads = model_call_payloads_from_config(global_config_dict)
     trajectory_schema_version = ModelCallCaptureConfig.model_validate(
         global_config_dict.get("model_call_capture") or {}
     ).trajectory_schema_version
@@ -2803,12 +2805,14 @@ async def run_e2e_multistage(
             result.get(NG_DISPATCH_DRAINED_KEY)
         )
         if capture_dirs and not no_result:
-            # Off the event loop: the merge waits on the claims file's lock.
+            # Off the event loop: the merge waits on the claims file's lock. The row keeps what `model_call_payloads`
+            # asks for, and nothing of a redacted history, as in collection.
+            redacted = _has_observation_gap(result, "multimodal_history_redacted")
             await asyncio.to_thread(
                 merge_model_call_capture_into_record,
                 result,
                 capture_dirs,
-                include_payloads=not _has_observation_gap(result, "multimodal_history_redacted"),
+                model_call_payloads="none" if redacted else model_call_payloads,
             )
         if "ng_model_call_capture" in result or "ng_agent_observations" in result or NG_TRAJECTORY_KEY in result:
             _attach_trajectory_record(row, result, schema_version=trajectory_schema_version)
