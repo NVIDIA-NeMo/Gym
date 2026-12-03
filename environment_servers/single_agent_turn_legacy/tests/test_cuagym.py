@@ -66,7 +66,15 @@ class Client(ServerClient):
             return Reply(
                 {
                     "env_id": "browser",
-                    "obs": [{"role": "user", "content": "screen", "is_env_state": True}],
+                    "obs": [
+                        {
+                            "role": "user",
+                            "content": "screen",
+                            "is_env_state": True,
+                            "step": 3,
+                            "tab_context": {"active_tab": "tab-one"},
+                        }
+                    ],
                     "tools": [],
                 }
             )
@@ -157,6 +165,10 @@ async def test_environment_owns_seed_agent_close_finalize_and_browser_cleanup():
     assert seed["agent_context"]["values"]["env_id"] == "browser"
     assert seed["tool_accesses"][0]["base_url"].startswith("http://resources:8000")
     assert "task" not in seed
+    activation = next(kwargs["json"] for path, kwargs in client.calls if path.endswith("/v1/responses"))
+    activation = activation.model_dump(mode="json")
+    assert activation["input"][-1]["step"] == 3
+    assert activation["input"][-1]["tab_context"] == {"active_tab": "tab-one"}
     assert environment.checkpoint_mode_in_effect() == "restart_only"
 
 

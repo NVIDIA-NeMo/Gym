@@ -24,6 +24,7 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.cuagym.schemas import (
     WebArenaAgentRunRequest,
     WebArenaFinalizeResponse,
+    WebArenaResponseCreateParams,
     WebArenaSeedSessionResponse,
 )
 from responses_api_agents.webarena_agent.app import (
@@ -107,7 +108,10 @@ class CuaGymEnvironmentServer(SingleAgentTurnLegacyEnvironmentServer):
         items = params.input
         if isinstance(items, str):
             items = [{"role": "user", "content": items}] if items else []
-        params = params.model_copy(update={"input": [*items, *browser.obs], "tools": browser.tools})
+        params = WebArenaResponseCreateParams.model_validate(
+            params.model_dump(mode="python", exclude_unset=True)
+            | {"input": [*items, *browser.obs], "tools": browser.tools}
+        )
         return await self._activate_agent(request, handles, params, activation=1)
 
     async def _close_resources(self, request, handles) -> None:

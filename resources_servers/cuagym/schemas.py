@@ -6,8 +6,8 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from openai.types.responses import FunctionToolParam
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from openai.types.responses import FunctionToolParam, ResponseInputContentParam, ResponseInputImageParam
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, field_validator, model_validator
 from typing_extensions import Self
 
 from nemo_gym.base_resources_server import (
@@ -16,6 +16,7 @@ from nemo_gym.base_resources_server import (
     BaseSeedSessionResponse,
     BaseVerifyResponse,
 )
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.openai_utils import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
@@ -246,11 +247,36 @@ class WebArenaAgentRunRequest(BaseRunRequest):
         return value
 
 
+class WebArenaInputImageParam(ResponseInputImageParam, total=False):
+    """Retain the task-image marker until browser screenshot compaction removes it."""
+
+    _webarena_task_input_image: bool
+
+
 class WebArenaEnvStateEasyInputMessage(NeMoGymEasyInputMessage):
+    content: str | list[WebArenaInputImageParam | ResponseInputContentParam]
     is_env_state: Literal[True] = True
     is_browser_screenshot: bool = True
     step: int = 0
     tab_context: dict[str, Any] | None = None
+
+
+class WebArenaResponseCreateParams(NeMoGymResponseCreateParamsNonStreaming):
+    """Responses request that retains browser observations across the HTTP boundary."""
+
+    input: str | list[SerializeAsAny[NeMoGymResponseInputItem]]
+
+    @field_validator("input", mode="before")
+    @classmethod
+    def parse_browser_observations(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        return [
+            WebArenaEnvStateEasyInputMessage.model_validate(item)
+            if isinstance(item, dict) and item.get("is_env_state") is True
+            else item
+            for item in value
+        ]
 
 
 class WebArenaSeedSessionRequest(BaseModel):

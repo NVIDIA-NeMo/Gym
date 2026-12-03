@@ -46,7 +46,7 @@ from nemo_gym.server_utils import get_response_json, raise_for_status
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from resources_servers.cuagym import schemas as webarena_schemas
 from resources_servers.cuagym.actions import decode_tool_arguments, validate_tool_arguments
-from resources_servers.cuagym.schemas import WebArenaAgentRunRequest
+from resources_servers.cuagym.schemas import WebArenaAgentRunRequest, WebArenaResponseCreateParams
 
 
 logger = logging.getLogger(__name__)
@@ -363,9 +363,7 @@ class WebAgent(SimpleResponsesAPIAgent):
             ),
         )
 
-    async def _activate_browser_session(
-        self, state: WebAgentSessionState, params: NeMoGymResponseCreateParamsNonStreaming
-    ):
+    async def _activate_browser_session(self, state: WebAgentSessionState, params: WebArenaResponseCreateParams):
         items = list(params.input) if not isinstance(params.input, str) else []
         if len(items) < state.seed_obs_count:
             raise HTTPException(422, "Activation is missing the environment's seed observation")
@@ -905,7 +903,7 @@ class WebAgent(SimpleResponsesAPIAgent):
         self,
         request: Request,
         response: Response,
-        body: NeMoGymResponseCreateParamsNonStreaming | WebArenaAgentRunRequest = Body(),
+        body: WebArenaResponseCreateParams | WebArenaAgentRunRequest = Body(),
     ) -> WebArenaNeMoGymResponse:
         session_id = self._agent_session_id_from_request(request)
         if session_id is not None:

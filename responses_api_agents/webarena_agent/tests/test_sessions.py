@@ -17,8 +17,9 @@ from nemo_gym.agents import (
     check_agent_seed_rejected,
 )
 from nemo_gym.client import ServerClient
-from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
+from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
+from resources_servers.cuagym.schemas import WebArenaResponseCreateParams
 from responses_api_agents.webarena_agent.app import WebAgent, WebAgentConfig
 from responses_api_agents.webarena_agent.tests.test_app import FakeResponse, _call, _env_obs, _model_response
 
@@ -174,9 +175,10 @@ async def test_activation_revalidates_typed_seed_observation_without_losing_brow
         "parameters": {"type": "object", "properties": {}},
         "strict": False,
     }
-    params = NeMoGymResponseCreateParamsNonStreaming(
+    params = WebArenaResponseCreateParams(
         input=[{"role": "user", "content": "instruction"}, observation], tools=[tool]
     )
+    params = WebArenaResponseCreateParams.model_validate_json(params.model_dump_json())
     result = NeMoGymResponse.model_validate(_model_response("r1", []))
     interact = AsyncMock(return_value=(result, {"resource": "updated"}))
     monkeypatch.setattr(WebAgent, "_interact", interact)
@@ -199,3 +201,24 @@ async def test_activation_revalidates_typed_seed_observation_without_losing_brow
     assert seed.tools == [tool]
     assert state.resources_cookies == {"resource": "updated"}
     assert interact.call_args.kwargs["manage_cleanup"] is False
+
+
+def test_browser_observation_fields_survive_the_session_http_route(monkeypatch):
+    agent = _agent()
+    observed = []
+
+    async def activate(self, state, params):
+        observed.append(params.model_dump(mode="json"))
+        return NeMoGymResponse.model_validate(_model_response("r1", []))
+
+    monkeypatch.setattr(WebAgent, "_activate_browser_session", activate)
+    observation = _env_obs(3, "SCREEN", task_image="TASK") | {"tab_context": {"active_tab": "tab-one"}}
+    with TestClient(agent.setup_webserver()) as client:
+        seed = _seed()
+        assert client.post("/v1/agent_sessions", json=seed.model_dump(mode="json")).status_code == 200
+        route = f"/ng-rollout/{seed.episode_id.capture_key}/v1/responses"
+        assert client.post(route, json={"input": [observation]}).status_code == 200
+        assert client.post(route, json={"input": [observation | {"step": 4}]}).status_code == 409
+    assert observed[0]["input"][0]["step"] == 3
+    assert observed[0]["input"][0]["tab_context"] == {"active_tab": "tab-one"}
+    assert observed[0]["input"][0]["content"][1]["_webarena_task_input_image"] is True
