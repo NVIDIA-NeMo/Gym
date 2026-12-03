@@ -1056,6 +1056,45 @@ class TestLegacyAgentPresets:
             _resolve(config_file, "sandbox_docker_local.yaml")
 
 
+def _network_access_type(harness: str):
+    """The type of `network_access` on a harness's agent config, which decides what stops its server at start."""
+    from importlib import import_module
+
+    config_class = {
+        "opencode_agent": "OpenCodeAgentConfig",
+        "pi_agent": "PiAgentConfig",
+        "hermes_agent": "HermesAgentConfig",
+        "codex_agent": "CodexAgentConfig",
+        "openclaw_agent": "OpenClawAgentConfig",
+    }[harness]
+    config = getattr(import_module(f"responses_api_agents.{harness}.app"), config_class)
+    return TypeAdapter(config.model_fields["network_access"].annotation)
+
+
+def _reference_image_stages() -> dict[str, list[str]]:
+    """The reference image's Dockerfile as {stage: [parent, instruction, ...]} in file order, with comments
+    dropped, continuation lines joined and whitespace collapsed, so a reformat does not change it."""
+    text = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
+    text = re.sub(r"^[ \t]*#.*\n", "", text, flags=re.M).replace("\\\n", " ")
+    stages: dict[str, list[str]] = {}
+    for instruction in (" ".join(line.split()) for line in text.splitlines() if line.strip()):
+        if match := re.fullmatch(r"FROM (\S+) AS (\S+)", instruction):
+            stages[match.group(2)] = [match.group(1)]
+        else:
+            stages[next(reversed(stages))].append(instruction)
+    return stages
+
+
+def _copies(instructions: list[str]) -> list[tuple[str | None, list[str], str]]:
+    """A stage's COPY instructions as (source stage, or None for the build context; sources; destination)."""
+    copies = []
+    for arguments in (i.split()[1:] for i in instructions if i.startswith("COPY ")):
+        source = next((a.removeprefix("--from=") for a in arguments if a.startswith("--from=")), None)
+        *sources, destination = (a for a in arguments if not a.startswith("--"))
+        copies.append((source, sources, destination))
+    return copies
+
+
 class TestLocalDockerOverride:
     """sandbox_docker_local.yaml: the sandboxed presets on the local Docker provider (comparison infrastructure)."""
 
@@ -1072,7 +1111,9 @@ class TestLocalDockerOverride:
             ("pi_search.yaml", "hle_diamond_pi_agent", "hle_diamond_opencode_agent"),
         ],
     )
-    def test_override_resolves_to_exactly_the_docker_provider(self, config_file, agent, other_agent):
+    def test_override_resolves_to_exactly_the_docker_provider(self, config_file, agent, other_agent, monkeypatch):
+        # These presets need no acknowledgement: it gates only the reference agents (see the refusal test below).
+        monkeypatch.delenv(ACK_ENV, raising=False)
         resolved = _resolve(config_file, "sandbox_docker_local.yaml")
         agent_config = get_first_server_config_dict(resolved, agent)
 
@@ -1102,7 +1143,7 @@ class TestLocalDockerOverride:
         assert opencode["sandbox_config"]["ttl_s"] == preset["sandbox_config"]["ttl_s"]
         assert opencode["opencode_config"] == preset["opencode_config"]
 
-        # opencode_hle_tools runs on the reference agent, so it composes only once acknowledged (TestReferencePreset);
+        # opencode_hle_tools runs on the reference agent, so it composes only once acknowledged (the refusal test);
         # the reference agent's note serves it and names no backend, and the tool grant and MCP timeout survive.
         monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
         web_tools, preset = agents("opencode_hle_tools.yaml", REFERENCE_AGENT)
@@ -1154,11 +1195,60 @@ class TestLocalDockerOverride:
             "openclaw_hle_tools.yaml",
         }
 
+    # Every preset whose egress policy is the measurement: preset, its agent, the harness, its default image.
+    REFERENCE_PRESETS = [
+        ("opencode_reference.yaml", REFERENCE_AGENT, "opencode_agent", "gym-opencode-hle-reference:local"),
+        ("opencode_hle_tools.yaml", REFERENCE_AGENT, "opencode_agent", "gym-opencode-hle-reference:local"),
+        ("opencode_hle_tools_full.yaml", REFERENCE_AGENT, "opencode_agent", "gym-opencode-hle-reference:local"),
+        ("opencode2_hle_tools.yaml", REFERENCE_AGENT, "opencode_agent", "gym-opencode2-hle-reference:local"),
+        ("pi_hle_tools.yaml", PI_REFERENCE_AGENT, "pi_agent", "gym-pi-hle-reference:local"),
+        ("hermes_hle_tools.yaml", HERMES_REFERENCE_AGENT, "hermes_agent", "gym-hle-reference-bare:local"),
+        ("codex_hle_tools.yaml", CODEX_REFERENCE_AGENT, "codex_agent", "gym-codex-hle-reference:local"),
+        ("openclaw_hle_tools.yaml", OPENCLAW_REFERENCE_AGENT, "openclaw_agent", "gym-hle-reference-bare:local"),
+    ]
 
-def _network_access_type():
-    from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig
+    @pytest.mark.parametrize(
+        ("preset", "agent_name", "harness", "image"), REFERENCE_PRESETS, ids=[row[0] for row in REFERENCE_PRESETS]
+    )
+    def test_override_refuses_the_reference_presets_unless_egress_is_acknowledged(
+        self, preset, agent_name, harness, image, monkeypatch
+    ):
+        for prefix in ("OPENCODE", "OPENCODE2", "PI", "HERMES", "CODEX", "OPENCLAW"):
+            monkeypatch.delenv(f"{prefix}_REFERENCE_SANDBOX_IMAGE", raising=False)
+        monkeypatch.setenv("PI_SANDBOX_IMAGE", "gym-pi-science:local")
+        network_access = _network_access_type(harness)
 
-    return TypeAdapter(OpenCodeAgentConfig.model_fields["network_access"].annotation)
+        def agent(*overrides: str, preset: str = preset, agent_name: str = agent_name):
+            resolved = _resolve(preset, *overrides)
+            return resolved, get_first_server_config_dict(resolved, agent_name)
+
+        # Composed onto the Docker provider, but with a network_access the harness's config rejects at start.
+        monkeypatch.delenv(ACK_ENV, raising=False)
+        resolved, refused = agent("sandbox_docker_local.yaml")
+        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
+        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
+        with pytest.raises(ValidationError):
+            network_access.validate_python(refused["network_access"])
+        monkeypatch.setenv(ACK_ENV, "yes")  # only the exact label counts
+        with pytest.raises(ValidationError):
+            network_access.validate_python(agent("sandbox_docker_local.yaml")[1]["network_access"])
+
+        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
+        _, acknowledged = agent("sandbox_docker_local.yaml")
+        assert network_access.validate_python(acknowledged["network_access"]) == "inherit"
+        assert acknowledged["sandbox_provider"] == "sandbox_docker"
+        # The preset's sandbox survives the override, its image and lifetime included.
+        assert acknowledged["sandbox_config"]["image"] == image
+        assert OmegaConf.to_container(acknowledged["sandbox_config"], resolve=True) == OmegaConf.to_container(
+            agent()[1]["sandbox_config"], resolve=True
+        )
+        # The note tells the truth about the network and claims nothing the reference image lacks. It names no
+        # tool, so it is one text on every harness.
+        note = acknowledged["system_prompt"]
+        assert "NOT restricted" in note and "disabled" not in note
+        assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
+        _, opencode = agent("sandbox_docker_local.yaml", preset="opencode_hle_tools.yaml", agent_name=REFERENCE_AGENT)
+        assert note == opencode["system_prompt"]
 
 
 class TestReferencePreset:
@@ -1218,44 +1308,6 @@ class TestReferencePreset:
         assert sorted(named) == sorted(name.lower() for name in pinned) and len(named) == 12
         for absent in ("SageMath", "Lean", "Mathlib", "/opt/science", "Tavily"):
             assert absent not in note
-
-    @pytest.mark.parametrize("preset", PRESETS)
-    def test_docker_override_refuses_the_reference_presets_unless_egress_is_acknowledged(self, monkeypatch, preset):
-        monkeypatch.delenv(ACK_ENV, raising=False)
-        resolved, refused = self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)
-
-        # Composed onto the Docker provider, but with a network_access the agent config rejects at start.
-        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
-        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
-        with pytest.raises(ValidationError):
-            _network_access_type().validate_python(refused["network_access"])
-        monkeypatch.setenv(ACK_ENV, "yes")  # only the exact label counts
-        with pytest.raises(ValidationError):
-            _network_access_type().validate_python(
-                self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)[1]["network_access"]
-            )
-
-        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
-        resolved, acknowledged = self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)
-        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
-        assert (acknowledged["sandbox_provider"], acknowledged["sandbox_config"]["image"]) == (
-            "sandbox_docker",
-            "gym-opencode-hle-reference:local",
-        )
-        note = acknowledged["system_prompt"]
-        assert "NOT restricted" in note and "disabled" not in note
-        assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
-        # The inherited sandbox_config survives.
-        assert (
-            acknowledged["sandbox_config"]["ttl_s"]
-            == self._agents(monkeypatch, preset=preset)[1]["sandbox_config"]["ttl_s"]
-        )
-        # The other presets are untouched by the knob: their override block stays unconditional.
-        monkeypatch.delenv(ACK_ENV)
-        search = get_first_server_config_dict(
-            _resolve("opencode_search.yaml", "sandbox_docker_local.yaml"), "hle_diamond_opencode_agent"
-        )
-        assert search["network_access"] == "inherit"
 
 
 class TestPiHleToolsPreset:
@@ -1324,46 +1376,25 @@ class TestPiHleToolsPreset:
         science image's lock byte for byte, checked at build time against the release the preset runs, under
         the directory the preset names."""
         _, agent = self._agent(monkeypatch)
-        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
+        stages = _reference_image_stages()
 
         for name in ("package.json", "package-lock.json"):
             assert (REFERENCE_IMAGE_DIR / "pi" / name).read_bytes() == (PI_SCIENCE_PACKAGE.parent / name).read_bytes()
         pinned = json.loads(PI_SCIENCE_PACKAGE.read_text(encoding="utf-8"))["dependencies"]
         assert agent["pi_version"] == pinned["@earendil-works/pi-coding-agent"]
         runtime = agent["sandbox_runtime_dir"]
-        cli = f"{runtime}/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
-        assert f"test \"$({runtime}/node/bin/node {cli} --version)\" = '{agent['pi_version']}'" in dockerfile
-        assert f"COPY pi/package.json pi/package-lock.json {runtime}/pi/" in dockerfile
+        # The lock is installed in a build stage and copied, with Node, to where the preset looks for them.
+        (lock,) = [(sources, to) for source, sources, to in _copies(stages["pi-runtime"]) if source is None]
+        assert (sorted(lock[0]), lock[1]) == (["pi/package-lock.json", "pi/package.json"], f"{runtime}/pi/")
+        for path in (f"{runtime}/node", f"{runtime}/pi"):
+            assert ("pi-runtime", [path], path) in _copies(stages["pi"])
+        cli = f"{runtime}/node/bin/node {runtime}/pi/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
+        assert any(f"$({cli} --version)\" = '{agent['pi_version']}'" in instruction for instruction in stages["pi"])
         # The Pi target is not the default: a build without --target still produces the OpenCode image.
-        stages = re.findall(r"^FROM \S+ AS (\S+)$", dockerfile, re.M)
-        assert "pi" in stages and stages[-1] == "runtime"
+        assert list(stages)[-1] == "runtime"
         # Node stays off PATH in the Pi target (pi_agent calls it by absolute path).
-        pi_stage = dockerfile.split("FROM base AS pi\n")[1].split("FROM base AS runtime")[0]
-        assert "ENV PATH" not in pi_stage
-
-    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(self, monkeypatch):
-        monkeypatch.delenv(ACK_ENV, raising=False)
-        resolved, refused = self._agent(monkeypatch, "sandbox_docker_local.yaml")
-
-        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
-        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
-        with pytest.raises(ValidationError):
-            _network_access_type().validate_python(refused["network_access"])
-
-        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
-        _, acknowledged = self._agent(monkeypatch, "sandbox_docker_local.yaml")
-        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
-        assert (acknowledged["sandbox_provider"], acknowledged["sandbox_config"]["image"]) == (
-            "sandbox_docker",
-            "gym-pi-hle-reference:local",
-        )
-        note = acknowledged["system_prompt"]
-        assert "NOT restricted" in note and "disabled" not in note
-        assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
-        opencode = get_first_server_config_dict(
-            _resolve("opencode_hle_tools.yaml", "sandbox_docker_local.yaml"), REFERENCE_AGENT
-        )
-        assert note == opencode["system_prompt"]
+        assert stages["pi"][0] == "base"
+        assert not [i for i in stages["base"] + stages["pi"] if re.match(r"ENV .*\bPATH=", i)]
 
 
 class TestOpenCode2HleToolsPreset:
@@ -1392,25 +1423,23 @@ class TestOpenCode2HleToolsPreset:
         for instance in ("web_tools", JUDGE_SERVER, "hle_diamond_equivalence_llm_judge_environment_server"):
             assert OmegaConf.to_container(resolved[instance]) == OmegaConf.to_container(base[instance]), instance
 
-        # The release is the one opencode_agent pins, and the image target installs exactly that tarball at the
-        # preset's path and checks the version it reports.
+        # The release is the one opencode_agent pins. The image target downloads exactly that tarball, checks
+        # the installed binary against the digest the preset has the agent check in the sandbox, carries it at
+        # the preset's path and checks the version it reports.
         assert agent["opencode_version"] == OPENCODE_V2_VERSION
-        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        tarball = OPENCODE_RELEASE_SHA256[OPENCODE_V2_VERSION]["x64-baseline"]
-        assert f"releases/download/v{OPENCODE_V2_VERSION}/opencode-linux-x64-baseline.tar.gz" in dockerfile
-        assert f"echo '{tarball}  /tmp/opencode2.tar.gz' | sha256sum -c -" in dockerfile
-        assert agent["sandbox_executable_path"] == f"/usr/local/bin/opencode-{OPENCODE_V2_VERSION}"
-        assert f"/tmp/opencode2/opencode {agent['sandbox_executable_path']}" in dockerfile
-        assert (
-            f"test \"$(opencode-{OPENCODE_V2_VERSION} --version)\" = 'opencode v{OPENCODE_V2_VERSION}'" in dockerfile
-        )
-
-    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(self, monkeypatch):
-        monkeypatch.delenv(ACK_ENV, raising=False)
-        refused = get_first_server_config_dict(
-            _resolve("opencode2_hle_tools.yaml", "sandbox_docker_local.yaml"), REFERENCE_AGENT
-        )
-        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
+        stages = _reference_image_stages()
+        path = agent["sandbox_executable_path"]
+        assert path == f"/usr/local/bin/opencode-{OPENCODE_V2_VERSION}"
+        (download,) = [i for i in stages["opencode2-binary"] if i.startswith("RUN ")]
+        assert f"releases/download/v{OPENCODE_V2_VERSION}/opencode-linux-x64-baseline.tar.gz" in download
+        checked = {
+            file: digest for digest, file in re.findall(r"echo '([0-9a-f]{64}) (\S+)' \| sha256sum -c", download)
+        }
+        assert OPENCODE_RELEASE_SHA256[OPENCODE_V2_VERSION]["x64-baseline"] in checked.values()
+        assert checked[path] == agent["sandbox_executable_sha256"]
+        assert ("opencode2-binary", [path], path) in _copies(stages["opencode2"])
+        reports = f"$(opencode-{OPENCODE_V2_VERSION} --version)\" = 'opencode v{OPENCODE_V2_VERSION}'"
+        assert any(reports in instruction for instruction in stages["opencode2"])
 
 
 class TestHermesHleToolsPreset:
@@ -1469,30 +1498,19 @@ class TestHermesHleToolsPreset:
         assert env_server["single_agent_turn_legacy"]["host"] == "127.0.0.1"
 
     def test_reference_image_bare_target_is_upstreams_python_without_a_harness(self):
-        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        stage = dockerfile.split("FROM base AS bare\n")[1].split("\nFROM ")[0]
-        bare = "\n".join(line for line in stage.splitlines() if not line.lstrip().startswith("#"))
+        parent, *bare = _reference_image_stages()["bare"]
 
-        assert "COPY --from=python-tools" in bare and "test \"$(python --version)\" = 'Python 3.11.16'" in bare
-        for harness in ("opencode", "/opt/node", "/opt/pi", "ripgrep", "apt-get"):
-            assert harness not in bare, harness
-
-    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(self, monkeypatch):
-        monkeypatch.delenv(ACK_ENV, raising=False)
-        resolved, refused = self._agent(monkeypatch, "sandbox_docker_local.yaml")
-
-        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
-        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
-        with pytest.raises(ValidationError):
-            _network_access_type().validate_python(refused["network_access"])
-
-        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
-        _, acknowledged = self._agent(monkeypatch, "sandbox_docker_local.yaml")
-        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
-        assert acknowledged["sandbox_provider"] == "sandbox_docker"
-        note = acknowledged["system_prompt"]
-        assert "NOT restricted" in note and "disabled" not in note
-        assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
+        # A harness could enter through the parent stage, a copy from another stage or the build context, a
+        # download or an install. The stage has none: it starts from the shared base, copies only the Python
+        # tools stage and the provenance files, and its commands only check and record what is installed.
+        assert parent == "base"
+        assert {instruction.split()[0] for instruction in bare} == {"COPY", "RUN", "USER", "WORKDIR", "CMD"}
+        copies = _copies(bare)
+        assert {source for source, _, _ in copies} == {"python-tools", None}
+        assert {to for source, _, to in copies if source is None} == {"/opt/image-provenance/"}
+        commands = [c.strip() for i in bare if i.startswith("RUN ") for c in i.removeprefix("RUN ").split("&&")]
+        assert "test \"$(python --version)\" = 'Python 3.11.16'" in commands
+        assert all(command.startswith(("test ", "pip freeze ", "dpkg-query ")) for command in commands)
 
 
 class TestCodexAndOpenClawHleToolsPresets:
@@ -1561,12 +1579,13 @@ class TestCodexAndOpenClawHleToolsPresets:
 
         # A sandbox limited to the model and tool servers cannot download Codex: the image carries the release
         # the preset names, at the path the preset names.
-        assert agent["sandbox_runtime_dir"] == "/opt/codex-runtime"
-        dockerfile = (REFERENCE_IMAGE_DIR / "Dockerfile").read_text(encoding="utf-8")
-        stage = dockerfile.split("FROM base AS codex\n")[1].split("\nFROM ")[0]
-        assert f"COPY --from=codex-runtime {agent['sandbox_runtime_dir']} {agent['sandbox_runtime_dir']}" in stage
-        assert f"= 'codex-cli {agent['codex_version']}'" in stage
-        assert "COPY --from=python-tools" in stage and "test \"$(python --version)\" = 'Python 3.11.16'" in stage
+        runtime = agent["sandbox_runtime_dir"]
+        assert runtime == "/opt/codex-runtime"
+        codex = _reference_image_stages()["codex"]
+        assert ("codex-runtime", [runtime], runtime) in _copies(codex)
+        assert any(f"= 'codex-cli {agent['codex_version']}'" in instruction for instruction in codex)
+        assert "python-tools" in {source for source, _, _ in _copies(codex)}
+        assert any("test \"$(python --version)\" = 'Python 3.11.16'" in instruction for instruction in codex)
         package = json.loads((REFERENCE_IMAGE_DIR / "codex" / "package.json").read_text(encoding="utf-8"))
         assert package["dependencies"] == {"@openai/codex": agent["codex_version"]}
         lock = json.loads((REFERENCE_IMAGE_DIR / "codex" / "package-lock.json").read_text(encoding="utf-8"))
@@ -1584,26 +1603,6 @@ class TestCodexAndOpenClawHleToolsPresets:
         # `timeout` key, which OpenClaw 2026.11.5 rejects (its key is requestTimeoutMs), so every granted tool
         # server fails to start. With the fix, the preset sets 300 as the other presets do and this line goes.
         assert agent.get("mcp_tool_timeout_seconds") is None
-
-    @pytest.mark.parametrize(("preset", "agent_name", "harness", "image_env", "image", "tool_names"), CASES)
-    def test_docker_override_refuses_the_preset_unless_egress_is_acknowledged(
-        self, preset, agent_name, harness, image_env, image, tool_names, monkeypatch
-    ):
-        monkeypatch.delenv(ACK_ENV, raising=False)
-        resolved = _resolve(preset, "sandbox_docker_local.yaml")
-        refused = get_first_server_config_dict(resolved, agent_name)
-
-        assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
-        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
-        with pytest.raises(ValidationError):
-            _network_access_type().validate_python(refused["network_access"])
-
-        monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
-        acknowledged = get_first_server_config_dict(_resolve(preset, "sandbox_docker_local.yaml"), agent_name)
-        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
-        assert acknowledged["sandbox_provider"] == "sandbox_docker"
-        note = acknowledged["system_prompt"]
-        assert "NOT restricted" in note and "disabled" not in note
 
 
 README = HLE_DIAMOND_DIR / "README.md"
