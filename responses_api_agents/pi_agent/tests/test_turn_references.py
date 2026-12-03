@@ -6,16 +6,17 @@ import json
 import pytest
 
 from nemo_gym.config import ModelServerRef
+from nemo_gym.core import EpisodeId
 from nemo_gym.trajectory import AgentObservationBundle
-from responses_api_agents.pi_agent.app import _pi_kept_trajectory, parse_pi_events
-from tests.helpers.single_agent_turn import _graded_trajectory
+from responses_api_agents.pi_agent.app import _pi_kept_trajectory, _terminal_response_id, parse_pi_events
+from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response
 
 
 POLICY = ModelServerRef(type="responses_api_models", name="policy")
 
 
-@pytest.mark.parametrize("middle", ["overflow", "error", "child", "missing"])
-async def test_kept_pi_turns_reach_sat_including_unresolved_child(tmp_path, middle):
+@pytest.mark.parametrize("middle", ["overflow", "error", "child", "child_no_id", "missing"])
+async def test_kept_pi_turns_reach_sat_including_child_reply_ids(middle):
     events = []
     for index, name in enumerate(("first", "middle", "final")):
         message = {
@@ -30,8 +31,10 @@ async def test_kept_pi_turns_reach_sat_including_unresolved_child(tmp_path, midd
                 message["stopReason"] = "length"
             elif middle == "error":
                 message["stopReason"] = "error"
-            elif middle == "child":
+            elif middle in ("child", "child_no_id"):
                 event["parentToolCallId"] = "root-tool"
+                if middle == "child_no_id":
+                    del message["responseId"]
             else:
                 del message["responseId"]
         events.append((float(index), event))
@@ -46,16 +49,37 @@ async def test_kept_pi_turns_reach_sat_including_unresolved_child(tmp_path, midd
         model_ref=POLICY,
         observations=AgentObservationBundle(source="pi"),
     )
-    result = await _graded_trajectory(trajectory)
+    final_parent = events[-1][1]["message"]
+    terminal_id = _terminal_response_id(
+        {"messages": [events[0][1]["message"], final_parent]}, rendered_message=final_parent
+    )
+    assert terminal_id == "reply-final"
+    reply = _agent_response().model_copy(update={"terminal_response_id": terminal_id, "output": rendered})
+    environment, client = _environment_server(token_capture=True)
+    request = _request().model_copy(update={"episode_id": EpisodeId.from_capture_key("rollout-1")})
+    client.responses[2] = _Response(reply.model_dump(mode="json"))
+    close = json.loads(client.responses[3].body)
+    close["trajectory"] = trajectory.model_dump(mode="json")
+    client.responses[3] = _Response(close)
+    verification = json.loads(client.responses[4].body)
+    verification["response"] = reply.model_dump(mode="json", exclude={"terminal_response_id"})
+    client.responses[4] = _Response(verification)
+    episode = await environment.run_request(request)
+    assert episode.failure is None
+    result = json.loads(episode.model_dump_json())["result"]
+    assert result["terminal_response_id"] == "reply-final"
     turns = result["ng_trajectory"]["turns"]
-    assert [turn["model_calls"][0]["response_id"] for turn in turns if turn["model_calls"]] == [
-        "reply-first",
-        "reply-final",
-    ]
-    if middle in ("child", "missing"):
-        assert len(turns) == 3 and turns[1]["model_calls"] == []
+    expected = ["reply-first", "reply-middle", "reply-final"] if middle == "child" else ["reply-first", "reply-final"]
+    assert [ref["response_id"] for turn in turns for ref in turn["model_calls"]] == expected
+    assert all(ref["model_ref"] == POLICY.model_dump(mode="json") for turn in turns for ref in turn["model_calls"])
+    if middle in ("child", "child_no_id", "missing"):
+        assert len(turns) == 3
+        assert bool(turns[1]["model_calls"]) == (middle == "child")
     else:
         assert len(turns) == 2
+    if middle in ("child", "child_no_id"):
+        assert turns[1]["invocation_id"] == "rollout-1.unattributed"
+        assert any(gap["code"] == "turn_invocation_unavailable" for gap in result["ng_trajectory"]["gaps"])
 
 
 async def test_close_returns_bound_ids_without_model_requests():

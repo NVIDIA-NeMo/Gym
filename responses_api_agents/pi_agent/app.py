@@ -343,7 +343,7 @@ def _pi_kept_trajectory(
                 reasoning_content=[part for part in message.get("content") or [] if part.get("type") == "thinking"]
                 or None,
                 model_calls=[ModelCallRef(model_ref=model_ref, response_id=identity)]
-                if isinstance(identity, str) and identity and not unknown_owner
+                if isinstance(identity, str) and identity
                 else [],
             )
         )
