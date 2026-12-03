@@ -148,7 +148,9 @@ def _plan_harbor_benchmark(
             gym=PlanGym(version=__version__, commit=installed_gym_commit()),
             selected_task_ids=task_ids,
         )
-    return PlannedBenchmark(plan=plan, rows=prepared.rows, harbor=prepared.run)
+    # The servers start from the run's files and the overrides (`serve_benchmark`), so those decide the sidecar.
+    required_images = _required_images(_run_config(prepared.run.config_paths, overrides))
+    return PlannedBenchmark(plan=plan, rows=prepared.rows, harbor=prepared.run, required_images=required_images)
 
 
 def _required_images(global_config_dict: Mapping[str, Any]) -> tuple[str, ...]:
@@ -180,6 +182,18 @@ def _benchmark_config(config_path: str, overrides: Optional[Mapping[str, Any]]) 
     initial = OmegaConf.merge(
         GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
         {"config_paths": [config_path]},
+        _checked_overrides(overrides),
+    )
+    return GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(initial_global_config_dict=initial, skip_load_from_cli=True, skip_exporters=True)
+    )
+
+
+def _run_config(config_paths: Sequence[str], overrides: Optional[Mapping[str, Any]]) -> DictConfig:
+    """The config a Harbor run's servers start from, composed as `serve_benchmark` composes it but without a model."""
+    initial = OmegaConf.merge(
+        GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
+        {"config_paths": list(config_paths)},
         _checked_overrides(overrides),
     )
     return GlobalConfigDictParser().parse(
