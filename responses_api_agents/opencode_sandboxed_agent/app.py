@@ -45,11 +45,11 @@ from openai.types.responses import ResponseInputTextParam
 from pydantic import BaseModel, ConfigDict, Field, FilePath, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AgentOutcome,
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
+    attach_agent_outcome,
     restricted_network_policy,
     sandbox_server_url,
     seed_mcp_servers,
@@ -1939,13 +1939,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 tool_choice=body.tool_choice,
                 tools=body.tools,
                 parallel_tool_calls=body.parallel_tool_calls,
-                metadata={
-                    NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(),
-                    AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=exc.failure_kind).model_dump_json(),
-                },
+                metadata={NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json()},
             )
             fields = verification_failure_fields()
-            return response.model_copy(update=fields) if fields["failure_report"] is not None else response
+            if fields["failure_report"] is not None:
+                response = response.model_copy(update=fields)
+            return attach_agent_outcome(response, AgentOutcome(failure_kind=exc.failure_kind), failure=exc)
         except Exception as error:
             # A foreign exec exception leaves the outcome unknown; report the failed harness operation with
             # the sandbox facts known here, rather than grade a substituted partial run.

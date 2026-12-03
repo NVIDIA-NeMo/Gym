@@ -1768,7 +1768,8 @@ async def test_independent_configs_route_prepared_rows_through_environment_run(
     ):
         _, result = await next(collection.RolloutCollectionHelper().run_examples(rows))
     if not should_verify:
-        assert result["_ng_failure_class"] == "environment_server_failed", result
+        # The row names the failure OpenClaw classified: a model error with a status, otherwise an unknown cause.
+        assert result["_ng_failure_class"] == ("model_request_error" if type(failed) is int else "agent_run_error")
         assert result["_ng_failure_stage"] == "agent"
         assert "reward" not in result
     else:
@@ -2653,6 +2654,12 @@ def test_terminal_model_error_retains_response_and_cause(setup, partial, message
         ),
         (
             "error",
+            "Context window exceeded: estimated input 130980 tokens leaves only 92 tokens for output.",
+            None,
+            {"failure_kind": "model_context_limit"},
+        ),
+        (
+            "error",
             "400 maximum context length exceeded",
             "context_overflow",
             {"failure_kind": "model_context_limit"},
@@ -2693,16 +2700,43 @@ def test_model_transport_and_context_errors_reach_environment(
         assert body["error"]["message"] == message
         assert json.loads(body["metadata"]["ng_agent_outcome"]) == expected
         assert any(item["type"] == "function_call_output" for item in body["output"]) == partial
+        context_limit = expected["failure_kind"] == "model_context_limit"
+        if context_limit and not partial:
+            assert body["output"] == []
         # Context prechecks have no HTTP status: the environment can explicitly
         # choose verification, rather than inheriting a fabricated HTTP 400.
         assert agent_outcome_policy(NeMoGymResponse.model_validate(body)).value == (
-            "fail" if envelope_error else "retry"
+            "fail" if context_limit else "retry"
         )
         policy = AgentOutcomePolicyConfig(by_failure_kind={"model_context_limit": "verify"})
         assert agent_outcome_policy(NeMoGymResponse.model_validate(body), config=policy).value == (
-            "verify" if envelope_error else "retry"
+            "verify" if context_limit else "retry"
         )
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+
+
+@pytest.mark.parametrize("top_level", [False, True])
+def test_later_openclaw_error_is_not_a_context_limit(setup, top_level):
+    agent, sandbox = setup
+    historical_error = "Context window exceeded: estimated input 130980 tokens leaves only 92 tokens for output."
+    final_error = "The later model turn returned no final answer."
+    transcript = [json.loads(line) for line in events(stop_reason="error").splitlines()]
+    transcript[2]["message"].update(errorMessage=historical_error, content=[], usage={"input": 0, "output": 0})
+    sandbox.events = "\n".join(json.dumps(event) for event in transcript)
+    sandbox.stderr = f"{historical_error}\nauto-compaction recovery attempt succeeded\n"
+    error = {"kind": "incomplete_turn", "message": final_error}
+    sandbox.stdout = json.dumps({"ok": False, "error": error} if top_level else {"meta": {"error": error}})
+    sandbox.result["return_code"] = 1
+
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status"] == "failed"
+        assert body["error"]["message"] == final_error
+        assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "unknown"}
 
 
 @pytest.mark.parametrize(

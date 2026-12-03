@@ -11,15 +11,27 @@ from nemo_gym.agents.agent_outcome import (
     AGENT_OUTCOME_METADATA_KEY,
     AgentOutcome,
     AgentOutcomePolicyConfig,
+    AgentTurnDecision,
     agent_outcome_policy,
+    attach_agent_outcome,
+    decide_agent_turn,
     report_rejected_request,
 )
 from nemo_gym.agents.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.global_config import FORWARD_CONFIGURATION_REFUSALS_KEY_NAME
-from nemo_gym.core.failure_kinds import FAILURE_KINDS, MODEL_REQUEST_ERROR, MODEL_REQUEST_REJECTED
+from nemo_gym.core.failure_kinds import (
+    AGENT_RUN_ERROR,
+    FAILURE_KINDS,
+    MODEL_POLICY_RESPONSE_TIMEOUT,
+    MODEL_REQUEST_ERROR,
+    MODEL_REQUEST_REJECTED,
+    PROVIDER_OOM_KILLED,
+)
 from nemo_gym.core.failure_records import FailureBoundary, FailureEvent, FailureReport
+from nemo_gym.core.outcome_policy import OutcomeAction
 from nemo_gym.core.responses_api_types import NeMoGymResponse
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 
 
 def test_inherited_outcome_reporting_preserves_response_and_marks_unknown():
@@ -49,7 +61,17 @@ def test_inherited_outcome_reporting_preserves_response_and_marks_unknown():
     )
     reported = agent.report_outcome(response, {"error": "unrecognized"})
     assert reported.metadata == {"existing": "retained", AGENT_OUTCOME_METADATA_KEY: '{"failure_kind":"unknown"}'}
-    assert reported.model_dump(exclude={"metadata"}) == response.model_dump(exclude={"metadata"})
+    assert reported.model_dump(exclude={"metadata", "failure_report"}) == response.model_dump(exclude={"metadata"})
+    # An unknown cause is selected as the harness's agent_run_error, with the reply's error as its reason.
+    report = FailureReport.model_validate(reported.model_extra["failure_report"])
+    selected = report.events[report.failure_id]
+    assert (selected.boundary, selected.failure_kind, selected.failure_reason, selected.http_status) == (
+        FailureBoundary.HARNESS,
+        AGENT_RUN_ERROR,
+        "Unclassified native failure",
+        None,
+    )
+    assert report.events.keys() == {report.failure_id}
     for status in ("completed", "incomplete"):
         response = response.model_copy(update={"status": status})
         assert agent.report_outcome(response, {}) is response
@@ -316,8 +338,6 @@ def test_a_rejection_is_selected_in_the_report_and_caused_by_the_400_it_reclassi
     [
         # A 400 that is not a configuration refusal stays a request error, and its report keeps selecting it.
         ("controlled model failure", _model_error_report().model_dump(mode="json")),
-        # A report that selects nothing already leaves the decision to the outcome policy.
-        (OUTPUT_CAP_REJECTION, {"failure_id": None, "events": {}}),
         # A malformed report stays as it is, so the Environment Server still fails it closed.
         (OUTPUT_CAP_REJECTION, {"failure_id": "missing", "events": {}}),
     ],
@@ -352,3 +372,96 @@ def test_a_rejected_request_follows_its_kind_rule_not_the_status_rules():
     policy = AgentOutcomePolicyConfig()
     policy.by_failure_kind[MODEL_REQUEST_REJECTED] = "verify"
     assert agent_outcome_policy(reported, config=policy) == "verify"
+
+
+def _failed(**fields) -> NeMoGymResponse:
+    response = NeMoGymResponse(
+        id="response",
+        created_at=0,
+        model="model",
+        object="response",
+        output=[],
+        tool_choice="auto",
+        parallel_tool_calls=True,
+        tools=[],
+        status="failed",
+        error={"code": "server_error", "message": "slow down"},
+    )
+    return response.model_copy(update=fields)
+
+
+def test_a_rejection_over_a_report_that_selects_nothing_is_selected_beside_its_events():
+    """A harness that sees the 400 itself selects its rejection; the events already in the report keep their ids."""
+    original = FailureReport(events=_model_error_report().events).model_dump(mode="json")
+    reported = _report(400, OUTPUT_CAP_REJECTION, failure_report=original)
+    report = FailureReport.model_validate(reported.model_extra["failure_report"])
+    selected = report.events[report.failure_id]
+    assert (selected.boundary, selected.failure_kind, selected.http_status) == (
+        FailureBoundary.HARNESS,
+        MODEL_REQUEST_REJECTED,
+        None,
+    )
+    assert report.events["model-attempt"] == _model_error_report().events["model-attempt"]
+    assert report.events.keys() == {"model-attempt", report.failure_id}
+
+
+def test_attach_agent_outcome_selects_a_harness_event_of_the_outcome_kind_and_status():
+    reported = attach_agent_outcome(_failed(), AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=429))
+    report = FailureReport.model_validate(reported.model_extra["failure_report"])
+    selected = report.events[report.failure_id]
+    assert (selected.boundary, selected.failure_kind, selected.http_status, selected.failure_reason) == (
+        FailureBoundary.HARNESS,
+        MODEL_REQUEST_ERROR,
+        429,
+        "slow down",
+    )
+    assert json.loads(reported.metadata[AGENT_OUTCOME_METADATA_KEY]) == {
+        "failure_kind": MODEL_REQUEST_ERROR,
+        "status_code": 429,
+    }
+
+
+def test_attach_agent_outcome_selects_the_failure_the_adapter_observed():
+    observed = NgFailureEvent(
+        boundary=FailureBoundary.SANDBOX, failure_kind=PROVIDER_OOM_KILLED, failure_reason="killed", stage="agent"
+    )
+    reported = attach_agent_outcome(_failed(), AgentOutcome(failure_kind=PROVIDER_OOM_KILLED), failure=observed)
+    report = FailureReport.model_validate(reported.model_extra["failure_report"])
+    assert report.failure_id == observed.event_id
+    assert report.events[observed.event_id].boundary == FailureBoundary.SANDBOX
+
+
+def test_attach_agent_outcome_leaves_a_policy_response_timeout_unselected():
+    """Only Gym's record of the model call establishes a policy response timeout, not the harness's word for it."""
+    reported = attach_agent_outcome(_failed(), AgentOutcome(failure_kind=MODEL_POLICY_RESPONSE_TIMEOUT))
+    assert "failure_report" not in reported.model_extra
+    assert decide_agent_turn(reported, config=AgentOutcomePolicyConfig()).cause is None
+
+
+def test_a_reported_failure_is_the_cause_of_the_agent_turn():
+    reported = attach_agent_outcome(_failed(), AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=429))
+    decision = decide_agent_turn(reported, config=AgentOutcomePolicyConfig())
+    assert decision.action == OutcomeAction.RETRY and not decision.scored_despite_failure
+    assert (decision.cause.failure_kind, decision.cause.http_status) == (MODEL_REQUEST_ERROR, 429)
+
+
+def test_an_unknown_failure_keeps_its_retry_and_is_caused_by_an_agent_run_error():
+    reported = attach_agent_outcome(_failed(), AgentOutcome(failure_kind="unknown"))
+    decision = decide_agent_turn(reported, config=AgentOutcomePolicyConfig())
+    assert decision.action == OutcomeAction.RETRY and decision.cause.failure_kind == AGENT_RUN_ERROR
+
+
+def test_a_failed_reply_without_an_outcome_is_verified_and_scored_despite_failure():
+    decision = decide_agent_turn(_failed(), config=AgentOutcomePolicyConfig())
+    assert decision == AgentTurnDecision(OutcomeAction.VERIFY, scored_despite_failure=True)
+    completed = decide_agent_turn(_failed(status="completed"), config=AgentOutcomePolicyConfig())
+    assert completed == AgentTurnDecision(OutcomeAction.VERIFY)
+
+
+def test_a_report_that_disagrees_with_the_outcome_fails_the_turn():
+    """The 400 report and a 429 outcome name different failures, so neither the verifier nor a retry gets the turn."""
+    reported = attach_agent_outcome(
+        _failed(failure_report=_model_error_report().model_dump(mode="json")),
+        AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=429),
+    )
+    assert decide_agent_turn(reported, config=AgentOutcomePolicyConfig()) == AgentTurnDecision(OutcomeAction.FAIL)
