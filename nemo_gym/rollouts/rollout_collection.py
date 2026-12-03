@@ -130,12 +130,14 @@ from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, valida
 from nemo_gym.models.model_call_capture import ModelCallCaptureConfig
 from nemo_gym.rollouts.batch_status import (
     BatchStatusTracker,
+    RunStatusLockTimeout,
     RunStatusTracker,
     _aggregate_entry_for_member,
     _atomic_write_json,
     _environment_status_members,
     _read_aggregate_entries,
     disable_run_status,
+    run_status_lock,
 )
 from nemo_gym.rollouts.health.types import RunHealthConfig
 from nemo_gym.rollouts.model_calls import (
@@ -3129,6 +3131,83 @@ def _raise_for_aggregation_errors(metrics_fpath: Optional[Path]) -> None:
         )
 
 
+def _run_status_rows(
+    rows: Iterable[Mapping[str, Any]], agent_refs: Dict[Tuple[int, int], Dict]
+) -> Iterator[Dict[str, Any]]:
+    """The run status rows of materialized rows, recording each rollout's member in ``agent_refs``. A row routed by
+    Environment Server names its dispatch target as the member. Rows are compacted as they are read, so no task
+    payload is retained."""
+    for row in rows:
+        status_row = _batch_status_row(row, {})
+        if AGENT_REF_KEY_NAME not in status_row:
+            status_row[AGENT_REF_KEY_NAME] = {"name": RolloutCollectionHelper._dispatch_name(row)}
+        agent_refs[(row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])] = status_row[AGENT_REF_KEY_NAME]
+        yield status_row
+
+
+def refresh_run_status(output_fpath: Path) -> None:
+    """Recount a run's saved status from its Store after rows were saved outside collection.
+
+    Collection writes the status last when it ends; the end-of-run re-judge pass and the judge-only recovery job settle
+    saved rows after that. The counts are rebuilt as collection seeds them on resume, from the Store's selected
+    attempts, and each member keeps the aggregation status the run's aggregation recorded. A run that kept no status,
+    or whose status is disabled, is left alone. Best-effort like the status itself: a recount that fails disables the
+    status rather than leave its old counts. One that waits too long for the status lock writes nothing: the stalled
+    holder would write over anything written without the lock, and the next aggregation recounts the status anyway.
+    """
+    status_fpath = batch_status_path_for(output_fpath)
+    try:
+        if orjson.loads(status_fpath.read_bytes()).get("tracking") != "enabled":
+            return
+        agent_refs: Dict[Tuple[int, int], Dict] = {}
+        with materialized_path_for(output_fpath).open("rb") as handle:
+            rows = (orjson.loads(line) for line in handle if line.strip())
+            tracker = RunStatusTracker(status_fpath, _run_status_rows(rows, agent_refs))
+        store = RolloutStore.read(output_fpath, import_legacy=False)
+        if store is None:
+            raise RuntimeError(f"{output_fpath} has no Store to recount its status from.")
+        recounted = tracker.build_status(
+            [_batch_status_row(record.read(), agent_refs) for record in store.selected_records("success").values()],
+            [_batch_status_row(row, agent_refs) for row in store.failures()],
+        )
+        # Read after the scan, under the lock aggregation also takes, so neither puts back the other's stale value.
+        with run_status_lock(status_fpath):
+            previous = orjson.loads(status_fpath.read_bytes()).get("members") or {}
+            for agent, member in recounted["members"].items():
+                # The run's aggregation, not this recount, decides whether a member aggregated.
+                member["aggregation_status"] = previous.get(agent, member)["aggregation_status"]
+            _atomic_write_json(status_fpath, recounted)
+    except FileNotFoundError:
+        if status_fpath.exists():
+            _disable_recounted_run_status(
+                status_fpath, RuntimeError(f"{output_fpath} lost the files its status counts.")
+            )
+    except RunStatusLockTimeout:
+        _skip_run_status_held_by_a_stalled_writer(status_fpath)
+    except Exception as error:
+        _disable_recounted_run_status(status_fpath, error)
+
+
+def _disable_recounted_run_status(status_fpath: Path, error: Exception) -> None:
+    """Disable a status the recount could not rebuild, under the lock aggregation rewrites it in, so an aggregation
+    that read the status before the recount failed cannot then put its stale counts back over the disabled marker."""
+    try:
+        with run_status_lock(status_fpath):
+            disable_run_status(status_fpath, error)
+    except RunStatusLockTimeout:
+        _skip_run_status_held_by_a_stalled_writer(status_fpath)
+    except OSError:
+        # Without its lock file no aggregation can rewrite the status either.
+        disable_run_status(status_fpath, error)
+
+
+def _skip_run_status_held_by_a_stalled_writer(status_fpath: Path) -> None:
+    logger.warning(
+        f"Left the run status at {status_fpath} as it was: another writer held its lock too long. "
+        f"`gym eval aggregate` recounts it from the saved rows."
+    )
+
+
 def _refresh_shard_status_aggregation(
     input_paths: list[str],
     aggregate_metrics_fpath: Path | None,
@@ -3147,10 +3226,10 @@ def _refresh_shard_status_aggregation(
         # Run status is best-effort: a shard whose status cannot be read or written is logged and skipped, never a
         # reason to fail the aggregation or hide its own error.
         try:
-            status = orjson.loads(status_fpath.read_bytes())
-            members = status.get("members")
-            if status.get("tracking") != "enabled" or not isinstance(members, dict):
+            scanned_over = status_fpath.read_bytes()
+            if orjson.loads(scanned_over).get("tracking") != "enabled":
                 continue
+            progress = None
             store = RolloutStore.read(Path(path), import_legacy=False)
             if store is not None:
                 status_rows = [_batch_status_row(row, {}) for row in read_records(materialized_path_for(Path(path)))]
@@ -3165,21 +3244,32 @@ def _refresh_shard_status_aggregation(
                     [_batch_status_row(row, agent_refs) for row in store.selected("success")],
                     [_batch_status_row(row, agent_refs) for row in store.failures()],
                 )
-                status.update(progress)
-                members = status["members"]
-            for agent, member in members.items():
-                if incomplete:
-                    member["aggregation_status"] = "pending"
+            # A recount after a re-judge rewrites the counts under the same lock; the scan above stays outside it.
+            with run_status_lock(status_fpath):
+                current = status_fpath.read_bytes()
+                status = orjson.loads(current)
+                members = status.get("members")
+                if status.get("tracking") != "enabled" or not isinstance(members, dict):
                     continue
-                entry, _ = _aggregate_entry_for_member(entries, agent, environment_member=agent in environment_members)
-                failed = (
-                    aggregate_metrics_fpath is None
-                    or artifact_error
-                    or entry is None
-                    or AGGREGATION_ERROR_KEY in entry
-                )
-                member["aggregation_status"] = "error" if failed else "complete"
-            _atomic_write_json(status_fpath, status)
+                # A status rewritten during the scan may count rows the scan missed, so it keeps its counts.
+                if progress is not None and current == scanned_over:
+                    status.update(progress)
+                    members = status["members"]
+                for agent, member in members.items():
+                    if incomplete:
+                        member["aggregation_status"] = "pending"
+                        continue
+                    entry, _ = _aggregate_entry_for_member(
+                        entries, agent, environment_member=agent in environment_members
+                    )
+                    failed = (
+                        aggregate_metrics_fpath is None
+                        or artifact_error
+                        or entry is None
+                        or AGGREGATION_ERROR_KEY in entry
+                    )
+                    member["aggregation_status"] = "error" if failed else "complete"
+                _atomic_write_json(status_fpath, status)
         except FileNotFoundError:
             continue
         except Exception:
@@ -4616,26 +4706,14 @@ executions → not run again (left to recovery)
                 }
                 return
             # Every other run reports its saved progress too, best-effort: a tracker that cannot be built records
-            # why it is disabled and collection goes on. A row routed by Environment Server names its dispatch
-            # target as the member. Rows are compacted as they are read, so no task payload is retained.
+            # why it is disabled and collection goes on.
             status_fpath = batch_status_path_for(output_fpath)
             agent_refs: Dict[Tuple[int, int], Dict] = {}
-
-            def status_rows():
-                for row in rows:
-                    status_row = _batch_status_row(row, {})
-                    if AGENT_REF_KEY_NAME not in status_row:
-                        status_row[AGENT_REF_KEY_NAME] = {"name": self._dispatch_name(row)}
-                    agent_refs[(row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME])] = status_row[
-                        AGENT_REF_KEY_NAME
-                    ]
-                    yield status_row
-
             try:
                 if not config.resume_from_cache:
                     # Do not present a previous run's counts if tracker setup fails.
                     status_fpath.unlink(missing_ok=True)
-                batch_tracker = RunStatusTracker(status_fpath, status_rows())
+                batch_tracker = RunStatusTracker(status_fpath, _run_status_rows(rows, agent_refs))
                 batch_agent_refs = agent_refs
             except Exception as error:
                 disable_run_status(status_fpath, error)
