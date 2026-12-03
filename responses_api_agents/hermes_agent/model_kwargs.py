@@ -92,6 +92,9 @@ def _model_api_kwargs(kwargs: dict[str, Any], *, preserve_reasoning_history: boo
     template_kwargs.update(extra_body.pop("chat_template_kwargs", None) or {})
     # Thinking mode belongs to the Model Server; only history preservation is harness-owned.
     template_kwargs.pop("enable_thinking", None)
+    # Hermes turns thinking off for the call after a `length` reply with no text, with a top-level
+    # `reasoning_effort: none` that a policy endpoint can refuse.
+    kwargs.pop("reasoning_effort", None)
     if preserve_reasoning_history:
         template_kwargs["truncate_history_thinking"] = False
     # Gym rejects chat_template_kwargs at the top level, where the SDK expands extra_body.

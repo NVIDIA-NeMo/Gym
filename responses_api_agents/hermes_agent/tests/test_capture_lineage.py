@@ -134,7 +134,7 @@ def test_every_hermes_call_after_the_first_resolves_to_the_call_before_it(tmp_pa
 
 @pytest.mark.parametrize("gym_config", [True, False])
 def test_session_title_makes_no_model_call(tmp_path, gym_config) -> None:
-    """Hermes's title call goes to the policy's model route with ``reasoning_effort: none``; Gym's config turns it off."""
+    """Gym's configuration keeps Hermes' session titles off, as a guard: the runner passes no session database."""
     probe = """
 import json, sys
 from agent.title_generator import generate_title
@@ -159,3 +159,11 @@ print(json.dumps(generate_title("Fix the failing parser test", main_runtime=runt
     else:
         assert json.loads(completed.stdout.splitlines()[-1]) == "Fix parser test"
         assert [request.get("reasoning_effort") for request in model.requests] == ["none"]
+
+
+def test_truncated_reply_without_text_keeps_thinking_mode_with_the_model_server(tmp_path) -> None:
+    """Hermes turns thinking off with ``reasoning_effort: none`` after a ``length`` reply with no text; Gym drops it."""
+    with _ModelServer([_served("", finish_reason="length"), _served("All done.")]) as model:
+        _run(_payload(model.base_url, max_turns=3), tmp_path)
+
+    assert [request.get("reasoning_effort") for request in model.requests] == [None, None]

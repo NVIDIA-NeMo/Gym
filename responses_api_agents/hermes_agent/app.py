@@ -554,8 +554,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "checkpoints": {
                 "enabled": self.config.checkpoints_enabled,
             },
-            # Hermes titles a new session with one more call to the policy's model route after the turn, with
-            # `reasoning_effort: none`, which a policy endpoint can refuse. A Gym session needs no title.
+            # A Gym session needs no title. Hermes titles a session only when it has a session database, which the
+            # runner does not pass, so this keeps titles off if that changes.
             "auxiliary": {"title_generation": {"enabled": False}},
         }
         if mcp_accesses:
