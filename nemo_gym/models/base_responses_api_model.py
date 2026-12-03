@@ -28,7 +28,7 @@ import sys
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
-from typing import Any, ClassVar, Iterable, Optional
+from typing import Any, ClassVar, Iterable, Optional, TypedDict
 from uuid import uuid4
 
 import orjson
@@ -37,7 +37,8 @@ from anyio import CancelScope
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, model_validator
+from openai.types.shared import ReasoningEffort
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter, ValidationError, model_validator
 
 from nemo_gym.config.global_config import model_call_sampling_config
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
@@ -340,7 +341,8 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "Responses `reasoning.effort`, as a /v1/responses request states it. Off by default, which drops the "
             "effort: the Claude Code CLI states one in every request, `high` unless configured, and a backend can "
             "refuse a level that it does not serve. Servers that do not send their backend the reasoning effort of "
-            "a request refuse the setting at startup."
+            "a request refuse the setting at startup. A request whose `output_config` is neither null nor an object, "
+            "or whose effort the pinned OpenAI SDK does not list, is refused with 422."
         ),
     )
     stream_keepalive_s: Optional[float] = Field(
@@ -992,6 +994,8 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         Anthropic SSE event stream. Servers may override this for native Messages handling.
         ``stream_keepalive_s`` holds the event stream open while the call runs.
         """
+        if self.config.forward_anthropic_reasoning_effort:
+            _validate_forwarded_output_config(body)
         params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(
             body, forward_reasoning_effort=self.config.forward_anthropic_reasoning_effort
         )
@@ -1139,6 +1143,29 @@ def _validate_responses_params(body: dict) -> NeMoGymResponseCreateParamsNonStre
         return NeMoGymResponseCreateParamsNonStreaming.model_validate(body)
     except ValidationError as exc:
         raise RequestValidationError([{**error, "loc": ("body", *error["loc"])} for error in exc.errors()]) from exc
+
+
+class _ForwardedOutputConfig(TypedDict, total=False):
+    """What ``forward_anthropic_reasoning_effort`` reads of the ``output_config`` of a /v1/messages body."""
+
+    effort: ReasoningEffort
+
+
+_FORWARDED_OUTPUT_CONFIG_ADAPTER = TypeAdapter(Optional[_ForwardedOutputConfig])
+
+
+def _validate_forwarded_output_config(body: dict) -> None:
+    """Refuse a /v1/messages body whose ``output_config`` cannot state the effort to forward.
+
+    The refusal is FastAPI's standard 422, as for a /v1/responses body, and names ``output_config`` or its
+    ``effort``. A body without the field, or with a null one, states no effort and passes.
+    """
+    try:
+        _FORWARDED_OUTPUT_CONFIG_ADAPTER.validate_python(body.get("output_config"))
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [{**error, "loc": ("body", "output_config", *error["loc"])} for error in exc.errors(include_url=False)]
+        ) from exc
 
 
 def _validate_chat_params(body: dict) -> NeMoGymChatCompletionCreateParamsNonStreaming:
