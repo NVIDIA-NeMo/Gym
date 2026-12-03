@@ -376,8 +376,9 @@ def merge_model_call_capture_into_record(
     records. Raw request and response payloads remain in the capture store. ``model_call_payloads`` chooses what
     the attachment copies: ``inline`` copies both, ``reference`` copies the response and names each request's
     capture line in a ``payload_ref`` instead, ``none`` copies neither but still names the capture line. Without it,
-    ``include_payloads`` chooses between ``inline`` and call metadata only (no ``payload_ref``). Only ``inline`` reads requests at all: the other modes read the capture one line
-    at a time without request histories, so memory grows with the responses kept, not with the conversation.
+    ``include_payloads`` chooses between ``inline`` and call metadata only (no ``payload_ref``). Only ``inline``
+    reads requests at all: the other modes read the capture one line at a time without request histories, so memory
+    grows with the responses kept, not with the conversation.
     Capture/read/join failures are attached as ``gaps``. The harness output and reward are not modified. A rollout
     with no outstanding claim has its claims file deleted.
     """

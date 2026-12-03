@@ -4483,7 +4483,8 @@ class TestCachedDeliverableReuse:
         assert modes == [model_call_payloads, model_call_payloads]
         calls = [call for row in persisted for call in row["ng_model_call_capture"]["calls"]]
         assert calls and all(call.get("request") is None for call in calls)
-        assert all(("payload_ref" in call) == (model_call_payloads == "reference") for call in calls)
+        # `none` keeps no request either, but names each call's capture line, as `reference` does.
+        assert all(("payload_ref" in call) == (model_call_payloads in ("reference", "none")) for call in calls)
 
     @pytest.mark.parametrize("held", [0, 1], ids=["dispatched", "reused"])
     async def test_a_cancel_while_calls_are_joined_still_saves_the_finished_rollout(

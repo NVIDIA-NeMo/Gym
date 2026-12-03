@@ -2806,14 +2806,12 @@ async def run_e2e_multistage(
         )
         if capture_dirs and not no_result:
             # Off the event loop: the merge waits on the claims file's lock. The row keeps what `model_call_payloads`
-            # asks for, and nothing of a redacted history, as in collection.
-            redacted = _has_observation_gap(result, "multimodal_history_redacted")
-            await asyncio.to_thread(
-                merge_model_call_capture_into_record,
-                result,
-                capture_dirs,
-                model_call_payloads="none" if redacted else model_call_payloads,
-            )
+            # asks for, and of a redacted history only call metadata, as in collection.
+            if _has_observation_gap(result, "multimodal_history_redacted"):
+                kept: dict[str, Any] = {"include_payloads": False}
+            else:
+                kept = {"model_call_payloads": model_call_payloads}
+            await asyncio.to_thread(merge_model_call_capture_into_record, result, capture_dirs, **kept)
         if "ng_model_call_capture" in result or "ng_agent_observations" in result or NG_TRAJECTORY_KEY in result:
             _attach_trajectory_record(row, result, schema_version=trajectory_schema_version)
         _attach_ng_perf(result, observability_enabled=observability_enabled, rollout_latency_ms=rollout_latency_ms)
