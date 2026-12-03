@@ -79,6 +79,7 @@ from nemo_gym.models.token_capture.protocols import (
     RolloutRemovalPayload,
     RolloutRetiredError,
 )
+from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns
 from nemo_gym.models.token_capture.records import CallIdentity, ParentResolutionStatus, TokenEntry, cumulative_tokens
 
 
@@ -312,9 +313,17 @@ class LineageNode:
     chain_hash: str = ""
 
 
-def stamp_continuation(entry: TokenEntry, request_items: list[dict]) -> TokenEntry:
+def stamp_continuation(
+    entry: TokenEntry, request_items: list[dict], *, match_chat_tool_reasoning: bool = False
+) -> TokenEntry:
     """Add compact lookup metadata before the token entry is committed."""
-    entry.continuation_fingerprint = assistant_fingerprint(list(request_items) + list(entry.output_items))
+    output_items = list(entry.output_items)
+    entry.continuation_fingerprint = assistant_fingerprint(list(request_items) + output_items)
+    entry.parent_lookup_fingerprint = ""
+    if match_chat_tool_reasoning:
+        request_items = capture_chat_tool_turns(request_items)
+        output_items = capture_chat_tool_turns(output_items)
+        entry.parent_lookup_fingerprint = assistant_fingerprint(list(request_items) + output_items)
     entry.continuation_context_len = len(request_items)
     entry.continuation_context_digest = conversation_digest(request_items)
     entry.fingerprint_version = FINGERPRINT_VERSION
@@ -432,7 +441,8 @@ class RolloutLineage:
 
         ``store_tokens=False`` keeps token arrays in the durable log.
         """
-        if not entry.continuation_fingerprint:
+        lookup_fingerprint = entry.parent_lookup_fingerprint or entry.continuation_fingerprint
+        if not lookup_fingerprint:
             return
         if entry.fingerprint_version is not None and entry.fingerprint_version != FINGERPRINT_VERSION:
             # A different algorithm produced this fingerprint; matching it would be luck.
@@ -458,7 +468,7 @@ class RolloutLineage:
             return
         self.total_tokens += node.cum_len
         self.by_call_id[entry.model_call_id] = node
-        self.by_fingerprint.setdefault(entry.continuation_fingerprint, []).append(entry.model_call_id)
+        self.by_fingerprint.setdefault(lookup_fingerprint, []).append(entry.model_call_id)
         self._index_tool_call_turn(entry.model_call_id, list(entry.output_items or []))
 
     def record(

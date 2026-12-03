@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
 from nemo_gym.rollouts.health.types import (
     ROLLOUT_INDEX_KEY,
@@ -96,6 +97,12 @@ CHECK_REGISTRY: tuple[CheckSpec, ...] = (
         evaluation_scope=CheckScope.ROLLOUT,
         subject=CheckSubject.ROLLOUT,
         reads=frozenset({CheckInput.RECORD, CheckInput.TRAJECTORY}),
+    ),
+    CheckSpec(
+        id="rollout_verifier_error",
+        evaluation_scope=CheckScope.ROLLOUT,
+        subject=CheckSubject.ROLLOUT,
+        reads=frozenset({CheckInput.RECORD}),
     ),
     CheckSpec(
         id="rollout_scored_despite_failure",
@@ -1020,6 +1027,16 @@ def _rollout_tool_call_failed(trajectory: dict[str, Any], subject: dict[str, int
     ]
 
 
+def _rollout_verifier_error(record: dict[str, Any], subject: dict[str, int | str]) -> list[Finding]:
+    if record.get("failure_kind") != VERIFIER_ERROR:
+        return []
+    detail = {"reason": "the verifier reported an error", "failure_kind": VERIFIER_ERROR}
+    failure_reason = record.get("failure_reason")
+    if isinstance(failure_reason, str):
+        detail["failure_reason"] = failure_reason[:200]
+    return [Finding(check="rollout_verifier_error", subject=subject, detail=detail)]
+
+
 def _rollout_scored_despite_failure(record: dict[str, Any], subject: dict[str, int | str]) -> list[Finding]:
     """One finding per rollout whose saved failure events include one a server recorded while carrying on.
 
@@ -1091,6 +1108,7 @@ _ROLLOUT_CHECKS: dict[
     "rollout_tool_call_failed": lambda record, trajectory, bindings, subject: _rollout_tool_call_failed(
         trajectory, subject
     ),
+    "rollout_verifier_error": lambda record, trajectory, bindings, subject: _rollout_verifier_error(record, subject),
     "rollout_scored_despite_failure": lambda record, trajectory, bindings, subject: _rollout_scored_despite_failure(
         record, subject
     ),

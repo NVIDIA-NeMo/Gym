@@ -96,8 +96,10 @@ from fastapi.responses import PlainTextResponse
 from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
+from nemo_gym.config import get_global_config_dict
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.sandbox import AsyncSandbox, SandboxResources, SandboxSpec
+from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -266,8 +268,9 @@ class LitmusAgentConfig(BaseResourcesServerConfig):
     float_rel_tol: float = 1e-6
     float_abs_tol: float = 1e-6
 
-    # Single-key provider config, e.g. {"opensandbox": {...}}. None => no tool.
-    sandbox_provider: Optional[Dict[str, Any]] = None
+    # The name of a top-level sandbox block (e.g. "sandbox") or a single-key
+    # provider config, e.g. {"opensandbox": {...}}. None => no tool.
+    sandbox_provider: Optional[Union[str, Dict[str, Any]]] = None
     # Sandbox creation options (image, resources, ttl_s, ready_timeout_s, env,
     # workdir, metadata, provider_options). Consumed by _build_sandbox_spec.
     sandbox_spec: Dict[str, Any] = Field(default_factory=dict)
@@ -628,6 +631,9 @@ class LitmusAgentResourcesServer(SimpleResourcesServer):
         app.router.lifespan_context = lifespan_wrapper
         return app
 
+    def _named_configs(self) -> Optional[Dict[str, Any]]:
+        return get_global_config_dict() if isinstance(self.config.sandbox_provider, str) else None
+
     def _build_sandbox_spec(self) -> SandboxSpec:
         """Translate the YAML ``sandbox_spec`` mapping into a SandboxSpec.
 
@@ -646,7 +652,10 @@ class LitmusAgentResourcesServer(SimpleResourcesServer):
             workdir=spec.pop("workdir", None),
             env=dict(spec.pop("env", {})),
             files=files,
-            metadata=dict(spec.pop("metadata", {})),
+            metadata={
+                **resolve_provider_metadata(self.config.sandbox_provider, self._named_configs()),
+                **spec.pop("metadata", {}),
+            },
             resources=SandboxResources.from_mapping(spec.pop("resources", {})),
             entrypoint=spec.pop("entrypoint", None),
             provider_options=dict(spec.pop("provider_options", {})),
@@ -678,7 +687,8 @@ class LitmusAgentResourcesServer(SimpleResourcesServer):
                 del self._sessions[session_id]
                 session = None
             if session is None:
-                sandbox = AsyncSandbox(self.config.sandbox_provider, self._build_sandbox_spec())
+                provider = resolve_provider_config(self.config.sandbox_provider, self._named_configs())
+                sandbox = AsyncSandbox(provider, self._build_sandbox_spec())
                 session = _SandboxSession(sandbox=sandbox)
                 self._sessions[session_id] = session
                 # A cancelled request must not cancel provider.create before AsyncSandbox receives its handle.

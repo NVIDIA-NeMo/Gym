@@ -178,6 +178,21 @@ def test_an_overridden_seed_keeps_a_mode_its_reply_sets_and_a_server_without_one
     assert "verifier_mode" not in undeclared
 
 
+@pytest.mark.parametrize("dump_reply", [False, True], ids=["typed", "dict"])
+def test_seed_preserves_an_explicit_none_over_the_class_verifier_mode(dump_reply: bool) -> None:
+    class ExplicitNone(_CodeVerifier):
+        async def seed_session(
+            self, body: ResourcesSeedSessionRequest
+        ) -> ResourcesSeedSessionResponse | dict[str, Any]:
+            reply = ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id, verifier_mode="none")
+            return reply.model_dump(mode="json") if dump_reply else reply
+
+    response = _resources(ExplicitNone).post("/seed_session", json=SEED)
+
+    assert response.status_code == 200
+    assert response.json()["verifier_mode"] == "none"
+
+
 def test_resources_can_declare_a_grader_image_without_replacing_the_agent_group() -> None:
     class MathVerifier(_CodeVerifier):
         def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
