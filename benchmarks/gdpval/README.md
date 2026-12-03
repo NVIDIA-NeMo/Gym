@@ -436,6 +436,10 @@ The headline is `comparison/eval_elo`, the eval model's Elo with the references'
 [Aggregate metrics](#aggregate-metrics)). It is on the leaderboard's scale only while the anchors match the
 leaderboard, so update the `elo` values and the references together.
 
+The reference deliverables are part of the score: each task is judged against them. The entry does not pin which
+copy of each reference model's deliverables a run uses, so two runs with different copies can get different Elos
+under the same name. Compare only runs that used the same reference set.
+
 ## Agent settings
 
 The benchmark config sets these Stirrup agent keys on
