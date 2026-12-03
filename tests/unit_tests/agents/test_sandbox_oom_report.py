@@ -138,6 +138,16 @@ class _UnstoppableAgent(_Agent):
         return state.session
 
 
+class _FailsAfterTheKill(_StoppableAgent):
+    """Its activation ends with another failure than the kill that its sandbox session recorded."""
+
+    async def _activation(self, state: _State) -> NeMoGymResponse:
+        try:
+            return await super()._activation(state)
+        except NgFailureEvent as kill:
+            raise sandbox_failure(operation="collect", failure_kind=PROVIDER_IO_TIMEOUT, **SANDBOX) from kill
+
+
 def serve(agent_class: type[_Agent], *, report: bool, exec_results: list, stage_activation=None) -> TestClient:
     """A client of an agent of ``agent_class``. The agent's sandbox answers its commands with ``exec_results`` in
     turn, and every later command with success."""
@@ -256,6 +266,21 @@ def test_with_the_setting_other_failures_stay_the_activations_error(case) -> Non
     report = FailureHeader.decode(reply.headers)
     assert report.events[report.failure_id].cause_id == failure.event_id
     assert all(record["kind"] == "agent_invocation" for record in closed.json()["agent_observations"]["records"])
+
+
+def test_with_the_setting_a_failure_after_the_recorded_kill_stays_the_activations_error() -> None:
+    """The reply is only for the failure that the sandbox session recorded as the kill. An activation that ends with
+    another failure, raised from that kill, ends with that other failure, although the session holds a kill."""
+    kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
+    client = serve(_FailsAfterTheKill, report=True, exec_results=[kill])
+    with client:
+        assert client.post("/v1/agent_sessions", json=SEED).status_code == 200
+        reply = client.post("/v1/responses", json=ACTIVATION)
+
+    assert reply.status_code == 500, reply.text
+    report = FailureHeader.decode(reply.headers)
+    raised = report.events[report.events[report.failure_id].cause_id]
+    assert (raised.failure_kind, raised.cause_id) == (PROVIDER_IO_TIMEOUT, kill.event_id)
 
 
 def test_report_sandbox_oom_adds_the_outcome_and_the_observation_to_a_failed_reply() -> None:
