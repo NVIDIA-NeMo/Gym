@@ -283,7 +283,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             self._sqlite_sandbox_config = self.config.sandbox_config.with_no_network(self._sandbox_provider)
             # sandbox_config.metadata, such as the shipped benchmark label, goes over these in each sandbox.
             self._sandbox_metadata = resolve_provider_metadata(self.config.sandbox_provider, named_configs)
-            self._check_paired_verifier_memory(named_configs)
+            self._check_paired_verifier_group(named_configs)
+            self._warn_about_whole_database_uploads()
         elif self.config.dialect == "spark":
             # Imported here so the default SQLite path needs neither pandas nor pyspark/JVM.
             from resources_servers.bird_sql.setup_bird_spark import ensure_bird_spark
@@ -301,16 +302,17 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 check_bird_postgres(self._databases_dir, self.config.postgres_dsn)
             self._postgres = PostgresPool(self.config.postgres_dsn, self.config.max_concurrency)
 
-    def _check_paired_verifier_memory(self, named_configs: Mapping[str, Any]) -> None:
-        """Refuse an Environment Server pairing whose verifier group has no memory above the runner's cap.
+    def _check_paired_verifier_group(self, named_configs: Mapping[str, Any]) -> None:
+        """Refuse an Environment Server pairing whose verifier group has no memory above the runner's cap, and warn
+        when its CPUs differ from this server's own sandboxes.
 
         The shipped pairing aliases ``sandbox_config.resources``, but a YAML alias is copied when the file loads, so an
         override of one side does not reach the other. A large query can kill a group without room above
         ``memory_limit_mib``, masking a row that a fresh sandbox, such as a re-verification's, scores as the model's.
+        On other CPUs, a query near its time limit can time out in one placement and not the other.
         """
         limit = self.config.sandbox_config.memory_limit_mib
-        if limit is None:
-            return
+        own_cpu = self.config.sandbox_config.resources.cpu
         for instance, block in named_configs.items():
             servers = block.get("environment_servers") if isinstance(block, Mapping) else None
             for server in servers.values() if isinstance(servers, Mapping) else ():
@@ -318,14 +320,36 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     continue
                 # Without verifier_sandbox, the verifier group starts from the agent's sandbox_config.
                 group = server.get("verifier_sandbox") or server.get("sandbox_config") or {}
-                memory = (group.get("resources") or {}).get("memory_mib")
+                resources = group.get("resources") or {}
+                memory, cpu = resources.get("memory_mib"), resources.get("cpu")
                 # An environment-variable interpolation arrives as text.
-                if memory is not None and float(memory) <= limit:
+                if limit is not None and memory is not None and float(memory) <= limit:
                     raise ValueError(
                         f"{instance} lends bird_sql a verifier group with {memory} MiB of memory, not above "
                         f"sandbox_config.memory_limit_mib ({limit}): set its verifier_sandbox.resources together with "
                         "bird_sql's sandbox_config.resources"
                     )
+                if cpu is not None and own_cpu is not None and float(cpu) != float(own_cpu):
+                    logger.warning(
+                        "%s lends bird_sql a verifier group with %s CPUs, but bird_sql's own sandboxes (a grade nothing "
+                        "lends a group for, such as a re-verification) get %s: a query near its time limit can grade "
+                        "differently in the two. Set its verifier_sandbox.resources together with bird_sql's "
+                        "sandbox_config.resources.",
+                        instance,
+                        cpu,
+                        own_cpu,
+                    )
+
+    def _warn_about_whole_database_uploads(self) -> None:
+        """E2B's upload reads the whole file into memory, so each grade without databases_dir holds its database."""
+        if "e2b" in self._sandbox_provider and self.config.sandbox_config.databases_dir is None:
+            logger.warning(
+                "bird_sql uploads each row's database to every E2B sandbox it grades in, and E2B's upload reads the "
+                "whole file into this server's memory: up to about 600 MB per grade for BIRD dev, at up to "
+                "max_concurrency (%d) grades at once. Set sandbox_config.databases_dir to a template that holds the "
+                'databases (see the README, "Providers").',
+                self.config.max_concurrency,
+            )
 
     def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's group starts from the image this server grades with, and each grade writes under

@@ -227,6 +227,49 @@ def test_startup_refuses_a_paired_verifier_group_without_memory_above_the_cap(
         BirdSqlResourcesServer(config=config, server_client=client)
 
 
+@pytest.mark.parametrize("paired_cpu, warned", [(2, True), (1, False)], ids=["other_cpus", "same_cpus"])
+def test_startup_warns_when_the_paired_verifier_group_has_other_cpus(tmp_path, monkeypatch, caplog, paired_cpu, warned):
+    """A query near its time limit could time out in one placement and not the other."""
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
+    client = server_client()
+    environment = {
+        "resources_server": {"type": "resources_servers", "name": "bird_sql_resources_server"},
+        "verifier_sandbox": {"provider": "sandbox", "resources": {"cpu": paired_cpu, "memory_mib": 4096}},
+    }
+    client.global_config_dict = {
+        "bird_sql_environment_server": {"environment_servers": {"single_agent_turn_legacy": environment}},
+        "cache_dir": str(tmp_path),
+    }
+    settings = local_sandbox_settings(tmp_path)
+    settings["sandbox_config"]["resources"] = {"cpu": 1, "memory_mib": 4096}
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1", port=20099, entrypoint="", name="bird_sql_resources_server", **settings
+    )
+
+    with caplog.at_level(logging.WARNING, logger="resources_servers.bird_sql.app"):
+        BirdSqlResourcesServer(config=config, server_client=client)
+
+    assert ("a verifier group with 2 CPUs" in caplog.text) is warned
+
+
+@pytest.mark.parametrize("databases_dir, warned", [(None, True), ("/data/bird", False)], ids=["uploads", "mounted"])
+def test_startup_warns_when_e2b_would_upload_every_database(tmp_path, monkeypatch, caplog, databases_dir, warned):
+    """E2B's upload reads the whole file into memory, up to about 600 MB for each concurrent BIRD dev grade."""
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
+    client = server_client()
+    client.global_config_dict = {"cache_dir": str(tmp_path)}
+    settings = local_sandbox_settings(tmp_path)  # an inline E2B provider block
+    settings["sandbox_config"]["databases_dir"] = databases_dir
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1", port=20099, entrypoint="", name="bird_sql_resources_server", **settings
+    )
+
+    with caplog.at_level(logging.WARNING, logger="resources_servers.bird_sql.app"):
+        BirdSqlResourcesServer(config=config, server_client=client)
+
+    assert ("E2B's upload reads the whole file" in caplog.text) is warned
+
+
 # ---------------------------------------------------------------------------
 # extract_sql_from_response
 # ---------------------------------------------------------------------------
