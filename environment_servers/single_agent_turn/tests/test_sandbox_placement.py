@@ -12,9 +12,10 @@ from environment_servers.single_agent_turn.tests.test_attempt_sandbox import MOD
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import _Provider as _ModelOnlyProvider
 from nemo_gym.agents import AGENT_OWNED_SANDBOX_ID_HEADER, AgentSeedSessionRequest
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, PREPARE_SANDBOX_PATH, ResourcesPrepareSandboxRequest
-from tests.helpers.single_agent_turn import _environment_server, _request, _Response, _sandbox_access
+from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response, _sandbox_access
 
 
 AGENT_PATH = "/ng-rollout/rollout-a2/v1/responses"
@@ -345,7 +346,7 @@ async def test_a_group_no_attempt_can_start_is_refused_at_seed_before_the_agents
     assert provider.boxes == {}
 
 
-def _verifier_only_server(provider: _Provider) -> tuple[Any, Any]:
+def _verifier_only_server(provider: _Provider | None) -> tuple[Any, Any]:
     server, client = _lending_server(
         provider,
         sandbox_provider=None,
@@ -394,17 +395,47 @@ async def test_verifier_only_refuses_incompatible_resources_before_agent_seed(se
     assert provider.boxes == {}
 
 
-async def test_verifier_only_provider_failure_never_dispatches_host_verification() -> None:
+@pytest.mark.parametrize("stage", ["seed", "verification"])
+async def test_invalid_e2b_provider_option_is_terminal(stage: str) -> None:
+    if stage == "seed":
+        server, client = _lending_server(None)
+        config = server.config.sandbox_config
+    else:
+        server, client = _verifier_only_server(None)
+        config = server.config.verifier_sandbox
+    client.global_config_dict["attempt_sandboxes"] = {"e2b": {}}
+    config.provider_options = {"resource_requests": 123}
+
+    result = await server.run_request(_request())
+
+    assert result.result is None
+    assert (result.failure.stage, result.failure.terminal, result.failure.failure_kind) == (
+        stage,
+        True,
+        PROVIDER_SETUP_FAILED,
+    )
+    assert "resource_requests" in result.failure.failure_reason
+    assert "/verify" not in _paths(client)
+    if stage == "seed":
+        assert AGENT_PATH not in _paths(client)
+    else:
+        assert result.failure.partial_response == _agent_response()
+
+
+@pytest.mark.parametrize(
+    "cause", [SandboxCreateError("grader unavailable"), TimeoutError("provider timed out"), TypeError("bad response")]
+)
+async def test_verifier_only_provider_failure_never_dispatches_host_verification(cause: Exception) -> None:
     provider = _Provider()
     server, client = _verifier_only_server(provider)
-    provider.fail_create = SandboxCreateError("grader unavailable")
+    provider.fail_create = cause
 
     result = await server.run_request(_request())
 
     assert _agent_seed(client).sandbox_access is None
     assert result.result is None
     assert (result.failure.stage, result.failure.terminal) == ("verification", False)
-    assert "grader unavailable" in result.failure.failure_reason
+    assert str(cause) in result.failure.failure_reason
     assert "/verify" not in _paths(client)
     assert provider.running() == []
 
