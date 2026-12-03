@@ -28,17 +28,21 @@ pins, checks every file against the release manifest's SHA-256, restores the exe
 recorded in `task-modes.json`, and writes the 20 task folders into `environments/harbor/shellbench/`
 unchanged. The download is cached under `benchmarks/shellbench/data/` (gitignored). To use a
 different release, update `SOURCE_REVISION` and `RELEASE_MANIFEST_SHA256` in `prepare.py`, or point
-`SHELLBENCH_TASKS_DIR` at a local `tasks/` folder.
+`SHELLBENCH_TASKS_DIR` at a local `tasks/` folder. A `SHELLBENCH_TASKS_DIR` folder is copied as it is:
+its files are not checked against the release manifest and its executable bits are not restored.
 
 ## Scoring
 
-Each harness runs for up to 1,800 seconds (the task's `[verifier].timeout_sec`). When the agent
-finishes or the budget runs out, the task's `tests/test.sh` grades the sandbox state. Some tasks
-invoke an LLM judge; set these before running when they apply:
+When the agent finishes, the task's `tests/test.sh` grades the sandbox state. Time limits vary by task.
 
-- `AGENT_JUDGE_API_URL`
-- `AGENT_JUDGE_MODEL`
-- `AGENT_JUDGE_API_KEY`
+19 of the 20 tasks grade with an LLM judge. Their `[verifier].env` reads the judge from the
+environment of the process that runs `gym eval run` (or `gym dataset validate`), so export these in
+that shell:
+
+- `AGENT_JUDGE_API_KEY` (required: without it those tasks' verifiers fail)
+- `AGENT_JUDGE_API_URL` and `AGENT_JUDGE_MODEL` (set both or neither; with neither, the judge calls
+  OpenAI's `gpt-6.1-sol` directly, the model that made the judge's reference labels; any other
+  endpoint is called through Chat Completions)
 
 ## Configuration
 
