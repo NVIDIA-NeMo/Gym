@@ -1,36 +1,59 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 config_paths:
 - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 
-swebench_verified_opencode_sandboxed_agent:
+# Every OpenCode pairing inherits these session settings. The digest pins the mounted x86_64 glibc 1.17.11 binary.
+opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      opencode_version: 1.17.11
+      num_workers: 4
+      context_window: 262144
+      max_output_tokens: 262144
+      timeout: 3600
+      # The collector bounds admission; do not queue a large batch behind the adapter's default eight slots.
+      concurrency: ${oc.select:num_samples_in_parallel,16384}
+      session_project_config: true
+      sandbox_executable_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret (public runtime digest)
+      # This is read by the Gym process, so the source must be visible inside its container.
+      local_ripgrep_binary_path: ${oc.env:LOCAL_RIPGREP_BINARY_PATH,/lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/Gym/results/rg}
+      ripgrep_upload_concurrency: 1024
+      sandbox_ripgrep_sha256: f401154e2393f9002ac77e419f9ee5521c18f4f8cd3e32293972f493ba06fce7  # pragma: allowlist secret (public runtime digest)
+      opencode_config:
+        compaction:
+          auto: false
+          prune: false
 
-swebench_multilingual_opencode_sandboxed_agent:
+swebench_verified_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
 
-deepswe_opencode_sandboxed_agent:
+swebench_multilingual_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
 
-swebench_pro_opencode_sandboxed_agent:
+deepswe_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install_cached_opencode.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
-      remote_opencode_musl_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64-musl-v1.17.11
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
 
-terminal_bench_2_1_opencode_sandboxed_agent:
+swebench_pro_opencode_agent:
   responses_api_agents:
-    opencode_sandboxed_agent:
-      remote_opencode_install_script_path: /mnt/s3-data/data/bxyu/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+    opencode_agent:
+      # Pro includes musl images. Use the adapter's verified platform-specific installer instead of a glibc-only pin.
+      sandbox_executable_path: null
+      sandbox_executable_sha256: null
+
+terminal_bench_2_1_opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+
 terminal_bench_2_1_opencode_resources_server:
   resources_servers:
     terminal_bench_2_1:
@@ -49,66 +72,6 @@ terminal_bench_2_1_terminus_2_sandboxed_resources_server:
         metadata:
           nemo.nvidia.com/resources: custom
 
-swe_rebench_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
-      datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
-scale_swe_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
-      datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
-swemer_v1_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
-      datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
-swemer_v2_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
-      datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
-swe_next_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
-      opencode_max_context_window: 262144
-      sandbox_timeout: 3600
-      datasets: []
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
-      opencode_config:
-        compaction:
-          auto: false
-          prune: false
 swe_rebench_resources_server:
   resources_servers:
     swe_rebench:
@@ -153,6 +116,60 @@ swe_next_resources_server:
   resources_servers:
     swe_next:
       evaluation_timeout: 1200
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+deepswe_external1_opencode_resources_server:
+  resources_servers:
+    deepswe_external1:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+r2e_gym_resources_server:
+  resources_servers:
+    r2e_gym:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swe_gym_resources_server:
+  resources_servers:
+    swe_gym:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swemer_ultra_resources_server:
+  resources_servers:
+    swemer_ultra:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swemer_oml_resources_server:
+  resources_servers:
+    swemer_oml:
+      sandbox_config:
+        env:
+          OPENCODE_VERSION: 1.17.11
+          OPENCODE_DISABLE_AUTOUPDATE: '1'
+          OPENCODE_DISABLE_SHARE: '1'
+          OPENCODE_DISABLE_MODELS_FETCH: 'true'
+swe_internal_v1_resources_server:
+  resources_servers:
+    swe_internal_v1:
       sandbox_config:
         env:
           OPENCODE_VERSION: 1.17.11

@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Build prerequisites only. Advance source commits after each reviewed port step.
+config_paths:
+  - benchmarks/nemotron_3.5_super/build_container_configs/current_sota_aga.yaml
+
+output_container_fpath: results/vllm/nt4-build-contract-step1.sqsh
+
+gym:
+  branch: bxyu/harness-benchmark-agnostic
+  commit: 8ba054836440f0a9a1b2af3273b03a427368b916
+
+vllm:
+  branch: bxyu/v0.32.0-nt4
+  commit: f7d99d425614f5a08e5a1a6c0f9c0b13f5dd7e57
+  precompiled_wheel_commit: v0.32.0
+  precompiled_wheel_sha: 5df63a7203cdb9328d824a27b682e77c7b9928be
+  dependency_overrides:
+    - torch==2.13.0
+    - triton==3.7.1
+    - nvidia-cutlass-dsl[cu13]==4.8.0
+    - apache-tvm-ffi==0.1.11
+    - nvidia-cudnn-frontend[cutedsl]==1.31.0
+    - flash-attn-4==4.0.0b34
+    - nvidia-nccl-cu13==2.30.7
+    - nccl4py==0.6.0
+    - cuda-bindings==13.4.4
+    - cuda-core==1.2.2
+    - cuda-pathfinder==1.8.3
+    - cuda-python==13.4.4
+    - cuda-toolkit==13.0.3.0
+    - nvidia-cudnn-cu13==9.20.0.48
+    - nvidia-cutlass-dsl-libs-base==4.8.0
+    - nvidia-cutlass-dsl-libs-core==4.8.0
+    - nvidia-cutlass-dsl-libs-cu12==4.8.0
+    - nvidia-cutlass-dsl-libs-cu13==4.8.0
+    - quack-kernels==0.6.5
+    - nvidia-cuda-nvcc==13.4.92
+    - nvidia-nvjitlink==13.4.92
+    - nvidia-cuda-runtime==13.0.96
+    - nvidia-cuda-nvrtc==13.0.88
+    - nvidia-cuda-cupti==13.0.85
+    - nvidia-cublas==13.1.1.3
+    - nvidia-cufft==12.0.0.61
+    - nvidia-curand==10.4.0.35
+    - nvidia-cusolver==12.0.4.66
+    - nvidia-cusparse==12.6.3.3
+    - nvidia-cusparselt-cu13==0.8.1
+    - nvidia-nvshmem-cu13==3.4.5
+    - nvidia-cufile==1.15.1.6
+    - nvidia-nvtx==13.0.85
+    - torch-c-dlpack-ext==0.1.5
+    - nvidia-cuda-crt==13.4.92
+    - nvidia-nvvm==13.4.92
+
+flashinfer:
+  branch: bxyu/v0.7.0.post1-nt4
+  commit: 4fcd604cffbe98079d88c58e4c4a6ea6a1299ad5
+
+vllm_router:
+  branch: bxyu/nemo-rl-pd
+  commit: 7ed5944c51a0a5eea8bb50a1d10ac4cfe8d83136
+
+mooncake:
+  branch: bxyu/v0.3.13.post1-rl
+  commit: ce49df3a5fde58ce8958811f15feed8a4c513786
+
+# No checkpoint is loaded by this build.
+warmup: null
+run: null

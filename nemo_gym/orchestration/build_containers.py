@@ -8,7 +8,7 @@ from asyncio import create_subprocess_shell
 from asyncio.subprocess import PIPE, STDOUT
 from collections.abc import Iterator
 from contextlib import contextmanager
-from os import killpg
+from os import environ, killpg
 from pathlib import Path
 from shlex import join, quote, split
 from signal import SIGKILL, SIGTERM
@@ -24,7 +24,52 @@ from nemo_gym.config.config_types import BaseNeMoGymCLIConfig
 from nemo_gym.config.global_config import get_global_config_dict
 
 
-class FlashInferConfig(BaseNeMoGymCLIConfig):
+class GitSourceConfig(BaseNeMoGymCLIConfig):
+    """Select a branch, or an immutable commit fetched and verified during the build."""
+
+    repo: str
+    branch: str
+    commit: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{40}$",
+        description="Exact source commit. Takes precedence over branch; the build fails if it cannot be fetched.",
+    )
+
+
+class GymConfig(GitSourceConfig):
+    """Install Gym in /opt/Gym_venv and prefetch server environments in /opt/uv_venvs.
+
+    args accepts the same argv list or shell-style string as run.args. Config paths
+    are relative to the fetched /opt/Gym checkout. env_yaml is a host file mounted
+    at /opt/Gym/env.yaml for this build stage only; its contents are not copied.
+    """
+
+    repo: str = "https://github.com/NVIDIA-NeMo/Gym"
+    branch: str = "main"
+    args: list[str] = Field(min_length=1)
+    env_yaml: Path | None = None
+    skip_prepare: bool = False
+
+    @field_validator("args", mode="before")
+    @classmethod
+    def parse_args(cls, value: object) -> object:
+        """Accept quoted CLI arguments and line continuations without shell expansion."""
+        if isinstance(value, str):
+            return split(value.replace("\\\n", ""))
+        return value
+
+    @field_validator("env_yaml")
+    @classmethod
+    def validate_env_yaml(cls, value: Path | None) -> Path | None:
+        """Resolve the host mount source and reject Pyxis mount delimiters."""
+        if value is not None:
+            value = value.expanduser().resolve()
+            if any(character in str(value) for character in (":", ",", "\0", "\n")):
+                raise ValueError("gym.env_yaml cannot contain colons, commas, NUL bytes, or newlines")
+        return value
+
+
+class FlashInferConfig(GitSourceConfig):
     repo: str
     branch: str
     invalidate_modules: List[str]
@@ -32,16 +77,25 @@ class FlashInferConfig(BaseNeMoGymCLIConfig):
     cpus_per_task: int
 
 
-class VLLMConfig(BaseNeMoGymCLIConfig):
+class VLLMConfig(GitSourceConfig):
     """Install vLLM Python and Rust sources while reusing a compatible CUDA/C++ wheel."""
 
     repo: str
     branch: str
     version: str
     precompiled_wheel_commit: str
+    precompiled_wheel_sha: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{40}$",
+        description="Expected commit for the native wheel ref. Reject a moved tag before installing packages.",
+    )
+    dependency_overrides: List[str] = Field(
+        default_factory=list,
+        description="Requirements installed alongside vLLM and overriding its transitive dependency pins.",
+    )
 
 
-class MooncakeConfig(BaseNeMoGymCLIConfig):
+class MooncakeConfig(GitSourceConfig):
     """Build Mooncake's CUDA 13 Transfer Engine and Store from source."""
 
     repo: str
@@ -51,7 +105,7 @@ class MooncakeConfig(BaseNeMoGymCLIConfig):
     extra_apt_packages: Optional[List[str]] = None
 
 
-class VLLMRouterConfig(BaseNeMoGymCLIConfig):
+class VLLMRouterConfig(GitSourceConfig):
     """Build and install the router with the worker load-accounting fix."""
 
     repo: str
@@ -139,6 +193,14 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
         return value
 
     slurm: Dict[str, Any] = Field(default_factory=dict)
+    slurm_run: dict[str, str | int] = Field(
+        default_factory=dict,
+        description=(
+            "Run-only overrides of slurm account, partition, qos, gpus-per-node, and gres. "
+            "Applies to --run and --run-only; run.env takes precedence. Builds and warmup use slurm."
+        ),
+    )
+    gym: GymConfig | None = None
     vllm: Optional[VLLMConfig] = None
     flashinfer: Optional[FlashInferConfig] = None
     mooncake: Optional[MooncakeConfig] = None
@@ -147,6 +209,14 @@ class BuildContainerConfig(BaseNeMoGymCLIConfig):
     run: Optional[RunConfig] = None
     run_after_build: bool = False
     run_only: bool = False
+    overwrite_existing: bool = False
+    skip_container_copy: bool = Field(
+        default=False,
+        description=(
+            "Use the existing output image without copying input. Requires overwrite_existing; "
+            "configured build and warmup stages still run."
+        ),
+    )
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -211,7 +281,7 @@ async def _run_command(command: str, log_fpath: Path) -> CommandOutput:
 
 
 class BaseBuilder(BaseModel):
-    config: BaseNeMoGymCLIConfig
+    config: GitSourceConfig
 
     # Log file is separate from the config so that we dont have the duplicate this log file property on every config.
     log_file: Path
@@ -260,6 +330,12 @@ class BaseBuilder(BaseModel):
         Returns the head sha
         """
 
+        if self.config.commit is not None:
+            # A branch may advance or disappear after a source freeze. Each build
+            # fetches this exact object and verifies the checked-out commit.
+            print(f"Pinned source for {repo}: {self.config.commit} (branch label: {branch})")
+            return self.config.commit
+
         ref = f"refs/heads/{branch}"
         command_output = await _run_command(f"git ls-remote --exit-code {quote(repo)} {quote(ref)}", self.log_file)
 
@@ -276,6 +352,100 @@ class BaseBuilder(BaseModel):
         return head_sha
 
 
+class GymBuilder(BaseBuilder):
+    """Install the Gym checkout and the configured servers without starting services."""
+
+    config: GymConfig
+    _head_sha: str | None = PrivateAttr(default=None)
+
+    async def perform_preflight_checks(self) -> None:
+        """Check the optional host mount and pin the requested source branch."""
+        self._head_sha = None
+        if self.config.env_yaml is not None and not self.config.env_yaml.is_file():
+            raise FileNotFoundError(f"Gym build env.yaml not found: {self.config.env_yaml}")
+        self._head_sha = await self._preflight_check_git_repo(self.config.repo, self.config.branch)
+
+    def get_srun_command_str(self) -> str:
+        """Build in Gym's own venv, preserving untracked files in an existing checkout."""
+        if self._head_sha is None:
+            raise RuntimeError("Run Gym preflight checks before generating the build command")
+
+        script = dedent(
+            r"""
+            set -Eeuo pipefail
+            export UV_LINK_MODE=hardlink
+            export DEBIAN_FRONTEND=noninteractive
+            python3 -m pip install --upgrade 'uv==0.13.8'
+            hash -r
+            uv --version
+            uv pip install --system fastokens==0.3.1
+            apt-get update
+            apt-get install -y --no-install-recommends git
+            rm -rf /var/lib/apt/lists/*
+
+            cd /opt
+            uv venv --allow-existing --python 3.13.14 Gym_venv
+            source Gym_venv/bin/activate
+            # A mounted env.yaml may already make /opt/Gym nonempty. Reuse the
+            # checkout without deleting untracked or mounted configuration files.
+            mkdir -p Gym
+            cd Gym
+            git init
+            if git remote get-url origin >/dev/null 2>&1; then
+                git remote set-url origin "$GYM_REPO"
+            else
+                git remote add origin "$GYM_REPO"
+            fi
+            git fetch origin "$GYM_HEAD_SHA"
+            git checkout --detach FETCH_HEAD
+            test "$(git rev-parse HEAD)" = "$GYM_HEAD_SHA"
+
+            uv sync --active --extra all
+            # TODO before merge: enable the inference-metrics extra in all and refresh component lockfiles,
+            # then remove this explicit install.
+            uv pip install --python /opt/Gym_venv/bin/python 'prometheus-client>=0.23.1'
+
+            if [[ "$GYM_SKIP_PREPARE" == 0 ]]; then
+                gym eval prepare +num_prepare_benchmark_processes=4 "$@"
+            fi
+            # Install every configured server, including environment servers,
+            # without starting services or making model calls.
+            gym env prefetch "$@" ++uv_venv_dir=/opt/uv_venvs
+            """
+        ).lstrip()
+        # Gym always owns this interpreter, independently of python_executable
+        # used to select an existing vLLM worker venv for the other build stages.
+        return join(["bash", "-c", script, "gym-build", *self.config.args])
+
+    def get_srun_env_vars(self, container_config: BuildContainerConfig) -> dict[str, str]:
+        """Pass only source and preparation settings to the build step."""
+        if self._head_sha is None:
+            raise RuntimeError("Run Gym preflight checks before generating the build environment")
+        return {
+            "GYM_REPO": self.config.repo,
+            "GYM_HEAD_SHA": self._head_sha,
+            "GYM_SKIP_PREPARE": str(int(self.config.skip_prepare)),
+        }
+
+    def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> dict[str, str | bool]:
+        """Reuse build resources and mount env.yaml alongside any shared build mounts."""
+        options: dict[str, str | bool] = {
+            "job-name": "build-gym",
+            "nodes": "1",
+            "ntasks": "1",
+            "segment": "1",
+            "time": str(container_config.slurm.get("time", "01:00:00")),
+            "container-image": str(container_config.output_container_fpath),
+            "no-container-mount-home": True,
+            "container-save": str(container_config.output_container_fpath),
+        }
+        if self.config.env_yaml is not None:
+            mounts = container_config.slurm.get("container-mounts", "")
+            env_mount = f"{self.config.env_yaml}:/opt/Gym/env.yaml:x-create=file"
+            options["container-mounts"] = f"{mounts},{env_mount}" if mounts else env_mount
+        return options
+
+
 class FlashInferBuilder(BaseBuilder):
     config: FlashInferConfig
 
@@ -287,7 +457,7 @@ class FlashInferBuilder(BaseBuilder):
         self._head_sha = await self._preflight_check_git_repo(self.config.repo, self.config.branch)
 
     def get_srun_command_str(self) -> str:
-        """Installation preserves binary packages and invalidates selected modules without JIT."""
+        """Reuse matching binaries, align mismatched packages, and invalidate modules without JIT."""
         if self._head_sha is None:
             raise RuntimeError("Run FlashInfer preflight checks before generating the build command")
 
@@ -307,30 +477,87 @@ class FlashInferBuilder(BaseBuilder):
             git -C "$BUILD_DIR/source" remote add origin "$FLASHINFER_REPO"
             git -C "$BUILD_DIR/source" fetch --depth=1 origin "$FLASHINFER_HEAD_SHA"
             git -C "$BUILD_DIR/source" checkout --detach FETCH_HEAD
+            test "$(git -C "$BUILD_DIR/source" rev-parse HEAD)" = "$FLASHINFER_HEAD_SHA"
             git -C "$BUILD_DIR/source" submodule update --init --recursive --depth=1
 
-            # Python 1: check that the branch and installed Python/cubin packages share
-            # a release. Save the version suffix, back up existing AOT overrides, and
-            # record binary-package versions for comparison after installation.
+            command -v uv >/dev/null || "$BUILD_PYTHON" -m pip install uv
+            # Python 1: check the Python release through metadata before importing
+            # FlashInfer, which rejects mismatched cubins and JIT caches at import time.
+            # Align incompatible binary packages before backing up the existing caches.
+            # Save the version suffix and back up existing AOT overrides.
             # Run outside the checkout so imports refer to the base image's package.
             cd /
-            "$BUILD_PYTHON" - <<'PY'
+            "$BUILD_PYTHON" - "${BUILD_PIP_ARGS[@]}" <<'PY'
             import importlib.metadata as metadata
+            import importlib.util
             import json
             import os
             import shutil
+            import subprocess
+            import sys
             from pathlib import Path
+
+            root = Path(os.environ["BUILD_DIR"])
+            release = (root / "source/version.txt").read_text().strip()
+            version = metadata.version("flashinfer-python")
+            if version.partition("+")[0] != release:
+                raise RuntimeError(f"Slim builds require matching releases: branch={release}, Python={version}")
+            try:
+                cubin_version = metadata.version("flashinfer-cubin")
+            except metadata.PackageNotFoundError:
+                cubin_version = None
+            if cubin_version != version:
+                print(f"Aligning flashinfer-cubin: {cubin_version or 'not installed'} -> {version}", flush=True)
+                subprocess.run(
+                    ["uv", "pip", "install", *sys.argv[1:], "--no-deps", "--only-binary=:all:",
+                     "--index-url", "https://flashinfer.ai/whl", f"flashinfer-cubin==={version}"],
+                    check=True,
+                )
+                if metadata.version("flashinfer-cubin") != version:
+                    raise RuntimeError(f"Failed to install flashinfer-cubin=={version} in {sys.executable}")
+
+            try:
+                jit_version = metadata.version("flashinfer-jit-cache")
+            except metadata.PackageNotFoundError:
+                jit_version = None
+            providers = {
+                dist.metadata["Name"].lower().replace("_", "-"): dist.version
+                for dist in metadata.distributions()
+                if dist.metadata["Name"].lower().replace("_", "-").startswith("flashinfer-jit-cache-")
+            }
+            if jit_version is not None and (
+                not (jit_version == version or jit_version.startswith(version + "+"))
+                or any(provider_version != jit_version for provider_version in providers.values())
+            ):
+                print(f"Aligning flashinfer-jit-cache and providers with FlashInfer {version}", flush=True)
+                # FlashInfer selects a published CUDA wheel compatible with this
+                # interpreter's PyTorch. Reuse the installed set of GPU providers;
+                # a monolithic cache instead uses the visible GPUs in minimal mode.
+                # The CLI downloads shim metadata via pip even when uv installs it.
+                if importlib.util.find_spec("pip") is None:
+                    subprocess.run(
+                        ["uv", "pip", "install", *sys.argv[1:], "--no-deps", "pip"], check=True,
+                    )
+                command = [sys.executable, "-m", "flashinfer", "install-jit-cache-wheel",
+                           "--flashinfer-version", version, "--mode", "minimal"]
+                for provider in sorted(providers):
+                    command.extend(["--sm", provider.removeprefix("flashinfer-jit-cache-")])
+                # The installer must import FlashInfer to repair the broken cache.
+                # Bypass checks only in that child; validate normally here afterwards.
+                subprocess.run(command, check=True, env={**os.environ, "FLASHINFER_DISABLE_VERSION_CHECK": "1"})
+                jit_version = metadata.version("flashinfer-jit-cache")
+                if not (jit_version == version or jit_version.startswith(version + "+")):
+                    raise RuntimeError(f"JIT-cache repair left incompatible versions: Python={version}, cache={jit_version}")
+                for provider in providers:
+                    if metadata.version(provider) != jit_version:
+                        raise RuntimeError(f"JIT-cache provider {provider} does not match {jit_version} after repair")
 
             import flashinfer
             import flashinfer_cubin
             from flashinfer.jit import env
 
-            root = Path(os.environ["BUILD_DIR"])
-            release = (root / "source/version.txt").read_text().strip()
-            version = flashinfer.__version__
-            if version != flashinfer_cubin.__version__ or version.partition("+")[0] != release:
-                raise RuntimeError(f"Slim builds require matching releases: branch={release}, Python={version}, "
-                                   f"cubins={flashinfer_cubin.__version__}")
+            if flashinfer.__version__ != version or flashinfer_cubin.__version__ != version:
+                raise RuntimeError("FlashInfer imports do not match the installed package metadata")
             (root / "local-version").write_text(version.partition("+")[2])
             if env.FLASHINFER_AOT_DIR.exists():
                 shutil.copytree(env.FLASHINFER_AOT_DIR, root / "aot")
@@ -346,8 +573,7 @@ class FlashInferBuilder(BaseBuilder):
             export BUILD_NVEP=0 BUILD_NIXL_EP=0 BUILD_NCCL_EP=0
             # Python 2 (pip): replace only flashinfer-python with this branch. Use the
             # image's build dependencies (--no-build-isolation) and leave runtime
-            # dependencies, including cubins/providers, installed as-is (--no-deps).
-            command -v uv >/dev/null || "$BUILD_PYTHON" -m pip install uv
+            # dependencies, including the aligned cubins/providers, installed as-is (--no-deps).
             uv pip install "${BUILD_PIP_ARGS[@]}" --no-deps --no-build-isolation --force-reinstall "$BUILD_DIR/source"
 
             # Python 3: restore unrelated AOT overrides, remove matching module families
@@ -485,6 +711,10 @@ class VLLMBuilder(BaseBuilder):
             # allowed metadata/documentation changes can differ from that wheel.
             git fetch --depth=1 https://github.com/vllm-project/vllm.git "$VLLM_PRECOMPILED_WHEEL_COMMIT"
             precompiled_base_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+            if [[ -n "${VLLM_PRECOMPILED_WHEEL_SHA:-}" && "$precompiled_base_sha" != "$VLLM_PRECOMPILED_WHEEL_SHA" ]]; then
+                echo "ERROR: native wheel ref resolved to $precompiled_base_sha, expected $VLLM_PRECOMPILED_WHEEL_SHA" >&2
+                exit 1
+            fi
             changed_files=$(git diff --name-only "$precompiled_base_sha" HEAD --)
             unsupported_changes=$(
                 printf '%s\n' "$changed_files" | grep -Ev \
@@ -497,9 +727,23 @@ class VLLMBuilder(BaseBuilder):
             fi
 
             export VLLM_USE_PRECOMPILED=1
+            # setup.py accepts a 40-character SHA. A tag here silently triggers
+            # its search for a different published wheel commit.
+            VLLM_PRECOMPILED_WHEEL_COMMIT="$precompiled_base_sha"
             export VLLM_PRECOMPILED_WHEEL_COMMIT
+            if [[ -n "${VLLM_PRECOMPILED_WHEEL_SHA:-}" ]]; then
+                # A container-level wheel URL must not bypass an explicit pin.
+                unset VLLM_PRECOMPILED_WHEEL_LOCATION
+            fi
             export SETUPTOOLS_SCM_PRETEND_VERSION="$VLLM_VERSION"
-            uv pip install "${BUILD_PIP_ARGS[@]}" . --prerelease=allow --torch-backend=auto --index-strategy unsafe-best-match
+            # Constraints cannot replace a conflicting torch dependency pin. Use
+            # overrides, and request them explicitly so refit-only packages are installed too.
+            if (( $# )); then
+                printf '%s\n' "$@" > "$BUILD_DIR/dependency-overrides.txt"
+                export UV_OVERRIDE="$BUILD_DIR/dependency-overrides.txt"
+            fi
+            uv pip install "${BUILD_PIP_ARGS[@]}" . "$@" \
+                --prerelease=allow --torch-backend=auto --index-strategy unsafe-best-match
 
             # Installation copies wheel Rust artifacts too. Rebuild AFTER installing
             # and unset both reuse switches so the source and launcher stay in sync.
@@ -514,13 +758,76 @@ class VLLMBuilder(BaseBuilder):
                 install -m 755 "$rust_extension" "$installed_vllm_dir/"
             done
 
+            # Check the installed distributions AND the loaded library. A stale
+            # libnccl on the loader path can defeat package-version alignment.
+            cd /
+            "$BUILD_PYTHON" - "$@" <<'VERIFY_DEPENDENCIES'
+            import importlib.metadata as metadata
+            import sys
+
+            from packaging.requirements import Requirement
+
+            requirements = [Requirement(arg) for arg in sys.argv[1:]]
+            requirements = [req for req in requirements if req.marker is None or req.marker.evaluate()]
+            for req in requirements:
+                installed = metadata.version(req.name)
+                print(f"Dependency override: {req.name}=={installed}", flush=True)
+                if not req.specifier.contains(installed, prereleases=True):
+                    raise RuntimeError(f"Dependency override not satisfied: {req}; installed={installed}")
+
+            if any(req.name.lower().replace("_", "-") == "nvidia-nccl-cu13" for req in requirements):
+                import ctypes
+                from pathlib import Path
+
+                import torch
+                from vllm.distributed.device_communicators.pynccl_wrapper import NCCLLibrary
+
+                expected = metadata.version("nvidia-nccl-cu13")
+                expected_parts = tuple(int(part) for part in expected.split("."))
+                major, minor, patch = expected_parts
+                expected_code = major * 10000 + minor * 100 + patch
+                # torch.cuda.nccl.version() reports compile-time header constants.
+                # Resolve the runtime symbol through libtorch_cuda's dependencies,
+                # rather than loading a separate NCCL library by package path.
+                torch_cuda = ctypes.CDLL(str(Path(torch.__file__).parent / "lib/libtorch_cuda.so"))
+                get_version = torch_cuda.ncclGetVersion
+                get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                get_version.restype = ctypes.c_int
+                torch_runtime = ctypes.c_int()
+                status = get_version(ctypes.byref(torch_runtime))
+                if status != 0:
+                    raise RuntimeError(f"PyTorch NCCL runtime version query failed: status={status}")
+                versions = {
+                    "torch": torch_runtime.value,
+                    "vllm": NCCLLibrary().ncclGetRawVersion(),
+                }
+                try:
+                    metadata.version("nccl4py")
+                except metadata.PackageNotFoundError:
+                    pass
+                else:
+                    from nccl.bindings import nccl
+                    versions["nccl4py"] = nccl.get_version()
+                print(
+                    f"NCCL runtime: expected={expected}; loaded={versions}; torch={torch.__version__}; "
+                    f"torch_build_nccl={torch.cuda.nccl.version()}",
+                    flush=True,
+                )
+                for consumer, actual in versions.items():
+                    if actual != expected_code:
+                        raise RuntimeError(
+                            f"{consumer} loaded NCCL {actual}, expected {expected_code}; "
+                            "check LD_LIBRARY_PATH and VLLM_NCCL_SO_PATH"
+                        )
+            VERIFY_DEPENDENCIES
+
             rm -rf /opt/uv/cache /root/.cache/uv /root/.cache/pip /var/lib/apt/lists/* 2>/dev/null || true
             apt-get clean || true
             rm -rf "$BUILD_DIR/source"
             find /usr/lib/aarch64-linux-gnu /usr/local/cuda-13.0 -name '*_static*.a' -delete 2>/dev/null || true
             """
         ).lstrip()
-        return self._build_command(script, "vllm-build")
+        return self._build_command(script, "vllm-build", *self.config.dependency_overrides)
 
     def get_srun_env_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
         """Pass build configuration as literal environment values."""
@@ -528,12 +835,17 @@ class VLLMBuilder(BaseBuilder):
             raise RuntimeError("Run vLLM preflight checks before generating the build environment")
         return {
             **self._python_env_vars(container_config),
-            "BASE_IMAGE": str(container_config.input_container_fpath),
+            "BASE_IMAGE": str(
+                container_config.output_container_fpath
+                if container_config.skip_container_copy
+                else container_config.input_container_fpath
+            ),
             "VLLM_REPO": self.config.repo,
             "VLLM_BRANCH": self.config.branch,
             "VLLM_HEAD_SHA": self._head_sha,
             "VLLM_VERSION": self.config.version,
             "VLLM_PRECOMPILED_WHEEL_COMMIT": self.config.precompiled_wheel_commit,
+            "VLLM_PRECOMPILED_WHEEL_SHA": self.config.precompiled_wheel_sha or "",
         }
 
     def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
@@ -772,7 +1084,11 @@ class MooncakeBuilder(BaseBuilder):
             raise RuntimeError("Run Mooncake preflight checks before generating the build environment")
         return {
             **self._python_env_vars(container_config),
-            "BASE_IMAGE": str(container_config.input_container_fpath),
+            "BASE_IMAGE": str(
+                container_config.output_container_fpath
+                if container_config.skip_container_copy
+                else container_config.input_container_fpath
+            ),
             "MOONCAKE_REPO": self.config.repo,
             "MOONCAKE_BRANCH": self.config.branch,
             "MOONCAKE_HEAD_SHA": self._head_sha,
@@ -796,23 +1112,36 @@ class MooncakeBuilder(BaseBuilder):
         }
 
 
+def _print_stage_progress(stages: dict[str, str]) -> None:
+    """Print the ordered build plan as plain text so redirected logs stay readable."""
+    print(
+        "\n" + "\n".join(f"{index}. [{name}] {status}" for index, (name, status) in enumerate(stages.items(), 1)),
+        flush=True,
+    )
+
+
 @contextmanager
-def _timed_stage(name: str) -> Iterator[None]:
-    """Report wall time, including preflight checks and time waiting for Slurm."""
+def _timed_stage(name: str, stages: dict[str, str]) -> Iterator[None]:
+    """Report progress and wall time, including preflight checks and Slurm waits."""
     start = perf_counter()
-    print(f"[{name}] starting", flush=True)
-    status = "failed"
+    stages[name] = "Starting"
+    _print_stage_progress(stages)
+    status = "Failed"
     try:
         yield
-        status = "completed"
+        status = "Completed"
     finally:
-        print(f"[{name}] {status} in {perf_counter() - start:.1f}s", flush=True)
+        stages[name] = f"{status} in {perf_counter() - start:.1f}s"
+        # The next stage prints the updated plan. Also print it when no next
+        # stage will run, so success/failure never leaves a stale Starting row.
+        if status == "Failed" or name == next(reversed(stages)):
+            _print_stage_progress(stages)
 
 
 class BuildContainerHelper(BaseModel):
     config: BuildContainerConfig
 
-    def _slurm_launcher_env(self) -> dict[str, str]:
+    def _slurm_launcher_env(self, *, for_run: bool = False) -> dict[str, str]:
         mapping = {
             "account": "SBATCH_ACCOUNT",
             "partition": "SBATCH_PARTITION",
@@ -820,30 +1149,15 @@ class BuildContainerHelper(BaseModel):
             "gpus-per-node": "SBATCH_GPUS_PER_NODE",
             "gres": "SBATCH_GRES",
         }
-        return {env_var: str(self.config.slurm[key]) for key, env_var in mapping.items() if key in self.config.slurm}
+        slurm = self.config.slurm
+        if for_run:
+            slurm = slurm | self.config.slurm_run
+        return {env_var: str(slurm[key]) for key, env_var in mapping.items() if key in slurm}
 
     async def run(self) -> None:
-        try:
-            await self._run()
-        except:
-            await self._clean_on_failure()
-            raise
-
-    async def _run(self) -> None:
-        print(f"""Resolved fpaths:
-- Input container: {self.config.input_container_fpath}
-- Output container: {self.config.output_container_fpath}
-- Log file: {self.config.log_file}
-""")
-        self.config.log_file.parent.mkdir(parents=True, exist_ok=True)
-        self.config.log_file.unlink(missing_ok=True)
-        self.config.output_container_fpath.parent.mkdir(parents=True, exist_ok=True)
-
-        with _timed_stage("Copy container"):
-            shutil.copy(self.config.input_container_fpath, self.config.output_container_fpath)
-        print("Copied input container fpath to output (not finished, just starting)")
-
         builders: list[BaseBuilder] = []
+        if self.config.gym is not None:
+            builders.append(GymBuilder(config=self.config.gym, log_file=self.config.log_file))
         if self.config.vllm is not None:
             builders.append(VLLMBuilder(config=self.config.vllm, log_file=self.config.log_file))
         if self.config.flashinfer is not None:
@@ -855,8 +1169,74 @@ class BuildContainerHelper(BaseModel):
         if self.config.mooncake is not None:
             builders.append(MooncakeBuilder(config=self.config.mooncake, log_file=self.config.log_file))
 
+        stages = {"Copy container": "Skipped" if self.config.skip_container_copy else "Not started"}
+        stages.update({type(builder).__name__.removesuffix("Builder"): "Not started" for builder in builders})
+        if self.config.warmup is not None:
+            stages["Warmup"] = "Not started"
+
+        output = self.config.output_container_fpath
+        # Reserve the path before entering failure cleanup. Exclusive creation
+        # also prevents two default builds from claiming the same output image.
+        if self.config.skip_container_copy:
+            if output.is_dir():
+                raise IsADirectoryError(f"Output container path is a directory: {output}")
+            if not output.is_file():
+                raise FileNotFoundError(f"--skip-container-copy requires an existing output container: {output}")
+            if not self.config.overwrite_existing:
+                raise FileExistsError(
+                    f"Output container already exists: {output}. Pass --overwrite-existing to modify it."
+                )
+        elif not self.config.overwrite_existing:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                output.touch(exist_ok=False)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f"Output container already exists: {output}. Pass --overwrite-existing to replace it."
+                ) from exc
+        else:
+            if output.is_dir():
+                raise IsADirectoryError(f"Output container path is a directory: {output}")
+            if output.exists() and output.samefile(self.config.input_container_fpath):
+                raise shutil.SameFileError(
+                    "Input and output containers must be different files, even with --overwrite-existing"
+                )
+
+        try:
+            await self._run(builders, stages)
+        except:
+            # Without a copy, the image belongs to the caller. It may contain
+            # completed stages, so leave it available for inspection or retry.
+            if not self.config.skip_container_copy:
+                await self._clean_on_failure()
+            raise
+
+        # Installation has succeeded. Warmup writes to a temporary image and
+        # replaces the built image only on success, so failures can preserve it.
+        if self.config.warmup is not None:
+            print("Running warmup. Currently, the warmup logs aren't printed and need to be checked manually.")
+            with _timed_stage("Warmup", stages):
+                await self._warmup_container()
+
+    async def _run(self, builders: list[BaseBuilder], stages: dict[str, str]) -> None:
+        print(f"""Resolved fpaths:
+- Input container: {self.config.input_container_fpath}
+- Output container: {self.config.output_container_fpath}
+- Log file: {self.config.log_file}
+""")
+        self.config.log_file.parent.mkdir(parents=True, exist_ok=True)
+        self.config.log_file.unlink(missing_ok=True)
+        self.config.output_container_fpath.parent.mkdir(parents=True, exist_ok=True)
+
+        if self.config.skip_container_copy:
+            print(f"Skipping container copy; using existing output container: {self.config.output_container_fpath}")
+        else:
+            with _timed_stage("Copy container", stages):
+                shutil.copy(self.config.input_container_fpath, self.config.output_container_fpath)
+            print("Copied input container fpath to output (not finished, just starting)")
+
         for builder in builders:
-            with _timed_stage(type(builder).__name__.removesuffix("Builder")):
+            with _timed_stage(type(builder).__name__.removesuffix("Builder"), stages):
                 await builder.perform_preflight_checks()
                 command_output = await self._run_single_srun(
                     builder_command_str=builder.get_srun_command_str(),
@@ -867,11 +1247,6 @@ class BuildContainerHelper(BaseModel):
                     raise RuntimeError(
                         f"Command failed with returncode {command_output.returncode}. See {self.config.log_file}"
                     )
-
-        if self.config.warmup is not None:
-            print("Running warmup. Currently, the warmup logs aren't printed and need to be checked manually.")
-            with _timed_stage("Warmup"):
-                await self._warmup_container()
 
     async def _warmup_container(self) -> None:
         # TODO @bxyu-nvidia: Eventually this sbatch_external_vllm will migrate to Gym-native orchestration and we can just import the relevant thing
@@ -897,11 +1272,16 @@ class BuildContainerHelper(BaseModel):
                 SAVE_WARMED_CONTAINER=str(warmed),
                 SBATCH_WAIT="1",
             )
-            # sbatch prints its ID before --wait completes. Record it without
-            # changing the launcher's output, so interruption can cancel that job.
+            # The launcher captures sbatch stdout until --wait completes. Report
+            # the ID on stderr immediately, preserving stdout and cancellation tracking.
             script = (
                 "set -euo pipefail\n"
-                f'sbatch() {{ command sbatch "$@" | tee {quote(str(job_file))}; }}\n'
+                "sbatch() {\n"
+                f'    command sbatch "$@" | tee {quote(str(job_file))} | while IFS= read -r job; do\n'
+                "        printf '%s\\n' \"$job\"\n"
+                "        printf '[Warmup] Submitted Slurm job: %s\\n' \"$job\" >&2\n"
+                "    done\n"
+                "}\n"
                 "export -f sbatch\n"
                 f"exec bash {quote(str(launcher))}\n"
             )
@@ -940,7 +1320,7 @@ class BuildContainerHelper(BaseModel):
             raise FileNotFoundError(f"Launcher not found: {launcher}. Run from the Gym checkout.")
         if not self.config.output_container_fpath.is_file():
             raise FileNotFoundError(f"Built image not found: {self.config.output_container_fpath}")
-        env = self._slurm_launcher_env()
+        env = self._slurm_launcher_env(for_run=True)
         env.update(
             {key: str(int(value)) if isinstance(value, bool) else str(value) for key, value in config.env.items()}
         )
@@ -979,10 +1359,15 @@ class BuildContainerHelper(BaseModel):
         builder_srun_slurm_vars: Dict[str, Any],
     ) -> CommandOutput:
         env_vars = builder_env_vars.copy()
-        srun_slurm_vars = self.config.slurm | builder_srun_slurm_vars
+        # Builds use absolute image/interpreter paths and create their sources in
+        # /tmp. The submission checkout need not be accessible on the build node.
+        srun_slurm_vars = {"chdir": "/tmp", "container-workdir": "/tmp"} | self.config.slurm | builder_srun_slurm_vars
         # Export names only: values stay shell-quoted in srun's environment,
         # including values containing commas. Do not inherit the host virtualenv.
-        srun_slurm_vars["export"] = ",".join(env_vars) or "NONE"
+        # Pyxis starts Enroot before the build script, so it also needs the
+        # submitting user's identity/home even with --no-container-mount-home.
+        runtime_env = [name for name in ("HOME", "USER", "LOGNAME") if name in environ]
+        srun_slurm_vars["export"] = ",".join(dict.fromkeys([*runtime_env, *env_vars])) or "NONE"
         # A unique name identifies even a pending allocation, before a job ID
         # or remote task is available. Never cancel unrelated builds by name.
         job_name = f"{srun_slurm_vars.get('job-name', 'build-container')}-{uuid4().hex}"

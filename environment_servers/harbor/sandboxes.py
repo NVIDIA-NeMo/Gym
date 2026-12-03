@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import random
+import shlex
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
@@ -28,14 +29,21 @@ from typing import Any
 import yaml
 from fastapi import HTTPException
 
+from environment_servers.harbor.entrypoint import is_keepalive_entrypoint
 from environment_servers.harbor.network_policy import phase_network_policy
 from environment_servers.harbor.overlay import HarborOverlayError
-from environment_servers.harbor.session import _task_sandbox_env, resolve_env_templates
+from environment_servers.harbor.session import HarborSession, _task_sandbox_env, resolve_env_templates
 from environment_servers.harbor.users import _creation_user, _is_root
 from environment_servers.harbor.verifier import _verifier_image, _verifier_key, _verifier_runs_task_image
 from nemo_gym.agents import sandbox_server_url
 from nemo_gym.client import apply_rollout_prefix
-from nemo_gym.config import get_global_config_dict
+from nemo_gym.config import get_global_config_dict, model_call_sampling_config
+from nemo_gym.core import (
+    MODEL_SAMPLING_NULL,
+    FailureBoundary,
+    NgFailureEvent,
+    observe_failure,
+)
 from nemo_gym.data.tasks.harbor import (
     MAIN_SERVICE,
     RECORD_VERSION,
@@ -133,6 +141,9 @@ def _is_image_pull_failure(error: BaseException) -> bool:
     Walks the cause/context chain and the members of exception groups: a Compose group whose cleanup
     after a failed pull failed too surfaces as an ``ExceptionGroup`` of the cleanup errors, raised while
     the pull failure was being handled.
+
+    No image-pull failure kind is registered yet. This text heuristic preserves bounded retries of
+    fresh sandbox creation; it must not be used to replay a submitted command.
     """
     seen: set[int] = set()
     pending: list[BaseException] = [error]
@@ -707,36 +718,67 @@ class HarborSandboxMixin:
         provider_config = resolve_provider_config(task_ref, global_config_dict)
         platform = self._compose_platform()
         # An overlay task's Dockerfile RUN lines run inside the group's start, on main once it exists and before
-        # its bind-mount uploads, its command and its healthcheck: Harbor's order (a build, then `compose up` with
-        # the mounts). The overlay keeps its own budget on top of the start's, and the names it resolved wait for
-        # the seed under the episode key.
+        # its log links, uploads, command and healthcheck. Named/external volumes are already mounted at sandbox
+        # creation, so RUN lines can write to shared storage. The overlay keeps its own budget on top of the
+        # start's, and the names it resolved wait for the seed under the episode key.
         service_setup: dict[str, Callable[[AsyncSandbox], Awaitable[None]]] = {}
         timeout_s = self.config.sandbox_ready_timeout_s
         overlay_failure: list[HarborOverlayError] = []
         if task.overlay:
             timeout_s += task.config.environment.build_timeout_sec
+        image_startup = not task.needs_compose and task.image_shell is not None
+        main = document["services"]["main"]
+        startup_command = False
+        for field in ("entrypoint", "command"):
+            value = main.get(field) or []
+            argv = shlex.split(value) if isinstance(value, str) else value
+            if argv and not is_keepalive_entrypoint(argv):
+                startup_command = True
+        healthcheck = main.get("healthcheck") or {}
+        startup_uses_image_user = (
+            image_startup
+            and main.get("user") in (None, "")
+            and (
+                startup_command
+                or task.config.environment.healthcheck is not None
+                or any(hook.get("user") in (None, "") for hook in main.get("post_start") or [])
+                or (
+                    bool(healthcheck.get("test"))
+                    and not healthcheck.get("disable")
+                    and healthcheck["test"] != ["NONE"]
+                )
+            )
+        )
+        if startup_uses_image_user:
+            # Fail before creating any service or running setup; an unused image identity needs no support.
+            self._refuse_unsupported_group(task, task.entrypoint_user, global_config_dict, " image startup")
+        own_workdir = task.built_image is None and task.entrypoint_workdir and not _is_root(task.entrypoint_user)
+        if task.overlay or image_startup or own_workdir:
 
-            async def run_overlay(sandbox: AsyncSandbox) -> None:
-                try:
-                    self._overlay_names[episode_key] = await self._apply_overlay(sandbox, task)
-                except HarborOverlayError as exc:
-                    overlay_failure.append(exc)
-                    raise
+            async def setup_main(sandbox: AsyncSandbox) -> None:
+                names: dict[str, str] = {}
+                if task.overlay:
+                    try:
+                        names = await self._apply_overlay(sandbox, task)
+                    except HarborOverlayError as exc:
+                        overlay_failure.append(exc)
+                        raise
+                elif own_workdir:
+                    # The adapter defers WORKDIR until this hook has run. A built image already owns its
+                    # directory; a Dockerfile overlay creates it under the USER in effect at that step.
+                    await self._own_workdir(sandbox, task.entrypoint_workdir, task.entrypoint_user, create=True)
+                if startup_uses_image_user:
+                    # Startup belongs to the image, even when [agent].user names someone else. The seed
+                    # installs the agent's default after the group has started. An explicit Compose user
+                    # replaces the image identity, so do not resolve or validate an unused image user.
+                    creation_user = sandbox.default_user
+                    await self._set_default_user(sandbox, task, names, role="verifier")
+                    if sandbox.default_user is None and not _is_root(creation_user):
+                        # Some providers retain the user they were created with when exec names no user.
+                        sandbox.set_default_user("root")
+                self._overlay_names[episode_key] = names
 
-            service_setup["main"] = run_overlay
-        elif task.built_image is None and task.entrypoint_workdir and not _is_root(task.entrypoint_user):
-
-            async def own_workdir(sandbox: AsyncSandbox) -> None:
-                # `synthesized_group` writes the Dockerfile's final WORKDIR as main's working_dir, which the adapter
-                # has just made as root, as Docker makes a missing working_dir at create. The single sandbox makes
-                # that directory the entrypoint user's before the entrypoint starts (`_start_entrypoint`, through
-                # `overlay_workdir_command`: a WORKDIR under that USER, as the build makes it), so it is handed over
-                # here, in the adapter's slot between the create and main's command, which starts the entrypoint in
-                # it; the seed's `_prepare_workdir` then hands the task workdir to `task.user`, as in a single sandbox.
-                # A built image carries its WORKDIR's owner itself, and an overlay task's is the overlay's (above).
-                await self._own_workdir(sandbox, task.entrypoint_workdir, task.entrypoint_user)
-
-            service_setup["main"] = own_workdir
+            service_setup["main"] = setup_main
         # Ownership starts before start(): a group that fails half-way is still stopped whole, and a pull
         # failure of any service is retried with a fresh group, like a single sandbox's. A private document
         # is read by every attempt and removed by `_create_compose` once the last one has returned.
@@ -820,6 +862,43 @@ class HarborSandboxMixin:
             )
         )
 
+    async def _start_separate_verifier(
+        self, session: HarborSession, task: HarborTask, settings: Any
+    ) -> tuple[AsyncSandbox, bool]:
+        """The episode's separate verifier sandbox, its create retried once after a ready timeout, and whether it was.
+
+        The rollout is complete by now, so a verifier sandbox the provider never made ready is retried before the
+        episode is masked, once, and only while the episode's task deadline still leaves room for a create and
+        ``test.sh`` (:meth:`_verifier_retry_fits`), checked before the timed-out one is released and again after.
+        The caller bounds the rest of a retried verifier's start. Any other create failure is reported at once.
+        """
+        try:
+            return await self._create_verifier_sandbox(task, episode_key=session.session_id), False
+        except HarborSeedTimeoutError as exc:
+            if not self._verifier_retry_fits(session, settings):
+                raise
+            LOGGER.warning(f"{task.task_id}: retrying the verifier sandbox once: {exc}")
+            try:
+                await self._stop_sandbox(_verifier_key(session.session_id))
+            except Exception:
+                # Still owned: the caller's cleanup retries the stop. A second create would replace it unstopped.
+                LOGGER.exception(f"{task.task_id}: could not release the verifier sandbox that was never ready")
+                exc.__suppress_context__ = True
+                raise exc
+            # The release has no bound of its own and may have used the time the retry needs.
+            if not self._verifier_retry_fits(session, settings):
+                raise
+        return await self._create_verifier_sandbox(task, episode_key=session.session_id), True
+
+    def _verifier_retry_fits(self, session: HarborSession, settings: Any) -> bool:
+        """Whether the task deadline still holds a whole verifier create and ``test.sh`` with its grace, the least a
+        retry needs to be worth starting. Always true when the deadline is not enforced."""
+        if session.deadline is None:
+            return True
+        need = self.config.sandbox_ready_timeout_s + SEED_CREATE_GRACE_S
+        need += settings.timeout_sec + self.config.verifier_grace_s
+        return session.deadline - asyncio.get_running_loop().time() >= need
+
     async def _start_with_pull_retries(
         self,
         task: HarborTask,
@@ -848,10 +927,13 @@ class HarborSandboxMixin:
                     async with self._pull_retry_gate:
                         await start(sandbox)
                 return sandbox
-            except (SandboxCreateError, RuntimeError, OSError, ExceptionGroup) as exc:
+            except (NgFailureEvent, SandboxCreateError, RuntimeError, OSError, ExceptionGroup) as exc:
                 # A Compose group whose cleanup failed too raises an ExceptionGroup over the pull failure.
+                if isinstance(exc, NgFailureEvent) and exc.boundary != FailureBoundary.SANDBOX:
+                    raise
                 if attempt >= attempts or not _is_image_pull_failure(exc):
                     raise
+                observe_failure(exc)
                 LOGGER.warning(
                     f"{task.task_id}: image pull failed starting {what} (attempt {attempt}/{attempts}): {exc}"
                 )
@@ -860,7 +942,9 @@ class HarborSandboxMixin:
                 except Exception:
                     # Still owned: shutdown retries the stop. Do not start a second sandbox under the same key.
                     LOGGER.exception(f"{task.task_id}: could not stop the {what} of a failed image pull")
-                    raise exc from None
+                    # Hide cleanup context without erasing the provider failure's existing cause.
+                    exc.__suppress_context__ = True
+                    raise exc
                 await asyncio.sleep(_pull_retry_delay(attempt))
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -950,6 +1034,12 @@ class HarborSandboxMixin:
         server is a configuration error (422).
         """
         values: dict[str, str] = {}
+        # A sidecar is never the agent being trained: in a training run, its model calls keep their own sampling.
+        sidecar_sampling = (
+            MODEL_SAMPLING_NULL
+            if model_call_sampling_config(getattr(self.server_client, "global_config_dict", None)) is not None
+            else None
+        )
         for name, source in self.config.compose_variables.items():
             if source.value is not None:
                 values[name] = source.value
@@ -962,5 +1052,5 @@ class HarborSandboxMixin:
                     base_url = sandbox_server_url(source.model_server, require_reachable=True)
                 except Exception as exc:
                     raise HTTPException(422, f"compose_variables.{name}: {type(exc).__name__}: {exc}") from exc
-                values[name] = apply_rollout_prefix(base_url, episode_key)
+                values[name] = apply_rollout_prefix(base_url, episode_key, model_sampling=sidecar_sampling)
         return values

@@ -1,4 +1,4 @@
-input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym.sqsh
+input_container_fpath: results/vllm/vllm-openai:v0.32.0
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___current_sota.sqsh
 
 slurm:
@@ -9,20 +9,38 @@ slurm:
   mem: "0"
   container-mounts: ${oc.env:PWD}:${oc.env:PWD}
 
+slurm_run:
+  account: nemotron_rl_algo
+  qos: short
+  partition: batch
+
+gym:
+  repo: https://github.com/NVIDIA-NeMo/Gym
+  branch: bxyu/harness-benchmark-agnostic
+  # Host file mounted only during this build; it is not baked into the image.
+  env_yaml: ${oc.env:PWD}/env.yaml
+  skip_prepare: false
+  # Same argument format as run.args: multiple --config flags and CLI overrides.
+  args: |
+    --config benchmarks/nemotron_3.5_super/batch_configs/swe_20261118.yaml
+    --config benchmarks/nemotron_3.5_super/batch_configs/swe_8n-11.yaml
+    --config benchmarks/swebench/verified/opencode.yaml
+    ++input_jsonl_fpath=null
+
 vllm:
   repo: https://github.com/bxyu-nvidia/vllm.git
-  branch: bxyu/v0.32.0-dwdpnvfp4
+  branch: bxyu/v0.32.0-dwdpnvfp4-rlrefit
   version: "0.32.0"
   precompiled_wheel_commit: v0.32.0
 
 vllm_router:
   repo: https://github.com/bxyu-nvidia/router
-  branch: bxyu/fix-healthcheck
+  branch: bxyu/nemo-rl-pd
   cpus_per_task: 16
 
 mooncake:
     repo: https://github.com/bxyu-nvidia/Mooncake.git
-    branch: bxyu/v0.3.13.post1-mooncakemetricstry2
+    branch: bxyu/v0.3.13.post1-rl
     cpus_per_task: 96
     build_parallel_level: 96
 
@@ -36,20 +54,50 @@ flashinfer:
 shared_run_warmup_env_vars:
   MODEL: ${oc.env:PWD}/results/Nemotron-3.5-Super-VL-120B-A12B-GA-candidate-MTP-boosted-20261001
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_3.5_super.sh
-  NUM_PREFILL_NODES: 2
-  NUM_DECODE_NODES: 2
-  ENABLE_MOONCAKE: 1
+  SEGMENT: 1
   VLLM_PREFILL_ENGINES_PER_NODE: 4
   VLLM_DECODE_ENGINES_PER_NODE: 1
+
   # Prefill APIs are DP1; decode's API balances its four DP ranks internally.
   ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE: 1
   FLASHINFER_PRIMS_TS_DEFER_NVFP4_TOKEN_SCALE: 1
   SLURM_COMMENT: '{"OccupiedIdleGPUsJobReaper":{"exemptIdleTimeMins":"720","reason":"benchmarking","description":"POR - https://nvaiinfa.aha.io/ideas/ideas/NMP-I-791"}}'
   MOUNTS: ${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
 
+  # For job cleanup
+  SBATCH_CPU_PARTITION: cpu
+  SBATCH_CPU_QOS: cpu-normal
+
+  # Cluster-specific
+  UCX_NET_DEVICES: mlx5_0,mlx5_1,mlx5_3,mlx5_4
+  UCX_TLS: rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc
+  UCX_RNDV_SCHEME: get_zcopy
+  UCX_RNDV_THRESH: "0"
+  NCCL_CUMEM_ENABLE: "1"
+  NCCL_MNNVL_ENABLE: "1"
+  NCCL_NVLS_ENABLE: "1"
+  WITH_NVIDIA_PEERMEM: "0"
+
+  # Mooncake
+  ENABLE_MOONCAKE: 1
+  MOONCAKE_DEVICE_NAMES: ${shared_run_warmup_env_vars.UCX_NET_DEVICES}
+  MC_TE_FILTERS: ${shared_run_warmup_env_vars.MOONCAKE_DEVICE_NAMES}
+  ENABLE_MOONCAKE_DISK_OFFLOAD: 1
+  MOONCAKE_SSD_PATH: "/tmp"
+  MOONCAKE_CPU_CACHE_GIB: 600
+  MOONCAKE_DISK_QUOTA_GIB: 16384
+  MOONCAKE_DEFAULT_KV_LEASE_TTL: 5000  # milliseconds
+  MOONCAKE_OFFLOAD_BUCKET_DISK_SCAN_CACHE_MS: 10000
+  MOONCAKE_OFFLOAD_WRITE_IO_MODE: direct
+  MOONCAKE_OFFLOAD_WRITE_WORKERS: 4
+  MOONCAKE_OWNER_RESTORE_BUFFER_BYTES: 8589934592
+  VLLM_MOONCAKE_LOAD_RECV_THREADS: 2
+
 warmup:
   env:
     _copy: shared_run_warmup_env_vars
+    NUM_PREFILL_NODES: 1
+    NUM_DECODE_NODES: 1
     ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS: 3600
     SBATCH_TIMELIMIT: "01:30:00"
     # Compilation
@@ -59,10 +107,12 @@ warmup:
 run:
   env:
     _copy: shared_run_warmup_env_vars
+    NUM_PREFILL_NODES: 2
+    NUM_DECODE_NODES: 2
     EXPERIMENT_NAME: opencode_swe_verified/super_3.5_GA-BF16-p2d2
     SBATCH_TIMELIMIT: "01:15:00"
   args: |
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
     --config benchmarks/swebench/verified/opencode.yaml \
-    ++swebench_verified_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.sandbox_timeout=2700 \
+    ++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=2700 \
     ++num_samples_in_parallel=null

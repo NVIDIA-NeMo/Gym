@@ -14,16 +14,18 @@
 # limitations under the License.
 """Tests of the OpenAI-compatible client in `nemo_gym.client.openai_client`."""
 
+import json
 import re
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
-from aiohttp import ClientResponseError, ClientTimeout
+from aiohttp import ClientOSError, ClientResponseError, ClientTimeout
 from pydantic import ValidationError
 
 from nemo_gym.client import openai_client as openai_client_module
+from nemo_gym.client.http_client import ConnectionRetryWindow
 from nemo_gym.client.openai_client import (
     MAX_NUM_TRIES,
     NeMoGymAsyncOpenAI,
@@ -31,7 +33,7 @@ from nemo_gym.client.openai_client import (
     _error_body_is_permanent_auth,
     _error_body_is_permanent_quota,
 )
-from nemo_gym.core.episode import rollout_context
+from nemo_gym.core.episode_context import rollout_context
 
 
 @pytest.fixture(autouse=True)
@@ -104,6 +106,120 @@ class TestOpenAIUtils:
         assert isinstance(captured["timeout"], ClientTimeout)
         assert captured["timeout"].total == 300
         assert captured["timeout"].connect == 60
+
+    async def test_session_key_headers_carry_the_current_rollout(self, monkeypatch) -> None:
+        sent = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"])
+            return SimpleNamespace(status=200)
+
+        monkeypatch.setattr(openai_client_module, "request", fake_request)
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc",
+            base_url="https://example.test/v1",
+            default_headers={"X-Static": "1"},
+            session_key_headers=["X-Session", "X-Other-Session"],
+        )
+
+        with rollout_context("trial-1"):
+            await client._request(method="POST", url="https://example.test/v1/responses")
+        await client._request(method="POST", url="https://example.test/v1/responses")
+        with rollout_context("trial-2"):
+            await client._request(method="POST", url="https://example.test/v1/responses", headers={"X-Session": "own"})
+
+        assert sent[0]["X-Session"] == sent[0]["X-Other-Session"] == "trial-1"
+        assert sent[0]["X-Static"] == "1"
+        assert "X-Session" not in sent[1]
+        assert sent[2]["X-Session"] == "own"
+        assert sent[2]["X-Other-Session"] == "trial-2"
+
+    async def test_an_explicit_header_of_another_case_replaces_the_rollout_header(self, monkeypatch) -> None:
+        sent = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"])
+            return SimpleNamespace(status=200)
+
+        monkeypatch.setattr(openai_client_module, "request", fake_request)
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc", base_url="https://example.test/v1", session_key_headers=["X-Session"]
+        )
+
+        with rollout_context("trial-1"):
+            await client._request(method="POST", url="https://example.test/v1/responses", headers={"x-session": "own"})
+
+        assert [value for name, value in sent[0].items() if name.lower() == "x-session"] == ["own"]
+
+    async def test_a_default_header_of_another_case_is_replaced_by_the_rollout_header_only_inside_a_rollout(
+        self, monkeypatch
+    ) -> None:
+        sent = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"])
+            return SimpleNamespace(status=200)
+
+        monkeypatch.setattr(openai_client_module, "request", fake_request)
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc",
+            base_url="https://example.test/v1",
+            default_headers={"x-session": "static"},
+            session_key_headers=["X-Session"],
+        )
+
+        with rollout_context("trial-1"):
+            await client._request(method="POST", url="https://example.test/v1/responses")
+        await client._request(method="POST", url="https://example.test/v1/responses")
+
+        assert [value for name, value in sent[0].items() if name.lower() == "x-session"] == ["trial-1"]
+        assert [value for name, value in sent[1].items() if name.lower() == "x-session"] == ["static"]
+
+    async def test_authorization_wins_over_a_header_of_another_case(self, monkeypatch) -> None:
+        sent = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"])
+            return SimpleNamespace(status=200)
+
+        monkeypatch.setattr(openai_client_module, "request", fake_request)
+        client = NeMoGymAsyncOpenAI(api_key="abc", base_url="https://example.test/v1")
+
+        await client._request(method="POST", url="https://example.test/v1/responses", headers={"authorization": "x"})
+
+        assert [value for name, value in sent[0].items() if name.lower() == "authorization"] == ["Bearer abc"]
+
+    async def test_session_key_headers_carry_the_session_key(self, monkeypatch) -> None:
+        sent = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"])
+            return SimpleNamespace(status=200)
+
+        monkeypatch.setattr(openai_client_module, "request", fake_request)
+        monkeypatch.setattr(openai_client_module, "current_session_key", lambda: "session-of-the-call")
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc", base_url="https://example.test/v1", session_key_headers=["X-Session"]
+        )
+
+        await client._request(method="POST", url="https://example.test/v1/responses")
+
+        assert sent[0]["X-Session"] == "session-of-the-call"
+
+    async def test_session_key_headers_are_off_by_default(self, monkeypatch) -> None:
+        sent = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"])
+            return SimpleNamespace(status=200)
+
+        monkeypatch.setattr(openai_client_module, "request", fake_request)
+        client = NeMoGymAsyncOpenAI(api_key="abc", base_url="https://example.test/v1")
+
+        with rollout_context("trial-1"):
+            await client._request(method="POST", url="https://example.test/v1/responses")
+
+        assert "X-Session" not in sent[0]
 
     async def test_request_id_names_the_rollout_inside_a_rollout_context(self, monkeypatch) -> None:
         captured = {}
@@ -449,6 +565,73 @@ class TestOpenAIUtils:
 
         request.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        "status,body",
+        [(429, b'{"error":{"code":"budget_exceeded"}}'), (401, b'{"error":{"code":"invalid_api_key"}}')],
+    )
+    async def test_a_spent_key_fails_over_to_the_next_key(self, monkeypatch, status, body):
+        spent = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        ok = SimpleNamespace(status=200)
+        request = AsyncMock(side_effect=[spent, ok, ok])
+        sleep = AsyncMock()
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
+        client = NeMoGymAsyncOpenAI(api_key=["first", "second"], base_url="https://example.com/v1", max_num_tries=1)
+
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is ok
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is ok
+
+        sent = [call.kwargs["headers"]["Authorization"] for call in request.await_args_list]
+        assert sent == ["Bearer first", "Bearer second", "Bearer second"]
+        sleep.assert_not_awaited()
+
+    async def test_the_client_trips_once_every_key_is_spent(self, monkeypatch):
+        spent = SimpleNamespace(
+            status=429, content=SimpleNamespace(read=AsyncMock(return_value=b'{"error":{"code":"budget_exceeded"}}'))
+        )
+        request = AsyncMock(return_value=spent)
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key=["k0", "k1", "k2"], base_url="https://example.com/v1")
+
+        with pytest.raises(PermanentEndpointError):
+            await client._request(method="POST", url="https://example.com/v1/responses")
+        with pytest.raises(PermanentEndpointError):
+            await client._request(method="POST", url="https://example.com/v1/responses")
+
+        sent = [call.kwargs["headers"]["Authorization"] for call in request.await_args_list]
+        assert sent == ["Bearer k0", "Bearer k1", "Bearer k2"]
+
+    async def test_a_request_that_failed_on_a_retired_key_resends_without_skipping_a_key(self, monkeypatch):
+        import asyncio
+
+        spent = SimpleNamespace(
+            status=429, content=SimpleNamespace(read=AsyncMock(return_value=b'{"error":{"code":"budget_exceeded"}}'))
+        )
+        ok = SimpleNamespace(status=200)
+        both_sent = asyncio.Event()
+        sent: list[str] = []
+
+        async def fake_request(**kwargs):
+            sent.append(kwargs["headers"]["Authorization"])
+            if len(sent) == 2:
+                both_sent.set()
+            await both_sent.wait()
+            return spent if kwargs["headers"]["Authorization"] == "Bearer k0" else ok
+
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", fake_request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key=["k0", "k1", "k2"], base_url="https://example.com/v1")
+
+        results = await asyncio.gather(
+            client._request(method="POST", url="https://example.com/v1/responses"),
+            client._request(method="POST", url="https://example.com/v1/responses"),
+        )
+
+        assert results == [ok, ok]
+        assert sent == ["Bearer k0", "Bearer k0", "Bearer k1", "Bearer k1"]
+        assert client.current_api_key == "k1"
+
     async def test_in_flight_retry_stops_after_sibling_trips(self, monkeypatch):
         import asyncio
 
@@ -509,6 +692,17 @@ def _busy(status: int = 429, retry_after: str | None = None) -> SimpleNamespace:
     )
 
 
+def _sleep_on_a_fake_clock(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """A mocked retry sleep whose waits advance a fake clock, so the elapsed-time budget sees them as real time."""
+    now = [0.0]
+
+    async def advance(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr("nemo_gym.client.openai_client.monotonic", lambda: now[0])
+    return AsyncMock(side_effect=advance)
+
+
 class TestProviderBackoff:
     """How the client waits on a provider that is busy: growing jittered waits, Retry-After, a time budget."""
 
@@ -543,7 +737,7 @@ class TestProviderBackoff:
         self, monkeypatch: pytest.MonkeyPatch, status: int
     ) -> None:
         request = AsyncMock(return_value=_busy(status))
-        sleep = AsyncMock()
+        sleep = _sleep_on_a_fake_clock(monkeypatch)
         monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
         monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
 
@@ -571,24 +765,41 @@ class TestProviderBackoff:
         openai_client_module._retry_wait_seconds(tries, _busy())
         assert windows == [(0, 60.0)]
 
-    async def test_an_internal_client_keeps_retrying_a_busy_server_past_a_thousand_tries(
+    async def test_an_internal_client_stops_waiting_out_a_busy_server_when_its_budget_is_spent(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        success = SimpleNamespace(status=200)
-        request = AsyncMock(side_effect=[_busy(429)] * 1025 + [success])
-        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
-        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
-        client = NeMoGymAsyncOpenAI(api_key="abc", base_url="http://127.0.0.1:8000/v1", internal=True)
+        # The mocked sleep advances a fake clock, as a real one would. The provider has a request ceiling, so a loop
+        # that no longer ends fails here at once instead of spinning (mocked awaits never yield to a timeout).
+        now = [0.0]
 
-        assert await client._request_with_retry(url="http://127.0.0.1:8000/v1/responses") is success
-        assert request.await_count == 1026
+        async def sleep(seconds: float) -> None:
+            now[0] += seconds
+
+        async def busy_server(**kwargs):
+            assert request.await_count < 50, "retried past the budget"
+            return _busy(429, retry_after="1")
+
+        request = AsyncMock(side_effect=busy_server)
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
+        monkeypatch.setattr("nemo_gym.client.openai_client.monotonic", lambda: now[0])
+        monkeypatch.setattr(
+            "nemo_gym.client.openai_client.raise_for_status", AsyncMock(side_effect=RuntimeError("still busy"))
+        )
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc", base_url="http://127.0.0.1:8000/v1", internal=True, max_rate_limit_wait_seconds=3
+        )
+
+        with pytest.raises(RuntimeError, match="still busy"):
+            await client._request_with_retry(url="http://127.0.0.1:8000/v1/responses")
+        assert request.await_count == 4
 
     @pytest.mark.parametrize("status", [429, 503])
     async def test_a_positive_budget_ends_the_request_before_max_http_attempts_does(
         self, monkeypatch: pytest.MonkeyPatch, status: int
     ) -> None:
         request = AsyncMock(return_value=_busy(status, retry_after="1"))
-        sleep = AsyncMock()
+        sleep = _sleep_on_a_fake_clock(monkeypatch)
         monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
         monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
 
@@ -637,3 +848,262 @@ class TestProviderBackoff:
 
         assert await client._request_with_retry(url="https://example.com/v1/responses") is success
         sleep.assert_awaited_once_with(3.0)
+
+    async def test_status_retries_of_one_call_share_one_connection_retry_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        success = SimpleNamespace(status=200)
+        request = AsyncMock(side_effect=[_busy(retry_after="1"), success, success])
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", AsyncMock())
+        client = NeMoGymAsyncOpenAI(api_key="abc", base_url="https://example.com/v1", connection_retry_timeout_s=30.0)
+
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is success
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is success
+
+        windows = [c.kwargs["_connection_retry_window"] for c in request.await_args_list]
+        assert isinstance(windows[0], ConnectionRetryWindow) and windows[0].timeout_s == 30.0
+        # The 503 retry keeps the call's window; the next call gets its own.
+        assert windows[0] is windows[1]
+        assert windows[2] is not windows[0]
+
+    async def test_an_answer_after_a_connection_error_keeps_the_full_status_wait(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        success = MagicMock(ok=True, status=200)
+        transport = MagicMock()
+        transport.request = AsyncMock(
+            side_effect=[ClientOSError(111, "refused"), _busy(status=503, retry_after="60"), success]
+        )
+        sleep = AsyncMock()
+        monkeypatch.setattr("nemo_gym.client.http_client.get_global_aiohttp_client", lambda: transport)
+        monkeypatch.setattr("nemo_gym.client.http_client.asyncio.sleep", AsyncMock())
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc",
+            base_url="https://example.com/v1",
+            request_timeout_seconds=30,
+            max_rate_limit_wait_seconds=0,
+            connection_retry_timeout_s=1.0,
+        )
+
+        # The 503 shows the server is reachable: its Retry-After is honored in full, and the retry is not
+        # reported as the earlier "refused".
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is success
+        sleep.assert_awaited_once_with(60.0)
+        assert transport.request.await_count == 3
+
+    async def test_an_unopened_window_keeps_the_full_status_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        success = SimpleNamespace(status=200)
+        request = AsyncMock(side_effect=[_busy(status=503, retry_after="60"), success])
+        sleep = AsyncMock()
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        monkeypatch.setattr("nemo_gym.client.openai_client.sleep", sleep)
+        client = NeMoGymAsyncOpenAI(
+            api_key="abc",
+            base_url="https://example.com/v1",
+            max_rate_limit_wait_seconds=0,
+            connection_retry_timeout_s=1.0,
+        )
+
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is success
+        sleep.assert_awaited_once_with(60.0)
+
+    async def test_no_connection_retry_window_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        request = AsyncMock(return_value=SimpleNamespace(status=200))
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        client = NeMoGymAsyncOpenAI(api_key="abc", base_url="https://example.com/v1")
+
+        await client._request(method="POST", url="https://example.com/v1/responses")
+        assert "_connection_retry_window" not in request.await_args.kwargs
+
+
+class TestExhaustedAttemptCause:
+    """The final HTTP error of exhausted retries is caused by the last attempt's observed failure."""
+
+    @pytest.mark.parametrize("error_type", [ClientOSError, TimeoutError])
+    async def test_error_body_read_without_failure_evidence_preserves_the_transport_error(self, error_type) -> None:
+        error = error_type("response body was interrupted")
+        read = AsyncMock(side_effect=error)
+        response = SimpleNamespace(headers={}, content=SimpleNamespace(read=read))
+
+        with pytest.raises(error_type) as raised:
+            await openai_client_module._read_error_body(response, None)
+
+        assert raised.value is error
+        assert raised.value.__cause__ is None
+        read.assert_awaited_once_with()
+
+    @staticmethod
+    def _http_error() -> ClientResponseError:
+        return ClientResponseError(SimpleNamespace(real_url="http://model"), (), status=503, message="unavailable")
+
+    async def test_the_last_attempt_becomes_the_explicit_cause(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nemo_gym.client import openai_client as openai_utils
+        from nemo_gym.core.failure_records import FailureBoundary
+        from nemo_gym.core.typed_exceptions import NgFailureEvent
+
+        error = self._http_error()
+        monkeypatch.setattr(openai_utils, "raise_for_status", AsyncMock(side_effect=error))
+        last = NgFailureEvent(
+            boundary=FailureBoundary.MODEL,
+            failure_kind="model_request_error",
+            failure_reason="HTTP 503 from the model server",
+            operation="model.request",
+            http_status=503,
+        )
+
+        with pytest.raises(ClientResponseError) as raised:
+            await openai_utils._raise_exhausted(SimpleNamespace(), b"", last)
+        assert raised.value is error and error.__cause__ is last
+
+    async def test_a_cause_already_set_is_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nemo_gym.client import openai_client as openai_utils
+
+        error = self._http_error()
+        rebuilt = RuntimeError("rebuilt remote failure")
+        error.__cause__ = rebuilt
+        monkeypatch.setattr(openai_utils, "raise_for_status", AsyncMock(side_effect=error))
+
+        with pytest.raises(ClientResponseError) as raised:
+            await openai_utils._raise_exhausted(SimpleNamespace(), b"", None)
+        assert raised.value.__cause__ is rebuilt
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"[]", id="json-array"),
+        pytest.param(b'"quota"', id="json-string"),
+        pytest.param(b'{"error": 42}', id="error-neither-text-nor-object"),
+        pytest.param(b"not json", id="not-json"),
+    ],
+)
+def test_an_error_body_without_an_error_object_has_no_codes(body: bytes) -> None:
+    from nemo_gym.client.openai_client import _parsed_error_codes
+
+    # No code means no quota or auth classification: the caller keeps its ordinary retry handling.
+    assert _parsed_error_codes(body) == []
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        pytest.param(401, b'{"error":{"code":"invalid_api_key"}}', id="permanent-auth"),
+        pytest.param(429, b'{"error":{"code":"insufficient_quota"}}', id="permanent-quota"),
+    ],
+)
+async def test_a_forwarded_permanent_failure_is_the_cause_of_only_the_call_it_ended(
+    status: int, body: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Over real HTTP: a Gym model server's forwarded failure causes the call it ended; later tripped calls send
+    nothing and carry no cause."""
+    import socket
+
+    from aiohttp import web
+
+    from nemo_gym.client.openai_client import NeMoGymAsyncOpenAI, PermanentEndpointError
+    from nemo_gym.core.failure_records import FailureBoundary
+    from nemo_gym.core.failure_transport import FailureHeader
+    from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
+
+    remote = NgFailureEvent(
+        boundary=FailureBoundary.MODEL,
+        failure_kind="model_request_error",
+        failure_reason=f"HTTP {status} from the model server",
+        operation="model_request",
+        http_status=status,
+    )
+    headers = FailureHeader.encode(failure_report_for(remote))
+    hits = 0
+
+    async def handler(request: web.Request) -> web.Response:
+        nonlocal hits
+        hits += 1
+        await request.read()
+        return web.Response(status=status, body=body, headers=headers, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    import aiohttp
+
+    import nemo_gym.client.http_client
+
+    session = aiohttp.ClientSession()  # a real HTTP client owned by this test's event loop
+    monkeypatch.setattr(nemo_gym.client.http_client, "get_global_aiohttp_client", lambda: session)
+    try:
+        client = NeMoGymAsyncOpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="k", max_rate_limit_wait_seconds=0)
+        call = dict(model="m", messages=[{"role": "user", "content": "hi"}])
+        with pytest.raises(PermanentEndpointError) as first:
+            await client.create_chat_completion(**call)
+        assert hits == 1
+        cause = first.value.__cause__
+        assert isinstance(cause, NgFailureEvent) and cause.event_id == remote.event_id
+        assert failure_report_for(first.value).failure_id == remote.event_id
+        assert first.value.status == status and first.value.response_content == body
+
+        with pytest.raises(PermanentEndpointError) as later:
+            await client.create_chat_completion(**call)
+        assert hits == 1 and later.value.__cause__ is None
+    finally:
+        await session.close()
+        await runner.cleanup()
+
+
+def test_log_api_cost_appends_cost_headers_and_usage(tmp_path, monkeypatch) -> None:
+    from nemo_gym.client.openai_client import API_COST_LOG_ENV_VAR_NAME, log_api_cost
+
+    path = tmp_path / "cost.jsonl"
+    log_api_cost("/responses", {"model": "m"}, {}, {"usage": {}})  # unset: nothing written
+    assert not path.exists()
+    monkeypatch.setenv(API_COST_LOG_ENV_VAR_NAME, str(path))
+    headers = {
+        "X-LiteLLM-Response-Cost": "0.0123",
+        "x-litellm-response-cost-input": "0.01",
+        "Authorization": "Bearer k",
+    }
+    usage = {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 8}, "output_tokens": 3}
+    log_api_cost(
+        "/responses",
+        {"model": "m", "prompt_cache_key": "conv-1", "input": "secret prompt"},
+        headers,
+        {"usage": usage, "output": ["secret answer"]},
+    )
+    log_api_cost("/chat/completions", {"model": "m"}, None, None)
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    assert lines[0]["cost"] == {"x-litellm-response-cost": "0.0123", "x-litellm-response-cost-input": "0.01"}
+    assert lines[0]["usage"] == usage and lines[0]["prompt_cache_key"] == "conv-1"
+    assert "secret" not in path.read_text() and "Bearer" not in path.read_text()
+    assert lines[1]["usage"] is None and lines[1]["cost"] == {}
+
+
+def test_log_api_cost_never_raises(tmp_path, monkeypatch) -> None:
+    from nemo_gym.client.openai_client import API_COST_LOG_ENV_VAR_NAME, log_api_cost
+
+    monkeypatch.setenv(API_COST_LOG_ENV_VAR_NAME, str(tmp_path / "missing-dir" / "cost.jsonl"))
+    log_api_cost("/responses", {"model": "m"}, {}, {"usage": {}})
+
+
+async def test_alog_api_cost_writes_in_a_worker_thread_only_when_enabled(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from nemo_gym.client import openai_client
+    from nemo_gym.client.openai_client import API_COST_LOG_ENV_VAR_NAME, alog_api_cost
+
+    threads = []
+    real = openai_client.log_api_cost
+    monkeypatch.setattr(
+        openai_client, "log_api_cost", lambda *args: threads.append(threading.current_thread()) or real(*args)
+    )
+    await alog_api_cost("/responses", {"model": "m"}, {}, {"usage": {}})
+    assert threads == []  # off: no thread hop at all
+    monkeypatch.setenv(API_COST_LOG_ENV_VAR_NAME, str(tmp_path / "cost.jsonl"))
+    await alog_api_cost("/responses", {"model": "m"}, {}, {"usage": {}})
+    assert len(threads) == 1 and threads[0] is not threading.main_thread()
+    assert json.loads((tmp_path / "cost.jsonl").read_text())["model"] == "m"

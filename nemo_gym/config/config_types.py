@@ -14,13 +14,16 @@
 # limitations under the License.
 import warnings
 from argparse import ArgumentParser
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Set, Tuple, Union
 
 import rich
 from omegaconf import DictConfig, OmegaConf
+from omegaconf.errors import InterpolationResolutionError
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -40,10 +43,29 @@ from rich.text import Text
 ########################################
 
 
+_COMMAND_LINE_IGNORED: ContextVar[bool] = ContextVar("nemo_gym_command_line_ignored", default=False)
+
+
+@contextmanager
+def ignoring_command_line() -> Iterator[None]:
+    """Build CLI config models from their given values alone, for a library caller.
+
+    A CLI config model otherwise reads `--help` from `sys.argv` and prints its help and exits on it. A program that
+    uses Gym as a library has its own command line, which Gym must neither read nor exit on.
+    """
+    token = _COMMAND_LINE_IGNORED.set(True)
+    try:
+        yield
+    finally:
+        _COMMAND_LINE_IGNORED.reset(token)
+
+
 class BaseNeMoGymCLIConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def pre_process(cls, data):
+        if _COMMAND_LINE_IGNORED.get():
+            return data
         parser = ArgumentParser(add_help=False)
         parser.add_argument("-h", "--help", action="store_true")
         args, _ = parser.parse_known_args()
@@ -186,6 +208,10 @@ class InheritPathNotFoundError(ConfigError, ValueError):
     """An `_inherit_from` / swap / copy directive references a config path that does not exist."""
 
 
+class InheritCycleError(ConfigError, ValueError):
+    """`_inherit_from` / copy directives form a cycle, so no config in it has a base to start from."""
+
+
 class AlmostServerError(ConfigError, ValueError):
     """One or more server blocks are almost-servers (right shape, failed validation) and
     `error_on_almost_servers` is set, so the run is aborted."""
@@ -205,6 +231,10 @@ class AmbiguousEnvironmentServerError(ConfigError, ValueError):
 
 class AmbiguousAgentRenameError(ConfigError, ValueError):
     """An environment server references an agent inherited by several new instances."""
+
+
+class AmbiguousResourcesRenameError(ConfigError, ValueError):
+    """An environment server references resources inherited by several new instances."""
 
 
 class AgentCompositionError(ConfigError, ValueError):
@@ -508,6 +538,8 @@ class Domain(str, Enum):
     - `safety`                — refusing harmful content / resisting jailbreaks & prompt injection.
     - `games`                 — interactive game environments (e.g. blackjack, tetris).
     - `translation`           — machine translation quality (e.g. WMT).
+    - `asr`                   — speech recognition and speech transcription (e.g. LibriSpeech, the Open ASR leaderboard,
+      meeting transcription).
     - `e2e`                   — end-to-end pipelines spanning multiple capabilities at once.
     - `rlhf`                  — preference / reward-model / LLM-as-judge evaluations.
     - `other`                 — catch-all when no specific domain above applies.
@@ -522,6 +554,7 @@ class Domain(str, Enum):
     SAFETY = "safety"
     GAMES = "games"
     TRANSLATION = "translation"
+    ASR = "asr"
     E2E = "e2e"
     RLHF = "rlhf"
     OTHER = "other"
@@ -532,6 +565,8 @@ class DatasetConfig(BaseModel):
     type: DatasetType
     jsonl_fpath: str
     prepare_script: Optional[Path] = None
+    prepare_project: Optional[Path] = None
+    # Optional `uv pip install` arguments, preserved for existing preparation configs.
     prepare_dependencies: List[str] = Field(default_factory=list)
     taskset: Optional[str] = Field(
         default=None,
@@ -558,6 +593,8 @@ class DatasetConfig(BaseModel):
         data = handler(self)
         if self.prepare_script is None:
             data.pop("prepare_script", None)
+        if self.prepare_project is None:
+            data.pop("prepare_project", None)
         if not self.prepare_dependencies:
             data.pop("prepare_dependencies", None)
         return data
@@ -641,6 +678,9 @@ class BenchmarkDatasetConfig(BaseModel):
     )
     prompt_config: Optional[Path] = None
     num_repeats: int = Field(default=1, ge=1)
+    # Isolated project containing the committed dependency lock for preparation.
+    prepare_project: Optional[Path] = None
+    # Optional `uv pip install` arguments, preserved for existing preparation configs.
     # Catalog metadata, as on `DatasetConfig`. A benchmark needs no license, and in-repo benchmark entries
     # spell theirs freely, so `license` stays an ignored extra here as it always was.
     domain: Optional[Domain] = Field(default=None, exclude_if=lambda value: value is None)
@@ -672,6 +712,8 @@ class BaseServerConfig(BaseModel):
     host: str
     port: int
     num_workers: Optional[int] = None
+    # Overrides the top-level `uvicorn_reuse_port` for this server when set.
+    uvicorn_reuse_port: Optional[bool] = None
 
 
 class BaseRunServerConfig(BaseServerConfig):
@@ -812,10 +854,33 @@ def maybe_get_server_instance_config(
     if not isinstance(server_type_config_dict, DictConfig):
         return None, None
 
+    from nemo_gym.config.global_config import SERVER_TYPE_KEYS
+
+    server_values = OmegaConf.to_container(server_type_config_dict)
+    # Benchmark metadata uses Path fields. Resolve those in their original rooted
+    # context before Pydantic turns an interpolation into a literal Path filename.
+    # Keep other server fields unresolved: composition may still supply their values.
+    for server_kind, instances in server_type_config_dict.items_ex(resolve=False):
+        if server_kind not in SERVER_TYPE_KEYS or not isinstance(instances, DictConfig):
+            continue
+        for instance_name, instance in instances.items_ex(resolve=False):
+            if not isinstance(instance, DictConfig):
+                continue
+            for index, dataset in enumerate(instance.get("datasets") or []):
+                if isinstance(dataset, DictConfig) and dataset.get("type") == "benchmark":
+                    for field in ("jsonl_fpath", "prepare_script", "prompt_config", "prepare_project"):
+                        if field not in dataset:
+                            continue
+                        try:
+                            resolved = dataset[field]
+                        except InterpolationResolutionError:
+                            # Unused datasets may depend on variables supplied only at evaluation time.
+                            continue
+                        server_values[server_kind][instance_name]["datasets"][index][field] = resolved
     maybe_server_instance_config_dict = {
         "name": name,
         "server_type_config_dict": server_type_config_dict,
-        **OmegaConf.to_container(server_type_config_dict),
+        **server_values,
     }
     try:
         config = ServerInstanceConfigTypeAdapter.validate_python(maybe_server_instance_config_dict)
@@ -1030,6 +1095,8 @@ class AggregateMetrics(BaseModel):
 ROLLOUT_PATH_PREFIX = "ng-rollout"
 TOKEN_CAPTURE_PATH_SEGMENT = "training-token-capture"
 TRACE_CONTEXT_PATH_SEGMENT = "ng-trace"
+# Sampling values for a model call, or `null`, placed after the other prefixes (nemo_gym/core/model_call_sampling.py).
+MODEL_SAMPLING_PATH_SEGMENT = "ng-sampling"
 
 # The listen backlog of every Gym server socket, above uvicorn's default of 2048.
 # A burst of new connections at Gym's concurrency then waits in the queue rather than on TCP retransmission backoff.

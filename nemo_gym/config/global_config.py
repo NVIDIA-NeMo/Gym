@@ -16,9 +16,11 @@ import logging
 import re
 import sys
 import textwrap
+import threading
 from argparse import ArgumentParser
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from difflib import get_close_matches
@@ -38,7 +40,7 @@ import rich
 from omegaconf import MISSING, DictConfig, ListConfig, OmegaConf, open_dict
 from omegaconf.errors import InterpolationResolutionError
 from openai import __version__ as openai_version
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from nemo_gym import CACHE_DIR, RESULTS_DIR, WORKING_DIR, _resolve_under_cwd_or_install, component_search_roots
 from nemo_gym.artifacts.exporters import setup_exporters
@@ -47,12 +49,14 @@ from nemo_gym.config.config_types import (
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
     AmbiguousAgentRenameError,
+    AmbiguousResourcesRenameError,
     BaseServerConfig,
     ConfigError,
     ConfigInterpolationError,
     ConfigMissingValuesError,
     ConfigPathNotFoundError,
     HeadServerConfigMalformedError,
+    InheritCycleError,
     InheritPathNotFoundError,
     MalformedConfigPathsError,
     NoServerInstancesError,
@@ -66,7 +70,6 @@ from nemo_gym.config.config_types import (
     maybe_get_server_instance_config,
 )
 from nemo_gym.config.secret_utils import recursively_hide_secrets
-from nemo_gym.h2_ping_sidecar.config import H2_PING_SIDECAR_KEY_NAME
 from nemo_gym.sandbox.providers.registry import plugin_distributions
 from nemo_gym.server_runtime._checkpoint.settings import CHECKPOINT_BLOCK
 from nemo_gym.telemetry.setup import (
@@ -93,7 +96,14 @@ def _installed_version(distribution: str) -> Optional[str]:
 ray_version = _installed_version("ray")
 
 _GLOBAL_CONFIG_DICT = None
+_SCOPED_GLOBAL_CONFIG_LOCK = threading.RLock()
 NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME = "NEMO_GYM_CONFIG_DICT"
+# Names a file that holds the config, for a config too long for an environment variable.
+NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME = "NEMO_GYM_CONFIG_DICT_FILE"
+# Linux refuses to start a process ("Argument list too long") when one environment variable is longer than 32
+# memory pages, which is 128 KiB with 4 KiB pages, the smallest page size. A config near that length reaches a
+# server in a file.
+MAX_CONFIG_DICT_ENV_BYTES = 120 * 1024
 NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME = "NEMO_GYM_CONFIG_PATH"
 CONFIG_PATHS_KEY_NAME = "config_paths"
 ENTRYPOINT_KEY_NAME = "entrypoint"
@@ -102,6 +112,10 @@ HEAD_SERVER_KEY_NAME = "head_server"
 DISALLOWED_PORTS_KEY_NAME = "disallowed_ports"
 HEAD_SERVER_DEPS_KEY_NAME = "head_server_deps"
 HEAD_SERVER_CONSTRAINTS_KEY_NAME = "head_server_constraints"
+# true: the head server's /global_config_dict_yaml keeps credential values (api keys, passwords, *_token). By default
+# it masks them: anything on the head server's network (an agent sandbox sharing its loopback) can read that route,
+# and Gym-launched servers get the unmasked config from their environment instead.
+HEAD_SERVER_SERVE_CREDENTIALS_KEY_NAME = "head_server_serve_credentials"
 PYTHON_VERSION_KEY_NAME = "python_version"
 PIP_INSTALL_VERBOSE_KEY_NAME = "pip_install_verbose"
 USE_ABSOLUTE_IP = "use_absolute_ip"
@@ -110,6 +124,8 @@ USE_ABSOLUTE_IP = "use_absolute_ip"
 ABSOLUTE_IP_SERVER_TYPES_KEY_NAME = "absolute_ip_server_types"
 UV_PIP_SET_PYTHON_KEY_NAME = "uv_pip_set_python"
 SKIP_VENV_IF_PRESENT_KEY_NAME = "skip_venv_if_present"
+H2_PING_SIDECAR_KEY_NAME = "sidecar"
+COMPONENT_EXTRAS_KEY_NAME = "component_extras"
 HF_TOKEN_KEY_NAME = "hf_token"
 RAY_HEAD_NODE_ADDRESS_KEY_NAME = "ray_head_node_address"
 PORT_RANGE_LOW_KEY_NAME = "port_range_low"
@@ -118,6 +134,8 @@ DRY_RUN_KEY_NAME = "dry_run"
 UVICORN_TIMEOUT_WORKER_HEALTHCHECK = "uvicorn_timeout_worker_healthcheck"
 SERVER_SPINUP_TIMEOUT_SECONDS_KEY_NAME = "server_spinup_timeout_seconds"
 SERVER_SHUTDOWN_TIMEOUT_SECONDS_KEY_NAME = "server_shutdown_timeout_seconds"
+# How long the Gym servers may take to become ready when the config sets no limit.
+DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS = 600
 MODEL_ENDPOINT_READINESS_TIMEOUT_KEY_NAME = "model_endpoint_readiness_timeout_seconds"
 ALLOW_OPENAI_VERSION_SKEW_KEY_NAME = "allow_openai_version_skew"
 UV_CACHE_DIR_KEY_NAME = "uv_cache_dir"
@@ -138,10 +156,15 @@ VERBOSE_KEY_NAME = "verbose"
 JSON_OUTPUT_KEY_NAME = "json"
 QUERY_KEY_NAME = "query"
 OBSERVABILITY_ENABLED_KEY_NAME = "observability_enabled"
+# Agents add the /ng-rollout/<id> prefix to model calls without capturing them, so model servers know the rollout.
+ROLLOUT_CORRELATION_KEY_NAME = "rollout_correlation"
 MODEL_CALL_CAPTURE_DIR_KEY_NAME = "model_call_capture_dir"
 # Run-wide training-token capture settings.
 # See ``nemo_gym/models/token_capture/config.py``.
 TOKEN_CAPTURE_BLOCK = "token_id_capture"
+# Set by a training framework whose rows carry model-call sampling values.
+# See ``ModelCallSamplingConfig`` below, and ``nemo_gym/core/model_call_sampling.py`` for the values themselves.
+MODEL_CALL_SAMPLING_BLOCK = "model_call_sampling"
 COMPONENT_NAME_KEY_NAME = "component_name"
 SKIP_VERIFICATION_KEY_NAME = "skip_verification"
 SKIP_VERIFICATION_REWARD_KEY_NAME = "skip_verification_reward"
@@ -161,12 +184,14 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     DISALLOWED_PORTS_KEY_NAME,
     HEAD_SERVER_DEPS_KEY_NAME,
     HEAD_SERVER_CONSTRAINTS_KEY_NAME,
+    HEAD_SERVER_SERVE_CREDENTIALS_KEY_NAME,
     PYTHON_VERSION_KEY_NAME,
     PIP_INSTALL_VERBOSE_KEY_NAME,
     USE_ABSOLUTE_IP,
     ABSOLUTE_IP_SERVER_TYPES_KEY_NAME,
     UV_PIP_SET_PYTHON_KEY_NAME,
     SKIP_VENV_IF_PRESENT_KEY_NAME,
+    COMPONENT_EXTRAS_KEY_NAME,
     HF_TOKEN_KEY_NAME,
     RAY_HEAD_NODE_ADDRESS_KEY_NAME,
     PORT_RANGE_LOW_KEY_NAME,
@@ -188,8 +213,10 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     JSON_OUTPUT_KEY_NAME,
     QUERY_KEY_NAME,
     OBSERVABILITY_ENABLED_KEY_NAME,
+    ROLLOUT_CORRELATION_KEY_NAME,
     MODEL_CALL_CAPTURE_DIR_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
+    MODEL_CALL_SAMPLING_BLOCK,
     COMPONENT_NAME_KEY_NAME,
     SKIP_VERIFICATION_KEY_NAME,
     SKIP_VERIFICATION_REWARD_KEY_NAME,
@@ -211,28 +238,59 @@ ENVIRONMENT_SERVER_TYPE_KEY_NAME = "environment_servers"
 # so this list is the source of truth; a unit test keeps it in step with the agent apps.
 AGENT_SESSION_AGENT_TYPES = frozenset(
     {
+        "agentic_mme_agent",
+        "agentvista_agent",
+        "browsecomp_agent",
         "claude_code_agent",
+        "cline_agent",
         "codex_agent",
+        "copilot_agent",
+        "crewai_agent",
+        "direct_vision_agent",
+        "droid_agent",
+        "goose_agent",
         "harbor_oracle_agent",
         "hermes_agent",
+        "langgraph_agent",
+        "legal_agent_bench_native",
         "kilocode_agent",
+        "langchain_deepagents_agent",
+        "kimi_code_agent",
+        "mini_swe_agent",
         "miniswe_sandboxed_agent",
         "nooa_agent",
         "openclaw_agent",
         "opencode_agent",
+        "openhands_agent",
         "pi_agent",
         "pool_agent",
+        "prime_agent",
+        "qwen_code_agent",
         "simple_agent",
+        "simple_strands_agent",
         "stirrup_agent",
+        "terminus_2_agent",
         "terminus_2_sandboxed_agent",
+        "wildclawbench_agent",
     }
 )
+# Session agents whose swap-source template (`resources_server.name: ???`) runs on the host through /run.
+# Their sessions need an explicitly bound sandbox template, so a swap keeps the legacy_agent relay.
+HOST_RUN_SWAP_AGENT_TYPES = frozenset({"prime_agent", "simple_strands_agent"})
 # An environment server type that drives its agent through agent sessions, and keeps the agent's /run as a
 # fallback through a legacy_agent relay.
 SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE = "single_agent_turn_legacy"
 LEGACY_AGENT_SERVER_TYPE = "legacy_agent"
 # Kept when a single_agent_turn_legacy server falls back to a legacy_agent relay; the rest only applies to sessions.
-_LEGACY_RELAY_KEPT_KEYS = ("entrypoint", AGENT_SERVER_REF_KEY_NAME, "host", "port", "num_workers")
+_LEGACY_RELAY_KEPT_KEYS = (
+    "entrypoint",
+    AGENT_SERVER_REF_KEY_NAME,
+    "host",
+    "port",
+    "num_workers",
+    "uvicorn_reuse_port",
+    "default_episode_timeout_seconds",
+)
 # Carried over from the environment's agent instance onto the composed agent; every other key is dropped.
 _COMPOSED_AGENT_CARRY_OVER_KEYS = ("resources_server", "model_server", "datasets")
 # Declared on a resources server: the agent types it is known to score correctly. Absent means any harness.
@@ -249,6 +307,46 @@ SERVER_TYPE_KEYS: Tuple[str, ...] = (
     MODEL_SERVER_TYPE_KEY_NAME,
     ENVIRONMENT_SERVER_TYPE_KEY_NAME,
 )
+
+
+class ModelCallSamplingConfig(BaseModel):
+    """The global ``model_call_sampling`` block. A training framework sets it when its rows carry values.
+
+    Its presence marks the run: resources servers then send ``null`` with the model calls they make through Gym's
+    server client while handling a request, so their judges keep their own sampling.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Model Servers of the agents the framework trains. A generation call without a segment fails on them, so a path
+    # that drops the values fails instead of sampling with others. They cannot also pin sampling with
+    # ``sampling_overrides``; they may pin only ``logprobs`` and ``top_logprobs``, which change what the engine reports.
+    required_model_servers: list[str] = Field(default_factory=list)
+
+
+def model_call_sampling_config(global_config_dict: Optional[Mapping[str, Any]]) -> Optional[ModelCallSamplingConfig]:
+    """Return the run's ``model_call_sampling`` block, or ``None`` when the run sets none.
+
+    Raises ``ValueError`` when ``required_model_servers`` names a server that is not a Model Server of the run: a
+    misspelled name would otherwise leave the trained agent's Model Server unenforced, without an error.
+    """
+    if not isinstance(global_config_dict, Mapping):
+        return None
+    block = global_config_dict.get(MODEL_CALL_SAMPLING_BLOCK)
+    if block is None:
+        return None
+    config = ModelCallSamplingConfig.model_validate(block)
+    model_servers = {
+        name
+        for name, value in global_config_dict.items()
+        if isinstance(value, Mapping) and MODEL_SERVER_TYPE_KEY_NAME in value
+    }
+    if unknown := sorted(set(config.required_model_servers) - model_servers):
+        raise ValueError(
+            f"{MODEL_CALL_SAMPLING_BLOCK}.required_model_servers names servers that are not Model Servers in this "
+            f"run: {unknown}"
+        )
+    return config
 
 
 def environment_server_agent_refs(server: DictConfig) -> list[DictConfig]:
@@ -312,6 +410,11 @@ ATTEMPT_INDEX_KEY_NAME = "_ng_attempt_index"
 # Otherwise two dispatches would share one capture key.
 # The suffix "-a<N>" is reserved for attempt-qualified ids, so a dataset row's id must not end with it.
 ROLLOUT_ID_KEY_NAME = "_ng_rollout_id"
+# Sampling values a training framework sets for one rollout's trained agent; see nemo_gym/core/model_call_sampling.py.
+MODEL_SAMPLING_KEY_NAME = "_ng_model_sampling"
+# A training framework sets it to true on a rollout it does not train on, such as a validation rollout, so none of
+# the rollout's model calls is captured. False or absent leaves capture to the run's token_id_capture block.
+SKIP_TOKEN_CAPTURE_KEY_NAME = "_ng_skip_token_capture"
 RESPONSES_CREATE_PARAMS_KEY_NAME = "responses_create_params"
 RESPONSE_KEY_NAME = "response"
 AGENT_REF_KEY_NAME = "agent_ref"
@@ -509,7 +612,18 @@ class GlobalConfigDictParser(BaseModel):
         original_get_args_parser = hydra_main_module.get_args_parser
 
         def new_get_args_parser():
-            parser: ArgumentParser = original_get_args_parser()
+            # Python 3.14's argparse checks each help string in add_argument and rejects hydra-core 1.3.x's
+            # `--shell-completion`, whose help is an object rather than a str ("badly formed help string"). The check
+            # is skipped only while hydra builds its parser; Gym replaces hydra's help, so that string is never shown.
+            # hydra-core 1.4 applies the same workaround itself; remove this once Gym requires hydra-core>=1.4.
+            original_check_help = getattr(ArgumentParser, "_check_help", None)
+            if original_check_help is not None:
+                ArgumentParser._check_help = lambda self, action: None
+            try:
+                parser: ArgumentParser = original_get_args_parser()
+            finally:
+                if original_check_help is not None:
+                    ArgumentParser._check_help = original_check_help
             # Set the conflict handlers to resolve so we can disable the help.
             parser.conflict_handler = "resolve"
             for action_group in parser._action_groups:
@@ -815,6 +929,36 @@ Duplicate config paths:
         reference = OmegaConf.select(server_config, "model_server")
         return reference if isinstance(reference, DictConfig) else None
 
+    def raise_on_invalid_gzip_configuration(self, global_config_dict: DictConfig) -> None:
+        """Require gzip to be configured on a supported agent pointing to a model server."""
+        boolean = TypeAdapter(bool)
+        supported_agent_types = {"codex_agent", "hermes_agent", "opencode_agent", "pi_agent"}
+        key = "gzip_requests_enabled"
+        errors: List[str] = []
+        for agent in self._agent_instances(global_config_dict):
+            if key not in agent.server_config:
+                continue
+            setting = f"{agent.name}.{AGENT_SERVER_TYPE_KEY_NAME}.{agent.agent_type}.{key}"
+            if agent.agent_type not in supported_agent_types:
+                errors.append(f"'{setting}' is not supported by this agent type. Remove the setting.")
+                continue
+            try:
+                gzip_enabled = boolean.validate_python(agent.server_config[key])
+            except ValidationError:
+                errors.append(f"'{setting}' must be a boolean or a value accepted as a boolean.")
+                continue
+            if not gzip_enabled:
+                continue
+
+            reference = self._model_server_reference(agent.server_config)
+            if reference is None or reference.get("type") != MODEL_SERVER_TYPE_KEY_NAME:
+                errors.append(
+                    f"{setting}=true requires a model_server reference to a NeMo Gym model server "
+                    f"of type '{MODEL_SERVER_TYPE_KEY_NAME}'."
+                )
+        if errors:
+            raise ConfigError("Invalid gzip configuration:\n" + "\n".join(errors))
+
     def raise_on_unsupported_model_pairings(self, global_config_dict: DictConfig) -> None:
         """Reject resource/model bindings that explicitly disallow the selected model adapter.
 
@@ -890,15 +1034,30 @@ Duplicate config paths:
         reference = self._resources_server_reference(server_config)
         return reference is not None and OmegaConf.is_missing(reference, "name")
 
+    def _agent_composition_sources(
+        self, instances: List[_AgentInstance], *, selected_agent: Optional[str] = None
+    ) -> List[_AgentInstance]:
+        """Include an explicitly selected model-only flavor without treating every null binding as unbound."""
+        return [
+            instance
+            for instance in instances
+            if self._is_unbound_agent(instance.server_config)
+            or (instance.name == selected_agent and instance.agent_type == "langgraph_agent")
+        ]
+
     def compose_unbound_agent(
-        self, global_config_dict: DictConfig, held_agent_overrides: Optional[DictConfig] = None
+        self,
+        global_config_dict: DictConfig,
+        held_agent_overrides: Optional[DictConfig] = None,
+        *,
+        selected_agent: Optional[str] = None,
     ) -> None:
         """Rehost every other agent instance on the config's unbound agent, then drop that agent.
 
         `held_agent_overrides` are command line overrides keyed by the name each instance is renamed to.
         """
         instances = self._agent_instances(global_config_dict)
-        sources = [instance for instance in instances if self._is_unbound_agent(instance.server_config)]
+        sources = self._agent_composition_sources(instances, selected_agent=selected_agent)
         if not sources:
             return
 
@@ -946,8 +1105,8 @@ Duplicate config paths:
                 agents[source.agent_type] = composed
                 global_config_dict[renames[target.name]] = instance
 
-            self._retarget_environment_servers(global_config_dict, renames)
-            if source.agent_type not in AGENT_SESSION_AGENT_TYPES:
+            self._retarget_environment_servers(global_config_dict, renames, agent_type=source.agent_type)
+            if source.agent_type not in AGENT_SESSION_AGENT_TYPES or source.agent_type in HOST_RUN_SWAP_AGENT_TYPES:
                 self._relay_agents_without_sessions(global_config_dict, set(renames.values()))
             self._raise_on_outdated_routing(global_config_dict, renames)
             self._route_rows_stamped_before_the_swap(global_config_dict, renames)
@@ -955,7 +1114,9 @@ Duplicate config paths:
         self._raise_on_unapplied_agent_overrides(held_agent_overrides, set(renames.values()))
 
     @staticmethod
-    def _retarget_environment_servers(global_config_dict: DictConfig, renames: dict[str, str]) -> None:
+    def _retarget_environment_servers(
+        global_config_dict: DictConfig, renames: dict[str, str], *, agent_type: Optional[str] = None
+    ) -> None:
         """Point each environment server at the agent composition put in place of the one it named.
 
         The server is named after the environment, not the agent, so a swap leaves its own name
@@ -967,18 +1128,26 @@ Duplicate config paths:
             servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
             if not isinstance(servers, DictConfig):
                 continue
-            for server in servers.values():
+            for server_type, server in servers.items():
                 if not isinstance(server, DictConfig):
                     continue
                 for reference in environment_server_agent_refs(server):
                     if reference.get("name") in renames:
                         reference["name"] = renames[reference["name"]]
+                        if (
+                            agent_type in {"langgraph_agent", "langchain_deepagents_agent"}
+                            and server_type == SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE
+                        ):
+                            # These graphs only call models; the environment still owns verification,
+                            # but must not grant resource tools the selected agent cannot consume.
+                            server["resources_tool_transports"] = []
 
     @staticmethod
     def _relay_agents_without_sessions(global_config_dict: DictConfig, agent_names: set[str]) -> None:
         """Replace each single_agent_turn_legacy server fronting one of `agent_names` with a legacy_agent relay.
 
-        Those agents do not implement agent sessions, so single_agent_turn_legacy would fail every episode.
+        Those agents either do not implement agent sessions or are in HOST_RUN_SWAP_AGENT_TYPES, whose swap template
+        runs on the host through /run, so single_agent_turn_legacy would fail every episode.
         The relay calls the agent's own /run, as the environment did before it moved to agent sessions.
         """
         for instance_name, instance in global_config_dict.items():
@@ -995,7 +1164,7 @@ Duplicate config paths:
                 continue
             logger.info(
                 f"Environment server '{instance_name}' runs '{agent_name}' through a legacy_agent relay: "
-                f"that agent type does not implement the agent sessions single_agent_turn_legacy needs."
+                f"that agent type has no agent sessions, or its swap template runs on the host through /run."
             )
             servers[LEGACY_AGENT_SERVER_TYPE] = {key: server[key] for key in _LEGACY_RELAY_KEPT_KEYS if key in server}
             servers.pop(SINGLE_AGENT_TURN_LEGACY_SERVER_TYPE)
@@ -1115,10 +1284,10 @@ Use the name the composed config reports."""
 the check."""
         )
 
-    def _composed_instance_names(self, config_dict: DictConfig) -> set:
+    def _composed_instance_names(self, config_dict: DictConfig, *, selected_agent: Optional[str] = None) -> set:
         """The instance names composition will produce, worked out before it runs."""
         instances = self._agent_instances(config_dict)
-        sources = [instance for instance in instances if self._is_unbound_agent(instance.server_config)]
+        sources = self._agent_composition_sources(instances, selected_agent=selected_agent)
         if len(sources) != 1:
             return set()
         return {
@@ -1128,14 +1297,14 @@ the check."""
         }
 
     def _hold_back_composed_agent_overrides(
-        self, cli_global_config_dict: DictConfig, config_dict: DictConfig
+        self, cli_global_config_dict: DictConfig, config_dict: DictConfig, *, selected_agent: Optional[str] = None
     ) -> DictConfig:
         """Take command line overrides naming an instance composition is about to create out of the dict.
 
         That instance does not exist yet, so merging them now would build a partial server beside it.
         Returned to be applied to the composed agent instead.
         """
-        composed_names = self._composed_instance_names(config_dict)
+        composed_names = self._composed_instance_names(config_dict, selected_agent=selected_agent)
         held = OmegaConf.create({})
         for name in list(cli_global_config_dict.keys()):
             if name not in composed_names:
@@ -1185,6 +1354,84 @@ the check."""
                 composed[key] = deepcopy(original[key])
             elif OmegaConf.is_missing(original, key):
                 composed[key] = MISSING
+
+    def _raise_on_ignored_agent_type(
+        self, global_config_dict: DictConfig, selected_instances: List[_AgentInstance]
+    ) -> None:
+        """Refuse an `--agent-type` selection that no task of the composed config runs on.
+
+        Composition puts the selected agent in place of the workload's only when the selected config leaves
+        `resources_server.name` unset (`???`) or is a LangGraph agent. Session agents (codex_agent, hermes_agent,
+        opencode_agent, ...) set `resources_server: null` instead, so selecting one only adds an instance nothing
+        routes to, while every task still runs on the agent the workload binds. Each dataset the run would collect
+        (those of type `split`, when the run sets one) must resolve, as rollout dispatch resolves it, to an agent of
+        a type the selected config declares. A config that declares no agent instance selects nothing to check, and
+        a dataset that cannot be routed is left to data preparation to report.
+        """
+        selected_types = {instance.agent_type for instance in selected_instances}
+        if not selected_types:
+            return
+        loaded = [instance.name for instance in selected_instances if instance.name in global_config_dict]
+        bind_name = loaded[0] if len(loaded) == 1 else "<selected agent instance>"
+        split = global_config_dict.get("split")
+        agent_types = {agent.name: agent.agent_type for agent in self._agent_instances(global_config_dict)}
+        mismatches: List[str] = []
+        rebinds: List[str] = []
+        for owner_name, owner in global_config_dict.items_ex(resolve=False):
+            if owner_name in NEMO_GYM_RESERVED_TOP_LEVEL_KEYS or not isinstance(owner, DictConfig):
+                continue
+            servers = owner.get(RESOURCES_SERVER_TYPE_KEY_NAME, owner.get(AGENT_SERVER_TYPE_KEY_NAME))
+            if not isinstance(servers, DictConfig) or len(servers) != 1:
+                continue
+            server = next(iter(servers.values()))
+            datasets = server.get("datasets") if isinstance(server, DictConfig) else None
+            for dataset in datasets if isinstance(datasets, ListConfig) else []:
+                if not isinstance(dataset, DictConfig) or (split is not None and dataset.get("type") != split):
+                    continue
+                taskset = dataset.get("taskset")
+                try:
+                    agent_name = resolve_dataset_agent(
+                        global_config_dict, str(owner_name), dataset.get("agent"), taskset=taskset
+                    )
+                except ConfigError:
+                    continue
+                agent_type = agent_types.get(agent_name) if agent_name is not None else None
+                if agent_type is None or agent_type in selected_types:
+                    continue
+                source = f"taskset {taskset!r}" if taskset is not None else f"dataset {dataset.get('name')!r}"
+                environment_name = taskset_environment_server_name(global_config_dict, taskset)
+                if environment_name is None:
+                    mismatches.append(f"  - {source} of {owner_name} runs on {agent_name} ({agent_type})")
+                    continue
+                server_type = next(iter(global_config_dict[environment_name][ENVIRONMENT_SERVER_TYPE_KEY_NAME]))
+                mismatches.append(
+                    f"  - {source} of {owner_name} routes to {environment_name}, which runs {agent_name} ({agent_type})"
+                )
+                rebinds.append(
+                    f"++{environment_name}.{ENVIRONMENT_SERVER_TYPE_KEY_NAME}.{server_type}.{AGENT_SERVER_REF_KEY_NAME}"
+                    f".name={bind_name}"
+                )
+        if not mismatches:
+            return
+
+        selected = ", ".join(f"{instance.name} ({instance.agent_type})" for instance in selected_instances)
+        listing = "\n".join(dict.fromkeys(mismatches))
+        message = (
+            f"--agent-type loaded {selected}, but these tasks would still run on another agent:\n{listing}\n\n"
+            "--agent-type puts the selected agent in place of the workload's only when its config leaves "
+            "`resources_server.name` unset (`???`) or it is a LangGraph agent. Session agents set "
+            "`resources_server: null`, so they run only where the workload config binds them. Drop --agent-type to run "
+            "the configured agent, or run a config that binds the selected one: `gym list benchmarks` lists the "
+            "benchmark configs that ship, and 'Swap the agent or the benchmark' in the Integrate Existing Agents guide "
+            "shows how to write one."
+        )
+        if rebinds:
+            message += (
+                "\nTo bind it from the command line, override the Environment Server's agent_server; the routed "
+                "resources server's `allowed_agents` must list the agent, or pass --allow-unsupported-pairing:\n"
+                + "\n".join(f"  {rebind}" for rebind in dict.fromkeys(rebinds))
+            )
+        raise AgentCompositionError(message)
 
     def _front_agents_without_environment_server(self, global_config_dict: DictConfig) -> None:
         """Give every agent an environment server, since rollout collection reaches agents only through one.
@@ -1272,24 +1519,35 @@ For example, on the command line:
     def _recursively_swap_keys(self, dict_config: DictConfig) -> None:
         frozen_dict_config = deepcopy(dict_config)
         original_agents = {agent.name for agent in self._agent_instances(frozen_dict_config)}
+        original_resources = {
+            name
+            for name, instance in frozen_dict_config.items_ex(resolve=False)
+            if isinstance(instance, DictConfig)
+            and isinstance(instance.get(RESOURCES_SERVER_TYPE_KEY_NAME), DictConfig)
+        }
         destinations: dict[str, list[str]] = defaultdict(list)
-        # Only a top-level move of an agent can retarget its environment server. Copies and
-        # nested inheritance do not rename the instance, and multiple destinations are ambiguous.
+        # Only a top-level move retargets an environment participant. Copies and
+        # nested inheritance keep the original binding; multiple destinations need an explicit choice.
         for name, value in frozen_dict_config.items_ex(resolve=False):
             source = None
             if isinstance(value, str) and value.startswith("${inherit_from:"):
                 source = value.removeprefix("${inherit_from:").removesuffix("}")
             elif isinstance(value, DictConfig) and not OmegaConf.is_missing(value, INHERIT_FROM_KEY_NAME):
                 source = value.get(INHERIT_FROM_KEY_NAME)
-            if isinstance(source, str) and source in original_agents:
+            if isinstance(source, str) and source in original_agents | original_resources:
                 destinations[source].append(name)
 
         with open_dict(dict_config):
             self._recursively_swap_keys_helper(dict_config, dict_config, frozen_dict_config)
+            self._retarget_environment_resources(
+                dict_config,
+                {source: targets for source, targets in destinations.items() if source in original_resources},
+            )
             final_agents = {agent.name for agent in self._agent_instances(dict_config)}
             destinations = {
                 source: [target for target in targets if target in final_agents]
                 for source, targets in destinations.items()
+                if source in original_agents
             }
             renames = {
                 source: targets[0]
@@ -1305,6 +1563,51 @@ For example, on the command line:
                 self._raise_on_ambiguous_environment_agent_renames(dict_config, ambiguous)
             if renames:
                 self._retarget_environment_servers(dict_config, renames)
+
+    @staticmethod
+    def _retarget_environment_resources(dict_config: DictConfig, destinations: dict[str, list[str]]) -> None:
+        # The Environment Server owns its resources binding. Follow only a consumed resources
+        # instance, without consulting the agent's compatibility /run configuration.
+        destinations = {
+            source: [
+                target
+                for target in targets
+                if isinstance(dict_config.get(target), DictConfig)
+                and isinstance(dict_config[target].get(RESOURCES_SERVER_TYPE_KEY_NAME), DictConfig)
+            ]
+            for source, targets in destinations.items()
+            if source not in dict_config
+        }
+        for name, instance in dict_config.items_ex(resolve=False):
+            if not isinstance(instance, DictConfig):
+                continue
+            servers = instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME)
+            if not isinstance(servers, DictConfig):
+                continue
+            for server_type, server in servers.items_ex(resolve=False):
+                if not isinstance(server, DictConfig):
+                    continue
+                for field, reference in server.items_ex(resolve=False):
+                    if not isinstance(reference, DictConfig):
+                        continue
+                    if OmegaConf.is_missing(reference, "type") or OmegaConf.is_missing(reference, "name"):
+                        continue
+                    if reference.get("type") != RESOURCES_SERVER_TYPE_KEY_NAME and not (
+                        field == "resources_server" and reference.get("type") is None
+                    ):
+                        continue
+                    source = reference.get("name")
+                    targets = destinations.get(source, [])
+                    if len(targets) == 1:
+                        reference["name"] = targets[0]
+                    elif len(targets) > 1:
+                        path = f"{name}.{ENVIRONMENT_SERVER_TYPE_KEY_NAME}.{server_type}.{field}.name"
+                        raise AmbiguousResourcesRenameError(
+                            f"Resources server '{source}' was inherited into several names: "
+                            f"{', '.join(repr(target) for target in targets)}. "
+                            f"'{path}' still references '{source}'. "
+                            "Set this Environment Server's resources reference to the intended instance."
+                        )
 
     @staticmethod
     def _raise_on_ambiguous_environment_agent_renames(
@@ -1343,13 +1646,20 @@ For example, on the command line:
                         )
 
     def _recursively_swap_keys_helper(
-        self, dict_config: DictConfig, original_dict_config: DictConfig, frozen_dict_config: DictConfig
+        self,
+        dict_config: DictConfig,
+        original_dict_config: DictConfig,
+        frozen_dict_config: DictConfig,
+        inherit_chain: tuple[str, ...] = (),
     ) -> None:
         # items_ex(resolve=False) yields raw values: directive strings like "${inherit_from:...}"
         # come back unresolved (so the swap detection below still matches), and a missing ('???')
         # leaf is returned as-is instead of raising MissingMandatoryValue mid-swap. Any genuinely
         # unset values are reported together by raise_on_missing_values, which runs after this pass.
         for k, v in list(dict_config.items_ex(resolve=False)):
+            if k not in dict_config:
+                # An earlier sibling's `_inherit_from` moved this entry; resolving it again would re-add it.
+                continue
             is_delete_property = isinstance(v, DictConfig) and DELETE_KEY_KEY_NAME in v
 
             if is_delete_property:
@@ -1364,7 +1674,7 @@ For example, on the command line:
                 keys_to_delete -= existing_keys
 
             if isinstance(v, (DictConfig, dict)):
-                self._recursively_swap_keys_helper(v, original_dict_config, frozen_dict_config)
+                self._recursively_swap_keys_helper(v, original_dict_config, frozen_dict_config, inherit_chain)
             elif isinstance(v, (ListConfig, list)):
                 # Iterate without resolving so a missing ('???') element doesn't raise mid-swap (it's
                 # a scalar, so it's skipped here and reported later by raise_on_missing_values).
@@ -1373,7 +1683,9 @@ For example, on the command line:
                         continue
                     inner_v = v[i]
                     if isinstance(inner_v, (DictConfig, dict)):
-                        self._recursively_swap_keys_helper(inner_v, original_dict_config, frozen_dict_config)
+                        self._recursively_swap_keys_helper(
+                            inner_v, original_dict_config, frozen_dict_config, inherit_chain
+                        )
 
             # e.g. ${inherit_from:grpo.num_prompts_per_step}
             is_swap_str = isinstance(v, str) and v.startswith("${inherit_from:")
@@ -1416,17 +1728,42 @@ For example, on the command line:
                 dict_config[k] = "???"
                 continue
 
+            # The source is read from the frozen copy, so its own directives are still raw. In a chain
+            # (target -> source -> base) the source's `_inherit_from` would otherwise reach the target
+            # unresolved, so resolve a copy of the source first.
+            if isinstance(swapped_value, DictConfig):
+                swapped_value = self._resolve_swap_source(
+                    swapped_value, path_to_swap, original_dict_config, frozen_dict_config, inherit_chain
+                )
+
             if is_swap_property or is_copy_property:
                 swapped_value = OmegaConf.merge(swapped_value, v)
 
             dict_config[k] = swapped_value
 
-            # TODO We may want to recurse again after swap since we are not guaranteed to traverse the swapped-from value before hitting this swap.
-
             if is_delete_property:
                 # Enforce that every key-to-delete exists
                 for key in keys_to_delete:
                     dict_config[k].pop(key)
+
+    def _resolve_swap_source(
+        self,
+        source: DictConfig,
+        path: List[str],
+        original_dict_config: DictConfig,
+        frozen_dict_config: DictConfig,
+        inherit_chain: tuple[str, ...],
+    ) -> DictConfig:
+        """Return ``source`` with its own swap, copy and delete directives applied, leaving the frozen copy intact."""
+        source_path = ".".join(path)
+        if source_path in inherit_chain:
+            cycle = " -> ".join((*inherit_chain, source_path))
+            raise InheritCycleError(f"Config inheritance forms a cycle: {cycle}")
+        holder = DictConfig({path[-1]: deepcopy(source)})
+        self._recursively_swap_keys_helper(
+            holder, original_dict_config, frozen_dict_config, (*inherit_chain, source_path)
+        )
+        return holder[path[-1]]
 
     def _recursive_index_dict_using_path(self, dict_config: DictConfig, path: List[str]) -> "DictConfig | object":
         for k in path:
@@ -1457,6 +1794,20 @@ For example, on the command line:
         )
         # @bxyu-nvidia: Hydra returns `cli_global_config_dict` as a struct, but this causes problems in downstream swapping/merging.
         OmegaConf.set_struct(cli_global_config_dict, False)
+
+        # The config `--agent-type` loaded. Its LangGraph agent is the one composition puts in place of the workload's
+        # agent, and after composition the workload must run the selected agent (see _raise_on_ignored_agent_type).
+        selected_agent = None
+        selected_instances: List[_AgentInstance] = []
+        selected_config_path = cli_global_config_dict.pop("_selected_agent_config", None)
+        if selected_config_path:
+            selected_instances = self._agent_instances(_load_config_yaml(selected_config_path))
+            if any(instance.agent_type == "langgraph_agent" for instance in selected_instances):
+                if len(selected_instances) != 1:
+                    raise AgentCompositionError(
+                        "The selected LangGraph config must declare exactly one LangGraph agent."
+                    )
+                selected_agent = selected_instances[0].name
 
         # Command line overrides function input.
         initial_global_config_dict = OmegaConf.create(parse_config.initial_global_config_dict or dict())
@@ -1497,7 +1848,9 @@ Pass each config with --config (it builds the list for you), e.g.:
         # An agent override naming an instance no config defines is addressed to one composition is about to
         # create, so it is held back from this merge, which has nowhere to put it, and applied there instead.
         held_agent_overrides = self._hold_back_composed_agent_overrides(
-            cli_global_config_dict, OmegaConf.merge(*extra_configs, initial_global_config_dict)
+            cli_global_config_dict,
+            OmegaConf.merge(*extra_configs, initial_global_config_dict),
+            selected_agent=selected_agent,
         )
         # Rebuilt rather than reused: the command line dict was trimmed after the early merge above.
         global_config_dict = OmegaConf.merge(
@@ -1515,7 +1868,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         # missing-value check below (it removes the unbound agent instance that still carries '???').
         # NOTE(martas): this is the logic for legacy config structure. after migration
         # to environment servers, this should be updated.
-        self.compose_unbound_agent(global_config_dict, held_agent_overrides)
+        self.compose_unbound_agent(global_config_dict, held_agent_overrides, selected_agent=selected_agent)
         global_config_dict = OmegaConf.merge(global_config_dict, held_agent_overrides)
 
         # Fail fast with one actionable error if any required value is still '???'. Runs *after*
@@ -1523,6 +1876,8 @@ Pass each config with --config (it builds the list for you), e.g.:
         # a '???' in a deleted or overwritten branch is not reported. Otherwise the first unset
         # value surfaces as an opaque MissingMandatoryValue deep in the pipeline.
         self.raise_on_missing_values(global_config_dict)
+        # Before the relays below, so an ignored selection fails before the warning about its unrouted instance.
+        self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
 
@@ -1655,6 +2010,7 @@ Set the keys individually, in a config or as overrides, e.g.:
             probe_ports=not parse_config.offline,
             host_by_server_type=host_by_server_type,
         )
+        self.raise_on_invalid_gzip_configuration(global_config_dict)
 
         with open_dict(global_config_dict):
             # Head server defaults, filled per key so a config may pin just one.
@@ -1746,7 +2102,9 @@ Set the keys individually, in a config or as overrides, e.g.:
 
             # Bound server startup independently of model-endpoint readiness. Multi-worker
             # supervisors can otherwise replace a deterministically failing worker forever.
-            global_config_dict.setdefault(SERVER_SPINUP_TIMEOUT_SECONDS_KEY_NAME, 600)
+            global_config_dict.setdefault(
+                SERVER_SPINUP_TIMEOUT_SECONDS_KEY_NAME, DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS
+            )
             global_config_dict.setdefault(SERVER_SHUTDOWN_TIMEOUT_SECONDS_KEY_NAME, 1)
 
             # How long `gym env start` waits for the model endpoints named in the config to accept
@@ -1769,9 +2127,12 @@ Set the keys individually, in a config or as overrides, e.g.:
                 global_config_dict[dir_key_name] = str(Path(dir_value).expanduser().resolve())
 
             # UV related configuration
-            # UV caching directory overrides to local folders, under the cache root.
+            # An explicit `uv_cache_dir` wins, then a UV_CACHE_DIR the user already exported, then a
+            # local folder under the cache root.
+            exported_uv_cache_dir = environ.get("UV_CACHE_DIR", "").strip()
             global_config_dict.setdefault(
-                UV_CACHE_DIR_KEY_NAME, str(Path(global_config_dict[CACHE_DIR_KEY_NAME]) / "uv")
+                UV_CACHE_DIR_KEY_NAME,
+                exported_uv_cache_dir or str(Path(global_config_dict[CACHE_DIR_KEY_NAME]) / "uv"),
             )
             # Runtime subprocesses inherit the configured cache directory.
             if not parse_config.offline:
@@ -1847,7 +2208,8 @@ def maybe_get_global_config_dict() -> Optional[DictConfig]:
     """The global config dict when this process already has one; never triggers a CLI parse.
 
     Returns the cached dict, or the one the parent injected via
-    NEMO_GYM_CONFIG_DICT (caching it), or None in a bare process. Library code
+    NEMO_GYM_CONFIG_DICT or the file NEMO_GYM_CONFIG_DICT_FILE names (caching it),
+    or None in a bare process. Library code
     that only wants to *consult* the config should use this instead of
     `get_global_config_dict`, which falls through to a full CLI/hydra parse.
     """
@@ -1856,6 +2218,9 @@ def maybe_get_global_config_dict() -> Optional[DictConfig]:
         return _GLOBAL_CONFIG_DICT
 
     nemo_gym_config_dict_str_from_env = getenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME)
+    config_dict_file = getenv(NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME)
+    if not nemo_gym_config_dict_str_from_env and config_dict_file:
+        nemo_gym_config_dict_str_from_env = Path(config_dict_file).read_text(encoding="utf-8")
     if nemo_gym_config_dict_str_from_env:
         global_config_dict = OmegaConf.create(nemo_gym_config_dict_str_from_env)
 
@@ -1877,6 +2242,24 @@ def reset_global_config_dict() -> None:
     _GLOBAL_CONFIG_DICT = None
 
 
+@contextmanager
+def scoped_global_config_dict(global_config_dict: DictConfig) -> Iterator[None]:
+    """Make `global_config_dict` this process's global config inside the block, and restore the previous one after.
+
+    For a library caller whose code, such as a benchmark's prepare script, reads `get_global_config_dict()`
+    and must see the config it was given, not one resolved from the host program's command line. The global is
+    process-wide, so concurrent blocks are serialized.
+    """
+    global _GLOBAL_CONFIG_DICT
+    with _SCOPED_GLOBAL_CONFIG_LOCK:
+        previous = _GLOBAL_CONFIG_DICT
+        _GLOBAL_CONFIG_DICT = global_config_dict
+        try:
+            yield
+        finally:
+            _GLOBAL_CONFIG_DICT = previous
+
+
 def get_global_config_dict(
     global_config_dict_parser_config: Optional[GlobalConfigDictParserConfig] = None,
     global_config_dict_parser_cls: Type[GlobalConfigDictParser] = GlobalConfigDictParser,
@@ -1896,7 +2279,7 @@ def get_global_config_dict(
 
     Then, the global config dict will be cached and reused.
 
-    If this function is run by a child server of the main proc, that child will have been spun up with an environment variable with key NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME. The config dict will be read directly off this variable, cached, and returned with no additional validation.
+    If this function is run by a child server of the main proc, that child will have been spun up with an environment variable with key NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, or with NEMO_GYM_CONFIG_DICT_FILE_ENV_VAR_NAME naming a file for a config too long for a variable. The config dict will be read directly off this variable or file, cached, and returned with no additional validation.
     """
     existing_global_config_dict = maybe_get_global_config_dict()
     if existing_global_config_dict is not None:

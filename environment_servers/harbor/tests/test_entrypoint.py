@@ -9,6 +9,7 @@ entrypoint log collection and the user the entrypoint runs as.
 import asyncio
 import json
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ import pytest
 from environment_servers.harbor.entrypoint import (
     ENTRYPOINT_DIR,
     ENTRYPOINT_FAILED_KIND,
+    entrypoint_script,
     entrypoint_to_run,
     image_healthcheck_settings,
     is_keepalive_entrypoint,
@@ -1038,33 +1040,44 @@ class TestEntrypoint:
     async def test_numeric_image_user_without_a_name_stays_numeric_with_a_warning(self, tmp_path, monkeypatch, caplog):
         sandbox = EntrypointSandbox(passwd={"0": "root"})
         record = ENTRYPOINT_CONFIG | {"User": "1000"}
-        server, task, sandbox = self.entrypoint_server(tmp_path, monkeypatch, sandbox=sandbox, record=record)
+        server, task, sandbox = self.entrypoint_server(
+            tmp_path, monkeypatch, sandbox=sandbox, record=record, toml=HEALTHCHECK_TOML
+        )
         with caplog.at_level("WARNING", logger="environment_servers.harbor.users"):
             response = await run_episode(server, task)
         assert response.failure is None, response.failure
-        assert sandbox.launch()["user"] == "1000"
+        assert sandbox.launch()["user"] == 1000 and sandbox.default_user == 1000
+        (check,) = [r for r in sandbox.execs if r["command"] == "test -f /app/ready.txt"]
+        assert check["user"] == 1000
+        (seed,) = [kwargs["json"] for _, path, kwargs in server.server_client.calls if path == "/v1/agent_sessions"]
+        assert seed["sandbox_access"]["user"] == 1000
+        assert sum(r["command"].startswith("getent passwd ") for r in sandbox.execs) == 1
         warnings = [r.getMessage() for r in caplog.records if "USER 1000 names no user" in r.getMessage()]
         assert len(warnings) == 1
 
-    async def test_resolved_dockerfile_workdir_is_created_for_the_entrypoint(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("image_user,startup_user", [("agent", "agent"), ("12345", 12345)])
+    async def test_resolved_dockerfile_workdir_is_created_for_the_entrypoint(
+        self, tmp_path, monkeypatch, image_user, startup_user
+    ):
         # A trailing WORKDIR with no RUN after it: `docker build` would have created it in the image, and so does
         # the overlay (after its last RUN line), before the task's workdir, which task.toml points elsewhere.
-        dockerfile = "FROM debian:bookworm-slim\nRUN useradd agent\nUSER agent\nWORKDIR /app\n"
+        dockerfile = f"FROM debian:bookworm-slim\nRUN useradd agent\nUSER {image_user}\nWORKDIR /app\n"
         config = {"Env": [f"PATH={IMAGE_PATH}"], "Entrypoint": ["/entrypoint.sh"]}
         toml = TASK_TOML.replace("storage_mb = 10240", 'storage_mb = 10240\nworkdir = "/work"')
         sandbox = EntrypointSandbox()
         server, task, _, _ = make_server(
             tmp_path, monkeypatch, sandbox, dockerfile=dockerfile, image_config=config, toml=toml
         )
-        assert (task.workdir, task.entrypoint_workdir, task.entrypoint_user) == ("/work", "/app", "agent")
+        assert (task.workdir, task.entrypoint_workdir, task.entrypoint_user) == ("/work", "/app", image_user)
 
         response = await run_episode(server, task)
 
         assert response.failure is None, response.failure
-        made = sandbox.index_of("test -d /app || (mkdir -p /app && chown agent /app)")
+        made = sandbox.index_of(f"test -d /app || (mkdir -p /app && chown {image_user} /app)")
         assert made < sandbox.index_of("mkdir -p /work") < sandbox.index_of(f"sh {ENTRYPOINT_DIR}/run.sh")
         assert sandbox.execs[made]["user"] == "root"
-        assert sandbox.launch()["cwd"] == "/app" and sandbox.dirs["/app"] == "agent"
+        assert sandbox.launch()["cwd"] == "/app" and sandbox.dirs["/app"] == image_user
+        assert sandbox.launch()["user"] == startup_user and sandbox.default_user == startup_user
 
     # -- the separate verifier's start -------------------------------------------------------
 
@@ -1359,3 +1372,40 @@ class TestEntrypoint:
         assert result.response is not None and agent.launch() is not None
         assert not any("test.sh" in c["command"] for c in verifier.execs)
         assert verifier.stopped and agent.stopped and not server._sandboxes
+
+
+@pytest.mark.parametrize("shell", ["sh", "bash", "dash"])
+@pytest.mark.parametrize("absolute", [False, True])
+def test_bare_shell_entrypoint_executes_keepalive(shell, absolute, tmp_path, monkeypatch):
+    executable = shutil.which(shell)
+    if executable is None:
+        pytest.skip(f"{shell} is not installed")
+    # Exercise the real nested shells while making the keepalive terminate promptly.
+    sleep = tmp_path / "sleep"
+    sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\nexit 7\n')
+    sleep.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    script = entrypoint_script([executable if absolute else shell], runtime=str(tmp_path))
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=5)
+    assert result.stdout == "infinity\n"
+    assert result.stderr == ""
+    assert (tmp_path / "started").exists()
+    assert (tmp_path / "exit").read_text() == "7"
+
+
+@pytest.mark.parametrize("kind", ["executable", "shell-script", "compound"])
+def test_script_and_compound_entrypoint_preserve_arguments(kind, tmp_path):
+    executable = tmp_path / "entry point.sh"
+    executable.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\nexit 9\n')
+    executable.chmod(0o755)
+    if kind == "executable":
+        argv = [str(executable), "argument with spaces"]
+    elif kind == "shell-script":
+        argv = ["sh", str(executable), "argument with spaces"]
+    else:
+        argv = ["sh", "-c", 'printf "<%s>\\n" "$0" "$@"; exit 9', "argument with spaces"]
+    script = entrypoint_script(argv, runtime=str(tmp_path))
+    result = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=5)
+    assert result.stdout == "<argument with spaces>\n<sh>\n<-c>\n<sleep infinity>\n"
+    assert result.stderr == ""
+    assert (tmp_path / "exit").read_text() == "9"

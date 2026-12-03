@@ -3,7 +3,10 @@
 
 import ast
 import asyncio
+import builtins
+import ctypes
 import fnmatch
+import importlib.metadata
 import json
 import os
 import re
@@ -14,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
@@ -28,6 +31,8 @@ from nemo_gym.orchestration.build_containers import (
     CommandOutput,
     FlashInferBuilder,
     FlashInferConfig,
+    GitSourceConfig,
+    GymConfig,
     MooncakeBuilder,
     MooncakeConfig,
     RunConfig,
@@ -100,7 +105,7 @@ def test_all_build_stages_export_python_and_fail_before_building(
 
 
 @pytest.mark.parametrize("with_env", [True, False])
-async def test_srun_exports_only_builder_env(container_config, tmp_path, monkeypatch, with_env):
+async def test_srun_exports_builder_and_container_runtime_env(container_config, tmp_path, monkeypatch, with_env):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     srun = bin_dir / "srun"
@@ -113,6 +118,8 @@ assert len(exports) == 1
 print(json.dumps(exports[0]), flush=True)
 names = [] if exports[0] == 'NONE' else exports[0].split(',')
 env = {name: os.environ[name] for name in names}
+# Enroot runs before the container entrypoint, under this filtered environment.
+subprocess.run(['/bin/bash', '-u', '-c', ': "$HOME" "$USER" "$LOGNAME"'], env=env, check=True)
 while args[0].startswith('--'):
     args.pop(0)
 sys.exit(subprocess.run(args, env=env).returncode)
@@ -122,17 +129,37 @@ sys.exit(subprocess.run(args, env=env).returncode)
     monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     monkeypatch.setenv("VIRTUAL_ENV", "/host/.venv")
     monkeypatch.setenv("PYO3_PYTHON", "/host/.venv/bin/python")
+    monkeypatch.setenv("PYTHONPATH", "/host/site-packages")
+    runtime_env = {"HOME": "/home/build user,quoted'$(touch INJECTED)", "USER": "builder", "LOGNAME": "builder"}
+    for key, value in runtime_env.items():
+        monkeypatch.setenv(key, value)
     env = {"BUILD_REPO": "repo with spaces ' $(touch INJECTED)", "BUILD_MODULES": "one,two"} if with_env else {}
     container_config.slurm["export"] = "ALL"
     helper = BuildContainerHelper(config=container_config)
-    keys = ["BUILD_REPO", "BUILD_MODULES", "VIRTUAL_ENV", "PYO3_PYTHON"]
+    keys = ["HOME", "USER", "LOGNAME", "BUILD_REPO", "BUILD_MODULES", "VIRTUAL_ENV", "PYO3_PYTHON", "PYTHONPATH"]
     command = shlex.join(
         [sys.executable, "-c", f"import json, os; print(json.dumps({{k: os.environ.get(k) for k in {keys!r}}}))"]
     )
     result = await helper._run_single_srun(command, env, {"export": "ALL"})
     assert result.returncode == 0
-    assert json.loads(result.output_lines[0]) == ("BUILD_REPO,BUILD_MODULES" if with_env else "NONE")
-    assert json.loads(result.output_lines[1]) == {key: env.get(key) for key in keys}
+    assert set(json.loads(result.output_lines[0]).split(",")) == set(runtime_env) | set(env)
+    assert json.loads(result.output_lines[1]) == {key: (runtime_env | env).get(key) for key in keys}
+
+
+@pytest.mark.parametrize("configured", [False, True])
+async def test_build_workdir_does_not_require_the_submission_directory(
+    container_config: BuildContainerConfig, monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    if configured:
+        container_config.slurm.update({"chdir": "/shared/build dir", "container-workdir": "/workspace"})
+    run_command = AsyncMock(return_value=CommandOutput(returncode=0, output_lines=[]))
+    monkeypatch.setattr(build_containers, "_run_command", run_command)
+
+    await BuildContainerHelper(config=container_config)._run_single_srun("true", {}, {})
+
+    argv = shlex.split(run_command.call_args.args[0])
+    assert f"--chdir={'/shared/build dir' if configured else '/tmp'}" in argv
+    assert f"--container-workdir={'/workspace' if configured else '/tmp'}" in argv
 
 
 @pytest.mark.asyncio
@@ -197,6 +224,26 @@ async def test_interrupt_cancels_owned_srun_before_removing_image(tmp_path, monk
                 await task
 
 
+async def test_run_slurm_overrides_do_not_change_build_resources(container_config, monkeypatch):
+    container_config.slurm = {"account": "build", "partition": "batch", "qos": "short", "gpus-per-node": "4"}
+    container_config.slurm_run = {"account": "run", "partition": "batch_long", "qos": "normal", "gpus-per-node": 8}
+    run_command = AsyncMock(return_value=CommandOutput(returncode=0, output_lines=[]))
+    monkeypatch.setattr(build_containers, "_run_command", run_command)
+    helper = BuildContainerHelper(config=container_config)
+
+    assert helper._slurm_launcher_env(for_run=True) == {
+        "SBATCH_ACCOUNT": "run",
+        "SBATCH_PARTITION": "batch_long",
+        "SBATCH_QOS": "normal",
+        "SBATCH_GPUS_PER_NODE": "8",
+    }
+    await helper._run_single_srun("true", {}, {})
+
+    argv = shlex.split(run_command.call_args.args[0])
+    assert {"--account=build", "--partition=batch", "--qos=short", "--gpus-per-node=4"} <= set(argv)
+    assert container_config.slurm == {"account": "build", "partition": "batch", "qos": "short", "gpus-per-node": "4"}
+
+
 @pytest.fixture
 def container_config(tmp_path):
     return BuildContainerConfig(
@@ -225,7 +272,8 @@ def test_flashinfer_command_requires_preflight(builder):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("git") is None, reason="Requires git")
-async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_config, tmp_path, monkeypatch, pinned):
     monkeypatch.chdir(tmp_path)
     repo = tmp_path / builder.config.repo
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
@@ -248,6 +296,9 @@ async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_co
     subprocess.run(commit, check=True)
     expected = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     builder.config.repo = str(repo)
+    if pinned:
+        builder.config.commit = expected
+        subprocess.run([*commit[:-1], "moved before preflight"], check=True)
     await builder.perform_preflight_checks()
     # Moving the branch after preflight must not change the queued command's SHA.
     subprocess.run([*commit[:-1], "second"], check=True)
@@ -258,10 +309,21 @@ async def test_preflight_quotes_local_repo_and_pins_commit(builder, container_co
     assert env["FLASHINFER_INVALIDATE_MODULES"] == ",".join(builder.config.invalidate_modules)
     assert not (tmp_path / "INJECTED").exists()
     builder.config.branch = "missing"
+    if pinned:
+        # A frozen source remains usable even after its branch label disappears.
+        await builder.perform_preflight_checks()
+        assert builder.get_srun_env_vars(container_config)["FLASHINFER_HEAD_SHA"] == expected
+        builder.config.commit = None
     with pytest.raises(RuntimeError, match="Preflight git repo"):
         await builder.perform_preflight_checks()
     with pytest.raises(RuntimeError, match="preflight"):
         builder.get_srun_command_str()
+
+
+@pytest.mark.parametrize("commit", ["main", "a" * 7, "a" * 39, "a" * 41, "A" * 40, "a" * 39 + ";"])
+def test_source_pins_require_full_commit_ids(commit: str) -> None:
+    with pytest.raises(ValidationError):
+        GitSourceConfig(repo="repo", branch="main", commit=commit)
 
 
 @pytest.mark.parametrize("selection", [[], ["checkpointing_ssu_*", "replayssm_materialize_*"]])
@@ -323,12 +385,232 @@ def test_flashinfer_command_rejects_invalid_patterns(builder, pattern):
         builder.get_srun_command_str()
 
 
+@pytest.fixture
+def flashinfer_version_check(builder, tmp_path, monkeypatch):
+    builder._head_sha = "a" * 40
+    script = shlex.split(builder.get_srun_command_str())[2]
+    program = script.split("# Python 1:", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "version.txt").write_text("0.7.0.post1\n")
+    aot = tmp_path / "installed-aot"
+    aot.mkdir()
+    (aot / "module.so").write_bytes(b"existing module")
+    versions = {"flashinfer-python": "0.7.0.post1", "flashinfer-cubin": "0.7.0+g37b688d2e589.cu132"}
+
+    def version(name):
+        if name not in versions:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return versions[name]
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "distributions",
+        lambda: [SimpleNamespace(metadata={"Name": name}, version=value) for name, value in versions.items()],
+    )
+    monkeypatch.setenv("BUILD_DIR", str(tmp_path))
+    original_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "pip" else original_find_spec(name)
+    )
+    original_import = builtins.__import__
+    imports = []
+
+    def checked_import(name, *args, **kwargs):
+        if name in {"flashinfer", "flashinfer_cubin", "flashinfer.jit"}:
+            # Model the import-time guard from the failing worker environment.
+            assert versions["flashinfer-cubin"] == versions["flashinfer-python"], "Imported before aligning cubins"
+            if jit_version := versions.get("flashinfer-jit-cache"):
+                assert jit_version == versions["flashinfer-python"] or jit_version.startswith(
+                    versions["flashinfer-python"] + "+"
+                ), "Imported before aligning JIT cache"
+                assert all(
+                    value == jit_version
+                    for package, value in versions.items()
+                    if package.startswith("flashinfer-jit-cache-")
+                ), "Imported before aligning providers"
+            imports.append(name)
+            return SimpleNamespace(
+                __version__=versions["flashinfer-python"],
+                env=SimpleNamespace(FLASHINFER_AOT_DIR=aot, FLASHINFER_CACHE_DIR=tmp_path / "cache"),
+            )
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", checked_import)
+
+    def install(command, **kwargs):
+        if "install-jit-cache-wheel" in command:
+            versions["flashinfer-jit-cache"] = "0.7.0.post1+cu130"
+            providers = [name for name in versions if name.startswith("flashinfer-jit-cache-")]
+            for name in providers or ["flashinfer-jit-cache-sm100a"]:
+                versions[name] = versions["flashinfer-jit-cache"]
+        elif any(arg.startswith("flashinfer-cubin===") for arg in command):
+            versions["flashinfer-cubin"] = versions["flashinfer-python"]
+
+    installer = Mock(side_effect=install)
+    monkeypatch.setattr(subprocess, "run", installer)
+    return SimpleNamespace(
+        run=lambda: exec(compile(program, "flashinfer-version-check", "exec"), {}),
+        installer=installer,
+        versions=versions,
+        imports=imports,
+    )
+
+
+@pytest.mark.parametrize("pip_args", [["--system"], ["--python", "/opt/worker venv/bin/python"]])
+@pytest.mark.parametrize("cubin_version", ["0.7.0+g37b688d2e589.cu132", "0.7.0.post1", None])
+def test_flashinfer_aligns_cubins_before_import(
+    flashinfer_version_check, tmp_path, monkeypatch, pip_args, cubin_version
+):
+    check = flashinfer_version_check
+    if cubin_version is None:
+        check.versions.pop("flashinfer-cubin")
+    else:
+        check.versions["flashinfer-cubin"] = cubin_version
+    check.versions["flashinfer-jit-cache-sm100a"] = "0.7.0.post1+cu132"
+    monkeypatch.setattr(sys, "argv", ["-", *pip_args])
+    check.run()
+    if cubin_version == "0.7.0.post1":
+        check.installer.assert_not_called()
+    else:
+        check.installer.assert_called_once_with(
+            [
+                "uv",
+                "pip",
+                "install",
+                *pip_args,
+                "--no-deps",
+                "--only-binary=:all:",
+                "--index-url",
+                "https://flashinfer.ai/whl",
+                "flashinfer-cubin===0.7.0.post1",
+            ],
+            check=True,
+        )
+    assert check.imports == ["flashinfer", "flashinfer_cubin", "flashinfer.jit"]
+    assert (tmp_path / "aot/module.so").read_bytes() == b"existing module"
+    assert (tmp_path / "local-version").read_text() == ""
+    assert json.loads((tmp_path / "binary-packages.json").read_text()) == {
+        "flashinfer-cubin": "0.7.0.post1",
+        "flashinfer-jit-cache-sm100a": "0.7.0.post1+cu132",
+    }
+
+
+def test_flashinfer_release_mismatch_fails_without_import_or_install(flashinfer_version_check):
+    check = flashinfer_version_check
+    check.versions["flashinfer-python"] = "0.6.0"
+    with pytest.raises(RuntimeError, match="branch=0.7.0.post1, Python=0.6.0"):
+        check.run()
+    check.installer.assert_not_called()
+    assert check.imports == []
+
+
+def test_flashinfer_cubin_install_failure_stops_before_import(flashinfer_version_check):
+    check = flashinfer_version_check
+    check.installer.side_effect = subprocess.CalledProcessError(1, ["uv", "pip", "install"])
+    with pytest.raises(subprocess.CalledProcessError):
+        check.run()
+    assert check.imports == []
+
+
+@pytest.mark.parametrize("pip_args", [["--system"], ["--python", "/opt/worker venv/bin/python"]])
+@pytest.mark.parametrize("has_providers", [False, True])
+def test_flashinfer_aligns_jit_cache_before_import(
+    flashinfer_version_check, tmp_path, monkeypatch, pip_args, has_providers
+):
+    check = flashinfer_version_check
+    check.versions["flashinfer-cubin"] = "0.7.0.post1"
+    check.versions["flashinfer-jit-cache"] = "0.7.0+g37b688d2e589.cu132"
+    if has_providers:
+        check.versions["flashinfer-jit-cache-sm100a"] = check.versions["flashinfer-jit-cache"]
+        check.versions["flashinfer-jit-cache-sm90a"] = check.versions["flashinfer-jit-cache"]
+    monkeypatch.setattr(sys, "argv", ["-", *pip_args])
+    monkeypatch.delenv("FLASHINFER_DISABLE_VERSION_CHECK", raising=False)
+    check.run()
+    command = [
+        sys.executable,
+        "-m",
+        "flashinfer",
+        "install-jit-cache-wheel",
+        "--flashinfer-version",
+        "0.7.0.post1",
+        "--mode",
+        "minimal",
+    ]
+    if has_providers:
+        command.extend(["--sm", "sm100a", "--sm", "sm90a"])
+    check.installer.assert_called_once_with(
+        command, check=True, env={**os.environ, "FLASHINFER_DISABLE_VERSION_CHECK": "1"}
+    )
+    assert "FLASHINFER_DISABLE_VERSION_CHECK" not in os.environ
+    assert check.imports == ["flashinfer", "flashinfer_cubin", "flashinfer.jit"]
+    packages = json.loads((tmp_path / "binary-packages.json").read_text())
+    assert packages == {name: version for name, version in check.versions.items() if name != "flashinfer-python"}
+    assert packages["flashinfer-jit-cache-sm100a"] == "0.7.0.post1+cu130"
+
+
+@pytest.mark.parametrize("provider_version", ["0.7.0.post1+cu130", "0.7.0+g37b688d2e589.cu132"])
+def test_flashinfer_matching_jit_shim_only_repairs_mismatched_providers(flashinfer_version_check, provider_version):
+    check = flashinfer_version_check
+    check.versions.update(
+        {
+            "flashinfer-cubin": "0.7.0.post1",
+            "flashinfer-jit-cache": "0.7.0.post1+cu130",
+            "flashinfer-jit-cache-sm100a": provider_version,
+        }
+    )
+    check.run()
+    assert check.versions["flashinfer-jit-cache-sm100a"] == "0.7.0.post1+cu130"
+    assert check.installer.call_count == (provider_version != "0.7.0.post1+cu130")
+
+
+def test_flashinfer_jit_repair_installs_pip_in_worker_only_if_missing(flashinfer_version_check, monkeypatch):
+    check = flashinfer_version_check
+    check.versions["flashinfer-cubin"] = "0.7.0.post1"
+    check.versions["flashinfer-jit-cache"] = "0.7.0+g37b688d2e589.cu132"
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(sys, "argv", ["-", "--python", "/opt/worker venv/bin/python"])
+    check.run()
+    assert check.installer.call_args_list[0].args[0] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        "/opt/worker venv/bin/python",
+        "--no-deps",
+        "pip",
+    ]
+    assert check.installer.call_count == 2
+
+
+@pytest.mark.parametrize("failure", ["install", "unchanged-shim", "unchanged-provider"])
+def test_flashinfer_jit_repair_failure_stops_before_import(flashinfer_version_check, failure):
+    check = flashinfer_version_check
+    check.versions["flashinfer-cubin"] = "0.7.0.post1"
+    check.versions["flashinfer-jit-cache"] = "0.7.0+g37b688d2e589.cu132"
+    check.versions["flashinfer-jit-cache-sm100a"] = check.versions["flashinfer-jit-cache"]
+
+    def fail_install(command, **kwargs):
+        if failure == "install":
+            raise subprocess.CalledProcessError(1, command)
+        if failure == "unchanged-provider":
+            check.versions["flashinfer-jit-cache"] = "0.7.0.post1+cu130"
+
+    check.installer.side_effect = fail_install
+    with pytest.raises(subprocess.CalledProcessError if failure == "install" else RuntimeError):
+        check.run()
+    assert check.imports == []
+
+
 @pytest.mark.parametrize("entrypoint", ["gym", "module"])
-def test_cli_loads_configs_and_overrides(entrypoint, tmp_path, monkeypatch):
+@pytest.mark.parametrize("overwrite_existing", [False, True])
+def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_path, monkeypatch):
     config = tmp_path / "build.yaml"
     config.write_text(
         "input_container_fpath: base.sqsh\n"
         "output_container_fpath: output.sqsh\n"
+        "slurm:\n  account: build-account\n  partition: batch\n"
         "vllm:\n"
         "  repo: https://example.invalid/vllm.git\n"
         "  branch: vllm-dev\n"
@@ -352,6 +634,7 @@ def test_cli_loads_configs_and_overrides(entrypoint, tmp_path, monkeypatch):
     override = tmp_path / "override.yaml"
     override.write_text(
         "flashinfer:\n  branch: dev\nwarmup:\n  env:\n    MODEL: /models/nemotron\n    NUM_PREFILL_NODES: 2\n"
+        "slurm_run:\n  account: run-account\n"
     )
     monkeypatch.chdir(tmp_path)
     # Exercise real config composition without reading developer credentials or
@@ -367,7 +650,16 @@ def test_cli_loads_configs_and_overrides(entrypoint, tmp_path, monkeypatch):
         captured.append(self.config)
 
     monkeypatch.setattr(build_containers.BuildContainerHelper, "run", capture_run)
-    args = ["--config", str(config), "--config", str(override), "++flashinfer.cpus_per_task=64"]
+    args = [
+        "--config",
+        str(config),
+        "--config",
+        str(override),
+        "++flashinfer.cpus_per_task=64",
+        "++slurm_run.qos=normal",
+    ]
+    if overwrite_existing:
+        args.append("--overwrite-existing")
     if entrypoint == "gym":
         monkeypatch.setattr(sys, "argv", ["gym", "build-containers", *args])
         cli_main()
@@ -378,6 +670,9 @@ def test_cli_loads_configs_and_overrides(entrypoint, tmp_path, monkeypatch):
     resolved = captured[0]
     assert resolved.input_container_fpath == (tmp_path / "base.sqsh").resolve()
     assert resolved.output_container_fpath == (tmp_path / "output.sqsh").resolve()
+    assert resolved.overwrite_existing is overwrite_existing
+    assert resolved.slurm == {"account": "build-account", "partition": "batch"}
+    assert resolved.slurm_run == {"account": "run-account", "qos": "normal"}
     assert resolved.vllm.branch == "vllm-dev"
     assert resolved.vllm.version == "0.32.0"
     assert resolved.vllm.precompiled_wheel_commit == "wheel-ref"
@@ -424,9 +719,147 @@ async def test_vllm_preflight_pins_commit(vllm_builder, container_config, monkey
         vllm_builder.get_srun_command_str()
 
 
-@pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg"])
+@pytest.mark.parametrize("overrides", [[], ["nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"]])
+def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overrides):
+    vllm_builder._head_sha = "a" * 40
+    vllm_builder.config.dependency_overrides = overrides
+    argv = shlex.split(vllm_builder.get_srun_command_str())
+    subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
+    script = (
+        argv[2]
+        .split("export VLLM_USE_PRECOMPILED=1\n", 1)[1]
+        .split("# Installation copies wheel Rust artifacts too.", 1)[0]
+    )
+    uv = tmp_path / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "path = os.environ.get('UV_OVERRIDE')\n"
+        "print(json.dumps({'args': sys.argv[1:], 'overrides': Path(path).read_text() if path else None, "
+        "'wheel_commit': os.environ.get('VLLM_PRECOMPILED_WHEEL_COMMIT'), "
+        "'wheel_location': os.environ.get('VLLM_PRECOMPILED_WHEEL_LOCATION')}))\n"
+    )
+    uv.chmod(0o755)
+    env = {key: value for key, value in os.environ.items() if key != "UV_OVERRIDE"}
+    result = subprocess.run(
+        ["bash", "-c", 'set -euo pipefail\nBUILD_PIP_ARGS=(--python "$TARGET_PYTHON")\n' + script, *argv[3:]],
+        env={
+            **env,
+            "BUILD_DIR": str(tmp_path),
+            "TARGET_PYTHON": "/opt/worker with spaces/bin/python",
+            "VLLM_VERSION": "0.32.0",
+            "precompiled_base_sha": "b" * 40,
+            "VLLM_PRECOMPILED_WHEEL_COMMIT": "v0.32.0",
+            "VLLM_PRECOMPILED_WHEEL_SHA": "b" * 40,
+            "VLLM_PRECOMPILED_WHEEL_LOCATION": "/some/other/wheel.whl",
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    call = json.loads(result.stdout)
+    assert call["wheel_commit"] == "b" * 40  # Never pass a tag to setup.py's wheel resolver.
+    assert call["wheel_location"] is None
+    assert call["args"] == [
+        "pip",
+        "install",
+        "--python",
+        "/opt/worker with spaces/bin/python",
+        ".",
+        *overrides,
+        "--prerelease=allow",
+        "--torch-backend=auto",
+        "--index-strategy",
+        "unsafe-best-match",
+    ]
+    assert call["overrides"] == ("\n".join(overrides) + "\n" if overrides else None)
+
+
+@pytest.mark.parametrize("mismatch", [None, "distribution", "torch", "vllm", "nccl4py", "query_error"])
+def test_vllm_dependency_verification_checks_loaded_nccl(vllm_builder, monkeypatch, capsys, mismatch):
+    vllm_builder._head_sha = "a" * 40
+    script = shlex.split(vllm_builder.get_srun_command_str())[2]
+    validator = script.split("<<'VERIFY_DEPENDENCIES'\n", 1)[1].split("\nVERIFY_DEPENDENCIES\n", 1)[0]
+    versions = {"nvidia-nccl-cu13": "2.29.7" if mismatch == "distribution" else "2.32.3", "nccl4py": "0.5.0"}
+    monkeypatch.setattr(importlib.metadata, "version", versions.__getitem__)
+    monkeypatch.setattr(sys, "argv", ["-", "nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"])
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            __version__="2.13.0",
+            __file__="/opt/worker/lib/python3.13/site-packages/torch/__init__.py",
+            # The wheel's build-time NCCL version stays old even after a runtime upgrade.
+            cuda=SimpleNamespace(nccl=SimpleNamespace(version=lambda: (2, 29, 7))),
+        ),
+    )
+
+    def nccl_get_version(pointer):
+        ctypes.cast(pointer, ctypes.POINTER(ctypes.c_int)).contents.value = 22907 if mismatch == "torch" else 23203
+        return 3 if mismatch == "query_error" else 0
+
+    get_version = Mock(side_effect=nccl_get_version)
+    load_library = Mock(return_value=SimpleNamespace(ncclGetVersion=get_version))
+    monkeypatch.setattr(ctypes, "CDLL", load_library)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.device_communicators.pynccl_wrapper",
+        SimpleNamespace(
+            NCCLLibrary=lambda: SimpleNamespace(ncclGetRawVersion=lambda: 22907 if mismatch == "vllm" else 23203)
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "nccl.bindings",
+        SimpleNamespace(nccl=SimpleNamespace(get_version=lambda: 22907 if mismatch == "nccl4py" else 23203)),
+    )
+    if mismatch:
+        message = "override not satisfied" if mismatch == "distribution" else f"{mismatch} loaded NCCL"
+        if mismatch == "query_error":
+            message = "runtime version query failed: status=3"
+        with pytest.raises(RuntimeError, match=message):
+            exec(compile(validator, "<dependency verification>", "exec"), {})
+    else:
+        exec(compile(validator, "<dependency verification>", "exec"), {})
+        output = capsys.readouterr().out
+        assert "NCCL runtime: expected=2.32.3; loaded={'torch': 23203, 'vllm': 23203, 'nccl4py': 23203}" in output
+        assert "torch_build_nccl=(2, 29, 7)" in output
+    if mismatch != "distribution":
+        load_library.assert_called_once_with("/opt/worker/lib/python3.13/site-packages/torch/lib/libtorch_cuda.so")
+        assert get_version.argtypes == [ctypes.POINTER(ctypes.c_int)]
+        assert get_version.restype == ctypes.c_int
+
+
+def test_nemo_rl_build_pins_refit_dependencies(monkeypatch, tmp_path):
+    monkeypatch.setenv("PWD", str(ROOT))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test",
+            f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/nemo_rl.yaml'}]",
+            f"++input_container_fpath={tmp_path / 'base.sqsh'}",
+            f"++output_container_fpath={tmp_path / 'built.sqsh'}",
+        ],
+    )
+    config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
+    resolved = BuildContainerConfig.model_validate(config)
+    assert resolved.vllm.dependency_overrides == ["nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"]
+    assert resolved.python_executable.endswith("VllmAsyncGenerationWorker/bin/python")
+    assert resolved.vllm.repo == "https://github.com/bxyu-nvidia/vllm.git"
+    assert resolved.flashinfer is not None
+    assert resolved.mooncake is not None
+    assert resolved.vllm_router is not None
+    assert resolved.warmup is None
+    assert resolved.run is None
+
+
+@pytest.mark.parametrize("unsupported", [None, "csrc/kernel.cu", "csrc/kernel.h", "setup.cfg", "moved-wheel-tag"])
 def test_vllm_build_guard_and_rust_install(vllm_builder, container_config, tmp_path, unsupported):
     vllm_builder._head_sha = "a" * 40
+    vllm_builder.config.precompiled_wheel_sha = "c" * 40 if unsupported == "moved-wheel-tag" else "b" * 40
     argv = shlex.split(vllm_builder.get_srun_command_str())
     subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
     for block in argv[2].split("<<'PY'\n")[1:]:
@@ -460,6 +893,11 @@ if tool == "git":
         print(os.environ["VLLM_HEAD_SHA"] if args[1] == "HEAD" else "b" * 40)
     elif args[0] == "diff":
         print(os.environ["CHANGED_FILES"])
+elif tool == "uv" and "." in args:
+    # The Python install also brings in the wheel's stale Rust artifacts.
+    installed = Path(os.environ["INSTALLED_DIR"])
+    (installed / "vllm-rs").write_text("wheel binary")
+    (installed / "_rust_test.so").write_text("wheel extension")
 elif tool == "python3":
     if args[0] == "-c":
         print(os.environ["INSTALLED_DIR"])
@@ -501,7 +939,7 @@ elif tool == "python3":
     assert ["rev-parse", "FETCH_HEAD^{commit}"] in git_args
     if unsupported:
         assert result.returncode == 1, result.stderr
-        assert unsupported in result.stderr
+        assert ("native wheel ref resolved" if unsupported == "moved-wheel-tag" else unsupported) in result.stderr
         assert not any(call["tool"] in {"uv", "record-rust"} for call in calls)
         assert not list(installed.iterdir())
     else:
@@ -514,36 +952,86 @@ elif tool == "python3":
         assert calls[rust_index]["precompiled_rust"] is None
         assert (installed / "vllm-rs").read_text() == "rebuilt"
         assert (installed / "_rust_test.so").read_text() == "extension"
-        assert calls[-1]["args"] == ["-", str(installed)]
+        assert calls[-1]["args"] == ["-"]  # Dependency verification has no overrides in this config.
         assert calls[-1]["cwd"] == "/"
 
 
-@pytest.mark.parametrize("supports_flag", [True, False])
-def test_vllm_installed_rust_launcher_compatibility(vllm_builder, tmp_path, supports_flag):
-    vllm_builder._head_sha = "a" * 40
-    script = shlex.split(vllm_builder.get_srun_command_str())[2]
-    validator = script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-    (tmp_path / "v1").mkdir()
-    (tmp_path / "v1/utils.py").write_text(
-        'class RustFrontendProcessManager:\n    flags = ["--input-listener-fd", "--port"]\n'
+@pytest.mark.parametrize("mode", [None, "--run", "--run-only"])
+@pytest.mark.parametrize("overwrite_existing", [False, True])
+def test_cli_preserves_existing_output_unless_overwrite_requested(tmp_path, monkeypatch, mode, overwrite_existing):
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "build.yaml"
+    config.write_text("input_container_fpath: base.sqsh\noutput_container_fpath: output.sqsh\nrun:\n  env: {}\n")
+    source = tmp_path / "base.sqsh"
+    output = tmp_path / "output.sqsh"
+    log = tmp_path / "output.log"
+    source.write_bytes(b"base image")
+    output.write_bytes(b"existing image")
+    log.write_text("existing build log\n")
+    launcher = tmp_path / BENCHMARK / "sbatch_external_vllm.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    monkeypatch.setattr(
+        build_containers,
+        "get_global_config_dict",
+        lambda: GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True)),
     )
-    binary = tmp_path / "vllm-rs"
-    flags = "--input-listener-fd --port" if supports_flag else "--input-address --port"
-    binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{flags}'\n")
-    binary.chmod(0o755)
-    result = subprocess.run([sys.executable, "-", str(tmp_path)], input=validator, capture_output=True, text=True)
-    assert result.returncode == (0 if supports_flag else 1)
-    if not supports_flag:
-        assert "--input-listener-fd" in result.stderr
+    run_command = AsyncMock(return_value=CommandOutput(returncode=0, output_lines=[]))
+    monkeypatch.setattr(build_containers, "_run_command", run_command)
+    args = ["gym", "build-containers", "--config", str(config)]
+    if mode:
+        args.append(mode)
+    if overwrite_existing:
+        args.append("--overwrite-existing")
+    monkeypatch.setattr(sys, "argv", args)
+
+    if not overwrite_existing and mode != "--run-only":
+        with pytest.raises(FileExistsError, match="Pass --overwrite-existing"):
+            cli_main()
+        assert output.read_bytes() == b"existing image"
+        assert log.read_text() == "existing build log\n"
+        run_command.assert_not_awaited()
+    else:
+        cli_main()
+        if mode == "--run-only":
+            assert output.read_bytes() == b"existing image"
+            assert log.read_text() == "existing build log\n"
+        else:
+            assert output.read_bytes() == b"base image"
+        assert run_command.await_count == int(mode is not None)
+    assert source.read_bytes() == b"base image"
+
+
+@pytest.mark.parametrize("destination", ["same_path", "hardlink", "directory"])
+async def test_overwrite_rejects_invalid_destination_without_cleanup(container_config, destination):
+    container_config.overwrite_existing = True
+    source = container_config.input_container_fpath
+    source.write_bytes(b"base image")
+    container_config.log_file.write_text("existing log\n")
+    if destination == "same_path":
+        container_config.output_container_fpath = source
+    elif destination == "hardlink":
+        container_config.output_container_fpath.hardlink_to(source)
+    else:
+        container_config.output_container_fpath.mkdir()
+
+    error = IsADirectoryError if destination == "directory" else shutil.SameFileError
+    with pytest.raises(error):
+        await BuildContainerHelper(config=container_config).run()
+    assert source.read_bytes() == b"base image"
+    assert container_config.output_container_fpath.exists()
+    assert container_config.log_file.read_text() == "existing log\n"
 
 
 @pytest.mark.parametrize(
-    "failed_stage", [None, "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
+    "failed_stage",
+    [None, "build-gym", "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"],
 )
 async def test_container_stage_order_and_cleanup(container_config, tmp_path, monkeypatch, capsys, failed_stage):
     ticks = iter(range(0, 100, 5))
     monkeypatch.setattr(build_containers, "perf_counter", lambda: next(ticks))
     container_config.input_container_fpath.write_text("base")
+    container_config.gym = GymConfig(args="--config benchmark.yaml", skip_prepare=True)
     container_config.vllm = VLLMConfig(repo="vllm", branch="dev", version="0.32.0", precompiled_wheel_commit="b" * 40)
     container_config.flashinfer = FlashInferConfig(repo="fi", branch="dev", invalidate_modules=[], cpus_per_task=64)
     container_config.vllm_router = VLLMRouterConfig(repo="router", branch="dev", cpus_per_task=16)
@@ -574,33 +1062,49 @@ async def test_container_stage_order_and_cleanup(container_config, tmp_path, mon
 
     monkeypatch.setattr(BuildContainerHelper, "_warmup_container", warmup)
     helper = BuildContainerHelper(config=container_config)
-    expected_stages = ["build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
+    expected_stages = ["build-gym", "build-vllm", "build-flashinfer", "build-vllm-router", "build-mooncake", "warmup"]
     if failed_stage:
         with pytest.raises(RuntimeError, match="Command failed"):
             await helper.run()
         assert stages == expected_stages[: expected_stages.index(failed_stage) + 1]
-        assert not container_config.output_container_fpath.exists()
+        if failed_stage == "warmup":
+            assert container_config.output_container_fpath.read_text() == "build-mooncake"
+        else:
+            assert not container_config.output_container_fpath.exists()
     else:
         await helper.run()
         assert stages == expected_stages
         assert container_config.output_container_fpath.read_text() == "warmup"
     assert container_config.input_container_fpath.read_text() == "base"
     output = capsys.readouterr().out
-    assert "[Copy container] completed in 5.0s" in output
+    assert "1. [Copy container] Completed in 5.0s" in output
     labels = {
+        "build-gym": "Gym",
         "build-vllm": "VLLM",
         "build-flashinfer": "FlashInfer",
         "build-vllm-router": "VLLMRouter",
         "build-mooncake": "Mooncake",
         "warmup": "Warmup",
     }
-    for stage, label in labels.items():
+    final_rows = ["1. [Copy container] Completed in 5.0s"]
+    for index, (stage, label) in enumerate(labels.items(), 2):
         if stage not in stages:
-            assert f"[{label}]" not in output
-            continue
-        status = "failed" if stage == failed_stage else "completed"
-        assert f"[{label}] starting" in output
-        assert f"[{label}] {status} in 5.0s" in output
+            assert f"[{label}] Starting" not in output
+            status = "Not started"
+        else:
+            status = f"{'Failed' if stage == failed_stage else 'Completed'} in 5.0s"
+            assert f"{index}. [{label}] Starting" in output
+            # At each transition the completed durations, active stage, and
+            # waiting stages appear together in execution order.
+            rows = ["1. [Copy container] Completed in 5.0s"]
+            for row_index, row_label in enumerate(labels.values(), 2):
+                row_status = (
+                    "Completed in 5.0s" if row_index < index else "Starting" if row_index == index else "Not started"
+                )
+                rows.append(f"{row_index}. [{row_label}] {row_status}")
+            assert "\n".join(rows) in output
+        final_rows.append(f"{index}. [{label}] {status}")
+    assert "\n".join(final_rows) in output
 
 
 @pytest.mark.parametrize("selection", ["fused_moe_trtllm_sm100", "checkpointing_ssu_*,replayssm_materialize_*"])
@@ -1032,7 +1536,6 @@ elif tool == "uv" and args == ["cache", "clean"]:
         "SBATCH_ACCOUNT",
         "SBATCH_PARTITION",
         "SBATCH_QOS",
-        "SBATCH_TIMELIMIT",
         "SBATCH_GPUS_PER_NODE",
         "SBATCH_GRES",
         "BAD-NAME",
@@ -1044,18 +1547,19 @@ def test_warmup_rejects_invalid_or_managed_env(key):
         WarmupConfig(env={key: "value"})
 
 
-def test_dwdp_example_builds_matching_branches_and_reuses_pool_layout(monkeypatch):
+def test_sota_example_builds_dwdp_and_reuses_pool_layout(monkeypatch):
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
-        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/dwdp.yaml'}]"]
+        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/current_sota.yaml'}]"]
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
-    assert resolved.vllm.branch == "bxyu/v0.32.0-dwdp"
-    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-dwdp"
-    assert str(resolved.output_container_fpath).endswith("___dwdp.sqsh")
+    assert resolved.vllm.branch == "bxyu/v0.32.0-dwdpnvfp4"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-dwdpnvfp4-optim"
+    assert resolved.flashinfer.invalidate_modules == ["trtllm_gen_routing"]
+    assert str(resolved.output_container_fpath).endswith("___current_sota.sqsh")
     for stage in (resolved.warmup, resolved.run):
-        assert stage.env["VLLM_CONFIG"] == str(BENCHMARK / "vllm_configs/nemotron_3.5_super_dwdp.sh")
+        assert stage.env["VLLM_CONFIG"] == str(BENCHMARK / "vllm_configs/nemotron_3.5_super.sh")
         assert stage.env["VLLM_PREFILL_ENGINES_PER_NODE"] == 4
         assert stage.env["VLLM_DECODE_ENGINES_PER_NODE"] == 1
         assert stage.env["ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE"] == 1
@@ -1063,29 +1567,38 @@ def test_dwdp_example_builds_matching_branches_and_reuses_pool_layout(monkeypatc
     assert resolved.warmup.env["SBATCH_TIMELIMIT"] == "01:30:00"
 
 
-def test_warmup_example_uses_shared_slurm_config(monkeypatch):
+def test_sota_warmup_uses_shared_slurm_config(monkeypatch):
     monkeypatch.setenv("PWD", str(ROOT))
     monkeypatch.setattr(
-        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/prims.yaml'}]"]
+        sys, "argv", ["test", f"+config_paths=[{ROOT / BENCHMARK / 'build_container_configs/current_sota.yaml'}]"]
     )
     config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
     resolved = BuildContainerConfig.model_validate(config)
     assert resolved.vllm is not None
     assert resolved.flashinfer is not None
     assert resolved.warmup.env["NUM_PREFILL_NODES"] == 2
-    assert resolved.slurm["account"] == "nemotron_n4_post"
+    assert resolved.slurm["account"] == "nemotron_rl_algo"
     assert resolved.slurm["partition"] == "batch"
-    assert resolved.slurm["qos"] == "interactive"
-    assert not {"SBATCH_ACCOUNT", "SBATCH_PARTITION", "SBATCH_QOS", "SBATCH_TIMELIMIT"} & resolved.warmup.env.keys()
+    assert resolved.slurm["qos"] == "short"
+    assert not {"SBATCH_ACCOUNT", "SBATCH_PARTITION", "SBATCH_QOS"} & resolved.warmup.env.keys()
+    assert resolved.warmup.env["SBATCH_TIMELIMIT"] == "01:30:00"
     assert resolved.warmup.env["MOUNTS"] == f"{ROOT}:{ROOT},{ROOT}:/opt/Gym"
     assert "CONTAINER" not in resolved.warmup.env
     assert resolved.slurm["gpus-per-node"] == "4"
     assert "SBATCH_GRES" not in resolved.warmup.env
     assert "SBATCH_GPUS_PER_NODE" not in resolved.warmup.env
-    assert resolved.run.env == {
-        **resolved.warmup.env,
-        "EXPERIMENT_NAME": "opencode_swe_verified/super_3.5_GA-BF16-p2d2-dp4tp1-prims",
+    shared_env = dict(config.shared_run_warmup_env_vars)
+    assert resolved.warmup.env == {
+        **shared_env,
+        "ROUTER_WORKER_STARTUP_TIMEOUT_SECONDS": 3600,
         "SBATCH_TIMELIMIT": "01:30:00",
+        "MAX_JOBS": 64,
+        "FLASHINFER_NVCC_THREADS": 1,
+    }
+    assert resolved.run.env == {
+        **shared_env,
+        "EXPERIMENT_NAME": "opencode_swe_verified/super_3.5_GA-BF16-p2d2",
+        "SBATCH_TIMELIMIT": "01:15:00",
     }
     assert resolved.run.args == [
         "--config",
@@ -1093,7 +1606,7 @@ def test_warmup_example_uses_shared_slurm_config(monkeypatch):
         "--config",
         "benchmarks/swebench/verified/opencode.yaml",
         "++swebench_verified_opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent.sandbox_timeout=2700",
-        "++num_samples_in_parallel=1024",
+        "++num_samples_in_parallel=null",
     ]
 
 
@@ -1187,7 +1700,10 @@ def test_build_failure_does_not_submit_run(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("status", [0, 37])
 @pytest.mark.parametrize("args_mode", ["evaluation", "omitted", "empty_list", "empty_string"])
-async def test_run_real_launcher_uses_yaml_and_preserves_image(tmp_path, monkeypatch, status, args_mode):
+@pytest.mark.parametrize("separate_slurm", [False, True])
+async def test_run_real_launcher_uses_yaml_and_preserves_image(
+    tmp_path, monkeypatch, status, args_mode, separate_slurm
+):
     benchmark = tmp_path / BENCHMARK
     benchmark.mkdir(parents=True)
     for name in ("sbatch_external_vllm.sh", "save_warmed_vllm_container.py"):
@@ -1225,6 +1741,7 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(tmp_path, monkeyp
         input_container_fpath="missing.sqsh",
         output_container_fpath="built image.sqsh",
         slurm={"account": "build-account", "partition": "batch", "qos": "interactive", "gres": "gpu:4"},
+        slurm_run={"account": "run-account", "qos": "normal", "gres": "gpu:8"} if separate_slurm else {},
         run=RunConfig(
             env={
                 "MODEL": "/models/test",
@@ -1252,9 +1769,11 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(tmp_path, monkeyp
     assert len(submissions) == (2 if evaluation and not status else 1)
     job = submissions[0]
     assert "--time=01:30:00" in job["args"]
-    assert job["env"]["SBATCH_ACCOUNT"] == "build-account"
+    assert job["env"]["SBATCH_ACCOUNT"] == ("run-account" if separate_slurm else "build-account")
+    assert job["env"]["SBATCH_PARTITION"] == "batch"
+    # Explicit run.env still overrides both shared and run-specific Slurm settings.
     assert job["env"]["SBATCH_QOS"] == "short"
-    assert job["env"]["SBATCH_GRES"] == "gpu:4"
+    assert job["env"]["SBATCH_GRES"] == ("gpu:8" if separate_slurm else "gpu:4")
     assert job["env"]["ENABLE_MOONCAKE"] == "1"
     assert job["env"]["CONTAINER"] == str(config.output_container_fpath)
     assert "SBATCH_WAIT" not in job["env"]
@@ -1277,7 +1796,15 @@ async def test_run_real_launcher_uses_yaml_and_preserves_image(tmp_path, monkeyp
     "gpu_key,gpu_value,gpu_env",
     [("gpus-per-node", "4", "SBATCH_GPUS_PER_NODE"), ("gres", "gpu:4", "SBATCH_GRES")],
 )
-async def test_warmup_real_launcher_waits_and_publishes(tmp_path, monkeypatch, outcome, gpu_key, gpu_value, gpu_env):
+async def test_warmup_real_launcher_waits_and_publishes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    outcome: str,
+    gpu_key: str,
+    gpu_value: str,
+    gpu_env: str,
+) -> None:
     # Run the actual launcher with a fake sbatch. No allocation or GPU is used.
     benchmark = tmp_path / BENCHMARK
     benchmark.mkdir(parents=True)
@@ -1331,6 +1858,7 @@ sys.exit(7 if outcome == "failure" else 0)
             "time": "02:00:00",
             gpu_key: gpu_value,
         },
+        slurm_run={"account": "run-account", "partition": "batch_long", "qos": "normal", gpu_key: "8"},
         warmup=WarmupConfig(
             env={
                 "MODEL": "/models/nemotron",
@@ -1340,7 +1868,7 @@ sys.exit(7 if outcome == "failure" else 0)
                 "NUM_DECODE_NODES": 2,
                 "ENABLE_MOONCAKE": True,
                 "SLURM_COMMENT": '{"reason":"test warmup"}',
-                "SBATCH_TIMELIMIT": "00:30:00",
+                "SBATCH_TIMELIMIT": "01:30:00",
                 "TEST_LITERAL": "a value $(touch INJECTED) `touch ALSO_INJECTED`",
                 "TEST_OUTCOME": outcome,
                 "CAPTURE_DIR": str(tmp_path),
@@ -1371,12 +1899,22 @@ sys.exit(7 if outcome == "failure" else 0)
             assert env["SBATCH_ACCOUNT"] == "warmup-account"
             assert env["SBATCH_PARTITION"] == "batch"
             assert env["SBATCH_QOS"] == "interactive"
-            assert env["SBATCH_TIMELIMIT"] == "00:30:00"
+            assert env["SBATCH_TIMELIMIT"] == "01:30:00"
             assert env[gpu_env] == gpu_value
-            assert "--time=00:30:00" in submitted["args"]
+            assert "--time=01:30:00" in submitted["args"]
             assert env["TEST_LITERAL"] == config.warmup.env["TEST_LITERAL"]
             assert "--nodes=4" in submitted["args"]
             assert "--comment=" + config.warmup.env["SLURM_COMMENT"] in submitted["args"]
+            # The ID must reach the console while sbatch is still waiting, even
+            # though the launcher captures its stdout in a command substitution.
+            progress = ""
+            while "[Warmup] Submitted Slurm job: 12345;test-cluster\n" not in progress:
+                progress += capsys.readouterr().out
+                if task.done():
+                    await task
+                    pytest.fail("Warmup finished before reporting the Slurm job ID")
+                await asyncio.sleep(0.01)
+            assert not task.done()
             if outcome == "cancel":
                 job_file = saved_path.parent / "job-id"
                 while not job_file.exists() or not job_file.read_text().strip():
@@ -1385,17 +1923,18 @@ sys.exit(7 if outcome == "failure" else 0)
                 with pytest.raises(asyncio.CancelledError):
                     await task
                 assert (tmp_path / "cancelled").read_text().splitlines() == ["--clusters", "test-cluster", "12345"]
-                assert not config.output_container_fpath.exists()
+                assert config.output_container_fpath.read_bytes() == b"base"
             elif outcome == "success":
                 (tmp_path / "release").touch()
                 await task
+                assert "Submitted batch job 12345\n" in capsys.readouterr().out
                 assert config.output_container_fpath.read_bytes() == b"warmed"
             else:
                 (tmp_path / "release").touch()
                 match = "returncode 7" if outcome == "failure" else "without a nonempty image"
                 with pytest.raises(RuntimeError, match=match):
                     await task
-                assert not config.output_container_fpath.exists()
+                assert config.output_container_fpath.read_bytes() == b"base"
             assert not saved_path.parent.exists()
             assert config.input_container_fpath.read_bytes() == b"base"
             assert not (tmp_path / "INJECTED").exists()

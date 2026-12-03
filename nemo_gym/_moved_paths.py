@@ -67,6 +67,43 @@ class MovedPath:
 # Old module path -> new module path.
 # A key also covers every submodule under it.
 MOVED_MODULES: dict[str, MovedPath] = {
+    "nemo_gym.server_runtime._checkpoint.sandbox": MovedPath(
+        new="nemo_gym.server_runtime.owned_sandboxes", since="0.8.0"
+    ),
+    "nemo_gym.context_management": MovedPath(new="nemo_gym.agents.context_management", since="0.8.0"),
+    "nemo_gym.cli_setup_command": MovedPath(new="nemo_gym.server_runtime.supervisor.server_venv", since="0.8.0"),
+    "nemo_gym.benchmarks": MovedPath(new="nemo_gym.environment.benchmarks", since="0.8.0"),
+    "nemo_gym.deliverables": MovedPath(new="nemo_gym.environment.deliverables", since="0.8.0"),
+    "nemo_gym.registry": MovedPath(new="nemo_gym.environment.registry", since="0.8.0"),
+    "nemo_gym.discovery": MovedPath(new="nemo_gym.environment.discovery", since="0.8.0"),
+    "nemo_gym.resources_server_registry": MovedPath(
+        new="nemo_gym.environment.resources_server_registry", since="0.8.0"
+    ),
+    "nemo_gym.agent_registry": MovedPath(new="nemo_gym.environment.agent_registry", since="0.8.0"),
+    "nemo_gym.model_registry": MovedPath(new="nemo_gym.environment.model_registry", since="0.8.0"),
+    "nemo_gym.rollout_reverification": MovedPath(new="nemo_gym.eval.rollout_reverification", since="0.8.0"),
+    "nemo_gym.eval_plan": MovedPath(new="nemo_gym.eval.eval_plan", since="0.8.0"),
+    "nemo_gym.comparison": MovedPath(new="nemo_gym.eval.comparison", since="0.8.0"),
+    "nemo_gym.rollout_compare": MovedPath(new="nemo_gym.eval.rollout_compare", since="0.8.0"),
+    "nemo_gym.h2_ping_sidecar": MovedPath(new="nemo_gym.server_runtime.supervisor.h2_ping_sidecar", since="0.8.0"),
+    "nemo_gym.cli.setup_command": MovedPath(new="nemo_gym.server_runtime.supervisor.server_venv", since="0.8.0"),
+    "nemo_gym.cli._locked_env": MovedPath(new="nemo_gym.server_runtime.supervisor._locked_env", since="0.8.0"),
+    "nemo_gym.cli._prepare_worker": MovedPath(new="nemo_gym.server_runtime.supervisor._prepare_worker", since="0.8.0"),
+    "nemo_gym.testing": MovedPath(new="nemo_gym.server_runtime.testing", since="0.8.0"),
+    "nemo_gym.testing.agent_session_conformance": MovedPath(
+        new="nemo_gym.agents.testing.agent_session_conformance", since="0.8.0"
+    ),
+    "nemo_gym.observability": MovedPath(new="nemo_gym.rollouts", since="0.8.0"),
+    "nemo_gym.rollout_collection": MovedPath(new="nemo_gym.rollouts.rollout_collection", since="0.8.0"),
+    "nemo_gym.batch_status": MovedPath(new="nemo_gym.rollouts.batch_status", since="0.8.0"),
+    "nemo_gym.rollout_health": MovedPath(new="nemo_gym.rollouts.rollout_health", since="0.8.0"),
+    "nemo_gym.health": MovedPath(new="nemo_gym.rollouts.health", since="0.8.0"),
+    "nemo_gym.rollout_outcomes": MovedPath(new="nemo_gym.rollouts.rollout_outcomes", since="0.8.0"),
+    "nemo_gym.omitted_rollouts": MovedPath(new="nemo_gym.rollouts.omitted_rollouts", since="0.8.0"),
+    "nemo_gym.rollout_records": MovedPath(new="nemo_gym.rollouts.rollout_records", since="0.8.0"),
+    "nemo_gym.rollout_recovery": MovedPath(new="nemo_gym.rollouts.rollout_recovery", since="0.8.0"),
+    "nemo_gym.rollout_store": MovedPath(new="nemo_gym.rollouts.rollout_store", since="0.8.0"),
+    "nemo_gym.harness_capabilities": MovedPath(new="nemo_gym.rollouts.harness_capabilities", since="0.8.0"),
     "nemo_gym.tasks.harbor.cli": MovedPath(new="nemo_gym.data.tasks.harbor.prepare", since="0.8.0"),
     "nemo_gym.prompt": MovedPath(new="nemo_gym.data.prompt", since="0.8.0"),
     "nemo_gym.vision_input": MovedPath(new="nemo_gym.data.vision_input", since="0.8.0"),
@@ -108,7 +145,7 @@ MOVED_MODULES: dict[str, MovedPath] = {
     ),
     "nemo_gym.mcp_auto_exposure": MovedPath(new="nemo_gym.server_runtime.mcp_auto_exposure", since="0.8.0"),
     "nemo_gym.server_status": MovedPath(new="nemo_gym.server_runtime.server_status", since="0.8.0"),
-    "nemo_gym.episode_types": MovedPath(new="nemo_gym.server_runtime.episode_types", since="0.8.0"),
+    "nemo_gym.episode_types": MovedPath(new="nemo_gym.core.episode_types", since="0.8.0"),
     "nemo_gym.single_agent_turn_types": MovedPath(
         new="nemo_gym.server_runtime.single_agent_turn_types", since="0.8.0"
     ),
@@ -140,7 +177,25 @@ MOVED_MODULES: dict[str, MovedPath] = {
     "nemo_gym.install_lock": MovedPath(new="nemo_gym.utils.install_lock", since="0.8.0"),
     "nemo_gym.cli._compat": MovedPath(new="nemo_gym.utils.compat", since="0.8.0"),
     "nemo_gym.cli._venv_setup": MovedPath(new="nemo_gym.utils.venv_setup", since="0.8.0"),
+    "nemo_gym.orchestration.recovery": MovedPath(new="nemo_gym.eval.recovery.planner", since="0.8.0"),
+    "nemo_gym.orchestration.collect_evidence": MovedPath(new="nemo_gym.eval.recovery.evidence", since="0.8.0"),
+    "nemo_gym.orchestration.executors.judge_profile": MovedPath(
+        new="nemo_gym.orchestration.executors.slurm.judge_profile", since="0.8.0"
+    ),
+    "nemo_gym.orchestration.executors.resume_script": MovedPath(
+        new="nemo_gym.orchestration.executors.slurm.resume_script", since="0.8.0"
+    ),
+    "nemo_gym.orchestration.executors.slurm_script": MovedPath(
+        new="nemo_gym.orchestration.executors.slurm.script", since="0.8.0"
+    ),
+    "nemo_gym.orchestration.executors.kubernetes_script": MovedPath(
+        new="nemo_gym.orchestration.executors.kubernetes.script", since="0.8.0"
+    ),
 }
+
+
+# `RunHelper` shipped in nemo_gym.cli.env, and through it in nemo_gym.cli and nemo_gym.cli.eval.
+_RUN_HELPER = MovedPath(new="nemo_gym.server_runtime.supervisor.server_supervisor:ServerSupervisor", since="0.8.0")
 
 
 def _names(new: str, since: str, names: str) -> dict[str, MovedPath]:
@@ -150,6 +205,15 @@ def _names(new: str, since: str, names: str) -> dict[str, MovedPath]:
 
 # Old module path -> {old name -> new location}, for names split out of a module that still exists.
 MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
+    "nemo_gym.server_runtime.owned_sandboxes": {
+        "SandboxSessionCheckpointer": MovedPath(
+            new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"
+        ),
+    },
+    "nemo_gym.eval.eval_plan": {
+        # The planner's private id lookup, replaced by the shared row_task_id (which also reads materialized rows).
+        "_row_task_id": MovedPath(new="nemo_gym.data.task_selection:row_task_id", since="0.8.0"),
+    },
     "nemo_gym.server_utils": {
         # Moved, or imported before the split, and no longer used by server_utils:
         # served by its __getattr__ with a warning.
@@ -174,9 +238,9 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             "nemo_gym.client.server_client",
             "0.8.0",
             """
-            _connectable_client_host _TRACEPARENT_PATTERN apply_rollout_prefix ConfigDict ConnectionError
+            _connectable_client_host apply_rollout_prefix ConfigDict ConnectionError
             get_server_url NEMO_GYM_MODEL_SERVER_BASE_URL_ENV_VAR_NAME NEMO_GYM_MODEL_SERVER_NAME_ENV_VAR_NAME
-            rollout_path_prefix ServerStatus setup_server_client trace_context_path_segment
+            rollout_path_prefix ServerStatus SESSION_ID_KEY setup_server_client trace_context_path_segment
             """,
         ),
         **_names(
@@ -196,7 +260,7 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             """,
         ),
         **_names(
-            "nemo_gym.core.episode",
+            "nemo_gym.core.episode_context",
             "0.8.0",
             """
             current_rollout_id current_verifier_invocation_id maybe_rollout_id_from_run_body rollout_context
@@ -259,11 +323,15 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             """,
         ),
         **_names(
+            "nemo_gym.server_runtime.request_handling.session_routing",
+            "0.8.0",
+            "SESSION_ACQUIRE_SCOPE_KEY SESSION_ID_SCOPE_KEY",
+        ),
+        **_names(
             "nemo_gym.server_runtime.request_handling.trace_context",
             "0.8.0",
             """
-            _restore_trace_segment_on_redirect _ROLLOUT_PREFIX_PATTERN _ROLLOUT_PREFIX_RE _TRACE_CONTEXT_PATH_RE
-            TraceContextPathMiddleware
+            _restore_trace_segment_on_redirect TraceContextPathMiddleware
             """,
         ),
         **_names("nemo_gym.telemetry._fallbacks", "0.8.0", "safe_set_span_attributes"),
@@ -293,7 +361,7 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             _format_upstream_error_log _set_tcp_keepalive GlobalAIOHTTPAsyncClientConfig
             """,
         ),
-        **_names("nemo_gym.client.server_client", "0.8.0", "ServerClient SESSION_ID_KEY"),
+        **_names("nemo_gym.client.server_client", "0.8.0", "ServerClient"),
         **_names("nemo_gym.server_runtime.ray_support", "0.8.0", "_connect_server_to_ray maybe_ray_cluster_exit"),
         **_names(
             "nemo_gym.server_runtime.request_handling.disconnect",
@@ -445,7 +513,7 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
     },
     "nemo_gym.rollout_correlation": {
         **_names(
-            "nemo_gym.core.episode",
+            "nemo_gym.core.episode_context",
             "0.8.0",
             """
             VERIFIER_INVOCATION_HEADER _ROLLOUT_ID _VERIFIER_INVOCATION_ID current_episode_id
@@ -462,24 +530,48 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             """,
         ),
         # rollout_correlation imported these and they stay importable through it.
-        **_names("nemo_gym.core.episode", "0.8.0", "EpisodeId"),
+        **_names("nemo_gym.core.episode_types", "0.8.0", "EpisodeId"),
         # rollout_correlation imported these and they stay importable through it.
         **_names("pydantic", "0.8.0", "BaseModel"),
         # Moved, and still imported by rollout_correlation for its own use.
-        **_names("nemo_gym.core.episode", "0.8.0", "ROLLOUT_ID_PATTERN rollout_context"),
+        **_names("nemo_gym.core.episode_context", "0.8.0", "ROLLOUT_ID_PATTERN rollout_context"),
     },
     "nemo_gym.episode_types": {
-        **_names("nemo_gym.core.episode", "0.8.0", "_CAPTURE_KEY_ATTEMPT"),
+        **_names("nemo_gym.core.failure_records", "0.8.0", "FailureBoundary FailureEvent SdkErrorDetails"),
         # Moved, and still imported by episode_types for its own use.
-        **_names("nemo_gym.core.episode", "0.8.0", "EpisodeId TaskId"),
+        **_names("nemo_gym.core.failure_records", "0.8.0", "EpisodeFailure FailureReport"),
+        # episode_types imported these and they stay importable through it.
+        **_names("nemo_gym.core.failure_kinds", "0.8.0", "FailureStage validate_failure_kind"),
     },
     "nemo_gym.rollout_collection": {
-        **_names("nemo_gym.artifacts.rollout_rows", "0.8.0", "_MODEL_CALL_PAYLOAD_KEYS"),
+        **_names("nemo_gym.artifacts.rollout_rows", "0.8.0", "_MODEL_CALL_PAYLOAD_KEYS _strip_capture_payloads"),
         # Moved, and still imported by rollout_collection for its own use.
         **_names(
             "nemo_gym.artifacts.rollout_rows",
             "0.8.0",
-            "NG_DISPATCH_DRAINED_KEY NG_FAILURE_CLASS_KEY NG_NO_PERSIST_KEY _rollout_for_export _strip_capture_payloads",
+            "NG_DISPATCH_DRAINED_KEY NG_FAILURE_CLASS_KEY NG_NO_PERSIST_KEY _rollout_for_export",
+        ),
+        # Split out of rollout_collection.
+        **_names("nemo_gym.rollouts.rollout_perf", "0.8.0", "_build_ng_perf"),
+        **_names(
+            "nemo_gym.rollouts.trajectory_builder",
+            "0.8.0",
+            """
+            _build_trajectory_record _nonnegative_int _trajectory_identity _turn_content _turns_from_model_calls
+            """,
+        ),
+        # Moved, and still imported by rollout_collection for its own use.
+        **_names("nemo_gym.rollouts.rollout_perf", "0.8.0", "DispatchLatencyTracker NG_PERF_KEY _attach_ng_perf"),
+        **_names("nemo_gym.rollouts.trajectory_builder", "0.8.0", "_attach_trajectory_record _has_observation_gap"),
+        # rollout_collection imported these for code that moved out of it.
+        **_names(
+            "nemo_gym.trajectory.trajectory_record",
+            "0.8.0",
+            """
+            AgentInvocation AgentObservationBundle ModelCallRef ObservationGap ToolCallObservation
+            TrajectoryModelCall TrajectoryRecord TrajectoryTokenStats TrajectoryToolCall TrajectoryTurn
+            VerifierInvocation
+            """,
         ),
     },
     "nemo_gym.health.types": {
@@ -489,9 +581,29 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             "QUALITY_SUMMARY_FILENAME QUALITY_SUMMARY_SOURCES_KEY ROLLOUT_VERDICTS_FILENAME",
         ),
     },
+    "nemo_gym.observability.model_calls": {
+        # Split out of observability.model_calls.
+        **_names(
+            "nemo_gym.trajectory.model_call_record",
+            "0.8.0",
+            "_as_arguments _cache_signal _prompt_size _token_count _tool_calls_and_reasoning _usage_detail_token extract_token_stats",
+        ),
+        # Moved, and still imported by observability.model_calls for its own use.
+        **_names(
+            "nemo_gym.trajectory.model_call_record",
+            "0.8.0",
+            "ModelCallRecord aggregate_model_call_records build_model_call_record",
+        ),
+        # observability.model_calls imported this for code that moved out of it.
+        **_names("nemo_gym.config.config_types", "0.8.0", "ModelServerRef"),
+    },
     "nemo_gym.batch_status": {
         # Moved, and still imported by batch_status for its own use.
         **_names("nemo_gym.artifacts.run_files", "0.8.0", "AGGREGATION_ERROR_KEY"),
+    },
+    "nemo_gym.exporters.base": {
+        # Imported by the exporter base before it masked a plain container copy instead.
+        **_names("nemo_gym.config.secret_utils", "0.8.0", "recursively_hide_secrets"),
     },
     "nemo_gym.base_responses_api_model": {
         # Split out of base_responses_api_model.
@@ -499,8 +611,8 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             "nemo_gym.models.model_call_capture",
             "0.8.0",
             """
-            CaptureStore ModelExecutionOutcome _CLIENT_SESSION_HEADER _CaptureMiddleware _OBSERVED_PATHS
-            _PENDING_SUFFIX _ROLLOUT_PATH_RE _TERMINAL_SSE_LINES _classify_exception _classify_status
+            CaptureStore ModelExecutionOutcome _CaptureMiddleware _OBSERVED_PATHS
+            _PENDING_SUFFIX _TERMINAL_SSE_LINES _classify_exception _classify_status
             _consume_terminal_sse_event _exception_http_details _fail_uncommitted_external_call
             _headers_content_type _parse_sse_events _pending_token _preserve_capture_prefix_on_redirect
             _reconstruct_anthropic_sse _reconstruct_chat_sse _reconstruct_responses_sse
@@ -518,7 +630,7 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
         ),
         # base_responses_api_model imported these for code that moved out of it.
         **_names("nemo_gym.config.config_types", "0.8.0", "ROLLOUT_PATH_PREFIX TOKEN_CAPTURE_PATH_SEGMENT"),
-        **_names("nemo_gym.core.episode", "0.8.0", "VERIFIER_INVOCATION_HEADER rollout_context"),
+        **_names("nemo_gym.core.episode_context", "0.8.0", "VERIFIER_INVOCATION_HEADER rollout_context"),
         **_names("nemo_gym.models._checkpoint", "0.8.0", "attach_capture_context ledger_removal_refusal"),
         **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
         **_names("pydantic", "0.8.0", "model_validator"),
@@ -591,6 +703,416 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
         **_names("nemo_gym.sandbox.config", "0.8.0", "SANDBOX_BLOCK_VOLUME_SOURCES_KEY validate_volume_sources"),
         **_names("nemo_gym.utils.path_utils", "0.8.0", "materialized_path_for"),
     },
+    "nemo_gym.comparison.runner": {
+        **_names("nemo_gym.eval.comparison.loading", "0.8.0", "resolve_agent_selections"),
+    },
+    "nemo_gym.cli": {"RunHelper": _RUN_HELPER},
+    "nemo_gym.cli.eval": {
+        # Split out of eval. The helpers lost their leading underscore because other modules call them now.
+        "_datasets_to_prepare": MovedPath(
+            new="nemo_gym.environment.benchmark_preparation:datasets_to_prepare", since="0.8.0"
+        ),
+        "_prepare_datasets": MovedPath(
+            new="nemo_gym.environment.benchmark_preparation:prepare_datasets", since="0.8.0"
+        ),
+        "_gym_relative_path": MovedPath(
+            new="nemo_gym.environment.benchmark_preparation:gym_relative_path", since="0.8.0"
+        ),
+        **_names(
+            "nemo_gym.environment.benchmark_preparation",
+            "0.8.0",
+            "_install_prepare_dependencies _multiprocess_benchmark_prepare_fn",
+        ),
+        # eval imported these for code that moved out of it.
+        **_names("nemo_gym", "0.8.0", "PARENT_DIR"),
+        **_names("nemo_gym.environment.benchmarks", "0.8.0", "BenchmarkConfig"),
+        **_names("nemo_gym.config.config_types", "0.8.0", "BenchmarkDatasetConfig DatasetConfig"),
+        **_names(
+            "nemo_gym.config.global_config",
+            "0.8.0",
+            "get_first_server_config_dict resolve_dataset_agent taskset_environment_server_name",
+        ),
+        **_names("nemo_gym.eval.eval_plan", "0.8.0", "PlanBenchmark PlanGym build_eval_plan"),
+        **_names("nemo_gym.utils.gym_commit", "0.8.0", "installed_gym_commit"),
+        # Moved and renamed.
+        "RunHelper": _RUN_HELPER,
+    },
+    "nemo_gym.orchestration.jobs": {
+        **_names("nemo_gym.utils.gym_commit", "0.8.0", "installed_gym_commit"),
+    },
+    "nemo_gym.h2_ping_sidecar.config": {
+        "H2_PING_SIDECAR_KEY_NAME": MovedPath(new="nemo_gym.config.global_config", since="0.8.0"),
+    },
+    "nemo_gym.cli.main": {
+        # Split out of main. The asset lookup lost its leading underscore because other modules call it now.
+        "_ASSETS": MovedPath(new="nemo_gym.environment.assets:ASSETS", since="0.8.0"),
+        "_asset_config_path": MovedPath(new="nemo_gym.environment.assets:asset_config_path", since="0.8.0"),
+        # main imported this for code that moved out of it.
+        **_names("nemo_gym", "0.8.0", "component_search_roots"),
+    },
+    "nemo_gym.cli.env": {
+        # Split out of env.
+        **_names(
+            "nemo_gym.server_runtime.supervisor.server_supervisor",
+            "0.8.0",
+            """
+            RAY_ENABLE_AUTO_CONNECT_ENV_VAR_NAME ServerSpinupTimeoutError _BASE_URL_KEY_SUFFIX _ConfiguredServer
+            _DEFAULT_MODEL_ENDPOINT_READINESS_TIMEOUT_SEC _DEFAULT_SERVER_SPINUP_TIMEOUT_SEC _ENDPOINT_ANSWERING
+            _ENDPOINT_POLL_INTERVAL_SEC _ENDPOINT_PROBE_TIMEOUT_SEC _ENDPOINT_REFUSED _ENDPOINT_STARTING
+            _ENDPOINT_STARTING_STATUS_CODES _ENDPOINT_UNRESOLVABLE _FORCE_KILL_REAP_TIMEOUT_SEC
+            _GRACEFUL_SHUTDOWN_TIMEOUT_SEC _MODEL_SERVER_TYPE _SERVER_PROBE_TIMEOUT_SEC _collect_model_endpoints
+            _configured_servers _endpoint_probe_url _is_dns_failure _model_endpoint_timeout_seconds
+            _probe_endpoint _ray_server_names _server_group_exists _server_launch_command
+            _server_shutdown_timeout_seconds _server_spinup_timeout_seconds _signal_server_group _startup_outcome
+            _wait_for_model_endpoints
+            """,
+        ),
+        # Moved, and still imported by env for its own use.
+        **_names("nemo_gym.server_runtime.supervisor.server_supervisor", "0.8.0", "_resolve_server_dir"),
+        # Moved and renamed.
+        "RunHelper": _RUN_HELPER,
+        # env imported these for code that moved out of it.
+        **_names("nemo_gym.client.server_client", "0.8.0", "ServerClient ServerStatus"),
+        **_names(
+            "nemo_gym.config.global_config",
+            "0.8.0",
+            """
+            DRY_RUN_KEY_NAME HEAD_SERVER_KEY_NAME MODEL_ENDPOINT_READINESS_TIMEOUT_KEY_NAME
+            NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME
+            SERVER_SHUTDOWN_TIMEOUT_SECONDS_KEY_NAME SERVER_SPINUP_TIMEOUT_SECONDS_KEY_NAME
+            """,
+        ),
+        **_names(
+            "nemo_gym.server_runtime.supervisor.h2_ping_sidecar.launcher",
+            "0.8.0",
+            """
+            H2PingSidecarManager start_h2_ping_sidecar
+            """,
+        ),
+        **_names(
+            "nemo_gym.server_runtime.supervisor.server_supervisor",
+            "0.8.0",
+            """
+            ListConfig _resolve_under_cwd_or_install pprint
+            """,
+        ),
+        **_names(
+            "nemo_gym.server_runtime.ray_support",
+            "0.8.0",
+            """
+            entrypoint_ray_enabled initialize_ray ray_is_installed
+            """,
+        ),
+        **_names("nemo_gym.server_runtime.registry_server", "0.8.0", "HeadServer ServerInstanceDisplayConfig"),
+        **_names("nemo_gym.telemetry.config", "0.8.0", "MemoryProfilingConfig"),
+        **_names(
+            "nemo_gym.telemetry.memory",
+            "0.8.0",
+            """
+            MemoryProfiler ServerMemoryTarget process_tree_memory_supported
+            """,
+        ),
+        **_names("nemo_gym.telemetry.metrics", "0.8.0", "record_active_servers"),
+        **_names(
+            "nemo_gym.telemetry.setup",
+            "0.8.0",
+            """
+            configure_telemetry_env get_telemetry init_telemetry is_telemetry_metrics_enabled
+            memory_profiling_config_from_env shutdown_telemetry telemetry_config_from_global_config
+            """,
+        ),
+        **_names("nemo_gym.telemetry.startup", "0.8.0", "STARTUP_SETUP_DONE_NS_ENV SupervisorStartup"),
+    },
+    # The token_id_capture package imported this name without exporting it.
+    # Token capture's public API serves only the names it lists.
+    "nemo_gym.token_id_capture": {
+        **_names("nemo_gym.models.token_capture.fingerprint", "0.8.0", "canonicalize_tool_arguments"),
+    },
+    # The token_id_capture staging package re-exported the terminal resolver from token capture.
+    # Staging's public API serves only staging's own modules, so token capture's public API serves the resolver.
+    "nemo_gym.token_id_capture.staging": {
+        **_names("nemo_gym.models.token_capture.terminal", "0.8.0", "TerminalAttribution resolve_terminal"),
+    },
+    # Staging capture imported the extras digest before record builds moved into the staged record.
+    "nemo_gym.token_id_capture.staging.capture": {
+        **_names("nemo_gym.models.token_capture.staging.digest", "0.8.0", "compute_extras_digest"),
+    },
+    "nemo_gym.orchestration.executors.kubernetes": {
+        # Split into the executors/kubernetes package by part; served by the package's __getattr__ with a warning.
+        **_names("nemo_gym.orchestration.api", "0.8.0", "KubernetesComputeConfig SubmitConfig"),
+        **_names("nemo_gym.orchestration.executors.base", "0.8.0", "BaseExecutor UnsupportedOperationError"),
+        **_names(
+            "nemo_gym.orchestration.jobs",
+            "0.8.0",
+            "BenchmarkJob SubmissionRecord new_gym_job_id utc_now utc_timestamp",
+        ),
+        **_names("nemo_gym.orchestration.executors.otel", "0.8.0", "otel_active"),
+        **_names("nemo_gym.utils.gym_commit", "0.8.0", "installed_gym_commit"),
+        **_names("nemo_gym.orchestration.executors.kubernetes.script", "0.8.0", "build_job_manifest job_name"),
+        **_names(
+            "nemo_gym.orchestration.executors.kubernetes.executor",
+            "0.8.0",
+            "_KUBECTL_TIMEOUT_SECONDS _VALID_BENCHMARK_NAME _kubectl _validate_benchmark_names",
+        ),
+    },
+    "nemo_gym.orchestration.executors.slurm": {
+        # Split into the executors/slurm package by part; served by the package's __getattr__ with a warning.
+        **_names(
+            "nemo_gym.orchestration.executors.slurm.scheduler",
+            "0.8.0",
+            """
+            _JOB_ID_RE _MARKER _parse_sbatch_results _RESUBMIT_LOCK _sbatch_command _submission_env_exports
+            _submission_exports _VALID_BENCHMARK_NAME
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.slurm.executor",
+            "0.8.0",
+            """
+            _validate_benchmark_names _validate_mounts
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.api",
+            "0.8.0",
+            """
+            SAVED_CONFIG SlurmComputeConfig SubmitConfig VllmPDServiceConfig
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.base",
+            "0.8.0",
+            """
+            BaseExecutor
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.connection",
+            "0.8.0",
+            """
+            Connection get_connection
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.git_ref",
+            "0.8.0",
+            """
+            validate_gym_install_ref
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.otel",
+            "0.8.0",
+            """
+            COLLECTOR_CONFIG_NAME collector_config_path COLLECTOR_DIR otel_active render_collector_config
+            resolve_token validate_destination validate_gym_telemetry
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.slurm.resume_script",
+            "0.8.0",
+            """
+            RESUBMIT_ENV
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.executors.slurm.script",
+            "0.8.0",
+            """
+            build_sbatch_script
+            """,
+        ),
+        **_names(
+            "nemo_gym.orchestration.jobs",
+            "0.8.0",
+            """
+            BenchmarkJob new_gym_job_id RESOLVED_CONFIG_NAME SubmissionRecord utc_now
+            utc_timestamp
+            """,
+        ),
+        **_names("nemo_gym.utils.gym_commit", "0.8.0", "installed_gym_commit"),
+    },
+    "nemo_gym.orchestration.recovery": {
+        # Split by the question each part answers when the module moved to nemo_gym.eval.recovery.planner;
+        # served by the planner's __getattr__ with a warning.
+        "INFRA_RETRIES_FILE": MovedPath(new="nemo_gym.eval.recovery.markers:RETRY_FILE_NAME", since="0.8.0"),
+        "ACCUMULATED_WALLTIME_FILE": MovedPath(
+            new="nemo_gym.eval.recovery.markers:ACCUMULATED_WALLTIME_NAME", since="0.8.0"
+        ),
+        "INFRA_RETRY_EXTENSION_FILE": MovedPath(
+            new="nemo_gym.eval.recovery.markers:RETRY_EXTENSION_NAME", since="0.8.0"
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.evidence",
+            "0.8.0",
+            """
+            COLLECT_SCRIPT EPISODE_DEADLINE_REASON JUDGE_JOB_ACK_JOURNAL_NAME JUDGE_JOB_JOURNAL_NAME
+            _managed_source_digest _managed_trial_metadata ManagedRecoveryFact OPERATOR_CONTINUATION_JOURNAL_NAME
+            OperatorEpoch READER_PLACEMENT_FIELDS ROLLOUT_INDEX select_managed_evidence STORE_SKIP_KEYS TASK_INDEX
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.decision",
+            "0.8.0",
+            """
+            ACKNOWLEDGE_JUDGE_JOBS_FLAGS ALLOCATION_ENDED_STATES COLLECTED_CAUSE COUNTS_AS_ZERO _events
+            EXTEND_ATTEMPTS_HINT FAILURE_CLASS FAILURE_EVENTS FAILURE_ID JUDGE_JOB_FAILURE_BOUND
+            _judge_job_unsettled _known_kind MAX_ATTEMPTS MAX_EXTEND_ATTEMPTS NO_INVENTORY
+            OPERATOR_CONTINUATION_NOTE RERUN_MASKED_FLAGS RERUN_MASKED_REASON RerunMaskedApproval
+            RESERVATION_WITHOUT_OUTCOME SCORED_UNPARSEABLE_REASON STORE_DOES_NOT_REPLAY TERMINAL
+            UNKNOWN_BUDGET_REASON UNKNOWN_WALLTIME_REASON
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.budgets",
+            "0.8.0",
+            """
+            retry_budget
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.policy",
+            "0.8.0",
+            """
+            _cause_chain _cause_kind configured_outcome_policy effective_outcome_policy _judge_state
+            _legacy_agent_outcome _policy_evidence _policy_replay_is_unsupported _replay_refusal _retry_kind
+            _saved_answer SAVED_ANSWER_KEY _sidecar_action
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.grading",
+            "0.8.0",
+            """
+            _bound_answer _collector_function _COLLECTOR_FUNCTIONS _empty_answer _environment_reward
+            grading_artifact GRADING_ARTIFACTS _grading_facts _grading_unrecorded _guarded_objective_score
+            _incomplete_answer _judge_evaluations _judge_record _judge_unparseable masked_without_artifact_kind
+            _metric_record _model_failure _native_scorer_score _node_set_f1 _repository_test_run
+            reverification_cause REVERIFY_JUDGE _REVERIFY_JUDGE_KINDS REVERIFY_UNGRADED REVERIFY_VERIFIER
+            REVERIFY_VERIFY_TRANSPORT _reward _rubric_verdict _saved_model_patch saved_row_evidence _scored_unmasked
+            _session_reward_file _substep_tests _symbolic_match _test_execution _transport_kind _unit_test_results
+            _unknown_grading_outcome _unparsed_judge_verdict _unparsed_verdict _verify_transport_chain
+            _verify_transport_failure
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.rows",
+            "0.8.0",
+            """
+            _EXTEND_RETRIES_SCOPE omission_summary _populations _unknown_label
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.trials",
+            "0.8.0",
+            """
+            _answer_cut_off _answer_fault _bound_artifact _bound_grading _clip_text _count _cut_judge_reply _cut_off
+            CUTOFF_REASONS _ended_on_failed_request _failed_request fault_report _fault_text
+            final_zero_trials _graded _grading_sandbox_failed _health_view
+            infrastructure_timeouts _last_captured_call _length_refusal_kind LENGTH_REFUSAL_KINDS
+            _observed_incomplete_answer _observed_trial_operations _percent _policy_call
+            _predates_operation_observations _recorded_by_verifier _recorded_grade recovered_attempt_joins
+            _recovered_note _row_recovered_attempts _SANDBOX_FAILURES _scored_fault _scored_kind status_fault_kind
+            _teardown_failure_only trajectory_evidence _trajectory_kinds _trajectory_text trial_boundary
+            trial_counts trial_faults trial_population _unaccounted_failures UNVERIFIED_NOTE _verification_owner
+            _verifier_recorded _verifying_servers
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.gate",
+            "0.8.0",
+            """
+            agent_adaptations _bounded failure_facts GATE_FAILURE_LIMIT gate_summary_from_collected
+            gate_task_summary GateCriteria health_check_facts health_verdict judge_job_note _MAX_FACTS
+            metric_coverage mlflow_delivery mlflow_errors MLFLOW_NOT_REQUIRED_NOTE mlflow_notes
+            MLFLOW_STATUS_NOT_OBSERVED MLFLOW_STATUS_QUERY_RETRIES MLFLOW_STATUS_QUERY_TIMEOUT_S
+            mlflow_tracking_required output_budget_refits quality_inputs query_mlflow_status RESPONSE_FAILURE_CAUSES
+            response_health trial_failure_cause TRIAL_FAILURE_CAUSES _TRIAL_FAILURE_STATES trial_health
+            trial_verdict
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.continuation",
+            "0.8.0",
+            """
+            accounted_chain_walltime accounted_requeued_chain_walltime allocation_cut_from_accounting
+            chain_accounting continuation_admission FOLLOWUP_ACCOUNTING_FORMAT _FOLLOWUP_ENDED_STATES
+            reconcile_requeued_chain _requeue_continuation requeue_note stopped_followup _store_writer_ended
+            """,
+        ),
+        **_names(
+            "nemo_gym.eval.recovery.markers",
+            "0.8.0",
+            """
+            ACCOUNTED_WALLTIME_PREFIX CHAIN_ACCOUNTING_ENV CONTINUATION_REASON_PREFIX PROVISIONAL_MARKER_PREFIX
+            REQUEUE_RECONCILE_STATE REQUEUE_UNKNOWN_REASON
+            """,
+        ),
+        **_names(
+            "nemo_gym.agents.agent_outcome",
+            "0.8.0",
+            """
+            AGENT_OUTCOME_METADATA_KEY AgentOutcome choose_action OutcomeAction OutcomePolicyConfig
+            """,
+        ),
+        **_names(
+            "nemo_gym.artifacts.run_artifacts",
+            "0.8.0",
+            """
+            ACCEPTED_STAGE_OMISSION accepted_stage_omission
+            """,
+        ),
+        **_names(
+            "nemo_gym.config.config_types",
+            "0.8.0",
+            """
+            ConfigError
+            """,
+        ),
+        **_names(
+            "nemo_gym.config.secret_utils",
+            "0.8.0",
+            """
+            mask_url_passwords
+            """,
+        ),
+        **_names(
+            "nemo_gym.core.failure_kinds",
+            "0.8.0",
+            """
+            AGENT_TIMEOUT_INFRASTRUCTURE COLLECTION_DISPATCH_FAILED EMPTY_ANSWER EPISODE_FAILED HARBOR_FAILED
+            HARNESS_TERMINATION_UNCONFIRMED INFRASTRUCTURE_ERROR INVALID_OUTPUT_BUDGET INVALID_REQUEST_PARAMETER
+            is_namespaced is_registered is_server_status JUDGE_FAILED JUDGE_UNPARSEABLE MALFORMED_ANSWER
+            MODEL_CONTEXT_LIMIT MODEL_FAULT_KINDS MODEL_POLICY_RESPONSE_TIMEOUT MODEL_REQUEST_ERROR
+            MODEL_SERVER_ERROR MODEL_TRANSPORT_ERROR NON_POLICY_MODEL_REJECTION ROLLOUT_ALLOCATION_ENDED
+            SERVER_FAULT_KINDS SERVER_START_FAILED TRUNCATED_ANSWER VERIFIER_ERROR
+            """,
+        ),
+        **_names(
+            "nemo_gym.core.failure_records",
+            "0.8.0",
+            """
+            FailureBoundary
+            """,
+        ),
+        **_names(
+            "nemo_gym.core.failure_transport",
+            "0.8.0",
+            """
+            FailureReportRow
+            """,
+        ),
+    },
+    "nemo_gym.mcp_auto_exposure": {
+        # Renamed when Environment Servers started to build MCP results with it.
+        "_to_result": MovedPath(new="nemo_gym.server_runtime.mcp_auto_exposure:to_call_tool_result", since="0.8.0"),
+    },
+    # The run's model_call_sampling block is config, so its model and parser moved from core/ to config/.
+    "nemo_gym.core.model_call_sampling": {
+        **_names("nemo_gym.config.global_config", "0.8.0", "ModelCallSamplingConfig model_call_sampling_config"),
+    },
+    "nemo_gym.core": {
+        **_names("nemo_gym.config.global_config", "0.8.0", "model_call_sampling_config"),
+    },
 }
 
 # Names renamed with the token capture package (token_id_capture -> token_capture), at each old module path that
@@ -645,6 +1167,52 @@ for _module, _renamed in _RENAMED_TOKEN_CAPTURE_NAMES.items():
     _listed = MOVED_NAMES.setdefault(_module, {})
     assert not set(_listed) & set(_renamed), f"{_module} lists a renamed token capture name twice"
     _listed.update(_renamed)
+
+# The local-requirement pattern now matches any direct nemo-gym requirement, so it was renamed with that meaning.
+# The server_venv entry also serves its old module path, nemo_gym.cli.setup_command.
+_SERVER_VENV = "nemo_gym.server_runtime.supervisor.server_venv"
+_listed = MOVED_NAMES.setdefault(_SERVER_VENV, {})
+assert "_LOCAL_NEMO_GYM_REQUIREMENT_RE" not in _listed
+_listed["_LOCAL_NEMO_GYM_REQUIREMENT_RE"] = MovedPath(new=f"{_SERVER_VENV}:_NEMO_GYM_REQUIREMENT_RE", since="0.8.0")
+
+# ResponsesConverter renamed ChatCompletionsConverter: AnthropicConverter also converts to and from the Responses API.
+# The VLLMConverter aliases go with it: the LiteLLM and Azure OpenAI model servers use the converter too.
+# The chat_completions_converter entries also serve its old module path, nemo_gym.responses_converter.
+_CONVERTER = "nemo_gym.models.chat_completions_converter"
+_VLLM_CONVERTER_ALIASES = {
+    "VLLMConverter": MovedPath(new=f"{_CONVERTER}:ChatCompletionsConverter", since="0.8.0"),
+    "VLLMConverterResponsesToChatCompletionsState": MovedPath(
+        new=f"{_CONVERTER}:ChatCompletionsConverterState", since="0.8.0"
+    ),
+}
+_RENAMED_CONVERTER_NAMES: dict[str, dict[str, MovedPath]] = {
+    _CONVERTER: {
+        "ResponsesConverter": MovedPath(new=f"{_CONVERTER}:ChatCompletionsConverter", since="0.8.0"),
+        "ResponsesConverterState": MovedPath(new=f"{_CONVERTER}:ChatCompletionsConverterState", since="0.8.0"),
+        **_VLLM_CONVERTER_ALIASES,
+    },
+    "nemo_gym.models": {
+        "ResponsesConverter": MovedPath(new=f"{_CONVERTER}:ChatCompletionsConverter", since="0.8.0"),
+        **_VLLM_CONVERTER_ALIASES,
+    },
+    # Servers imported the aliases from the vLLM model server, which re-exported them.
+    "responses_api_models.vllm_model.app": _VLLM_CONVERTER_ALIASES,
+    "nemo_gym.models.token_capture.completion": {
+        "ResponsesConverter": MovedPath(new=f"{_CONVERTER}:ChatCompletionsConverter", since="0.8.0"),
+    },
+}
+for _module, _renamed in _RENAMED_CONVERTER_NAMES.items():
+    _listed = MOVED_NAMES.setdefault(_module, {})
+    assert not set(_listed) & set(_renamed), f"{_module} lists a renamed converter name twice"
+    _listed.update(_renamed)
+
+# SandboxSessionCheckpointer renamed OwnedSandboxes: besides checkpointing the sandboxes a server owns, it starts,
+# lends and stops them. Its constructor takes the same arguments.
+_listed = MOVED_NAMES.setdefault("nemo_gym.server_runtime", {})
+assert "SandboxSessionCheckpointer" not in _listed
+_listed["SandboxSessionCheckpointer"] = MovedPath(
+    new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"
+)
 
 
 def _running_version() -> str:

@@ -39,7 +39,7 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.models import Body, VLLMConverter
+from nemo_gym.models import Body, ChatCompletionsConverter
 from nemo_gym.models.chat_completions_converter import _usage_detail
 from responses_api_models.openai_model.app import SimpleModelServer, SimpleModelServerConfig
 
@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 _SENSITIVE_HEADER_RE = re.compile(r"('(?:Authorization|x-litellm-key)': ')[^']*(')", re.IGNORECASE)
 _SENSITIVE_COOKIE_RE = re.compile(r"('(?:Set-)?Cookie': ')[^']*(')", re.IGNORECASE)
 _PROXY_CHECK_TIMEOUT_SECONDS = 5.0
-_CHAT_COMPLETION_CONVERTER = VLLMConverter(
+_CHAT_COMPLETION_CONVERTER = ChatCompletionsConverter(
     return_token_id_information=False,
     uses_reasoning_parser=False,
 )
@@ -280,7 +280,7 @@ class LiteLLMModelServer(SimpleModelServer):
         """Verify the LiteLLM proxy is running a known-safe version."""
         base_url = re.sub(r"/v1/?$", "", self.config.openai_base_url.rstrip("/"))
         health_url = f"{base_url}/health/readiness/details"
-        auth_header = self.config.openai_api_key
+        auth_header = self._client.current_api_key
         if not auth_header.lower().startswith("bearer "):
             auth_header = f"Bearer {auth_header}"
         raw_api_key = auth_header.removeprefix("Bearer ").strip()
@@ -348,8 +348,7 @@ class LiteLLMModelServer(SimpleModelServer):
         return app
 
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
-        body_dict = self.config.extra_body | body.model_dump(exclude_unset=True)
-        body_dict["model"] = self.config.openai_model
+        body_dict = self._upstream_body(body)
 
         async def create_and_validate() -> NeMoGymResponse:
             try:

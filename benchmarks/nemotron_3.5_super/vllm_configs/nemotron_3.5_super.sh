@@ -94,7 +94,8 @@ VLLM_PREFILL_ARGS=(
                     "kv_role": "kv_both",
                     "kv_connector_extra_config": {
                         "load_async": true,
-                        "lookup_async": true
+                        "lookup_async": true,
+                        "lookup_newest_state": true
                     }
                 }
             ]
@@ -102,6 +103,7 @@ VLLM_PREFILL_ARGS=(
     }'
     --max-num-batched-tokens 33920
     --max-num-seqs 256
+    --enable-prefill-batching-metrics
 )
 # @bxyu-nvidia: We set "enable_lookup": false for the Mooncake store connector because the prefill worker handles the prefix cache lookup and decode just needs to receive the transferred kv cache.
 VLLM_DECODE_ARGS=(

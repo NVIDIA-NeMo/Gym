@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import orjson
 import pytest
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse
 from omegaconf import OmegaConf
 from pydantic import ConfigDict
@@ -26,7 +26,7 @@ from nemo_gym.agents.base_responses_api_agent import BaseResponsesAPIAgentConfig
 from nemo_gym.client.http_client import get_response_json
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
-from nemo_gym.core.episode import current_rollout_id, maybe_rollout_id_from_run_body
+from nemo_gym.core.episode_context import current_rollout_id, maybe_rollout_id_from_run_body
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig, SimpleResponsesAPIModel
 from nemo_gym.models.model_call_capture import (
     CaptureStore,
@@ -34,7 +34,7 @@ from nemo_gym.models.model_call_capture import (
     _CaptureMiddleware,
     install_model_call_capture,
 )
-from nemo_gym.observability.model_calls import merge_model_call_capture_into_record
+from nemo_gym.rollouts.model_calls import merge_model_call_capture_into_record
 from nemo_gym.server_runtime.base_resources_server import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -371,3 +371,27 @@ def test_an_explicit_rollout_id_with_an_attempt_suffix_cannot_also_take_an_attem
     # Both at once would build "job-a2-a1", which decodes to no rollout and attempt.
     with pytest.raises(ValueError, match="already ends with the attempt suffix"):
         maybe_rollout_id_from_run_body({"_ng_rollout_id": "job-a2", "_ng_attempt_index": 1})
+
+
+def test_capture_identity_reaches_handler_and_matches_saved_exchange(tmp_path):
+    app = FastAPI()
+    seen = []
+
+    @app.post("/v1/responses")
+    async def endpoint(request: Request):
+        seen.append(dict(request.state.nemo_gym_model_call_identity))
+        return _model_response("policy", "answer")
+
+    install_model_call_capture(
+        app,
+        ModelCallCaptureConfig(observability_enabled=True, model_call_capture_dir=str(tmp_path)),
+        model_server_name="policy",
+    )
+    with TestClient(app) as client:
+        for _ in range(2):
+            assert client.post("/ng-rollout/0-0/v1/responses", json={"input": "identical"}).status_code == 200
+    saved = CaptureStore(tmp_path).read("0-0")
+    assert len(seen) == len(saved) == 2
+    assert {item["model_call_id"] for item in seen} == {item["model_call_id"] for item in saved}
+    assert len({item["model_call_id"] for item in seen}) == 2
+    assert all(item["rollout_id"] == "0-0" for item in seen)

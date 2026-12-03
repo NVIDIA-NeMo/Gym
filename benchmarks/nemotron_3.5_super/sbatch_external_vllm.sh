@@ -27,7 +27,15 @@ set -euo pipefail
 # retains its embedded 150GB worker pools and needs no SSD mount or owner process.
 # MOONCAKE_DEFAULT_KV_LEASE_TTL overrides either default: 180000 ms without disk
 # offload, 30000 ms with it. Owner/master logs go to slurm-logs/%j-%x.log.
+# MOONCAKE_EVICTION_HIGH_WATERMARK overrides the RAM eviction threshold (0 to 1):
+# 0.9 without disk offload, 0.7 with it.
 # MOONCAKE_CACHE_TRACE=1 enables hash-removal summaries and master INFO logs.
+# Network defaults below match OCI-HSG. On other clusters, set MOONCAKE_DEVICE_NAMES
+# to comma-separated RDMA device names; both the connector and SSD owner use it.
+# MC_TE_FILTERS defaults to that same list. An explicitly empty list permits
+# Mooncake device discovery. UCX_NET_DEVICES is separate (UCX also accepts device:port
+# entries and "all"). UCX_TLS, UCX_RNDV_SCHEME, UCX_RNDV_THRESH, NCCL_CUMEM_ENABLE,
+# NCCL_MNNVL_ENABLE, NCCL_NVLS_ENABLE, and WITH_NVIDIA_PEERMEM accept overrides too.
 
 # Input arguments and validation
 # PD (default): NUM_PREFILL_NODES=<P> NUM_DECODE_NODES=<D>
@@ -148,7 +156,7 @@ if (( ENABLE_MOONCAKE_DISK_OFFLOAD )); then
             exit 1
         fi
     done
-    worker_mounts="$MOUNTS,$MOONCAKE_SSD_PATH:/mooncake-ssd"
+    worker_mounts="$MOUNTS"
     mooncake_mode=standalone-store
     mooncake_global_segment_size=0
     mooncake_enable_offload=true
@@ -158,12 +166,44 @@ if (( ENABLE_MOONCAKE_DISK_OFFLOAD )); then
     mooncake_default_lease_ttl=30000
 else
     # Values are expanded into the generated worker command even when disabled.
+    MOONCAKE_SSD_PATH=""
     MOONCAKE_CPU_CACHE_GIB=0
     MOONCAKE_DISK_QUOTA_GIB=0
 fi
+mooncake_eviction_high_watermark=${MOONCAKE_EVICTION_HIGH_WATERMARK:-$mooncake_eviction_high_watermark}
+if [[ ! "$mooncake_eviction_high_watermark" =~ ^(0([.][0-9]+)?|[.][0-9]+|1([.]0+)?)$ ]]; then
+    echo "ERROR: MOONCAKE_EVICTION_HIGH_WATERMARK must be a decimal number from 0 to 1." >&2
+    exit 1
+fi
 MOONCAKE_DEFAULT_KV_LEASE_TTL=${MOONCAKE_DEFAULT_KV_LEASE_TTL:-$mooncake_default_lease_ttl}
+# Owner capacity is independent of the connector's smaller per-GET budget.
+MOONCAKE_OWNER_RESTORE_BUFFER_BYTES=${MOONCAKE_OWNER_RESTORE_BUFFER_BYTES:-8589934592}
+if [[ ! "$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES" =~ ^[1-9][0-9]*$ ]] || \
+    (( ${#MOONCAKE_OWNER_RESTORE_BUFFER_BYTES} > 18 )); then
+    echo "ERROR: MOONCAKE_OWNER_RESTORE_BUFFER_BYTES must be a positive integer of at most 18 digits." >&2
+    exit 1
+fi
+MOONCAKE_OFFLOAD_WRITE_WORKERS=${MOONCAKE_OFFLOAD_WRITE_WORKERS:-1}
+if [[ ! "$MOONCAKE_OFFLOAD_WRITE_WORKERS" =~ ^[1-9][0-9]*$ ]] || \
+    (( ${#MOONCAKE_OFFLOAD_WRITE_WORKERS} > 10 )) || \
+    (( MOONCAKE_OFFLOAD_WRITE_WORKERS > 2147483647 )); then
+    echo "ERROR: MOONCAKE_OFFLOAD_WRITE_WORKERS must be a positive 32-bit integer." >&2
+    exit 1
+fi
 if [[ "$VLLM_MODE" == aggregated && "$ENABLE_MOONCAKE" != 0 ]]; then
     echo "ENABLE_MOONCAKE requires VLLM_MODE=pd" >&2
+    exit 1
+fi
+# Aggregated only: VLLM_AGGREGATED_MULTINODE=1 makes the NUM_NODES nodes form ONE
+# multi-node engine (e.g. --tensor-parallel-size 16 across 4 GB200 nodes) for models
+# too big for one node. Node 0 serves the API + router; the rest run --headless.
+VLLM_AGGREGATED_MULTINODE="${VLLM_AGGREGATED_MULTINODE:-0}"
+if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 && "$VLLM_MODE" != aggregated ]]; then
+    echo "VLLM_AGGREGATED_MULTINODE requires VLLM_MODE=aggregated" >&2
+    exit 1
+fi
+if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 && "${VLLM_ENGINES_PER_NODE:-1}" != 1 ]]; then
+    echo "VLLM_AGGREGATED_MULTINODE requires VLLM_ENGINES_PER_NODE=1" >&2
     exit 1
 fi
 # Independent mode starts one TP replica, two TP2 replicas, or four TP1 replicas per node. Coupled mode
@@ -274,6 +314,10 @@ read -r -a nodes <<< "\$ALL_NODES"
             (( node_index != 0 && node_index != $NUM_PREFILL_NODES )); then
             continue
         fi
+        # One multi-node engine: node 0 serves the API; every other rank is headless and has no endpoint to scrape.
+        if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]] && (( node_index != 0 )); then
+            continue
+        fi
         engines_per_node=$VLLM_PREFILL_ENGINES_PER_NODE
         replica_index=\$((node_index * engines_per_node))
         if [[ "$VLLM_MODE" == pd ]] && (( node_index >= $NUM_PREFILL_NODES )); then
@@ -293,6 +337,12 @@ read -r -a nodes <<< "\$ALL_NODES"
     printf '  router_endpoints:\n    main: "http://%s:$ROUTER_METRICS_PORT/metrics"\n' "\$ROUTER_NODE"
     if (( $ENABLE_MOONCAKE )); then
         printf '  mooncake_endpoint: "http://%s:9003/metrics"\n' "\${nodes[0]}"
+        if (( $ENABLE_MOONCAKE_DISK_OFFLOAD )); then
+            printf '  mooncake_client_endpoints:\n'
+            for node_index in "\${!nodes[@]}"; do
+                printf '    ssd%s: "http://%s:9300/metrics"\n' "\$node_index" "\${nodes[node_index]}"
+            done
+        fi
     fi
 } > "\$inference_metrics_config"
 gym_config_args+=(--config "\$inference_metrics_config")
@@ -357,19 +407,17 @@ export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=180
 # TODO @bxyu-nvidia: Unfortunately there's an accuracy issue with the rust frontend in vLLM 0.29.0, around 1-2% delta on SWE Verified.
 # export VLLM_USE_RUST_FRONTEND=1
 
-# NIXL uses UCX for cross-node KV transfer. Explicitly enable UCX's CUDA
-# transports and the GB200 InfiniBand interface; otherwise UCX treats VRAM as
-# host memory and NIXL KV-cache registration fails with NIXL_ERR_BACKEND.
-export UCX_TLS=rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc
-export UCX_RNDV_SCHEME=get_zcopy
-export UCX_RNDV_THRESH=0
-# On OCI-HSG, only these NICs are available
-export UCX_NET_DEVICES=mlx5_0,mlx5_1,mlx5_3,mlx5_4
+# NIXL needs CUDA transports for cross-node GPU KV transfer. Preserve explicit
+# cluster overrides instead of forcing the HSG transport/device selection.
+export UCX_TLS="\${UCX_TLS-rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc}"
+export UCX_RNDV_SCHEME="\${UCX_RNDV_SCHEME-get_zcopy}"
+export UCX_RNDV_THRESH="\${UCX_RNDV_THRESH-0}"
+export UCX_NET_DEVICES="\${UCX_NET_DEVICES-mlx5_0,mlx5_1,mlx5_3,mlx5_4}"
 
 # Helpful NCCL env vars to set on modern clusters.
-export NCCL_CUMEM_ENABLE=1
-export NCCL_MNNVL_ENABLE=1
-export NCCL_NVLS_ENABLE=1
+export NCCL_CUMEM_ENABLE="\${NCCL_CUMEM_ENABLE-1}"
+export NCCL_MNNVL_ENABLE="\${NCCL_MNNVL_ENABLE-1}"
+export NCCL_NVLS_ENABLE="\${NCCL_NVLS_ENABLE-1}"
 
 export ENABLE_MOONCAKE=$ENABLE_MOONCAKE
 export MOONCAKE_CACHE_TRACE=$MOONCAKE_CACHE_TRACE
@@ -729,6 +777,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if (( ENABLE_MOONCAKE )); then
+    export MOONCAKE_DEVICE_NAMES="\${MOONCAKE_DEVICE_NAMES-mlx5_0,mlx5_1,mlx5_3,mlx5_4}"
+    # An explicit empty value means discovery, not the HSG fallback. By default,
+    # keep the transfer-engine filter in sync with the connector and owner.
+    export MC_TE_FILTERS="\${MC_TE_FILTERS-\$MOONCAKE_DEVICE_NAMES}"
+    if [[ ! "\$MOONCAKE_DEVICE_NAMES" =~ ^[a-zA-Z0-9_.,-]*$ ]]; then
+        echo "ERROR: MOONCAKE_DEVICE_NAMES must be comma-separated RDMA device names, or empty for discovery." >&2
+        exit 1
+    fi
     export MOONCAKE_CONFIG_PATH="\${MOONCAKE_CONFIG_PATH:-/tmp/mooncake-\$SLURM_JOB_ID/config.json}"
     mkdir -p "\$(dirname "\$MOONCAKE_CONFIG_PATH")"
     cat > "\$MOONCAKE_CONFIG_PATH" <<MOONCAKE_CONFIG
@@ -739,14 +795,10 @@ if (( ENABLE_MOONCAKE )); then
   "global_segment_size": $mooncake_global_segment_size,
   "local_buffer_size": "4GB",
   "protocol": "rdma",
-  "device_name": "mlx5_0,mlx5_1,mlx5_3,mlx5_4",
+  "device_name": "\$MOONCAKE_DEVICE_NAMES",
   "enable_offload": $mooncake_enable_offload
 }
 MOONCAKE_CONFIG
-
-    # @bxyu-nvidia: Specific to OCI-HSG, as with the device_names above. Otherwise we get errors like:
-    # W0924 18:25:48.906106 1830563 worker_pool.cpp:477] Worker: Cannot make connection for endpoint: 10.109.24.46:15741@mlx5_2, pausing peer rail and retrying through an alternate peer RNIC
-    export MC_TE_FILTERS=mlx5_0,mlx5_1,mlx5_3,mlx5_4
 
     # Use Mooncake and its native dependencies already installed in the image.
     mooncake_manifest=/opt/mooncake-build.env
@@ -757,7 +809,7 @@ MOONCAKE_CONFIG
     python3 -c 'from mooncake.engine import TransferEngine; from mooncake.store import MooncakeDistributedStore'
 
     # @bxyu-nvidia: Need these for mooncake connector on GB200 https://github.com/vllm-project/vllm/blob/main/docs/features/mooncake_connector_usage.md#environment-variables
-    export WITH_NVIDIA_PEERMEM=0
+    export WITH_NVIDIA_PEERMEM="\${WITH_NVIDIA_PEERMEM-0}"
 
     if (( SLURM_PROCID == 0 )); then
         # Removal summaries use LOG(INFO), including without disk offload.
@@ -799,21 +851,21 @@ MOONCAKE_CONFIG
 
     if (( $ENABLE_MOONCAKE_DISK_OFFLOAD )); then
         # Fail before allocating the owner pool if the bind mount is not disk-backed.
-        disk_fs=\$(findmnt -n -T /mooncake-ssd -o FSTYPE)
+        disk_fs=\$(findmnt -n -T $MOONCAKE_SSD_PATH -o FSTYPE)
         if [[ "\$disk_fs" =~ ^(tmpfs|ramfs|overlay|nfs|nfs4|lustre)\$ ]]; then
-            echo "ERROR: /mooncake-ssd must be node-local disk storage; found \$disk_fs." >&2
+            echo "ERROR: $MOONCAKE_SSD_PATH must be node-local disk storage; found \$disk_fs." >&2
             exit 1
         fi
         disk_quota_bytes=\$(($MOONCAKE_DISK_QUOTA_GIB * 1024 * 1024 * 1024))
         python3 - "\$disk_quota_bytes" <<'DISK_CHECK'
 import shutil
 import sys
-free = shutil.disk_usage('/mooncake-ssd').free
+free = shutil.disk_usage('$MOONCAKE_SSD_PATH').free
 quota = int(sys.argv[1])
 if quota > free:
     raise SystemExit(f'Mooncake SSD quota {quota} bytes exceeds free space {free}; lower MOONCAKE_DISK_QUOTA_GIB')
 DISK_CHECK
-        mooncake_disk_dir=\$(mktemp -d "/mooncake-ssd/mooncake-\$SLURM_JOB_ID-\${SLURM_RESTART_COUNT:-0}.XXXXXX")
+        mooncake_disk_dir=\$(mktemp -d "$MOONCAKE_SSD_PATH/mooncake-\$SLURM_JOB_ID-\${SLURM_RESTART_COUNT:-0}.XXXXXX")
         export MOONCAKE_OFFLOAD_FILE_STORAGE_PATH="\$mooncake_disk_dir"
         export MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR=bucket_storage_backend
         # Drain pending SSD persistence promptly so RAM replicas become evictable.
@@ -822,21 +874,24 @@ DISK_CHECK
         export MOONCAKE_OFFLOAD_BUCKET_MAX_TOTAL_SIZE="\$disk_quota_bytes"
         export MOONCAKE_OFFLOAD_BUCKET_MAX_PHYSICAL_BYTES="\$disk_quota_bytes"
         export MOONCAKE_OFFLOAD_TOTAL_SIZE_LIMIT_BYTES="\$disk_quota_bytes"
-        # Match the connector's 1280 MiB DirectIO staging budget.
-        export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=1342177280
+        # Shared owner capacity; retain the connector's 1280 MiB batch budget.
+        export MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES=$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES
+        export MOONCAKE_OFFLOAD_WRITE_WORKERS=$MOONCAKE_OFFLOAD_WRITE_WORKERS
         owner_ip=\$(python3 -c 'from vllm.utils.network_utils import get_ip; print(get_ip())')
         # The preferred segment is the TransferEngine address, NOT the client RPC port.
         export MOONCAKE_PREFERRED_SEGMENT="\$owner_ip:50053"
-        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes"
+        echo "Starting Mooncake SSD owner on \$this_node_hostname: segment=\$MOONCAKE_PREFERRED_SEGMENT, CPU=$MOONCAKE_CPU_CACHE_GIB GiB, disk=\$mooncake_disk_dir, quota=\$disk_quota_bytes bytes, restore_buffer=$MOONCAKE_OWNER_RESTORE_BUFFER_BYTES bytes, write_workers=$MOONCAKE_OFFLOAD_WRITE_WORKERS"
         mooncake_client \\
             --host="\$MOONCAKE_PREFERRED_SEGMENT" \\
             --port=50052 \\
             --master_server_address="\${nodes[0]}:50051" \\
             --metadata_server=P2PHANDSHAKE \\
             --protocol=rdma \\
-            --device_names=mlx5_0,mlx5_1,mlx5_3,mlx5_4 \\
+            --device_names="\$MOONCAKE_DEVICE_NAMES" \\
             --global_segment_size=$((MOONCAKE_CPU_CACHE_GIB * 1024 * 1024 * 1024)) \\
             --enable_offload=true \\
+            --enable_http_server=true \\
+            --http_port=9300 \\
             --threads=4 \\
             --logtostderr &
         mooncake_owner_pid=\$!
@@ -872,25 +927,25 @@ if (( \${#router_extra_args[@]} )); then
     router_common_args+=("\${router_extra_args[@]}")
 fi
 
+set_headless_args() {
+    # Model configs tune API processes for serving ranks. Headless ranks
+    # reject this option, whether supplied as two arguments or with '='.
+    headless_args=()
+    while (( \$# )); do
+        if [[ "\$1" == --api-server-count ]]; then
+            shift 2
+        elif [[ "\$1" == --api-server-count=* ]]; then
+            shift
+        else
+            headless_args+=("\$1")
+            shift
+        fi
+    done
+}
+
 if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
     PREFILL_HEAD=\${nodes[0]}
     DECODE_HEAD=\${nodes[$NUM_PREFILL_NODES]}
-
-    set_headless_args() {
-        # Model configs tune API processes for serving ranks. Headless ranks
-        # reject this option, whether supplied as two arguments or with '='.
-        headless_args=()
-        while (( \$# )); do
-            if [[ "\$1" == --api-server-count ]]; then
-                shift 2
-            elif [[ "\$1" == --api-server-count=* ]]; then
-                shift
-            else
-                headless_args+=("\$1")
-                shift
-            fi
-        done
-    }
 
     if (( SLURM_PROCID == 0 )); then
         # The first prefill rank owns its tier's API server. The remaining
@@ -988,6 +1043,7 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == coupled ]]; then
 else
     router_pid=""
     worker_pids=()
+    worker_rpc_dir=""
 
     cleanup_vllm() {
         local status=\$? child_pid
@@ -1001,6 +1057,9 @@ else
         if (( \${#child_pids[@]} )); then
             kill "\${child_pids[@]}" 2>/dev/null || true
             wait "\${child_pids[@]}" 2>/dev/null || true
+        fi
+        if [[ -n "\$worker_rpc_dir" ]]; then
+            rm -rf -- "\$worker_rpc_dir"
         fi
         cleanup_worker_services
         exit "\$status"
@@ -1055,7 +1114,11 @@ else
             { [[ "\${PROFILE_DECODE:-0}" == 1 ]] && (( SLURM_PROCID >= $NUM_PREFILL_NODES )); }; }; then
             ensure_nsys || return 1
         fi
+        # Independent DP=1 engines otherwise share Mooncake's rank-0 lookup socket.
+        # Keep the path short for Unix sockets and unique across concurrent launches.
+        worker_rpc_dir=\$(mktemp -d /tmp/vllm-rpc.XXXXXX)
         for (( engine_index = 0; engine_index < \$engines_per_node; engine_index++ )); do
+            mkdir "\$worker_rpc_dir/\$engine_index"
             per_engine_args=()
             if [[ -n "\$dwdp_config" ]]; then
                 # Each independent process owns a distinct shard in a same-host group.
@@ -1081,6 +1144,7 @@ print(json.dumps(config))
             gpu_mask=\${gpu_mask%,}
             echo "Starting TP\$tensor_parallel_size engine \$engine_index on GPUs \$gpu_mask, port \$worker_port"
             CUDA_VISIBLE_DEVICES="\$gpu_mask" \
+            VLLM_RPC_BASE_PATH="\$worker_rpc_dir/\$engine_index" \
             VLLM_NIXL_SIDE_CHANNEL_HOST="\$this_node_hostname" \
             VLLM_NIXL_SIDE_CHANNEL_PORT=\$(( nixl_base_port + engine_index )) \
             "\${serve_command[@]}" "$MODEL" --served-model-name "$MODEL_NAME" "\${engine_args[@]}" \${per_engine_args[@]+"\${per_engine_args[@]}"} \
@@ -1142,12 +1206,17 @@ print(json.dumps(config))
             done
         else
             router_args+=(--policy $ROUTER_POLICY --worker-urls)
-            for node in "\${nodes[@]}"; do
-                for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
-                    worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
-                    router_args+=("http://\$node:\$worker_port")
+            if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]]; then
+                # One engine; only node 0 exposes an API server.
+                router_args+=("http://\$this_node_hostname:$WORKER_SERVER_PORT")
+            else
+                for node in "\${nodes[@]}"; do
+                    for (( engine_index = 0; engine_index < $VLLM_ENGINES_PER_NODE; engine_index++ )); do
+                        worker_port=\$(( $WORKER_SERVER_PORT + engine_index ))
+                        router_args+=("http://\$node:\$worker_port")
+                    done
                 done
-            done
+            fi
         fi
 
         vllm-router "\${router_args[@]}" &
@@ -1187,9 +1256,22 @@ print(json.dumps(config))
         if (( $VLLM_ENGINES_PER_NODE > 1 )); then
             serve_independent_engines $PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT "\${aggregated_args[@]}"
         else
+            multinode_args=()
+            if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]]; then
+                master_addr=\$(getent ahostsv4 "\${nodes[0]}" | awk 'NR == 1 {print \$1}')
+                multinode_args=(--nnodes $NUM_NODES --node-rank \$SLURM_PROCID \
+                    --master-addr "\$master_addr" --master-port ${AGGREGATED_MASTER_PORT:-29500})
+                if (( SLURM_PROCID != 0 )); then
+                    # Model configs set --api-server-count for the serving rank; headless ranks reject it.
+                    set_headless_args "\${aggregated_args[@]}"
+                    aggregated_args=("\${headless_args[@]}")
+                    multinode_args+=(--headless)
+                fi
+            fi
             vllm serve "$MODEL" --served-model-name "$MODEL_NAME" "\${aggregated_args[@]}" \
                 --host \$this_node_hostname \
-                --port $WORKER_SERVER_PORT
+                --port $WORKER_SERVER_PORT \
+                "\${multinode_args[@]}"
         fi
     elif (( \$engines_per_node > 1 )); then
         if (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
@@ -1228,21 +1310,20 @@ nodes=(\$(scontrol show hostnames "\$SLURM_JOB_NODELIST"))
 container_attempt="\$SLURM_JOB_ID-\${SLURM_RESTART_COUNT:-0}"
 worker_container="vllm-\$container_attempt"
 cache_export_dir=""
-cache_export_mount=""
 if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     worker_container="vllm-warm-\$container_attempt"
-    # Pyxis cannot add mounts when attaching to the running serving container.
     cache_export_dir=\$(mktemp -d "$(dirname "$SAVE_WARMED_CONTAINER")/.vllm-warm.XXXXXX")
-    cache_export_mount=",\$cache_export_dir:\$cache_export_dir"
 fi
 echo "Starting vLLM image $CONTAINER in container \$worker_container"
 
+# Preserve configured network settings over image defaults such as UCX_TLS=tcp.
 ALL_NODES="\${nodes[*]}" \
 srun --nodes=$NUM_NODES --ntasks=$NUM_NODES --ntasks-per-node=1 --kill-on-bad-exit=1 \
     --container-image=$CONTAINER \
+    --container-env=UCX_TLS,UCX_NET_DEVICES,UCX_RNDV_SCHEME,UCX_RNDV_THRESH,NCCL_CUMEM_ENABLE,NCCL_MNNVL_ENABLE,NCCL_NVLS_ENABLE,MOONCAKE_DEVICE_NAMES,MC_TE_FILTERS,WITH_NVIDIA_PEERMEM \
     --container-name="\$worker_container" \
     --container-writable \
-    --container-mounts="$worker_mounts\$cache_export_mount" \
+    --container-mounts="$worker_mounts" \
     --container-workdir=\$SLURM_SUBMIT_DIR \
     --no-container-mount-home \
     bash -c '
@@ -1281,6 +1362,11 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
             (( node_index != 0 && node_index != $NUM_PREFILL_NODES )); then
             continue
         fi
+        # One multi-node engine: only node 0 serves the API, so only it is waited on. The caches of every node,
+        # headless ranks included, are still dumped below.
+        if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]] && (( node_index != 0 )); then
+            continue
+        fi
         engines_per_node=$VLLM_PREFILL_ENGINES_PER_NODE
         if [[ "$VLLM_MODE" == pd ]] && (( node_index >= $NUM_PREFILL_NODES )); then
             engines_per_node=$VLLM_DECODE_ENGINES_PER_NODE
@@ -1302,8 +1388,15 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
     (( completed_status == 0 )) || exit "\$completed_status"
     cache_warmup_step=""
 
-    # Write archives to the shared directory mounted at container creation.
-    # Runtime caches stay inside each container.
+    # Stop and reap the serving step before collecting caches. The named rootfs
+    # retains the compiled files; collection must not attach to its live namespaces.
+    echo "Stopping vLLM before collecting warmed caches"
+    kill "\$server_step"
+    wait "\$server_step" || true
+    server_step=""
+
+    # Start fresh namespaces over each retained rootfs and mount the shared export
+    # directory explicitly. no_exec bypasses stale namespace PIDs reported by Enroot.
     # Include both PD roles and headless workers' compiled modules/startup plans.
     for (( node_index = 0; node_index < \${#nodes[@]}; node_index++ )); do
         dump_args=(--output "\$cache_export_dir/caches.tar")
@@ -1311,20 +1404,20 @@ if [[ -n "$SAVE_WARMED_CONTAINER" ]]; then
             (( node_index != 0 && node_index != $NUM_PREFILL_NODES )); then
             dump_args+=(--allow-empty)
         fi
+        # A headless rank of one multi-node engine has compiled artifacts but may hold no autotuning JSON; node 0 must.
+        if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]] && (( node_index != 0 )); then
+            dump_args+=(--allow-empty)
+        fi
         srun --overlap --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --gpus=0 \
-            --nodelist="\${nodes[node_index]}" --container-name="\$worker_container" \
+            --nodelist="\${nodes[node_index]}" --container-name="\$worker_container:no_exec" \
             --container-writable --no-container-mount-home --container-workdir=/ \
+            --container-mounts="\$cache_export_dir:\$cache_export_dir" \
             python3 -c "\$warm_cache_helper" dump "\${dump_args[@]}"
     done
 
-    # Stop the serving step before exporting. The named rootfs persists for the
-    # final single-node step; do not set --container-save on the multi-node step.
-    kill "\$server_step"
-    wait "\$server_step" || true
-    server_step=""
     # A GPU is needed to verify that the installed modules load with JIT disabled.
     srun --overlap --exact --nodes=1 --ntasks=1 --cpus-per-task=1 --gpus=1 \
-        --nodelist="\${nodes[0]}" --container-name="\$worker_container" \
+        --nodelist="\${nodes[0]}" --container-name="\$worker_container:no_exec" \
         --container-writable --no-container-mount-home --container-workdir=/ \
         --container-mounts="\$cache_export_dir:\$cache_export_dir" \
         --container-save="\$cache_export_dir/warmed.sqsh" \
@@ -1423,6 +1516,7 @@ main_job_id=$(
         ${mooncake_memory_arg:+"$mooncake_memory_arg"} \
         --segment=$SEGMENT \
         ${NODELIST:+--nodelist="$NODELIST"} \
+        ${EXCLUDE_NODES:+--exclude="$EXCLUDE_NODES"} \
         --wrap 'exec bash -c "$batch_command"'
 )
 main_job_id=${main_job_id%%;*}
@@ -1430,12 +1524,22 @@ main_job_id=${main_job_id%%;*}
 if (( should_run_eval )); then
     # @bxyu-nvidia: Don't run cleanup job in reservation
     unset SBATCH_RESERVATION
+    # Run the cleanup with the Gym venv's interpreter when there is one: through its "#!/usr/bin/env python3" shebang
+    # the script got the CPU node's system Python, which is too old for its type hints and lacks aiohttp/yaml, so every
+    # cleanup job failed and sandboxes were never reaped.
+    # GYM_PYTHON is the interpreter submit_batch.sh already runs its preflight with.
+    cleanup_python="${GYM_PYTHON:-$submit_dir/.venv/bin/python}"
+    if [ ! -x "$cleanup_python" ]; then
+        echo "Warning: $cleanup_python is not executable; the cleanup job will use python3, which is probably" \
+            "too old on the CPU node. Set GYM_PYTHON to the Gym venv's python." >&2
+        cleanup_python=python3
+    fi
     if ! cleanup_job_id=$(
         sbatch \
             --parsable \
             --dependency=afterany:"$main_job_id" \
-            --partition=cpu \
-            --qos=cpu-normal \
+            --partition="${SBATCH_CPU_PARTITION:-cpu}" \
+            --qos="${SBATCH_CPU_QOS:-cpu-normal}" \
             --gres=none \
             --gpus-per-node=0 \
             --nodes=1 \
@@ -1445,11 +1549,8 @@ if (( should_run_eval )); then
             --time=00:30:00 \
             --job-name="gym-cleanup-$main_job_id" \
             --output="$submit_dir/slurm-logs/%j-gym-cleanup-$main_job_id.log" \
-            "$submit_dir/nemo_gym/sandbox/providers/opensandbox/cleanup_sandboxes.py" \
-            "${cleanup_connection[@]}" \
-            --run-id "$main_job_id" \
-            --user "$cleanup_user" \
-            --reap
+            --wrap="$(printf '%q ' "$cleanup_python" "$submit_dir/nemo_gym/sandbox/providers/opensandbox/cleanup_sandboxes.py" \
+                "${cleanup_connection[@]}" --run-id "$main_job_id" --user "$cleanup_user" --reap)"
     ); then
         echo "Submitted batch job $main_job_id"
         echo "Failed to submit the sandbox-cleanup job for batch job $main_job_id;" \
