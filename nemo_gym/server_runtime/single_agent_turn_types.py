@@ -88,7 +88,7 @@ class SingleAgentTurnTaskInput(BaseModel):
 
 
 class SingleAgentTurnResult(BaseVerifyResponse):
-    """Successful single-agent-turn output: the Resources verify response plus agent observations.
+    """Single-agent-turn output: agent response and trajectory plus the Resources Server verdict.
 
     The verify response fields stay at the top level so a stored rollout record has the same shape
     as an agent's `/run` result.

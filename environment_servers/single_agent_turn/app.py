@@ -575,18 +575,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             stage = "return"
 
         if agent_response is not None:
-            # Training identities describe the reply the adapter submitted for grading.
-            same_response = (
-                verification.response.id == agent_response.id and verification.response.output == agent_response.output
+            # Verification may extract an answer for scoring; the agent owns the training evidence.
+            verification = verification.model_copy(
+                update={"response": agent_response, "terminal_response_id": agent_response.terminal_response_id}
             )
-            if not same_response and trajectory is not None:
-                trajectory = trajectory.model_copy(
-                    update={"turns": [turn.model_copy(update={"model_calls": []}) for turn in trajectory.turns]}
-                )
-            if agent_response.terminal_response_id is not None:
-                verification = verification.model_copy(
-                    update={"terminal_response_id": agent_response.terminal_response_id if same_response else None}
-                )
 
         # Every path ends here, at the return stage.
         # Record the result so a restore never runs a state-changing verification twice,
