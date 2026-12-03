@@ -96,6 +96,7 @@ from nemo_gym.orchestration.jobs import (
     LogSource,
     ObservedStatus,
     SubmissionRecord,
+    deferred_references_in_record,
     masked_record_paths,
     new_gym_job_id,
     restore_record_credentials,
@@ -346,6 +347,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         inspection reads the shared record alone, so any account that can read the run can inspect it.
         """
         config = yaml.safe_load(conn.run([f"cat {shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))}"]))
+        deferred = deferred_references_in_record(config)
         if credentials and masked_record_paths(config):
             secrets_path = run_dir / RESOLVED_CONFIG_SECRETS_NAME
             secrets = shlex.quote(str(secrets_path))
@@ -366,7 +368,9 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                     f"masks, for example {'.'.join(map(str, missing[0]))}. Run this as the account that submitted the "
                     "run, from a run directory copied with its file modes."
                 )
-        return SubmitConfig.model_validate(config, context={SAVED_CONFIG: True})
+        saved = SubmitConfig.model_validate(config, context={SAVED_CONFIG: True})
+        saved._deferred_references = deferred
+        return saved
 
     def _build_record(
         self,

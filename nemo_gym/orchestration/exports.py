@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from nemo_gym.artifacts.exporter_registry import RUN_EXPORTER_CONFIGS
 from nemo_gym.artifacts.run_files import ARTIFACTS_DIRNAME, EXPORT_RESULT_SUFFIX, EXPORTS_DIRNAME
+from nemo_gym.config.secret_utils import MASKED_VALUE
 from nemo_gym.orchestration.jobs import ROLLOUTS_FILENAME
 
 
@@ -103,8 +104,12 @@ def export_install_extras(names: list[str]) -> tuple[str, ...]:
     return tuple(EXPORTER_REGISTRY[name][2] for name in names if name in EXPORTER_REGISTRY)
 
 
-def validate_exports(config: "SubmitConfig") -> None:
-    """Reject, at submit time, any export that could not run: raises `ValueError` naming the benchmark and why."""
+def validate_exports(config: "SubmitConfig", *, saved_config: bool = False) -> None:
+    """Reject, at submit time, any export that could not run: raises `ValueError` naming the benchmark and why.
+
+    A saved record read without its private file shows a credential masked; with `saved_config`, that alone does not
+    make an export incomplete. A dispatch read restores every masked value or stops first, so it is still checked.
+    """
     from pydantic import ValidationError
 
     from nemo_gym.artifacts.exporters import exporter_extras, load_run_exporter_config_model
@@ -152,5 +157,6 @@ def validate_exports(config: "SubmitConfig") -> None:
             except ValidationError as exc:
                 problems = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
                 raise ValueError(f"{where}: invalid settings ({problems}).") from exc
-            if hasattr(validated, "is_available") and not validated.is_available:
+            masked = saved_config and MASKED_VALUE in full.values()
+            if hasattr(validated, "is_available") and not validated.is_available and not masked:
                 raise ValueError(f"{where}: the settings are incomplete for {name}; see the settings of `{name}`.")

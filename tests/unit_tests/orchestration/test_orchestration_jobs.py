@@ -43,6 +43,8 @@ from nemo_gym.orchestration.jobs import (
     SubmissionRecord,
     SubmissionStatus,
     benchmark_artifact_dirs,
+    deferred_references_in_record,
+    deferred_references_in_submit_config,
     list_submissions,
     local_index_dir,
     mask_record_credentials,
@@ -674,7 +676,9 @@ def test_masking_a_record_keeps_names_readable_and_masks_inside_secret_mappings(
         "job": {"export": {"secret_sink": {"path": "/out"}}},
     }
 
-    masked, secrets = mask_record_credentials(record)
+    masked, secrets = mask_record_credentials(
+        record, frozenset({("driver", "benchmarks", "secret_qa", "run", "judge.api_keys", 1)})
+    )
 
     for kept in ("services", "compute", "job"):
         assert masked[kept] == record[kept]
@@ -694,7 +698,8 @@ def test_masking_a_record_keeps_names_readable_and_masks_inside_secret_mappings(
     assert masked == record
 
 
-def test_a_reference_is_known_by_where_it_sits_not_by_holding_an_interpolation():
+def test_a_reference_stays_readable_only_where_its_source_says_so():
+    run = ("driver", "benchmarks", "b", "run")
     record = {
         "services": {"pd": {"prefill": {"env": {"HF_TOKEN": "runtime:HF_TOKEN", "DB_PASSWORD": "lit:a${b}c"}}}},
         "driver": {
@@ -704,6 +709,7 @@ def test_a_reference_is_known_by_where_it_sits_not_by_holding_an_interpolation()
                     "run": {
                         "judge.api_key": "${oc.env:JUDGE_API_KEY}",
                         "judge.other_api_key": "${judge.api_key}",
+                        "judge.host_resolved_api_key": "${DOLLARS}",
                         "judge.default_api_key": "${oc.env:JUDGE_API_KEY,sk-default}",
                         "judge.header_api_key": "Bearer ${oc.env:JUDGE_API_KEY}",
                         "judge.prefixed_api_key": "host:not-a-reference-here",
@@ -712,20 +718,47 @@ def test_a_reference_is_known_by_where_it_sits_not_by_holding_an_interpolation()
             },
         },
     }
+    deferred = frozenset(
+        (*run, key)
+        for key in ("judge.api_key", "judge.other_api_key", "judge.default_api_key", "judge.header_api_key")
+    )
 
-    masked, secrets = mask_record_credentials(record)
+    masked, secrets = mask_record_credentials(record, deferred)
 
     assert masked["services"]["pd"]["prefill"]["env"] == {"HF_TOKEN": "runtime:HF_TOKEN", "DB_PASSWORD": "****"}
     assert masked["driver"]["env"] == {"DB_PASSWORD": "****", "JUDGE_API_KEY": "host:JUDGE_API_KEY"}
     assert masked["driver"]["benchmarks"]["b"]["run"] == {
         "judge.api_key": "${oc.env:JUDGE_API_KEY}",
         "judge.other_api_key": "${judge.api_key}",
+        "judge.host_resolved_api_key": "****",
         "judge.default_api_key": "****",
         "judge.header_api_key": "****",
         "judge.prefixed_api_key": "****",
     }
+    assert deferred_references_in_record(masked) == {(*run, "judge.api_key"), (*run, "judge.other_api_key")}
+    assert mask_record_credentials(record)[0]["driver"]["benchmarks"]["b"]["run"]["judge.api_key"] == "****"
     assert restore_record_credentials(masked, secrets) == []
     assert masked == record
+
+
+def test_a_deferred_reference_is_one_the_submit_config_escaped():
+    raw = {
+        "driver": {
+            "env": {"JUDGE_API_KEY": "lit:\\${oc.env:X}"},
+            "benchmarks": {
+                "b": {
+                    "run": {
+                        "judge.api_key": "\\${oc.env:JUDGE_API_KEY}",
+                        "judge.host_api_key": "${oc.env:JUDGE_API_KEY}",
+                        "judge.default_api_key": "\\${oc.env:JUDGE_API_KEY,sk-default}",
+                        "judge.url": "\\${oc.env:JUDGE_URL}",
+                    }
+                }
+            },
+        }
+    }
+
+    assert deferred_references_in_submit_config(raw) == {("driver", "benchmarks", "b", "run", "judge.api_key")}
 
 
 @pytest.mark.parametrize(

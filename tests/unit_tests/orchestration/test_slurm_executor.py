@@ -229,11 +229,13 @@ _LITERAL_KEY = "sk-" + "a1B2" * 6
 _HOST_KEY = "host-" + "c3D4" * 6
 # A literal password that holds `${`, as an `${oc.env:...}` resolved at submit can leave it.
 _DOLLAR_PASSWORD = "synthetic${DOLLARS}password"
+# A host value resolved at submit that reads like a reference.
+_DOLLAR_PASSWORD_REFERENCE = "${DOLLARS}"
 
 
 def _config_with_credentials(tmp_path, monkeypatch):
     monkeypatch.setenv("GYM_TEST_HOST_KEY", _HOST_KEY)
-    return SubmitConfig.model_validate(
+    config = SubmitConfig.model_validate(
         {
             "services": {},
             "compute": {"hsg": {"type": "slurm", "account": "my-account", "hostname": None}},
@@ -251,6 +253,7 @@ def _config_with_credentials(tmp_path, monkeypatch):
                             "judge.fallback_api_keys": [_LITERAL_KEY],
                             "judge.token_api_key": "${oc.env:JUDGE_API_KEY}",
                             "judge.backup_api_key": f"${{oc.env:BACKUP_API_KEY,{_LITERAL_KEY}}}",
+                            "judge.host_resolved_api_key": _DOLLAR_PASSWORD_REFERENCE,
                             "judge.max_tokens": 1024,
                             "harbor_environment_server": {
                                 "environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": _LITERAL_KEY}}}
@@ -264,6 +267,9 @@ def _config_with_credentials(tmp_path, monkeypatch):
             "otel": {"enabled": False},
         }
     )
+    # As `gym eval submit` marks a reference the submit config escaped.
+    config._deferred_references = frozenset({("driver", "benchmarks", "bench_a", "run", "judge.token_api_key")})
+    return config
 
 
 def test_the_resolved_config_masks_a_literal_credential_and_keeps_references(tmp_path, monkeypatch):
@@ -287,6 +293,7 @@ def test_the_resolved_config_masks_a_literal_credential_and_keeps_references(tmp
     assert run["judge.fallback_api_keys"] == ["****"]
     assert run["judge.token_api_key"] == "${oc.env:JUDGE_API_KEY}"
     assert run["judge.backup_api_key"] == "****"
+    assert run["judge.host_resolved_api_key"] == "****"
     assert run["judge.max_tokens"] == 1024
     assert run["harbor_environment_server"]["environment_servers"]["harbor"]["secrets"] == {"JUDGE_AUTH": "****"}
     assert run["search.tool_access"] == {"cookies": {"sid": "****"}}
@@ -307,6 +314,8 @@ def test_a_resubmit_reads_back_the_literal_credentials_the_record_masks(tmp_path
     assert saved.model_dump() == config.model_dump()
     assert saved.driver.benchmarks["bench_a"].run["judge.api_key"] == _LITERAL_KEY
     assert saved.driver.env["DB_PASSWORD"] == _DOLLAR_PASSWORD
+    assert saved.driver.benchmarks["bench_a"].run["judge.host_resolved_api_key"] == _DOLLAR_PASSWORD_REFERENCE
+    assert saved._deferred_references == config._deferred_references
 
 
 @pytest.mark.parametrize("sidecar", ["missing", "partial"])

@@ -658,13 +658,17 @@ class TestEvalSubmitResolveOnly:
         assert json.loads(json_out)["driver"]["env"]["API_KEY"] == "host:GYM_TEST_SECRET"
 
     def test_a_literal_credential_is_masked_in_the_record_and_in_resolve_only(self, tmp_path, monkeypatch, capsys):
-        _capture_submit(monkeypatch)
+        captured = _capture_submit(monkeypatch)
         monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
         literal_key = "sk-" + "a1B2" * 6
         monkeypatch.setenv("GYM_TEST_DB_PASSWORD", "synthetic${DOLLARS}password")
+        # Host values resolved at submit that read like references.
+        monkeypatch.setenv("GYM_TEST_JUDGE_KEY", "${DOLLARS}")
         run = {
             "harbor_environment_server": {"environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": literal_key}}}},
             "search.tool_access": {"cookies": {"sid": literal_key}},
+            "judge.api_key": "${oc.env:GYM_TEST_JUDGE_KEY}",
+            "judge.deferred_api_key": "\\${oc.env:JUDGE_API_KEY}",
         }
         raw = {
             "services": {"svc": SERVICE},
@@ -678,7 +682,7 @@ class TestEvalSubmitResolveOnly:
         }
         config_path = tmp_path / "submit.yaml"
         config_path.write_text(yaml.dump(raw))
-        config = SubmitConfig.model_validate(yaml.safe_load(config_path.read_text()))
+        _eval_submit(_args(config_path), overrides=[])
         written = {}
 
         class _NoRunExecutor(BaseExecutor):
@@ -689,13 +693,18 @@ class TestEvalSubmitResolveOnly:
                 raise NotImplementedError
 
         _NoRunExecutor().persist(
-            _record(), config, lambda path, text, **kw: written.__setitem__(path.name, (text, kw))
+            _record(), captured["config"], lambda path, text, **kw: written.__setitem__(path.name, (text, kw))
         )
         record_text, _ = written[RESOLVED_CONFIG_NAME]
-        assert literal_key not in record_text
-        assert yaml.safe_load(record_text)["driver"]["env"] == {"JUDGE_API_KEY": "****", "DB_PASSWORD": "****"}
+        assert literal_key not in record_text and "DOLLARS" not in record_text
+        record = yaml.safe_load(record_text)
+        assert record["driver"]["env"] == {"JUDGE_API_KEY": "****", "DB_PASSWORD": "****"}
+        assert record["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] == "****"
+        assert record["driver"]["benchmarks"]["gsm8k"]["run"]["judge.deferred_api_key"] == "${oc.env:JUDGE_API_KEY}"
         assert written[RESOLVED_CONFIG_SECRETS_NAME][1] == {"private": True}
-        assert len(yaml.safe_load(written[RESOLVED_CONFIG_SECRETS_NAME][0])) == 4
+        private = yaml.safe_load(written[RESOLVED_CONFIG_SECRETS_NAME][0])
+        assert {"path": ["driver", "benchmarks", "gsm8k", "run", "judge.api_key"], "value": "${DOLLARS}"} in private
+        assert len(private) == 5
 
         capsys.readouterr()
         _eval_submit(_args(config_path, resolve_only=True), overrides=[])

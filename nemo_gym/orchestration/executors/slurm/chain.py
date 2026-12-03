@@ -1253,7 +1253,9 @@ class ChainRecovery:
         script = build_sbatch_script(
             target, benchmark, target.driver.benchmarks[benchmark], target.compute[record.cluster], job_dir
         )
-        record_config, secrets = mask_record_credentials(target.model_dump(mode="json", context={HOST_ENV_REFS: True}))
+        record_config, secrets = mask_record_credentials(
+            target.model_dump(mode="json", context={HOST_ENV_REFS: True}), target._deferred_references
+        )
         resolved = yaml.safe_dump(record_config, sort_keys=False)
         old_config = shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))
         secrets_path = shlex.quote(str(run_dir / RESOLVED_CONFIG_SECRETS_NAME))

@@ -156,7 +156,7 @@ class KubernetesExecutor(BaseExecutor):
         # Written into each Job's spec and its volume, so `host:` values stay references and credentials are masked.
         # Nothing reads the record back to resubmit here, so the masked values are not kept.
         record_config, _secrets = mask_record_credentials(
-            config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+            config.model_dump(mode="json", context={HOST_ENV_REFS: True}), config._deferred_references
         )
         resolved_config_yaml = yaml.safe_dump(record_config, sort_keys=False)
         manifests = []

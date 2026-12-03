@@ -757,6 +757,9 @@ class SubmitConfig(_StrictModel):
     driver: DriverConfig
     job: JobConfig
     otel: OtelConfig = OtelConfig()
+    # Credential paths that hold a deferred reference, which the run record shows; set by `gym eval submit` from the
+    # unresolved config and by a resubmit from the saved record. Empty, every credential value outside `env` is masked.
+    _deferred_references: frozenset[tuple[object, ...]] = PrivateAttr(default_factory=frozenset)
 
     @property
     def deployed_services(self) -> dict[str, ServiceConfig]:
@@ -942,10 +945,10 @@ class SubmitConfig(_StrictModel):
         return self
 
     @model_validator(mode="after")
-    def _validate_exports(self) -> "SubmitConfig":
+    def _validate_exports(self, info: ValidationInfo) -> "SubmitConfig":
         from nemo_gym.orchestration.exports import validate_exports
 
-        validate_exports(self)
+        validate_exports(self, saved_config=bool(info.context and info.context.get(SAVED_CONFIG)))
         return self
 
     def _validate_pd_services(self, compute: "ComputeConfig") -> None:

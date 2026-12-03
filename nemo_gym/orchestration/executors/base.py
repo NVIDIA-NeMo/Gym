@@ -257,7 +257,7 @@ class BaseExecutor(ABC):
             # for other readers (e.g. certification under another account). The masked values go to an owner-only
             # file beside it, for a resubmit; the resolved secrets stay in job.sh.
             record_config, secrets = mask_record_credentials(
-                config.model_dump(mode="json", context={HOST_ENV_REFS: True})
+                config.model_dump(mode="json", context={HOST_ENV_REFS: True}), config._deferred_references
             )
             if secrets:
                 write_manifest(

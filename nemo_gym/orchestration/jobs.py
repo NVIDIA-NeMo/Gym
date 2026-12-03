@@ -81,8 +81,11 @@ RESOLVED_CONFIG_NAME = "resolved-config.yaml"
 RESOLVED_CONFIG_SECRETS_NAME = "resolved-config.secrets.yaml"
 # In an `env` mapping the prefix names a value's source: `host:`/`runtime:` are references, `lit:` a literal.
 _REFERENCE_PREFIXES = ("host:", "runtime:")
-# Elsewhere only a whole value that is one `${...}` reference without a default is resolved later rather than held.
-_DEFERRED_REFERENCE = re.compile(r"\$\{[^${}\\,]+\}")
+# Elsewhere a deferred reference: a value the submit config wrote as one escaped `\${...}` without a default, which
+# the job resolves. Resolved, it reads `${...}`, as a host value resolved at submit may too, so only its source tells.
+_REFERENCE = r"\$\{[^${}\\,]+\}"
+_DEFERRED_REFERENCE = re.compile(_REFERENCE)
+_ESCAPED_REFERENCE = re.compile(r"\\" + _REFERENCE)
 
 
 # Mappings of the submit config keyed by names (of services, clusters, node pools, benchmarks, exporters and
@@ -129,14 +132,36 @@ def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: 
         yield list(path), node
 
 
-def _is_literal_credential(path: list[object], value: object) -> bool:
-    """A value the record masks: a nonempty string that is not a reference by where it sits. In an `env` mapping
-    that is a `host:`/`runtime:` value; elsewhere a whole `${...}` reference without a default."""
+def _in_env_map(path: list[object]) -> bool:
+    return _matches(tuple(path[:-1]), _ENV_MAPS)
+
+
+def _is_literal_credential(path: list[object], value: object, deferred: frozenset[tuple[object, ...]]) -> bool:
+    """A value the record masks: a nonempty string that is not a reference. In an `env` mapping that is a
+    `host:`/`runtime:` value; elsewhere a deferred reference, at a path in `deferred`."""
     if not isinstance(value, str) or value in ("", MASKED_VALUE):
         return False
-    if _matches(tuple(path[:-1]), _ENV_MAPS):
+    if _in_env_map(path):
         return not value.startswith(_REFERENCE_PREFIXES)
-    return not _DEFERRED_REFERENCE.fullmatch(value)
+    return not (tuple(path) in deferred and _DEFERRED_REFERENCE.fullmatch(value))
+
+
+def deferred_references_in_submit_config(raw: object) -> frozenset[tuple[object, ...]]:
+    """The credential paths of an unresolved submit config that hold a deferred reference (an escaped `\${...}`)."""
+    return frozenset(
+        tuple(path)
+        for path, value in _credential_leaves(raw)
+        if not _in_env_map(path) and isinstance(value, str) and _ESCAPED_REFERENCE.fullmatch(value)
+    )
+
+
+def deferred_references_in_record(record: object) -> frozenset[tuple[object, ...]]:
+    """The credential paths a saved record shows as a reference, which its writer knew to be deferred."""
+    return frozenset(
+        tuple(path)
+        for path, value in _credential_leaves(record)
+        if not _in_env_map(path) and isinstance(value, str) and _DEFERRED_REFERENCE.fullmatch(value)
+    )
 
 
 def _set_path(record: object, path: list[object], value: object) -> None:
@@ -147,15 +172,18 @@ def _set_path(record: object, path: list[object], value: object) -> None:
     node[last] = value
 
 
-def mask_record_credentials(record: object) -> tuple[object, list[dict[str, object]]]:
-    """`record` with every literal credential value masked, and those values with their paths.
+def mask_record_credentials(
+    record: object, deferred: frozenset[tuple[object, ...]] = frozenset()
+) -> tuple[object, list[dict[str, object]]]:
+    """`record` with every credential value masked but references, and the masked values with their paths.
 
-    References name where a value comes from, so they stay readable (see `_is_literal_credential`).
+    A reference names where a value comes from, so it stays readable: a `host:`/`runtime:` value in an `env`
+    mapping, and elsewhere a deferred reference at a path in `deferred`.
     """
     secrets = [
         {"path": path, "value": value}
         for path, value in _credential_leaves(record)
-        if _is_literal_credential(path, value)
+        if _is_literal_credential(path, value, deferred)
     ]
     masked = copy.deepcopy(record)
     for secret in secrets:
@@ -171,8 +199,8 @@ def masked_record_paths(record: object) -> list[list[object]]:
 def restore_record_credentials(record: object, secrets: object) -> list[list[object]]:
     """Put the values `mask_record_credentials` took out back into `record`, in place.
 
-    `secrets` is the parsed private file. Returns the masked paths it does not supply as a literal credential, in
-    which case `record` is left as it was.
+    `secrets` is the parsed private file. Returns the masked paths it does not supply as a nonempty string, in which
+    case `record` is left as it was.
     """
     supplied = {
         tuple(entry["path"]): entry.get("value")
@@ -180,7 +208,11 @@ def restore_record_credentials(record: object, secrets: object) -> list[list[obj
         if isinstance(entry, dict) and isinstance(entry.get("path"), list)
     }
     masked = masked_record_paths(record)
-    missing = [path for path in masked if not _is_literal_credential(path, supplied.get(tuple(path)))]
+    missing = [
+        path
+        for path in masked
+        if not isinstance(value := supplied.get(tuple(path)), str) or value in ("", MASKED_VALUE)
+    ]
     if not missing:
         for path in masked:
             _set_path(record, path, supplied[tuple(path)])

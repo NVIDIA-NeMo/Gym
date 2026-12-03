@@ -499,7 +499,7 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
 
     from nemo_gym.config.config_types import ConfigError
     from nemo_gym.orchestration.api import HOST_ENV_REFS, SubmitConfig
-    from nemo_gym.orchestration.jobs import mask_record_credentials
+    from nemo_gym.orchestration.jobs import deferred_references_in_submit_config, mask_record_credentials
     from nemo_gym.orchestration.submit import is_inspectable, submit
 
     _reject_scratch_namespace_additions(overrides)
@@ -556,10 +556,14 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
         if invalid:
             parts.append(f"invalid configuration: {'; '.join(invalid)}")
         raise ConfigError(f"Submit config '{config_path}' is invalid: {'. '.join(parts)}.") from e
+    # Resolving drops the escape that tells a deferred reference from a host value that happens to read `${...}`.
+    config._deferred_references = deferred_references_in_submit_config(OmegaConf.to_container(composed, resolve=False))
 
     if args.resolve_only:
         # Same form persist() writes as the run's record, credentials masked, so the two diff and hash alike.
-        record, _secrets = mask_record_credentials(config.model_dump(mode="json", context={HOST_ENV_REFS: True}))
+        record, _secrets = mask_record_credentials(
+            config.model_dump(mode="json", context={HOST_ENV_REFS: True}), config._deferred_references
+        )
         if args.json:
             print(json.dumps(record, indent=2, ensure_ascii=False))
         else:

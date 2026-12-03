@@ -164,6 +164,48 @@ def test_inspection_decides_without_the_private_credentials_file(tmp_path, slurm
     assert other.action == owner.action and other.reason == owner.reason
 
 
+@pytest.mark.parametrize(
+    "exporter,settings",
+    [
+        ("wandb", {"wandb_project": "project", "wandb_api_key": "wandb-" + "e5F6" * 6}),
+        (
+            "mlflow",
+            {
+                "mlflow_tracking_uri": "https://mlflow.example.invalid",
+                "mlflow_experiment_name": "experiment",
+                "mlflow_tracking_token": "mlflow-" + "g7H8" * 6,
+            },
+        ),
+    ],
+)
+def test_a_run_with_an_authenticated_export_is_inspected_and_recovered(tmp_path, slurm_bin, exporter, settings):
+    from nemo_gym.orchestration.jobs import mask_record_credentials
+    from nemo_gym.orchestration.submit import inspect_recovery, recover
+
+    job_dir = _run(tmp_path)
+    run_dir = job_dir.parent
+    resolved = run_dir / "resolved-config.yaml"
+    secrets_file = run_dir / "resolved-config.secrets.yaml"
+    saved = yaml.safe_load(resolved.read_text())
+    saved["job"]["export"] = {exporter: settings}
+    saved, secrets = mask_record_credentials(saved)
+    assert len(secrets) == 1
+    secrets_file.write_text(yaml.safe_dump(secrets))
+    secrets_file.chmod(0o600)
+    resolved.write_text(yaml.safe_dump(saved, sort_keys=False))
+    _sinfo(slurm_bin, "batch* 4:00:00\\nlong 2-00:00:00\\n")
+
+    owner = inspect_recovery(*_handle(job_dir)).decision
+    secrets_file.chmod(0)
+    other = inspect_recovery(*_handle(job_dir)).decision
+    secrets_file.chmod(0o600)
+    out = recover(*_handle(job_dir), max_walltime="12:00:00", walltime_reason="slow but healthy policy")
+
+    assert other.action == owner.action and other.reason == owner.reason
+    assert out.ok and out.dispatched == "resubmit", out.decision.reason
+    assert SlurmExecutor._saved_config(LocalConnection(), run_dir).job.export[exporter] == settings
+
+
 @pytest.mark.parametrize("max_time,segment", [("4:00:00", "04:00:00"), ("1-00:00:00", "12:00:00")])
 def test_a_raise_on_a_run_without_a_chain_cap_sets_the_cap_to_the_raise(tmp_path, slurm_bin, max_time, segment):
     from nemo_gym.orchestration.submit import recover
