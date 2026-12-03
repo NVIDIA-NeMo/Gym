@@ -30,6 +30,9 @@ officeenv_sandbox_opencode_agent:
       timeout: 1800
       # OpenCode's default, set here for the admission cap below to follow.
       concurrency: 8
+      # State the date of the time the row's system prompt states ("It is now <time>;") where OpenCode states the
+      # sandbox's, as README.md's "What a sandbox still reads of Gym" explains.
+      pin_task_date: true
 
 officeenv_sandbox_opencode_environment_server:
   _inherit_from: single_agent_turn_legacy
