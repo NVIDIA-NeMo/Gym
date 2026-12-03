@@ -815,6 +815,7 @@ def start_enroot_app(
     fmt: dict,
     label: str = "",
     listen_timeout: float = 90.0,
+    extra_env: dict[str, str] | None = None,
 ) -> None:
     """Start an Enroot app in a private rootless netns and publish its port."""
     _require_enroot_bins()
@@ -825,6 +826,8 @@ def start_enroot_app(
     sqsh = _sqsh_for_image(image)
     envs, mounts, extra = _parse_env_and_mounts(start_cmd, fmt)
     envs = _jvm_env_for_image(image, envs)
+    for key, value in (extra_env or {}).items():
+        envs.extend(["-e", key + "=" + value])
     image_repo = image.split(":", 1)[0]
     if image_repo == "mw-baserow":
         envs.extend(["-e", "SAAS_FAKE_ID=1"])
@@ -865,7 +868,7 @@ def start_enroot_app(
 
     # sqlservr rejects any interposed library: it validates its own address
     # space at start-up and aborts on the mapping LD_PRELOAD introduces.
-    envs, uid_mounts = _uid_runtime_env_mounts(envs, preload_shim=image_repo != "mw-elabel")
+    envs, uid_mounts = _uid_runtime_env_mounts(envs, preload_shim=image_repo not in {"mw-elabel", "mw-elabel-native"})
     mounts.extend(uid_mounts)
     if image_repo == "mw-roundcubemail":
         dovecot_env = Path(__file__).with_name("roundcube_enroot.conf")

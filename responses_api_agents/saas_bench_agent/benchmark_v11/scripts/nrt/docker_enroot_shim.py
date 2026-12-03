@@ -384,6 +384,14 @@ def docker_exec(args: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if os.environ.get("SAAS_ELABEL_HYBRID_STATE"):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from saas_bench.elabel_sidecar import verifier_command
+
+        owned = verifier_command(argv)
+        if owned is not None:
+            command, env = owned
+            return subprocess.run(command, env=env).returncode
     if not argv:
         return die("only `docker exec`, `docker cp` and start-time `docker inspect` are supported")
     if argv[0] == "inspect":

@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Reject stale/cross-allocation SQL bindings and isolate verifier routing."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture
+def sidecar(tmp_path, monkeypatch):
+    source = Path(__file__).parents[1] / "benchmark_v11/saas_bench/elabel_sidecar.py"
+    spec = importlib.util.spec_from_file_location("elabel_binding", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    path = tmp_path / "state.json"
+    value = {
+        "active": True,
+        "job_id": "123",
+        "owner_pid": os.getpid(),
+        "vm_pid": os.getpid(),
+        "sql_port": 12345,
+        "admin_password": "fixture-admin",
+        "sql_password": "fixture-sql",
+        "database_container": "owned_sql",
+        "docker_client": "/bin/true",
+        "docker_socket": "/tmp/owned.sock",
+        "docker_config": str(tmp_path),
+    }
+    path.write_text(json.dumps(value))
+    path.chmod(0o600)
+    monkeypatch.setenv("SAAS_ELABEL_HYBRID_STATE", str(path))
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    return module, path, value
+
+
+@pytest.mark.parametrize("fault", ["permissions", "allocation", "stopped", "dead_process"])
+def test_stale_or_public_state_rejected(sidecar, fault):
+    module, path, value = sidecar
+    if fault == "permissions":
+        path.chmod(0o644)
+    else:
+        if fault == "allocation":
+            value["job_id"] = "different"
+        elif fault == "stopped":
+            value["active"] = False
+        else:
+            value["vm_pid"] = 2147483647
+        path.write_text(json.dumps(value))
+    with pytest.raises((ValueError, ProcessLookupError)):
+        module.state()
+
+
+def test_original_credentials_and_owned_sql_routing(sidecar, monkeypatch):
+    module, _, _ = sidecar
+    monkeypatch.setenv("DOCKER_CONTEXT", "unrelated")
+    env = module.application_environment()
+    assert "Server=10.0.2.2,12345;Database=elabel" in env["ConnectionStrings__DefaultConnection"]
+    assert env["ELABEL_ADMIN_PASSWORD"] == "fixture-admin"
+    command, routed = module.verifier_command(["exec", "-e", "A=B", "owned_sql", "sqlcmd"])
+    assert command == ["/bin/true", "exec", "-e", "A=B", "owned_sql", "sqlcmd"]
+    assert routed["DOCKER_HOST"] == "unix:///tmp/owned.sock" and "DOCKER_CONTEXT" not in routed
+    assert module.verifier_command(["exec", "companion_app", "psql"]) is None
+    assert module.verifier_command(["cp", "owned_sql:/data", "/tmp/copy"])
+    with pytest.raises(ValueError, match="ownership"):
+        module.verifier_command(["cp", "owned_sql:/data", "another:/data"])
