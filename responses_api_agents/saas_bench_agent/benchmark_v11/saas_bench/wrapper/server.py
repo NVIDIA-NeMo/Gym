@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from saas_bench.wrapper.core import write_json
+from saas_bench.wrapper.outcomes import gradeable_actor
 
 
 class Episode:
@@ -54,9 +55,14 @@ class Episode:
                     await asyncio.wait_for(process.wait(), self.config["actor_timeout"])
                 native_path = self.path.parent / "inner_result.json"
                 native = json.loads(native_path.read_text()) if native_path.exists() else {}
-                if process.returncode != 0 or native.get("status") != "completed":
+                if process.returncode != 0 or not gradeable_actor(native):
                     raise RuntimeError("Native Browser-Use episode failed; inspect browser_use.log")
-                result = {"status": "completed", "trajectory_path": str(native_path), "task_id": native["task_id"]}
+                result = {
+                    "status": "completed",
+                    "trajectory_path": str(native_path),
+                    "task_id": native["task_id"],
+                    "actor_status": native["status"],
+                }
             except asyncio.CancelledError:
                 result["error"] = "MCP call cancelled"
                 raise

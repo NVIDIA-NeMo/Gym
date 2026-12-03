@@ -37,6 +37,7 @@ from saas_bench.structured_output import (
     normalize_structured_response,
     structured_failure_kind,
 )
+from saas_bench.wrapper.outcomes import call_failure
 
 
 # All transient per-task data (chrome user-data dirs, agent workdirs) lives under
@@ -1647,6 +1648,31 @@ class _CleanOutputChatOpenAI(ChatOpenAI):
         return _ClientWithKimiOptions(client, extra_body, request_max_tokens, self)
 
     async def ainvoke(self, messages, output_format=None, **kwargs) -> Any:
+        self._last_call_failure = None
+        self._last_call_exception = None
+        try:
+            return await self._invoke_once(messages, output_format=output_format, **kwargs)
+        except Exception:
+            # Evaluation follows the teammate parser's single raw refetch.
+            # Training never resamples after a parser failure: every sample is captured.
+            if (
+                os.environ.get("SAAS_WRAPPER_PURPOSE") != "grpo"
+                and os.environ.get("SAAS_WRAPPER_ACTOR_PROFILE") == "teammate"
+                and (self._last_call_failure or {}).get("termination") == "invalid_output"
+            ):
+                raw = await self._invoke_once(messages, output_format=None, **kwargs)
+                try:
+                    cleaned, _ = normalize_structured_content(raw.completion)
+                    parsed = output_format.model_validate_json(cleaned)
+                except Exception as error:
+                    self._last_call_failure = {"origin": "model", "termination": "invalid_output"}
+                    self._last_call_exception = error
+                    raise error
+                self._last_call_failure = None
+                return ChatInvokeCompletion(completion=parsed, usage=raw.usage, stop_reason=raw.stop_reason)
+            raise
+
+    async def _invoke_once(self, messages, output_format=None, **kwargs) -> Any:
         # Preserve the original structured request and parse that same response.
         # Parser/schema errors never trigger a raw, schema-less regeneration.
         _current_request_id.set(None)
@@ -1664,8 +1690,12 @@ class _CleanOutputChatOpenAI(ChatOpenAI):
                     stop_reason=result.stop_reason,
                 )
             self.request_ids.append(self._last_response_request_id)
+            self._last_call_failure = None
             return result
         except Exception as exc:
+            kind = structured_failure_kind(exc, state or {})
+            self._last_call_failure = call_failure(exc, kind, response_state=state)
+            self._last_call_exception = exc
             if state is not None:
                 kind = structured_failure_kind(exc, state)
                 if kind is not None:
@@ -1751,11 +1781,6 @@ the task does not specify:
   scroll, switch view, open the parent record, or skip the subtask.
 - If a subtask remains stuck after 3 alternative attempts, mark it skipped in
   todo.md and proceed to the next subtask. Do NOT loop indefinitely.
-- If the browser reports that an index/target is stale, absent, hidden, or not
-  interactable, do NOT repeat that index. The next turn contains a fresh
-  browser observation: inspect that current state and select a visible control
-  from it. Never invent CSS text pseudo-selectors such as :contains(...) or
-  :has-text(...); use a valid current DOM index or native CSS only.
 - In a code-server integrated terminal, if characters appear doubled (e.g. "ls" → "llss"), stop typing there and edit/run via the file editor instead.
 
 ### Frappe HRMS — Shadow DOM Workaround
@@ -2782,6 +2807,7 @@ async def run_task(
     llm = None
     agent_directory: Path | None = None
     stop_reason: str | None = None
+    run_error: Exception | None = None
     dom_refresh = _dom_refresh_enabled()
     capture_sft = _sft_capture_enabled()
     sft_secrets = tuple(
@@ -2838,7 +2864,8 @@ async def run_task(
             chrome_proc, chrome_user_data = _start_chrome(executable_path, port, initial_url=initial_url)
         from saas_bench.eval_token_settings import configure_actor_environment
 
-        configure_actor_environment()
+        if os.environ.get("SAAS_WRAPPER_ACTOR_PROFILE") != "teammate":
+            configure_actor_environment()
         llm = _build_llm(model_name)
         # KimiBrowserTaskRunner passes the literal fresh-stack login values
         # only to the SFT sanitizer. By default they are redacted; the
@@ -2889,7 +2916,8 @@ async def run_task(
         )
         from saas_bench.browser_compaction import install as install_eval_compaction
 
-        install_eval_compaction(agent, llm, result_dir)
+        if os.environ.get("SAAS_WRAPPER_ACTOR_PROFILE") != "teammate":
+            install_eval_compaction(agent, llm, result_dir)
         agent_directory_raw = getattr(agent, "agent_directory", None)
         agent_directory = Path(agent_directory_raw) if agent_directory_raw else None
 
@@ -2904,7 +2932,8 @@ async def run_task(
                 agent, Path(result_dir), task["exploration_context"], sft_secrets
             )
             checkpoint_every = screenshot_checkpoint_every = 1
-        no_progress_limit = max(0, int(os.environ.get("SAAS_MAX_REPEATED_STATE_ACTIONS", "4") or 0))
+        no_progress_limit = max(0, int(os.environ.get("SAAS_MAX_REPEATED_STATE_ACTIONS", "0") or 0))
+        action_count = 0
         no_progress_skip_empty_action = os.environ.get("SAAS_NO_PROGRESS_SKIP_EMPTY_ACTION", "0").lower() in {
             "1",
             "true",
@@ -3061,7 +3090,14 @@ async def run_task(
             agent._execute_actions = _execute_actions_with_dom_refresh
 
         async def _on_step_end(active_agent) -> None:
-            nonlocal repeated_fingerprint, repeated_count, stop_reason, last_action_observation
+            nonlocal repeated_fingerprint, repeated_count, stop_reason, last_action_observation, action_count
+            steps = getattr(active_agent.history, "history", []) or []
+            if steps:
+                output = getattr(steps[-1], "model_output", None)
+                action_count += len(getattr(output, "action", None) or [])
+                if max_steps > 0 and action_count >= max_steps:
+                    stop_reason = "action_budget"
+                    active_agent.stop()
             history_now = active_agent.history
             n_steps = len(getattr(history_now, "history", []) or [])
             if exploration_ledger is not None and n_steps:
@@ -3230,6 +3266,7 @@ async def run_task(
             result["screenshots_dir"] = shot_dir_name
 
     except Exception as e:
+        run_error = e
         partial_history = getattr(agent, "history", None) if agent is not None else None
         if partial_history and getattr(partial_history, "history", None):
             result = _checkpoint_history(
@@ -3272,6 +3309,35 @@ async def run_task(
                 result["stop_reason"] = stop_reason
 
     finally:
+        failure = getattr(llm, "_last_call_failure", None) if llm else None
+        caught = run_error
+        seen_errors = set()
+        same_call_error = False
+        while caught is not None and id(caught) not in seen_errors:
+            seen_errors.add(id(caught))
+            if caught is getattr(llm, "_last_call_exception", None):
+                same_call_error = True
+                break
+            caught = caught.__cause__ or caught.__context__
+        if failure and (run_error is None or same_call_error):
+            result.update(
+                status="incomplete" if failure["origin"] == "model" else "error",
+                failure_origin=failure["origin"],
+                termination=failure["termination"],
+            )
+        elif failure:
+            result.update(status="error", failure_origin="evaluation", termination="runtime_error")
+        elif stop_reason in {"action_budget", "no_progress_repeated_state_action"} and (
+            run_error is None or isinstance(run_error, TrajectoryNoProgressError)
+        ):
+            result.update(
+                status="incomplete",
+                failure_origin="model",
+                termination="action_budget" if stop_reason == "action_budget" else "repeated_action",
+            )
+        elif result.get("status") == "completed" and max_steps > 0 and len(result.get("trajectory", [])) >= max_steps:
+            result.update(status="incomplete", failure_origin="model", termination="step_budget")
+        result["action_count"] = locals().get("action_count", 0)
         await _kill(chrome_proc, browser)
         if chrome_user_data:
             shutil.rmtree(chrome_user_data, ignore_errors=True)

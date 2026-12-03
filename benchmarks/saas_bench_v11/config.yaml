@@ -2,9 +2,9 @@
 config_paths:
 - responses_api_models/vllm_model/configs/vllm_model.yaml
 saas_v11_purpose: evaluation
-saas_v11_token_profile: legacy
+saas_v11_token_profile: teammate
 saas_v11_context_tokens: 65536
-saas_v11_output_tokens: 16384
+saas_v11_output_tokens: 4096
 saas_v11_bundle_root: ${oc.env:SAAS_BENCH_V11_RUNTIME}
 saas_v11_run_root: ${oc.env:SAAS_BENCH_RUN_ROOT}
 policy_base_url: ${oc.env:SAAS_BENCH_POLICY_BASE_URL}

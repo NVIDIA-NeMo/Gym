@@ -112,6 +112,9 @@ def execute(config: dict) -> dict:
             native_trajectory=events,
             browser_use_trajectory=actor.get("trajectory", []),
             error=actor.get("error"),
+            actor_status=actor.get("status"),
+            termination=actor.get("termination"),
+            failure_origin=actor.get("failure_origin"),
             execution_health={
                 "termination": "final_response" if valid else "native_error",
                 "execution_healthy": valid,

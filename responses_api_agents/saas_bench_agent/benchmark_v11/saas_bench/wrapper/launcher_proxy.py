@@ -33,9 +33,18 @@ def bind_delegation(body: dict) -> tuple[dict, str]:
 class LauncherProxy:
     """Loopback forwarding shim; forwards genuine model responses unchanged."""
 
-    def __init__(self, endpoint: str, receipt: Path):
+    def __init__(
+        self,
+        endpoint: str,
+        receipt: Path,
+        *,
+        request_headers: dict[str, str] | None = None,
+        request_timeout_s: float = 600,
+    ):
         self.endpoint = endpoint.rstrip("/")
         self.receipt = receipt
+        self.request_headers = dict(request_headers or {})
+        self.request_timeout_s = request_timeout_s
         self._lock = threading.Lock()
         owner = self
 
@@ -67,6 +76,7 @@ class LauncherProxy:
                     for k, v in self.headers.items()
                     if k.lower() not in {"host", "connection", "content-length", "transfer-encoding"}
                 }
+                headers.update(owner.request_headers)
                 response_started = False
                 try:
                     with requests.post(
@@ -74,7 +84,7 @@ class LauncherProxy:
                         json=rewritten,
                         headers=headers,
                         stream=True,
-                        timeout=(10, 600),
+                        timeout=(10, owner.request_timeout_s),
                     ) as upstream:
                         self.send_response(upstream.status_code)
                         for key, value in upstream.headers.items():

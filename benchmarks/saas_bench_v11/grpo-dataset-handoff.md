@@ -1,5 +1,15 @@
 # GRPO pilot38 dataset and preparation handoff
 
+Wrapper harness v2 update: use Browser-Use 0.13.8 and fresh prepared bundles/rows
+with identity `opencode-browser-use-mcp-2.0.0`. Verified pilot38 releases bearing
+1.0.1 can be migrated by `prepare_pilot` into a new destination; source task and
+rubric bytes remain unchanged and the migration is recorded. The existing legacy
+and experimental GRPO budgets remain explicit; first-response capture, framework
+sampling and no history rewriting remain mandatory. Model-caused incomplete
+rollouts can reach judging; judge/capture failures remain masked. See the
+[wrapper v2 contract](README.md#wrapper-harness-v2) before using historical recipes.
+
+
 This is the small training dataset used by the earlier SaaS GRPO smoke runs,
 exported for another cluster. Use it with the **OpenCode + browser-use MCP agent**
 in [Gym PR6940](https://github.com/NVIDIA-NeMo/Gym/pull/6940) and the

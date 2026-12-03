@@ -57,10 +57,11 @@ def verify_release(release: Path) -> tuple[list[dict], dict]:
                 "benchmark_version": "v1.1",
                 "purpose": "grpo",
                 "harness": "opencode_browser_use_mcp",
-                "harness_version": "opencode-browser-use-mcp-1.0.1",
             }.items()
         ):
             raise ValueError("Pilot row targets another environment or agent")
+        if meta.get("harness_version") not in {"opencode-browser-use-mcp-1.0.1", "opencode-browser-use-mcp-2.0.0"}:
+            raise ValueError("Unsupported frozen pilot harness version")
         folder = release / "pilot_tasks" / task_id
         description = within(release, str((folder / "description.md").relative_to(release))).read_text()
         task_meta = json.loads(within(release, str((folder / "meta.json").relative_to(release))).read_text())
@@ -97,12 +98,23 @@ def prepare(
     rows, rubrics = verify_release(release)
     if prepared_rows is not None:
         supplied = [json.loads(line) for line in prepared_rows.read_text().splitlines() if line.strip()]
-        key = lambda row: (row["verifier_metadata"], row["responses_create_params"])
+
+        def key(row):
+            metadata = dict(row["verifier_metadata"])
+            if metadata.pop("harness_version", None) not in {
+                "opencode-browser-use-mcp-1.0.1",
+                "opencode-browser-use-mcp-2.0.0",
+            }:
+                raise ValueError("Unsupported prepared pilot harness version")
+            return metadata, row["responses_create_params"]
+
         expected = {row["verifier_metadata"]["task_id"]: key(row) for row in rows}
         if len(supplied) != 38 or {row["verifier_metadata"]["task_id"]: key(row) for row in supplied} != expected:
             raise ValueError("Runtime-prepared rows differ from the frozen pilot")
         rows = supplied
+    source_versions = sorted({row["verifier_metadata"]["harness_version"] for row in rows})
     for row in rows:
+        row["verifier_metadata"]["harness_version"] = "opencode-browser-use-mcp-2.0.0"
         row.update(task_source=agent_name, agent_ref={"type": "responses_api_agents", "name": agent_name})
     local_rubrics = {
         task_id: {**entry, "path": str(within(release, entry["path"]))} for task_id, entry in rubrics.items()
@@ -131,6 +143,8 @@ def prepare(
                 "rubric_count": 38,
                 "release_manifest_sha256": checksum(release / "manifest.json"),
                 "rubric_bytes_unchanged": True,
+                "source_harness_versions": source_versions,
+                "harness_version": "opencode-browser-use-mcp-2.0.0",
                 "agent_name": agent_name,
                 "model_started": False,
             },

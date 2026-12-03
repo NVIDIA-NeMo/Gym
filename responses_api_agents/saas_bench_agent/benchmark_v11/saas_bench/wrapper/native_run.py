@@ -32,6 +32,7 @@ from saas_bench.slot import SlotManager
 from saas_bench.verify_runner import run_verify
 from saas_bench.wrapper.native_loader import build_prompt, load_tasks
 from saas_bench.wrapper.native_reporting import generate_outputs
+from saas_bench.wrapper.outcomes import gradeable_actor
 
 
 async def run_task(*args, **kwargs):
@@ -218,7 +219,7 @@ def _run_one(
             )
         )
 
-        if wrapper and agent_result.get("status") != "completed":
+        if wrapper and not gradeable_actor(agent_result):
             verify_result = {
                 "task_id": task["task_id"],
                 "status": "ERROR",

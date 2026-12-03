@@ -18,6 +18,7 @@ from pathlib import Path
 
 from saas_bench.wrapper import HARNESS_VERSION
 from saas_bench.wrapper.core import write_json
+from saas_bench.wrapper.outcomes import gradeable_actor
 
 
 def execute(config: dict) -> dict:
@@ -146,7 +147,7 @@ def execute(config: dict) -> dict:
                     agent_output=native.get("agent_output", ""),
                     error=native.get("error"),
                 )
-                if native.get("status") != "completed":
+                if not gradeable_actor(native):
                     raise RuntimeError("Wrapper delegation/native actor failed; inspect retained artifacts")
                 witnesses = events_path.parent / "inner_served_responses.jsonl"
                 result["inner_model_witnesses"] = [json.loads(line) for line in witnesses.read_text().splitlines()]
@@ -154,6 +155,9 @@ def execute(config: dict) -> dict:
                     status="completed",
                     failure_kind=None,
                     training_judge_pending=True,
+                    actor_status=native.get("status"),
+                    termination=native.get("termination"),
+                    failure_origin=native.get("failure_origin"),
                     verify={"status": "UNJUDGED"},
                     reward=0.0,
                     mask_sample=True,

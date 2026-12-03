@@ -47,7 +47,7 @@ def body():
                 "task_id": "fixture",
                 "category_id": "Fixture",
                 "source_sha256": "source",
-                "harness_version": "opencode-browser-use-mcp-1.0.1",
+                "harness_version": "opencode-browser-use-mcp-2.0.0",
                 "benchmark_version": "v1.1",
                 "purpose": "grpo",
             },
@@ -151,3 +151,32 @@ async def test_cross_version_or_mode_rows_rejected_before_actor(agent, field, va
     request.verifier_metadata[field] = value
     with pytest.raises(ValueError, match=field):
         await agent._execute(request)
+
+
+@pytest.mark.parametrize("reward", [0.0, 0.25, 1.0])
+def test_http_aggregation_preserves_model_stop_rewards_with_partial_health(agent, reward):
+    from fastapi.testclient import TestClient
+
+    row = {
+        "reward": reward,
+        "mask_sample": False,
+        "verify_status": "JUDGED",
+        "category_id": "Fixture",
+        "execution_health": {"termination": "final_response", "execution_healthy": True},
+    }
+    missing = {
+        "reward": 0.0,
+        "mask_sample": True,
+        "verify_status": "ERROR",
+        "category_id": "Fixture",
+        "execution_health": {"termination": "native_error", "execution_healthy": False},
+    }
+    client = TestClient(agent.setup_webserver())
+    response = client.post("/aggregate_metrics", json={"verify_responses": [row, missing]})
+    assert response.status_code == 200, response.text
+    metrics = response.json()["agent_metrics"]
+    assert metrics["saas_bench/mean_score"] == reward
+    assert metrics["saas_bench/pass_rate"] == float(reward == 1.0)
+    assert metrics["saas_bench/num_scored"] == 1 and metrics["saas_bench/num_masked"] == 1
+    assert metrics["saas_bench/tool_calls_unobserved_total"] == 2
+    assert "saas_bench/tool_calls" not in metrics and "saas_bench/tool_errors" not in metrics

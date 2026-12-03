@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 
 from saas_bench.wrapper import HARNESS_VERSION
+from saas_bench.wrapper.outcomes import gradeable_actor
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -24,7 +25,7 @@ def write_json(path: Path, value: dict) -> None:
 def scoreable(actor: dict, verify: dict) -> bool:
     score = verify.get("score")
     valid = (
-        actor.get("status") == "completed"
+        gradeable_actor(actor)
         and actor.get("harness_version") == HARNESS_VERSION
         and not actor.get("mask_sample", True)
         and verify.get("status") in {"PASS", "FAIL"}
@@ -105,6 +106,8 @@ def actor_environment(workspace: Path, root: Path) -> dict[str, str]:
     env = agent_environment(workspace, root, int(os.environ.get("SAAS_WRAPPER_OUTER_OUTPUT_TOKENS", "1024")))
     # Match the native actor's settings. Never forward judge credentials or
     # generic cloud/service credentials to either actor process.
+    if os.environ.get("SAAS_EVAL_TOKEN_SETTINGS"):
+        env["SAAS_EVAL_TOKEN_SETTINGS"] = os.environ["SAAS_EVAL_TOKEN_SETTINGS"]
     for key, value in os.environ.items():
         if key.startswith(("SAAS_", "TIMEOUT_", "BROWSER_USE_", "ANONYMIZED_")):
             if not re.search(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)(?:_|$)", key.upper()):

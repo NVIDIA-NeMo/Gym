@@ -4,6 +4,9 @@
 config_paths:
 - benchmarks/saas_bench_v11/config.yaml
 saas_v11_purpose: grpo
+saas_v11_token_profile: legacy
+saas_v11_context_tokens: 65536
+saas_v11_output_tokens: 16384
 saas_training_capture_root: ${oc.env:SAAS_GRPO_CAPTURE_ROOT}
 saas_bench_agent:
   responses_api_agents:

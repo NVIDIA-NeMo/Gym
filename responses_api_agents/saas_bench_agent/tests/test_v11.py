@@ -29,7 +29,9 @@ def configuration(tmp_path, **values):
 
 
 @pytest.mark.parametrize("purpose", ["evaluation", "grpo"])
-@pytest.mark.parametrize("profile,context,output", [("legacy", 65536, 16384), ("experimental", 131072, 32768)])
+@pytest.mark.parametrize(
+    "profile,context,output", [("teammate", 65536, 4096), ("legacy", 65536, 16384), ("experimental", 131072, 32768)]
+)
 def test_four_profiles_choose_actor_budgets_and_worker_contract(tmp_path, purpose, profile, context, output):
     options = {"purpose": purpose, "token_profile": profile}
     if purpose == "grpo":
@@ -42,7 +44,7 @@ def test_four_profiles_choose_actor_budgets_and_worker_contract(tmp_path, purpos
     config = configuration(tmp_path, **options)
     assert (config.context_tokens, config.output_tokens) == (context, output)
     agent = SaasV11Agent(config=config, server_client=MagicMock(spec=ServerClient))
-    assert agent._harness_version() == "opencode-browser-use-mcp-1.0.1"
+    assert agent._harness_version() == "opencode-browser-use-mcp-2.0.0"
     assert agent._worker_module() == "responses_api_agents.saas_bench_agent.v11_worker"
     visible = agent._worker_config(config.model_dump())
     assert not set(visible) & {

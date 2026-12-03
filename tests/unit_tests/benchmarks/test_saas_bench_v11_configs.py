@@ -12,7 +12,8 @@ from responses_api_agents.saas_bench_agent.v11_app import SaasV11Config
 @pytest.mark.parametrize(
     "path,purpose,profile,budgets",
     [
-        ("benchmarks/saas_bench_v11/config.yaml", "evaluation", "legacy", (65536, 16384)),
+        ("benchmarks/saas_bench_v11/config.yaml", "evaluation", "teammate", (65536, 4096)),
+        ("benchmarks/saas_bench_v11/legacy.yaml", "evaluation", "legacy", (65536, 16384)),
         ("benchmarks/saas_bench_v11/experimental.yaml", "evaluation", "experimental", (131072, 32768)),
         ("responses_api_agents/saas_bench_agent/configs/saas_v11_grpo.yaml", "grpo", "legacy", (65536, 16384)),
         (

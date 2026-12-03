@@ -1,7 +1,7 @@
 # Source: https://gitlab-master.nvidia.com/pritamb/saas-bench/blob/9b8b72b0c8950a9eb5ca50a7d75f26e072c56130/saas_bench/wrapper/inner.py; license Apache-2.0.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run the unchanged native Browser-Use actor, with its own conversation."""
+"""Run the versioned Browser-Use actor in an isolated child conversation."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ async def execute(episode: Path) -> None:
         from saas_bench.wrapper.training_runtime import install
 
         install(config["training_runtime"], episode.parent)
+    if importlib.metadata.version("browser-use") != "0.13.8":
+        raise ValueError("Wrapper harness v2 requires browser-use==0.13.8")
     # Import only in the child, after native actor environment is established.
     import saas_bench.wrapper.native_agent as actor
     from saas_bench.wrapper.native_agent import run_task
