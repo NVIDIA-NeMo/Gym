@@ -324,6 +324,49 @@ class TestBuildAgentToResourcesServerMapping:
         result = _build_agent_to_resources_server_mapping(config)
         assert result["any_agent_name"] == "verifier_block"
 
+    @staticmethod
+    def _self_judging_config() -> dict:
+        """SWE-Together's shape: its agents name no resources server, and its environment server judges itself."""
+        return {
+            "candidate": {"responses_api_agents": {"opencode_agent": {"resources_server": None}}},
+            "judge": {"responses_api_agents": {"claude_code_agent": {"resources_server": None}}},
+            "swe_together": {
+                "environment_servers": {
+                    "swe_together": {
+                        "agent_server": {"type": "responses_api_agents", "name": "candidate"},
+                        "judge_agent": {"type": "responses_api_agents", "name": "judge"},
+                    }
+                }
+            },
+        }
+
+    def test_an_environment_server_without_a_resources_server_verifies_its_own_rows(self) -> None:
+        config = self._self_judging_config()
+        mapping = _build_agent_to_resources_server_mapping(config)
+        row = {"_ng_environment_server": "swe_together", AGENT_REF_KEY_NAME: {"name": "candidate"}}
+        assert _rs_for_row(row, mapping, config) == "swe_together"
+
+    def test_a_relay_stamped_row_still_goes_to_its_agents_resources_server(self) -> None:
+        """legacy_agent binds no resources server either, but its agent names one."""
+        config = {
+            "agent": {"responses_api_agents": {"simple_agent": {"resources_server": {"name": "math"}}}},
+            "math": {"resources_servers": {"math_with_judge": {}}},
+            "relay": {"environment_servers": {"legacy_agent": {"agent_server": {"name": "agent"}}}},
+        }
+        mapping = _build_agent_to_resources_server_mapping(config)
+        row = {"_ng_environment_server": "relay", AGENT_REF_KEY_NAME: {"name": "agent"}}
+        assert _rs_for_row(row, mapping, config) == "math"
+
+    def test_a_row_without_a_verifier_still_names_its_agent(self) -> None:
+        config = self._self_judging_config()
+        mapping = _build_agent_to_resources_server_mapping(config)
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            _rs_for_row({AGENT_REF_KEY_NAME: {"name": "candidate"}}, mapping, config)
+
+    def test_a_config_without_any_verifier_still_raises(self) -> None:
+        with pytest.raises(ConfigError, match="no resources server found"):
+            _build_agent_to_resources_server_mapping({"candidate": {"responses_api_agents": {"impl": {}}}})
+
 
 class TestAtifPreflight:
     @staticmethod
@@ -962,6 +1005,13 @@ class TestBuildVerifyPayload:
         }
 
         assert _rs_for_row({"_ng_environment_server": "environment"}, {}, config) == "swe"
+
+    def test_the_episode_artifact_directory_goes_to_verify(self) -> None:
+        """An environment server that judges a saved episode again reads what the episode kept there."""
+        pair = InputRolloutPair(
+            input={"task": "q1"}, rollout={"response": {"output": "hello"}, "artifact_directory": "/run/episode-a1"}
+        )
+        assert _build_verify_payload(pair)["artifact_directory"] == "/run/episode-a1"
 
     def test_rollout_without_a_response_names_its_result_type(self) -> None:
         pair = InputRolloutPair(

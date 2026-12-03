@@ -9,12 +9,13 @@ import math
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from time import monotonic, time
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 from pydantic import Field, PrivateAttr
 
 from environment_servers.swe_together.artifacts import RepositorySnapshots
@@ -22,7 +23,7 @@ from environment_servers.swe_together.context import INCREMENTAL_NOTICE, project
 from environment_servers.swe_together.egress import DependencyAccess, install_trust_bundle
 from environment_servers.swe_together.evaluation import PASS_THRESHOLD, interaction_metrics, run_judge
 from environment_servers.swe_together.guidance import session_analysis
-from environment_servers.swe_together.judge_evidence import collect_judge_evidence
+from environment_servers.swe_together.judge_evidence import collect_judge_evidence, judge_model_calls
 from environment_servers.swe_together.metrics import aggregate
 from environment_servers.swe_together.model_client import AuxiliaryModel, error_evidence
 from environment_servers.swe_together.repo_config import discover_repo_config_files
@@ -36,7 +37,14 @@ from environment_servers.swe_together.schemas import (
     episode_response,
 )
 from environment_servers.swe_together.simulator import UserAgent
-from environment_servers.swe_together.submission import replicate_submission
+from environment_servers.swe_together.submission import (
+    KEPT_ARCHIVE,
+    TRANSFER_TIMEOUT_S,
+    file_sha256,
+    kept_submission,
+    replicate_submission,
+    restore_submission,
+)
 from environment_servers.swe_together.task import SOURCE_REVISION, TaskData, load_task
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
@@ -58,6 +66,7 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import (
     JUDGE_FAILED,
+    EpisodeId,
     FailureBoundary,
     FailureReportRow,
     NeMoGymResponse,
@@ -81,10 +90,23 @@ from nemo_gym.server_runtime import (
     CleanupContext,
     handled_episode_failure,
 )
+from nemo_gym.trajectory import TrajectoryRecord, VerifierInvocation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, monotonic_timeout
 
 
 LOGGER = logging.getLogger(__name__)
+# What a judge run records on its row. A re-judge writes all of them, so a settled row shows no failed judge's.
+JUDGE_EVIDENCE_KEYS = (
+    "judge_capture_episode",
+    "judge_outcome",
+    "judge_transport_error",
+    "judge_close",
+    "judge_close_error",
+    "judge_verdict_probe",
+    "judge_evidence_provenance",
+    "judge_evidence_error",
+    "judge_failure_cause",
+)
 
 
 class SWETConfig(BaseEnvironmentServerConfig):
@@ -539,14 +561,7 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
             state.task_metadata = load_task(state.task_dir, state.task)
         metadata = state.task_metadata
         state.directory.mkdir(parents=True, exist_ok=True)
-        if self._runtime is None:
-            provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
-            self._runtime = RuntimeProvisioner(
-                provider_config=provider,
-                manifest_path=Path(self.config.runtime_manifest_path),
-                helper_image=self.config.runtime_helper_image,
-            )
-        state.runtime = self._runtime
+        state.runtime = self._runtime_provisioner()
         await state.runtime.prepare(state.session_id)
         sandbox = await self._new_sandbox(state)
         await state.dependency_access.register(
@@ -784,62 +799,11 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
                         storage=state.runtime,
                         session_id=state.session_id,
                     )
-                    verdict = await run_judge(
-                        client=self.server_client,
-                        agent=self.config.judge_agent,
-                        sandbox=sandbox,
-                        provider=self.config.sandbox_provider,
-                        task_dir=state.task_dir,
-                        patch=patch,
-                        workdir=state.task.workdir,
-                        episode=state.request.episode_id,
-                        task_id=state.request.task.task_id,
-                        timeout=state.task_metadata["judge_timeout"],
-                        cookies={},
-                        artifact_dir=state.directory,
-                        deadline=deadline,
-                        cleanup_timeout=self.config.cleanup_timeout_seconds,
-                        evidence=result,
-                    )
-                    result.update(
-                        verdict=verdict,
-                        judge_score=verdict["judge_score"],
-                        reward=float(verdict["judge_score"] >= PASS_THRESHOLD),
-                        evaluation_completed=True,
-                    )
+                    await self._judge(state, sandbox, patch, result, deadline)
         except Exception as error:
-            LOGGER.exception("SWE-Together judge measurement failed")
-            reason = f"{type(error).__name__}: {error}"
-            # Judge-only recovery admits a saved judge failure by its event's ID, so the row needs a typed event.
-            failure = error
-            if not (isinstance(error, NgFailureEvent) and error.failure_kind == JUDGE_FAILED):
-                failure = NgFailureEvent(
-                    boundary=FailureBoundary.ENVIRONMENT,
-                    failure_kind=JUDGE_FAILED,
-                    failure_reason=reason[:2000],
-                    operation="judge.verify",
-                    stage="verification",
-                )
-                failure.__cause__ = error
-            result.update(
-                mask_sample=True,
-                evaluation_completed=False,
-                failure_kind=JUDGE_FAILED,
-                failure_reason=reason,
-                # Only this server's own grading deadline is a grading_timeout; a provider TimeoutError is not.
-                judge_failure_cause=getattr(
-                    error,
-                    "cause",
-                    "grading_timeout"
-                    if grading.expired()
-                    else "judge_transport_error"
-                    if result.get("judge_transport_error")
-                    else "judge_error",
-                ),
-                _ng_failure_class=JUDGE_FAILED,
-                _ng_failure_judge_error=str(error),
-                **FailureReportRow.fields(report_for_current_request(failure)),
-            )
+            self._judge_failed(error, result, grading)
+            if "submission" in result:
+                await self._keep_submission(state, result)
         auxiliary = AuxiliaryModel(self.server_client, self.config.interaction_model.name, cookies={}, temperature=0)
         try:
             async with asyncio.timeout(max(0, deadline - monotonic())):
@@ -865,6 +829,174 @@ class SWETEnvironmentServer(BaseEnvironmentServer[SWETRequest, SWETResponse]):
         )
         (state.directory / "verification.json").write_text(SWETResult.model_validate(result).model_dump_json(indent=2))
         return result
+
+    async def _judge(self, state: Episode, sandbox: AsyncSandbox, patch: str, result: dict, deadline: float) -> None:
+        verdict = await run_judge(
+            client=self.server_client,
+            agent=self.config.judge_agent,
+            sandbox=sandbox,
+            provider=self.config.sandbox_provider,
+            task_dir=state.task_dir,
+            patch=patch,
+            workdir=state.task.workdir,
+            episode=state.request.episode_id,
+            task_id=state.request.task.task_id,
+            timeout=state.task_metadata["judge_timeout"],
+            cookies={},
+            artifact_dir=state.directory,
+            deadline=deadline,
+            cleanup_timeout=self.config.cleanup_timeout_seconds,
+            evidence=result,
+        )
+        result.update(
+            verdict=verdict,
+            judge_score=verdict["judge_score"],
+            reward=float(verdict["judge_score"] >= PASS_THRESHOLD),
+            evaluation_completed=True,
+        )
+
+    @staticmethod
+    def _judge_failed(error: Exception, result: dict, grading: asyncio.Timeout) -> None:
+        LOGGER.exception("SWE-Together judge measurement failed")
+        reason = f"{type(error).__name__}: {error}"
+        # Judge-only recovery admits a saved judge failure by its event's ID, so the row needs a typed event.
+        failure = error
+        if not (isinstance(error, NgFailureEvent) and error.failure_kind == JUDGE_FAILED):
+            failure = NgFailureEvent(
+                boundary=FailureBoundary.ENVIRONMENT,
+                failure_kind=JUDGE_FAILED,
+                failure_reason=reason[:2000],
+                operation="judge.verify",
+                stage="verification",
+            )
+            failure.__cause__ = error
+        result.update(
+            mask_sample=True,
+            evaluation_completed=False,
+            failure_kind=JUDGE_FAILED,
+            failure_reason=reason,
+            # Only this server's own grading deadline is a grading_timeout; a provider TimeoutError is not.
+            judge_failure_cause=getattr(
+                error,
+                "cause",
+                "grading_timeout"
+                if grading.expired()
+                else "judge_transport_error"
+                if result.get("judge_transport_error")
+                else "judge_error",
+            ),
+            _ng_failure_class=JUDGE_FAILED,
+            _ng_failure_judge_error=str(error),
+            **FailureReportRow.fields(report_for_current_request(failure)),
+        )
+
+    async def _keep_submission(self, state: Episode, result: dict) -> None:
+        """Keep the sealed archive with the run, so judge-only recovery can judge this answer again (``verify``)."""
+        target = state.directory / "submission" / KEPT_ARCHIVE
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            async with asyncio.timeout(TRANSFER_TIMEOUT_S):
+                await state.runtime.keep_submission(state.session_id, target)
+            if await asyncio.to_thread(file_sha256, target) != result["submission"]["archive_sha256"]:
+                target.unlink()
+                raise ValueError("Kept submission archive checksum differs")
+        except Exception as error:
+            LOGGER.exception("SWE-Together could not keep the submission for a re-judge")
+            result["submission_keep_error"] = f"{type(error).__name__}: {error}"[:2000]
+
+    async def verify(self, body: dict[str, Any] = Body()) -> dict[str, Any]:
+        """Judge a saved judge failure again, from the submission archive its episode kept (``gym eval reverify``).
+
+        The judge runs as in the episode, on a fresh judge sandbox of the pinned image restored from the kept archive.
+        Its files go to a ``rejudge-<id>`` folder beside the first judge's. Interaction metrics are not measured
+        again: the saved row keeps them. An episode that kept no archive fails again as a judge failure.
+        """
+        task = TaskData.model_validate({key: body[key] for key in TaskData.model_fields if key in body})
+        episode = Path(body["artifact_directory"])
+        if json.loads((episode / "provenance.json").read_text())["task"] != task.model_dump(mode="json"):
+            raise ValueError(f"{episode} holds another task's episode, not {task.task_id}")
+        request = SWETRequest(
+            episode_id=EpisodeId.from_capture_key(episode.name),
+            task={
+                "task_id": {"taskset": self.config.name, "task_id": task.task_id},
+                "task_input": {"task_data": task},
+            },
+        )
+        state = Episode(request, task, Path(self.config.asset_root) / task.task_id, episode / f"rejudge-{uuid4().hex}")
+        state.directory.mkdir()
+        state.task_metadata = load_task(state.task_dir, task)
+        # The failed judge's evidence stays on the settled row's predecessor, never beside the new verdict.
+        result = dict.fromkeys(JUDGE_EVIDENCE_KEYS) | {
+            "response": body["response"],
+            "reward": 0.0,
+            "judge_score": None,
+            "rejudge_artifact_directory": str(state.directory),
+        }
+        invocation = VerifierInvocation(invocation_id=f"verify-{uuid4().hex}")
+        deadline = monotonic() + self.config.grading_timeout_seconds
+        grading = asyncio.timeout(self.config.grading_timeout_seconds)
+        leased = False
+        try:
+            with verifier_invocation_context(invocation.invocation_id):
+                async with grading:
+                    manifest = await kept_submission(episode / "submission")
+                    state.runtime = self._runtime_provisioner()
+                    await state.runtime.prepare(state.session_id)
+                    archive = episode / "submission" / KEPT_ARCHIVE
+                    await state.runtime.restore_submission(state.session_id, archive, manifest)
+                    sandbox = await self._new_sandbox(state, judge=True)
+                    policy = json.loads((episode / "dependency-policy.json").read_text())
+                    await state.dependency_access.lease(state.dependency_token, policy)
+                    leased = True
+                    result["submission"] = await restore_submission(
+                        sandbox, manifest=manifest, artifact_dir=state.directory / "submission"
+                    )
+                    patch = (episode / "patches" / "final.patch").read_text().removesuffix("\n")
+                    await self._judge(state, sandbox, patch, result, deadline)
+            result.update(mask_sample=False, failure_kind=None, failure_reason=None)
+            invocation.status = "completed"
+        except Exception as error:
+            self._judge_failed(error, result, grading)
+            invocation.status, invocation.failure_kind = "failed", JUDGE_FAILED
+        finally:
+            await self._release_rejudge(state, leased=leased)
+            result["rejudge_cleanup_receipts"] = state.cleanup_receipts
+        if result.get("judge_capture_episode"):
+            await collect_judge_evidence(
+                TrajectoryRecord(task_id=task.task_id, rollout_id=episode.name),
+                result,
+                self.server_client.global_config_dict,
+                state.directory,
+            )
+        invocation.model_calls = judge_model_calls(result.get("judge_close"))
+        result["ng_verifier_invocations"] = [invocation.model_dump(mode="json")]
+        (state.directory / "verification.json").write_text(json.dumps(result, indent=2, default=str))
+        return result
+
+    async def _release_rejudge(self, state: Episode, *, leased: bool) -> None:
+        # The sandbox uses the bundle and the lease, so it stops first.
+        releases = [("judge sandbox", partial(self._stop_owned_sandbox, state, "judge"))]
+        if state.runtime is not None:
+            releases.append(("runtime bundle", partial(state.runtime.release, state.session_id)))
+        if leased:
+            releases.append(("dependency access", partial(state.dependency_access.revoke, state.dependency_token)))
+        for name, release in releases:
+            try:
+                await release()
+            except Exception as error:
+                # Each owner's expiry bounds a leak; the verdict stands.
+                LOGGER.exception("SWE-Together re-judge cleanup failed: %s", name)
+                state.cleanup_receipts[name.replace(" ", "_") + "_error"] = f"{type(error).__name__}: {error}"[:2000]
+
+    def _runtime_provisioner(self) -> RuntimeProvisioner:
+        if self._runtime is None:
+            provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
+            self._runtime = RuntimeProvisioner(
+                provider_config=provider,
+                manifest_path=Path(self.config.runtime_manifest_path),
+                helper_image=self.config.runtime_helper_image,
+            )
+        return self._runtime
 
     async def shutdown(self) -> None:
         if self._runtime:
