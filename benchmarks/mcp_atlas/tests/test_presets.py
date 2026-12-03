@@ -54,7 +54,7 @@ def _resources(preset: str) -> str:
 def _compose(paths: list[str], monkeypatch: pytest.MonkeyPatch):
     for name in ("OPENSANDBOX_DOMAIN", "OPENSANDBOX_API_KEY"):
         monkeypatch.setenv(name, "unused")
-    monkeypatch.setenv("CODEX_REFERENCE_SANDBOX_IMAGE", IMAGES["codex"])
+    monkeypatch.setenv("CODEX_SANDBOX_IMAGE", IMAGES["codex"])
     monkeypatch.setenv("OPENCODE_REFERENCE_SANDBOX_IMAGE", IMAGES["opencode"])
     monkeypatch.setenv("PI_SANDBOX_IMAGE", IMAGES["pi"])
     monkeypatch.chdir(GYM)

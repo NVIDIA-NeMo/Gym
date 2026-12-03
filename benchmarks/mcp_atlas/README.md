@@ -12,18 +12,22 @@ own and takes the task's tools over MCP. For example, with OpenCode:
 
 ```bash
 gym eval prepare --benchmark mcp_atlas/opencode
-gym eval run \
-    --model-type vllm_model \
-    --benchmark mcp_atlas/opencode \
-    --agent-type opencode_agent \
-    --split benchmark \
-    --output results/mcp_atlas_opencode.jsonl \
-    --model-url <vllm_base_url> \
-    --model-api-key <vllm_api_key> \
-    --model <served_model_name> \
-    '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 0.95}' \
-    ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
+gym eval run --benchmark mcp_atlas/opencode --agent-type opencode_agent \
+  --config /absolute/path/mcp-atlas-network.yaml \
+  --model-type vllm_model --model-url http://POLICY_HOST:8000/v1 --model POLICY_MODEL \
+  --output results/mcp_atlas/opencode.jsonl \
+  ++mcp_atlas_sandbox_image=ghcr.io/scaleapi/mcp-atlas:1.2.7 \
+  ++mcp_atlas_judge_api_key='${oc.env:MCP_ATLAS_JUDGE_API_KEY}' \
+  '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 0.95}' \
+  ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
 ```
+
+`--config` names the deployment's network overlay, which Gym does not ship: the operator writes and reviews it for
+the OpenSandbox deployment, as "Prepare the runtime and accounts" in the
+[MCP-Atlas tutorial](../../fern/versions/latest/pages/evaluation-tutorials/mcp-atlas.mdx) describes. It declares
+`sandbox.opensandbox.networking.enforces_network_policy: true` and sets `mcp_atlas_sandbox_options.network_policy`
+(explicit `defaultAction: deny`) for the task sandbox; the harness's own sandbox gets the agent's `model_and_tools`
+policy. Set `MCP_ATLAS_JUDGE_API_KEY` through the runtime's secret configuration.
 
 | Preset | `--agent-type` | Tools reach the model as | Output per call / context | Stops at |
 | --- | --- | --- | --- | --- |
@@ -81,7 +85,18 @@ gym eval run \
   | `openclaw` | uploaded by the agent server (`sandbox_runtime_upload`) | `python:3.12` |
   | `hermes` | uploaded by the agent server | `python:3.12` |
   | `pi` | Pi 1.5.2 and Node under `/opt` | `PI_SANDBOX_IMAGE`, built from `responses_api_agents/pi_sandboxed_agent/offline_science_image` |
-  | `codex` | Codex 0.144.4 and Node under `/opt/codex-runtime` | `CODEX_REFERENCE_SANDBOX_IMAGE`, default `gym-codex-hle-reference:local`: the `codex` target of the HLE-Diamond reference image that [#7015](https://github.com/NVIDIA-NeMo/Gym/pull/7015) adds, not on `main` yet |
+  | `codex` | Codex 0.144.4 and Node under `/opt/codex-runtime` | `CODEX_SANDBOX_IMAGE`, built with `responses_api_agents/codex_agent/install_codex_runtime.sh` (below) |
+
+  The Codex image is any glibc or musl Linux image with `bash` and the runtime installed by `codex_agent`'s
+  installer, run from the Gym checkout:
+
+  ```dockerfile
+  FROM python:3.12
+  COPY responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/install_codex_runtime.sh
+  RUN bash /tmp/install_codex_runtime.sh /opt/codex-runtime 0.144.4 && rm /tmp/install_codex_runtime.sh
+  ```
+
+  Setup checks that `/opt/codex-runtime` reports `codex-cli 0.144.4` and refuses the seed otherwise.
 
 - **Development runs.** A run on a deployment that does not enforce egress policies is not isolated, and its scores
   are not reportable. For such a development run, the harness can download its runtime over the provider's network

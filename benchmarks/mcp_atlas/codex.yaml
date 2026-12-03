@@ -35,13 +35,13 @@ mcp_atlas_codex_agent:
       # Repeated from the profile: the config --agent-type loads after this one resets it for some harnesses.
       sandbox_provider: sandbox
       # The sandbox reaches only the model server and the resources server's /mcp, so the image carries Codex:
-      # Node and this Codex release under /opt/codex-runtime, as install_codex_runtime.sh lays them out. README.md
-      # says which image provides them. The task needs no files in the sandbox.
+      # Node and this Codex release under /opt/codex-runtime, installed by codex_agent's install_codex_runtime.sh
+      # (README.md shows the image). The task needs no files in the sandbox.
       network_access: model_and_tools
       codex_version: 0.144.4
       sandbox_runtime_dir: /opt/codex-runtime
       sandbox_config:
-        image: ${oc.env:CODEX_REFERENCE_SANDBOX_IMAGE,gym-codex-hle-reference:local}
+        image: ${oc.env:CODEX_SANDBOX_IMAGE}
       # At least the environment server's max_concurrent_episodes: an episode beyond it waits with its deadline running.
       concurrency: ${mcp_atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
       # Codex sends no output limit; it compacts at 196,608 tokens of a 262,144-token window.

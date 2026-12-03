@@ -27,7 +27,9 @@ mcp_atlas:
 # Pi names each tool `<resources server>_<tool>` and refuses a name over 64 characters. Under `mcp_atlas`, two catalog
 # tools exceed it (clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends, 58 characters), so Pi runs a copy of
 # config.yaml's resources server, with the same settings, named `atlas`. `_copy` leaves `mcp_atlas` in place for
-# other presets and benchmarks of the same run; overrides keyed on `mcp_atlas` before this file loads apply to both.
+# other presets and benchmarks of the same run. The copy is made after every config and command-line override is
+# merged, so an override keyed on `mcp_atlas` (including `++mcp_atlas...`) reaches `atlas` too; one keyed on
+# `atlas` changes only the copy.
 atlas:
   _copy: mcp_atlas
   resources_servers:
