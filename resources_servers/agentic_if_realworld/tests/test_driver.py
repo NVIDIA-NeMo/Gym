@@ -288,9 +288,14 @@ def test_adaptive_capture_selected_parameters_and_resume(
         },
     }
     result_mode = 0o600
+    resource = settings["agentic_if_realworld_resources"]["resources_servers"]["agentic_if_realworld"]
+    # A value the driver does not know is refused before any work, not read as private.
+    resource["output_permissions"] = "group"
+    with pytest.raises(ValueError, match="output_permissions"):
+        asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+    del resource["output_permissions"]
     if shared:
         # The process umask decides who reads the result files; this is what umask 027 leaves.
-        resource = settings["agentic_if_realworld_resources"]["resources_servers"]["agentic_if_realworld"]
         resource["output_permissions"] = "umask"
         monkeypatch.setattr(rollout_driver, "umask_read_mode", lambda: 0o640)
         result_mode = 0o640

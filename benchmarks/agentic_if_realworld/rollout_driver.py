@@ -99,13 +99,16 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     )
     if reasoning_effort not in (None, "max"):
         raise ValueError("Policy reasoning effort must be null or max")
+    output_permissions = resource.get("output_permissions", "private")
+    if output_permissions not in ("private", "umask"):
+        raise ValueError("output_permissions must be private or umask")
     dataset = Dataset(resource["dataset_dir"], synthetic=resource["synthetic"])
     if not dataset.synthetic:
         source_preflight(resource["split_registry_path"], resource["ground_truth_path"], directory=dataset.directory)
     directory = private_path(Path(resource["receipt_dir"]))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Result files stay private unless the operator lets the process umask decide who reads them.
-    shared = resource.get("output_permissions", "private") == "umask"
+    shared = output_permissions == "umask"
     output_mode = umask_read_mode() if shared else 0o600
     if raw_receipt:
         policy = {
