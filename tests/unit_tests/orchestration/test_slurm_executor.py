@@ -259,6 +259,7 @@ def _config_with_credentials(tmp_path, monkeypatch):
                                 "environment_servers": {"harbor": {"secrets": {"JUDGE_AUTH": _LITERAL_KEY}}}
                             },
                             "search.tool_access": {"cookies": {"sid": _LITERAL_KEY}},
+                            "search.tool_access.token": _LITERAL_KEY,
                         }
                     }
                 },
@@ -297,6 +298,7 @@ def test_the_resolved_config_masks_a_literal_credential_and_keeps_references(tmp
     assert run["judge.max_tokens"] == 1024
     assert run["harbor_environment_server"]["environment_servers"]["harbor"]["secrets"] == {"JUDGE_AUTH": "****"}
     assert run["search.tool_access"] == {"cookies": {"sid": "****"}}
+    assert run["search.tool_access.token"] == "****"
     secrets = run_dir / RESOLVED_CONFIG_SECRETS_NAME
     assert oct(secrets.stat().st_mode & 0o777) == oct(0o600)
     assert _LITERAL_KEY in secrets.read_text()

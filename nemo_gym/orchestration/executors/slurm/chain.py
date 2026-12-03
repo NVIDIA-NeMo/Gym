@@ -127,6 +127,7 @@ from nemo_gym.orchestration.jobs import (
     ROLLOUTS_FILENAME,
     BenchmarkJob,
     SubmissionRecord,
+    deferred_references_in_record,
     mask_record_credentials,
     utc_now,
     utc_timestamp,
@@ -1273,7 +1274,36 @@ class ChainRecovery:
             (f"job.sh.pre-{kind}-{stamp}", shlex.quote(str(run_dir / f"{RESOLVED_CONFIG_NAME}.pre-{kind}-{stamp}")))
             for kind in kinds
         ]
-        restore = f"mv -f {kept[0][0]} job.sh 2>/dev/null; mv -f {kept[0][1]} {old_config} 2>/dev/null"
+        # The kept record is the run as launched, read by certification under other accounts. A record written before
+        # masking still holds literal credentials: keep it masked, with an owner-only exact copy for the rollback
+        # alone, made before anything is written and removed once the job is queued.
+        launched = config._saved_record
+        launched_masked, launched_secrets = (
+            mask_record_credentials(launched, deferred_references_in_record(launched)) if launched else (None, [])
+        )
+        exact = shlex.quote(str(run_dir / f".{RESOLVED_CONFIG_NAME}.rollback-{stamp}"))
+        if launched_secrets:
+            keep_config = [
+                f"(umask 077; cp {old_config} {exact}) "
+                "|| fail 'cannot keep the resolved config before it is rendered again'",
+                *(
+                    f"printf %s {shlex.quote(yaml.safe_dump(launched_masked, sort_keys=False))} > {kept_config} "
+                    "|| fail 'cannot keep the resolved config before it is rendered again'"
+                    for _, kept_config in kept
+                ),
+            ]
+            restore = (
+                f"mv -f {kept[0][0]} job.sh 2>/dev/null; "
+                f"if [ -e {exact} ]; then cat {exact} > {old_config} && rm -f {exact} {kept[0][1]}; fi"
+            )
+            confirmed = f"rm -f {exact}"
+        else:
+            keep_config = [
+                f"cp -p {old_config} {kept_config} || fail 'cannot keep the resolved config before it is rendered again'"
+                for _, kept_config in kept
+            ]
+            restore = f"mv -f {kept[0][0]} job.sh 2>/dev/null; mv -f {kept[0][1]} {old_config} 2>/dev/null"
+            confirmed = ":"
         # The private credentials file joins the same transaction: kept before it is replaced, and put back (or removed,
         # when the run had none) unless sbatch confirms the queued job.
         secrets_backup = []
@@ -1301,17 +1331,14 @@ class ChainRecovery:
             )
         commands = [
             *(
-                command
-                for kept_script, kept_config in kept
-                for command in (
-                    f"cp -p job.sh {kept_script} || fail 'cannot keep the job script before it is rendered again'",
-                    f"cp -p {old_config} {kept_config} || fail 'cannot keep the resolved config before it is rendered again'",
-                )
+                f"cp -p job.sh {kept_script} || fail 'cannot keep the job script before it is rendered again'"
+                for kept_script, _ in kept
             ),
+            *keep_config,
             *collector_backup,
             *secrets_backup,
             # Restored by the exit trap below unless sbatch confirms the queued job.
-            f'_gym_restore_repin() {{ [[ "$_gym_submit_confirmed" == 1 ]] || {{ {restore}; }}; }}',
+            f'_gym_restore_repin() {{ if [[ "$_gym_submit_confirmed" == 1 ]]; then {confirmed}; else {restore}; fi; }}',
             f"(umask 077; printf %s {shlex.quote(script)} > job.sh.repin) && mv -f job.sh.repin job.sh "
             "|| fail 'cannot write the rendered job script'",
             # The masked credentials are written before the config that masks them, so the pair never lacks them.

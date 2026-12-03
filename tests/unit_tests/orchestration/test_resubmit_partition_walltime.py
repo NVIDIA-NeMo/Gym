@@ -109,6 +109,13 @@ def test_a_raise_writes_a_literal_credential_masked_and_keeps_it_for_the_next_re
     assert out.ok and out.dispatched == "resubmit", out.decision.reason
     assert literal_key not in resolved.read_text()
     assert yaml.safe_load(resolved.read_text())["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] == "****"
+    # The record as launched, kept for certification under other accounts, stays readable but holds no credential.
+    [launched] = run_dir.glob("resolved-config.yaml.pre-walltime-*")
+    assert launched.stat().st_mode & 0o044 and literal_key not in launched.read_text()
+    assert yaml.safe_load(launched.read_text())["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] == "****"
+    holders = [path for path in run_dir.rglob("*") if path.is_file() and literal_key in path.read_text()]
+    assert holders and all(path.stat().st_mode & 0o077 == 0 for path in holders)
+    assert not list(run_dir.glob(".resolved-config.yaml.rollback-*"))
     secrets = run_dir / "resolved-config.secrets.yaml"
     assert oct(secrets.stat().st_mode & 0o777) == oct(0o600)
     config = SlurmExecutor._saved_config(LocalConnection(), run_dir)
@@ -146,6 +153,7 @@ def test_a_refused_raise_restores_the_private_credentials_file_too(tmp_path, slu
     assert not out.ok and out.dispatched is None
     assert "resolved-config.secrets.yaml" in out.scheduler_refusal["restored"]
     assert {path: path.read_bytes() if path.exists() else None for path in paths} == before
+    assert not [*run_dir.glob("resolved-config.yaml.pre-*"), *run_dir.glob(".resolved-config.yaml.rollback-*")]
     config = SlurmExecutor._saved_config(LocalConnection(), run_dir)
     assert config.driver.benchmarks["gsm8k"].resumable.max_walltime == "08:00:00"
 

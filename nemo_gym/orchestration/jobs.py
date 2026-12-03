@@ -119,12 +119,12 @@ def _is_name_map(path: tuple[object, ...]) -> bool:
 
 def _credential_leaves(node: object, path: tuple[object, ...] = (), credential: bool = False):
     """Each leaf at or below a key that names a credential, with its path, so every value of a `secrets` or
-    `cookies` mapping counts. The keys of a name map are names, so a cluster or benchmark named like a credential
-    stays readable."""
+    `cookies` mapping counts. A dotted override key counts when any of its parts does, as its nested form would. The
+    keys of a name map are names, so a cluster or benchmark named like a credential stays readable."""
     if isinstance(node, dict):
         names = _is_name_map(path)
         for key, value in node.items():
-            under = credential or (not names and looks_like_credential_key(key))
+            under = credential or (not names and any(map(looks_like_credential_key, str(key).split("."))))
             yield from _credential_leaves(value, (*path, key), under)
     elif isinstance(node, list):
         for index, item in enumerate(node):

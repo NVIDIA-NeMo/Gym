@@ -18,6 +18,7 @@
 Its recovery of a run's chain (``chain``) and its judge-only jobs (``judge_job``) are mixed in.
 """
 
+import copy
 import getpass
 import re
 import shlex
@@ -347,6 +348,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
         inspection reads the shared record alone, so any account that can read the run can inspect it.
         """
         config = yaml.safe_load(conn.run([f"cat {shlex.quote(str(run_dir / RESOLVED_CONFIG_NAME))}"]))
+        saved_record = copy.deepcopy(config)
         deferred = deferred_references_in_record(config)
         if credentials and masked_record_paths(config):
             secrets_path = run_dir / RESOLVED_CONFIG_SECRETS_NAME
@@ -370,6 +372,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 )
         saved = SubmitConfig.model_validate(config, context={SAVED_CONFIG: True})
         saved._deferred_references = deferred
+        saved._saved_record = saved_record
         return saved
 
     def _build_record(

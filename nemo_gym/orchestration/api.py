@@ -760,6 +760,8 @@ class SubmitConfig(_StrictModel):
     # Credential paths that hold a deferred reference, which the run record shows; set by `gym eval submit` from the
     # unresolved config and by a resubmit from the saved record. Empty, every credential value outside `env` is masked.
     _deferred_references: frozenset[tuple[object, ...]] = PrivateAttr(default_factory=frozenset)
+    # The run record a resubmit read this config from, as saved: a re-render keeps it as the run as launched.
+    _saved_record: dict[str, Any] | None = PrivateAttr(default=None)
 
     @property
     def deployed_services(self) -> dict[str, ServiceConfig]:

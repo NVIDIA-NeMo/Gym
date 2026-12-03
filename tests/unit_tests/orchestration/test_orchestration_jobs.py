@@ -772,6 +772,25 @@ def test_a_deferred_reference_is_one_the_submit_config_escaped():
     assert deferred_references_in_submit_config(raw) == {("driver", "benchmarks", "b", "run", "judge.api_key")}
 
 
+def test_a_dotted_override_key_is_masked_like_its_nested_form():
+    run = {
+        "tool_access.token": "dotted-value",
+        "tool_access": {"token": "nested-value"},
+        "judge.max_tokens": 1024,
+        "judge.model": "model",
+    }
+
+    masked, secrets = mask_record_credentials({"driver": {"benchmarks": {"b": {"run": run}}}})
+
+    assert masked["driver"]["benchmarks"]["b"]["run"] == {
+        "tool_access.token": "****",
+        "tool_access": {"token": "****"},
+        "judge.max_tokens": 1024,
+        "judge.model": "model",
+    }
+    assert [secret["value"] for secret in secrets] == ["dotted-value", "nested-value"]
+
+
 @pytest.mark.parametrize(
     "private",
     [
