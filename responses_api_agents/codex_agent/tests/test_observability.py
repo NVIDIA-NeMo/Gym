@@ -156,6 +156,34 @@ def test_native_usage_uses_latest_cumulative_total_without_adding_details() -> N
     assert usage.output_tokens_details.reasoning_tokens is None
 
 
+def test_native_usage_skips_the_record_that_marks_the_context_window_as_full() -> None:
+    # Codex 0.144.4's last two token_count records of a turn that ended on its own message for a model request above
+    # the context window, captured from the session file: the totals of the answered request, then the window's
+    # size. Codex 0.172.0 writes the same totals with two more fields.
+    answered = {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10, "reasoning_output_tokens": 0}
+    window_full = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
+    snapshots = [
+        {
+            "total_token_usage": answered | {"total_tokens": 110},
+            "last_token_usage": answered | {"total_tokens": 110},
+            "model_context_window": 258400,
+        },
+        {
+            "total_token_usage": window_full | {"total_tokens": 258400},
+            "last_token_usage": window_full | {"total_tokens": 258290},
+            "model_context_window": 258400,
+        },
+    ]
+    records = [
+        json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": snapshot}})
+        for snapshot in snapshots
+    ]
+    usage = parse_codex_usage("\n".join(records))
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (100, 10, 110)
+    # A turn whose first model request does not fit the window has no usage snapshot.
+    assert parse_codex_usage(records[1]) is None
+
+
 @pytest.mark.parametrize("usage", [None, {}, {"input_tokens": True, "output_tokens": 8, "total_tokens": 9}])
 def test_missing_or_invalid_native_usage_is_unknown(usage: object) -> None:
     record = {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": usage}}}

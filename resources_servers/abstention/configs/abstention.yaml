@@ -19,7 +19,8 @@ abstention:
         name: genrm_model
       judge_responses_create_params:
         input: []
-        max_output_tokens: 64
+        # A reply cut at this limit masks the row, so leave room for a judge that reasons or explains its grade.
+        max_output_tokens: 8192
         temperature: 0.0
         top_p: 1.0
 

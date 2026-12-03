@@ -224,9 +224,33 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   started, is in neither and is not counted. Context compaction is missing, since Claude Code leaves
   it out of its transcripts (each compaction is one call over the whole context, about 0.5% of a
   long run's input).
+- With model-call capture, a sandbox activation and the agent's own `/run` take their usage from the
+  captured calls that their observations name. These are the calls of the assistant records and the
+  summary calls of the compactions: the call whose answer is the persisted summary, and the requests
+  for a summary whose answers Claude Code did not use. A run cut off at the timeout then counts its
+  compactions too. The usage stays Claude Code's own count, and the observations hold the gap
+  `model_usage_reconciliation_unavailable`, in five cases. A completed compaction has no captured
+  summary call. A call that an invocation names is not captured exactly once. The capture holds a
+  request for a summary that used tokens, that no invocation names and that states the session of
+  one of the activation's invocations, or no session. The invocations name no call. A named call
+  lacks a token count. A request for a summary used tokens where it was answered. A request that was
+  not answered is taken to have used tokens too where the model server began an answer with a
+  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
+  without its last event, raised or was cancelled. A refused request does not leave the usage
+  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
+  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  one whose answer Claude Code did not use only where the run has one invocation, that invocation
+  has a compaction, and the request states the invocation's session in `metadata.user_id`. The
+  requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
+  not answered and that used tokens. It arises with a request that states such a session in a run
+  with several invocations, such as a run with a subagent, and in a run that states no compaction.
+  It also arises with a request that states no session, which can be a request of this activation or
+  of another one, because the capture of a rollout holds the calls of every activation. A request
+  that states the session of another activation does not leave the usage unreconciled.
 - Through a Gym model server, the Anthropic Messages responses carry the cache reads in
   `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
-- Usage is Claude Code's own count. Against vLLM it counts a call's prompt twice when the call's
+- Without model-call capture, and in a run whose usage stays unreconciled, usage is Claude Code's
+  own count. Against vLLM it counts a call's prompt twice when the call's
   final usage reports no uncached input: Claude Code then keeps the prompt total it was sent when
   the call started and adds the cache reads and writes to it. With DeepSeek V4.1 Flash that is
   about 1 call in 135, or 0.7% extra input.
@@ -354,6 +378,50 @@ harness execution; setup and close use the limits above. The close response's
 `cleanup_confirmed` reports whether harness termination was witnessed or an owned
 sandbox was stopped. A false value can accompany successful borrowed-connection
 release; the owner must destroy that sandbox and leave the activation ungraded.
+
+A sandbox activation that Claude Code ends because a model request failed is returned `failed` with the cause in
+`metadata.ng_agent_outcome`. The Environment Server's `agent_outcome_policy` acts on that cause. The cause is
+`model_request_error` with the HTTP status that the `result` event of Claude Code states in `api_error_status`. A
+request that got no HTTP response, such as a refused connection, ends the turn for an API error without a status, and
+the cause is `model_transport_error`. Claude Code 2.1.312 does not wait after the status 400, 413 or 422, and the turn
+ends within a second. After 413 it sends no further request. After 400 or 422 it sends the request again without a
+wait, each time without one or more of its beta features, and it ends the turn when the last of these requests is
+refused. With the agent's default settings it sends three requests in all, and six with `bare: false`. After the status
+401, 429, 500 or 503 it repeats the request ten times, and after a refused connection it states ten retries, unless
+`CLAUDE_CODE_MAX_RETRIES` in `extra_env` sets another number. In both cases the wait before each retry grows from about
+half a second to between 30 and 40 seconds, and the turn ends after about three minutes. An activation that failed for
+another reason states no cause, and the Environment Server verifies it.
+
+A turn that Claude Code ended because the model's replies stopped at the per-call output cap is not a failed model
+request. Its `result` event states `api_error: "max_output_tokens"` and no status, although every request got a
+response. Claude Code 2.1.312 wrote that event after four replies with the stop reason `max_tokens`: the first
+reply and three that answered its request to resume. The activation is returned `incomplete` with
+`incomplete_details.reason` `max_output_tokens`. It states no cause, and the Environment Server verifies it.
+
+A turn that ended on a request above the model's context window is returned `incomplete`, without an error, with the
+cause `model_context_limit` in `metadata.ng_agent_outcome`. The Environment Server verifies an `incomplete` response,
+whatever its `agent_outcome_policy` holds. The agent recognizes two `result` events of Claude Code 2.1.312. In one,
+Claude Code names the overflow itself with the terminal reason `prompt_too_long`. In the other, vLLM refused the
+request with the status 400 and a message that names the maximum context length or the maximum model length, such as
+`This model's maximum context length is 32768 tokens.` Claude Code states that refusal like a refused parameter: the
+text of its `result` event is `API Error: 400` and then the engine's message, which the agent reads. A message that
+names the window can also state the request's output budget, which is the number of output tokens that the request
+asked for. An example is `40000 in the completion` for a window of 32768 tokens. No prompt fits a request whose output
+budget exceeds the whole window, so the engine refused a parameter. When the agent reads such a budget and window from
+the message, the turn stays `failed` with `model_request_error`. So does a turn whose request the engine refused with
+the status 400 for another reason, such as an unsupported parameter value.
+
+When Claude Code calls Gym's vLLM model server, that server decides whether a refusal that names the window reaches
+it. The model server can first send the refused call to the engine once more with a lower output budget. With its
+defaults it does that only for an output budget above the whole window (`refit_output_budget_to_window`), not for one
+that fits the window (`refit_output_budget_to_prompt`). For an output budget above the whole window it sends no second
+call when `refit_output_budget_to_window` is `false`, and in a few other cases, such as a prompt that leaves no output
+token. After a second call, Claude Code gets the engine's reply to it, or the model server answers the second refusal
+as the next sentences describe. It passes a refusal on to Claude Code when `propagate_context_overflow_errors` is
+`true`, and with either value for a call under token capture with `token_id_capture.parent_resolution: source_history`.
+Otherwise it answers the request with an empty reply that has the stop reason `max_tokens`. The turn then ends at the
+per-call output cap, as the paragraph about that cap describes. A refusal from an endpoint behind `anthropic_base_url`
+reaches Claude Code as that endpoint sends it.
 
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
