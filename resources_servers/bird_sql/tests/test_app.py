@@ -228,7 +228,9 @@ def test_startup_refuses_a_paired_verifier_group_without_memory_above_the_cap(
 
 
 @pytest.mark.parametrize("paired_cpu, warned", [(2, True), (1, False)], ids=["other_cpus", "same_cpus"])
-def test_startup_warns_when_the_paired_verifier_group_has_other_cpus(tmp_path, monkeypatch, caplog, paired_cpu, warned):
+def test_startup_warns_when_the_paired_verifier_group_has_other_cpus(
+    tmp_path, monkeypatch, caplog, paired_cpu, warned
+):
     """A query near its time limit could time out in one placement and not the other."""
     monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
     client = server_client()
