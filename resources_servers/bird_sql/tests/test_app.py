@@ -31,7 +31,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputText,
     RequestFailureLog,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec, resolve_provider_config
 from nemo_gym.server_runtime import (
     NG_SANDBOX_ACCESS_KEY,
     ResourcesSeedSessionRequest,
@@ -1068,6 +1068,18 @@ def test_spark_declares_no_verifier_group(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize("dialect", ["spark", "postgres"])
+def test_shipped_config_launches_spark_and_postgres_without_a_sandbox_block(dialect):
+    """A launch resolves an explicitly set sandbox_provider whatever the dialect (BaseServer.run_webserver), and
+    benchmarks/birdbench/eval.sh composes no `sandbox` block for Spark or PostgreSQL, which grade on their engines."""
+    recipe = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/bird_sql.yaml")
+    grader = OmegaConf.to_container(recipe.bird_sql_resources_server.resources_servers.bird_sql)
+    config = BirdSqlResourcesServerConfig(**{**grader, "dialect": dialect}, host="127.0.0.1", port=8000)
+    # The launch's check, against a composition with no provider block.
+    if "sandbox_provider" in config.model_fields_set:
+        resolve_provider_config(config.sandbox_provider, {})
+
+
 def test_shipped_pairing_allocates_only_the_grader():
     recipe = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/bird_sql.yaml")
     environment = recipe.bird_sql_environment_server.environment_servers.single_agent_turn_legacy
@@ -1076,7 +1088,9 @@ def test_shipped_pairing_allocates_only_the_grader():
     )
     grader = recipe.bird_sql_resources_server.resources_servers.bird_sql
     assert config.sandbox_provider is None and config.sandbox_config is None
-    assert config.verifier_sandbox.provider == grader.sandbox_provider
+    # bird_sql's own sandboxes use the default provider; the config leaves it unset (see the launch test above).
+    assert "sandbox_provider" not in grader
+    assert config.verifier_sandbox.provider == BirdSqlResourcesServerConfig.model_fields["sandbox_provider"].default
     # The per-query timeouts run on the same CPU as in a fresh sandbox, and the runner's cap fits in its memory.
     assert config.verifier_sandbox.resources == grader.sandbox_config.resources
     # Both placements carry the same labels, from one copy in the config.

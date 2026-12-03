@@ -13,9 +13,10 @@ bird_sql_resources_server:
       sql_execution_timeout_s: 30.0
       # The gold and the model's SQL run in a verifier sandbox, never on this server: the group the Environment
       # Server lends /verify (bird_sql_environment_server below), or, when none is lent (a re-verification), a fresh
-      # sandbox per grade from this provider. Add a provider config that defines the `sandbox` block, e.g.
-      # nemo_gym/sandbox/providers/docker/configs/docker.yaml.
-      sandbox_provider: sandbox
+      # sandbox per grade from sandbox_provider, whose default is the `sandbox` block. For the SQLite dialect, add a
+      # provider config that defines it, e.g. nemo_gym/sandbox/providers/docker/configs/docker.yaml. sandbox_provider
+      # stays unset here: a launch resolves an explicitly set provider for every dialect, and Spark and PostgreSQL,
+      # which grade on their engines, compose no `sandbox` block.
       sandbox_config:
         # Needs the shell the provider runs commands with (bash for E2B and OpenSandbox), tar and gzip: the runner runs
         # on a pinned Python that bird_sql uploads, not on the image's (see the README, "Python and SQLite").

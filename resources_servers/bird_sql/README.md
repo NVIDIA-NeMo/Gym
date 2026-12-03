@@ -46,10 +46,10 @@ a query also matched a question whose gold result is empty.
   group, such as `gym eval reverify` or a direct `/verify`, gets a fresh sandbox per grade from `sandbox_provider`
   (`run_verification_sandbox`), stopped after the grade. An Environment Server with neither `verifier_sandbox` nor
   `sandbox_config` refuses the episode at seed; nothing falls back to running the query on a host.
-- **Provider config.** `sandbox_provider: sandbox` names a top-level block from a provider config, for example
-  `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. The server refuses to start
-  without it, since it runs the startup probe and every grade that no group is lent for. The shipped
-  `verifier_sandbox.provider` names the same block.
+- **Provider config.** `sandbox_provider` (default `sandbox`) names a top-level block from a provider config, for
+  example `nemo_gym/sandbox/providers/docker/configs/docker.yaml`; pass it with `--config`. With the SQLite dialect
+  the server refuses to start without it, since it runs the startup probe and every grade that no group is lent for.
+  The shipped `verifier_sandbox.provider` names the same block. Spark and PostgreSQL need no provider block.
 - **Python and SQLite.** The runner runs on a pinned Python, not the image's: the python-build-standalone CPython
   3.13.14 build (SQLite 3.53.1) that uv also gives this server's environment, so a query gets the functions (`IF()`,
   `median`, two-argument `IIF`) and the query planner the grader had on the server. The server downloads it once
