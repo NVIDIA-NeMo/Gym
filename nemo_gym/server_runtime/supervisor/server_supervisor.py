@@ -687,6 +687,11 @@ def _startup_outcome(error: BaseException) -> str:
     return "failed"
 
 
+def _port_was_taken(error: BaseException) -> bool:
+    """Whether a start failed because a server's port was in use: the one failure a start on a fresh port fixes."""
+    return isinstance(error, ServerStartFailedError) and error.errno == errno.EADDRINUSE
+
+
 class ServerSupervisor:  # pragma: no cover
     _head_server: uvicorn.Server
     _head_server_thread: Thread
@@ -730,8 +735,13 @@ class ServerSupervisor:  # pragma: no cover
                     self._startup.abort(_startup_outcome(error), error)
                 # The sidecar rewrote the model URLs in the config; a second start would point them at a stopped one.
                 sidecar_started = self._h2_ping_sidecar is not None
-                self.shutdown()
-                if attempt == 2 or sidecar_started or not self._move_to_a_fresh_port(error):
+                if attempt == 2 or sidecar_started or not _port_was_taken(error):
+                    self.shutdown()
+                    raise
+                # A process sets up its telemetry only once, so the second start must find it still running.
+                self.shutdown(keep_telemetry=True)
+                if not self._move_to_a_fresh_port(error):
+                    shutdown_telemetry()
                     raise
 
     def _move_to_a_fresh_port(self, error: BaseException) -> bool:
@@ -741,7 +751,7 @@ class ServerSupervisor:  # pragma: no cover
         again. Only a bind that failed with EADDRINUSE qualifies. The head server moves the same way: every server and
         the collection client read its port from that config.
         """
-        if not isinstance(error, ServerStartFailedError) or error.errno != errno.EADDRINUSE:
+        if not _port_was_taken(error):
             return False
         global_config_dict = get_global_config_dict()
         if error.server_name == HEAD_SERVER_KEY_NAME:
@@ -1206,7 +1216,8 @@ Process `{process_name}` stderr:
             else:
                 sleep(max(0.0, min(sleep_interval, deadline - monotonic())))
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, keep_telemetry: bool = False) -> None:
+        """Stop every server and end this process's telemetry. `keep_telemetry` keeps it for a second start."""
         # First, so that a shutdown cut short while it waits for the servers leaves no file. The config holds API
         # keys, and nothing that reads the file starts from here on.
         if self._config_dict_file is not None:
@@ -1221,7 +1232,8 @@ Process `{process_name}` stderr:
         # Before the servers go, the gauge should read zero once the fleet is torn down.
         # The metric provider also needs an explicit flush or the last interval is lost.
         record_active_servers(0)
-        shutdown_telemetry()
+        if not keep_telemetry:
+            shutdown_telemetry()
 
         deadline = monotonic() + self._server_shutdown_timeout_seconds
         print("Sending interrupt signals to servers...")
