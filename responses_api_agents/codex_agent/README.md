@@ -308,15 +308,13 @@ when the sandbox starts it below zero), so a memory-cgroup OOM kill picks agent 
 than the sandbox's exec daemon or the supervisor. Docker's equivalent daemon runs outside the
 container's memory cgroup. The runner records the change in the supervisor's `output.log`.
 
-`report_agent_sandbox_oom: true` returns a `failed` response for a run whose whole sandbox was
-killed at its memory limit while Codex ran. It applies only when the sandbox provider confirms
-the kill with the failure kind `provider_oom_killed`. The response's
-`metadata.ng_agent_outcome` states that kind, so the Environment Server's
-`agent_outcome_policy` decides the episode. The default of that policy verifies it. Codex's
-events and usage were lost with the sandbox, so the response has no output and no usage.
-`metadata.ng_agent_sandbox_observation` and the close observations hold the sandbox's `oom`
-outcome. The response's `failure_report` holds the provider's failure. With the default
-`false`, the provider's failure is raised as the run's error. The episode is then not verified.
+`report_agent_sandbox_oom: true` returns a `failed` response of the failure kind
+`provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory
+limit while Codex ran. The Environment Server's `agent_outcome_policy` then decides the episode.
+`SimpleResponsesAPIAgent` builds that response for every adapter that returns its sandbox session:
+see [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
+With the default `false`, the provider's failure is raised as the run's error. The episode is
+then not verified.
 
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.

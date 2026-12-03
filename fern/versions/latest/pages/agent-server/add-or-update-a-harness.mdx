@@ -401,6 +401,7 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `sandbox_runtime_dir` | A harness runtime baked into the sandbox image, for a sandbox that cannot download one. Setup checks that it runs the pinned version instead of installing. |
 | Timeouts | Installation, execution, and per-phase close budgets, such as `sandbox_install_timeout_seconds` and `session_close_timeout_seconds`. Names differ by adapter; check its configuration class. |
 | `session_close_retry_window_seconds` | The close retry window: how long a closed session stays fenced and a retried close gets the saved reply. Cover the caller's retry horizon. |
+| `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
 | `tool_accesses` | Static tool grants that are merged with each episode's grants. |
 | `tool_servers` | Resources servers whose MCP tools each episode grants, such as a search server. The Environment Server seeds them unless it sets its own list. |
 | `token_id_capture` | Enable for opaque external harnesses whose output has no token IDs, when collecting training data. |
@@ -831,7 +832,6 @@ failed responses after closing the agent:
 | Reported cause | Verify | Eligible for episode retry |
 | --- | --- | --- |
 | `agent_invalid_output`, `agent_limit`, or model request errors 400/413/422 | Yes | No |
-| `provider_oom_killed` (the sandbox provider confirmed that the agent's whole sandbox was killed at its memory limit) | Yes | No |
 | Model request errors 408/425/429/5xx, `model_transport_error`, or `unknown` | No | Yes |
 | Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
 | `provider_oom_killed` | Yes | No |
@@ -880,6 +880,49 @@ not reach it; `by_failure_kind: {model_request_rejected: verify}` grades it agai
 
 It applies to `single_agent_turn`, its legacy-response wrapper and `harbor`, not other
 Environment Server implementations or agents' own legacy `/run` methods.
+
+#### Report a sandbox killed at its memory limit
+
+A sandbox provider can confirm that an OOM kill took an agent's whole sandbox. It then raises a
+failure of the kind `provider_oom_killed`. `SandboxSession` records that failure in `execution_oom`
+when it arrives while the harness runs: from the launch command, from a poll for the launch's
+cleanup receipt, or from the check that the supervisor started, which the session runs after a
+launch command failed for another reason, such as an unavailable command status. `execute()` raises
+the failure, and the adapter raises it from `responses()`. By default the `/v1/responses` route
+answers HTTP 500, its failure header names the provider's failure as the cause, and the Environment
+Server does not verify the episode.
+
+`report_agent_sandbox_oom: true` makes the base class answer that activation with a response. The
+setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it with the default
+`false`.
+
+- The response is `failed` with no output and no usage, because the harness's events were lost
+  with the sandbox. Its `model`, `tools`, `tool_choice` and `parallel_tool_calls` are the
+  request's.
+- `metadata.ng_agent_outcome` holds the failure kind `provider_oom_killed`, so the Environment
+  Server's `agent_outcome_policy` decides the episode. The default of that policy verifies it.
+- `metadata.ng_agent_sandbox_observation` holds the sandbox's observation: the role `agent`, the
+  outcome `oom`, the provider and the sandbox ID of the failure, and the failure's event ID as
+  `failure_id`. Its `stage` is the failure's, or `agent` when the failure names none.
+- `failure_report` and the failure header hold the provider's failure as an observed event. The
+  response selects no failure.
+- A retried request gets the same response.
+- The session's close adds that observation to its observations. Its top-level `AgentInvocation`
+  records that the kill left `incomplete` say `failed` with the error type `server_error`.
+
+A kill outside the launch, such as during staging or artifact capture, is still raised. So are a
+sandbox failure of another kind and every failure without the setting.
+
+The base class reads `execution_oom` from the `SandboxSession` that `_sandbox_session(state)`
+returns. Its default returns what `_rollout_sandbox_session(state)` returns, so an adapter that
+supports rollout stops needs no code for the setting. An adapter that does not support them, such
+as `claude_code_agent`, overrides `_sandbox_session`. An adapter that returns no sandbox session
+keeps raising the failure.
+
+An adapter that builds its own response for such a run calls `observe_sandbox_oom(failure)` and
+then `report_sandbox_oom(response, observation)`, which add the fields above to its response.
+`opencode_agent` does so to keep its own metadata and, in a continuation session, the activation's
+observations. `opencode_sandboxed_agent` does so on its `/run` path, which has no `SandboxSession`.
 
 ## Make retries and close safe
 

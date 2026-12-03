@@ -440,3 +440,8 @@ container runs it, for benchmarks that grade such a harness.
   `system_dependencies_timeout_seconds`, default 1800) fails session setup, so the episode is retried rather
   than graded without those tools. With no supported package manager, Harbor only warns, and so does this
   step.
+- `report_agent_sandbox_oom` (sandbox sessions): return a `failed` response of the failure kind
+  `provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory limit while
+  Claude Code ran, so that the Environment Server's `agent_outcome_policy` decides the episode. By default
+  the provider's failure is raised as the run's error, and the episode is not verified. See
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
