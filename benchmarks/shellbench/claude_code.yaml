@@ -12,6 +12,14 @@ config_paths:
 claude_code_agent:
   responses_api_agents:
     claude_code_agent:
+      # Claude Code calls the policy model through Gym's model server, not Anthropic's API.
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      model: ${policy_model_name}
+      anthropic_api_key: ${policy_api_key}
+      # Sandbox sessions install this exact CLI version in the task sandbox; the seed refuses a null version.
+      claude_code_version: 2.1.261
       timeout: 1800
       max_turns: 100
 
