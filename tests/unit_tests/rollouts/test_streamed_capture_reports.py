@@ -87,8 +87,13 @@ async def test_actual_stream_capture_survives_collection_and_store(tmp_path, mon
     assert saved["reward"] == 0.0 and saved["response"]["id"] == "settled-answer"
     assert store.pending() == []
     [model_call] = saved["ng_model_call_capture"]["calls"]
-    assert model_call["error_category"] == ("upstream_error" if fail else None)
-    assert saved["ng_trajectory"]["model_calls"]
+    [trajectory_call] = saved["ng_trajectory"]["model_calls"]
+    # The Messages route notes a failure after a keepalive event for capture, so its call keeps the category and the
+    # selection that the failure has before the stream opens.
+    selected = fail and dialect == "messages"
+    assert model_call["error_category"] == (None if not fail else "exception" if selected else "upstream_error")
+    for call_report in (model_call["failure_report"], trajectory_call["response_metadata"]["failure_report"]):
+        assert call_report["failure_id"] == (FINAL.event_id if selected else None)
     before = store.coverage()
     await collection.RolloutCollectionHelper().run_from_config(config.model_copy(update={"resume_from_cache": True}))
     assert post.await_count == len(calls) == 1
