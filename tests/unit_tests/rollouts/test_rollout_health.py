@@ -16,7 +16,9 @@ import nemo_gym.cli.main as cli_main
 import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
@@ -314,6 +316,8 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
     scored_despite_failure = _record(10, 0)
     scored_despite_failure["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
     rows.append((scored_despite_failure, [_call()]))
+    verifier_error = _record(11, 0) | {"failure_kind": VERIFIER_ERROR, "mask_sample": True}
+    rows.append((verifier_error, [_call()]))
     rows.append(deepcopy(rows[0]))
     rollout_path = _write_fixture(tmp_path, rows)
 
@@ -1558,6 +1562,7 @@ def test_malformed_records_and_check_failures_become_findings(tmp_path: Path, mo
         "rollout_token_count_mismatch",
         "model_call_runaway_generation",
         "rollout_tool_call_failed",
+        "rollout_verifier_error",
         "rollout_scored_despite_failure",
     }
 
@@ -4568,6 +4573,35 @@ def test_interrupted_tool_label_preserves_failure_marker_health(tmp_path, status
     )
     assert len(findings) == 1
     assert findings[0].detail["count"] == 1
+
+
+def test_verifier_error_is_unhealthy_while_its_reward_is_masked(tmp_path: Path) -> None:
+    usage = {"input_tokens": 3, "output_tokens": 2}
+    passing = _record(0, 0, usage=usage) | {"reward": 1.0}
+    scored_zero = _record(0, 1, usage=usage) | {"reward": 0.0}
+    verifier_error = _record(0, 2, usage=usage) | {
+        "reward": 0.0,
+        "mask_sample": True,
+        "failure_kind": VERIFIER_ERROR,
+        "failure_reason": "reward function raised: check_answer",
+    }
+    records = [passing, scored_zero, verifier_error]
+    rollout_path = _write_fixture(tmp_path, [(record, [_call()]) for record in records])
+
+    metrics = compute_aggregate_metrics(records)
+    assert metrics.key_metrics["mean/reward"] == 0.5
+    assert metrics.key_metrics["coverage/masked_rollouts"] == 1
+
+    result = run_health_checks(rollout_path, workers=1)
+    assert result.summary["run"]["artifacts"]["completed"] == 3
+    assert result.summary["run"]["artifacts"]["scored"] == 2
+
+    verdicts = [json.loads(line) for line in result.verdicts_path.read_text().splitlines()]
+    assert [row["verdict"] for row in verdicts] == ["healthy", "healthy", "unhealthy"]
+    [finding] = verdicts[2]["findings"]
+    assert verdicts[2]["_ng_rollout_index"] == 2
+    assert finding["check"] == "rollout_verifier_error"
+    assert finding["detail"]["failure_reason"] == verifier_error["failure_reason"]
 
 
 class TestScoredDespiteFailureCheck:

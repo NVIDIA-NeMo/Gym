@@ -549,12 +549,27 @@ def is_parsed_judge_abstention(result: dict) -> bool:
     )
 
 
+def _same_saved_answer(saved: object, judged: object) -> bool:
+    """Whether ``judged`` carries the saved answer ``saved``.
+
+    The verifier parses the saved response again and returns it, so a response schema newer or older than the one
+    that saved it may add or drop a field that holds no value. A field that is None on one side and absent on the
+    other is the same answer; any other difference is another answer.
+    """
+    if isinstance(saved, dict) and isinstance(judged, dict):
+        return all(_same_saved_answer(saved.get(key), judged.get(key)) for key in saved.keys() | judged.keys())
+    if isinstance(saved, list) and isinstance(judged, list):
+        return len(saved) == len(judged) and all(map(_same_saved_answer, saved, judged))
+    return saved == judged
+
+
 def is_rejudgment_of(failure: dict, result: dict, *, failure_record: RolloutRecord | None = None) -> bool:
     """Whether ``result`` re-scores the saved answer of ``failure`` without a new model attempt.
 
     ``failure`` is a judge failure, or a saved result whose grading is re-verified from its saved answer (a result
     masked by a judge or verify-transport failure, or one with no recorded grading). Which saved results are
-    re-verified is the caller's selection; this checks only that ``result`` binds the same saved answer and attempt.
+    re-verified is the caller's selection; this checks only that ``result`` binds the same saved answer
+    (``_same_saved_answer``) and attempt.
     """
     return (
         (failure.get("_ng_failure_class") is None or matches_failure_class(failure, {"judge_failed"}))
@@ -568,7 +583,7 @@ def is_rejudgment_of(failure: dict, result: dict, *, failure_record: RolloutReco
         and result.get(ATTEMPT_INDEX_KEY_NAME, 0) == failure.get(ATTEMPT_INDEX_KEY_NAME, 0)
         and result.get(REJUDGED_FAILURE_ID_KEY) is not None
         and result[REJUDGED_FAILURE_ID_KEY] == rejudge_predecessor_id(failure, record=failure_record)
-        and result.get("response") == failure.get("response")
+        and _same_saved_answer(failure.get("response"), result.get("response"))
     )
 
 
@@ -580,7 +595,7 @@ def is_rejudgment_failure_of(failure: dict, row: dict, *, failure_record: Rollou
         and matches_failure_class(row, {"judge_failed"})
         and row.get(RUN_ID_KEY) == failure.get(RUN_ID_KEY)
         and row.get(ATTEMPT_INDEX_KEY_NAME, 0) == failure.get(ATTEMPT_INDEX_KEY_NAME, 0)
-        and row.get("response") == failure.get("response")
+        and _same_saved_answer(failure.get("response"), row.get("response"))
     ):
         return False
     failure_id = failure.get("_ng_failure_id")

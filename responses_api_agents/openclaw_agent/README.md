@@ -43,6 +43,13 @@ on the Gym model server.
 Existing local callers may still supply their own OpenClaw provider configuration
 when `model_server` is unset.
 
+To let the model see its earlier reasoning after a tool call, add
+`--config responses_api_agents/openclaw_agent/configs/profiles/replay_reasoning.yaml` after your
+OpenClaw and vLLM model configs. This preset keeps OpenClaw’s `thinking` set to `off` and uses the
+reasoning effort configured on the model server. Omit the preset to keep the default behavior.
+If your model’s chat template discards historical reasoning, enable history in the template as well
+(for example, `chat_template_kwargs.truncate_history_thinking: false` for templates supporting that option).
+
 Compared with the previous shipped YAML, the fixed `nvinf` provider/model block
 is removed. `workspace_root`, `openclaw_agent_id`, `thinking`, `system_prompt`,
 `extra_args`, `env`, and `concurrency` now use class defaults unless overridden.
@@ -67,6 +74,8 @@ Session install/close timeouts default to 600/60 seconds.
   requests less when its estimate of the input leaves less room in `context_window`. When unset,
   OpenClaw 2026.11.5 requests half of `context_window`, at least 8,192 and at most 32,768 tokens (32,768 with
   the assumed window); 2026.6.11 requested 8,192.
+- `model_compat`: flags merged into the generated model entry's `compat` block (OpenClaw's
+  `models.providers.<id>.models[].compat`), for what the Gym model server's endpoint needs.
 - `image_input`: declare image support in sandbox sessions without prompt images (default `false`);
   prompt images declare it automatically.
 - `workspace_root`: where per-request workspaces are created and deleted
@@ -199,8 +208,17 @@ when running as root; otherwise preinstall Bash. Existing tools are preserved. N
 `/tmp/nemo-gym-openclaw-node-24.22.3-<version>`. Node archives are checked against upstream SHA-256
 sums; the installed package version is verified before caching and when reusing a cached runtime.
 OpenClaw 2026.11.5 runs exec-tool commands through a compiled process helper whose glibc build needs glibc 2.33 or
-newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. The installer checks that the helper
-loads, and session setup refuses an image where it does not with HTTP 422 instead of letting every `exec` call fail.
+newer (Debian 12, Ubuntu 22.04 or later); the musl build has no such floor. For an image with an older glibc, such
+as Debian 11 or Ubuntu 20.04, both installers put Debian 12's glibc 2.36 beside the runtime and point OpenClaw's
+Node.js alone at it with patchelf; both downloads are pinned by SHA-256. The image's own libraries, and the commands
+the agent runs, stay as they are. The in-sandbox installer needs `dpkg-deb` to unpack that glibc; with
+`sandbox_runtime_upload` the host prepares it and the sandbox needs nothing more; the host downloads it only for
+a release that ships the helper, so a release without one (2026.6.11) is served from a warm host cache with no
+network. Where the helper still does not
+load, such as an image without `dpkg-deb` or a preinstalled `sandbox_runtime_dir`, session setup refuses the image
+with HTTP 422 instead of letting every `exec` call fail.
+The refusal's failure report carries a harness failure of kind `agent_runtime_unsupported` (stage `seed`, operation
+`openclaw.setup`), so a reader of the failed rollout can tell this case from other refused seeds.
 A version-scoped `flock` serializes runtime installation and cache validation across session setup
 attempts. Missing `flock`, `curl`, CA certificates, `tar`, `gzip`, `sha256sum`, and `awk` are installed with `apt-get` or `apk` only when
 running as root. Other images receive an actionable prerequisite error. Installation errors include
@@ -289,6 +307,18 @@ their per-request timeout. Before the agent runs, the adapter connects to each g
 one is left out and reported as an `mcp_server_skipped` gap. `probe --json` exits 0 when a connection fails on
 2026.6.11 and 1 on 2026.11.5, so a grant counts as connected only when the probe exits 0 and its JSON lists the
 grant under `servers` with no diagnostic for it.
+A task's own MCP servers and skills directory reach OpenClaw too. In a borrowed task sandbox the adapter reads
+the task context file a Harbor environment server writes (`/tmp/.nemo-gym/task.json`) at seed. Each MCP server the
+task declares becomes an `mcp.servers` entry beside the grants (a URL over streamable HTTP, or over SSE when the task
+says so; a `stdio` server is started by OpenClaw in the sandbox), and is probed like a required grant: a task server
+that does not connect fails the activation before any model call. A server the environment server also grants
+(Harbor's `task_mcp_grants`), under the same name and for the same streamable HTTP endpoint, is configured once: the
+grant's entry, with its headers and timeout, and it must connect whether or not the grant is required. The task's
+skills directory is loaded through
+`skills.load.extraDirs`, and the session's skill allow list names the skills in it, so none of OpenClaw's bundled
+skills reach the model. A declaration OpenClaw cannot be given (no name, no URL or command, the name of a grant
+for another endpoint, a relative skills path, a skills directory that is missing from the sandbox or cannot be
+listed) refuses the seed, and a context file or skill file the sandbox cannot read fails it.
 Each probe runs under the same process supervisor as the agent, with its own directory and cleanup receipt, so a
 probe that exceeds its 120-second limit is stopped inside the sandbox (some providers stop only their local client on
 an exec timeout). The agent starts only after the probe's termination is confirmed, and session close stops a probe
@@ -297,7 +327,10 @@ starts; OpenClaw then logs `failed to start server "<grant>"` and runs on withou
 from the run's stderr: a required grant fails the activation with HTTP 502, and an optional one is reported as an
 `mcp_server_skipped` gap. A probe failure in a 502 or a gap names only the error kind, an HTTP status, a bootstrap
 class (such as a missing executable) and the configured server's URL origin; the probe's own output, which can
-echo server responses, stays in its files in the session directory. OpenClaw's internal `gateway`
+echo server responses, stays in its files in the session directory. Either 502 carries a failure report that
+selects a harness failure of kind `agent_route_failed` at stage `agent`, with the operation `openclaw.mcp_probe` for
+a server that failed its probe and `openclaw.mcp_startup` for one that failed when the agent started; a failure of
+the sandbox provider below a probe is linked as its cause. OpenClaw's internal `gateway`
 exec host refers to the embedded CLI process inside the borrowed sandbox.
 
 Sandbox request support is deliberately explicit:
@@ -347,6 +380,19 @@ output, usage, and `ng_agent_outcome`. HTTP errors retain their upstream status 
 `model_request_error`; unrecognized causes remain `unknown`. The environment decides whether
 to verify, retry, or fail using its outcome policy. Runtime, cancellation, and cleanup failures
 still raise errors, with transcript evidence retained by close.
+
+Sandbox sessions report these endings of OpenClaw 2026.11.5 with a cause:
+
+| Ending | Reported cause |
+| --- | --- |
+| The model's context window is exceeded | `model_context_limit` |
+| A connection error, a terminated request, or a model idle timeout | `model_transport_error` |
+| A model response stream that opens and delivers no event before the first-event timeout | `model_transport_error` |
+| OpenClaw stops the turn because the model repeated a tool call with invalid arguments, or to a tool that does not exist | `agent_invalid_output` |
+
+A turn stopped on a call that kept failing inside its tool stays `unknown`, because the failure can be the tool's.
+A run OpenClaw's reply watchdog stops ("Reply operation stalled") stays a runtime failure: the stop does not say
+whether the model or a tool made no progress.
 Usage sums observed assistant model calls, including cache reads/writes and failed final calls.
 Transcript rewrites retaining the same response ID and message count once; synthetic CLI summary
 messages carrying cumulative usage do not count again or override the model's terminal status.
