@@ -200,7 +200,7 @@ class AudioMetrics(BaseMetrics):
         verdicts = list(
             re.finditer(
                 r"Rating:[\s*_\[(]*(?P<rating>[-+]?[0-9]+(?:\.[0-9]+)?)[ \t*_\])]*"
-                r"(?P<scale>/[ \t*_]*(?P<denominator>[-+]?[0-9]+(?:\.[0-9]+)?)?)?"
+                r"(?P<scale>/[ \t*_]*(?:(?P<denominator>[-+]?[0-9]+(?:\.[0-9]+)?)(?![0-9A-Za-z]|\.[0-9]))?)?"
                 r"|Judgement:[\s*_\[]*(?P<judgement>Yes|No)\b",
                 judgement_text,
                 re.IGNORECASE,
