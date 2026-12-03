@@ -13,6 +13,11 @@
 # 2026-11-28 (HTTP 410, deployment deprecated). The default is a gateway alias: its served snapshot is not
 # pinned and is not echoed in the response, so record the alias, the effort and the run date next to
 # every number.
+# Every judge request carries reasoning.effort, and HLE_DIAMOND_JUDGE_EFFORT only picks its level. For a
+# judge model that rejects a reasoning parameter, add judge_openai_no_reasoning.yaml to the same token; it
+# removes the reasoning block from the judge request:
+#   gym eval run --benchmark hle_diamond --split benchmark \
+#     '+config_paths=[benchmarks/hle_diamond/judge_openai.yaml,benchmarks/hle_diamond/judge_openai_no_reasoning.yaml]' ...
 hle_diamond_judge_model:
   responses_api_models:
     openai_model:
@@ -32,7 +37,7 @@ hle_diamond_equivalence_llm_judge_resources_server:
         type: responses_api_models
         name: hle_diamond_judge_model
       # Merged into each preset's judge_responses_create_params, so a preset's own max_output_tokens stays.
-      # A judge model that rejects a reasoning parameter needs this key removed, not just another level.
+      # judge_openai_no_reasoning.yaml removes this block for a judge model that rejects a reasoning parameter.
       judge_responses_create_params:
         reasoning:
           effort: ${oc.env:HLE_DIAMOND_JUDGE_EFFORT,medium}
