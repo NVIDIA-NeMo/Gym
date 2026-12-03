@@ -66,8 +66,11 @@ bash -lc '
     + ENSURE_RAY_INSTALLED
     # Ray applies the wait above only to the head waiting for workers: a worker gives up on a late
     # head after ~40s (GcsClient connect timeout), so workers first wait for the head's GCS port.
-    # Node 0 is the head here as in the fallback below: the prelude takes RAY_HEAD_NODE_IP from it.
+    # The step's first node is the head, as in the fallback below. The prelude's address is the allocation's first
+    # node, so the head's own address is read from the component's exported host.
     + """
+    head_ip=$(getent hosts "${{{head_host_var}:-}}" | cut -d" " -f1)
+    if [ -n "$head_ip" ]; then export RAY_HEAD_NODE_IP="$head_ip:6379"; fi
     if [ "${{SLURM_NODEID:-0}}" != "0" ]; then
         echo "Waiting up to ${{RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT}}s for the Ray head at $RAY_HEAD_NODE_IP..."
         deadline=$((SECONDS + RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT))
@@ -189,7 +192,7 @@ def escape_for_single_quoted_block(body: str) -> str:
     return body.replace("'", "'\"'\"'")
 
 
-def render_vllm_ray_symmetric_run(inner_cmd: str, total_nodes: int, resource_flags: str) -> str:
+def render_vllm_ray_symmetric_run(inner_cmd: str, total_nodes: int, resource_flags: str, head_host_var: str) -> str:
     """Render the Ray head/worker bootstrap that wraps a single vLLM instance's TP/PP command so
     it spans multiple Slurm nodes.
 
@@ -202,6 +205,7 @@ def render_vllm_ray_symmetric_run(inner_cmd: str, total_nodes: int, resource_fla
     # what the quoting is meant to preserve.
     return _VLLM_RAY_SYMMETRIC_RUN.format(
         total_nodes=total_nodes,
+        head_host_var=head_host_var,
         resource_flags=escape_for_single_quoted_block(resource_flags),
         inner_cmd=escape_for_single_quoted_block(inner_cmd),
     )

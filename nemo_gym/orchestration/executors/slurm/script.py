@@ -86,6 +86,7 @@ from nemo_gym.orchestration.services import (
     RayServiceConfig,
     ServiceConfig,
     VllmNodeServiceConfig,
+    VllmPDServiceConfig,
     VllmPDTierConfig,
     VllmServiceConfig,
     component_step_name,
@@ -299,7 +300,9 @@ def pool_nodes_var(pool: str) -> str:
 
 def _places_services(config: SubmitConfig, is_multi_node: bool) -> bool:
     """Whether the script declares the allocation's host array to place services with."""
-    return is_multi_node or any(s.node_pool for s in config.deployed_services.values())
+    return is_multi_node or any(
+        s.node_pool or isinstance(s, VllmPDServiceConfig) for s in config.deployed_services.values()
+    )
 
 
 def _render_gym_exports(config: SubmitConfig, compute: SlurmComputeConfig) -> list[str]:
@@ -346,22 +349,16 @@ def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_mul
     return "\n".join(lines)
 
 
-def _ray_worker_ranges(
-    service: RayServiceConfig, compute: SlurmComputeConfig, head_node: int
-) -> dict[str, tuple[int, int]]:
-    """Each spanned pool's worker nodes as (first index, count): every node but the head.
-
-    The head is the driver's node, which is always the first node of some pool.
-    """
+def _ray_worker_nodes(service: RayServiceConfig, compute: SlurmComputeConfig, head_node: int) -> dict[str, list[int]]:
+    """Each spanned pool's worker nodes: every node of it but the head, which need not be the pool's first."""
     offsets = _pool_offsets(compute)
-    ranges: dict[str, tuple[int, int]] = {}
+    workers: dict[str, list[int]] = {}
     for pool in service.node_pools:
         start, count = offsets[pool]
-        if start == head_node:
-            start, count = start + 1, count - 1
-        if count > 0:
-            ranges[pool] = (start, count)
-    return ranges
+        nodes = [node for node in range(start, start + count) if node != head_node]
+        if nodes:
+            workers[pool] = nodes
+    return workers
 
 
 def _render_ray_head_addresses(config: SubmitConfig, compute: SlurmComputeConfig) -> str:
@@ -378,8 +375,12 @@ def _render_ray_head_addresses(config: SubmitConfig, compute: SlurmComputeConfig
     for name, service in services.items():
         ip = f"$(getent hosts ${{gym_nodes[{head_node}]}} | awk '{{print $1}}')"
         lines.append(f'export {ray_head_address_var(name)}="{ip}:{service.port}"')
-        for pool, (start, count) in _ray_worker_ranges(service, compute, head_node).items():
-            lines.append(f'export {ray_workers_var(name, pool)}="$(IFS=,; echo "${{gym_nodes[*]:{start}:{count}}}")"')
+        for pool, nodes in _ray_worker_nodes(service, compute, head_node).items():
+            if nodes == list(range(nodes[0], nodes[0] + len(nodes))):
+                hosts = f'$(IFS=,; echo "${{gym_nodes[*]:{nodes[0]}:{len(nodes)}}}")'
+            else:
+                hosts = ",".join(f"${{gym_nodes[{node}]}}" for node in nodes)
+            lines.append(f'export {ray_workers_var(name, pool)}="{hosts}"')
     return "\n".join(lines)
 
 
@@ -392,7 +393,7 @@ def _launch_specs(
         if isinstance(service, DeclarativeServiceConfig):
             continue
         for path, part in walk_components(name, service):
-            part = _with_vllm_traces(component_step_name(path), part, config, compute, driver_node)
+            part = _with_vllm_traces(path, part, config, compute, plan)
             launched.append((path, part.launch(plan.component(path), plan)))
     return launched
 
@@ -402,10 +403,10 @@ def _node_list_vars(config: SubmitConfig, compute: SlurmComputeConfig, plan: Pla
     own name, and any other set of several nodes a component was given under one named after the component."""
     head_node = plan.component(DRIVER_COMPONENT).nodes[0]
     found: dict[tuple[int, ...], str] = {
-        tuple(range(start, start + count)): ray_workers_var(name, pool)
+        tuple(nodes): ray_workers_var(name, pool)
         for name, service in config.deployed_services.items()
         if isinstance(service, RayServiceConfig)
-        for pool, (start, count) in _ray_worker_ranges(service, compute, head_node).items()
+        for pool, nodes in _ray_worker_nodes(service, compute, head_node).items()
     }
     pool_ranges = {tuple(nodes) for nodes in plan.pools.values()}
     for component in plan.components:
@@ -502,31 +503,8 @@ def _health_checks(specs: list[LaunchSpec]) -> list[str]:
     return first + per_node
 
 
-def _vllm_api_node(
-    service: VllmServiceConfig, compute: SlurmComputeConfig, driver_node: int | None, total_nodes: int
-) -> int | None:
-    """The allocation node whose vLLM API server a `localhost` endpoint would reach, or None when the
-    service runs an API on more than one node (one server per pool node, Ray Serve replicas across nodes).
-
-    Mirrors the placement the command builders and `_service_nodelist` produce: a pinned service
-    answers on its pool's first node, an unpinned multi-node service on node 0, and an unpinned
-    single-node service beside the driver.
-    """
-    nodes = _service_nodes(service, compute, total_nodes)
-    if isinstance(service, VllmPDTierConfig) and service.server_per_node and nodes > 1:
-        return None
-    gpus_per_node_values = [p.gpus_per_node for p in compute.node_pools.values() if p.gpus_per_node is not None]
-    if nodes > 1 and effective_ray_serve(service, nodes, gpus_per_node_values):
-        return None
-    if service.node_pool is not None:
-        return _pool_offsets(compute)[service.node_pool][0]
-    if _vllm_spans_multiple_nodes(service, total_nodes):
-        return 0
-    return driver_node if driver_node is not None else 0
-
-
 def _with_vllm_traces(
-    name: str, service: ServiceConfig, config: SubmitConfig, compute: SlurmComputeConfig, driver_node: int | None
+    path: str, service: ServiceConfig, config: SubmitConfig, compute: SlurmComputeConfig, plan: Plan
 ) -> ServiceConfig:
     """The service with vLLM request tracing switched on, when `otel.vllm_traces` asks for it.
 
@@ -535,17 +513,22 @@ def _with_vllm_traces(
     them without knowing about tracing. A service's explicit env wins over the defaults here.
 
     vLLM exports to `localhost`, so only a service whose single API server runs on the collector's
-    node is traced. A service answering on another node, or on several nodes, is left alone rather
+    node, as the plan placed both, is traced. A service answering on another node, or on several nodes, is left alone rather
     than pointed at a collector it cannot reach.
     """
     if not (otel_active(config) and config.otel.vllm_traces and isinstance(service, VllmServiceConfig)):
         return service
-    total_nodes, _ = _node_totals(compute)
-    collector_node = driver_node if driver_node is not None else 0
-    if _vllm_api_node(service, compute, driver_node, total_nodes) != collector_node:
+    nodes = plan.component(path).nodes
+    if not nodes or nodes[0] != plan.component(DRIVER_COMPONENT).nodes[0]:
+        return service
+    gpus_per_node_values = [p.gpus_per_node for p in compute.node_pools.values() if p.gpus_per_node is not None]
+    if len(nodes) > 1 and (
+        (isinstance(service, VllmPDTierConfig) and service.server_per_node)
+        or effective_ray_serve(service, len(nodes), gpus_per_node_values)
+    ):
         return service
     extra_args = f"{service.extra_args} {vllm_traces_flag()}".strip()
-    env = {**vllm_traces_env(config.otel.component, name), **service.env}
+    env = {**vllm_traces_env(config.otel.component, component_step_name(path)), **service.env}
     return service.model_copy(update={"extra_args": extra_args, "env": env})
 
 
@@ -1038,7 +1021,6 @@ def build_sbatch_script(
         if block
     )
 
-    offsets = _pool_offsets(compute)
     observed = otel_active(config)
     instrumented = gym_telemetry_active(config)
 
@@ -1130,13 +1112,8 @@ def build_sbatch_script(
     extra_flags = [f"--model-type {shlex.quote(policy_type)}"] if policy_type else []
     driver_env = dict(config.driver.env)
     for name in config.deferred_host_services:
-        # The host is the node answering the service's API, which only the running job knows.
-        service = config.services[name]
-        if service.node_pool is not None:
-            first_node = offsets[service.node_pool][0]
-        else:
-            first_node = _vllm_api_node(service, compute, driver_node, total_nodes) or 0
-        driver_env[service_host_env_var(name)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{first_node}]"
+        # The host is the first node the plan gave the service, which only the running job knows.
+        driver_env[service_host_env_var(name)] = f"{RUNTIME_ENV_PREFIX}gym_nodes[{plan.component(name).nodes[0]}]"
     for var in config.runtime_api_key_vars:
         driver_env.setdefault(var, f"{RUNTIME_ENV_PREFIX}{var}")
     if instrumented:

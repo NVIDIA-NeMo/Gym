@@ -304,7 +304,11 @@ def _pack(
             placed[path] = ([node], ids)
             continue
         per_node = capacity[candidates[0]]
-        needed_nodes = -(-total // per_node)
+        # A tensor-parallel group never crosses nodes, so a node holds whole groups only: count group slots per node,
+        # not GPUs.
+        slots = per_node // request.gpus_per_group
+        groups = request.replicas * request.groups_per_replica
+        needed_nodes = -(-groups // slots) if slots else groups
         whole = [node for node in candidates if len(free[node]) == capacity[node]]
         if len(whole) < needed_nodes:
             raise ValueError(
@@ -313,18 +317,25 @@ def _pack(
                 f"but only {len(whole)} are free. Free GPUs per node: {_describe_free({n: free[n] for n in candidates})}. "
                 "Reorder or pin the services, reduce parallelism, or add a node."
             )
-        taken = whole[:needed_nodes]
-        if (
-            request.replicas > 1
-            and needed_nodes > 1
-            and request.replicas % needed_nodes
-            and not effective_ray_serve(part, needed_nodes, [per_node])
+        # Data-parallel ranks are shared equally by the nodes, so the node count must divide the replicas, and
+        # each node's share must still fit; the smallest such count is taken.
+        spread = request.replicas > 1 and not effective_ray_serve(part, needed_nodes, [per_node])
+        first_fit = needed_nodes
+        while (
+            first_fit <= len(whole)
+            and spread
+            and first_fit > 1
+            and (request.replicas % first_fit or (request.replicas // first_fit) * request.groups_per_replica > slots)
         ):
+            first_fit += 1
+        if first_fit > len(whole):
             raise ValueError(
                 f"Service '{path}' has number_of_instances={request.replicas}, which must be evenly divisible by the "
-                f"number of nodes it spans ({needed_nodes}) for multi-node data-parallel deployment - each node "
-                "hosts an equal share of the data-parallel replicas."
+                f"number of nodes it spans for multi-node data-parallel deployment - each node hosts an equal share "
+                f"of the data-parallel replicas. No whole-node count from {needed_nodes} to {len(whole)} divides it."
             )
+        needed_nodes = first_fit
+        taken = whole[:needed_nodes]
         for node in taken:
             free[node] = []
         placed[path] = (taken, None)
@@ -383,7 +394,7 @@ def plan_slurm(config: SubmitConfig, compute: SlurmComputeConfig) -> Plan:
                 gpus=gpus,
                 pool=getattr(part, "node_pool", None),
                 gpus_per_node=gpus_per_node,
-                ports=part.ports(nodes=len(nodes)),
+                ports=part.ports(nodes=len(nodes), gpus_per_node=gpus_per_node),
             )
         )
     components.append(PlannedComponent(path=DRIVER_COMPONENT, service=DRIVER_COMPONENT, nodes=[driver]))

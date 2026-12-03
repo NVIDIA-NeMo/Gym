@@ -644,15 +644,17 @@ class SubmitConfig(StrictModel):
         # A saved config holds the policy binding, and the resolved references, that submit settled.
         if not saved_config:
             self._reject_pool_variable_references()
-        if isinstance(compute, SlurmComputeConfig) and len(compute.node_pools) > 1:
-            for service in self.services.values():
-                if isinstance(service, VllmServiceConfig) and service.node_pool is None:
-                    service._defer_host = True
+        multi_node = isinstance(compute, SlurmComputeConfig) and sum(p.nodes for p in compute.node_pools.values()) > 1
         for bench_name, benchmark in self.driver.benchmarks.items():
             self._bind_policy(bench_name, benchmark, saved_config=saved_config)
             derived_policy_keys = set(_POLICY_VARS) if saved_config and benchmark.policy_service else set()
             if benchmark.command is not None and benchmark.run.keys() - derived_policy_keys:
                 raise ValueError(f"Benchmark '{bench_name}' {_COMMAND_AND_RUN}")
+            # The driver follows its policy, so that one is reached on localhost; another unpinned service may be
+            # packed onto another node, which only the running job knows.
+            for name, service in self.services.items():
+                if isinstance(service, VllmServiceConfig) and service.node_pool is None:
+                    service._defer_host = multi_node and name != benchmark.policy_service
             try:
                 benchmark.run, deferred = resolve_service_refs(benchmark.run, self.services)
             except ValueError as e:
@@ -666,7 +668,7 @@ class SubmitConfig(StrictModel):
             name
             for name, service in self.services.items()
             if isinstance(service, BaseModelServiceConfig)
-            and (service.node_pool is not None or service._defer_host)
+            and (service.node_pool is not None or (multi_node and isinstance(service, VllmServiceConfig)))
             and f"oc.env:{service_host_env_var(name)}" in runs
             and service_host_env_var(name) not in {service_host_env_var(n) for n in self._deferred_host_services}
         }

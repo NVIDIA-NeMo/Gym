@@ -432,3 +432,41 @@ def test_a_dry_run_prints_the_plan_before_the_scripts(capsys):
     out = capsys.readouterr().out
     assert "[dry-run] plan (allocation node indexes):\n  pool all: nodes 0-2\n  policy: nodes 0  gpus 0-3" in out
     assert out.index("[dry-run] plan") < out.index("[dry-run] sbatch script")
+
+
+FOUR_NODES = {"gpu": {"partition": "batch", "nodes": 4, "ntasks_per_node": 1, "gpus_per_node": 8}}
+THREE_NODES = {"gpu": {"partition": "batch", "nodes": 3, "ntasks_per_node": 1, "gpus_per_node": 8}}
+
+
+def test_tensor_parallel_groups_that_do_not_pack_into_a_node_take_a_node_each():
+    # TP6 leaves two GPUs idle on a node: four groups need four nodes, not ceil(24 / 8) = 3.
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=6, pipeline_parallel_size=4)}, pools=FOUR_NODES)
+    assert _plan(config).component("policy").nodes == [0, 1, 2, 3]
+    three = {**FOUR_NODES, "gpu": {**FOUR_NODES["gpu"], "nodes": 3}}
+    with pytest.raises(ValueError, match="needs 24 GPUs.*4 whole node"):
+        _plan(_config({"policy": _vllm(8000, tensor_parallel_size=6, pipeline_parallel_size=4)}, pools=three))
+
+
+def test_small_tensor_parallel_groups_share_nodes_when_they_fit():
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=3, pipeline_parallel_size=4)}, pools=FOUR_NODES)
+    assert _plan(config).component("policy").nodes == [0, 1]
+
+
+def test_data_parallel_replicas_spread_over_the_smallest_node_count_that_divides_them():
+    # TP4 x 3 replicas: two nodes would hold three groups but not share them equally; three nodes do.
+    config = _config({"policy": _vllm(8000, tensor_parallel_size=4, number_of_instances=3)}, pools=THREE_NODES)
+    assert _plan(config).component("policy").nodes == [0, 1, 2]
+    two = {"gpu": {**THREE_NODES["gpu"], "nodes": 2}}
+    with pytest.raises(ValueError, match="evenly divisible"):
+        _plan(_config({"policy": _vllm(8000, tensor_parallel_size=4, number_of_instances=3)}, pools=two))
+
+
+def test_a_ray_serve_gateway_may_use_the_unused_data_parallel_rpc_port_for_its_api():
+    gateway = _vllm(13345, tensor_parallel_size=8, pipeline_parallel_size=2, number_of_instances=2, use_ray_serve=True)
+    assert _plan(_config({"policy": gateway}, pools=FOUR_NODES)).component("policy").nodes == [0, 1, 2, 3]
+
+
+def test_ordinary_multi_node_data_parallel_still_rejects_a_port_clash_with_its_rpc_port():
+    service = _vllm(13345, tensor_parallel_size=8, number_of_instances=2)
+    with pytest.raises(ValueError, match="13345"):
+        _plan(_config({"policy": service}, pools=FOUR_NODES))

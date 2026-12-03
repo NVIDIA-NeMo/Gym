@@ -127,9 +127,9 @@ srun --overlap --nodelist="${GYM_POOL_PREFILL_NODES}" --nodes=4 --ntasks=4 --no-
 export VLLM_NIXL_SIDE_CHANNEL_PORT=5600
 exec bash -lc '"'"'
     if [ "$SLURM_NODEID" = "0" ]; then
-        vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 4 --data-parallel-size-local 1 --data-parallel-address ${gym_nodes[0]} --data-parallel-rpc-port 13345
+        vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 4 --data-parallel-size-local 1 --data-parallel-address "${GYM_SERVICE_POLICY_PREFILL_HOST}" --data-parallel-rpc-port 13345
     else
-        vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 4 --data-parallel-size-local 1 --data-parallel-address ${gym_nodes[0]} --data-parallel-rpc-port 13345 --headless --data-parallel-start-rank $(( SLURM_NODEID * 1 ))
+        vllm serve /ckpt --port 8001 --tensor-parallel-size 4 --served-model-name super35 --max-model-len 131072 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 4 --data-parallel-size-local 1 --data-parallel-address "${GYM_SERVICE_POLICY_PREFILL_HOST}" --data-parallel-rpc-port 13345 --headless --data-parallel-start-rank $(( SLURM_NODEID * 1 ))
     fi
 '"'"'' &
 POLICY_PREFILL_PID=$!
@@ -140,9 +140,9 @@ export VLLM_NIXL_SIDE_CHANNEL_PORT=5601
 export NCCL_DEBUG=WARN
 exec bash -lc '"'"'
     if [ "$SLURM_NODEID" = "0" ]; then
-        vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 6 --data-parallel-size-local 1 --data-parallel-address ${gym_nodes[4]} --data-parallel-rpc-port 13346
+        vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 6 --data-parallel-size-local 1 --data-parallel-address "${GYM_SERVICE_POLICY_DECODE_HOST}" --data-parallel-rpc-port 13346
     else
-        vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 6 --data-parallel-size-local 1 --data-parallel-address ${gym_nodes[4]} --data-parallel-rpc-port 13346 --headless --data-parallel-start-rank $(( SLURM_NODEID * 1 ))
+        vllm serve /ckpt --port 8002 --tensor-parallel-size 4 --served-model-name super35 --kv-transfer-config '"'"'"'"'"'"'"'"'{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"}'"'"'"'"'"'"'"'"' --data-parallel-size 6 --data-parallel-size-local 1 --data-parallel-address "${GYM_SERVICE_POLICY_DECODE_HOST}" --data-parallel-rpc-port 13346 --headless --data-parallel-start-rank $(( SLURM_NODEID * 1 ))
     fi
 '"'"'' &
 POLICY_DECODE_PID=$!

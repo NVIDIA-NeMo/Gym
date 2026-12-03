@@ -10,7 +10,7 @@
 
 # Plan (node indexes of the allocation):
 #   pool compute: nodes 0-3
-#   vllm_model: nodes 0-3  gpus all  ports port=8000 data_parallel_rpc_port=13345
+#   vllm_model: nodes 0-3  gpus all  ports port=8000
 #   driver: nodes 0
 #   otel_collector: nodes 0
 
@@ -35,7 +35,7 @@ export GYM_SERVICE_VLLM_MODEL_PORT=8000
 export GYM_OTEL_COLLECTOR_HOST="${gym_nodes[0]}"
 echo "[gym] topology"
 echo "[gym]   pool compute: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}"
-echo "[gym]   vllm_model: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}  gpus all  ports port=8000 data_parallel_rpc_port=13345"
+echo "[gym]   vllm_model: nodes ${gym_nodes[0]} ${gym_nodes[1]} ${gym_nodes[2]} ${gym_nodes[3]}  gpus all  ports port=8000"
 echo "[gym]   driver: nodes ${gym_nodes[0]}"
 echo "[gym]   otel_collector: nodes ${gym_nodes[0]}"
 export GYM_POOL_COMPUTE_NODES="$(IFS=,; echo "${gym_nodes[*]:0:4}")"
@@ -50,6 +50,8 @@ srun --overlap --nodes=4 --ntasks=4 --no-container-mount-home --container-mounts
     export RAY_SERVE_QUEUE_LENGTH_RESPONSE_DEADLINE_S=1.0
     export RAY_SERVE_PROXY_PREFER_LOCAL_NODE_ROUTING=0
     command -v ray >/dev/null 2>&1 || pip install -q "ray[default,serve]==2.59.0"
+    head_ip=$(getent hosts "${GYM_SERVICE_VLLM_MODEL_HOST:-}" | cut -d" " -f1)
+    if [ -n "$head_ip" ]; then export RAY_HEAD_NODE_IP="$head_ip:6379"; fi
     if [ "${SLURM_NODEID:-0}" != "0" ]; then
         echo "Waiting up to ${RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT}s for the Ray head at $RAY_HEAD_NODE_IP..."
         deadline=$((SECONDS + RAY_SYMMETRIC_RUN_CLUSTER_WAIT_TIMEOUT))

@@ -2536,8 +2536,12 @@ def test_each_tier_coordinates_on_its_own_head(tmp_path):
     # Pointing both tiers at the allocation's head node would make prefill rank 0 and
     # decode rank 0 try to coordinate through the same address and port.
     script = _pd_script(tmp_path)
-    assert "--data-parallel-address ${gym_nodes[0]} --data-parallel-rpc-port 13345" in _step(script, "policy-prefill")
-    assert "--data-parallel-address ${gym_nodes[4]} --data-parallel-rpc-port 13346" in _step(script, "policy-decode")
+    assert '--data-parallel-address "${GYM_SERVICE_POLICY_PREFILL_HOST}" --data-parallel-rpc-port 13345' in _step(
+        script, "policy-prefill"
+    )
+    assert '--data-parallel-address "${GYM_SERVICE_POLICY_DECODE_HOST}" --data-parallel-rpc-port 13346' in _step(
+        script, "policy-decode"
+    )
 
 
 def test_the_tiers_take_separate_node_ranges(tmp_path):
@@ -3067,12 +3071,13 @@ def test_vllm_traces_follow_the_collector_to_a_later_pool_and_skip_the_unpinned_
     assert "Waiting for judge at http://localhost:9000" in script
 
 
-def test_vllm_traces_reach_the_unpinned_api_when_the_collector_is_on_node_0(tmp_path):
+def test_vllm_traces_reach_only_the_apis_the_plan_put_beside_the_collector(tmp_path):
     script = _traced_script(
         tmp_path, {"policy": _vllm(8000, "gpu", tensor_parallel_size=4), "judge": _UNPINNED_JUDGE}, _TWO_POOLS
     )
     assert _TRACES_FLAG in _step(script, "policy")
-    assert _TRACES_FLAG in _step(script, "judge")
+    # The judge fills the second node, away from the collector on the policy's node.
+    assert _TRACES_FLAG not in _step(script, "judge")
 
 
 def test_vllm_traces_skip_a_tier_with_one_server_per_node(tmp_path):
@@ -4046,3 +4051,72 @@ def test_start_after_components_on_a_service_without_components_is_refused(tmp_p
                 "job": {"output_path": str(tmp_path / "jobs")},
             }
         )
+
+
+_ONE_EIGHT_GPU_NODE = {"gpu": {"partition": "batch", "nodes": 1, "ntasks_per_node": 1, "gpus_per_node": 8}}
+_TWO_EIGHT_GPU_NODES = {"gpu": {"partition": "batch", "nodes": 2, "ntasks_per_node": 1, "gpus_per_node": 8}}
+_THREE_EIGHT_GPU_NODES = {"gpu": {"partition": "batch", "nodes": 3, "ntasks_per_node": 1, "gpus_per_node": 8}}
+
+
+def test_a_single_node_prefill_decode_pair_without_pools_declares_the_node_array_its_router_reads(tmp_path):
+    services = {
+        "policy": {
+            "type": "vllm_pd",
+            "container": "img",
+            "model": "/ckpt",
+            "prefill": {"tensor_parallel_size": 2},
+            "decode": {"tensor_parallel_size": 2},
+        }
+    }
+    config = SubmitConfig.model_validate(
+        {
+            "services": services,
+            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _ONE_EIGHT_GPU_NODE}},
+            "driver": {"container": "img", "benchmarks": {"b": {"run": _policy_run()}}},
+            "job": {"output_path": str(tmp_path / "jobs")},
+        }
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "b")
+    assert script.index("gym_nodes=(") < script.index("vllm-router")
+    assert '--prefill "http://${gym_nodes[0]}:8001"' in _step(script, "policy")
+
+
+def test_the_driver_receives_the_planned_host_of_a_pinned_service_that_is_not_the_first_of_its_pool(tmp_path):
+    # TP8 policy fills node 0 of the pool; the TP4 judge pinned to the same pool is packed onto node 1.
+    config = SubmitConfig.model_validate(
+        {
+            "services": {
+                "policy": _vllm(8000, "gpu", tensor_parallel_size=8),
+                "judge": _vllm(8100, "gpu", tensor_parallel_size=4),
+            },
+            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _TWO_EIGHT_GPU_NODES}},
+            "driver": {
+                "container": "img",
+                "benchmarks": {"b": {"run": {**_policy_run(), "judge_url": "service:judge.url"}}},
+            },
+            "job": {"output_path": str(tmp_path / "jobs")},
+        }
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "b")
+    driver = next(line for line in script.splitlines() if "--output=logs/driver-$SLURM_JOB_ID.log" in line)
+    assert "GYM_SERVICE_JUDGE_HOST=${gym_nodes[1]}" in driver
+
+
+def test_a_ray_service_whose_head_is_not_the_first_node_of_its_pool_gets_every_other_node_as_worker(tmp_path):
+    # The TP8 policy takes node 0; the TP4 policy-bound model lands on node 1, where the Ray head runs.
+    config = SubmitConfig.model_validate(
+        {
+            "services": {
+                "big": _vllm(8001, "gpu", tensor_parallel_size=8),
+                "policy": _vllm(8000, "gpu", tensor_parallel_size=4),
+                "ray": {"type": "ray", "container": "img", "node_pools": ["gpu"]},
+            },
+            "compute": {"hsg": {"type": "slurm", "account": "acct", "node_pools": _THREE_EIGHT_GPU_NODES}},
+            "driver": {"container": "img", "benchmarks": {"b": {"run": _policy_run()}}},
+            "job": {"output_path": str(tmp_path / "jobs")},
+        }
+    )
+    script = build_sbatch_script(config, "b", config.driver.benchmarks["b"], config.compute["hsg"], tmp_path / "b")
+    workers = next(line for line in script.splitlines() if line.startswith("export GYM_RAY_RAY_GPU_WORKERS="))
+    assert workers == 'export GYM_RAY_RAY_GPU_WORKERS="${gym_nodes[0]},${gym_nodes[2]}"'
+    assert "--nodes=2 --ntasks=2" in _step(script, "ray_gpu_workers")

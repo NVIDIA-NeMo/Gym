@@ -1014,7 +1014,7 @@ def test_two_referenced_pinned_services_sharing_a_host_variable_are_rejected():
 
 
 def test_an_unpinned_service_is_deferred_when_the_job_has_several_pools():
-    cfg = _run(url="service:svc.url")
+    cfg = _run(url="service:svc.url", policy_model={})
     config = SubmitConfig.model_validate({**cfg, "compute": POOLS, "services": {"svc": SERVICE}})
     assert config.driver.benchmarks["gsm8k"].run["url"] == "http://${oc.env:GYM_SERVICE_SVC_HOST}:8000/v1"
     assert config.deferred_host_services == ["svc"]

@@ -143,8 +143,9 @@ class BaseServiceConfig(HostEnvRefs, StrictModel):
             if info is None or info.annotation not in (int, int | None):
                 raise TypeError(f"{cls.__name__}.port_fields names '{field}', which is not an integer field")
 
-    def ports(self, *, nodes: int = 1) -> dict[str, int]:
-        """The ports this service holds when it runs on `nodes` nodes, by field name. A field left unset is not one."""
+    def ports(self, *, nodes: int = 1, gpus_per_node: int | None = None) -> dict[str, int]:
+        """The ports this service holds when it runs on `nodes` nodes of `gpus_per_node` GPUs, by field name.
+        A field left unset is not one."""
         return {field: value for field in self.port_fields if (value := getattr(self, field)) is not None}
 
     def components(self, name: str) -> dict[str, "BaseServiceConfig"]:
@@ -231,10 +232,12 @@ class VllmServiceConfig(BaseModelServiceConfig):
 
     port_fields: ClassVar[tuple[str, ...]] = ("port", "data_parallel_rpc_port")
 
-    def ports(self, *, nodes: int = 1) -> dict[str, int]:
-        # The coordination port is only bound by data-parallel ranks that span nodes.
-        ports = super().ports(nodes=nodes)
-        if not (nodes > 1 and self.number_of_instances > 1):
+    def ports(self, *, nodes: int = 1, gpus_per_node: int | None = None) -> dict[str, int]:
+        # The coordination port is only bound by data-parallel ranks that span nodes; a Ray Serve gateway starts
+        # independent engines and never passes it.
+        ports = super().ports(nodes=nodes, gpus_per_node=gpus_per_node)
+        gpus = [] if gpus_per_node is None else [gpus_per_node]
+        if not (nodes > 1 and self.number_of_instances > 1) or effective_ray_serve(self, nodes, gpus):
             ports.pop("data_parallel_rpc_port", None)
         return ports
 
@@ -276,8 +279,9 @@ class VllmServiceConfig(BaseModelServiceConfig):
         # A pinned service's data-parallel ranks coordinate on its own pool's head. Pointing them at the
         # allocation's head node instead would make two tiers of a prefill/decode pair coordinate through one rank 0.
         # A service that is not pinned but starts on a later node coordinates there too; the default is node 0.
+        # The array of node names exists only in the batch shell, so the nested shell reads the component's exported host.
         head = (
-            f"${{gym_nodes[{planned.nodes[0]}]}}"
+            f'"${{{service_host_env_var(planned.path)}}}"'
             if planned.pool is not None or planned.nodes[0] != 0
             else '"$HEAD_NODE_IP"'
         )
@@ -335,7 +339,9 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 # No multi-node Ray cluster to join: the gateway starts its own local Ray instance.
                 command = f'bash -lc "{quoted}"'
             else:
-                command = render_vllm_ray_symmetric_run(f'bash -c "{quoted}"', command_nodes, resource_flags)
+                command = render_vllm_ray_symmetric_run(
+                    f'bash -c "{quoted}"', command_nodes, resource_flags, service_host_env_var(planned.path)
+                )
         elif command_nodes > 1 and self.number_of_instances > 1:
             # Data-parallel replicas span nodes. vLLM's Ray-based DP placement does not spread ranks across nodes, so
             # real multi-node DP runs one `vllm serve` per node: the head node's serves the API and coordinates,
@@ -379,7 +385,10 @@ class VllmServiceConfig(BaseModelServiceConfig):
                 # One instance whose parallel footprint spans nodes, on vLLM's own Ray core executor (not Ray
                 # Serve). The `ray` CLI is installed on the fly when the image lacks it.
                 command = render_vllm_ray_symmetric_run(
-                    plain + " --distributed-executor-backend ray", command_nodes, resource_flags
+                    plain + " --distributed-executor-backend ray",
+                    command_nodes,
+                    resource_flags,
+                    service_host_env_var(planned.path),
                 )
             else:
                 command = plain
