@@ -324,17 +324,33 @@ async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch)
     assert "cp -R" in commands[-1] and not logs.exists()
 
 
+# A timeout(1) that signals only the process that it starts, as BusyBox's does, and uutils' with -s KILL.
+CHILD_ONLY_TIMEOUT = """#!/bin/sh
+[ "$1" = -s ] && { signal=$2; shift 2; }
+limit=$1; shift
+"$@" & child=$!
+(sleep "$limit"; kill -s "${signal:-TERM}" "$child") >/dev/null 2>&1 & watcher=$!
+wait "$child"; status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"""
+
+
 @requires_timeout
 @pytest.mark.asyncio
+@pytest.mark.parametrize("implementation", ["host", "child_only"])
 @pytest.mark.parametrize("tool", ["mkdir", "cp"])
-async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch, tool):
+async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch, tool, implementation):
     # A mkdir or a cp that is still running at the limit, and that would write after it.
-    late = tmp_path / "late"
-    slow = tmp_path / "bin" / tool
-    slow.parent.mkdir()
-    slow.write_text(f'#!/bin/sh\nsleep 3\ntouch "{late}"\n')
-    slow.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{slow.parent}{os.pathsep}{os.environ['PATH']}")
+    late, pid = tmp_path / "late", tmp_path / "pid"
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / tool).write_text(f'#!/bin/sh\necho $$ > "{pid}"\nsleep 3\ntouch "{late}"\n')
+    if implementation == "child_only":
+        (tools / "timeout").write_text(CHILD_ONLY_TIMEOUT)
+    for path in tools.iterdir():
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
     state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(tmp_path / "logs"))
     monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
     artifacts = await state.collect_artifacts()
@@ -342,6 +358,13 @@ async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch, tool
     # The copy's command has ended in the sandbox when the capture returns, and it wrote nothing after its limit.
     assert "cp -R" in commands[-1] and len(state.session.sandbox.processes) == len(commands)
     assert all(process.returncode is not None for process in state.session.sandbox.processes)
+    # The slow tool ends at the limit, or, when the limit missed it, after its late write.
+    for _ in range(80):
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        await asyncio.sleep(0.05)
     assert not late.exists()
 
 

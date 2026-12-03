@@ -113,9 +113,10 @@ def parse_artifact_observations(
 _COPY_TIMEOUT_S = 120
 # The time kept free after that limit for the copy's command to return, and once more after it for the capture to end.
 _COPY_RESERVE_S = 1.0
-# Copies the directory $1, if it exists, into the directory $2, which it creates. The copy replaces the shell, so that
-# a timeout(1) that signals only the process that it started ends the copy.
-_COPY_SCRIPT = '[ ! -d "$1" ] || { mkdir -p "$2" && exec cp -R "$1"/. "$2"/; }'
+# Copies the directory $1, if it exists, into the directory $2, which it creates within $3 seconds. A timeout(1)
+# that signals only the process that it runs (BusyBox's, and uutils' with -s KILL) ends no child of the shell, so
+# mkdir runs under a timeout of its own and the copy replaces the shell.
+_COPY_SCRIPT = '[ ! -d "$1" ] || { timeout -s KILL "$3" mkdir -p "$2" && exec cp -R "$1"/. "$2"/; }'
 
 
 @dataclass
@@ -236,7 +237,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             return
         projects = f"{self.session.session_dir}/config/projects"
         target = f"{self.logs_dir}/sessions/projects"
-        command = f"timeout -s KILL {limit} sh -c {quote(_COPY_SCRIPT)} sh {quote(projects)} {quote(target)}"
+        command = f"timeout -s KILL {limit} sh -c {quote(_COPY_SCRIPT)} sh {quote(projects)} {quote(target)} {limit}"
         wait = limit + _COPY_RESERVE_S
         copy = asyncio.create_task(self.session.sandbox.exec(command, cwd="/", timeout_s=wait))
         try:
@@ -246,6 +247,8 @@ class ClaudeCodeSandboxSession(AgentSessionState):
                 # A copy that timeout(1) ended leaves no message, only the exit status 137.
                 status = result.error_type or f"exit status {result.return_code}"
                 LOG.warning("Claude Code transcripts not copied (%s): %s", status, result.stderr or result.stdout)
+        except TimeoutError:
+            LOG.warning("Claude Code transcripts not copied: no result within %gs", wait)
         except Exception:
             LOG.exception("Claude Code transcripts not copied")
         finally:
