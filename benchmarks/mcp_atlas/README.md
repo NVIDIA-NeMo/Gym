@@ -65,22 +65,48 @@ gym eval run \
   settings and its own sandboxes). The original `mcp_atlas` stays in the run for other presets and benchmarks, and
   starts idle in a Pi-only run.
 - **Sandbox.** Each harness runs in a sandbox it creates through the `sandbox` provider, as set up by the
-  agent's `configs/profiles/benchmark.yaml` (OpenSandbox), with `python:3.12`: the task needs no files there. The
-  presets set `sandbox_provider: sandbox` on their own agent too, because the config `--agent-type` loads after the
-  preset resets it for Hermes, which would otherwise run on the agent server's host. OpenCode, OpenClaw, Pi and Codex
-  download their runtime at the start of each episode, so their sandboxes keep the provider's network
-  (`network_access: inherit`), and the model can reach the live web from the harness's shell; OpenCode's own
-  `webfetch` and `websearch` are refused by the agent's benchmark permissions. Hermes's runtime comes from the agent
-  server, so `hermes.yaml` uses `model_and_tools`.
+  agent's `configs/profiles/benchmark.yaml` (OpenSandbox); the task needs no files there. The presets set
+  `sandbox_provider: sandbox` on their own agent too, because the config `--agent-type` loads after the preset resets
+  it for Hermes, which would otherwise run on the agent server's host.
+- **Egress.** Every preset sets `network_access: model_and_tools`: the harness's sandbox reaches only the model server
+  and the resources server that grants its tools, so the model cannot reach the web from the harness's shell
+  (OpenCode's own `webfetch` and `websearch` are also refused by the agent's benchmark permissions). The agent sends
+  that policy with each sandbox it creates and refuses a provider other than OpenSandbox; the OpenSandbox deployment
+  must enforce it (`networking.enforces_network_policy: true`). With no network to download from, each harness's
+  runtime is in its image or uploaded by the agent server:
+
+  | Preset | Runtime | `sandbox_config.image` |
+  | --- | --- | --- |
+  | `opencode` | OpenCode 1.17.11 at `/usr/local/bin/opencode`, digest checked | `OPENCODE_REFERENCE_SANDBOX_IMAGE`, default `gym-opencode-hle-reference:local`, built from `responses_api_agents/opencode_sandboxed_agent/hle_reference_image` |
+  | `openclaw` | uploaded by the agent server (`sandbox_runtime_upload`) | `python:3.12` |
+  | `hermes` | uploaded by the agent server | `python:3.12` |
+  | `pi` | Pi 1.5.2 and Node under `/opt` | `PI_SANDBOX_IMAGE`, built from `responses_api_agents/pi_sandboxed_agent/offline_science_image` |
+  | `codex` | Codex 0.144.4 and Node under `/opt/codex-runtime` | `CODEX_REFERENCE_SANDBOX_IMAGE`, default `gym-codex-hle-reference:local`: the `codex` target of the HLE-Diamond reference image that [#7015](https://github.com/NVIDIA-NeMo/Gym/pull/7015) adds, not on `main` yet |
+
+- **Development runs.** A run on a deployment that does not enforce egress policies is not isolated, and its scores
+  are not reportable. For such a development run, the harness can download its runtime over the provider's network
+  instead of taking it from an image, for example for OpenCode:
+
+  ```bash
+  ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.network_access=inherit \
+  ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_path=null \
+  ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_sha256=null \
+  ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.sandbox_config.image=python:3.12
+  ```
+
+  For Pi and Codex, set `network_access=inherit`, `sandbox_runtime_dir=null` and `sandbox_config.image=python:3.12`
+  on `mcp_atlas_pi_agent.responses_api_agents.pi_agent` or `mcp_atlas_codex_agent.responses_api_agents.codex_agent`.
+  OpenClaw and Hermes need no image of their own and run as shipped.
 - **Reachable routes.** The harness calls the resources server's `/mcp` from its sandbox, so the presets set
-  `absolute_ip_server_types: [responses_api_models, resources_servers]`. That makes every route of the resources
-  server reachable from the sandbox, `/seed_session`, `/verify` and `/close` included, and the server signs its
-  sessions with Gym's default key, which anyone can derive from its class and name. Code the model runs in the
-  harness's shell can therefore act on its own rollout's session, for example verify it early so that it is masked
-  rather than scored. The other benchmarks whose tools a sandboxed harness takes over MCP (gdpval, hle, hle_diamond,
-  agentic_mme) share this; the fix belongs in the resources-server runtime (MCP served apart from the lifecycle
-  routes, or those routes accepting only the environment server). Until then, inspect masked rollouts before
-  reporting a score.
+  `absolute_ip_server_types: [responses_api_models, resources_servers]`, and `model_and_tools` allows the resources
+  server's host on every port. That makes every route of the resources server reachable from the sandbox,
+  `/seed_session`, `/verify` and `/close` included, and the server signs its sessions with Gym's default key, which
+  anyone can derive from its class and name. Code the model runs in the harness's shell can therefore act on its own
+  rollout's session, for example verify it early so that it is masked rather than scored. The other benchmarks whose
+  tools a sandboxed harness takes over MCP (gdpval, hle, hle_diamond, agentic_mme) share this. The fix belongs in the
+  resources-server runtime: [#6746](https://github.com/NVIDIA-NeMo/Gym/pull/6746)'s `require_run_token`, once merged,
+  makes the lifecycle routes answer only callers that hold the run's token, while `/mcp` stays open. Until then,
+  inspect masked rollouts before reporting a score.
 - **One taskset.** The presets reuse `config.yaml`'s manifest and replace its `simple_agent`, so a run selects
   `mcp_atlas` or its presets, not both.
 - These are not `simple_agent`-comparable runs: the harness's own loop, prompt and built-in tools (a shell, file tools,

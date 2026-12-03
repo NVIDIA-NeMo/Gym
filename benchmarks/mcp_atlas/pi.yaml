@@ -44,12 +44,14 @@ mcp_atlas_pi_agent:
         name: atlas
       # Repeated from the profile: the config --agent-type loads after this one resets it for some harnesses.
       sandbox_provider: sandbox
-      # The task needs no files in the sandbox. Pi downloads its runtime there, so the sandbox keeps the
-      # provider's network.
+      # The sandbox reaches only the model server and the resources server's /mcp, so the image carries Pi: the
+      # offline science image with Pi (responses_api_agents/pi_sandboxed_agent/offline_science_image) holds Node and
+      # this Pi release under /opt. The task needs no files in the sandbox.
+      network_access: model_and_tools
+      pi_version: 1.5.2
+      sandbox_runtime_dir: /opt
       sandbox_config:
-        image: python:3.12
-      network_access: inherit
-      sandbox_runtime_dir: null
+        image: ${oc.env:PI_SANDBOX_IMAGE}
       # At least the environment server's max_concurrent_episodes: an episode beyond it waits with its deadline running.
       concurrency: ${atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
       # Pi asks for max_output_tokens on every call: the served context length minus that (262,144 - 32,768).

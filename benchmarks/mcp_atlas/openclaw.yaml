@@ -34,12 +34,14 @@ mcp_atlas_openclaw_agent:
         name: mcp_atlas
       # Repeated from the profile: the config --agent-type loads after this one resets it for some harnesses.
       sandbox_provider: sandbox
-      # The task needs no files in the sandbox. OpenClaw downloads its runtime there, so the sandbox keeps the
-      # provider's network.
+      # The sandbox reaches only the model server and the resources server's /mcp, so the agent server prepares
+      # OpenClaw's runtime on its own host and uploads it into each sandbox, which needs only glibc, Bash, tar and
+      # gzip. The task needs no files in the sandbox.
+      network_access: model_and_tools
+      sandbox_runtime_upload: true
+      sandbox_runtime_dir: null
       sandbox_config:
         image: python:3.12
-      network_access: inherit
-      sandbox_runtime_dir: null
       # At least the environment server's max_concurrent_episodes: an episode beyond it waits with its deadline running.
       concurrency: ${mcp_atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
       # OpenClaw lowers a call's output to what the prompt leaves of the window.

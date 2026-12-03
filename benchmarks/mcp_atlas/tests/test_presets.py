@@ -35,6 +35,14 @@ SERVED = 262144
 HARNESS_S = 2400
 # The resources server instance each preset runs: Pi's own short name keeps `<server>_<tool>` within 64 characters.
 RESOURCES = {"pi": "atlas"}
+# The image each preset's sandbox starts from, with the image variables set as in _compose.
+IMAGES = {
+    "codex": "codex-image",
+    "hermes": "python:3.12",
+    "openclaw": "python:3.12",
+    "opencode": "opencode-image",
+    "pi": "pi-image",
+}
 # Another benchmark the presets must leave alone when a run selects them together.
 OTHER = "benchmarks/nullable_tool_args/config.yaml"
 
@@ -46,6 +54,9 @@ def _resources(preset: str) -> str:
 def _compose(paths: list[str], monkeypatch: pytest.MonkeyPatch):
     for name in ("OPENSANDBOX_DOMAIN", "OPENSANDBOX_API_KEY"):
         monkeypatch.setenv(name, "unused")
+    monkeypatch.setenv("CODEX_REFERENCE_SANDBOX_IMAGE", IMAGES["codex"])
+    monkeypatch.setenv("OPENCODE_REFERENCE_SANDBOX_IMAGE", IMAGES["opencode"])
+    monkeypatch.setenv("PI_SANDBOX_IMAGE", IMAGES["pi"])
     monkeypatch.chdir(GYM)
     parser = GlobalConfigDictParser()
     config = parser.parse(
@@ -145,7 +156,7 @@ def test_a_sandboxed_harness_gets_the_tools_over_mcp_and_rows_it_accepts(
     harness = _harness(config, preset)
     assert list(_environment(config, preset).resources_tool_transports) == ["mcp"]
     # The harness's sandbox calls the resources server's /mcp by address.
-    assert harness.sandbox_provider == "sandbox" and harness.sandbox_config.image == "python:3.12"
+    assert harness.sandbox_provider == "sandbox" and harness.sandbox_config.image == IMAGES[preset]
     assert config.use_absolute_ip and "resources_servers" in config.absolute_ip_server_types
     if preset == "opencode":
         # The agent's benchmark permissions refuse OpenCode's own web tools.
@@ -164,6 +175,24 @@ def test_a_sandboxed_harness_gets_the_tools_over_mcp_and_rows_it_accepts(
         **row,
         "responses_create_params": {"input": row["responses_create_params"]["input"]},
     }
+
+
+@pytest.mark.parametrize("preset", sorted(PRESETS))
+def test_the_sandbox_reaches_only_the_model_and_tools(preset: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The model cannot reach the web from the harness's shell, so nothing downloads the runtime in the sandbox: it is
+    in the image (OpenCode, Pi, Codex) or uploaded by the agent server (OpenClaw, and Hermes always)."""
+    _, config = compose(preset, monkeypatch)
+    harness = _harness(config, preset)
+    assert harness.network_access == "model_and_tools"
+    if preset == "opencode":
+        assert harness.opencode_version == "1.17.11"
+        assert harness.sandbox_executable_path == "/usr/local/bin/opencode" and harness.sandbox_executable_sha256
+    elif preset == "pi":
+        assert (harness.pi_version, harness.sandbox_runtime_dir) == ("1.5.2", "/opt")
+    elif preset == "codex":
+        assert (harness.codex_version, harness.sandbox_runtime_dir) == ("0.144.4", "/opt/codex-runtime")
+    elif preset == "openclaw":
+        assert harness.sandbox_runtime_upload is True and harness.sandbox_runtime_dir is None
 
 
 def test_pi_tool_names_fit_its_64_character_limit(monkeypatch: pytest.MonkeyPatch) -> None:

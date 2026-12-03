@@ -34,13 +34,15 @@ mcp_atlas_opencode_agent:
         name: mcp_atlas
       # Repeated from the profile: the config --agent-type loads after this one resets it for some harnesses.
       sandbox_provider: sandbox
-      # The task needs no files in the sandbox. OpenCode downloads its runtime there, so the sandbox keeps the
-      # provider's network.
+      # The sandbox reaches only the model server and the resources server's /mcp, so the image carries OpenCode:
+      # the HLE-Diamond reference image (responses_api_agents/opencode_sandboxed_agent/hle_reference_image) installs
+      # this release at this path and checks the same digest. The task needs no files in the sandbox.
+      network_access: model_and_tools
+      opencode_version: 1.17.11
+      sandbox_executable_path: /usr/local/bin/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret
       sandbox_config:
-        image: python:3.12
-      network_access: inherit
-      sandbox_executable_path: null
-      sandbox_executable_sha256: null
+        image: ${oc.env:OPENCODE_REFERENCE_SANDBOX_IMAGE,gym-opencode-hle-reference:local}
       # At least the environment server's max_concurrent_episodes: an episode beyond it waits with its deadline running.
       concurrency: ${mcp_atlas.resources_servers.mcp_atlas.sandbox_max_concurrency}
       # OpenCode asks for max_output_tokens on every call: the served context length minus that (262,144 - 32,768).

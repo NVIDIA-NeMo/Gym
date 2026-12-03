@@ -178,14 +178,19 @@ not with `--temperature` or `--top-p`. `propagate_context_overflow_errors` lets 
 fills the context; Pi needs it, and it applies to every benchmark in the run. These runs are not comparable with the
 Simple Agent's: the harness's own loop, prompt and built-in tools replace it. There is no NOOA preset.
 
+Each preset limits the harness's sandbox to the model server and the resources server
+(`network_access: model_and_tools`), so it needs an OpenSandbox deployment that enforces egress policies, and
+OpenCode, Pi and Codex need a sandbox image that carries their runtime. The benchmark README lists the images, and a
+development-only override for a deployment without enforcement, whose runs are not reportable.
+
 <Warning>
 The harness reaches the resources server from its sandbox, so code the model runs there can also reach the server's
 session routes, including `/verify`, and act on its own rollout. Inspect masked rollouts before reporting a score.
 </Warning>
 
 The [benchmark README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/mcp_atlas/README.md#session-harnesses)
-lists each preset's agent type, tool names, context and time limits, concurrency and the routes a harness's sandbox
-can reach.
+lists each preset's agent type, tool names, context and time limits, images, concurrency and the routes a harness's
+sandbox can reach.
 
 ## Inspect results and failures
 
