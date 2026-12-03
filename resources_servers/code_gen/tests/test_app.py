@@ -54,7 +54,7 @@ from nemo_gym.trajectory import VerifierInvocation
 from nemo_gym.verification import SandboxVerificationError
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 async def local_grade_owner(monkeypatch, tmp_path):
     """Provide the test's workspace to /verify. The fixture owns its lifetime."""
     async with AsyncSandbox({"local": {}}, SandboxSpec(image="fixture", workdir=str(tmp_path))) as sandbox:
@@ -75,6 +75,7 @@ async def local_grade_owner(monkeypatch, tmp_path):
         yield
 
 
+@pytest.mark.usefixtures("local_grade_owner")
 class TestApp:
     @pytest.fixture(scope="module")
     def code_gen_resources_server_client(self) -> Generator[TestClient, None, None]:
@@ -369,6 +370,7 @@ async def test_missing_verifier_grant_refuses_to_start_a_local_grader():
         await _make_server().verify(request)
 
 
+@pytest.mark.usefixtures("local_grade_owner")
 class TestSandboxVerify:
     """verify() wiring for sandbox_provider; the sandbox path itself is covered in test_sandbox_execution.py."""
 
@@ -834,6 +836,7 @@ class TestLentSandboxVerify:
         assert "cannot reconnect" in res.failure_reason
 
 
+@pytest.mark.usefixtures("local_grade_owner")
 class TestProgrammaticGrading:
     """A scored verify is one programmatic grade of the saved answer; an infrastructure failure grades nothing."""
 

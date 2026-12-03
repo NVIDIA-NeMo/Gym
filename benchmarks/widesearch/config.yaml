@@ -50,7 +50,7 @@ widesearch_claude_code_benchmark_environment_server:
       resources_server:
         type: resources_servers
         name: widesearch
-      default_episode_timeout_seconds: 1619
+      default_episode_timeout_seconds: 1800
       sandbox_provider: sandbox
       sandbox_config:
         image: nikolaik/python-nodejs:python3.13-nodejs22-slim
@@ -58,7 +58,7 @@ widesearch_claude_code_benchmark_environment_server:
         network: inherit
         ports: [18080]
         ready_timeout_s: 1200
-        ttl_s: 1800
+        ttl_s: 2100
       agent_server:
         type: responses_api_agents
         name: widesearch_claude_code_benchmark

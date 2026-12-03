@@ -369,8 +369,8 @@ def test_the_provider_and_the_sandbox_settings_come_together() -> None:
     [
         # Docker cannot restrict a container's egress to a list of hosts.
         ({"docker": {}}, "model_only", "cannot apply network 'model_only'"),
-        # The local provider runs commands on this host, and no other process can connect to its sandboxes.
-        ({"local": {}}, "inherit", "cannot lend a sandbox"),
+        # Local borrowers share the host network and cannot enforce model-only egress.
+        ({"local": {}}, "model_only", "cannot apply network 'model_only'"),
     ],
 )
 def test_startup_refuses_a_provider_that_cannot_lend_the_attempt_sandbox(

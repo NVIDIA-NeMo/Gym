@@ -61,7 +61,7 @@ deepsearchqa_environment_server:
       resources_server:
         type: resources_servers
         name: deepsearchqa
-      default_episode_timeout_seconds: 8819
+      default_episode_timeout_seconds: 9000
       sandbox_provider: sandbox
       sandbox_config:
         image: nikolaik/python-nodejs:python3.13-nodejs22-slim
@@ -69,7 +69,7 @@ deepsearchqa_environment_server:
         network: inherit
         ports: [18080]
         ready_timeout_s: 1200
-        ttl_s: 9000
+        ttl_s: 9300
         resources:
           memory_mib: 8192
       agent_server:
