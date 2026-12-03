@@ -118,6 +118,34 @@ _MODEL_ENDPOINT_ERROR = re.compile(
     re.IGNORECASE,
 )
 _LIVENESS_TIMEOUT_S = 60.0
+# max-turns.mjs's event, written when it ended the run at `max_turns` model calls, before the next one.
+_MAX_TURNS_EVENT = "ng_pi_max_turns"
+
+
+def _without_refused_call(
+    events: list[tuple[float, dict[str, Any]]],
+) -> tuple[list[tuple[float, dict[str, Any]]], bool]:
+    """The run's events without the request max-turns.mjs refused, and whether it refused one.
+
+    Pi reports the refused request as an assistant message that ends `aborted` with nothing in it. It is not a reply
+    of the model's, so it decides nothing; the turns before it are the run's.
+    """
+    capped = False
+    kept = []
+    for observed_at, event in events:
+        message = event.get("message") or {}
+        if event.get("type") == _MAX_TURNS_EVENT:
+            capped = True
+        elif (
+            capped
+            and event.get("type") == "message_end"
+            and isinstance(message, dict)
+            and message.get("role") == "assistant"
+            and message.get("stopReason") == "aborted"
+        ):
+            continue
+        kept.append((observed_at, event))
+    return kept, capped
 
 
 def _reported_model_error(assistant: Mapping[str, Any], cleanup: Mapping[str, Any], *, will_retry: bool) -> bool:
@@ -728,6 +756,16 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     sandbox_bash_timeout_seconds: int = Field(default=900, gt=0)
+    max_turns: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "In sandbox sessions, the most model calls a run makes. Before the next one, max-turns.mjs ends the run "
+            "instead, aborting that request before Pi sends it: the run answers `incomplete` with the turns it made "
+            "and `metadata.stop_reason: max_turns`, as Stirrup's runs stop at `agent_max_turns`. None: no cap beyond "
+            "`timeout`. A run without an agent session refuses it."
+        ),
+    )
     sandbox_mcp_timeout_seconds: float = Field(
         default=300,
         ge=0.001,
@@ -1108,10 +1146,12 @@ class PiAgent(SimpleResponsesAPIAgent):
 
         ``mcp`` adds gym_mcp.mjs, which serves the episode's MCP tool grants.
         """
+        # max-turns.mjs decides first whether a request is sent at all.
+        extensions = ["max-turns.mjs"] if self.config.max_turns is not None else []
         # As on the local path, `remaining_context` drops each request's output cap so the server sizes it.
-        extensions = [
+        extensions.append(
             "remaining-context.mjs" if self.config.output_token_policy == "remaining_context" else "output-limit.mjs"
-        ]
+        )
         if self.config.enable_tools and self.config.sandbox_runtime_guards:
             extensions.append("runtime-guards.mjs")
         extensions.append("outcome.mjs")
@@ -1267,6 +1307,9 @@ class PiAgent(SimpleResponsesAPIAgent):
         extensions = self._sandbox_extensions(mcp=bool(mcp_servers))
         for extension in extensions:
             files[extension] = Path(__file__).with_name(extension)
+        if self.config.max_turns is not None:
+            # Read by max-turns.mjs from beside itself.
+            files["max-turns.json"] = json.dumps({"max_turns": self.config.max_turns})
         if self.config.gzip_requests_enabled:
             files["request_gzip.mjs"] = REQUEST_GZIP_SCRIPT
         payload = self._sandbox_payload(state, prompt=prompt, system=system, extensions=extensions)
@@ -1329,7 +1372,8 @@ class PiAgent(SimpleResponsesAPIAgent):
                 if isinstance(record, AgentInvocation):
                     record.status = "incomplete"
             raise
-        events = _parse_recorded_events(raw)
+        # A run that max-turns.mjs ended (`capped`) ends on the turns before the call it refused.
+        events, capped = _without_refused_call(_parse_recorded_events(raw))
         output = []
         usage = {"input_tokens": 0, "output_tokens": 0}
         cached_tokens: int | None = 0
@@ -1391,6 +1435,10 @@ class PiAgent(SimpleResponsesAPIAgent):
         runtime = state.runtime_info
         assert cleanup is not None
         model_limit = bool(stop_reasons and stop_reasons[-1] == "error" and context_overflow)
+        if capped:
+            # Pi was about to make another call, so nothing before it ended the run: the cap did. The refused call may
+            # have been the retry of a failed one, or the compaction call of an overflow recovery.
+            terminal_error = recovery_error = None
         compaction_failure = None
         if recovery_error and stop_reasons and stop_reasons[-1] in ("error", "length"):
             # Pi's overflow recovery failed on its compaction call, so the failed call was never retried, even when
@@ -1424,10 +1472,14 @@ class PiAgent(SimpleResponsesAPIAgent):
             stop_reasons[-1] not in ("stop", "length", "error", "aborted")
             and not cleanup["timed_out"]
             and not ended_on_finish_tool
+            and not capped
         ):
             execution_error = execution_error or "Pi ended without a terminal assistant result"
         incomplete = (
-            cleanup["timed_out"] or model_limit or (stop_reasons and stop_reasons[-1] in ("length", "aborted"))
+            cleanup["timed_out"]
+            or model_limit
+            or capped
+            or (stop_reasons and stop_reasons[-1] in ("length", "aborted"))
         )
         if cleanup["timed_out"] and not stop_reasons and cleanup["error"] is None:
             execution_error = None
@@ -1487,10 +1539,13 @@ class PiAgent(SimpleResponsesAPIAgent):
                 "pi_version": self.config.pi_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
-                # Stirrup's timeout report: the deadline stopped a run that had neither ended nor submitted. A run
-                # a rollout stop ended (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
+                # Stirrup's reports of a run that ended without an answer: at its turn cap (max-turns.mjs), or when
+                # the deadline stopped a run that had neither ended nor submitted. A run a rollout stop ended
+                # (POST /rollouts/{rollout_id}/stop) says so in ng_rollout_stop instead.
                 **(
-                    {"stop_reason": "wall_time"}
+                    {"stop_reason": "max_turns"}
+                    if capped and status == "incomplete"
+                    else {"stop_reason": "wall_time"}
                     if cleanup["timed_out"] and not state.session.expired and _was_still_working(events)
                     else {}
                 ),
@@ -1713,6 +1768,9 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Pi requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_turns is not None:
+            # Only a sandbox session loads max-turns.mjs; a local run would make every call it likes.
+            raise HTTPException(422, "Pi requires an agent session for max_turns. Unset max_turns to run locally.")
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -1843,6 +1901,8 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Pi requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_turns is not None:
+            raise HTTPException(422, "Pi requires an agent session for max_turns. Unset max_turns to run locally.")
         if self.config.resources_server is None:
             raise HTTPException(
                 422, "Pi /run requires resources_server; use EnvironmentServer /run for sandbox sessions"
