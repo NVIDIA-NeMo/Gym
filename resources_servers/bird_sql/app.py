@@ -412,7 +412,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             raise RuntimeError(
                 f"BIRD verifier sandbox from image {self.config.sandbox_config.image!r} cannot grade: {e}"
             ) from e
-        logger.warning(
+        # A report, not a warning: a normal start logs no warning. `--verbose` shows it.
+        logger.info(
             "BIRD verifier sandbox ready: image %s grades with SQLite %s (this server's Python has %s)",
             self.config.sandbox_config.image,
             sqlite_version,

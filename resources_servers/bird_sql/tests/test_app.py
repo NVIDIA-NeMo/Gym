@@ -939,9 +939,12 @@ async def test_startup_probe_grades_on_the_smallest_database_and_reports_its_sql
     big = tmp_path / "BigDB" / "BigDB.sqlite"
     big.parent.mkdir()
     big.write_bytes(b"x" * 4096)  # not a database: probing it would fail
-    await server_with_mocked_dbs._probe_sandbox()
-    [message] = [r.getMessage() for r in caplog.records if "verifier sandbox ready" in r.getMessage()]
-    assert f"grades with SQLite {sqlite3.sqlite_version}" in message
+    with caplog.at_level(logging.INFO, logger="resources_servers.bird_sql.app"):
+        await server_with_mocked_dbs._probe_sandbox()
+    [record] = [r for r in caplog.records if "verifier sandbox ready" in r.getMessage()]
+    assert f"grades with SQLite {sqlite3.sqlite_version}" in record.getMessage()
+    # A report, not a warning: a normal start logs no warning.
+    assert record.levelno == logging.INFO
 
 
 @pytest.mark.asyncio

@@ -116,9 +116,9 @@ a query also matched a question whose gold result is empty.
   For a remote provider or high concurrency, bake the databases into the grading image and set `databases_dir`.
 - **Startup.** The server grades one known answer (`SELECT sqlite_version()`) on its smallest database in a fresh
   sandbox from `sandbox_provider` before it serves, the way it grades a row nothing lends a group for. A provider or
-  image that cannot grade stops startup instead of masking every row, and the log names the SQLite version that
-  grades. It does not check the Environment Server's `verifier_sandbox` provider: a group that cannot start fails its
-  episode there, as a retryable infrastructure failure, before `/verify` is called.
+  image that cannot grade stops startup instead of masking every row. An INFO log line, shown with `--verbose`, names
+  the SQLite version that grades. It does not check the Environment Server's `verifier_sandbox` provider: a group that
+  cannot start fails its episode there, as a retryable infrastructure failure, before `/verify` is called.
 - **Failures.** A grade whose sandbox cannot start or be borrowed, take the files, run the runner or report a
   result is retried `inconclusive_verification_retries` times (default 2): in a new directory of the lent group, on
   the database copy an earlier attempt of the same `/verify` uploaded there, or on a fresh sandbox. The lent group
