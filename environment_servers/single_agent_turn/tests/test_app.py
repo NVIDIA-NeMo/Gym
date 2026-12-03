@@ -55,6 +55,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
     AgentContext,
     BaseVerifyRequest,
     ResourcesCloseSessionRequest,
@@ -691,7 +692,9 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
 ) -> None:
     environment_server, client = _skipping_environment_server(environment=environment, agent=agent)
 
-    result = await environment_server.run_request(_request())
+    request = _request()
+    request.task.task_input.task_data[NG_SANDBOX_ACCESS_KEY] = "task metadata"
+    result = await environment_server.run_request(request)
 
     assert result.failure is None
     assert [path for _, path, _ in client.calls] == [
@@ -704,6 +707,7 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
     dumped = result.result.model_dump()
     assert dumped["reward"] == reward
     assert dumped["verification_skipped"] is True
+    assert NG_SANDBOX_ACCESS_KEY not in dumped
     # The same flat shape a verified result has: the verify body plus the reward.
     assert dumped["instance_id"] == "task"
     assert dumped["response"]["id"] == "response"
@@ -1924,7 +1928,7 @@ def test_invalid_agent_policy_config_rejected(config: dict) -> None:
 
 async def _assert_classified_agent_failure_policy(
     outcome: dict, verifiable: bool, retryable: bool, *, config: dict | None = None
-) -> None:
+):
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 
     environment, client = _environment_server()
@@ -1971,6 +1975,27 @@ async def _assert_classified_agent_failure_policy(
         assert legacy["ng_agent_observations"] == result.failure.agent_observations.model_dump(mode="json")
         assert "reward" not in legacy
     assert [path for _, path, _ in client.calls][-1] == "/close_session"
+    return result
+
+
+@pytest.mark.parametrize(
+    "status_code, rejected",
+    [(401, True), (403, True), (404, False), (429, False), (500, False)],
+)
+async def test_a_model_endpoint_that_refuses_the_credentials_stops_the_evaluation(
+    status_code: int, rejected: bool
+) -> None:
+    from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+    from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop
+
+    outcome = {"failure_kind": "model_request_error", "status_code": status_code}
+    result = await _assert_classified_agent_failure_policy(outcome, False, status_code in (429, 500))
+    assert (result.failure.failure_kind == PROVIDER_CREDENTIALS_REJECTED) is rejected
+    if rejected:
+        # The row the collector reads makes it stop with the recover hint, and no retry is left.
+        assert result.failure.terminal is True
+        stop = _credentials_rejected_stop([{"failure_kind": result.failure.failure_kind}])
+        assert stop is not None and "gym eval resubmit --recover" in str(stop)
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete", None])

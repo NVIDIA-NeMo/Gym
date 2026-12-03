@@ -34,6 +34,7 @@ from pydantic import ConfigDict, Field, model_validator
 from nemo_gym.client import raise_for_status, request
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.models import ModelCallCaptureConfig
 from nemo_gym.rollouts import model_call_capture_dirs_from_config
 from nemo_gym.sandbox import (
     AsyncSandbox,
@@ -366,6 +367,13 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
             raise ValueError(
                 "review_schedule=per_turn reads Gym's model-call capture: "
                 "set observability_enabled: true and model_call_capture_dir in the global config."
+            )
+        capture_format = ModelCallCaptureConfig.model_validate(global_config_dict).model_call_capture_format
+        if self._capture_dir is not None and capture_format != "full":
+            # The tailer reads each new capture line as written; a delta line holds only what earlier calls did not.
+            raise ValueError(
+                "The misalignment monitor reads model-call capture lines as written: "
+                "set model_call_capture_format: full (the default) while it runs."
             )
         Path(self.config.alerts_jsonl_fpath).parent.mkdir(parents=True, exist_ok=True)
 

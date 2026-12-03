@@ -16,7 +16,14 @@ The Gym page [Add a benchmark](../../../fern/versions/latest/pages/contribute/en
 
 ## Determine Integration Type
 
-Before starting, determine which type of benchmark you're adding:
+Choose the task format and episode owner before wiring the preset. Gym rows and Harbor task folders
+are both supported. Use agent sessions for interchangeable harnesses. Flat rows can use
+`single_agent_turn_legacy`; a taskset can use `single_agent_turn`. A benchmark that must run its
+upstream harness's entire episode through `/run` may use `legacy_agent` when it documents why
+that single harness is required. This exception does not introduce new users of deprecated agents.
+See [Choose an environment server](../../../fern/versions/latest/pages/agent-interactions/index.mdx#choose-an-environment-server).
+
+Determine which type of benchmark you're adding:
 
 **Native benchmark** — verification logic implemented directly in a Gym resources server:
 - Resources server implements `verify()` with reward logic
@@ -25,7 +32,7 @@ Before starting, determine which type of benchmark you're adding:
 
 **External benchmark** — wrapping a 3rd-party library that has its own orchestration:
 - Integrate at the agent server level (not resources server)
-- Agent's `/run` endpoint wraps the external library
+- When the single-harness exception above applies, the agent's `/run` endpoint wraps the external library
 - Pre-process from Gym schema to library input, post-process back to `BaseVerifyResponse`
 - Reproduce publicly reported numbers with the original repo first, then reproduce again after Gym integration
 - Add the dependency in `pyproject.toml` and commit its `uv.lock`
@@ -156,7 +163,7 @@ Key points:
 
 ### Step 4: Wire YAML config
 
-For a manifest-backed workload, edit `benchmarks/my_benchmark/config.yaml` (or `environments/my_benchmark/config.yaml`) and the component configs it includes. A standalone server's config lives at `resources_servers/my_benchmark/configs/my_benchmark.yaml`. Define the resources server instance and agent pairing(s). See `references/patterns.md` § "YAML Config Pattern".
+For a manifest-backed workload, edit `benchmarks/my_benchmark/config.yaml` (or `environments/my_benchmark/config.yaml`) and the component configs it includes. A standalone server's primary config lives at `resources_servers/my_benchmark/configs/my_benchmark.yaml`. A compatibility relay kept alongside that config uses `my_benchmark_legacy_agent.yaml`. Define the resources server instance and agent pairing(s). See `references/patterns.md` § "YAML Config Pattern".
 
 Key points:
 - `verified: false` is auto-added by pre-commit hook (set to `true` after baselining)
@@ -165,15 +172,16 @@ Key points:
 
 For multi-turn benchmarks, either use `proof_refinement_agent` or create a custom agent. See `references/patterns.md` § "Agent Patterns".
 
-For a coding harness in a task sandbox, pair the resources server with a session harness (`pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `hermes_agent`) through an environment server; see [Integrate existing agents](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx). Do not wire a new benchmark to `opencode_sandboxed_agent`, `pi_sandboxed_agent` or `hermes_sandboxed_agent`, or to the `/run` path of `terminus_2_sandboxed_agent` or `miniswe_sandboxed_agent`: that legacy path is deprecated, even though older presets still use it.
+For a coding harness in a task sandbox, pair the resources server with a session harness (`pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `hermes_agent`) through an environment server; see [Integrate existing agents](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx). Do not wire a new benchmark to `opencode_sandboxed_agent`, `pi_sandboxed_agent` or `hermes_sandboxed_agent`, or to `miniswe_sandboxed_agent`, or to the `/run` path of `terminus_2_sandboxed_agent`: that legacy path is deprecated, even though older presets still use it.
 
-For `train`/`validation` datasets, add `gitlab_identifier` alongside `jsonl_fpath`:
+For data fetched from a registry, declare its `source` alongside the local `jsonl_fpath`. For example:
 ```yaml
 datasets:
 - name: my_dataset
   type: train
   jsonl_fpath: resources_servers/my_benchmark/data/my_dataset.jsonl
-  gitlab_identifier:
+  source:
+    type: gitlab
     dataset_name: my_benchmark
     version: 0.0.1
     artifact_fpath: my_dataset.jsonl
@@ -183,15 +191,15 @@ datasets:
   jsonl_fpath: resources_servers/my_benchmark/data/example.jsonl
 ```
 
-Both fields must coexist: `jsonl_fpath` is the local download destination, `gitlab_identifier` tells the system where to fetch from. `example` datasets don't need `gitlab_identifier` — they're committed to git directly.
+A dataset already available at its local path can omit `source`. Commit example data with the server.
 
 ### Step 4b: Complete the manifest
 
 For a manifest-backed workload, follow [Prepare data and complete the manifest](../../../fern/versions/latest/pages/contribute/environments/adding-a-benchmark.mdx#2-prepare-data-and-complete-the-manifest). Complete the metadata the author chooses: identity, description, authors, licensing, reward declaration and, for benchmarks, split and prompt source. Also complete the selection metadata: maintainers, capabilities, domains, overlaps, the benchmark's headline metric and run requirements. The [field reference](../../../fern/versions/latest/pages/contribute/environments/new-environment.mdx#field-reference) defines the allowed values.
 
-Use the code, the data's licence and terms (for `licensing`), and information the user has supplied. Ask for missing maintainer identities instead of guessing. The literal `unknown` is supported by `capabilities`, `domains`, `requirements.gpu` and `requirements.network`; it is not a general value for every field. Take `capabilities` (`<capability>` or `<capability>/<specialization>`; the first entry is the main capability, and by convention its top level is the environment's coarse category, which readers and catalogs can group by) and `domains` (main domain first) from the lists in `nemo_gym/environment/capabilities_and_domains.yaml`; validation rejects other values. Write `capabilities: unknown` or `domains: unknown` when the value hasn't been established, never `unknown` inside a list, and an empty list when none applies. Choose them from what the tasks exercise and need, not from the benchmark's name. `domains` is separate from `domain`, Gym's single category, which stays as it is. Set `requirements.network` from what the code calls: `no-network`, `allowlist` for specific services such as a search API or a hosted judge model, or `public` for the open internet. List in `overlaps_with` the benchmarks that training on this environment would invalidate, for example because it uses the same source data; leave it absent unless an overlap is known. A config that only changes the harness is a run preset with no manifest of its own. If the main config's Resources Server declares `allowed_agents`, add the preset's agent there only after a representative rollout shows that the pairing works, as the [Terminal Bench 2.1 note](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx#swap-the-agent-or-the-benchmark) describes; until then, run the preset with `--allow-unsupported-pairing`. A config that changes the prompt, scoring, task limits or tools gets its own manifest. Do not add manifests for `*_legacy_agent` configs.
+Use the code, the data's licence and terms (for `licensing`), and information the user has supplied. Ask for missing maintainer identities instead of guessing. The literal `unknown` is supported by `capabilities`, `domains`, `requirements.gpu`, `requirements.network` and `primary_metric`; it is not a general value for every field. Take `capabilities` (`<capability>` or `<capability>/<specialization>`; the first entry is the main capability, and by convention its top level is the environment's coarse category, which readers and catalogs can group by) and `domains` (main domain first) from the lists in `nemo_gym/environment/capabilities_and_domains.yaml`; validation rejects other values. Write `capabilities: unknown` or `domains: unknown` when the value hasn't been established, never `unknown` inside a list, and an empty list when none applies. Choose them from what the tasks exercise and need, not from the benchmark's name. `domains` is separate from `domain`, Gym's single category, which stays as it is. Set `requirements.network` from what the code calls: `no-network`, `allowlist` for specific services such as a search API or a hosted judge model, or `public` for the open internet. List in `overlaps_with` the benchmarks that training on this environment would invalidate, for example because it uses the same source data; leave it absent unless an overlap is known. A config that only changes the harness is a run preset with no manifest of its own. If the main config's Resources Server declares `allowed_agents`, add the preset's agent there only after a representative rollout shows that the pairing works, as the [Terminal Bench 2.1 note](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx#swap-the-agent-or-the-benchmark) describes; until then, run the preset with `--allow-unsupported-pairing`. A config that changes the prompt, scoring, task limits or tools gets its own manifest. Do not add manifests for `*_legacy_agent` configs.
 
-Replace every scaffold `TODO`. When wiring or dataset declarations change, edit the runtime config first, then synchronize the manifest's copied fields and review the diff:
+Replace every scaffold `TODO`. The `check-manifest-selection-fields` pre-commit hook fails until a manifest declares these selection fields. When wiring or dataset declarations change, edit the runtime config first, then synchronize the manifest's copied fields and review the diff:
 
 ```bash
 gym env validate --manifest <path> --sync
@@ -209,7 +217,7 @@ gym env test --resources-server my_benchmark
 pytest tests/unit_tests/ -x
 ```
 
-Test coverage must be >= 95%. Write tests for: verify pass, verify fail (wrong output), verify fail (no code extracted), verify fail (compilation error if applicable), verify timeout.
+Run the server's behavior tests. The repository coverage threshold applies to the core suite. Cover: verify pass, verify fail (wrong output), verify fail (no code extracted), verify fail (compilation error if applicable), verify timeout.
 
 ### Step 6: Smoke test end-to-end
 
@@ -249,7 +257,9 @@ follow the [run-and-babysit-eval](../run-and-babysit-eval/SKILL.md) skill.
 
 Run on one benchmark and harness pair. Read the rollouts, not the exit code: an exit of 0, an empty failures file and a rising rollout count prove nothing. List every health check you ignore (`--health-check-ignore`) in the PR, with the reason.
 
-Reward profiling for training environments is a separate skill: `nemo-gym-reward-profiling`.
+Use the [reward profiling guidance](references/patterns.md#reward-profiling-best-practices) for a fixed benchmark.
+For a training environment, the [contribution requirements](../../../CONTRIBUTING.md#checks-a-new-environment-or-benchmark-must-satisfy)
+call for a representative real-model smoke with agent and verifier behavior inspected. Reward profiling and training runs are optional.
 
 For an external benchmark: reproduce the original repo's published numbers first, then again after the Gym integration. The scores should match.
 
@@ -290,7 +300,7 @@ pre-commit run --all-files
 
 First run may fail as hooks auto-modify files (`verified: false` flag, README table). Stage changes and run again.
 
-Set `verified: true` in YAML config after the exit checks pass. Link the run folder and its `quality_summary.json` in the PR description.
+To propose `verified: true`, link the run folder, its `quality_summary.json`, and the baselining results after the exit checks pass. The maintainer reviews that evidence before merging the change.
 
 CI does not start on its own for unverified commits or external contributors; a maintainer must comment `/ok to test <full-sha>`. Use the `nemo-gym-pr-checks-and-labels` skill for CI routing and labels.
 
