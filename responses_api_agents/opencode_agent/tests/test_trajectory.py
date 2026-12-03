@@ -189,6 +189,27 @@ def test_partial_evidence_preserves_known_turns_and_gates_content_checks(tmp_pat
     assert not {"agent_turn_hollow", "rollout_missing_agent_turns"} & {f["check"] for f in verdict["findings"]}
 
 
+@pytest.mark.parametrize("refusal", [True, False])
+def test_a_call_the_turn_cap_refused_is_no_turn_and_leaves_nothing_missing(tmp_path, parse, refusal):
+    """run_limits.mjs refuses the call past max_turns before it is sent, and OpenCode keeps an empty message with the
+    plugin's error for it. That message is no turn, and no evidence of a turn is missing; an empty message with any
+    other error still is missing evidence."""
+    message = "Model call limit reached (1 calls); no further call is sent." if refusal else "connection reset"
+    refused = {
+        "role": "assistant",
+        "time": {"created": 3000, "completed": 3001},
+        "error": {"name": "UnknownError", "data": {"message": message}},
+    }
+    db = _session_db(tmp_path, [_policy({"type": "text", "text": "known"}), (refused, [])])
+    trajectory, observations = _trajectory(parse, db)
+    assert [turn.answer[0]["content"][0]["text"] for turn in trajectory.turns] == ["known"]
+    assert [gap.code for gap in trajectory.gaps] == ([] if refusal else ["turns_unavailable"])
+    _, _, verdict = _health(tmp_path, trajectory, observations)
+    gated = {"agent_turn_hollow", "rollout_missing_agent_turns"}
+    assert not gated & {f["check"] for f in verdict["findings"]}
+    assert (gated <= set(verdict["unobserved"])) is not refusal
+
+
 @pytest.mark.parametrize("bad_part", [None, [], {"type": []}, {"type": "text", "text": 4}, {"type": "file"}])
 def test_malformed_parts_do_not_discard_other_turns(tmp_path, parse, bad_part):
     db = _session_db(tmp_path, [_policy({"type": "text", "text": "known"}, bad_part)])

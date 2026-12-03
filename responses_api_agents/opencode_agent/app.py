@@ -152,6 +152,8 @@ from responses_api_agents.opencode_agent.runtime import (
     OPENCODE_RELEASE_SHA256,
     OPENCODE_VERSION,
     REQUIRED_MCP_PLUGIN_FILE,
+    RUN_LIMITS_PLUGIN_FILE,
+    RUN_STOP_RECORD_FILE,
     RUNTIME_INSTALLER_FILE,
     RUNTIME_INSTALLER_SOURCE,
     TASK_ENVIRONMENT_PLUGIN_FILE,
@@ -162,6 +164,7 @@ from responses_api_agents.opencode_agent.runtime import (
     command_failure_reason,
     opencode_major,
     published_release_digests,
+    refused_by_run_limits,
 )
 from responses_api_agents.opencode_agent.sandbox import (
     MODEL_RELAY_SCRIPT,
@@ -207,6 +210,31 @@ _CONNECTION_ERROR = re.compile(
     re.IGNORECASE,
 )
 _LIVENESS_TIMEOUT_S = 60.0
+
+
+def _refused_by_run_limits(message: Mapping[str, Any]) -> bool:
+    """Whether an exported ``message`` is the one OpenCode opened for a call run_limits.mjs refused."""
+    info = message.get("info") if isinstance(message.get("info"), Mapping) else {}
+    parts = message.get("parts") if isinstance(message.get("parts"), list) else []
+    return refused_by_run_limits(info, parts)
+
+
+def _without_refused_message(export: dict[str, Any]) -> dict[str, Any]:
+    """``export`` without its last message, the one whose call run_limits.mjs refused, in its usage lists too."""
+    messages = export["messages"]
+    refused = messages[-1].get("id")
+    export = {**export, "messages": messages[:-1]}
+    if refused is None:
+        return export
+    ids = export.get("activation_message_ids")
+    infos = export.get("usage_messages")
+    if isinstance(ids, list) and isinstance(infos, list) and len(ids) == len(infos):
+        kept = [index for index, message_id in enumerate(ids) if message_id != refused]
+        export["activation_message_ids"] = [ids[index] for index in kept]
+        export["usage_messages"] = [infos[index] for index in kept]
+    if isinstance(export.get("message_ids"), list):
+        export["message_ids"] = [message_id for message_id in export["message_ids"] if message_id != refused]
+    return export
 
 
 def _reply_error_message(error: Mapping[str, Any]) -> str | None:
@@ -966,6 +994,24 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # still runs and answers a command. A model error OpenCode reported itself keeps its classified cause for
     # the outcome policy instead. Anything else stays an execution error.
     verify_after_agent_error: bool = False
+    max_turns: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "In OpenCode 1 sandbox sessions, the most model calls a run makes. Before the next one, run_limits.mjs "
+            "refuses it in OpenCode's chat.params hook, so nothing is sent, and the run answers `incomplete` with the "
+            "turns it made and `metadata.stop_reason: max_turns`, as Pi's max_turns ends Pi's run. None: no cap "
+            "beyond `timeout`. OpenCode's own `agent.build.steps` is not this: its last step sends the model a "
+            "message the model did not write. A session with a cap is not relaunched at a checkpoint, which would "
+            "start its count again: its episode starts over after a crash."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_max_turns_version(self) -> Self:
+        if self.max_turns is not None and _is_opencode2(self.opencode_version):
+            raise ValueError("max_turns works only in OpenCode 1 agent sessions. OpenCode 2 is unsupported.")
+        return self
 
     @model_validator(mode="after")
     def _validate_compaction_buffer_name(self) -> Self:
@@ -1383,6 +1429,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_turns is not None:
+            # Only a sandbox session loads run_limits.mjs; a local run would make every call it likes.
+            raise HTTPException(
+                422, "OpenCode requires an agent session for max_turns. Unset max_turns to run locally."
+            )
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -1567,11 +1618,13 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         # evidence outside one: their episodes start over after a crash. So does a session that continues an
         # imported conversation: a relaunch could not tell it from one that is not this task's. And so do OpenCode 2
         # sessions: the relaunch that resumes a saved conversation speaks OpenCode 1's server API and reads its store.
+        # So do sessions with a turn cap: a relaunch would start the cap's count again.
         return (
             body.sandbox_access is None
             or body.continuation is not None
             or self.config.session_import_path is not None
             or self._opencode2
+            or self.config.max_turns is not None
         )
 
     async def export_agent_sessions(
@@ -2308,6 +2361,25 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             servers[access.name] = entry
             grants["required" if access.required else "optional"].append(access.name)
         return servers, grants
+
+    @staticmethod
+    async def _check_run_limits(state: OpenCodeSandboxSession) -> tuple[bool, str | None]:
+        """Whether run_limits.mjs ended the run at max_turns, and the error to use when nothing confirms that it loaded.
+
+        The plugin keeps the run's record (run-stop.json: why it stopped, null until then; the calls sent; the cap).
+        The adapter stages it as null and the plugin writes it when it loads, so a record still null shows a plugin
+        that did not load: OpenCode logs that and runs on without it, past the cap.
+        """
+        try:
+            record = json.loads(await state.read_text(RUN_STOP_RECORD_FILE))
+        except Exception:
+            LOG.warning("OpenCode's run record is unavailable", exc_info=True)
+            return False, "OpenCode's model call limit was not confirmed: its run record is unavailable"
+        if record is None:
+            return False, "OpenCode's model call limit was not confirmed: run_limits.mjs did not load"
+        if not isinstance(record, dict) or record.get("reason") not in (None, "max_turns"):
+            return False, f"OpenCode's run record is malformed: {record!r}"
+        return record["reason"] == "max_turns", None
 
     @staticmethod
     async def _check_mcp_grants(
@@ -3319,6 +3391,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         config.setdefault("plugin", []).append(
             (Path(state.session.session_dir) / TASK_ENVIRONMENT_PLUGIN_FILE).as_uri()
         )
+        if self.config.max_turns is not None:
+            # Before the plugins that act on a model call, so a call it refuses goes no further.
+            config["plugin"].append((Path(state.session.session_dir) / RUN_LIMITS_PLUGIN_FILE).as_uri())
         if self.config.gzip_requests_enabled:
             config["plugin"].append((Path(state.session.session_dir) / "request_gzip_plugin.mjs").as_uri())
         if mcp_servers:
@@ -3364,6 +3439,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             "command": command,
             "prompt": argv_prompt(prompt) if self.config.argv_prompt_quoting else prompt,
             "mcp_grants": mcp_grants if mcp_servers else None,
+            # Staged beside run_limits.mjs, which reads it from there.
+            **({"max_turns": self.config.max_turns} if self.config.max_turns is not None else {}),
             **({"relay": relay} if relay is not None else {}),
             "env": {
                 **_private_directories(state.persistent_directory),
@@ -3516,6 +3593,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             except (ValueError, TypeError) as exc:
                 error = error or f"OpenCode output parse failed: {exc}"
                 output_captured = False
+        # run_limits.mjs ended the run at max_turns (its record): OpenCode saved the assistant message it had opened for
+        # the refused call with the plugin's error and nothing the model wrote. That message is not a turn of the
+        # model's, so it decides nothing; the turns before it are the run's.
+        capped, limits_unconfirmed = False, None
+        if self.config.max_turns is not None and failure is None:
+            capped, limits_unconfirmed = await self._check_run_limits(state)
+            messages = export.get("messages") or []
+            if capped and messages and _refused_by_run_limits(messages[-1]):
+                export = _without_refused_message(export)
+            elif capped:
+                LOG.warning("OpenCode's record says max_turns ended the run, but its last message does not show it")
+                capped = False
         output = []
         usage = None
         if export.get("messages"):
@@ -3567,6 +3656,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             session_id=state.harness_session_id,
             stdout=state.activation_log,
             continuation=state.is_continuation,
+            capped=capped,
         )
         error = error or outcome.error
         # Without a recorded status, work the model did cannot count: the required tools were never confirmed.
@@ -3582,6 +3672,13 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (model_called or outcome.status == "completed")
         ):
             error, mcp_failed = mcp_unconfirmed, True
+        # Without the plugin's record nothing held the run to max_turns.
+        if (
+            limits_unconfirmed
+            and not (error or failure or reported_error)
+            and (model_called or outcome.status == "completed")
+        ):
+            error = limits_unconfirmed
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
         graded_error = None
@@ -3619,7 +3716,13 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 record.status = "incomplete" if isinstance(failure, asyncio.CancelledError) else status
                 if state.is_continuation:
                     record.duration_ms = (monotonic() - started) * 1000
-                    record.stop_reason = "context_limit" if context_limit else outcome.error_type
+                    record.stop_reason = (
+                        "context_limit"
+                        if context_limit
+                        else "max_turns"
+                        if capped and status == "incomplete"
+                        else outcome.error_type
+                    )
                 record.error_type = outcome.error_type
                 if isinstance(failure, asyncio.CancelledError):
                     record.error_type = "cancelled"
@@ -3711,6 +3814,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             # The environment decides whether an answer given at or after the step limit is scored.
             response = response.model_copy(
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
+            )
+        if capped and response.status == "incomplete":
+            # Pi's and Stirrup's name for this end.
+            response = response.model_copy(
+                update={"metadata": {**(response.metadata or {}), "stop_reason": "max_turns"}}
             )
         if graded_error is not None:
             # A graded run is the agent's result, not a provider report for the outcome policy.
