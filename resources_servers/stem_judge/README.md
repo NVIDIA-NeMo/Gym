@@ -106,7 +106,7 @@ should usually be `free`. Other row fields are kept in the verify response. See
 | `rubric_reward`, `rubric_pass_fraction` | `fraction`, `1.0` | |
 | `extract_problem_from_prompt`, `question_extract_regex` | off | See "What the judge sees". A regex that does not compile fails at startup. |
 | `strip_boxed_answer_instruction` | off | Remove the question-bank rollout instruction from the judge's question. Enabled in the question-bank preset. |
-| `share_inflight_answer_judgments` | off | In the question-bank preset, overlapping identical model requests for answer rows in the same `_ng_group_id` and attempt share one call per server worker. Each rollout receives its own verification result. Completed calls are released. Verification with per-rollout model-call observation or partial-rollout checkpoint attribution uses separate calls. |
+| `share_inflight_answer_judgments` | off | In the question-bank preset, overlapping identical model requests for answer rows in the same `_ng_group_id` and attempt share one call per server worker. The preset’s flat `/run` adapter forwards these coordinates to verification. Each rollout receives its own verification result. Completed calls are released. Verification with per-rollout model-call observation or partial-rollout checkpoint attribution uses separate calls. |
 | `generation_log_dir`, `generation_log_filename` | `null`, `stem_judge_generations.jsonl` | One JSONL record per rollout, with the status, what the judge saw, and its output. Each server process writes `<name>.<host>.<pid>.jsonl`; a directory that cannot be written fails startup. |
 
 The shipped defaults are the setup the offline STEM judge study measured:

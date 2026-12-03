@@ -1345,10 +1345,13 @@ class TestVerify:
         res = await server.verify(_request(_split("\\boxed{3}")))
         assert (res.reward, res.grading_status) == (approx(0.0), "judge_unparsed")
 
-    async def test_row_fields_are_kept_and_cannot_override_the_grade(self, config: StemJudgeConfig) -> None:
+    @mark.parametrize("question", [{}, {"question": None}])
+    async def test_row_fields_are_kept_and_cannot_override_the_grade(self, config: StemJudgeConfig, question) -> None:
         server = _server(config, "Judgement: 'no'")
         row = {"id": "row-7", "subject": "physics", "reward": 1.0, "grading_status": "judged", "mask_sample": True}
-        res = await server.verify(_request(_split("\\boxed{3}"), **row))
+        res = await server.verify(_request(_split("\\boxed{3}"), **row, **question))
+        saved = json.loads(res.model_dump_json())
+        assert {k: saved[k] for k in ("question",) if k in saved} == question
         assert (res.reward, res.grading_status, res.mask_sample) == (approx(0.0), "judged", False)
         assert (res.id, res.subject) == ("row-7", "physics")
 
