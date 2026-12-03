@@ -59,8 +59,13 @@ hle_diamond_openclaw_reference_agent:
       # the budget.
       timeout: 14400
       model_timeout_seconds: 14400
-      # Covers a cold image pull and the upload of OpenClaw's runtime.
+      # Bounds each setup step in the started sandbox; the long one builds OpenClaw's runtime on the Gym host,
+      # uploads it and unpacks it. The image pull is not part of it (sandbox_config.ready_timeout_s bounds that).
       sandbox_install_timeout_seconds: 1800
+      # Unset, so OpenClaw's own limit of 60 s per MCP request applies to the granted tools (300 s per call on
+      # the other presets). A workaround: openclaw_agent writes the setting as a `timeout` key, which OpenClaw
+      # 2026.11.5 rejects (its key is requestTimeoutMs). Set 300 once the adapter is fixed.
+      mcp_tool_timeout_seconds: null
       # The served window of the Pi and Hermes presets.
       context_window: 262144
       # opencode_hle_tools.yaml's note with the tool names as OpenClaw shows them (<grant>__<tool>).
@@ -70,8 +75,10 @@ hle_diamond_openclaw_reference_agent:
       sandbox_config:
         # The harness-free target of the reference image.
         image: ${oc.env:OPENCLAW_REFERENCE_SANDBOX_IMAGE,gym-hle-reference-bare:local}
-        # The TTL starts at the seed and the run budget after it (up to the 1,200 s ready wait).
-        ttl_s: 16200
+        # The TTL starts when the seed creates the sandbox, so it covers the ready wait (ready_timeout_s, 1,200 s,
+        # which bounds the image pull), the runtime upload (sandbox_install_timeout_seconds) and the run budget:
+        # 1,200 + 1,800 + 14,400.
+        ttl_s: 17400
         workdir: /workspace
         entrypoint:
         - sleep
