@@ -3,6 +3,9 @@
 
 import importlib.util
 import json
+import os
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -45,3 +48,69 @@ def test_runtime_contract_rejects_package_drift_before_importing_gpu_libraries(
     monkeypatch.setattr(module.importlib.metadata, "version", lambda name: "2.14.0")
     with pytest.raises(RuntimeError, match="Expected torch==2.13.0, installed 2.14.0"):
         module.check_runtime({"runtime_requirements": ["torch==2.13.0"], "installed_requirements": []})
+
+
+@pytest.mark.parametrize("checkpoint_override", [None, "/mounted/checkpoint with spaces"])
+def test_nt4_serving_recipe_uses_aga_and_one_checkpoint(monkeypatch, checkpoint_override) -> None:
+    """AGA's run-only model override must not silently serve Super 3.5 after NT4 warmup."""
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setenv("PWD", str(ROOT))
+    argv = ["test", f"+config_paths=[{BENCHMARK / 'build_container_configs/nt4-super-sa.yaml'}]"]
+    if checkpoint_override:
+        argv.append(f"++shared_run_warmup_env_vars.MODEL={checkpoint_override}")
+    monkeypatch.setattr(sys, "argv", argv)
+    config = GlobalConfigDictParser().parse(GlobalConfigDictParserConfig(skip_load_from_dotenv=True))
+    resolved = BuildContainerConfig.model_validate(config)
+    expected = checkpoint_override or (
+        "/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/"
+        "nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf"
+    )
+    assert resolved.warmup.env["MODEL"] == resolved.run.env["MODEL"] == expected
+    assert resolved.slurm["account"] == resolved.slurm_run["account"] == "nemotron_n4_post"
+    assert resolved.vllm.branch == "bxyu/v0.32.0-nt4"
+    assert resolved.flashinfer.branch == "bxyu/v0.7.0.post1-nt4"
+    assert resolved.vllm.commit and resolved.flashinfer.commit
+    contract = json.loads((BENCHMARK / "nt4_port/build_contract.json").read_text())
+    assert resolved.vllm.dependency_overrides == contract["runtime_requirements"]
+    assert resolved.vllm.precompiled_wheel_sha == contract["native_wheel"]["commit"]
+    for stage in (resolved.warmup, resolved.run):
+        assert stage.env["VLLM_CONFIG"].endswith("/nemotron_4_super.sh")
+        assert stage.env["VLLM_PREFILL_ENGINES_PER_NODE"] == 4
+        assert stage.env["ENABLE_MOONCAKE"] == stage.env["ENABLE_MOONCAKE_DISK_OFFLOAD"] == 1
+        assert stage.env["VLLM_DECODE_ENGINES_PER_NODE"] == 1
+
+
+def _serving_arrays(script: Path, speculative_tokens: str) -> dict[str, list[str]]:
+    """Evaluate actual shell arrays with argument boundaries intact, without launching services."""
+    code = "import json,sys; print(json.dumps(sys.argv[1:]))"
+    shell = f"source {shlex.quote(str(script))}\n"
+    for array in ("VLLM_COMMON_ARGS", "VLLM_PREFILL_ARGS", "VLLM_DECODE_ARGS", "GYM_MODEL_PARAMS"):
+        shell += f'{shlex.quote(sys.executable)} -c {shlex.quote(code)} "${{{array}[@]}}"\n'
+    shell += 'printf \'["%s","%s","%s","%s"]\\n\' "$VLLM_USE_V2_MODEL_RUNNER" "$VLLM_USE_RUST_FRONTEND" "$VLLM_SSM_CONV_STATE_LAYOUT" "$VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT"\n'
+    output = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-euc", shell],
+        env={**os.environ, "NUM_SPECULATIVE_TOKENS": speculative_tokens},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    return dict(
+        zip(
+            ("common", "prefill", "decode", "sampling", "env"),
+            map(json.loads, output.stdout.splitlines()),
+            strict=True,
+        )
+    )
+
+
+@pytest.mark.parametrize("speculative_tokens", ["5", "3"])
+def test_nt4_script_preserves_super35_features_except_shard_loading(speculative_tokens) -> None:
+    """Shared serving changes propagate; NT4 must never drop caching, speculation or PD flags."""
+    directory = BENCHMARK / "vllm_configs"
+    baseline = _serving_arrays(directory / "nemotron_3.5_super.sh", speculative_tokens)
+    nt4 = _serving_arrays(directory / "nemotron_4_super.sh", speculative_tokens)
+    loader_index = baseline["common"].index("--model-loader-extra-config") + 1
+    assert json.loads(nt4["common"][loader_index]) == {"enable_multithread_load": False}
+    nt4["common"][loader_index] = baseline["common"][loader_index]
+    assert nt4 == baseline
