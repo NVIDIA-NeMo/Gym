@@ -10,18 +10,23 @@ from pathlib import Path
 
 
 def execute(config: dict) -> dict:
-    """Bind the admitted app release before importing app runtime or Browser-Use."""
+    """Set up the v1.1 worker and delegate to the selected wrapper."""
     from saas_bench.chrome_startup import POLICY
-    from saas_bench.grpo_environment import bind_environment
 
-    bind_environment(config)
+    # The training wrapper binds and verifies the frozen environment before
+    # importing the app runtime. The evaluation wrapper needs that here.
+    purpose = config.get("purpose", "evaluation")
+    if purpose != "grpo":
+        from saas_bench.grpo_environment import bind_environment
+
+        bind_environment(config)
     output = Path(config["output"])
     os.environ.update(
         SAAS_WRAPPER_FORCE_DELEGATION="1",
         SAAS_MAX_REPEATED_STATE_ACTIONS="0",
         SAAS_SDG_DOM_REFRESH="0",
         SAAS_WRAPPER_ACTOR_PROFILE=config["token_profile"],
-        SAAS_WRAPPER_PURPOSE=config.get("purpose", "evaluation"),
+        SAAS_WRAPPER_PURPOSE=purpose,
         SAAS_WRAPPER_OUTER_CONTEXT_TOKENS="65536",
         SAAS_WRAPPER_OUTER_OUTPUT_TOKENS="16384",
         SAAS_WRAPPER_OUTER_BASE_URL=config["endpoint"],
@@ -33,7 +38,7 @@ def execute(config: dict) -> dict:
         SAAS_CHROME_LOCAL_ROOT="/tmp",
         BROWSER_USE_CONFIG_DIR=str(output / "browser-use-config"),
     )
-    if config.get("purpose") == "grpo":
+    if purpose == "grpo":
         os.environ.pop("SAAS_EVAL_TOKEN_SETTINGS", None)
         from saas_bench.wrapper.training_worker import execute as run
     else:

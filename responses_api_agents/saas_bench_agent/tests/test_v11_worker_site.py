@@ -6,18 +6,26 @@ import os
 import sys
 from types import ModuleType
 
+import pytest
+
 from responses_api_agents.saas_bench_agent.v11_worker import execute
 
 
-def test_worker_uses_bound_browser_policy_and_diagnostics(tmp_path, monkeypatch):
+@pytest.mark.parametrize("purpose", ["evaluation", "grpo"])
+def test_worker_uses_bound_browser_policy_and_diagnostics(tmp_path, monkeypatch, purpose):
     monkeypatch.setattr(os, "environ", dict(os.environ))
     environment = ModuleType("saas_bench.grpo_environment")
-    environment.bind_environment = lambda config: {}
+    bindings = []
+    environment.bind_environment = bindings.append
     chrome = ModuleType("saas_bench.chrome_startup")
     chrome.POLICY = "published-policy-sentinel"
-    worker = ModuleType("saas_bench.wrapper.worker")
+    worker_name = "training_worker" if purpose == "grpo" else "worker"
+    worker = ModuleType(f"saas_bench.wrapper.{worker_name}")
 
     def check(config):
+        if purpose == "grpo":
+            environment.bind_environment(config)
+        assert bindings == [config]
         assert os.environ["SAAS_CHROME_STARTUP_POLICY"] == chrome.POLICY
         assert os.environ["SAAS_CHROME_DIAGNOSTIC_DIR"] == str(tmp_path / "chrome-startup")
         assert os.environ["SAAS_CHROME_LOCAL_ROOT"] == "/tmp"
@@ -30,7 +38,7 @@ def test_worker_uses_bound_browser_policy_and_diagnostics(tmp_path, monkeypatch)
         {
             "output": str(tmp_path),
             "endpoint": "http://127.0.0.1:1/v1",
-            "purpose": "evaluation",
+            "purpose": purpose,
             "token_profile": "legacy",
         }
     )
