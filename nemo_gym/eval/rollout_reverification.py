@@ -1927,7 +1927,12 @@ class RolloutReverificationHelper(BaseModel):
         force_warning: Optional[str] = None
         output_name_prefix = ""
         if config.input_format != "atif":
-            force_warning = await _guard_reverify_mode(config, selected_rows=lambda: _selected_verify_payloads(config))
+            # A fresh run verifies every selected row and may delete a previous output first, so route them all up
+            # front. Resume and append delete nothing and route only the rows the cache leaves to verify.
+            fresh = not (config.resume_from_cache or config.append)
+            force_warning = await _guard_reverify_mode(
+                config, selected_rows=(lambda: _selected_verify_payloads(config)) if fresh else None
+            )
             if force_warning:
                 print(force_warning)
                 output_name_prefix = "unsafe_"

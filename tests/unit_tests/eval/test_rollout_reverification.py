@@ -3316,13 +3316,16 @@ class TestRunFromConfigVerifierSafety:
             },
         }
 
-    def _make_config(self, tmp_path: Path, *, force: bool = False) -> RolloutReverificationConfig:
+    def _make_config(
+        self, tmp_path: Path, *, force: bool = False, resume: bool = False
+    ) -> RolloutReverificationConfig:
         return RolloutReverificationConfig(
             materialized_inputs_jsonl_fpath=str(tmp_path / "inputs.jsonl"),
             rollouts_jsonl_fpath=str(tmp_path / "rollouts.jsonl"),
             output_jsonl_fpath=str(tmp_path / "output.jsonl"),
             disable_aggregation=True,
-            overwrite=True,
+            overwrite=not resume,
+            resume_from_cache=resume,
             force=force,
         )
 
@@ -3472,6 +3475,26 @@ class TestRunFromConfigVerifierSafety:
 
         assert verified == ["second"]
         assert (tmp_path / "output.jsonl").exists()
+
+    async def test_resume_routes_only_the_rows_the_cache_leaves(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A cached row is never verified again, so an unstamped one does not stop a resume."""
+        modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        cached = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        pending = {
+            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode",
+            AGENT_REF_KEY_NAME: {"name": "shared_agent"},
+            TASK_INDEX_KEY_NAME: 1,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+        }
+        self._patch_selected_rows(monkeypatch, [{**cached, "response": {}}, {**pending, "response": {}}])
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", lambda *_a, **_kw: [pending])
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, resume=True))
+
+        assert verified == ["second"]
 
     async def test_config_without_resources_servers_fails_before_outputs_change(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
