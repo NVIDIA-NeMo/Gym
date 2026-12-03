@@ -201,6 +201,10 @@ class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
 
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
+    agent_activation_max_num_tries: Literal[1] | None = Field(
+        default=None,
+        description="Disable transport retries and redirects for the episode's agent activation only.",
+    )
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
     # Resources servers, such as a search server, whose MCP tools every episode grants the agent besides its own
@@ -988,8 +992,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             return await self._run_steps(request, handles, params)
         if self.config.end_on_task_state:
             return await self._run_to_task_end(request, handles, params)
-        # The episode's only activation.
-        # A restore before its reply invokes it again, and the agent gives the reply it already gave.
+        # Without checkpointing, repeating the episode's activation can run the model again.
         return await self._activate_agent(request, handles, params, activation=1)
 
     async def _run_steps(
@@ -1235,6 +1238,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 json=params,
                 cookies=handles.agent_cookies,
                 headers={AGENT_ACTIVATION_HEADER: str(activation), **(headers or {})},
+                **(
+                    {"_max_num_tries": 1, "_resend_after_disconnect": False, "allow_redirects": False}
+                    if self.config.agent_activation_max_num_tries == 1
+                    else {}
+                ),
             )
             await raise_boundary_failure(agent_http_response)
             response_cookies = _cookies(agent_http_response)
