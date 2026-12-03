@@ -219,7 +219,15 @@ Where each part runs:
    the row is masked as `verifier_error`. In a lent sandbox the runner also sets the thread-count
    variables a fresh sandbox gets, such as `OMP_NUM_THREADS`, from those CPUs. E2B fixes a sandbox's
    CPUs when its template is built and ignores `resources`, so build the template with at least
-   `test_batch_size` CPUs.
+   `test_batch_size` CPUs. After grading, the runner also compares its own cgroup's OOM-kill and
+   refused-fork counts with their values before: if either rose, the sandbox was too small for the
+   grade, so it fails, and the row is masked as `verifier_error` instead of scoring a compile or test
+   that was killed as 0. A test that goes over its own memory limit fails without a kill and scores
+   as before. A submission that forks until the sandbox refuses, or runs it out of memory with child
+   processes, is masked the same way, and masked rows leave the score: watch
+   `masked/verifier_error_count`. On Linux 6.11 or later, a fork refused by a parent cgroup's limit,
+   such as a Kubernetes pod limit, is not counted in the sandbox's own cgroup, so it scores as before;
+   Docker's `--pids-limit` is the sandbox's own.
 
    **Concurrency.** `num_parallel_requests` (16) caps the grades each server worker runs at once,
    in lent verifier sandboxes and in its own. The shipped pairing admits at most

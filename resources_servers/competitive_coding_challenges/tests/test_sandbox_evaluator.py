@@ -521,6 +521,46 @@ class TestCgroupKills:
             runner.main(request, result)
             assert json.loads(result.read_text()) == {"score": 0.0}
 
+    def test_the_kill_baseline_is_read_once_this_runner_holds_the_sandbox(self, tmp_path: Path, monkeypatch) -> None:
+        """A runner an earlier /verify left in a lent group may still be grading: what it is killed for before this
+        runner takes the grade lock is not this grade's."""
+        runner = _load_runner()
+        monkeypatch.setattr(runner, "usable_cpus", lambda: 8.0)
+        order = []
+        monkeypatch.setattr(runner.fcntl, "flock", lambda *_args: order.append("lock"))
+
+        def kills() -> int:
+            order.append("kills")
+            return 0
+
+        monkeypatch.setattr(runner, "cgroup_kills", kills)
+
+        class _Evaluator:
+            pool = None
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            async def eval_single(self, _entry: dict) -> dict:
+                return {"score": 1.0}
+
+        monkeypatch.setattr(runner, "CCCEvaluator", _Evaluator)
+        request = tmp_path / "request.json"
+        request.write_text(
+            json.dumps(
+                {
+                    "entry": {"problem_id": "toy"},
+                    "problem_file": "unused",
+                    "config": {"test_batch_size": 1},
+                    "lock_path": str(tmp_path / ".grade.lock"),
+                }
+            )
+        )
+
+        runner.main(request, tmp_path / "result.json")
+
+        assert order == ["lock", "kills", "kills"]
+
 
 class TestThreadCaps:
     """In a lent group, the runner sets the thread caps a fresh sandbox gets, from the group's own CPUs."""

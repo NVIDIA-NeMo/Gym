@@ -168,11 +168,14 @@ def _cgroup_cpu_quotas(cgroup_root: Path, proc_cgroup: Path) -> list[float]:
 
 
 def cgroup_kills(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SELF_CGROUP) -> int:
-    """OOM kills and refused forks counted on this process's own cgroup, its descendants included.
+    """OOM kills and refused forks counted on this process's own cgroup.
 
-    cgroup v2 counts them in ``memory.events`` (``oom_kill``) and ``pids.events`` (``max``); v1 in the memory
-    controller's ``memory.oom_control`` and the pids controller's ``pids.events``. Only the own cgroup is read: with
-    Docker's ``--cgroupns=host`` an ancestor's counters include other containers. A counter that is not there is 0.
+    cgroup v2 counts them in ``memory.events`` (``oom_kill``, its descendants included) and ``pids.events`` (``max``);
+    v1 in the memory controller's ``memory.oom_control`` and the pids controller's ``pids.events``. Only the own cgroup
+    is read: with Docker's ``--cgroupns=host`` an ancestor's counters include other containers. A counter that is not
+    there is 0. Since Linux 6.11, cgroup v2 counts a refused fork only on the cgroup whose ``pids.max`` refused it and
+    on that cgroup's ancestors, so a refusal by a parent's limit (for example a Kubernetes pod limit) is not seen here;
+    Docker's ``--pids-limit`` is the container's own.
     """
     paths = _cgroup_paths(proc_cgroup)
     counters = (
