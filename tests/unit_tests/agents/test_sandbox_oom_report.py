@@ -171,9 +171,9 @@ def confirmed_kill(confirmation: str) -> tuple[NgFailureEvent, list]:
     kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
     if confirmation == "launch":
         return kill, [kill]
-    # The launch's status becomes unavailable, and the provider confirms the kill on every ask of the start check.
+    # The launch's status becomes unavailable, and the provider confirms the kill on the first ask of the start check.
     lost = sandbox_failure(operation="command status", failure_kind=PROVIDER_STATUS_UNAVAILABLE, **SANDBOX)
-    return kill, [lost, kill, kill, kill]
+    return kill, [lost, kill]
 
 
 def test_the_setting_is_off_by_default() -> None:
@@ -183,14 +183,11 @@ def test_the_setting_is_off_by_default() -> None:
 
 @pytest.mark.parametrize("agent_class", [_StoppableAgent, _UnstoppableAgent])
 @pytest.mark.parametrize("confirmation", ["launch", "next command"])
-def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(
-    monkeypatch, agent_class, confirmation
-) -> None:
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(agent_class, confirmation) -> None:
     """With the setting, the activation of a sandbox that the provider confirms killed at its memory limit answers
     `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. That holds
     when the launch command reports the kill and when the provider confirms it on the session's next command. The
     reply and the close hold the sandbox's `oom` observation, and every reply to the activation is the same."""
-    monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", AsyncMock())
     kill, exec_results = confirmed_kill(confirmation)
     client = serve(agent_class, report=True, exec_results=exec_results)
     with client:

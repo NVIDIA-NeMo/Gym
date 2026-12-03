@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+from itertools import chain, repeat
 from time import monotonic, sleep
 from unittest.mock import AsyncMock, MagicMock
 
@@ -26,6 +27,7 @@ from nemo_gym.core.failure_records import SandboxFailureDetails
 from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S, AsyncSandbox
+from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers import SupportsSandboxIndependentUploads
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
@@ -390,20 +392,25 @@ async def test_confirmed_oom_during_supervised_execution_releases_dead_sandbox(s
         session.sandbox.stop.assert_not_awaited()
 
 
-async def test_oom_confirmed_after_the_launch_status_became_unavailable_is_recorded(session, monkeypatch):
-    """A provider can lose the status of the running launch before it knows why, and confirm the OOM kill only on the
-    next command for the same sandbox. That command is the session's check that the supervisor started."""
+@pytest.mark.parametrize("confirmed_on", ["first ask", "second ask"])
+async def test_oom_confirmed_after_the_launch_status_became_unavailable_is_recorded(
+    session, monkeypatch, confirmed_on
+):
+    """A provider can lose the status of the running launch before it knows why, and confirm the OOM kill only on a
+    later command for the same sandbox. That command is the session's check that the supervisor started, which asks
+    up to three times. The first confirmation ends the asks and is recorded, whatever a later ask would answer."""
     monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", AsyncMock())
-    lost = NgFailureEvent(
-        boundary="sandbox",
-        failure_kind=PROVIDER_STATUS_UNAVAILABLE,
-        failure_reason="command status unavailable beyond recovery deadline",
+    lost = sandbox_failure(
         operation="command status",
-        details=SandboxFailureDetails(provider="opensandbox", sandbox_id="task-5"),
+        failure_kind=PROVIDER_STATUS_UNAVAILABLE,
+        provider="opensandbox",
+        sandbox_id="task-5",
     )
     error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
-    # The launch, then every ask of the start check.
-    session.sandbox.exec.side_effect = [lost, error, error, error]
+    refused = ConnectionError("The sandbox could not be reached")
+    # The launch, then the asks of the start check. A dead sandbox refuses every command after the listed ones.
+    asks = [error] if confirmed_on == "first ask" else [refused, error]
+    session.sandbox.exec.side_effect = chain([lost, *asks], repeat(refused))
     collector = AsyncMock()
 
     with pytest.raises(NgFailureEvent) as caught:
@@ -414,7 +421,7 @@ async def test_oom_confirmed_after_the_launch_status_became_unavailable_is_recor
     collector.assert_not_awaited()
     await session.close(timeout=1)
     assert session.closed
-    assert session.sandbox.exec.await_count == 4
+    assert session.sandbox.exec.await_count == 1 + len(asks)
 
 
 @pytest.mark.parametrize("phase", ["stage", "capture"])

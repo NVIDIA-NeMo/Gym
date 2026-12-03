@@ -539,7 +539,7 @@ class SandboxSession[Artifacts]:
         """Whether the launch command claimed the launch; False when the sandbox cannot say after repeated asks.
 
         The claim is a symbolic link whose target names who took it and is no file, so the link itself is read.
-        A provider-confirmed OOM kill of the whole sandbox is raised: it answers for the launch.
+        A provider-confirmed OOM kill of the whole sandbox ends the asks and is raised: it answers for the launch.
         """
         claim = quote(f"{self.session_dir}/{LAUNCH_CLAIM_FILE}")
         pid = quote(f"{self.session_dir}/{SUPERVISOR_PID_FILE}")
@@ -552,6 +552,7 @@ class SandboxSession[Artifacts]:
                 what="supervisor start probe",
                 cwd=control_cwd(session_dir=self.session_dir, workdir=self.workdir),
                 timeout_s=30,
+                give_up=_provider_oom_killed,
             )
             return probe.return_code == 0 and not probe.error_type
         except Exception as error:

@@ -2095,7 +2095,7 @@ async def test_lost_execution_is_never_graded(setup):
 
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("confirmation", ["launch", "next command"])
-def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, monkeypatch, owned, confirmation):
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, owned, confirmation):
     """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
     `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. That holds
     when the launch command reports the kill, and when the launch's status becomes unavailable and the provider
@@ -2116,9 +2116,6 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setu
     if confirmation == "launch":
         sandbox.launch.side_effect = error
     else:
-        # The session asks again at once when its check of the supervisor's start fails.
-        pause = asyncio.sleep
-        monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", lambda delay: pause(0))
 
         async def lose_status(**kwargs):
             sandbox.exec.side_effect = error
