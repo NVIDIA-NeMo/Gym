@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Runs Codex in the task sandbox behind a local forwarder for its disabled native HTTP 429 retries,
-// on the Node that the Codex runtime installs. harness_runner.sh gives this process the prompt as
-// stdin, stamps its stdout as events, keeps its stderr, and passes TERM on to it.
+// and that states a given task date in its requests, on the Node that the Codex runtime installs.
+// harness_runner.sh gives this process the prompt as stdin, stamps its stdout as events, keeps its
+// stderr, and passes TERM on to it.
 //
 // usage: node sandbox_launcher.mjs INPUT_JSON
 //        node sandbox_launcher.mjs --snapshot SESSION_DIR
@@ -16,6 +17,8 @@ import { constants } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { gunzip, gzip } from "node:zlib";
 
 const MAX_RATE_LIMIT_RETRIES = 2;
 // Adapter-chosen memory cap for helper evidence, not a Codex protocol limit.
@@ -36,6 +39,13 @@ const INHERITED = [
 ];
 const DROPPED_REQUEST_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection", "x-session-id"]);
 const DROPPED_RESPONSE_HEADERS = new Set(["content-length", "transfer-encoding", "connection"]);
+// Codex states the machine's date in the environment context it sends with every model call
+// (<current_date>YYYY-MM-DD</current_date>). Given a task date, the forwarder states that date there instead.
+const ENVIRONMENT_CONTEXT = /<environment_context>[\s\S]*?<\/environment_context>/g;
+const CURRENT_DATE = /<current_date>[^<]*<\/current_date>/g;
+const TASK_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const gunzipAsync = promisify(gunzip);
+const gzipAsync = promisify(gzip);
 
 /** Seconds to wait before retrying a 429: a numeric Retry-After within [0, 30], else 2**attempt. */
 export function retryDelay(retryAfter, attempt) {
@@ -91,6 +101,22 @@ export function compactionRequest(body) {
     } catch {
         return false;
     }
+}
+
+/** A request body with the date of each environment context stated as `taskDate`; a gzip body stays gzip. */
+export async function withTaskDate(body, encoding, taskDate) {
+    const coding = (encoding ?? "identity").trim().toLowerCase();
+    const compressed = coding === "gzip" || coding === "x-gzip";
+    if (!compressed && coding !== "identity") throw new Error(`cannot read a request body in ${encoding}`);
+    const plain = compressed ? await gunzipAsync(body) : body;
+    // latin1 maps each byte to one character and back, so every other byte of the body stays as it was.
+    const text = plain
+        .toString("latin1")
+        .replace(ENVIRONMENT_CONTEXT, (context) =>
+            context.replace(CURRENT_DATE, `<current_date>${taskDate}</current_date>`)
+        );
+    const stated = Buffer.from(text, "latin1");
+    return compressed ? await gzipAsync(stated) : stated;
 }
 
 /** Read one completed helper's identity and text without changing the forwarded SSE. */
@@ -174,20 +200,30 @@ function relay(upstream, outgoing, observe) {
     });
 }
 
-async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody) {
+async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody, taskDate) {
     if (incoming.method !== "POST") {
         outgoing.writeHead(501, { Connection: "close" }).end();
         return;
     }
     const chunks = [];
     for await (const chunk of incoming) chunks.push(chunk);
-    const body = Buffer.concat(chunks);
-    const compacting = compactionRequest(body);
+    let body = Buffer.concat(chunks);
     const headers = {};
     for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
         const name = incoming.rawHeaders[index].toLowerCase();
         if (!DROPPED_REQUEST_HEADERS.has(name)) headers[name] = incoming.rawHeaders[index + 1];
     }
+    if (taskDate) {
+        try {
+            body = await withTaskDate(body, headers["content-encoding"], taskDate);
+        } catch (error) {
+            // Forwarded as it came, the request could show the model the machine's date.
+            record({ status: null, error: `task date not stated: ${error.message}` });
+            outgoing.writeHead(400, "Request body unreadable", { Connection: "close" }).end();
+            return;
+        }
+    }
+    const compacting = compactionRequest(body);
     let wire = body;
     if (compressBody) {
         const encodedHeaders = new Headers(headers);
@@ -249,14 +285,23 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
     }
 }
 
-/** Listen on a loopback port that forwards Responses requests, recording every upstream attempt. */
-export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { timeoutMs, gzipRequestsEnabled = false }) {
+/** Listen on a loopback port that forwards Responses requests, recording every upstream attempt. With a `taskDate`
+ * (YYYY-MM-DD), each request states that date in its environment context before it is compressed. */
+export async function rateLimitProxy(
+    baseUrl,
+    invocationId,
+    attemptsPath,
+    { timeoutMs, gzipRequestsEnabled = false, taskDate = null }
+) {
+    if (taskDate !== null && !(typeof taskDate === "string" && TASK_DATE.test(taskDate))) {
+        throw new Error(`task_date must be a date as YYYY-MM-DD, not ${JSON.stringify(taskDate)}`);
+    }
     const url = new URL(`${baseUrl}/responses`);
     const compressBody = gzipRequestsEnabled ? (await import("./request_gzip.mjs")).gzipBody : null;
     const record = (attempt) => appendFileSync(attemptsPath, `${JSON.stringify(attempt)}\n`);
     const server = http.createServer((incoming, outgoing) => {
         // One failed request must not end the launcher, and with it Codex.
-        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody).catch((error) => {
+        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody, taskDate).catch((error) => {
             process.stderr.write(`Codex model forwarder failed: ${error.stack}\n`);
             outgoing.destroy();
         });
@@ -277,7 +322,11 @@ async function run(inputPath) {
             params.model_base_url,
             params.invocation_id,
             join(params.directory, "model_attempts.jsonl"),
-            { timeoutMs: params.timeout * 1000, gzipRequestsEnabled: params.gzip_requests_enabled }
+            {
+                timeoutMs: params.timeout * 1000,
+                gzipRequestsEnabled: params.gzip_requests_enabled,
+                taskDate: params.task_date ?? null,
+            }
         );
         const baseUrl = `http://127.0.0.1:${server.address().port}`;
         command.splice(2, 0, "-c", `model_providers.gym.base_url=${JSON.stringify(baseUrl)}`);
