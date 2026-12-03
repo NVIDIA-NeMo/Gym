@@ -35,6 +35,7 @@
  */
 
 import fs from "node:fs";
+import { replyIds } from "./reply_ids.mjs";
 import net from "node:net";
 import path from "node:path";
 import process from "node:process";
@@ -774,6 +775,10 @@ class Relay {
 
   /** Pass ``response`` on; a response the endpoint change overtakes is cut with a reset. */
   async respond(response, request, client, changed) {
+    const requestLabels = new Map(request.headers.map(([key, value]) => [key.toLowerCase(), value]));
+    const receiptFile = process.env.NEMO_GYM_REPLY_IDS_FILE;
+    const observeIds = receiptFile && response.statusLine.split(" ")[1] === "200"
+      && requestLabels.get("x-session-id") && requestLabels.get("x-opencode-assistant-message-id") ? replyIds() : null;
     const headers = response.headers.filter(([key]) => !HOP_BY_HOP.has(key.toLowerCase()));
     if (response.framing === "none" && request.method === "HEAD") {
       headers.push(...response.headers.filter(([key]) => key.toLowerCase() === "content-length"));
@@ -786,6 +791,7 @@ class Relay {
     const reason = response.statusLine.slice(response.statusLine.indexOf(" ") + 1);
     const head = [`HTTP/1.1 ${reason}`, ...headers.map(([key, value]) => `${key}: ${value}`)].join("\r\n");
     try {
+      observeIds?.feed(response.first);
       await send(client, Buffer.concat([Buffer.from(`${head}\r\n\r\n`, "latin1"), frame(response.first, chunked)]));
       let data = response.first;
       while (data.length) {
@@ -799,10 +805,20 @@ class Relay {
           throw Object.assign(new Error("response cut by an endpoint change"), { code: "ECONNRESET" });
         }
         data = await reading.promise;
+        observeIds?.feed(data);
         await send(client, frame(data, chunked));
       }
       if (chunked) {
         await send(client, Buffer.from("0\r\n\r\n"));
+      }
+      const reply = observeIds?.finish();
+      if (reply) {
+        try {
+          fs.appendFileSync(receiptFile, JSON.stringify({ ...reply,
+            invocation_id: requestLabels.get("x-session-id"),
+            assistant_message_id: requestLabels.get("x-opencode-assistant-message-id"),
+          }) + "\n");
+        } catch { /* A receipt failure cannot change the provider reply. */ }
       }
     } finally {
       response.close();

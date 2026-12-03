@@ -1,11 +1,39 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import { appendFileSync } from "node:fs";
+
 // OpenCode 1.17's classic runner publishes the saved assistant before calling
 // chat.headers, whose input.message is the user message rather than the reply.
 export const AssistantMessageHeader = () => {
   const active = new Map();
   return {
+    async config(config) {
+      const file = process.env.NEMO_GYM_REPLY_IDS_FILE;
+      if (!file) return;
+      const { replyIds } = await import(new URL("./reply_ids.mjs", import.meta.url));
+      const options = config.provider.nemo_gym.options;
+      const upstream = options.fetch ?? globalThis.fetch.bind(globalThis);
+      options.fetch = async (input, init) => {
+        const headers = new Headers(input instanceof Request ? input.headers : undefined);
+        new Headers(init?.headers).forEach((value, key) => headers.set(key, value));
+        const session = headers.get("x-session-id");
+        const assistant = headers.get("x-opencode-assistant-message-id");
+        const response = await upstream(input, init);
+        if (!session || !assistant || response.status !== 200 || !response.body) return response;
+        const ids = replyIds();
+        return new Response(response.body.pipeThrough(new TransformStream({
+          transform(chunk, controller) { ids.feed(chunk); controller.enqueue(chunk); },
+          flush() {
+            const reply = ids.finish();
+            if (reply) {
+              try { appendFileSync(file, JSON.stringify({ ...reply, invocation_id: session, assistant_message_id: assistant }) + "\n"); }
+              catch { /* Missing identity evidence leaves a turn unresolved. */ }
+            }
+          },
+        })), { status: response.status, statusText: response.statusText, headers: response.headers });
+      };
+    },
     // OpenCode does not await event hooks; update this map before any await.
     event({ event }) {
       const p = event.properties;
@@ -33,8 +61,8 @@ export const AssistantMessageHeader = () => {
     },
     "chat.headers"(input, output) {
       const activation = process.env.NEMO_GYM_OPENCODE_ACTIVATION_ID;
-      if (activation) {
-        output.headers["X-Session-Id"] = `${activation}:${input.sessionID}`;
+      if (activation || process.env.NEMO_GYM_REPLY_IDS_FILE) {
+        output.headers["X-Session-Id"] = activation ? `${activation}:${input.sessionID}` : input.sessionID;
       }
       const candidates = [...(active.get(input.sessionID)?.values() ?? [])].filter(m =>
         m.parentID === input.message.id && m.agent === input.agent &&

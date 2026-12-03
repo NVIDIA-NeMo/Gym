@@ -91,6 +91,7 @@ if TYPE_CHECKING:
         prefer_oom_kill_setup,
         shell_assignments,
     )
+    from nemo_gym.agents.utils.served_reply import served_reply_id
     from nemo_gym.agents.utils.setup_retry import exec_idempotent
     from nemo_gym.agents.utils.supervisor_client import (
         CLEANUP_PHASE_COUNT,
@@ -116,6 +117,7 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "served_reply_id": "utils.served_reply",
     "ActivationConflictError": "utils.ordered_operations",
     "AGENT_ACTIVATION_HEADER": "base_responses_api_agent",
     "AGENT_EPISODE_STEP_LIMIT_HEADER": "base_responses_api_agent",

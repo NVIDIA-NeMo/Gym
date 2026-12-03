@@ -246,6 +246,56 @@ async def test_a_v1_call_goes_to_the_upstream_base_with_its_headers_and_body(rel
     await upstream.stop()
 
 
+@pytest.mark.parametrize("status", [200, 500])
+async def test_opencode_reply_receipt_preserves_forwarded_bytes_and_owner(relay, tmp_path, monkeypatch, status):
+    receipt_file = tmp_path / "reply-ids.jsonl"
+    monkeypatch.setenv("NEMO_GYM_REPLY_IDS_FILE", str(receipt_file))
+    payload = json.dumps(
+        {
+            "object": "chat.completion",
+            "id": "served-root",
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": "private body"}},
+            ],
+        }
+    ).encode()
+
+    async def answer(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(f"HTTP/1.1 {status} Reply\r\nContent-Length: {len(payload)}\r\n\r\n".encode() + payload)
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(answer, "127.0.0.1", 0)
+    try:
+        relay.point(1, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1")
+        await relay.start()
+        code, _, body = await call(
+            relay.port,
+            "/v1/chat/completions",
+            b"{}",
+            {
+                "X-Session-Id": "parent",
+                "X-OpenCode-Assistant-Message-Id": "assistant",
+            },
+        )
+        assert (code, body) == (status, payload)
+        if status == 200:
+            await wait_until(receipt_file.exists)
+            assert json.loads(receipt_file.read_text()) == {
+                "response_id": "served-root",
+                "output_item_ids": [],
+                "tool_call_ids": [],
+                "invocation_id": "parent",
+                "assistant_message_id": "assistant",
+            }
+        else:
+            assert not receipt_file.exists()
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
 async def test_new_calls_wait_unsent_while_a_pause_is_open(relay: RelayProcess) -> None:
     upstream = await Upstream().start()
     relay.point(1, upstream.url())
