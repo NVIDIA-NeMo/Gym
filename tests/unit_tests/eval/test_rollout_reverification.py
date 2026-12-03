@@ -3432,8 +3432,8 @@ class TestRunFromConfigVerifierSafety:
             "second_episode": pair("second"),
         }
 
-    def _patch_selected_rows(self, monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> None:
-        pairs = [InputRolloutPair(input={}, rollout=row) for row in rows]
+    def _patch_selected_rows(self, monkeypatch: pytest.MonkeyPatch, rows: list[dict | InputRolloutPair]) -> None:
+        pairs = [row if isinstance(row, InputRolloutPair) else InputRolloutPair(input={}, rollout=row) for row in rows]
         monkeypatch.setattr(
             "nemo_gym.eval.rollout_reverification._yield_inputs_and_rollouts_paired", lambda *_a, **_kw: iter(pairs)
         )
@@ -3476,21 +3476,35 @@ class TestRunFromConfigVerifierSafety:
         assert verified == ["second"]
         assert (tmp_path / "output.jsonl").exists()
 
+    @pytest.mark.parametrize("cached_as", ["success", "terminal_failure"])
     async def test_resume_routes_only_the_rows_the_cache_leaves(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cached_as: str
     ) -> None:
-        """A cached row is never verified again, so an unstamped one does not stop a resume."""
+        """A cached row is never verified again, so one that no longer routes (its environment server left the config)
+        does not stop a resume. Payload preparation and its cache filter run for real."""
         modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        prepare_payloads = sys.modules["nemo_gym.eval.rollout_reverification"]._prepare_payloads
         verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", prepare_payloads)
         cached = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
-        pending = {
-            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode",
-            AGENT_REF_KEY_NAME: {"name": "shared_agent"},
-            TASK_INDEX_KEY_NAME: 1,
-            ROLLOUT_INDEX_KEY_NAME: 0,
-        }
-        self._patch_selected_rows(monkeypatch, [{**cached, "response": {}}, {**pending, "response": {}}])
-        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", lambda *_a, **_kw: [pending])
+        pending = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
+        retired = {ENVIRONMENT_SERVER_STAMP_KEY_NAME: "retired_episode"}
+        self._patch_selected_rows(
+            monkeypatch,
+            [
+                InputRolloutPair(input=cached, rollout={"response": {}, **retired}),
+                InputRolloutPair(
+                    input=pending, rollout={"response": {}, ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode"}
+                ),
+            ],
+        )
+        if cached_as == "success":
+            (tmp_path / "output.jsonl").write_bytes(orjson.dumps({**cached, **retired, "reward": 1.0}) + b"\n")
+        else:
+            (tmp_path / "output_failures.jsonl").write_bytes(
+                orjson.dumps({**cached, **retired, NG_FAILURE_CLASS_KEY: "timeout_exceeded", NG_TERMINAL_KEY: True})
+                + b"\n"
+            )
 
         await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, resume=True))
 
