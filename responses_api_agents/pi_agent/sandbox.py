@@ -21,7 +21,7 @@ from nemo_gym.agents import (
 )
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import read_text, stage_media, upload_text
-from nemo_gym.trajectory import AgentObservationBundle
+from nemo_gym.trajectory import AgentObservationBundle, TrajectoryRecord
 
 
 LOG = logging.getLogger(__name__)
@@ -58,6 +58,7 @@ class PiSandboxSession(AgentSessionState):
     task: asyncio.Task[NeMoGymResponse] | None = None
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
+    trajectory: TrajectoryRecord | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
 
     async def read_text(self, name: str) -> str:

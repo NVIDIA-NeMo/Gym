@@ -92,6 +92,8 @@ from nemo_gym.trajectory import (
     ModelCallRef,
     ObservationGap,
     ToolCallObservation,
+    TrajectoryRecord,
+    TrajectoryTurn,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pi_agent.sandbox import PiSandboxSession
@@ -275,6 +277,86 @@ fi
 """
     paths = " ".join(shlex.quote(path) for path in (directory + "/home/.pi/agent", *extra_directories))
     return bootstrap + f"mkdir -p {paths}"
+
+
+def _terminal_response_id(terminal: dict[str, Any], *, rendered_message: dict[str, Any] | None) -> str | None:
+    """Keep the provider ID on Pi's final root assistant, never a retry or helper."""
+    messages = terminal.get("messages")
+    if terminal.get("willRetry") is True or not isinstance(messages, list):
+        return None
+    assistants = [message for message in messages if isinstance(message, dict) and message.get("role") == "assistant"]
+    if not assistants or assistants[-1].get("stopReason") in ("error", "aborted"):
+        return None
+    identity = assistants[-1].get("responseId")
+    if not isinstance(identity, str) or not identity:
+        return None
+    if (
+        rendered_message is None
+        or rendered_message.get("responseId") != identity
+        or rendered_message.get("content") != assistants[-1].get("content")
+    ):
+        return None
+    return identity if sum(message.get("responseId") == identity for message in assistants) == 1 else None
+
+
+def _pi_kept_trajectory(
+    events: list[tuple[float, dict[str, Any]]],
+    *,
+    task_id: str,
+    capture_key: str,
+    model_ref: ModelServerRef,
+    observations: AgentObservationBundle,
+) -> TrajectoryRecord:
+    """Retain Pi's completed policy messages, excluding its failed/overflow retries."""
+    kept = []
+    gaps = []
+    for observed_at, event in events:
+        if event.get("type") == "compaction_start" and event.get("reason") == "overflow":
+            # Pi 1.5.2 removes a length reply before its overflow recovery retries it.
+            if kept and kept[-1][1].get("stopReason") == "length" and not kept[-1][2]:
+                kept.pop()
+        message = event.get("message")
+        if event.get("type") != "message_end" or not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        if message.get("stopReason") in ("error", "aborted"):
+            continue
+        unknown_owner = event.get("parentToolCallId")
+        if unknown_owner:
+            gaps.append(ObservationGap(code="turn_invocation_unavailable"))
+        kept.append((observed_at, message, bool(unknown_owner)))
+    turns = []
+    counts: dict[str, int] = {}
+    for timestamp, message, unknown_owner in kept:
+        identity = message.get("responseId")
+        items, _ = parse_pi_events(json.dumps({"type": "message_end", "message": message}))
+        owner = f"{capture_key}.unattributed" if unknown_owner else capture_key
+        turn_no = counts[owner] = counts.get(owner, 0) + 1
+        turns.append(
+            TrajectoryTurn(
+                invocation_id=owner,
+                task_id=task_id,
+                rollout_id=capture_key,
+                turn_no=turn_no,
+                timestamp=timestamp,
+                step_count=turn_no,
+                answer=[item.model_dump(mode="json") for item in items],
+                reasoning_content=[part for part in message.get("content") or [] if part.get("type") == "thinking"]
+                or None,
+                model_calls=[ModelCallRef(model_ref=model_ref, response_id=identity)]
+                if isinstance(identity, str) and identity
+                else [],
+            )
+        )
+    invocations = [record for record in observations.records if isinstance(record, AgentInvocation)]
+    if f"{capture_key}.unattributed" in counts:
+        invocations.append(AgentInvocation(invocation_id=f"{capture_key}.unattributed"))
+    return TrajectoryRecord(
+        task_id=task_id,
+        rollout_id=capture_key,
+        invocations=invocations,
+        turns=turns,
+        gaps=gaps,
+    )
 
 
 def parse_pi_events(stdout: str | bytes) -> tuple[list[Any], dict[str, int | None]]:
@@ -1025,6 +1107,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             agent_session_id=state.request.agent_session_id,
             agent_observations=state.observations
             or AgentObservationBundle(source="pi", gaps=[ObservationGap(code="observation_capture_failed")]),
+            trajectory=state.trajectory,
         )
 
     def _validate_request(
@@ -1462,6 +1545,12 @@ class PiAgent(SimpleResponsesAPIAgent):
             created_at=int(time()),
             model=self.config.model,
             object="response",
+            terminal_response_id=_terminal_response_id(
+                terminal,
+                rendered_message=next(
+                    (message for message in reversed(messages) if message.get("role") == "assistant"), None
+                ),
+            ),
             # Verifiers see Gym's MCP naming; the model's own names stay in the observations and model calls.
             output=[
                 item.model_copy(update={"name": _gym_mcp_tool_name(item.name, list(mcp_servers))})
@@ -1513,6 +1602,14 @@ class PiAgent(SimpleResponsesAPIAgent):
             LOG.exception("failed to build sandbox Pi observations")
             state.observations = AgentObservationBundle(
                 source="pi", gaps=[ObservationGap(code="observation_parse_failed")]
+            )
+        if self._token_id_capture_configured():
+            state.trajectory = _pi_kept_trajectory(
+                events,
+                task_id=state.request.task_id.task_id,
+                capture_key=state.request.episode_id.capture_key,
+                model_ref=self.config.model_server,
+                observations=state.observations,
             )
         # The invocation record takes the response's status where Pi's last stop reason does not decide it: a graded
         # agent error, a failed recovery of an overflowed or cut-off reply (Pi's events still end on that reply), and
