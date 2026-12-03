@@ -395,6 +395,8 @@ def e2e_rollout_collection():  # pragma: no cover
     with open_dict(data_processor_config_dict):
         data_processor_config_dict["should_download"] = True
         data_processor_config_dict["mode"] = "train_preparation"
+        # Only the requested split is collected, so do not download or validate the others.
+        data_processor_config_dict["split"] = e2e_rollout_collection_config.split
 
         output_fpath = Path(e2e_rollout_collection_config.output_jsonl_fpath)
         data_process_output_dir = output_fpath.with_suffix("") / "preprocessed_datasets"

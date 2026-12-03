@@ -18,7 +18,7 @@ import shutil
 from pathlib import Path
 from unittest.mock import MagicMock, mock_open
 
-from omegaconf import OmegaConf
+from omegaconf import OmegaConf, open_dict
 from pydantic import ValidationError
 from pytest import MonkeyPatch, mark, raises, warns
 
@@ -2091,3 +2091,77 @@ class TestCollateTypedTaskRows:
         other = self.TASK | {"task_id": {"taskset": "other", "task_id": "a:1"}}
         with raises(ValueError, match="differs from the dataset taskset"):
             self._collate(tmp_path, monkeypatch, [other])
+
+
+class TestSplit:
+    """`split` limits 'train_preparation' to the one dataset type a run dispatches."""
+
+    @staticmethod
+    def _global_config_dict(tmp_path: Path, monkeypatch: MonkeyPatch, split: str | None) -> DictConfig:
+        row = {"responses_create_params": {"input": [{"role": "user", "content": "What is 2 + 2?"}]}}
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        (data_dir / "train.jsonl").write_text(json.dumps(row) + "\n")
+        (data_dir / "validation.jsonl").write_text(json.dumps(row) + "\n")
+        # A committed train sidecar that no longer matches the train data, as in a fresh checkout.
+        (data_dir / "train_metrics.json").write_text(json.dumps({"Number of examples": 27568}))
+        monkeypatch.chdir(tmp_path)
+
+        global_config_dict = GlobalConfigDictParser().parse_no_environment(
+            DictConfig(
+                {
+                    "split_agent": {
+                        "responses_api_agents": {
+                            "simple_agent": {
+                                "entrypoint": "app.py",
+                                "datasets": [
+                                    {
+                                        "name": dataset_type,
+                                        "type": dataset_type,
+                                        "license": "Apache 2.0",
+                                        "jsonl_fpath": str(data_dir / f"{dataset_type}.jsonl"),
+                                    }
+                                    for dataset_type in ("train", "validation")
+                                ],
+                            }
+                        }
+                    }
+                }
+            )
+        )
+        with open_dict(global_config_dict):
+            global_config_dict["mode"] = "train_preparation"
+            global_config_dict["output_dirpath"] = str(tmp_path / "out")
+            if split is not None:
+                global_config_dict["split"] = split
+        return global_config_dict
+
+    def test_in_scope_dataset_types(self) -> None:
+        assert TrainDataProcessorConfig(output_dirpath="", mode="train_preparation").in_scope_dataset_types == [
+            "train",
+            "validation",
+            "benchmark",
+        ]
+        assert TrainDataProcessorConfig(
+            output_dirpath="", mode="train_preparation", split="validation"
+        ).in_scope_dataset_types == ["validation"]
+
+    def test_rejects_example_split(self) -> None:
+        with raises(ValidationError):
+            TrainDataProcessorConfig(output_dirpath="", mode="train_preparation", split="example")
+
+    def test_requested_split_skips_stale_metrics_of_another_split(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch
+    ) -> None:
+        TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch, split="validation"))
+
+        out = tmp_path / "out"
+        assert (out / "validation.jsonl").read_text().count("\n") == 1
+        assert not (out / "train.jsonl").exists()
+        assert not (tmp_path / "data" / "train_metrics_conflict.json").exists()
+        assert json.loads((tmp_path / "data" / "train_metrics.json").read_text()) == {"Number of examples": 27568}
+
+    def test_without_split_every_split_is_still_checked(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+        with raises(ValueError, match="Found conflicting aggregate metrics"):
+            TrainDataProcessor().run(self._global_config_dict(tmp_path, monkeypatch, split=None))
+        assert (tmp_path / "data" / "train_metrics_conflict.json").exists()
