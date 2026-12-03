@@ -8,6 +8,7 @@ import json
 import logging
 import tarfile
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from shlex import quote
@@ -108,6 +109,16 @@ def parse_artifact_observations(
     return observations
 
 
+# The longest the optional copy of the transcripts may run in the sandbox.
+_COPY_TIMEOUT_S = 120
+# The time kept free after that limit for the copy's command to return, and once more after it for the capture to end.
+_COPY_RESERVE_S = 1.0
+# Copies the directory $1, if it exists, into the directory $2, which it creates within $3 seconds. A timeout(1)
+# that signals only the process that it runs (BusyBox's, and uutils' with -s KILL) ends no child of the shell, so
+# mkdir runs under a timeout of its own and the copy replaces the shell.
+_COPY_SCRIPT = '[ ! -d "$1" ] || { timeout -s KILL "$3" mkdir -p "$2" && exec cp -R "$1"/. "$2"/; }'
+
+
 @dataclass
 class ClaudeCodeSandboxSession(AgentSessionState):
     """Adapter state and capture hooks; SandboxSession owns supervision and release."""
@@ -117,6 +128,9 @@ class ClaudeCodeSandboxSession(AgentSessionState):
     sandbox_id: str | None = None
     task: asyncio.Task[NeMoGymResponse] | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
+    logs_dir: str | None = None
+    # The time SandboxSession allows artifact capture (its close timeout), so the optional copy fits inside it.
+    capture_budget_s: float | None = None
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     stderr: str = ""
@@ -141,6 +155,8 @@ class ClaudeCodeSandboxSession(AgentSessionState):
 
     async def close(self, timeout: float) -> None:
         """Join captured-artifact parsing before returning observations, within a bound."""
+        if self.capture_budget_s is None:
+            self.capture_budget_s = timeout
         await self.session.close(timeout=timeout)
         # Captured artifacts are parsed by the activation after execute() returns.
         # Cancelling that step would discard evidence that close has already retained.
@@ -166,6 +182,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         self, payload: dict[str, JsonValue], *, timeout: float, close_timeout: float
     ) -> ClaudeCodeArtifacts:
         """Execute through the common lifecycle, retaining artifacts on failure."""
+        self.capture_budget_s = close_timeout
         artifacts = await self.session.execute(
             stage_activation=lambda: self.stage_activation(payload),
             collect=self.collect_artifacts,
@@ -205,8 +222,42 @@ class ClaudeCodeSandboxSession(AgentSessionState):
         await upload_text(self.session.sandbox, path=f"{directory}/params.sh", text=shell_assignments(params))
         return SandboxCommand(argv=["bash", f"{directory}/{HARNESS_RUNNER_FILE}", f"{directory}/params.sh"])
 
+    async def copy_session_transcripts(self, deadline: float | None = None) -> None:
+        """Copy Claude Code's transcripts (CLAUDE_CONFIG_DIR/projects) to logs_dir/sessions/projects by
+        ``deadline`` (``time.monotonic()``); never fails collection."""
+        if not self.logs_dir:
+            return
+        # timeout(1) ends the copy inside the sandbox, where a provider's command timeout may end only its client.
+        # The limit is in whole seconds, which every timeout(1) accepts, and 0 would set no limit.
+        limit = _COPY_TIMEOUT_S
+        if deadline is not None:
+            limit = min(limit, int(deadline - time.monotonic() - _COPY_RESERVE_S))
+        if limit < 1:
+            LOG.warning("Claude Code transcripts not copied: no capture time left")
+            return
+        projects = f"{self.session.session_dir}/config/projects"
+        target = f"{self.logs_dir}/sessions/projects"
+        command = f"timeout -s KILL {limit} sh -c {quote(_COPY_SCRIPT)} sh {quote(projects)} {quote(target)} {limit}"
+        wait = limit + _COPY_RESERVE_S
+        copy = asyncio.create_task(self.session.sandbox.exec(command, cwd="/", timeout_s=wait))
+        try:
+            async with asyncio.timeout(wait):
+                result = await asyncio.shield(copy)
+            if result.return_code != 0 or result.error_type:
+                # A copy that timeout(1) ended leaves no message, only the exit status 137, or 124 from uutils.
+                status = result.error_type or f"exit status {result.return_code}"
+                LOG.warning("Claude Code transcripts not copied (%s): %s", status, result.stderr or result.stdout)
+        except TimeoutError:
+            LOG.warning("Claude Code transcripts not copied: no result within %gs", wait)
+        except Exception:
+            LOG.exception("Claude Code transcripts not copied")
+        finally:
+            # A provider can take seconds to end a cancelled command. The capture does not wait for it.
+            copy.cancel()
+
     async def collect_artifacts(self) -> ClaudeCodeArtifacts:
         """Copy dedicated stdout and transcripts after confirmed harness termination."""
+        started = time.monotonic()
         try:
             self.stderr = (await self.read_text("stderr.log"))[-16000:]
         except Exception:
@@ -236,4 +287,10 @@ class ClaudeCodeSandboxSession(AgentSessionState):
                 transcripts = await asyncio.to_thread(local.read_bytes)
         except Exception:
             LOG.warning("Could not collect Claude native transcripts", exc_info=True)
+        # The optional copy goes last and ends before the capture budget does, so a slow copy cannot cost the events
+        # or the transcripts.
+        if self.capture_budget_s is not None:
+            await self.copy_session_transcripts(deadline=started + self.capture_budget_s - _COPY_RESERVE_S)
+        else:
+            await self.copy_session_transcripts()
         return ClaudeCodeArtifacts(events=events, transcripts=transcripts)
