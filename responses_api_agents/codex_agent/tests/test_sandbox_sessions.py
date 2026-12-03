@@ -4534,3 +4534,126 @@ async def test_image_staging_failure_keeps_sandbox_error(setup, return_code, err
     sandbox.launch.assert_not_awaited()
     assert not [path for path in sandbox.files if path.startswith(f"{MEDIA_DIRECTORY}/")]
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_sat_joins_the_native_provider_message_not_the_cli_item_id(setup, stale, tmp_path):
+    agent, sandbox = setup
+    agent.server_client.global_config_dict = OmegaConf.merge(
+        agent.server_client.global_config_dict,
+        {
+            "token_id_capture": {
+                "enabled": True,
+                "all_agents": True,
+                "external_staging": True,
+                "rebuild_response": False,
+            },
+        },
+    )
+    publish = sandbox.publish
+
+    def publish_with_native():
+        publish()
+        transcript = [
+            {"type": "session_meta", "payload": {"id": "root", "source": "exec"}},
+            {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "provider-native-message",
+                    "content": [{"type": "output_text", "text": "An unrendered answer" if stale else "Fixed"}],
+                },
+            },
+        ]
+        transcript.extend(
+            [
+                {
+                    "type": "session_meta",
+                    "payload": {"id": "child", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "root"}}}},
+                },
+                {
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "id": "child-item",
+                        "content": [{"type": "output_text", "text": "child answer"}],
+                    },
+                },
+            ]
+        )
+        sandbox.files[f"{sandbox.directory}/native_session.jsonl"] = "\n".join(json.dumps(row) for row in transcript)
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = "\n".join(
+            json.dumps(row)
+            for row in [
+                {
+                    "status": 200,
+                    "reply": {
+                        "response_id": "served-root",
+                        "invocation_id": "codex-smoke-a2",
+                        "output_item_ids": ["provider-native-message"],
+                        "tool_call_ids": [],
+                        "ordinal": 1,
+                        "last_ordinal": 1,
+                    },
+                },
+                {
+                    "status": 200,
+                    "reply": {
+                        "response_id": "later-child",
+                        "invocation_id": "codex-smoke-a2.child",
+                        "output_item_ids": ["child-item"],
+                        "tool_call_ids": [],
+                        "ordinal": 2,
+                        "last_ordinal": 2,
+                    },
+                },
+                {
+                    "status": 200,
+                    "reply": {
+                        "response_id": "discarded-retry",
+                        "invocation_id": "codex-smoke-a2",
+                        "output_item_ids": ["discarded-item"],
+                        "tool_call_ids": [],
+                        "ordinal": 3,
+                        "last_ordinal": 3,
+                    },
+                },
+            ]
+        )
+
+    sandbox.publish = publish_with_native
+    agent.server_client.request = AsyncMock(side_effect=AssertionError("No manifest request"))
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200, closed.text
+    assert result.json().get("terminal_response_id") == (None if stale else "served-root")
+    assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+    agent.server_client.request.assert_not_called()
+
+    from nemo_gym.core import EpisodeId
+    from tests.helpers.single_agent_turn import _environment_server, _request, _Response
+
+    async def grade():
+        environment, fake = _environment_server(token_capture=True)
+        request = _request().model_copy(update={"episode_id": EpisodeId.from_capture_key("codex-smoke-a2")})
+        fake.responses[2] = _Response(result.json())
+        fake.responses[3] = _Response(closed.json())
+        verification = json.loads(fake.responses[4].body)
+        verification["response"] = dict(result.json())
+        verification["response"].pop("terminal_response_id", None)
+        fake.responses[4] = _Response(verification)
+        episode = await environment.run_request(request)
+        assert episode.failure is None
+        return episode.model_dump(mode="json")["result"]
+
+    graded = asyncio.run(grade())
+    (tmp_path / "graded.json").write_text(json.dumps(graded))
+    assert graded.get("terminal_response_id") == (None if stale else "served-root")
+    refs = [ref["response_id"] for turn in graded["ng_trajectory"]["turns"] for ref in turn["model_calls"]]
+    assert refs == ([] if stale else ["served-root", "later-child"])

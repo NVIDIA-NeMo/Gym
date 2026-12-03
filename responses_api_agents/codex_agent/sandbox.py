@@ -124,6 +124,7 @@ class CodexSandboxSession(AgentSessionState):
     runtime_info: HarnessProcessInfo | None = None
     observations: AgentObservationBundle | None = None
     native_transcript: str | None = None
+    rendered_messages: list[str] | None = None
     model_attempts: list[dict[str, JsonValue]] | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
     # The time SandboxSession allows artifact capture (its close timeout), so the optional copy fits inside it.
@@ -196,6 +197,7 @@ class CodexSandboxSession(AgentSessionState):
         sandbox.
         """
         directory = self.session.session_dir
+        await self.session.sandbox.upload(Path(__file__).with_name("reply_ids.mjs"), f"{directory}/reply_ids.mjs")
         if payload.get("gzip_requests_enabled"):
             await self.session.sandbox.upload(REQUEST_GZIP_SCRIPT, f"{directory}/request_gzip.mjs")
         for name, text in (files or {}).items():
