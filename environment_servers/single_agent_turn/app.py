@@ -30,6 +30,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     RolloutStopRequest,
     RolloutStopResponse,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
     confirmed_policy_response_timeout,
     verification_failure_fields,
@@ -71,6 +72,7 @@ from nemo_gym.core import (
     restore_saved_failure_report,
     with_saved_failure_report,
 )
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
 from nemo_gym.sandbox import SandboxAccess, SandboxConfig
 from nemo_gym.server_runtime import (
@@ -633,7 +635,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     stage="agent",
                     failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
                     terminal=action == OutcomeAction.FAIL,
-                    failure_kind=cause.failure_kind if cause else None,
+                    failure_kind=(
+                        PROVIDER_CREDENTIALS_REJECTED
+                        if agent_outcome_credentials_rejected(agent_response)
+                        else cause.failure_kind
+                        if cause
+                        else None
+                    ),
                     partial_response=agent_response,
                     agent_observations=observations,
                     trajectory=trajectory,
