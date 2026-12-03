@@ -140,8 +140,6 @@ class DeltaCaptureWriter:
         # Recently forgotten rollouts, to notice when one is still active; bounded like ``_recent``.
         self._forgotten: OrderedDict[str, None] = OrderedDict()
         self._warned_forgotten = False
-        # Rollouts whose blob directory this writer made durable in its parents; bounded like ``_recent``.
-        self._durable_blob_dirs: OrderedDict[str, None] = OrderedDict()
 
     def prepare(self, exchange: dict[str, Any]) -> PreparedExchange:
         """Hash the request's history items and large fields; the costly part, done outside the file lock."""
@@ -183,29 +181,10 @@ class DeltaCaptureWriter:
             directory = self._blob_root / rollout_id
             for _, digest, text in blobs:
                 _write_blob(directory, digest, text)
-            self._make_blob_names_durable(rollout_id, directory)
+            _make_blob_names_durable(directory)
             spec["blobs"] = [[path, digest] for path, digest, _ in blobs]
         line[CAPTURE_FORMAT_KEY] = spec
         return orjson.dumps(line, default=str, option=orjson.OPT_APPEND_NEWLINE)
-
-    def _make_blob_names_durable(self, rollout_id: str, directory: Path) -> None:
-        """Fsync the blob directory before a line names its blobs, whether or not this line wrote them.
-
-        A blob found already there may be left by a write whose directory fsync failed, so its name is durable only
-        after a fsync that succeeds now. The directory's own entries in its parents are fsynced once per rollout
-        and writer. A failed fsync raises, so the line is not appended.
-        """
-        with self._lock:
-            parents_durable = rollout_id in self._durable_blob_dirs
-        if not parents_durable:
-            _fsync_directory(directory.parent.parent)
-            _fsync_directory(directory.parent)
-        _fsync_directory(directory)
-        if not parents_durable:
-            with self._lock:
-                self._durable_blob_dirs[rollout_id] = None
-                while len(self._durable_blob_dirs) > _RECENT_ROLLOUTS:
-                    self._durable_blob_dirs.popitem(last=False)
 
     def remember(self, rollout_id: str, prepared: PreparedExchange, offset: int) -> None:
         """Record a line that is now durable at ``offset`` as a candidate base for later calls."""
@@ -312,9 +291,9 @@ def _extract_blobs(value: Any, path: list[Any], blobs: list[list[Any]]) -> Any:
 def _write_blob(directory: Path, digest: str, text: str) -> bool:
     """Write a blob once and atomically; True when this call wrote it.
 
-    The blob's own data is fsynced here. Its name is durable once the caller fsyncs ``directory`` (and, for a new
-    directory, its parents), which it does before writing a line that names the blob, so such a line never names
-    a partial or missing file.
+    The blob's own data is fsynced here. Its name is durable once the caller fsyncs ``directory`` and its parents
+    (``_make_blob_names_durable``), which it does before writing a line that names the blob, so such a line never
+    names a partial or missing file.
     """
     target = directory / digest
     if target.exists():
@@ -336,6 +315,18 @@ def _write_blob(directory: Path, digest: str, text: str) -> bool:
         temporary.unlink(missing_ok=True)
         raise
     return True
+
+
+def _make_blob_names_durable(directory: Path) -> None:
+    """Fsync a rollout's blob directory and its two parents before a line names its blobs.
+
+    Every time, whatever this writer did before: a blob found already there may be left by a write whose directory
+    fsync failed, and the directory itself may be new (deleted and recreated for a retry, or created by a writer that
+    crashed before its own fsyncs). A failed fsync raises, so the line is not appended.
+    """
+    _fsync_directory(directory.parent.parent)
+    _fsync_directory(directory.parent)
+    _fsync_directory(directory)
 
 
 def _fsync_directory(directory: Path) -> None:

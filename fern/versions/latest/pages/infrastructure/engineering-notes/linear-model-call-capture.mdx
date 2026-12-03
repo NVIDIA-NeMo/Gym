@@ -60,16 +60,17 @@ remembers no calls. In both cases, and after a context compaction (no common pre
 history. A writer never names a line written by another process.
 
 **Crash safety.** Appends keep the existing lock, fsync and claims file. Blobs are written to a temporary file,
-fsynced and renamed, and their directory is fsynced before the line that names them, even when every blob it names
-was already there: a blob left by a write whose directory fsync failed is durable only after one that succeeds. If
-that fsync fails, the line is not appended. A crash between blob and line leaves an unreferenced blob, which is
+fsynced and renamed, and their directory and its two parents are fsynced before every line that names them, even
+when every blob it names was already there: a blob left by a write whose directory fsync failed, or a directory
+recreated for a retry, is durable only after fsyncs that succeed. If one fails, the line is not appended. A crash
+between blob and line leaves an unreferenced blob, which is
 harmless. A writer killed in the middle of an append leaves a partial last line; the next append, in either
 format, ends that line first, so only it is lost and no later line extends it. A reader checks each blob against
 its SHA-256 name, so a damaged blob makes its line unreadable instead of returning other content. Deleting a
 merged capture waits for readers still reading it, since a delta line read later needs its blobs.
 
 **Files on shared storage.** Each new image of a rollout costs one blob file: a create, an fsync and a rename, plus
-one directory fsync per line that names images. An image already written costs one stat. On the `61-0` capture below
+three directory fsyncs (the blob directory and its parents) per line that names images. An image already written costs one stat. On the `61-0` capture below
 that is 128 blob files for 211 calls, in place of 25.9 GB of repeated requests. Deleting a rollout's capture removes
 its blob directory file by file.
 
@@ -130,8 +131,8 @@ judged and its check is unobserved rather than flagged; what the check finds for
 - Every reader in Gym that reads through `CaptureStore` accepts both formats. `CaptureStore.copy_full()` writes a
   self-contained full-format copy; the SWE-Together judge evidence uses it. The misalignment monitor tails capture
   lines as written, so it refuses to start with `delta`.
-- External readers of `*.capture.jsonl` lines need to handle `capture_format` lines, through `CaptureStore` or
-  `scripts/replay_capture_delta.py`, before a run turns `delta` on.
+- External readers of `*.capture.jsonl` lines need to handle `capture_format` lines before a run turns `delta` on:
+  read through `CaptureStore`, or have `CaptureStore.copy_full()` write a full-format copy to read instead.
 - Deleting a rollout's capture, including the collector's cleanup before a retry, also deletes its blob directory.
 - `payload_ref` is a new optional field of `TrajectoryModelCall` and `TrajectoryTurn`, written only in `reference`
   mode. Older readers that forbid unknown fields reject such rows.
