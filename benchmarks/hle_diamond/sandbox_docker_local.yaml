@@ -2,8 +2,9 @@
 # COMPARISON INFRASTRUCTURE ONLY. NOT A BENCHMARK. EGRESS UNRESTRICTED. LABEL EVERY RESULT.
 # ============================================================================================
 # Composable override that runs the hle_diamond sandboxed presets (opencode, opencode_search,
-# opencode_full, opencode_search_full, pi, pi_search, and, behind the acknowledgement below, the three
-# reference-image presets opencode_reference, opencode_hle_tools and opencode_hle_tools_full) on the LOCAL Docker
+# opencode_full, opencode_search_full, pi, pi_search, and, behind the acknowledgement below, the eight
+# reference-image presets opencode_reference, opencode_hle_tools, opencode_hle_tools_full, opencode2_hle_tools,
+# pi_hle_tools, hermes_hle_tools, codex_hle_tools and openclaw_hle_tools) on the LOCAL Docker
 # sandbox provider instead of OpenSandbox, for smoke tests and pilots on a workstation. It declares no dataset,
 # so it is not discovered by `gym list benchmarks`.
 # The text *_legacy_agent presets keep the session presets' agent names on the deprecated relay agents, so
@@ -31,23 +32,29 @@
 #   That block cannot be removed or re-typed by an override (the provider resolver counts keys
 #   regardless of value), so export the placeholder values above before composing, and this file
 #   defines a second block, `sandbox_docker` (the content of
-#   nemo_gym/sandbox/providers/docker/configs/docker.yaml under that name), and repoints the four
+#   nemo_gym/sandbox/providers/docker/configs/docker.yaml under that name), and repoints the eight
 #   hle_diamond sandbox agents at it: the opencode_agent and pi_agent sessions of the text presets,
-#   the reference preset's session agent and the full presets' opencode_sandboxed_agent. Only the agent
-#   the composed preset defines is started; the other blocks below stay partial, inert entries.
+#   the full presets' opencode_sandboxed_agent and the five reference agents (the opencode_agent,
+#   pi_agent, hermes_agent, codex_agent and openclaw_agent sessions of the reference-image presets).
+#   Only the agent the composed preset defines is started; the other blocks below stay partial, inert
+#   entries.
 # - The Docker provider ignores sandbox_config.ttl_s when an entrypoint is set (the presets set
 #   `entrypoint: [sleep, infinity]`), so container lifetime relies on the agent's cleanup; check
 #   `docker ps -a --filter label=nemo-gym.sandbox` after every run.
-# - The reference-image presets (opencode_reference.yaml, opencode_hle_tools.yaml and
-#   opencode_hle_tools_full.yaml, all three on the agent hle_diamond_opencode_reference_agent, so the
-#   block below applies to each) are the ones whose egress policy IS the measurement, so this
-#   file refuses to compose with them: the agent's
+# - The reference-image presets are the ones whose egress policy IS the measurement, so this file
+#   refuses to compose with them. Four run on hle_diamond_opencode_reference_agent
+#   (opencode_reference.yaml, opencode_hle_tools.yaml, opencode_hle_tools_full.yaml and
+#   opencode2_hle_tools.yaml, so that one block applies to each); pi_hle_tools.yaml,
+#   hermes_hle_tools.yaml, codex_hle_tools.yaml and openclaw_hle_tools.yaml each have their own
+#   reference agent and block. In all five blocks the agent's
 #   network_access resolves to a refusal string that the agent config rejects at server start, unless
 #   HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted is exported, the label every such pilot
 #   must carry. With it the reference agent runs on local Docker with network_access: inherit and a
 #   note that tells the model the truth, like the other presets (opencode_hle_tools: the same command
 #   with --benchmark hle_diamond/opencode_hle_tools and TAVILY_API_KEY exported; opencode_hle_tools_full,
-#   the same over all 1000 rows, image rows included, needs a vision-capable policy model as well):
+#   the same over all 1000 rows, image rows included, needs a vision-capable policy model as well; the
+#   other five *_hle_tools presets: the same command with their --benchmark value, TAVILY_API_KEY and
+#   their own image variable, OPENCODE2_, PI_, HERMES_, CODEX_ or OPENCLAW_REFERENCE_SANDBOX_IMAGE):
 #
 #   export HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted
 #   export OPENCODE_REFERENCE_SANDBOX_IMAGE=gym-opencode-hle-reference:local   # the default
@@ -108,7 +115,8 @@ hle_diamond_opencode_full_agent:
             Direct internet access from this machine is NOT restricted (local Docker sandbox). If Tavily search and browsing tools are offered, they are available if useful for the task.
             Scientific Python packages (including NumPy, SciPy, and SymPy), SageMath, and Lean/Mathlib are preinstalled. See /opt/science/README.md for available tools and usage.
 
-# Reference-image presets (opencode_reference, opencode_hle_tools, opencode_hle_tools_full): refused without the acknowledgement. The only accepted value of
+# Reference-image presets (the five hle_diamond_*_reference_agent blocks below): refused without the
+# acknowledgement. The only accepted value of
 # HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS is the key below; any other value, or none, selects the refusal
 # default, which is not a valid network_access and stops the agent server with that message.
 hle_diamond_docker_egress_acknowledgement:
@@ -121,7 +129,7 @@ hle_diamond_opencode_reference_agent:
       network_access: "${oc.select:hle_diamond_docker_egress_acknowledgement.${oc.env:HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS,unset},'refused - the reference preset enforces egress; export HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted to run it on local Docker and label the result'}"
       # The reference image's note with the truth about the network; nothing the image lacks. It names no tool
       # implementation, so it serves the Tavily tools (opencode_reference) and web_tools (opencode_hle_tools,
-      # opencode_hle_tools_full) alike.
+      # opencode_hle_tools_full, opencode2_hle_tools) alike.
       system_prompt: |
         Direct internet access from this machine is NOT restricted (local Docker sandbox). The web search and page-reading tools offered to you are available if useful for the task.
         Python 3.11 is installed with a shell and these packages: numpy, scipy, sympy, mpmath, networkx, pandas, matplotlib, pillow, scikit-learn, statsmodels, requests, pyyaml. Nothing else is installed.
