@@ -128,7 +128,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/enroot_slot.py": {
-      "sha256": "69f69e2e2ea37bd49b2637cffdb2505defc330b6e633e92bbdd795901d8e3d7c",
+      "sha256": "c54d42ec3674b2ad1582b96dabd59612f9b8b0ed723e7e3488ddf80fa2963d4a",
       "source": "saas_bench/enroot_slot.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -1094,7 +1094,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/elabel_sidecar.py": {
-      "sha256": "1fc030d0dc7c2b267af9f990db9ea7de3f2b341dd855329acb4317c10c254cbb",
+      "sha256": "c459e735c6e21ba1ead0b8ce4909ece1cfbcb410ed5f9c26c1f9d96b541c0f9f",
       "source": "NVIDIA first-party externally supervised SQL sidecar binding",
       "origin": "gym_package",
       "license": "Apache-2.0"

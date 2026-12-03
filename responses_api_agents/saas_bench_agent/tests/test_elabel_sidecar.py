@@ -58,7 +58,7 @@ def test_original_credentials_and_owned_sql_routing(sidecar, monkeypatch):
     module, _, _ = sidecar
     monkeypatch.setenv("DOCKER_CONTEXT", "unrelated")
     env = module.application_environment()
-    assert "Server=10.0.2.2,12345;Database=elabel" in env["ConnectionStrings__DefaultConnection"]
+    assert "Server=127.0.0.1,1433;Database=elabel" in env["ConnectionStrings__DefaultConnection"]
     assert env["ELABEL_ADMIN_PASSWORD"] == "fixture-admin"
     command, routed = module.verifier_command(["exec", "-e", "A=B", "owned_sql", "sqlcmd"])
     assert command == ["/bin/true", "exec", "-e", "A=B", "owned_sql", "sqlcmd"]
@@ -67,3 +67,13 @@ def test_original_credentials_and_owned_sql_routing(sidecar, monkeypatch):
     assert module.verifier_command(["cp", "owned_sql:/data", "/tmp/copy"])
     with pytest.raises(ValueError, match="ownership"):
         module.verifier_command(["cp", "owned_sql:/data", "another:/data"])
+
+
+def test_relay_is_private_and_targets_only_the_owned_sql_port(sidecar, tmp_path):
+    module, _, _ = sidecar
+    host, guest = module.relay_commands(123, tmp_path / "sql.sock")
+    assert host[-1] == "TCP:127.0.0.1:12345"
+    assert "mode=0600" in host[1]
+    assert guest[:6] == ["nsenter", "-t", "123", "-U", "--preserve-credentials", "-n"]
+    assert "TCP-LISTEN:1433,bind=127.0.0.1,reuseaddr,fork" in guest
+    assert guest[-1] == "UNIX-CONNECT:" + str(tmp_path / "sql.sock")

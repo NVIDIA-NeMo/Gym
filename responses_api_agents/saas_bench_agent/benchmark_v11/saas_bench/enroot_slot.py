@@ -145,6 +145,10 @@ def _state_paths(name: str) -> dict[str, Path]:
     return {
         "enroot_pid": _STATE_DIR / f"{name}.enroot.pid",
         "app_pid": _STATE_DIR / f"{name}.app.pid",
+        "sql_host_pid": _STATE_DIR / f"{name}.sql-host.pid",
+        "sql_guest_pid": _STATE_DIR / f"{name}.sql-guest.pid",
+        "sql_relay_dir": _STATE_DIR / f"{name}.sql-relay-dir",
+        "sql_relay_log": _STATE_DIR / f"{name}.sql-relay.log",
         "socat_pid": _STATE_DIR / f"{name}.socat.pid",
         "socat_log": _STATE_DIR / f"{name}.socat.log",
         "loopback_pid": _STATE_DIR / f"{name}.loopback.pid",
@@ -1011,6 +1015,29 @@ exec "$@"
         stop_enroot_app(name)
         raise RuntimeError(f"{label}slirp tap0 did not become ready for {name}")
     _start_loopback_alias(name, proc.pid, host_port, container_port)
+    if image_repo == "mw-elabel-native" and os.environ.get("SAAS_ELABEL_HYBRID_STATE"):
+        from saas_bench.elabel_sidecar import relay_commands
+
+        relay_dir = Path(tempfile.mkdtemp(prefix="saas-sql-", dir="/tmp"))
+        paths["sql_relay_dir"].write_text(str(relay_dir))
+        socket_path = relay_dir / "sql.sock"
+        host_command, guest_command = relay_commands(proc.pid, socket_path)
+        try:
+            host_relay = _start_forwarder(host_command, paths["sql_host_pid"], paths["sql_relay_log"])
+            deadline = time.monotonic() + 5
+            while not socket_path.exists():
+                if host_relay.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Owned SQL relay socket did not start")
+                time.sleep(0.05)
+            guest_relay = _start_forwarder(guest_command, paths["sql_guest_pid"], paths["sql_relay_log"])
+            deadline = time.monotonic() + 5
+            while not _netns_port_listening(proc.pid, 1433):
+                if guest_relay.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("Owned SQL relay namespace listener did not start")
+                time.sleep(0.05)
+        except BaseException:
+            stop_enroot_app(name)
+            raise
     paths["net_ready"].touch()
 
     deadline = time.time() + listen_timeout
@@ -1355,6 +1382,14 @@ exec "$@"
 
 def stop_enroot_app(name: str) -> None:
     paths = _state_paths(name)
+    _kill_process_group(_read_pid(paths["sql_guest_pid"]), signal.SIGKILL)
+    _kill_process_group(_read_pid(paths["sql_host_pid"]), signal.SIGKILL)
+    try:
+        relay_dir = Path(paths["sql_relay_dir"].read_text())
+        if relay_dir.parent == Path("/tmp") and relay_dir.name.startswith("saas-sql-"):
+            shutil.rmtree(relay_dir, ignore_errors=True)
+    except FileNotFoundError:
+        pass
     _kill_process_group(_read_pid(paths["socat_pid"]), signal.SIGKILL)
     _kill_process_group(_read_pid(paths["loopback_pid"]), signal.SIGKILL)
     _kill_pid(_read_pid(paths["slirp_pid"]), signal.SIGKILL)
@@ -1390,6 +1425,9 @@ def stop_enroot_app(name: str) -> None:
             except OSError:
                 pass
     for key in (
+        "sql_host_pid",
+        "sql_guest_pid",
+        "sql_relay_dir",
         "enroot_pid",
         "app_pid",
         "socat_pid",

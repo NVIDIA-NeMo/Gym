@@ -30,7 +30,7 @@ def application_environment() -> dict[str, str]:
     return {
         "ELABEL_ADMIN_PASSWORD": value["admin_password"],
         "ConnectionStrings__DefaultConnection": (
-            f"Server=10.0.2.2,{port};Database=elabel;User id=sa;Password="
+            "Server=127.0.0.1,1433;Database=elabel;User id=sa;Password="
             + value["sql_password"]
             + ";TrustServerCertificate=True;MultipleActiveResultSets=True"
         ),
@@ -66,3 +66,24 @@ def verifier_command(argv: list[str]) -> tuple[list[str], dict[str, str]] | None
     for key in ["DOCKER_CONTEXT", "DOCKER_API_VERSION", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"]:
         env.pop(key, None)
     return [str(client), *argv], env
+
+
+def relay_commands(namespace_pid: int, socket_path: Path) -> tuple[list[str], list[str]]:
+    """Bridge one owned SQL port through a private Unix socket without host-loopback access."""
+    value = state()
+    port = int(value["sql_port"])
+    if not 0 < port < 65536 or namespace_pid <= 0:
+        raise ValueError("Invalid SQL relay endpoint")
+    host = ["socat", f"UNIX-LISTEN:{socket_path},fork,mode=0600", f"TCP:127.0.0.1:{port}"]
+    guest = [
+        "nsenter",
+        "-t",
+        str(namespace_pid),
+        "-U",
+        "--preserve-credentials",
+        "-n",
+        "socat",
+        "TCP-LISTEN:1433,bind=127.0.0.1,reuseaddr,fork",
+        f"UNIX-CONNECT:{socket_path}",
+    ]
+    return host, guest
