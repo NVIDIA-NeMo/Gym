@@ -96,7 +96,10 @@ one lost blob or damaged base costs the rest of that writer's chain in the file.
   lines as written, so it refuses to start with `delta`.
 - External readers of `*.capture.jsonl` lines need to handle `capture_format` lines before a run turns `delta` on:
   read through `CaptureStore`, or have `CaptureStore.copy_full()` write a full-format copy to read instead.
-- Deleting a rollout's capture, including the collector's cleanup before a retry, also deletes its blob directory.
+- Deleting a rollout's capture, including the collector's cleanup before a retry, also deletes its blob directory,
+  unless a reader still holds the capture: then the blobs stay, without waiting, and the retry's capture reuses them.
+  `CaptureStore.copy_full()` writes beside its destination and replaces it only once complete, and refuses to write
+  over the capture itself.
 
 ## Measurements
 

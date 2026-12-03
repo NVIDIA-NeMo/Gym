@@ -581,6 +581,80 @@ def _two_image_calls() -> list[dict]:
     return [_responses_exchange("c0", first), _responses_exchange("c1", first + [_tool_output(1, _image(1))])]
 
 
+def test_cleanup_before_a_retry_keeps_the_blobs_a_reader_still_needs(tmp_path: Path) -> None:
+    """The cleanup before a rollout is dispatched again deletes its capture; a reader that holds it reads the rest of
+    its lines from the open file, and the delta lines among them still find their blobs."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    expected = _write(store, "0-0", _two_image_calls())
+    reader = store.iter_available("0-0")
+    read = [next(reader)]
+
+    started = time.monotonic()
+    store.delete("0-0")
+    waited = time.monotonic() - started
+    read += list(reader)
+
+    assert [exchange for _, exchange in read] == expected
+    assert waited < 1  # nothing waits for the reader
+    assert not store.path_for("0-0").exists() and store.blob_dir_for("0-0").is_dir()
+    # The retry's capture reuses the kept blobs.
+    retried = _write(store, "0-0", _two_image_calls())
+    assert store.read("0-0") == retried
+
+
+def test_an_export_to_the_capture_itself_is_refused_and_leaves_it_intact(tmp_path: Path) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    capture = store.path_for("0-0")
+    before = capture.read_bytes()
+    alias = tmp_path / "alias.capture.jsonl"
+    os.link(capture, alias)
+
+    for destination in (capture, alias):
+        with pytest.raises(ValueError, match="is the capture"):
+            store.copy_full("0-0", destination)
+
+    assert capture.read_bytes() == before
+
+
+def test_an_export_that_fails_leaves_an_earlier_export_as_it_was(tmp_path: Path, monkeypatch) -> None:
+    store = CaptureStore(tmp_path, capture_format="delta")
+    _write(store, "0-0", _two_image_calls())
+    destination = tmp_path / "export.capture.jsonl"
+    destination.write_bytes(b"an earlier export\n")
+
+    with pytest.raises(FileNotFoundError):
+        store.copy_full("missing", destination)
+    monkeypatch.setattr(
+        "nemo_gym.models.model_call_capture.CaptureReader.decode",
+        lambda self, line: (_ for _ in ()).throw(RuntimeError("disk gone")),
+    )
+    with pytest.raises(RuntimeError, match="disk gone"):
+        store.copy_full("0-0", destination)
+
+    assert destination.read_bytes() == b"an earlier export\n"
+    assert sorted(path.name for path in tmp_path.iterdir() if path.name.startswith(".")) == []
+
+
+def test_a_metadata_read_skips_the_blobs_of_request_fields_it_drops(tmp_path: Path) -> None:
+    """A metadata view drops the tool schema anyway, so a missing blob inside it must not cost the line."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    tool = {"type": "function", "function": {"name": "see", "parameters": {"properties": {"image": {"default": ""}}}}}
+    tool["function"]["parameters"]["properties"]["image"]["default"] = _image(5)
+    exchange = {**_chat_exchange("c0", [{"role": "user", "content": "look"}]), "request": {}}
+    exchange["request"] = {"model": "policy", "messages": [{"role": "user", "content": "look"}], "tools": [tool]}
+    _write(store, "0-0", [exchange])
+    for blob in store.blob_dir_for("0-0").iterdir():
+        blob.unlink()
+
+    [(index, view)] = list(store.iter_available("0-0", payloads=False))
+
+    assert index == 0 and view is not None
+    assert view["response"] == exchange["response"]
+    assert "tools" not in view["request"] and view["request"]["model"] == "policy"
+    assert store.read_available("0-0") == ([], 1)  # the full read still needs the blob
+
+
 def test_cleanup_after_a_merge_waits_for_a_reader_still_reading_the_capture(tmp_path: Path) -> None:
     """An open capture file keeps its lines readable after an unlink, but not the blobs a later delta line names."""
     store = CaptureStore(tmp_path, capture_format="delta")

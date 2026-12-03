@@ -539,12 +539,27 @@ class CaptureStore:
     def delete(self, rollout_id: str) -> None:
         """Remove a rollout's capture file, its incomplete marker, its claims file and its blobs, whatever they hold.
 
-        Earlier Gym versions' per-call pending markers stay: ``remove_pending_markers`` removes them in one listing.
+        The blobs stay while a reader still holds the capture: an open file keeps its lines, but a delta line read
+        later needs its blobs. Nothing waits for that reader; blobs are written once under their digest, so a capture
+        written again for the rollout reuses them. Earlier Gym versions' per-call pending markers stay:
+        ``remove_pending_markers`` removes them in one listing.
         """
-        self.path_for(rollout_id).unlink(missing_ok=True)
+        path = self.path_for(rollout_id)
+        try:
+            capture = path.open("rb")
+        except FileNotFoundError:
+            capture = None
+        if capture is None:
+            blobs_unread = True
+        else:
+            with capture:
+                # Held until the capture is unlinked, so no reader takes it in between.
+                blobs_unread = _lock_within(capture, fcntl.LOCK_EX, 0)
+                path.unlink(missing_ok=True)
         self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
         self.delete_claims(rollout_id)
-        shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+        if blobs_unread:
+            shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
 
     def record(self, rollout_id: str, exchange: dict[str, Any]) -> None:
         """Append one exchange and fsync (durable across a killed box).
@@ -684,14 +699,19 @@ class CaptureStore:
     def copy_full(self, rollout_id: str, destination: Path) -> None:
         """Copy a rollout's capture to ``destination`` as full-format lines that need no blobs or other lines.
 
-        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt. Raises
-        ``FileNotFoundError`` when the capture is missing or was deleted before its lock was taken; a copy that
-        fails leaves no ``destination``.
+        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt. The copy is written
+        beside ``destination`` and replaces it only once complete, so a copy that fails leaves an earlier
+        ``destination`` as it was. Raises ``FileNotFoundError`` when the capture is missing or was deleted before its
+        lock was taken, and ``ValueError`` when ``destination`` is the capture itself.
         """
+        source = self.path_for(rollout_id)
+        if destination.exists() and source.exists() and os.path.samefile(destination, source):
+            raise ValueError(f"{destination} is the capture of rollout {rollout_id}; copy it to another file")
         reader = CaptureReader(self.blob_dir_for(rollout_id))
         marker = orjson.dumps(CAPTURE_FORMAT_KEY)
+        temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp")
         try:
-            with closing(self._raw_lines(rollout_id, missing_ok=False)) as lines, destination.open("wb") as output:
+            with closing(self._raw_lines(rollout_id, missing_ok=False)) as lines, temporary.open("wb") as output:
                 for line in lines:
                     exchange = None
                     if marker in line:
@@ -705,8 +725,9 @@ class CaptureStore:
                         output.write(line)
                     else:
                         output.write(orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE))
+            os.replace(temporary, destination)
         except BaseException:
-            destination.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
             raise
 
 
