@@ -17,7 +17,7 @@ from nemo_gym.agents import (
     check_agent_seed_rejected,
 )
 from nemo_gym.client import ServerClient
-from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
+from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
 from responses_api_agents.webarena_agent.app import WebAgent, WebAgentConfig
 from responses_api_agents.webarena_agent.tests.test_app import FakeResponse, _call, _env_obs, _model_response
@@ -161,3 +161,41 @@ def test_route_rejects_unsupported_seed_before_any_external_effect():
     assert "exactly one direct_http" in check_agent_seed_rejected(agent.setup_webserver(), seed)
     assert not agent._session_records
     agent.server_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_activation_revalidates_typed_seed_observation_without_losing_browser_fields(monkeypatch):
+    agent = _agent()
+    state = await agent._seed_agent_session_state(_seed())
+    observation = _env_obs(3, "SEED", task_image="TASK") | {"tab_context": {"active_tab": "tab-one"}}
+    tool = {
+        "type": "function",
+        "name": "terminate",
+        "parameters": {"type": "object", "properties": {}},
+        "strict": False,
+    }
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[{"role": "user", "content": "instruction"}, observation], tools=[tool]
+    )
+    result = NeMoGymResponse.model_validate(_model_response("r1", []))
+    interact = AsyncMock(return_value=(result, {"resource": "updated"}))
+    monkeypatch.setattr(WebAgent, "_interact", interact)
+
+    assert await agent._activate_browser_session(state, params) is result
+
+    forwarded, _, seed, _ = interact.call_args.args
+    assert [message.content for message in forwarded.input] == ["instruction"]
+    assert len(params.input) == 2
+    seed_observation = seed.obs[0].model_dump(mode="json")
+    assert seed_observation["is_env_state"] is True
+    assert seed_observation["is_browser_screenshot"] is True
+    assert seed_observation["step"] == 3
+    assert seed_observation["tab_context"] == {"active_tab": "tab-one"}
+    assert [item["image_url"] for item in seed_observation["content"] if item["type"] == "input_image"] == [
+        "data:image/png;base64,SEED",
+        "data:image/png;base64,TASK",
+    ]
+    assert seed_observation["content"][1]["_webarena_task_input_image"] is True
+    assert seed.tools == [tool]
+    assert state.resources_cookies == {"resource": "updated"}
+    assert interact.call_args.kwargs["manage_cleanup"] is False

@@ -369,8 +369,12 @@ class WebAgent(SimpleResponsesAPIAgent):
         items = list(params.input) if not isinstance(params.input, str) else []
         if len(items) < state.seed_obs_count:
             raise HTTPException(422, "Activation is missing the environment's seed observation")
-        incoming, observations = items[: -state.seed_obs_count], items[-state.seed_obs_count :]
-        seed = WebArenaSeedSessionResponse(env_id=state.env_id, obs=observations, tools=list(params.tools or []))
+        incoming = items[: -state.seed_obs_count]
+        # Responses parsing produces base message models; the browser schema validates their wire fields.
+        wire = params.model_dump(mode="json", include={"input", "tools"})
+        seed = WebArenaSeedSessionResponse(
+            env_id=state.env_id, obs=wire["input"][-state.seed_obs_count :], tools=wire.get("tools") or []
+        )
         result, state.resources_cookies = await self._interact(
             params.model_copy(update={"input": incoming}),
             {},

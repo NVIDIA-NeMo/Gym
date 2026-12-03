@@ -11,7 +11,7 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import ConfigDict
 
-from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServerConfig
+from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
 from environment_servers.single_agent_turn_legacy.cuagym import CuaGymEnvironmentServer
 from nemo_gym.client import ServerClient
 from nemo_gym.config import BaseServerConfig
@@ -115,7 +115,7 @@ def server(fail=False):
             }
         ),
     )
-    config = SingleAgentTurnEnvironmentServerConfig(
+    config = SingleAgentTurnLegacyEnvironmentServerConfig(
         name="environment",
         host="e",
         port=3,
