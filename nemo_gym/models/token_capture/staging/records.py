@@ -26,6 +26,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     StrictFloat,
     StrictInt,
@@ -679,6 +680,8 @@ class CaptureLedgerCommit(_RolloutIdAlias, _WireModel):
     staging_chain: tuple[Identifier, ...] = ()
     request_items: list[dict]
     response_items: list[dict]
+    # Gateway-local verifier projection. Public ledger and manifest records never serialize it.
+    _cutoff_output: dict | None = PrivateAttr(default=None)
 
 
 class ManifestFailure(_WireModel, OmitsAbsentIdentity):

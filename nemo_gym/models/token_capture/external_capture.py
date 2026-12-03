@@ -453,6 +453,15 @@ class _BaseExternalCaptureHandler(ABC):
             request_items=request_items,
             response_items=match_response_items,
         )
+        if context.scored_context_armed:
+            from nemo_gym.models.token_capture.scored_cutoff import delivered_output
+
+            view = delivered_output(served_payload)
+            if view is not None:
+                commit._cutoff_output = view.model_dump(mode="json")
+                context.scored_context_delivery_candidate = (
+                    record.finish_reason == "length" and record.cum_len == ledger.scored_context_window
+                )
         if context.publish_on_delivery:
             context.deferred_commit = commit
             return

@@ -15,7 +15,16 @@ from uuid import uuid4
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
@@ -74,6 +83,8 @@ from nemo_gym.core import (
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
+from nemo_gym.models.token_capture import FileLineageStore
+from nemo_gym.models.token_capture.scored_cutoff import SealedContextCutoff, training_context_window
 from nemo_gym.sandbox import SandboxAccess, SandboxConfig
 from nemo_gym.server_runtime import (
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
@@ -267,6 +278,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     checkpoint_mode = "exported"
     applies_model_sampling = True
     response_model = SingleAgentTurnResponse
+    _cutoff_store: FileLineageStore | None = PrivateAttr(default=None)
+    _cutoff_model_server: str | None = PrivateAttr(default=None)
     # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
     # refuses a provider no other process can connect to, such as the local provider that runs commands on this host.
     lends_sandboxes: ClassVar[bool] = True
@@ -301,6 +314,26 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
+        globals_ = getattr(self.server_client, "global_config_dict", None) or {}
+        block = globals_.get(TOKEN_CAPTURE_BLOCK) or {}
+        source = block.get("lineage_store_kwargs") or {}
+        if (
+            block.get("enabled")
+            and block.get("external_staging")
+            and block.get("parent_resolution", "fingerprint") == "fingerprint"
+            and training_context_window(globals_)
+            and self.config.max_episode_steps is None
+            and not self.config.end_on_task_state
+        ):
+            resource = globals_.get(self.config.resources_server.name) or {}
+            kinds = set(resource.get("resources_servers") or {})
+            if kinds in ({"math_with_judge"}, {"stem_judge"}) and self._skipped_verification_reward() is None:
+                agent = get_first_server_config_dict(globals_, self.config.agent_server.name)
+                self._cutoff_model_server = (agent.get("model_server") or {}).get("name")
+                if self._cutoff_model_server:
+                    self._cutoff_store = FileLineageStore(
+                        source["root"], scored_context_window=training_context_window(globals_)
+                    )
         # Fail at startup, not on the first episode, when a tool server cannot serve its tools.
         for name in self.tool_server_names:
             self._check_tool_server(name, self.config.resources_server.name)
@@ -456,6 +489,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # so a replacement attempt that continues a checkpoint resumes at that step.
         continuation = self.checkpoint_continuation(request) or {}
         stage = continuation.get("next", "seed")
+        restored_cutoff_key = continuation.get("scored_cutoff_attempt")
         handles = (
             SessionHandles.model_validate(continuation["handles"])
             if "handles" in continuation
@@ -512,6 +546,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             else None
         )
 
+        if restored_cutoff_key is not None and restored_cutoff_key != request.episode_id.capture_key:
+            # Custody was sealed for a different physical attempt. Never carry its grade over
+            # as an ordinary full-episode reward if a checkpoint rewrites the capture key.
+            raise self._failure(
+                stage="verification", failure_reason="context cutoff belongs to an earlier attempt", terminal=False
+            )
+
         if stage == "seed":
             await self.checkpoint_boundary(request, {"next": "seed", "handles": handles.model_dump()})
             # Seeds are idempotent for a caller-assigned session ID, so a checkpoint need not wait for them.
@@ -528,12 +569,19 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             async with self.checkpoint_step(request, "replay"):
                 await self.reseed_after_restore(request, handles)
 
+        cutoff_store = self._cutoff_store if not request.skip_token_capture else None
+        cutoff = None
         if stage == "invoke_agent":
             await self.checkpoint_boundary(request, {"next": "invoke_agent", "handles": handles.model_dump()})
             # The agent parks at its own boundaries and continues from them after a restore.
             try:
                 async with self.checkpoint_step(request, "replay"):
-                    agent_response = await self._invoke_agent(request, handles)
+                    if cutoff_store is None:
+                        agent_response = await self._invoke_agent(request, handles)
+                    else:
+                        agent_response, cutoff = await self._invoke_until_context_cutoff(
+                            request, handles, cutoff_store
+                        )
             except NgFailureEvent as failure:
                 if not is_handled_episode_failure(failure):
                     raise
@@ -549,18 +597,34 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 raise
             stage = "close_agent"
 
+        if stage in ("close_agent", "verify") and cutoff_store is not None:
+            fenced = False
+            if cutoff is None:
+                fenced, cutoff = await asyncio.to_thread(
+                    cutoff_store.read_context_cutoff, request.episode_id.capture_key
+                )
+            if (fenced or restored_cutoff_key is not None) and cutoff is None:
+                raise self._failure(
+                    stage="verification", failure_reason="sealed context cutoff is unavailable", terminal=False
+                )
+            if cutoff is not None:
+                agent_response = cutoff.response
+                observations = trajectory = None
         if stage == "close_agent":
             # Park before the close, never inside it:
             # a checkpoint that counted this episode before the activation never finds it inside a wait step,
             # and a replacement restored here closes nothing before resume.
             await self.checkpoint_boundary(
                 request,
-                lambda: {
-                    "next": "close_agent",
-                    "handles": handles.model_dump(),
-                    "response": agent_response.model_dump(mode="json"),
-                }
-                | with_saved_failure_report({}),
+                lambda: (
+                    {
+                        "next": "close_agent",
+                        **({"scored_cutoff_attempt": cutoff.capture_key} if cutoff is not None else {}),
+                        "handles": handles.model_dump(),
+                        "response": agent_response.model_dump(mode="json"),
+                    }
+                    | with_saved_failure_report({})
+                ),
             )
             # Closing returns the agent's observations and final resources cookies exactly once,
             # so a checkpoint waits for it and records them.
@@ -574,8 +638,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                         stage="cleanup",
                         partial_response=agent_response,
                     ) from error
-            observations = close.agent_observations
-            trajectory = close.trajectory
+            if cutoff is None:
+                observations = close.agent_observations
+                trajectory = close.trajectory
             stage = "verify"
 
         def dumped_observations() -> dict | None:
@@ -584,7 +649,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         def dumped_trajectory() -> dict | None:
             return trajectory.model_dump(mode="json") if trajectory else None
 
-        if stage == "verify":
+        if stage == "verify" and cutoff is None:
             action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
             cause = self._agent_failure(agent_response)
             if (
@@ -649,19 +714,30 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "verify":
             await self.checkpoint_boundary(
                 request,
-                lambda: {
-                    "next": "verify",
-                    "handles": handles.model_dump(),
-                    "response": agent_response.model_dump(mode="json"),
-                    "observations": dumped_observations(),
-                    "trajectory": dumped_trajectory(),
-                }
-                | with_saved_failure_report({}),
+                lambda: (
+                    {
+                        "next": "verify",
+                        **({"scored_cutoff_attempt": cutoff.capture_key} if cutoff is not None else {}),
+                        "handles": handles.model_dump(),
+                        "response": agent_response.model_dump(mode="json"),
+                        "observations": dumped_observations(),
+                        "trajectory": dumped_trajectory(),
+                    }
+                    | with_saved_failure_report({})
+                ),
             )
             skipped_reward = self._skipped_verification_reward()
             if skipped_reward is None:
                 async with self.checkpoint_step(request, handles.resources_verify_step_type):
                     verification = await self._verify(request, handles, agent_response, observations, trajectory)
+                    if cutoff is not None:
+                        if verification.response != cutoff.response:
+                            raise ValueError("cutoff verifier returned another response")
+                        verification = verification.model_copy(
+                            update={
+                                "terminal_response_id": cutoff.response.id,
+                            }
+                        )
             else:
                 # The flag marks the fixed reward, so anything reading the result can tell it from a measured one.
                 verification = SingleAgentTurnResult.model_validate(
@@ -678,6 +754,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             lambda: (
                 {
                     "next": "return",
+                    **(
+                        {"scored_cutoff_attempt": request.episode_id.capture_key}
+                        if cutoff is not None or restored_cutoff_key is not None
+                        else {}
+                    ),
                     "handles": handles.model_dump(),
                     "result": verification.model_dump(mode="json"),
                     "observations": dumped_observations(),
@@ -982,6 +1063,40 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 error,
                 stage="agent",
             ) from error
+
+    async def _invoke_until_context_cutoff(
+        self, request: SingleAgentTurnRequest, handles: SessionHandles, store: FileLineageStore
+    ) -> tuple[NeMoGymResponse, SealedContextCutoff | None]:
+        key = request.episode_id.capture_key
+        await asyncio.to_thread(store.arm_context_cutoff, key, self._cutoff_model_server)
+        invoke = asyncio.create_task(self._invoke_agent(request, handles))
+        signal = store.cutoff_signal_path(key)
+        try:
+            while True:
+                done, _ = await asyncio.wait({invoke}, timeout=5.0)
+                if done or await asyncio.to_thread(signal.exists):
+                    fenced, cutoff = await asyncio.to_thread(store.read_context_cutoff, key)
+                    if cutoff is not None:
+                        return cutoff.response, cutoff
+                    if done:
+                        if fenced:
+                            # The native reply may race the model server's fsync after its successful send.
+                            # A disconnected or otherwise unconfirmed cut cannot fall back to a native answer.
+                            for _ in range(10):
+                                await asyncio.sleep(0.1)
+                                _, cutoff = await asyncio.to_thread(store.read_context_cutoff, key)
+                                if cutoff is not None:
+                                    return cutoff.response, cutoff
+                            raise self._failure(
+                                stage="agent",
+                                failure_reason="fenced context cutoff has no verified delivery",
+                                terminal=False,
+                            )
+                        return invoke.result(), None
+        finally:
+            if not invoke.done():
+                invoke.cancel()
+            await asyncio.gather(invoke, return_exceptions=True)
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params
