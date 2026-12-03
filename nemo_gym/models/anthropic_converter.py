@@ -373,14 +373,14 @@ class AnthropicConverter:
             return system
         return "\n".join(block["text"] for block in system if block.get("type") == "text" and block.get("text"))
 
-    @staticmethod
-    def _nonleading_system_messages_as_user(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
+    def _nonleading_system_messages_as_user(self, messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
         """Return ``messages`` with each ``system`` message after the first message of another role as a user message.
 
         The user message begins with ``note`` as a text block of its own, followed by the blocks of the system
         message. The system messages that open the conversation keep their role. A converted message that
-        precedes user messages of tool results is placed after the last of them, so the results still follow their
-        tool calls. A message whose content is neither a string nor a list keeps its role, so the conversion of
+        precedes tool results is placed after the last of them, so the results still follow their tool calls. A
+        user message that holds more than tool results is split there, so the converted message precedes the
+        rest of it. A message whose content is neither a string nor a list keeps its role, so the conversion of
         the messages handles it as it does without a note.
         """
         converted: list[dict[str, Any]] = []
@@ -393,19 +393,29 @@ class AnthropicConverter:
                 pending.append({"role": "user", "content": [{"type": "text", "text": note}, *blocks]})
                 continue
             leading = leading and role == "system"
-            holds_tool_results = (
-                role == "user"
-                and isinstance(content, list)
-                and bool(content)
-                and isinstance(content[0], dict)
-                and content[0].get("type") == "tool_result"
-            )
-            # A converted message waits until the tool results that follow it have passed.
-            if not holds_tool_results:
-                converted += pending
-                pending = []
+            # A converted message waits until the tool results that follow it have passed. It precedes whatever
+            # else the user message of the last result holds.
+            results = self._leading_tool_result_count(content) if pending and role == "user" else 0
+            if results:
+                converted.append({**message, "content": content[:results]})
+                if results == len(content):
+                    continue
+                message = {**message, "content": content[results:]}
+            converted += pending
+            pending = []
             converted.append(message)
         return converted + pending
+
+    def _leading_tool_result_count(self, content: Any) -> int:
+        """The number of ``tool_result`` blocks with which the ``content`` of a message begins."""
+        if not isinstance(content, list):
+            return 0
+        others = (
+            index
+            for index, block in enumerate(content)
+            if not (isinstance(block, dict) and block.get("type") == "tool_result")
+        )
+        return next(others, len(content))
 
     def _anthropic_messages_to_input_items(self, anthropic_body: Dict[str, Any]) -> List[Any]:
         items: List[Any] = []

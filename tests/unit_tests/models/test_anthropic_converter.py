@@ -203,6 +203,36 @@ class TestAnthropicRequestToResponses:
         ]
         assert items[-1]["content"][0] == {"type": "input_text", "text": "An operator wrote:"}
 
+    def test_nonleading_system_message_precedes_the_user_text_behind_tool_results(self) -> None:
+        result = {"type": "tool_result", "tool_use_id": "a", "content": "done"}
+        layouts = {
+            "one message": [{"role": "user", "content": [result, {"type": "text", "text": "NEXT"}]}],
+            "two messages": [{"role": "user", "content": [result]}, {"role": "user", "content": "NEXT"}],
+        }
+        converted = {}
+        for layout, user_messages in layouts.items():
+            body = {
+                "max_tokens": 10,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "run", "input": {}}]},
+                    {"role": "system", "content": "NOTICE"},
+                    *user_messages,
+                ],
+            }
+            params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+            converted[layout] = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The converted message follows the tool result and precedes the user text in both layouts.
+        assert converted["one message"] == converted["two messages"]
+        assert [item.get("call_id") or item["content"] for item in converted["one message"]] == [
+            "hi",
+            "a",
+            "a",
+            [{"type": "input_text", "text": "An operator wrote:"}, {"type": "input_text", "text": "NOTICE"}],
+            "NEXT",
+        ]
+
     @pytest.mark.parametrize(
         ("first", "malformed"),
         [
