@@ -929,6 +929,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # client uses text first, which some audio model chat templates distinguish.
     audio_content_order: Literal["before_text", "after_text"] = "before_text"
 
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        # A Messages request takes the route of a Responses request: /v1/responses with is_responses_native,
+        # and otherwise the Chat Completions conversion, whose request use_completions_api sends to /v1/completions.
+        if self.use_completions_api and not self.is_responses_native:
+            return (
+                "use_completions_api=true without is_responses_native=true sends a Messages request to "
+                "/v1/completions, which has no reasoning_effort"
+            )
+        return None
+
     @model_validator(mode="after")
     def _validate_chat_conversion_options(self) -> "VLLMModelConfig":
         if self.is_responses_native:
@@ -944,12 +954,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                     raise ValueError(
                         f"{option} applies to the Chat Completions conversion and requires is_responses_native=false"
                     )
-        for option in ("forward_anthropic_reasoning_effort", "forward_unvalidated_reasoning_effort"):
-            if getattr(self, option) and self.use_completions_api:
-                raise ValueError(
-                    f"{option} requires use_completions_api=false: /v1/completions has no reasoning_effort, so the "
-                    "effort would be dropped"
-                )
+        if self.forward_unvalidated_reasoning_effort and self.use_completions_api:
+            raise ValueError(
+                "forward_unvalidated_reasoning_effort requires use_completions_api=false: /v1/completions has no "
+                "reasoning_effort, so the effort would be dropped"
+            )
         if self.translate_none_reasoning_effort and self.use_completions_api:
             raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:

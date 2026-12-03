@@ -11155,10 +11155,41 @@ def test_messages_request_forwards_the_effort_of_output_config_when_configured(f
     assert client.create_chat_completion.await_args.kwargs.get("reasoning_effort") == ("xhigh" if forwarded else None)
 
 
-def test_forwarding_the_effort_of_a_messages_request_is_refused_with_the_completions_api() -> None:
+def test_forwarding_the_effort_of_a_messages_request_is_refused_when_completions_serve_it() -> None:
     # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
-    with raises(ValueError, match="forward_anthropic_reasoning_effort requires use_completions_api=false"):
+    with raises(ValueError, match="forward_anthropic_reasoning_effort is not supported: .*/v1/completions"):
         TestCodexRequests._server(forward_anthropic_reasoning_effort=True, use_completions_api=True)
+
+
+def test_native_responses_route_forwards_the_effort_of_a_messages_request_with_use_completions_api() -> None:
+    # is_responses_native serves a Messages request from /v1/responses, which use_completions_api does not change.
+    server, client = TestCodexRequests._server(
+        forward_anthropic_reasoning_effort=True, is_responses_native=True, use_completions_api=True
+    )
+    client.create_response = AsyncMock(
+        return_value={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": FIXED_TIME,
+            "model": "served-model",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_response.await_args.kwargs["reasoning"] == {"effort": "xhigh"}
+    client.create_completion.assert_not_called()
 
 
 @mark.parametrize(
