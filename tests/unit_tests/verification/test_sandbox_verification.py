@@ -80,6 +80,19 @@ class _VerificationProvider(FakeSandboxProvider):
         target_path.write_text(self._result_json)
 
 
+class _SdkMissingAtRunnerProvider(_VerificationProvider):
+    """The runner's exec raises the ImportError a provider raises when its SDK is not installed."""
+
+    def __init__(self, error: ImportError) -> None:
+        super().__init__()
+        self._error = error
+
+    async def exec(self, handle: SandboxHandle, command: str, **kwargs: object) -> SandboxExecResult:
+        if "sandbox_runner.py" in command:
+            raise self._error
+        return await super().exec(handle, command, **kwargs)
+
+
 class _HangingRunnerProvider(_VerificationProvider):
     """A runner that never returns, like one stuck behind a slow query."""
 
@@ -373,6 +386,25 @@ class TestHeldSandbox:
         with pytest.raises(asyncio.CancelledError):
             async with asyncio.timeout(10):
                 await task
+        assert provider.closed == []
+
+    @pytest.mark.parametrize("during", ["upload", "setup", "runner"])
+    async def test_a_missing_provider_sdk_fails_loudly(self, during) -> None:
+        """As in a fresh sandbox: a venv without the provider's SDK must not turn every row into a masked failure."""
+        error = ModuleNotFoundError("E2B SDK is required")
+        if during == "upload":
+            provider = _VerificationProvider(upload_error=error)
+        elif during == "runner":
+            provider = _SdkMissingAtRunnerProvider(error)
+        else:
+            provider = _VerificationProvider()
+        sandbox = await _held(provider)
+
+        async def setup(_held: AsyncSandbox, _call_dir: str) -> None:
+            raise error
+
+        with pytest.raises(ModuleNotFoundError, match="E2B SDK is required"):
+            await _run_in(sandbox, setup=setup if during == "setup" else None)
         assert provider.closed == []
 
     async def test_runner_failure_is_verifier_error_with_log_tail(self) -> None:
