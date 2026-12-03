@@ -14,8 +14,15 @@ import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
-from nemo_gym.agents import AgentOutcome, AgentSeedSessionRequest, OutcomeAction, agent_outcome_policy
-from nemo_gym.core import NeMoGymResponse
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentOutcome,
+    AgentOutcomePolicyConfig,
+    AgentSeedSessionRequest,
+    OutcomeAction,
+    agent_outcome_policy,
+)
+from nemo_gym.core import MODEL_REQUEST_ERROR, NeMoGymResponse
 from nemo_gym.sandbox import SandboxStatus
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
 from responses_api_agents.opencode_agent.app import (
@@ -319,6 +326,10 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         body = response.json()
         assert (body["status"], body["error"]) == (expected, None)
         assert "graded_agent_error" in body["metadata"]
+        # Only the run that ended on a rejected request names a cause for the outcome policy.
+        assert body["metadata"].get("ng_agent_outcome") == (
+            '{"failure_kind":"model_request_error","status_code":400}' if case == "rejected" else None
+        )
         if case != "timeout":
             # The partial transcript reaches the verifier with the run's state.
             assert [item["type"] for item in body["output"]][:3] == [
@@ -332,6 +343,46 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         assert invocation["status"] == expected
     probes = [call for call in sandbox.exec.await_args_list if call.args[0] == "true"]
     assert len(probes) == int(case in ("killed", "rejected", "timeout", "reply_refusal"))
+
+
+@pytest.mark.parametrize(
+    "policy,status_code,action",
+    [
+        # The default policy verifies a request the endpoint rejected as malformed, as the opt-in did before.
+        ({}, 400, OutcomeAction.VERIFY),
+        # An Environment Server that excludes such attempts, or runs them again, now can.
+        ({"by_status_code": {400: "fail"}}, 400, OutcomeAction.FAIL),
+        ({"by_status_code": {400: "retry"}}, 400, OutcomeAction.RETRY),
+        # A status the default policy does not verify is not graded as the agent's result either.
+        ({}, 401, OutcomeAction.FAIL),
+        ({"by_status_code": {401: "verify"}}, 401, OutcomeAction.VERIFY),
+    ],
+)
+def test_a_graded_run_that_ended_on_a_rejected_request_follows_the_outcome_policy(
+    setup, tmp_path, policy, status_code, action
+):
+    """The failed response an opted-in run returns reaches the policy an Environment Server applies before it
+    verifies, with the endpoint's status and the partial work."""
+    agent, sandbox = setup
+    agent.config.verify_after_agent_error = True
+    sandbox.status = AsyncMock(return_value=SandboxStatus.RUNNING)
+    rejection = {
+        "name": "APIError",
+        "data": {"message": "The endpoint rejected the request", "statusCode": status_code},
+    }
+    sandbox.events = failed_export(sandbox, rejection)
+    capture_observations(sandbox, tmp_path)
+    result, _, _ = run_session(agent, sandbox)
+    assert result.status_code == 200, result.text
+    response = NeMoGymResponse.model_validate(result.json())
+    assert response.status == "failed"
+    assert "graded_agent_error" in response.metadata
+    assert AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == AgentOutcome(
+        failure_kind=MODEL_REQUEST_ERROR, status_code=status_code
+    )
+    assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig(**policy)) == action
+    # Whatever the policy decides, the work done before the rejection stays in the response.
+    assert [item.type for item in response.output][:3] == ["reasoning", "function_call", "function_call_output"]
 
 
 @pytest.mark.parametrize(

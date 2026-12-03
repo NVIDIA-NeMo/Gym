@@ -3888,7 +3888,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 update={"metadata": {**(response.metadata or {}), HARNESS_STEP_LIMIT_METADATA_KEY: "true"}}
             )
         if graded_error is not None:
-            # A graded run is the agent's result, not a provider report for the outcome policy.
+            # A graded run is the agent's result, not a provider report. One whose last turn ended on a request the
+            # model endpoint rejected still names that cause and its HTTP status, so the Environment Server's outcome
+            # policy can be told not to verify it; by default a 400, 413 or 422 is verified.
+            if self.classify_outcome(native_result).failure_kind == MODEL_REQUEST_ERROR:
+                return self.report_outcome(response, native_result)
             return response
         return self.report_outcome(response, native_result)
 
