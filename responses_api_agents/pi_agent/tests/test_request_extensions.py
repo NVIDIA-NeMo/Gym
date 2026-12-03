@@ -63,6 +63,8 @@ const first = { model: 'deepseek-flash', messages: [{ role: 'system', content: '
   tools, reasoning_effort: 'max', max_tokens: 393216, prompt_cache_key: 'pi-key', stream: true };
 assert.equal(handle({ payload: first }, { model }), undefined);
 handle({ payload: { ...first, messages: [...first.messages, { role: 'assistant', content: 'x' }] } }, { model });
+// A request max-turns.mjs aborted is never sent, so it is not recorded.
+handle({ payload: { ...first, messages: [] } }, { model, signal: { aborted: true } });
 """
     log = tmp_path / "pi-requests.jsonl"
     completed = run_node(script, (EXTENSIONS / "request-log.mjs").as_uri(), env={"NEMO_GYM_PI_REQUEST_LOG": str(log)})

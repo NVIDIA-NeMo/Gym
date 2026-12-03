@@ -13,6 +13,8 @@ export default function requestLog(pi) {
   if (!path) throw new Error("NEMO_GYM_PI_REQUEST_LOG must be set");
   let count = 0;
   pi.on("before_provider_request", (event, ctx) => {
+    // A request an earlier extension aborted (max-turns.mjs at the run's cap) is never sent.
+    if (ctx.signal?.aborted) return;
     const payload = event.payload ?? {};
     const { messages, tools, ...fields } = payload;
     count += 1;
