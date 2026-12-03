@@ -14,8 +14,28 @@ or run-level `token_id_capture.all_agents: true` route those calls through captu
 store and a model backend that returns token IDs (see
 [Training on External Agent Harnesses](https://docs.nvidia.com/nemo/gym/main/tutorials/training-tutorials/external-agent-harnesses)).
 Token IDs and generation log probabilities reach the Gym capture store when the backend returns them. This was
-checked for one single-turn call without tools; multi-turn tool episodes and compaction calls are not yet validated.
+checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
+OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
+that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
+model-visible history must not reuse the original token prefix. Correlated token capture now requires
+`token_id_capture.parent_resolution: source_history`; the adapter refuses `fingerprint` capture before starting
+model inference. A bound model that returns inline token arrays without this supported capture path is also refused,
+because OpenClaw does not return those arrays in its rewritten transcript. Uncaptured inference remains available
+with `return_token_id_information: false` on the bound model.
+
+A local framework probe using the saved CLI exchanges
+represented all four sampled calls as separate roots with source-history capture, `forest_training: true`, and
+`selection_policy: all_captured`. That policy includes usable attempts even if OpenClaw later discards them. Its token
+IDs and log probabilities were synthetic; this does not qualify real-model training, resumed sessions, or compaction.
+The ordinary single-chain segment path retained only the final root in that probe and omitted earlier sampled calls.
+Keep the original exchanges for validation and use a framework version supporting the selected forest configuration.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
+
+For a completed reply, the adapter preserves the provider response ID of the retained final model message. The
+native terminal message must match the returned text and reasoning exactly; a CLI-only mirror, changed fallback,
+failed message, conflicting response ID, later user turn, or ambiguous transcript branch cannot declare that identity.
+This lets capture distinguish separate roots that produce identical final text without changing OpenClaw's replay.
+The provider runtime and actual tool execution remain unchanged.
 
 ## Quick start
 
@@ -317,6 +337,13 @@ the session's granted MCP catalog. For example, `bash_command` and the original
 `browsecomp_advanced_harness_re__bash_command` call the same tool. OpenClaw can replay the exact
 name the model emitted. A name shared by multiple tools or already used by a native tool remains
 available through its qualified MCP names.
+
+OpenClaw 2026.11.5 drops whitespace-only assistant text before tool calls and executes and replays
+the model's `bash` call as `exec`. The adapter preserves this behavior in subsequent model requests.
+The model server's captured response retains the original sample; the harness transcript and later
+captured requests describe what OpenClaw retained and replayed. These are separate evidence and must
+not be treated as an unchanged token prefix or made equal by altering model requests. The pinned-CLI
+regression compares the adapter with the #5379 provider baseline using actual tool execution.
 
 Sandbox request support is deliberately explicit:
 

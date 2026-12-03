@@ -34,7 +34,7 @@ from uuid import uuid4
 
 import psutil
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, PrivateAttr, TypeAdapter, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -84,6 +84,7 @@ from nemo_gym.core import (
     split_text_and_media,
 )
 from nemo_gym.models import CaptureStore
+from nemo_gym.models.token_capture import token_capture_config
 from nemo_gym.rollouts import (
     await_model_call_capture_quiescence,
     model_call_capture_dirs_from_config,
@@ -261,6 +262,66 @@ def _model_call_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # model call nor evidence that the underlying call succeeded.
         and event["message"].get("api") != "cli"
     ]
+
+
+def _retained_model_response_id(
+    events: list[dict[str, Any]], output: list[Any], *, include_reasoning: bool
+) -> str | None:
+    """Identify the retained terminal model reply without attributing rewritten or synthetic output."""
+    native = [
+        event
+        for event in events
+        if event.get("type") == "message"
+        and isinstance(event.get("message"), dict)
+        and event["message"].get("api") != "cli"
+    ]
+    if not native:
+        return None
+    parents: dict[str, int] = {}
+    for event in events:
+        parent_id = event.get("parentId")
+        if isinstance(parent_id, str) and parent_id:
+            parents[parent_id] = parents.get(parent_id, 0) + 1
+    if any(count > 1 for count in parents.values()):
+        return None
+    last = native[-1]["message"]
+    response_id = last.get("responseId")
+    if (
+        last.get("role") != "assistant"
+        or last.get("api") != "openai-completions"
+        or last.get("stopReason") != "stop"
+        or not isinstance(response_id, str)
+        or not response_id.strip()
+        or any(
+            event["message"] != last
+            for event in native
+            if event["message"].get("role") == "assistant" and event["message"].get("responseId") == response_id
+        )
+    ):
+        return None
+    expected = parse_openclaw_session_items([native[-1]], include_input=include_reasoning)
+    if (
+        not expected
+        or len(expected) > len(output)
+        or not any(getattr(item, "type", None) == "message" for item in expected)
+        or any(getattr(item, "type", None) not in {"message", "reasoning"} for item in expected)
+    ):
+        return None
+
+    def content(items: list[Any]) -> list[dict[str, Any]] | None:
+        normalized = []
+        for item in items:
+            if isinstance(item, dict):
+                normalized.append({name: value for name, value in item.items() if name != "id" and value is not None})
+            elif callable(getattr(item, "model_dump", None)):
+                normalized.append(item.model_dump(mode="json", exclude={"id"}, exclude_none=True))
+            else:
+                return None
+        return normalized
+
+    if content(expected) != content(output[-len(expected) :]):
+        return None
+    return response_id
 
 
 def _reasoning_tokens(usage_messages: list[dict[str, Any]]) -> int | None:
@@ -1514,7 +1575,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
         response = NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=(_retained_model_response_id(events, output, include_reasoning=True) if status == "completed" else None)
+            or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=self.config.model,
             object="response",
@@ -1633,6 +1695,39 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         tools["deny"] = merged
 
     def _build_openclaw_config(self, base: dict[str, Any], rollout_id: Optional[str] = None) -> dict[str, Any]:
+        global_config = getattr(self.server_client, "global_config_dict", None)
+        if isinstance(global_config, Mapping):
+            capture = token_capture_config(global_config)
+            capture_active = (
+                self.config.model_server is not None
+                and rollout_id is not None
+                and capture.enabled
+                and (capture.token_id_capture.all_agents or self.config.token_id_capture)
+                and self._token_id_capture_enabled()
+            )
+            if capture_active and capture.token_id_capture.parent_resolution != "source_history":
+                raise HTTPException(
+                    422,
+                    "OpenClaw token capture requires token_id_capture.parent_resolution='source_history'. "
+                    "OpenClaw rewrites model-visible tool history; configure forest training with an explicit "
+                    "sampled-call selection policy instead of reusing a single token prefix across those rewrites.",
+                )
+            bound_model = global_config.get(self.config.model_server.name) if self.config.model_server else None
+            model_definitions = bound_model.get("responses_api_models") if isinstance(bound_model, Mapping) else None
+            inline_tokens = isinstance(model_definitions, Mapping) and any(
+                isinstance(model_config, Mapping)
+                and TypeAdapter(bool).validate_python(model_config.get("return_token_id_information", False))
+                for model_config in model_definitions.values()
+            )
+            if inline_tokens and not (
+                capture_active and capture.token_id_capture.parent_resolution == "source_history"
+            ):
+                raise HTTPException(
+                    422,
+                    "OpenClaw cannot retain inline model token arrays after rewriting tool history. "
+                    "Use source_history token capture with external staging and an explicit forest selection policy, "
+                    "or disable return_token_id_information for uncaptured inference.",
+                )
         cfg = copy.deepcopy(base)
         # OpenClaw 2026.11.5 enables tool search by default: it hides MCP and other non-coding tools behind
         # tool_search/tool_describe/dispatch_action. Keep the tool list 2026.6.11 exposed; 2026.6.11 accepts the key.
@@ -2005,13 +2100,24 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "OpenClaw prompt images require an agent session")
         user_message, system_prompt = self._prompt_input(body)
         timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
+        retained_events: list[dict[str, Any]] = []
+
+        def collect(
+            session_id: str,
+            events: list[dict[str, Any]],
+            tree: OpenClawSessionTree,
+            gaps: list[ObservationGap],
+        ) -> None:
+            retained_events[:] = events
+            if observation_collector is not None:
+                observation_collector(session_id, events, tree, gaps)
 
         try:
             output_items, usage, model_name = await self._run_openclaw(
                 user_message,
                 system_prompt,
                 rollout_id=rollout_id,
-                observation_collector=observation_collector,
+                observation_collector=collect,
                 timeout=timeout,
             )
         except TimeoutError:
@@ -2037,7 +2143,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         cached_tokens = usage.get("cached_tokens")
 
         return NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=_retained_model_response_id(retained_events, output_items, include_reasoning=False)
+            or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",
