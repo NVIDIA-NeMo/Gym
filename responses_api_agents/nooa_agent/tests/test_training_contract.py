@@ -84,7 +84,7 @@ async def test_verifier_gets_synthetic_answer_and_result_keeps_only_captured_act
         _verify_body=SingleAgentTurnEnvironmentServer._verify_body,
     )
     result = await SingleAgentTurnEnvironmentServer._verify(
-        environment, _request(), SimpleNamespace(resources_cookies={}), verifier_response, None
+        environment, _request(), SimpleNamespace(resources_cookies={}, attempt_sandbox=False), verifier_response, None
     )
     assert received[0]["output"][-1]["synthetic"] is True
     assert "structured result" in received[0]["output"][-1]["content"][0]["text"]
