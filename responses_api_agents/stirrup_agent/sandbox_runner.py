@@ -4,12 +4,14 @@
 
 The agent server stages this file and the Stirrup modules it imports in the sandbox and launches it with the
 sandbox's Stirrup runtime. Shell commands run locally in the working directory; task tools are the resources
-server's routes, called over HTTP with the episode's cookies.
+server's routes, called over HTTP with the episode's cookies, except the web search and page fetch tools when
+``web_tools`` is set: the runner answers those itself over an API with Exa's request shapes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import os
@@ -21,7 +23,7 @@ import time
 import traceback
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -29,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import httpx  # noqa: E402
 from openai import APIStatusError  # noqa: E402
 from openai.types.responses import FunctionToolParam  # noqa: E402
-from pydantic import BaseModel, ConfigDict, create_model  # noqa: E402
+from pydantic import BaseModel, ConfigDict, ValidationError, create_model  # noqa: E402
 from stirrup.core.exceptions import ContextOverflowError  # noqa: E402
 from stirrup.core.models import (  # noqa: E402
     ImageContentBlock,
@@ -40,6 +42,13 @@ from stirrup.core.models import (  # noqa: E402
     ToolUseCountMetadata,
 )
 from stirrup.tools.code_backends.base import CodeExecToolProvider, CommandResult  # noqa: E402
+
+from responses_api_agents.stirrup_agent.web_tools import (  # noqa: E402
+    FetchArguments,
+    SearchArguments,
+    WebTools,
+    WebToolsSettings,
+)
 
 
 if TYPE_CHECKING:
@@ -149,15 +158,23 @@ class _RemoteParams(BaseModel):
         return cls.schema_
 
 
-def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
-    """Expose one resources-server route as a Stirrup tool with the schema the row declares.
+def _row_parameters(spec: FunctionToolParam) -> type[_RemoteParams]:
+    """A parameter model with the schema the row declares, which accepts any JSON object.
 
-    Arguments are validated by the route, so any JSON object is accepted here. The parameter model takes the
-    schema's title, which Pydantic names in the error for a non-object argument.
+    It takes the schema's title, which Pydantic names in the error for a non-object argument.
     """
     schema = spec.get("parameters") or {"type": "object", "properties": {}}
     params = create_model(schema.get("title", "Params"), __base__=_RemoteParams)
     params.schema_ = schema
+    return params
+
+
+def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
+    """Expose one resources-server route as a Stirrup tool with the schema the row declares.
+
+    Arguments are validated by the route, so any JSON object is accepted here.
+    """
+    params = _row_parameters(spec)
     name = spec["name"]
 
     async def executor(arguments: _RemoteParams) -> ToolResult:
@@ -180,6 +197,46 @@ def remote_tool(spec: FunctionToolParam, client: httpx.AsyncClient) -> Tool:
         return ToolResult(content=body if isinstance(body, str) else json.dumps(body), metadata=ToolUseCountMetadata())
 
     return Tool(name=name, description=spec.get("description") or "", parameters=params, executor=executor)
+
+
+def local_tool(
+    spec: FunctionToolParam, arguments: type[BaseModel], answer: Callable[[Any], Awaitable[ToolResult]]
+) -> Tool:
+    """Answer one of the row's tools in the sandbox, under the row's definition.
+
+    ``arguments`` checks a call as the resources server's route does, and a call it rejects reaches the model as the
+    route's 422 does.
+    """
+
+    async def executor(raw: _RemoteParams) -> ToolResult:
+        try:
+            parsed = arguments.model_validate(raw.model_dump())
+        except ValidationError as error:
+            raise InvalidArguments([{**e, "loc": ("body", *e["loc"])} for e in error.errors()]) from None
+        return await answer(parsed)
+
+    return Tool(
+        name=spec["name"],
+        description=spec.get("description") or "",
+        parameters=_row_parameters(spec),
+        executor=executor,
+    )
+
+
+def task_tool(
+    spec: FunctionToolParam, client: httpx.AsyncClient, *, web: WebTools | None, web_settings: WebToolsSettings | None
+) -> Tool:
+    """The tool for one of the request's tools: a web tool answered here, or the resources server's route."""
+    name = spec["name"]
+
+    async def reply(text: Awaitable[str]) -> ToolResult:
+        return ToolResult(content=await text, metadata=ToolUseCountMetadata())
+
+    if web is not None and name == web_settings.search_tool:
+        return local_tool(spec, SearchArguments, lambda call: reply(web.search(call.query)))
+    if web is not None and name == web_settings.fetch_tool:
+        return local_tool(spec, FetchArguments, lambda call: reply(web.fetch(call.url)))
+    return remote_tool(spec, client)
 
 
 class TaskTools(ToolProvider):
@@ -394,18 +451,29 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
 
     _report_invalid_arguments()
     system_prompt, messages = messages_from_input(payload["input"], payload["instructions"])
-    # Without tool access the request has no task tools, so the client is never used.
+    # Without tool access the request has no tools the resources server answers, so the client is never used.
     access = payload["tool_access"] or {"base_url": "", "cookies": {}, "headers": {}}
-    async with httpx.AsyncClient(
-        base_url=access["base_url"].rstrip("/"),
-        cookies=access["cookies"],
-        headers=access["headers"],
-        timeout=_TOOL_TIMEOUT_S,
-        transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES),
-    ) as http:
+    web_settings = WebToolsSettings.model_validate(payload["web_tools"]) if payload.get("web_tools") else None
+    # A web API outside the resources server gets its own client, without the tool access's cookies and headers.
+    own_web_client = web_settings is not None and not web_settings.base_url.startswith("/")
+    async with (
+        httpx.AsyncClient(
+            base_url=access["base_url"].rstrip("/"),
+            cookies=access["cookies"],
+            headers=access["headers"],
+            timeout=_TOOL_TIMEOUT_S,
+            transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES),
+        ) as http,
+        (
+            httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(retries=_TOOL_CONNECT_RETRIES))
+            if own_web_client
+            else contextlib.nullcontext()
+        ) as web_http,
+    ):
         finish_names = payload["finish_tool_names"]
         observer.finish_names = set(finish_names or [])
-        task_tools = [remote_tool(spec, http) for spec in payload["tools"]]
+        web = WebTools(web_settings, web_http or http, web_settings.base_url) if web_settings is not None else None
+        task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"]]
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
         shell = LocalShell(payload["workdir"], scratch)
         observer.watch_model_calls(client)
