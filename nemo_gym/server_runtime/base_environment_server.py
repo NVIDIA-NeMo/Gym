@@ -1060,6 +1060,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 },
                 files=group.files,
             )
+            if group.minimum_memory_mib is not None and (spec.resources.memory_mib or 0) < group.minimum_memory_mib:
+                spec = dataclasses.replace(
+                    spec, resources=dataclasses.replace(spec.resources, memory_mib=group.minimum_memory_mib)
+                )
             spec = dataclasses.replace(
                 spec,
                 env=spec.env | group.env,

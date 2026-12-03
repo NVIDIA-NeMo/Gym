@@ -23,6 +23,7 @@ import uuid
 import warnings
 from asyncio import Future, Semaphore
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from math import isfinite
@@ -968,6 +969,30 @@ def _prepare_atif_payloads(
     ]
 
 
+def _verification_destination(row: dict, resources: str, config: Mapping) -> tuple[str, str]:
+    """Select the Environment Server that owns the verifier for this pairing."""
+    matches = []
+    agent = (row.get(AGENT_REF_KEY_NAME) or {}).get("name")
+    stamped = row.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
+    for name, block in config.items():
+        if not isinstance(block, Mapping):
+            continue
+        for implementation, settings in (block.get("environment_servers") or {}).items():
+            if not settings or (settings.get("resources_server") or {}).get("name") != resources:
+                continue
+            owns_verifier = (
+                implementation in {"single_agent_turn", "single_agent_turn_legacy"}
+                and settings.get("verifier_sandbox") is not None
+            )
+            if name == stamped:
+                return (name, "/reverify") if owns_verifier else (resources, "/verify")
+            if owns_verifier and (not agent or (settings.get("agent_server") or {}).get("name") == agent):
+                matches.append(name)
+    if len(matches) > 1:
+        raise ConfigError(f"reverify: multiple Environment Servers own a verifier for {resources!r}: {matches}")
+    return (matches[0], "/reverify") if matches else (resources, "/verify")
+
+
 def _run_verification_payloads(
     payloads: List[Dict],
     semaphore: Semaphore | nullcontext[None] | None = None,
@@ -980,6 +1005,7 @@ def _run_verification_payloads(
     async def _post_subroutine(row: Dict) -> Tuple[Dict, Dict]:
         async with semaphore:
             rs_name = _rs_for_row(row, agent_to_rs, server_client.global_config_dict)
+            destination, verify_path = _verification_destination(row, rs_name, server_client.global_config_dict)
             check_saved_patch_replay(row, rs_name, server_client.global_config_dict)
             request_row = {
                 key: value
@@ -1000,7 +1026,7 @@ def _run_verification_payloads(
             try:
                 async with (deadline := asyncio.timeout(timeout_s)):
                     res = await server_client.post(
-                        server_name=rs_name, url_path="/verify", json=request_row, _resend_after_disconnect=False
+                        server_name=destination, url_path=verify_path, json=request_row, _resend_after_disconnect=False
                     )
                     try:
                         await raise_for_status(

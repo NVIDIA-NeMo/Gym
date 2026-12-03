@@ -511,3 +511,29 @@ async def test_a_dedicated_verifier_image_gets_its_own_inputs_and_workdir() -> N
     assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
     assert provider.rules == [("model_only", [MODEL_HOST]), ("no_network", [])]
     assert provider.running() == []
+
+
+async def test_saved_response_uses_offline_verifier_and_ignores_supplied_access() -> None:
+    from environment_servers.single_agent_turn.app import _SavedGradeRequest
+    from tests.helpers.single_agent_turn import _agent_response
+
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    seed = _seed_reply(
+        verifier_mode="separate", sandbox_group={"image": "grader:1", "workdir": "/grade", "minimum_memory_mib": 10240}
+    )
+    client.responses = [seed, client.responses[4], client.responses[5]]
+    seen = _recording(client, provider)
+    result = await server.reverify(
+        _SavedGradeRequest(
+            responses_create_params={"input": "grade this"},
+            response=_agent_response(),
+            ng_sandbox_access=_sandbox_access("untrusted"),
+        )
+    )
+    assert result.reward == 1
+    assert _paths(client) == ["/seed_session", "/verify", "/close_session"]
+    assert dict(seen)["/verify"] == ["sb-1"]
+    assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["connection"]["descriptor"]["sandbox_id"] == "sb-1"
+    assert provider.boxes["sb-1"]["spec"].resources.memory_mib == 10240
+    assert provider.rules == [("no_network", [])] and provider.running() == []

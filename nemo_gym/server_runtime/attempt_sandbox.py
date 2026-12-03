@@ -132,6 +132,7 @@ class SandboxGroupSpec(BaseModel):
     image: str | None = None
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    minimum_memory_mib: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
     files: dict[str, str] = Field(default_factory=dict)
     sidecars: list[SandboxGroupSidecar] = Field(default_factory=list)
     prepare: bool = False

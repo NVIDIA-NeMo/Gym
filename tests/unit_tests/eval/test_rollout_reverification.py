@@ -4270,3 +4270,29 @@ class TestVerifyAggregationRoutingConsistency:
         await _call_aggregate_metrics(results, rows, tmp_path / "out.jsonl")
 
         assert posted == ["math_rs"]
+
+
+def test_offline_reverify_follows_its_pairing_and_refuses_ambiguous_ownership():
+    from nemo_gym.config.global_config import ENVIRONMENT_SERVER_STAMP_KEY_NAME
+    from nemo_gym.eval.rollout_reverification import _verification_destination
+
+    def environment(owns_sandbox):
+        return {
+            "environment_servers": {
+                "single_agent_turn_legacy": {
+                    "resources_server": {"name": "grader"},
+                    "agent_server": {"name": "model"},
+                    "verifier_sandbox": {"provider": "sandbox"} if owns_sandbox else None,
+                }
+            }
+        }
+
+    config = {"a": environment(True), "b": environment(False)}
+    assert _verification_destination({}, "grader", config) == ("a", "/reverify")
+    assert _verification_destination({ENVIRONMENT_SERVER_STAMP_KEY_NAME: "b"}, "grader", config) == (
+        "grader",
+        "/verify",
+    )
+    config["c"] = environment(True)
+    with pytest.raises(ConfigError, match="multiple Environment Servers"):
+        _verification_destination({}, "grader", config)
