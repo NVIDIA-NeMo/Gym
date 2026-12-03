@@ -2289,6 +2289,8 @@ class TestAgentSelector:
         env.yaml block for that instance is a setting of the benchmark, not an override held for composition."""
         dotenv = tmp_path / "env.yaml"
         dotenv.write_text("gpqa_mcqa_simple_agent:\n  responses_api_agents:\n    simple_agent:\n      max_steps: 7\n")
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
         argv = ["eval", "run", "--benchmark", "gpqa", *selection, "--model-type", "vllm_model"]
         _, hydra_overrides = _dispatch_for(monkeypatch, argv)
         monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
@@ -2308,6 +2310,38 @@ class TestAgentSelector:
         agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
         assert agents == {"gpqa_mcqa_simple_agent": "simple_agent"}
         assert resolved.gpqa_mcqa_simple_agent.responses_api_agents.simple_agent.get("max_steps") == max_steps
+        # Where the selected agent's config replaces the instance, the run says the env.yaml settings are left out.
+        not_applied = [message for message in warnings if message.startswith("The env.yaml settings")]
+        assert len(not_applied) == (1 if max_steps is None else 0)
+        assert all("`simple_agent.max_steps` for `gpqa_mcqa_simple_agent`" in message for message in not_applied)
+
+    def test_env_yaml_bindings_the_replacing_agent_carries_over_are_not_reported_as_left_out(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Composition carries the replaced instance's bindings over, so an env.yaml block that only sets one of
+        them is applied and no warning says otherwise."""
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text("gpqa_mcqa_simple_agent:\n  responses_api_agents:\n    simple_agent:\n      datasets: []\n")
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["eval", "run", "--benchmark", "gpqa", "--agent-type", "simple_agent", "--model-type", "vllm_model"]
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        resolved = gc.GlobalConfigDictParser().parse(
+            gc.GlobalConfigDictParserConfig(
+                initial_global_config_dict=DictConfig(
+                    {
+                        "policy_base_url": "https://example.invalid/v1",
+                        "policy_api_key": "test-placeholder",
+                        "policy_model_name": "test-model",
+                    }
+                ),
+                dotenv_path=dotenv,
+                offline=True,
+            )
+        )
+        assert resolved.gpqa_mcqa_simple_agent.responses_api_agents.simple_agent.datasets == []
+        assert not [message for message in warnings if message.startswith("The env.yaml settings")]
 
     def test_agent_naming_the_workloads_type_is_refused_when_a_loaded_config_composes_another_agent(
         self, monkeypatch: MonkeyPatch
@@ -2325,6 +2359,32 @@ class TestAgentSelector:
         # Without the other config, the plain name keeps the benchmark's own Simple Agent.
         kept = self._resolve(monkeypatch, *argv[:-2], "--agent", "simple_agent")
         assert {agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(kept)} == {"simple_agent"}
+
+    def test_agent_naming_the_workloads_type_is_refused_when_env_yaml_composes_another_agent(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The unbound agent that replaces the benchmark's can come from env.yaml as well as from a config file."""
+        template = Path("responses_api_agents/non_executing_simple_agent/configs/non_executing_simple_agent.yaml")
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text(template.read_text())
+        argv = ["env", "validate", "--benchmark", "aime24", "--model-type", "vllm_model", "--agent", "simple_agent"]
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        with pytest.raises(AgentCompositionError) as error:
+            gc.GlobalConfigDictParser().parse(
+                gc.GlobalConfigDictParserConfig(
+                    initial_global_config_dict=DictConfig(
+                        {
+                            "policy_base_url": "https://example.invalid/v1",
+                            "policy_api_key": "test-placeholder",
+                            "policy_model_name": "test-model",
+                        }
+                    ),
+                    dotenv_path=dotenv,
+                    offline=True,
+                )
+            )
+        assert "2 agent instances leave their 'resources_server' unset" in str(error.value)
 
     @pytest.mark.parametrize(
         ("override", "expected"),

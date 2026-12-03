@@ -124,7 +124,7 @@ gym eval run \
     --model-type vllm_model
 ```
 
-Available on `gym env start`, `gym env validate`, `gym env prefetch`, and `gym eval run`; `--agent-type NAME` is the earlier flag: it always loads the agent's own config, as `--agent NAME/NAME` does, and logs a warning that `--agent` replaces it. For benchmarks that
+Available on `gym env start`, `gym env validate`, `gym env prefetch`, `gym env resolve`, and `gym eval run`; `--agent-type NAME` is the earlier flag: it always loads the agent's own config, as `--agent NAME/NAME` does, and logs a warning that `--agent` replaces it. For benchmarks that
 compose their own servers, `--agent terminus_2_sandboxed_agent` loads the same config as `--config <that file>`,
 and also checks that the run uses it. A Harbor-backed benchmark (one whose config sets `harbor_target`) runs only
 through `gym eval run --benchmark`; there, use `--agent` to swap the harness, since loading an agent config with
@@ -159,7 +159,7 @@ The plain name is refused, with the condition that failed, unless all of the fol
 
 A Resources Server's `allowed_agents` is checked as for any swap; `--allow-unsupported-pairing` waives that check.
 
-When a task of the run would still run on another agent, all four commands refuse the selection before they prepare data or start servers. The error lists where each task runs and, for a taskset route, the override that binds the selected agent. To run a session agent on such a benchmark, use a benchmark config that already pairs them (`gym list benchmarks`), or bind it as [Swap the agent or the benchmark](/main/agent-server/integrate-existing-agents#swap-the-agent-or-the-benchmark) shows. A `--config` file merges before `--benchmark`, so a binding in it must list the benchmark config in its own `config_paths` and take the place of `--benchmark`.
+When a task of the run would still run on another agent, all five commands refuse the selection before they prepare data or start servers. The error lists where each task runs and, for a taskset route, the override that binds the selected agent. To run a session agent on such a benchmark, use a benchmark config that already pairs them (`gym list benchmarks`), or bind it as [Swap the agent or the benchmark](/main/agent-server/integrate-existing-agents#swap-the-agent-or-the-benchmark) shows. A `--config` file merges before `--benchmark`, so a binding in it must list the benchmark config in its own `config_paths` and take the place of `--benchmark`.
 
 For a benchmark whose config names a Harbor target (`harbor_target`), `--agent` on `gym eval run` selects the
 harness the per-taskset environment server binds, in place of the benchmark's own agent instance; no composition or

@@ -1549,12 +1549,12 @@ the check."""
         in_configs = {name for extra_config in extra_configs for name in extra_config}
         bound = [instance for instance in bound if instance.name in in_configs]
         names = sorted({instance.name for instance in bound} | self._composed_instance_names(merged))
-        # An unbound agent the config files load is put in place of the bound ones, so its type is the one
-        # the workload runs.
+        # An unbound agent the run loads, from a config file or env.yaml, is put in place of the bound ones,
+        # so its type is the one the workload runs.
         composed_types = {
             instance.agent_type
             for instance in self._agent_instances(merged)
-            if instance.name in in_configs and self._is_unbound_agent(instance.server_config)
+            if self._is_unbound_agent(instance.server_config)
         }
         return names, composed_types or {instance.agent_type for instance in bound}
 
@@ -2512,6 +2512,24 @@ Pass each config with --config (it builds the list for you), e.g.:
         for name in [name for name in held_dotenv_overrides if name in config_files_dict]:
             with open_dict(dotenv_extra_config), open_dict(held_dotenv_overrides):
                 dotenv_extra_config[name] = held_dotenv_overrides.pop(name)
+            # The agent composition puts under that name takes the instance's place without them, apart from
+            # the bindings composition carries over from it.
+            agents = dotenv_extra_config[name].get("responses_api_agents")
+            left_out = sorted(
+                {
+                    f"{agent_type}.{key}"
+                    for agent_type, settings in (agents.items() if isinstance(agents, DictConfig) else ())
+                    if isinstance(settings, DictConfig)
+                    for key in settings
+                    if key not in _COMPOSED_AGENT_CARRY_OVER_KEYS
+                }
+            )
+            if left_out:
+                logger.warning(
+                    f"The env.yaml settings {', '.join(f'`{key}`' for key in left_out)} for `{name}` are not "
+                    "applied: another agent config of this run takes the place of that agent. A setting that "
+                    f"agent's config declares can be given on the command line (`++{name}.responses_api_agents...`)."
+                )
 
         # Dot env overrides previous configs
         extra_configs_from_files = list(extra_configs)
