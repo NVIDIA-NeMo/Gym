@@ -515,6 +515,7 @@ class SandboxSession[Artifacts]:
             return await self.sandbox.exec(command_line, cwd=self.workdir, timeout_s=provider_timeout)
         except Exception as error:
             # A provider-confirmed OOM kill took the whole sandbox: nothing is left there to ask or to wait for.
+            # The start check raises a kill that the provider confirms only then, in place of the lost connection.
             if _provider_oom_killed(error) or not await self._supervisor_started():
                 raise
             LOG.warning("%s launch connection lost (%s); waiting for its cleanup receipt", self.harness, error)
@@ -538,6 +539,7 @@ class SandboxSession[Artifacts]:
         """Whether the launch command claimed the launch; False when the sandbox cannot say after repeated asks.
 
         The claim is a symbolic link whose target names who took it and is no file, so the link itself is read.
+        A provider-confirmed OOM kill of the whole sandbox is raised: it answers for the launch.
         """
         claim = quote(f"{self.session_dir}/{LAUNCH_CLAIM_FILE}")
         pid = quote(f"{self.session_dir}/{SUPERVISOR_PID_FILE}")
@@ -552,8 +554,10 @@ class SandboxSession[Artifacts]:
                 timeout_s=30,
             )
             return probe.return_code == 0 and not probe.error_type
-        except Exception:
-            # Whatever goes wrong here, the error that lost the launch's connection is the one to report.
+        except Exception as error:
+            if _provider_oom_killed(error):
+                raise
+            # Whatever else goes wrong here, the error that lost the launch's connection is the one to report.
             LOG.warning("%s could not check whether its supervisor started", self.harness, exc_info=True)
             return False
 

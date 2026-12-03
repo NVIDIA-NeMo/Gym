@@ -21,7 +21,7 @@ from nemo_gym.agents.utils.sandbox_session import (
     shell_assignments,
 )
 from nemo_gym.agents.utils.supervisor_client import is_harness_termination_failure
-from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED
+from nemo_gym.core.failure_kinds import PROVIDER_OOM_KILLED, PROVIDER_STATUS_UNAVAILABLE
 from nemo_gym.core.failure_records import SandboxFailureDetails
 from nemo_gym.core.failure_transport import RequestFailureLog
 from nemo_gym.core.typed_exceptions import NgFailureEvent
@@ -388,6 +388,33 @@ async def test_confirmed_oom_during_supervised_execution_releases_dead_sandbox(s
     else:
         session.sandbox.disconnect.assert_awaited_once()
         session.sandbox.stop.assert_not_awaited()
+
+
+async def test_oom_confirmed_after_the_launch_status_became_unavailable_is_recorded(session, monkeypatch):
+    """A provider can lose the status of the running launch before it knows why, and confirm the OOM kill only on the
+    next command for the same sandbox. That command is the session's check that the supervisor started."""
+    monkeypatch.setattr("nemo_gym.agents.utils.setup_retry.asyncio.sleep", AsyncMock())
+    lost = NgFailureEvent(
+        boundary="sandbox",
+        failure_kind=PROVIDER_STATUS_UNAVAILABLE,
+        failure_reason="command status unavailable beyond recovery deadline",
+        operation="command status",
+        details=SandboxFailureDetails(provider="opensandbox", sandbox_id="task-5"),
+    )
+    error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
+    # The launch, then every ask of the start check.
+    session.sandbox.exec.side_effect = [lost, error, error, error]
+    collector = AsyncMock()
+
+    with pytest.raises(NgFailureEvent) as caught:
+        await execute(session, collect=collector)
+
+    assert caught.value is error
+    assert session.execution_oom is error
+    collector.assert_not_awaited()
+    await session.close(timeout=1)
+    assert session.closed
+    assert session.sandbox.exec.await_count == 4
 
 
 @pytest.mark.parametrize("phase", ["stage", "capture"])
