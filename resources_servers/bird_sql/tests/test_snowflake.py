@@ -488,6 +488,7 @@ _TABLES = {
         # ...but only in its own SELECT: an alias in another UNION branch is no column here.
         ('SELECT "X" FROM "t" UNION ALL SELECT 0 AS "X"', "unknown_column:X"),
         ('SELECT "x" FROM "t" AS a("X") UNION ALL SELECT 0 AS "x"', "unknown_column:x"),
+        ('SELECT "X" AS "X" FROM "t"', "unknown_column:X"),  # an alias doesn't excuse the column it reads
         ('SELECT a.y FROM "t" AS a(y, z)', "alias_columns:A"),  # more names than columns
         # An alias named like a refused function still trips the token scan (a known, contrived false positive):
         # exempting alias names would let a real call of that name through anywhere in the statement.

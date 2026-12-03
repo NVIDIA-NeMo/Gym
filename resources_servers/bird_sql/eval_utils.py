@@ -540,8 +540,9 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
                 return f"unknown_column:{column.table}.{column.name}"
             # A scope's columns can include a subquery's unqualified ones; each is judged in its own SELECT's scope.
             own = column.find_ancestor(exp.Select) is scope.expression
+            # Never the alias whose own definition holds the column ("X" AS "X" reads a real column "X").
             own_aliases = (
-                {e.alias for e in scope.expression.expressions if isinstance(e, exp.Alias)}
+                {e.alias for e in scope.expression.expressions if isinstance(e, exp.Alias) and not _within(column, e)}
                 if isinstance(scope.expression, exp.Select)
                 else set()
             )
@@ -682,9 +683,12 @@ async def execute_snowflake_async(
             # cancelled again meanwhile (the stop then starts over) or the engine's interrupt fails, then let the
             # cancellation through. A thread that never ends (a connect that never returns) keeps its slot: the limit
             # holds over finishing.
+            last_interrupt: list[
+                float
+            ] = []  # shared by restarted stops: interrupts stay ~_SNOWFLAKE_INTERRUPT_RETRY_S apart
             while not worker.done():
                 try:
-                    await _stop_snowflake_worker(snowflake, worker, connections, cancelled)
+                    await _stop_snowflake_worker(snowflake, worker, connections, cancelled, last_interrupt)
                 except asyncio.CancelledError:
                     continue
                 except Exception:
@@ -733,19 +737,28 @@ def _start_snowflake_thread(
 
 
 async def _stop_snowflake_worker(
-    snowflake: Any, worker: asyncio.Future, connections: list[Any], cancelled: threading.Event
+    snowflake: Any,
+    worker: asyncio.Future,
+    connections: list[Any],
+    cancelled: threading.Event,
+    last_interrupt: list[float] | None = None,
 ) -> None:
     """Tell a Snowflake worker thread to stop and wait until it has: a worker still connecting won't run its query, and
     a running query is interrupted again every round, since one can start (or a first interrupt be lost) just after."""
     cancelled.set()
     failure: Optional[Exception] = None
+    last_interrupt = [] if last_interrupt is None else last_interrupt
     while not worker.done():
-        for conn in list(connections):
-            try:
-                snowflake.interrupt(conn)
-                failure = None
-            except Exception as e:  # keep the slot until the thread ends anyway; raised once it has, if still failing
-                failure = e
+        # A stop restarted by repeated cancellation (an AnyIO cancel scope cancels every wait) doesn't interrupt again
+        # until the retry interval has passed since the last round.
+        if not last_interrupt or time.monotonic() - last_interrupt[-1] >= _SNOWFLAKE_INTERRUPT_RETRY_S:
+            last_interrupt[:] = [time.monotonic()]
+            for conn in list(connections):
+                try:
+                    snowflake.interrupt(conn)
+                    failure = None
+                except Exception as e:  # keep the slot until the thread ends anyway; raised once it has, if failing
+                    failure = e
         await asyncio.wait({worker}, timeout=_SNOWFLAKE_INTERRUPT_RETRY_S)
     if not worker.cancelled():
         worker.exception()  # retrieved here; the caller sees the timeout or failure instead
