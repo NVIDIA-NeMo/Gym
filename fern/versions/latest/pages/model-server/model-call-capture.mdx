@@ -275,7 +275,21 @@ remain attached and `gaps` includes `trajectory_projection_failed`. LabBench row
 
 A capture write started by a cancelled call runs detached, so a rollout's outstanding writes are
 waited for before its record is snapshotted. If one has not landed by the drain timeout, `gaps`
-includes `model_call_capture_pending`.
+includes `model_call_capture_pending`. The model server claims each call in
+`<rollout_id>.capture.claims` before forwarding it and releases the claim once its record is
+written. The snapshot reads the capture while holding the claims file's lock, so no call claims or
+releases during the read, and deletes the claims file only when no claim in it is outstanding. If a
+call was still in flight at the snapshot or arrived after it, the claims file stays next to its
+capture file until the same rollout ID is dispatched again. A run that deletes merged captures
+deletes each one only after its record is written or returned, and keeps a capture file that gained
+a row after the snapshot. A claims file whose lock stays held past a short wait counts as having a
+claim outstanding.
+
+Claims rely on one file lock that every writer of the claims file shares. With node-local locks,
+such as a Lustre mount with `localflock`, a model server on another host that shares the capture
+directory can lose claims. Gym's own model server runs on the collector's node, so the default
+layout is safe. When the model server and the collector share a node, a node-local
+`model_call_capture_dir` avoids the shared filesystem altogether.
 
 The attachment is additive: it does not replace or rewrite the existing response, reward,
 `NeMoGymResponse`, token-id, or log-prob fields. Aggregate-metrics requests exclude it, and W&B
@@ -284,7 +298,9 @@ rollout tables omit `ng_trajectory` and model-call request and response payloads
 ### Raw `CaptureStore` record
 
 Each rollout has an append-only file named `<rollout_id>.capture.jsonl`. Each line contains one raw
-model-server exchange, including its request and response.
+model-server exchange, including its request and response. With `model_call_capture_format: delta`, a line stores
+only the part of its request that earlier calls did not hold; readers rebuild the record below
+(see [Store long sessions](#store-long-sessions)).
 The following synthetic record shows the exact persisted field shape. It is formatted across lines
 for readability but stored as one JSONL line.
 
@@ -323,6 +339,11 @@ the training-token records (ledger rows, manifest records and failures, receipts
 an unnamed agent, so a single-agent record keeps its earlier shape. `ModelCallRecord` always has both and
 sets them to `null`. Read an absent field and `null` as the same thing: the agent is unnamed.
 
+A call that a Gym server made while handling a rollout, such as a judge call from a resources server's
+`/verify`, also carries `caller_server`: the top-level config name of the server that made it, read from its
+`NEMO_GYM_CONFIG_PATH`. The field is
+absent when the caller is not a Gym server. It is in the raw record only, not in `ModelCallRecord`.
+
 Writes are flushed and fsynced. Capture failures are logged without failing model requests. Resume
 attempts use an `-a<n>` suffix so their data does not mix with an earlier attempt. Before dispatch,
 the collector clears any existing capture for the exact rollout-attempt id.
@@ -356,6 +377,8 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 |---|---|---|---|
 | `observability_enabled` | `bool` | `false` | Enables model-call capture for the run. |
 | `model_call_capture_dir` | `str` | — | Absolute shared capture directory used by model servers and rollout collection. Required when `observability_enabled` is true. |
+| `token_ids_in_all_trajectory_fields` | `bool` | `false` | Also keeps each call's token IDs, log-probs, and routed experts in model-call capture, trajectory, and agent-observation copies. See [Keep token metadata once in a rollout](#keep-token-metadata-once-in-a-rollout). |
+| `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
 
 You can put the same settings in a YAML config instead:
 
@@ -368,6 +391,33 @@ policy_model:
     vllm_model:
       entrypoint: app.py
 ```
+
+### Record only some calls
+
+A long run that records every call can fill its capture directory. Three more top-level fields choose
+which calls the capture store records. Their defaults record every call.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `model_call_capture_servers` | `list[str]` | `null` | Names of the model servers that record, for example the judge and not the policy. `null` records every model server. An unlisted server still serves rollout-prefixed calls and keeps training token capture. |
+| `model_call_capture_sample_every` | `int` | `1` | Select about one rollout in every N by hashing its rollout ID. Gym retries share the same decision because the hash excludes the Gym attempt suffix (such as `-a1`). Each NeMo RL generation has its own rollout ID and is sampled independently. |
+| `model_call_capture_min_free_gib` | `float` | `0` | Stop recording new calls while the capture directory's filesystem has less free space than this, and resume when space returns. Each model server process checks at most every 30 seconds and logs a warning when it pauses or resumes. `0` turns the check off. |
+
+```yaml
+observability_enabled: true
+model_call_capture_dir: /absolute/path/to/model-calls
+model_call_capture_servers: [judge_model]
+model_call_capture_sample_every: 8
+model_call_capture_min_free_gib: 50
+```
+
+Use these settings for training runs that need a subset of calls, such as judge calls. Server selection and
+sampling omit calls without marking a rollout incomplete. When the free-space floor skips a selected call,
+Gym attempts to mark that rollout's capture incomplete.
+
+Keep full capture for evaluation runs. Rollout-record attachment, rollout health checks, and the agent-timeout
+retry decision on resume rely on the recorded calls. If a skipped call failed on the model server, resume can
+keep the timed-out result instead of retrying the rollout.
 
 ### Trajectory schema selection
 
@@ -393,6 +443,49 @@ locking.
 Rollout ids contain task, rollout, and retry-attempt indices, but not an evaluation-run id. Use a
 separate capture directory for concurrent collection jobs whose indices can overlap.
 
+### Store long sessions
+
+An agent re-sends its whole conversation on every call, so a capture in the `full` format grows with the square of
+the session. A Codex session that re-sends its screenshots can write tens of gigabytes per hour. For long agentic
+runs, set the delta format:
+
+```yaml
+observability_enabled: true
+model_call_capture_dir: /absolute/path/to/model-calls
+model_call_capture_format: delta
+```
+
+With `delta`, each line keeps a `capture_format` key that names an earlier line of the same file
+(`base_model_call_id`) and how many of its history items come first (`shared_prefix`); request fields equal to
+that line's are listed in `inherited_keys`; large `data:` URLs live in `blobs/<rollout_id>/<sha256>` and the line
+lists their JSON paths. Every Gym reader that reads through `CaptureStore`, including `CaptureStore.read()`,
+rebuilds full exchanges from both formats; the misalignment monitor reads lines as written and refuses `delta`. A
+tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
+`CaptureStore`; `CaptureStore.copy_full()` writes a self-contained `full` copy. Check the format on your own
+captures with `scripts/replay_capture_delta.py convert`. The design and measurements are in
+[Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
+
+## Keep token metadata once in a rollout
+
+With `return_token_id_information` on, the items in `response.output` carry `prompt_token_ids`,
+`generation_token_ids`, and `generation_log_probs`, and `routed_experts` for MoE backends. The same
+items can also be copied into `ng_model_call_capture`, `ng_trajectory` (conversations, turns, and
+captured requests and responses of later calls), and `ng_agent_observations`.
+
+By default, stored rollouts keep matching token metadata only on `response.output`. Set
+`token_ids_in_all_trajectory_fields: true` for compatibility with consumers that read it from the
+other fields. A copy is stripped only when `response.output` holds an item with the same `id` that
+carries the three required token fields and the same values for every token-metadata field the copy
+has. If any value differs, the copy keeps its entire group; matching item IDs alone are not enough.
+A copy loses its whole group, including a null `routed_experts` placeholder, or none of it. Item ids
+stay, so a copy still joins to its canonical item.
+A raw response string that could not be parsed keeps whatever it contains.
+
+<Warning>
+Consumers that previously read token metadata from model-call capture, trajectory, or agent
+observation fields should read it from `response.output` or enable
+`token_ids_in_all_trajectory_fields`.
+</Warning>
 ## If you build a custom agent
 
 Capture requires a caller-supplied rollout correlation id. Gym's built-in compatible agents handle

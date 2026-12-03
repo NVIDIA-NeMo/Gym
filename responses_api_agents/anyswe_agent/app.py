@@ -16,6 +16,7 @@ import base64
 import dataclasses
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -35,6 +36,7 @@ from nemo_gym import PARENT_DIR
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, Body, SimpleResponsesAPIAgent
 from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict
+from nemo_gym.config.harness_version import agent_bundle_pin, agent_launch_settings
 from nemo_gym.core import (
     AGENT_LIMIT,
     AGENT_TIMEOUT,
@@ -479,7 +481,8 @@ class GymAgentHarnessProcessor(BaseModel):
         return hashlib.sha256(b"".join(path.read_bytes() for path in sources if path.exists())).hexdigest()
 
     def setup(self) -> Path:
-        deps_dir = Path(__file__).parent / f"anyswe_{self._agent_key}_deps"
+        suffix, install_env = agent_bundle_pin(self._agent_key, self.config.agent_kwargs)
+        deps_dir = Path(__file__).parent / f"anyswe_{self._agent_key}{suffix}_deps"
         sentinel = deps_dir / ".installed"
         script = Path(__file__).parent / "setup_scripts" / f"{self._agent_key}_deps.sh"
         recipe = self._recipe()
@@ -503,7 +506,10 @@ class GymAgentHarnessProcessor(BaseModel):
             if not script.exists():
                 raise ValueError(f"missing agent runtime setup script: {script}")
             deps_dir.mkdir(parents=True, exist_ok=True)
-            proc = Popen(f"DEPS_DIR={deps_dir} NEMO_GYM_ROOT={PARENT_DIR} bash {script}", shell=True)
+            proc = Popen(
+                ["bash", str(script)],
+                env={**os.environ, "DEPS_DIR": str(deps_dir), "NEMO_GYM_ROOT": str(PARENT_DIR), **install_env},
+            )
             if proc.wait() != 0:
                 raise RuntimeError(f"agent runtime setup failed: {script}")
             sentinel.write_text(recipe)
@@ -659,20 +665,28 @@ class AnySweAgent(SimpleResponsesAPIAgent):
         )
 
     @staticmethod
-    def _sandbox_agent_env(params: AnySweInstanceConfig) -> Dict[str, str]:
+    def _sandbox_agent_env(params: AnySweInstanceConfig, *, runtime_dir: str = "/agent_deps_mount") -> Dict[str, str]:
         sampling = {
             key: getattr(params.body, key)
             for key in ("temperature", "top_p", "max_output_tokens")
             if getattr(params.body, key, None) is not None
         }
         model_name = _model_name(params)
+        kwargs, launch_env = agent_launch_settings(
+            params.agent_server_module,
+            params.agent_kwargs,
+            runtime_dir=runtime_dir,
+            runtime_source=params.agent_runtime_source,
+        )
         return {
+            **launch_env,
+            "NGSWE_AGENT_DEPS_DIR": runtime_dir,
             "NGSWE_MODEL_NAME": model_name,
             "NGSWE_MODEL_URL": params.model_server_url,
             "NGSWE_AGENT_MODULE": params.agent_server_module,
             "NGSWE_AGENT_CLASS": params.agent_server_class,
             "NGSWE_AGENT_CONFIG_CLASS": params.agent_config_class,
-            "NGSWE_AGENT_KWARGS_B64": base64.b64encode(json.dumps(params.agent_kwargs).encode()).decode(),
+            "NGSWE_AGENT_KWARGS_B64": base64.b64encode(json.dumps(kwargs).encode()).decode(),
             "NGSWE_SAMPLING_B64": base64.b64encode(json.dumps(sampling).encode()).decode(),
         }
 
@@ -881,8 +895,7 @@ class AnySweAgent(SimpleResponsesAPIAgent):
                 if sanitized.return_code != 0:
                     raise RuntimeError(f"repo git sanitize failed: {(sanitized.stderr or '')[:300]}")
             runtime_dir = "/sandbox/agent_deps_runtime" if external_runtime else "/agent_deps_mount"
-            agent_env = self._sandbox_agent_env(params)
-            agent_env["NGSWE_AGENT_DEPS_DIR"] = runtime_dir
+            agent_env = self._sandbox_agent_env(params, runtime_dir=runtime_dir)
             # -I ignores the task image's PYTHONPATH and user site, which can otherwise shadow the runtime's own
             # packages (for example a numpy or pandas checkout on PYTHONPATH breaks the runner's imports).
             command = f"HOME=/sandbox/home TMPDIR=/sandbox/tmp {runtime_dir}/bin/python -I /trajectories_mount/agent_runner.py"

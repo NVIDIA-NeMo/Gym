@@ -21,9 +21,10 @@ row, the server runs one episode:
 2. **Activate.** Open an agent session on the configured Agent Server, hand it access to the sandbox and send it
    the instruction. The harness works in the sandbox until it finishes or runs out of time.
 3. **Close.** Close the agent session and keep what the agent observed. The agent leaves the sandbox to the server.
-4. **Verify.** Write the agent's transcript to `/logs/agent/trajectory.json`, upload the verifier to `/tests` and
-   run it in the same sandbox, or in a fresh one when the task or the server asks for separate verification. A
-   separate verifier image that ships `/tests/test.sh` gets no upload, unless a Python verifier grades the task.
+4. **Verify.** Write the agent's transcript to `/logs/agent/trajectory.json` (the oracle's too, though Harbor's
+   oracle writes none), upload the verifier to `/tests` and run it in the same sandbox, or in a fresh one when the
+   task or the server asks for separate verification. A separate verifier image that ships `/tests/test.sh` gets no
+   upload, unless a Python verifier grades the task.
    Read the reward from `/logs/verifier/reward.json`, or from `reward.txt` when there is no `reward.json`.
 5. **Clean up.** Stop every sandbox of the episode, whatever happened before.
 
@@ -71,12 +72,11 @@ task that does not load, build or prepare stops the command unless you pass `--s
 ### Harnesses
 
 The harness must accept a sandbox when its agent session is seeded and leave the sandbox to the server when the
-session closes. A harness that refuses a sandbox, such as `simple_agent`, fails every episode when its agent session
-is seeded (`_ng_failure_stage: agent`).
+session closes. Harbor selects a sandbox-reachable Model Server address for harnesses that call the model from the task sandbox.
 
 | Harness | How it works |
 | --- | --- |
-| `hermes_agent`, `pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `miniswe_sandboxed_agent` | Runs inside the sandbox and calls the model from there, so the sandbox needs network access to the Model Server. |
+| `simple_agent`, `hermes_agent`, `pi_agent`, `codex_agent`, `opencode_agent`, `openclaw_agent`, `miniswe_sandboxed_agent` | Runs inside the sandbox and calls the model from there, so the sandbox needs network access to the Model Server. |
 | `terminus_2_sandboxed_agent` | Runs on the host and sends its commands into the sandbox. |
 | `harbor_oracle_agent` | Runs the task's reference solution instead of a model. `gym dataset validate` uses it. |
 
