@@ -22,7 +22,6 @@ from resources_servers.cuagym.episode_code import (
     app_url,
     parse_reward,
     placeholder_values,
-    run_code,
     substitute,
 )
 from resources_servers.cuagym.hub_apps import APP_DIRS, PLACEHOLDER_MAP
@@ -77,25 +76,25 @@ def test_substitute_rejects_unresolved_placeholders() -> None:
         substitute(code, sid="sid-123", hub_base_url=HUB, base_port=8000)
 
 
-def test_run_code_executes_source_from_stdin(tmp_path: Path) -> None:
-    result = run_code("import sys\nprint('REWARD: 0.5')\n", timeout_seconds=30)
+def test_run_code_delivers_source_to_sandbox(tmp_path: Path, run_program) -> None:
+    result = run_program("import sys\nprint('REWARD: 0.5')\n", timeout_seconds=30)
     assert result.returncode == 0
     assert parse_reward(result.stdout) == 0.5
-    # No files are involved in sid handoff or execution.
+    # No task files are written to the caller's working directory.
     assert list(tmp_path.iterdir()) == []
 
 
-def test_run_code_does_not_leak_server_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_code_does_not_leak_server_environment(monkeypatch: pytest.MonkeyPatch, run_program) -> None:
     monkeypatch.setenv("NEMO_GYM_CONFIG_DICT", '{"policy_api_key": "super-secret"}')
     monkeypatch.setenv("SOME_CLUSTER_TOKEN", "also-secret")
     probe = "import os\nprint('LEAK' if 'NEMO_GYM_CONFIG_DICT' in os.environ or 'SOME_CLUSTER_TOKEN' in os.environ else 'CLEAN')\n"
-    result = run_code(probe, timeout_seconds=30)
+    result = run_program(probe, timeout_seconds=30)
     assert "CLEAN" in result.stdout, result.stdout
 
 
-def test_run_code_runs_in_scratch_directory() -> None:
+def test_run_code_runs_in_scratch_directory(run_program) -> None:
     probe = "import os, pathlib\nopen('side_effect.txt', 'w').write('x')\nprint(os.getcwd())\n"
-    result = run_code(probe, timeout_seconds=30)
+    result = run_program(probe, timeout_seconds=30)
     assert result.returncode == 0
     cwd = result.stdout.strip().splitlines()[-1]
     # The scratch dir is removed with the run, so relative writes cannot
@@ -103,9 +102,9 @@ def test_run_code_runs_in_scratch_directory() -> None:
     assert not Path(cwd).exists()
 
 
-def test_run_code_passes_extra_env() -> None:
+def test_run_code_passes_extra_env(run_program) -> None:
     probe = "import os\nprint(os.environ.get('CUA_GYM_AGENT_ANSWER', ''))\n"
-    result = run_code(probe, timeout_seconds=30, extra_env={"CUA_GYM_AGENT_ANSWER": "hello"})
+    result = run_program(probe, timeout_seconds=30, extra_env={"CUA_GYM_AGENT_ANSWER": "hello"})
     assert "hello" in result.stdout
 
 
@@ -253,6 +252,7 @@ def test_evaluate_applies_terminate_reward_after_timeout(
 
     assert result["reward"] == 0.1
     assert "timed out" in result["evaluator_details"]["message"]
+    assert "timed out" in result["evaluator_details"]["verifier_error"]
     assert "terminate reward bonus applied" in result["evaluator_details"]["message"]
 
 
@@ -403,6 +403,8 @@ def test_spread_gen_places_browser_actors_round_robin(monkeypatch: pytest.Monkey
     options = MagicMock(return_value=actor_builder)
     monkeypatch.setattr(cuagym_app.CuaGymBrowserWorker, "options", options)
 
+    monkeypatch.setattr(type(server), "_episode_program_sandbox", lambda self: {"provider": {}, "spec": None})
+
     assert [server._create_worker() for _ in range(3)] == ["worker-1", "worker-2", "worker-3"]
     strategies = [call.kwargs["scheduling_strategy"] for call in options.call_args_list]
     assert [strategy.node_id for strategy in strategies] == [node_1, node_2, node_1]
@@ -452,8 +454,8 @@ def test_timeout_config_must_fit_inside_browser_budgets() -> None:
         CuaGymResourcesServerConfig.model_validate({**base, "terminate_properly_reward": 1.1})
 
 
-def test_run_code_reports_failures() -> None:
-    result = run_code("raise RuntimeError('boom')\n", timeout_seconds=30)
+def test_run_code_reports_failures(run_program) -> None:
+    result = run_program("raise RuntimeError('boom')\n", timeout_seconds=30)
     assert result.returncode != 0
     assert "boom" in result.stderr
 

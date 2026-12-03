@@ -23,6 +23,7 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseInputItem,
 )
+from nemo_gym.sandbox import SandboxConfig
 from resources_servers.cuagym.egress import normalize_host
 from resources_servers.cuagym.task_data import CuaGymTaskInfo
 
@@ -73,6 +74,10 @@ class CuaGymResourcesServerConfig(WebArenaResourcesServerConfig):
     at episode time, so rotating an ephemeral hub IP is a one-line config change
     and never requires reconverting data.
     """
+
+    sandbox_provider: str | dict[str, Any] | None = None
+    episode_sandbox_image: str | None = None
+    episode_sandbox: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=300))
 
     hub_base_url: str = "http://localhost"
     hub_base_port: int = Field(default=8000, ge=1)

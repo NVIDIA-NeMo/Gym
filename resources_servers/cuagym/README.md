@@ -5,6 +5,32 @@ mock web applications, speaking the `/seed_session`, `/step`, `/verify`,
 `/finalize`, and `/close` session protocol driven by
 `responses_api_agents/webarena_agent`.
 
+## Dataset program sandbox
+
+Setup and reward programs run in a fresh Sandbox API sandbox for each invocation.
+There is no host-process fallback. Set `sandbox_provider` to an existing provider
+block that enforces the `hosts_only` network rule and has no host-home or host-process
+mounts. The server derives the allowed hosts from `hub_base_url` and the endpoint
+overrides, including reward services. It does not allow model-server connectivity
+or forward its merged configuration, environment or provider credentials to the program.
+
+1. Build and publish `resources_servers/cuagym/program.Dockerfile` to a registry your
+   sandbox provider can pull. The image supplies Python and the dataset's `requests`
+   dependency before execution; the sandbox downloads no packages.
+2. Set `CUA_GYM_PROGRAM_IMAGE` to that image's immutable digest.
+3. Configure the provider block named `sandbox`, or override `sandbox_provider` to
+   your existing block. Use a remote provider with enforced egress isolation, not a
+   host-process adapter. Providers that cannot enforce this network rule fail closed.
+4. Set `CUA_GYM_HUB_URL` and all endpoint overrides to addresses reachable from the
+   sandbox. `localhost` names the sandbox itself and is not a hub address.
+
+Only the substituted program and the explicit answer, termination status and final
+URLs enter the sandbox. Each invocation has a 300-second reclamation limit and is
+stopped on success, program failure, timeout or provider error. A reward execution
+failure is an inconclusive verifier result, which the agent marks ungraded instead
+of treating it as an incorrect answer. Browser host isolation is a separate requirement;
+this program boundary does not isolate the browser process.
+
 ## Why CUA-Gym-Hub for RL training
 
 A standalone WebArena deployment is one shared mutable state: concurrent tasks
@@ -25,7 +51,7 @@ deployment; see
 [`responses_api_agents/webarena_agent/README.md`](../../responses_api_agents/webarena_agent/README.md#evaluating-trained-checkpoints-on-webarena)
 for the reference evaluation protocol.
 
-## Self-contained rows, no files
+## Self-contained task rows
 
 Task rows inline everything the episode needs as code strings (produced by
 the dataset converter in the CUA-Gym repo, `scripts/convert_to_nemo_gym.py`):
@@ -43,7 +69,7 @@ The programs contain two kinds of placeholders, both filled by the server at
 episode time with plain `str.replace`:
 
 - `__CUA_GYM_SID__` — the per-episode session id (the server mints a fresh
-  uuid4 per episode; there is no sid handoff file and nothing under `/tmp`);
+  uuid4 per episode; there is no host sid handoff file);
 - `__CUA_GYM_<APP>_URL__` — hub endpoints, resolved from `hub_base_url` +
   the app's port (position in the hub's C-locale sorted `websites/*_mock`
   list at `CUA-Gym-Hub` commit `b8207bf`; start the hub with

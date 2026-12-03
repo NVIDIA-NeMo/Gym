@@ -366,7 +366,8 @@ async def _open_episode(
 class CuaGymBrowserWorker:
     """One persistent Chromium/Xvfb process with at most one active episode."""
 
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], program_sandbox: dict[str, Any] | None = None):
+        self._program_sandbox = program_sandbox or {}
         self.config = CuaGymResourcesServerConfig.model_validate(config)
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
@@ -487,7 +488,9 @@ class CuaGymBrowserWorker:
                 hub_base_url=self.config.hub_base_url,
                 base_port=self.config.hub_base_port,
             )
-            result = run_code(setup_code, timeout_seconds=self.config.setup_timeout_seconds)
+            result = run_code(
+                setup_code, timeout_seconds=self.config.setup_timeout_seconds, **getattr(self, "_program_sandbox", {})
+            )
             if result.returncode != 0:
                 raise RuntimeError(
                     f"initial_setup failed for task {info.bundle_id} "
@@ -679,7 +682,10 @@ class CuaGymBrowserWorker:
                 reward_code,
                 timeout_seconds=self.config.reward_timeout_seconds,
                 extra_env=reward_env(status=status, answer=answer, final_urls=final_urls),
+                **getattr(self, "_program_sandbox", {}),
             )
+            if result.returncode != 0:
+                raise RuntimeError(f"reward program exited {result.returncode}: {tail(result.stderr)}")
             parsed = parse_reward(result.stdout)
             details.update(
                 returncode=result.returncode,
@@ -693,9 +699,11 @@ class CuaGymBrowserWorker:
                 details["message"] = f"reward code: score={parsed}"
         except subprocess.TimeoutExpired:
             details["message"] = f"reward code timed out after {self.config.reward_timeout_seconds}s"
+            details["verifier_error"] = details["message"]
         except Exception as exc:
             logger.exception("CUA-Gym reward execution failed")
             details["message"] = f"reward execution error: {type(exc).__name__}: {exc}"
+            details["verifier_error"] = details["message"]
         adjusted_reward = _apply_terminate_properly_reward(
             reward,
             status=status,

@@ -22,6 +22,10 @@ cuagym_resources_server:
       # Hub deployment. The base URL is substituted into the rows' inlined
       # setup/reward programs at episode time — rotating the (ephemeral) hub
       # IP is a one-line change here, never a dataset reconversion.
+      sandbox_provider: sandbox
+      episode_sandbox_image: ${oc.env:CUA_GYM_PROGRAM_IMAGE,null}
+      episode_sandbox:
+        ttl_s: 300
       hub_base_url: ${oc.env:CUA_GYM_HUB_URL,http://localhost}
       hub_base_port: ${oc.env:CUA_GYM_HUB_BASE_PORT,8000}
       # Setup runs inside the seed call, which the agent-facing server bounds
