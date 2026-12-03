@@ -18,8 +18,10 @@ supervisor. Shell commands run in the sandbox; task tools are the resources serv
 """
 
 import asyncio
+import json
 import time
 from asyncio import Semaphore
+from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Mapping, Optional
 from uuid import uuid4
 
@@ -75,6 +77,7 @@ from nemo_gym.trajectory import (
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.stirrup_agent.sandbox import StirrupSessionState
 from responses_api_agents.stirrup_agent.stirrup_utils import messages_from_input
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 def _usage(usages: list[dict[str, Any]]) -> Optional[NeMoGymResponseUsage]:
@@ -179,6 +182,30 @@ _REMOVED_OPTION_MESSAGE = (
     "Stirrup config includes removed options that are no longer supported: `{name}`\n"
     "See migration guide for details: benchmarks/gdpval/README.md"
 )
+
+
+class StirrupWebToolsConfig(WebToolsSettings):
+    """``web_tools``: the request's web search and page fetch tools, answered by the runner over an Exa-shaped API."""
+
+    exclusions_fpath: Optional[str] = Field(
+        default=None,
+        description="An exclusion file in the format of benchmarks/hle/search_exclusions.json. Its domain rules add to "
+        "exclude_domains and its url_substring rules to blocked_url_substrings.",
+    )
+
+    def runner_settings(self) -> Dict[str, Any]:
+        """The runner's settings, with the exclusion file's rules added."""
+        domains, substrings = list(self.exclude_domains), list(self.blocked_url_substrings)
+        if self.exclusions_fpath:
+            notices = json.loads(Path(self.exclusions_fpath).read_text())["notices"]
+            rules = [rule for notice in notices for rule in notice["properties"]]
+            unknown = {rule["type"] for rule in rules} - {"domain", "url_substring"}
+            if unknown:
+                raise ValueError(f"Unsupported web exclusion types in {self.exclusions_fpath}: {sorted(unknown)}")
+            domains += [rule["value"].lower().rstrip(".") for rule in rules if rule["type"] == "domain"]
+            substrings += [rule["value"].lower() for rule in rules if rule["type"] == "url_substring"]
+        update = {"exclude_domains": domains, "blocked_url_substrings": substrings}
+        return self.model_copy(update=update).model_dump(exclude={"exclusions_fpath"})
 
 
 class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
@@ -296,6 +323,12 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
     )
+    web_tools: Optional[StirrupWebToolsConfig] = Field(
+        default=None,
+        description="Answer the request's web search and page fetch tools in the runner through an API with Exa's "
+        "/search and /contents routes, instead of the resources server's routes. The API takes no key from the runner, "
+        "so no search key reaches the sandbox. None keeps the resources server's routes.",
+    )
     code_exec: bool = Field(
         default=True,
         description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
@@ -332,10 +365,14 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
     # The runner runs inside the sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
     sem: Semaphore = None
+    # The runner's web_tools settings, read once at startup.
+    web_tools_settings: Optional[Dict[str, Any]] = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
+        if self.config.web_tools is not None:
+            self.web_tools_settings = self.config.web_tools.runner_settings()
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> StirrupSessionState:
         owns_sandbox = body.sandbox_access is None
@@ -448,9 +485,12 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
     async def _run_sandbox_episode(
         self, body: NeMoGymResponseCreateParamsNonStreaming, state: StirrupSessionState
     ) -> NeMoGymResponse:
-        if body.tools and state.tool_access is None:
-            raise HTTPException(422, "The request has tools, but the session grants no tool access to call them")
         params = body.model_dump(mode="json")
+        # The web tools the runner answers need no tool access, unless their API is a resources server route.
+        web = self.config.web_tools
+        answered_here = {web.search_tool, web.fetch_tool} if web and not web.base_url.startswith("/") else set()
+        if {tool.get("name") for tool in params["tools"] or []} - answered_here and state.tool_access is None:
+            raise HTTPException(422, "The request has tools, but the session grants no tool access to call them")
         # Checked here, before the runner starts, so a request that can never run is a terminal 422 and not a
         # retryable 500 that re-seeds a sandbox and installs the runtime again.
         try:
@@ -474,6 +514,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "instructions": params["instructions"],
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
+            "web_tools": self.web_tools_settings,
             "code_exec": self.config.code_exec,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
             "workdir": state.session.workdir,

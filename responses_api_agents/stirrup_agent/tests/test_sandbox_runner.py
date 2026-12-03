@@ -30,7 +30,15 @@ from responses_api_agents.stirrup_agent.sandbox_runner import (
     remote_tool,
     run,
 )
-from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
+from responses_api_agents.stirrup_agent.tests.fakes import (
+    _TOOLS,
+    _call,
+    _exa_app,
+    _ModelServer,
+    _Resources,
+    _resources_app,
+)
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 @pytest.fixture(autouse=True)
@@ -349,6 +357,41 @@ def _run_main(tmp_path: Path, payload: dict) -> dict:
     input_path.write_text(json.dumps(payload))
     main(str(input_path), str(output_path))
     return json.loads(output_path.read_text())
+
+
+def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_path, calls, resources):
+    seen = []
+    exa = _Resources(_exa_app(seen))
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("fetch_web_page", json.dumps({"url": "https://stats.test/gdp"})),
+            _call("web_search", json.dumps({"q": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == (
+        "<results>\n<result>\n<title>GDP</title>\n<url>https://stats.test/gdp</url>\n<content>GDP grew.</content>"
+        "\n</result>\n</results>"
+    )
+    assert results[1] == "<web_fetch><url>https://stats.test/gdp</url><body>GDP grew.</body></web_fetch>"
+    # A call the tool's arguments reject reaches the model as the resources server's 422 would.
+    assert results[2] == (
+        "Tool arguments are not valid: query: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"q": "gdp"}\''
+    )
+    # Only the finish call reaches the resources server, and the API gets neither its cookies nor a key.
+    assert [name for name, *_ in calls] == ["finish"]
+    assert seen == [("/search", None, None), ("/contents", None, None)]
 
 
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):
