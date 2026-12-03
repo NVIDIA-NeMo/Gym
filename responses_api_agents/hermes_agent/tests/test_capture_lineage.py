@@ -5,12 +5,19 @@
 
 import itertools
 import json
+import os
+import subprocess
+from unittest.mock import MagicMock
 
 import pytest
 
+from nemo_gym.client import ServerClient
 from nemo_gym.models.token_capture import RolloutLineage
 from nemo_gym.models.token_capture.records import response_to_output_items, strip_token_fields
-from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _ModelServer, _payload, _run
+from responses_api_agents.hermes_agent.app import HermesAgent
+from responses_api_agents.hermes_agent.runtime import host_python
+from responses_api_agents.hermes_agent.tests.test_app import _config
+from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _completion, _ModelServer, _payload, _run
 
 
 _IDS = itertools.count()
@@ -120,3 +127,32 @@ def test_every_hermes_call_after_the_first_resolves_to_the_call_before_it(tmp_pa
     assert decisions == [("root", None, "")] + [
         ("resolved", f"call-{index}", "") for index in range(len(replies) - 1)
     ], json.dumps([message for message in model.requests[-1]["messages"] if message["role"] != "system"], indent=1)
+
+
+@pytest.mark.parametrize("gym_config", [True, False])
+def test_session_title_makes_no_model_call(tmp_path, gym_config) -> None:
+    """Hermes's title call goes to the policy's model route with ``reasoning_effort: none``; Gym's config turns it off."""
+    probe = """
+import json, sys
+from agent.title_generator import generate_title
+runtime = {"model": "policy_model", "provider": "custom", "base_url": sys.argv[1], "api_key": "gym"}
+print(json.dumps(generate_title("Fix the failing parser test", main_runtime=runtime, timeout=30)))
+"""
+    config = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))._build_config()
+    (tmp_path / "config.yaml").write_text(config if gym_config else "model: policy_model\n")
+    with _ModelServer([_completion({"content": '{"title": "Fix parser test"}'})]) as model:
+        completed = subprocess.run(
+            [str(host_python()), "-c", probe, model.base_url],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "HERMES_HOME": str(tmp_path)},
+            timeout=120,
+        )
+
+    assert completed.returncode == 0, completed.stderr
+    if gym_config:
+        assert json.loads(completed.stdout.splitlines()[-1]) is None
+        assert model.requests == []
+    else:
+        assert json.loads(completed.stdout.splitlines()[-1]) == "Fix parser test"
+        assert [request.get("reasoning_effort") for request in model.requests] == ["none"]
