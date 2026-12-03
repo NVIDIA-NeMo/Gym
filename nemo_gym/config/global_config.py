@@ -267,6 +267,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "droid_agent",
         "goose_agent",
         "harbor_oracle_agent",
+        "harness_exa_search",
         "hermes_agent",
         "langgraph_agent",
         "legal_agent_bench_native",
