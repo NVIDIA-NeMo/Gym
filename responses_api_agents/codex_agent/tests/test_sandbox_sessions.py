@@ -245,6 +245,43 @@ def close_body(session_id):
     return {"agent_session_id": session_id, "episode_id": seed().episode_id.model_dump()}
 
 
+def test_gzip_rejects_local_execution_before_calling_resources(setup):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = True
+    agent.config.resources_server = {"type": "resources_servers", "name": "resources"}
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/responses", json={"input": "task"})
+        assert response.status_code == 422
+        assert (
+            response.json()["detail"]
+            == "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+
+        run = client.post("/run", json={"responses_create_params": {"input": "task"}})
+        assert run.status_code == 422
+        assert (
+            run.json()["detail"]
+            == "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
+        )
+    agent.server_client.post.assert_not_called()
+    sandbox.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("gzip_enabled", [False, True])
+def test_gzip_helper_is_uploaded_only_when_enabled(setup, gzip_enabled):
+    agent, sandbox = setup
+    agent.config.gzip_requests_enabled = gzip_enabled
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix the code"})
+        assert result.status_code == 200, result.text
+        directory = sandbox.directory
+        assert (f"{directory}/request_gzip.mjs" in sandbox.files) is gzip_enabled
+        payload = json.loads(sandbox.files[f"{directory}/input.json"])
+        assert payload["gzip_requests_enabled"] is gzip_enabled
+
+
 def test_http_agent_session_flow_runs_codex_in_borrowed_sandbox(setup):
     agent, sandbox = setup
     with patch.object(agent, "_run_codex", AsyncMock(side_effect=AssertionError("host Codex must not run"))):
@@ -438,6 +475,31 @@ def test_codex_cli_default_features_and_session_state_reach_the_sandbox_launch(s
     assert config["model_providers"]["gym"]["base_url"] == "http://model.example:9000/ng-rollout/codex-smoke-a2/v1"
     assert "--ephemeral" not in payload["command"]
     assert payload["command"][-2:] == ["--", "-"]
+
+
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({}, {}),
+        (
+            # The fixture's Codex 0.144.4 rejects the [agents] key, so the switch needs another version.
+            {"model_catalog_json": "/opt/models/catalog.json", "agents_enabled": False, "codex_version": "0.163.0"},
+            {"model_catalog_json": "/opt/models/catalog.json", "agents": {"enabled": False}},
+        ),
+    ],
+    ids=["defaults", "set"],
+)
+def test_model_catalog_and_agents_table_reach_sandbox_config_only_when_set(setup, settings, expected) -> None:
+    # extra_config is refused in sandbox sessions, so these keys have fields of their own.
+    agent, sandbox = setup
+    agent.config = CodexAgentConfig(**(agent.config.model_dump() | settings))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
+        assert result.status_code == 200, result.text
+        config = tomllib.loads(sandbox.files[f"{sandbox.directory}/home/.codex/config.toml"])
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+    assert {key: config[key] for key in ("model_catalog_json", "agents") if key in config} == expected
 
 
 def test_direct_run_without_resources_rejected_before_execution(setup):
@@ -974,6 +1036,9 @@ CODEX_0154_ENDPOINT_FAILURES = {
 # Printed while the endpoint refuses connections; Codex keeps waiting rather than failing the turn.
 CODEX_0154_WAITING_FOR_NETWORK = "Reconnecting... waiting for network (Connection failed: error sending request)"
 CODEX_OUTPUT_CAP = "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens"
+# Codex 0.163.0's final error for the output cap, captured from the CLI. It sends the capped request once, and its
+# message has no stream-disconnect prefix.
+CODEX_0163_OUTPUT_CAP = "Incomplete response returned, reason: max_output_tokens"
 
 
 def codex_error(message: str) -> list[dict]:
@@ -1020,6 +1085,7 @@ def test_codex_0154_endpoint_failures_are_model_endpoint_errors(message) -> None
     "message",
     [
         CODEX_OUTPUT_CAP,  # the output cap is a gradable outcome, not an endpoint failure
+        CODEX_0163_OUTPUT_CAP,
         "",  # 0.154.0's message for a 400
         "unexpected status 400 Bad Request: Unknown error, url: http://127.0.0.1:1/v1/responses",
         "unexpected status 404 Not Found: Unknown error, url: http://127.0.0.1:1/v1/responses",
@@ -1208,14 +1274,15 @@ def test_codex_0154_killed_while_waiting_for_the_network_is_rerun(setup) -> None
     assert not probed
 
 
-def test_codex_0154_output_cap_after_a_recovered_retry_is_gradable(setup) -> None:
+@pytest.mark.parametrize("cap", [CODEX_OUTPUT_CAP, CODEX_0163_OUTPUT_CAP], ids=["0.154.0", "0.163.0"])
+def test_output_cap_after_a_recovered_retry_is_gradable(setup, cap) -> None:
     agent, sandbox = setup
     sandbox.result["return_code"] = 1
     transcript = [
         {"type": "turn.started"},
         retry_notice(CODEX_0154_ENDPOINT_FAILURES["idle"][0]),
         {"type": "item.completed", "item": {"id": "partial", "type": "reasoning", "text": "Inspect first"}},
-        *codex_error(CODEX_OUTPUT_CAP),
+        *codex_error(cap),
     ]
     result, _, probed = run_codex_transcript(agent, sandbox, transcript)
     assert result.status_code == 200, result.text
@@ -1228,9 +1295,13 @@ def test_codex_0154_output_cap_after_a_recovered_retry_is_gradable(setup) -> Non
     assert not probed
 
 
-def test_incomplete_model_response_retains_reasoning_and_reports_usage_gap(setup) -> None:
+@pytest.mark.parametrize(
+    "ending",
+    [[{"type": "turn.failed", "error": {"message": CODEX_OUTPUT_CAP}}], codex_error(CODEX_0163_OUTPUT_CAP)],
+    ids=["0.144.4", "0.163.0"],
+)
+def test_incomplete_model_response_retains_reasoning_and_reports_usage_gap(setup, ending) -> None:
     agent, sandbox = setup
-    message = "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens"
     sandbox.result["return_code"] = 1
     sandbox.events = "\n".join(
         json.dumps([float(index), event])
@@ -1238,7 +1309,7 @@ def test_incomplete_model_response_retains_reasoning_and_reports_usage_gap(setup
             [
                 {"type": "turn.started"},
                 {"type": "item.completed", "item": {"id": "partial", "type": "reasoning", "text": "Inspect first"}},
-                {"type": "turn.failed", "error": {"message": message}},
+                *ending,
             ]
         )
     )
@@ -1260,14 +1331,27 @@ def test_incomplete_model_response_retains_reasoning_and_reports_usage_gap(setup
 
 
 @pytest.mark.parametrize(
-    "condition", ["completed", "failed-turn", "failed-exit", "in-turn", "other-error", "later-error"]
+    "warning,gap_code",
+    [
+        (
+            "Model metadata for `test-model` not found. Defaulting to fallback metadata; "
+            "this can degrade performance and cause issues.",
+            "model_metadata_fallback",
+        ),
+        (
+            "`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` "
+            "disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` "
+            "is enabled.",
+            "config_key_deprecated",
+        ),
+    ],
+    ids=["model-metadata", "multi-agent-deprecation"],
 )
-def test_startup_model_metadata_advisory_requires_successful_turn(setup, condition) -> None:
+@pytest.mark.parametrize(
+    "condition", ["completed", "failed-turn", "failed-exit", "in-turn", "other-error", "later-error", "changed-text"]
+)
+def test_startup_advisory_requires_successful_turn(setup, condition, warning, gap_code) -> None:
     agent, sandbox = setup
-    warning = (
-        "Model metadata for `test-model` not found. Defaulting to fallback metadata; "
-        "this can degrade performance and cause issues."
-    )
     diagnostic = {
         "type": "item.completed",
         "item": {"id": "startup", "type": "error", "message": warning},
@@ -1279,6 +1363,8 @@ def test_startup_model_metadata_advisory_requires_successful_turn(setup, conditi
         sandbox.result["return_code"] = 1
     elif condition == "other-error":
         diagnostic["item"]["message"] = "Failed to initialize model client"
+    elif condition == "changed-text":
+        diagnostic["item"]["message"] += " The key is ignored."
     prefix = [started, diagnostic] if condition == "in-turn" else [diagnostic, started]
     if condition == "later-error":
         prefix.append(
@@ -1288,12 +1374,12 @@ def test_startup_model_metadata_advisory_requires_successful_turn(setup, conditi
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
-        assert response.status_code == (200 if condition in ("completed", "timed-out") else 502), response.text
+        assert response.status_code == (200 if condition == "completed" else 502), response.text
         body = response.json()
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200, closed.text
         observations = closed.json()["agent_observations"]
-        warnings = [gap for gap in observations["gaps"] if gap["code"] == "model_metadata_fallback"]
+        warnings = [gap for gap in observations["gaps"] if gap["code"] == gap_code]
         if condition == "completed":
             assert body["status"] == "completed"
             assert body["error"] is None
@@ -2845,9 +2931,13 @@ async def test_close_confirms_cleanup_before_provider_cancellation(local_session
     processes = []
     try:
         async with asyncio.timeout(5):
-            while not processes_path.exists():
-                await asyncio.sleep(0.01)
-        processes = json.loads(processes_path.read_text())
+            # The child creates the file before it writes the PIDs, so wait for the whole list.
+            while True:
+                try:
+                    processes = json.loads(processes_path.read_text())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    await asyncio.sleep(0.01)
         processes.append(json.loads((Path(state.session.session_dir) / "runtime.json").read_text())["pid"])
         await state.close(3)
         assert state.session.closed and state.session.cleanup["cleanup_confirmed"] is True
@@ -3481,6 +3571,63 @@ def test_sandbox_environment_inheritance_is_opt_in(setup, inherit) -> None:
     }
 
 
+def test_sandbox_access_env_reaches_codex(setup) -> None:
+    agent, sandbox = setup
+    request = seed()
+    # The last name contains a reserved prefix without beginning with it.
+    env = {"TASK_API_TOKEN": "task-value", "HOME": "/task-home", "TASK_OPENAI_BASE_URL": "http://task.example"}
+    request.sandbox_access.env = env
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=request.model_dump(mode="json")).json()["agent_session_id"]
+        result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "Fix multiply"})
+        assert result.status_code == 200, result.text
+        payload = json.loads(sandbox.files[f"{sandbox.directory}/input.json"])
+        assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
+    assert payload["env"] == {
+        **env,
+        "CODEX_HOME": f"{sandbox.directory}/home/.codex",
+        "OPENAI_API_KEY": "gym",  # pragma: allowlist secret
+    }
+
+
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, "OPENAI_BASE_URL"),
+        ({"CODEX_HOME": "/codex-home-value"}, "CODEX_HOME"),
+        ({"OPENAI_API_KEY": "openai-key-value"}, "OPENAI_API_KEY"),  # pragma: allowlist secret
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, "NEMO_GYM_SUPERVISOR"),
+        (
+            {
+                "OPENAI_BASE_URL": "http://model.invalid",
+                "TASK_API_TOKEN": "task-value",
+                "NEMO_GYM_SUPERVISOR": "supervisor-value",
+                "CODEX_OTHER": "codex-other-value",
+            },
+            "CODEX_OTHER, NEMO_GYM_SUPERVISOR, OPENAI_BASE_URL",
+        ),
+    ],
+    ids=["allowed_and_reserved", "codex", "openai", "nemo_gym", "several_sorted"],
+)
+def test_sandbox_access_env_with_reserved_names_is_rejected_before_connecting(setup, env, rejected) -> None:
+    agent, sandbox = setup
+    request = seed()
+    request.sandbox_access.env = env
+    with (
+        patch("responses_api_agents.codex_agent.app.AsyncSandbox") as factory,
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        factory.connect = AsyncMock(return_value=sandbox)
+        refused = client.post("/v1/agent_sessions", json=request.model_dump(mode="json"))
+    assert refused.status_code == 422, refused.text
+    # The refusal names only the reserved variables, in sorted order, and none of the values.
+    assert refused.json()["detail"].endswith(f": {rejected}")
+    assert not any(value in refused.text for value in env.values())
+    factory.connect.assert_not_awaited()
+    sandbox.exec.assert_not_awaited()
+    assert request.agent_session_id not in agent._session_records
+
+
 @pytest.mark.parametrize("status", [400, 401, 429, 503])
 async def test_native_model_error_is_reported_with_classification(setup, status):
     agent, sandbox = setup
@@ -3584,6 +3731,13 @@ def test_session_uses_native_call_identity_arguments_and_results(setup, custom):
     bundle = closed["agent_observations"]
     invocation, tool = bundle["records"]
     assert invocation["conversation"][1]["call_id"] == tool["tool_call_id"] == "provider-call"
+    assert invocation["conversation"][2]["call_id"] == tool["tool_call_id"]
+    assert tool["native_tool_call_id"] == "provider-call"
+    # The agent session reports schema 2.0 transcript attempts owned by this run's instance and clock.
+    assert bundle["schema_version"] == "2.0"
+    assert invocation["agent_instance"] == tool["agent_instance"] and tool["agent_instance"].startswith("codex-agent:")
+    assert tool["timings"][0]["boundary"] == "transcript"
+    assert tool["timings"][0]["clock_domain"].startswith("codex-wall:")
     assert invocation["conversation"][1]["input" if custom else "arguments"] == (
         "*** Begin Patch\n*** End Patch" if custom else '{"cmd":"exit 7"}'
     )
@@ -3756,6 +3910,7 @@ def test_later_rejection_preserves_real_tool_output_and_available_usage(setup, u
         assert invocation["status"] == "failed"
         assert observed_tool["status"] == "completed"
         assert invocation["conversation"][1]["call_id"] == observed_tool["tool_call_id"] == "provider-call"
+        assert observed_tool["native_tool_call_id"] == "provider-call"
         assert invocation["conversation"][2]["output"] == native_output
 
 
@@ -4049,6 +4204,211 @@ def test_native_errors_use_captured_attempt_facts(setup, attempt, message, expec
         client.post("/v1/agent_sessions/close", json=close_body(session_id)).raise_for_status()
 
 
+# Codex's final error for a model request that the model server refused with the error code
+# `context_length_exceeded`, captured from the CLI. Codex 0.144.4 and 0.172.0 report this message when the code
+# arrives in a `response.failed` event, and Codex 0.172.0 also when it arrives with the HTTP status 400.
+CODEX_CONTEXT_OVERFLOW = (
+    "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
+)
+# Codex 0.144.4's final error when that code arrives with the HTTP status 400: the body of the answer.
+CODEX_0144_CONTEXT_OVERFLOW_BODY = (
+    '{"error":{"message":"Input length (32818) exceeds model\'s maximum context length (32768).",'
+    '"type":"invalid_request_error","param":null,"code":"context_length_exceeded"}}'
+)
+# Codex 0.144.4's final error for a refused reasoning effort, captured from the CLI: the engine's body.
+REFUSED_PARAMETER_BODY = (
+    '{"object": "error", "message": "Unexpected reasoning effort high. Supported types are xhigh (default), medium, '
+    'and low.", "type": "BadRequestError", "param": null, "code": 400}'
+)
+# The body with which vllm_model passes on a refusal that names only the output-token parameter: it has no code.
+REFUSED_OUTPUT_BUDGET_BODY = (
+    '{"error":{"message":"max_completion_tokens=40000 cannot be greater than max_model_len (32768).",'
+    '"type":"invalid_request_error","param":null,"code":null}}'
+)
+
+
+def run_turn_that_ends_on_a_refused_request(agent, sandbox, message: str, statuses: list[int]) -> tuple[dict, dict]:
+    """Run one activation in which a tool call succeeds and Codex then reports ``message`` as its final error.
+
+    ``statuses`` are the HTTP statuses that the forwarder recorded for the turn's model requests. The native
+    transcript holds the tool call and the usage of the answered request. When Codex reports its own message for a
+    context overflow, it then records the size of the context window as its last token total, as captured from the
+    session file. Return the response and the invocation that the closed session observed.
+    """
+    sandbox.result["return_code"] = 1
+    tool = {"id": "item_1", "type": "command_execution", "command": "printf retained", "status": "in_progress"}
+    records = [
+        {"type": "turn.started"},
+        {"type": "item.started", "item": tool},
+        {
+            "type": "item.completed",
+            "item": tool | {"status": "completed", "exit_code": 0, "aggregated_output": "retained"},
+        },
+        *codex_error(message),
+    ]
+    sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
+    transcript = native_transcript(
+        [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "task"}]},
+            {
+                "type": "function_call",
+                "call_id": "provider-call",
+                "name": "exec_command",
+                "arguments": '{"cmd":"printf retained"}',
+            },
+            {"type": "function_call_output", "call_id": "provider-call", "output": "retained"},
+        ]
+    )
+    totals = [{"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}]
+    if message == CODEX_CONTEXT_OVERFLOW:
+        totals.append({"input_tokens": 0, "output_tokens": 0, "total_tokens": 258400})
+    token_counts = [
+        json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": total}}})
+        for total in totals
+    ]
+    original_publish = sandbox.publish
+
+    def publish():
+        original_publish()
+        sandbox.files[f"{sandbox.directory}/native_session.jsonl"] = "\n".join([transcript, *token_counts])
+        sandbox.files[f"{sandbox.directory}/model_attempts.jsonl"] = "\n".join(
+            json.dumps({"status": status}) for status in statuses
+        )
+
+    sandbox.publish = publish
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+        assert closed.status_code == 200, closed.text
+    return response.json(), closed.json()["agent_observations"]["records"][0]
+
+
+@pytest.mark.parametrize(
+    "message, statuses",
+    [
+        (CODEX_0144_CONTEXT_OVERFLOW_BODY, [200, 400]),
+        (CODEX_CONTEXT_OVERFLOW, [200, 400]),
+        (CODEX_CONTEXT_OVERFLOW, [200, 200]),
+    ],
+    ids=["0.144.4-status-400", "0.172.0-status-400", "after-the-stream-opened"],
+)
+def test_context_overflow_is_incomplete_with_its_cause(setup, message, statuses):
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    body, invocation = run_turn_that_ends_on_a_refused_request(agent, sandbox, message, statuses)
+    assert (body["status"], body["error"], body["incomplete_details"]) == ("incomplete", None, None)
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
+    # The tool call before the refused request and the usage of the answered request are kept.
+    assert [item["type"] for item in body["output"]] == ["function_call", "function_call_output"]
+    assert body["output"][1]["output"] == "retained"
+    assert {name: body["usage"][name] for name in ("input_tokens", "output_tokens", "total_tokens")} == {
+        "input_tokens": 20,
+        "output_tokens": 8,
+        "total_tokens": 28,
+    }
+    assert (invocation["status"], invocation["error_type"]) == ("incomplete", "context_limit")
+    assert invocation["conversation"][2]["output"] == "retained"
+    # An incomplete response is verified, also under a policy that fails a request refused with the status 400.
+    response = NeMoGymResponse.model_validate(body)
+    status_400_fails = AgentOutcomePolicyConfig(by_status_code={400: "fail"})
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    assert agent_outcome_policy(response, config=status_400_fails) == OutcomeAction.VERIFY
+
+
+@pytest.mark.parametrize(
+    "message", [REFUSED_PARAMETER_BODY, REFUSED_OUTPUT_BUDGET_BODY], ids=["refused-parameter", "refused-output-budget"]
+)
+def test_status_400_without_the_overflow_code_stays_a_failed_model_request(setup, message):
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from nemo_gym.core import NeMoGymResponse
+
+    agent, sandbox = setup
+    body, invocation = run_turn_that_ends_on_a_refused_request(agent, sandbox, message, [200, 400])
+    assert (body["status"], body["error"]) == ("failed", {"code": "server_error", "message": message})
+    assert json.loads(body["metadata"]["ng_agent_outcome"]) == {
+        "failure_kind": "model_request_error",
+        "status_code": 400,
+    }
+    assert [item["type"] for item in body["output"]] == ["function_call", "function_call_output"]
+    assert (invocation["status"], invocation["error_type"]) == ("failed", "provider_error")
+    response = NeMoGymResponse.model_validate(body)
+    status_400_fails = AgentOutcomePolicyConfig(by_status_code={400: "fail"})
+    assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+    assert agent_outcome_policy(response, config=status_400_fails) == OutcomeAction.FAIL
+
+
+# A body that names the overflow code only in its message text. Its `error.code` is another code.
+OVERFLOW_CODE_IN_MESSAGE_BODY = (
+    '{"error":{"message":"context_length_exceeded","type":"invalid_request_error","param":null,"code":"bad_request"}}'
+)
+# Codex's warning before the turn for a model that its catalog does not list.
+MODEL_METADATA_FALLBACK = (
+    "Model metadata for `test-model` not found. Defaulting to fallback metadata; "
+    "this can degrade performance and cause issues."
+)
+
+
+@pytest.mark.parametrize(
+    "message, status, expected",
+    [
+        (f"{CODEX_CONTEXT_OVERFLOW} More text.", 200, {"failure_kind": "unknown"}),
+        (OVERFLOW_CODE_IN_MESSAGE_BODY, 400, {"failure_kind": "model_request_error", "status_code": 400}),
+    ],
+    ids=["longer-message", "code-in-the-message-text"],
+)
+def test_context_limit_needs_the_whole_message_of_codex_or_the_error_code(setup, message, status, expected):
+    agent, _ = setup
+    terminal = {"type": "turn.failed", "error": {"message": message}, "upstream_attempt": {"status": status}}
+    assert agent.classify_outcome(terminal).model_dump(exclude_none=True) == expected
+
+
+def test_context_limit_is_read_before_the_forwarder_record(setup):
+    agent, _ = setup
+    # Without Codex's message, the forwarder's record of a cut-short answer is a transport error.
+    attempt = {"status": 200, "transport_error": "upstream response ended early"}
+    terminal = {"type": "turn.failed", "error": {"message": CODEX_CONTEXT_OVERFLOW}, "upstream_attempt": attempt}
+    assert agent.classify_outcome(terminal).model_dump(exclude_none=True) == {"failure_kind": "model_context_limit"}
+
+
+@pytest.mark.parametrize(
+    "message", [CODEX_0144_CONTEXT_OVERFLOW_BODY, CODEX_CONTEXT_OVERFLOW], ids=["body", "own-message"]
+)
+def test_context_overflow_keeps_the_startup_warning_as_a_gap(setup, message):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 1
+    records = [
+        {"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": MODEL_METADATA_FALLBACK}},
+        {"type": "turn.started"},
+        *codex_error(message),
+    ]
+    sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "incomplete"
+        closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert [gap["detail"] for gap in gaps if gap["code"] == "model_metadata_fallback"] == [MODEL_METADATA_FALLBACK]
+
+
+def test_context_overflow_message_after_another_exit_code_stays_an_execution_error(setup):
+    agent, sandbox = setup
+    sandbox.result["return_code"] = 2
+    records = [{"type": "turn.started"}, *codex_error(CODEX_CONTEXT_OVERFLOW)]
+    sandbox.events = "\n".join(json.dumps([float(i), event]) for i, event in enumerate(records))
+    with TestClient(agent.setup_webserver()) as client:
+        session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
+        response = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json={"input": "task"})
+        assert response.status_code == 502, response.text
+        assert CODEX_CONTEXT_OVERFLOW in response.json()["detail"]
+        client.post("/v1/agent_sessions/close", json=close_body(session_id)).raise_for_status()
+
+
 @pytest.mark.parametrize("case", ["budget", "operator", "unknown_kill", "cleanup_failed"])
 async def test_stopped_response_keeps_its_outcome_through_collection_and_resume(setup, tmp_path, monkeypatch, case):
     """An acknowledged stop marks the response; actual verification and failures still decide its outcome."""
@@ -4211,17 +4571,15 @@ def test_session_stages_images_once_and_attaches_in_order(setup, image_only):
     assert [part["image_url"] for part in images] == [image_part(gray)["image_url"] for gray in grays]
 
 
-@pytest.mark.parametrize("ending", ["completed", "output-limit", "wall-timeout", "model-error"])
+@pytest.mark.parametrize("ending", ["completed", "output-limit", "context-limit", "wall-timeout", "model-error"])
 @pytest.mark.parametrize("retained", [0, 1, 2])
 def test_session_requires_every_native_prompt_image(setup, ending, retained):
     agent, sandbox = setup
-    if ending == "output-limit":
+    if ending in ("output-limit", "context-limit"):
         transcript = [json.loads(line) for line in sandbox.events.splitlines()]
         transcript[-1][1] = {
             "type": "turn.failed",
-            "error": {
-                "message": "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens"
-            },
+            "error": {"message": CODEX_OUTPUT_CAP if ending == "output-limit" else CODEX_CONTEXT_OVERFLOW},
         }
         sandbox.events = "\n".join(json.dumps(event) for event in transcript)
         sandbox.result["return_code"] = 1
@@ -4252,7 +4610,7 @@ def test_session_requires_every_native_prompt_image(setup, ending, retained):
     with TestClient(agent.setup_webserver()) as client:
         session_id = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).json()["agent_session_id"]
         result = client.post("/ng-rollout/codex-smoke-a2/v1/responses", json=body)
-        missing = retained < 2 and ending in {"completed", "output-limit"}
+        missing = retained < 2 and ending in {"completed", "output-limit", "context-limit"}
         if missing:
             assert result.status_code == 502, result.text
             assert f"Codex attached {retained} of 2 prompt images" in result.json()["detail"]
@@ -4266,7 +4624,8 @@ def test_session_requires_every_native_prompt_image(setup, ending, retained):
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200, closed.text
         if missing:
-            assert closed.json()["agent_observations"]["records"][0]["status"] == "failed"
+            invocation = closed.json()["agent_observations"]["records"][0]
+            assert (invocation["status"], invocation["error_type"]) == ("failed", None)
 
 
 @pytest.mark.parametrize(

@@ -35,7 +35,7 @@ import uvicorn
 from devtools import pprint
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from nemo_gym import PARENT_DIR, _resolve_under_cwd_or_install, component_search_roots
+from nemo_gym import PARENT_DIR
 from nemo_gym.client.server_client import ServerClient, ServerStatus
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import (
@@ -60,10 +60,12 @@ from nemo_gym.config.global_config import (
     _find_open_port_using_range,
     get_global_config_dict,
 )
+from nemo_gym.config.global_config import resolve_server_dir as _resolve_server_dir
 from nemo_gym.core.failure_kinds import SERVER_SPINUP_TIMEOUT, SERVER_START_FAILED
 from nemo_gym.server_runtime.ray_support import entrypoint_ray_enabled, initialize_ray, ray_is_installed
 from nemo_gym.server_runtime.registry_server import HeadServer, ServerInstanceDisplayConfig
 from nemo_gym.server_runtime.supervisor.h2_ping_sidecar.launcher import H2PingSidecarManager, start_h2_ping_sidecar
+from nemo_gym.server_runtime.supervisor.harness_version import resolve_harness_version
 from nemo_gym.server_runtime.supervisor.server_venv import (
     _is_complete_venv,
     get_venv_path,
@@ -374,38 +376,6 @@ def _server_group_exists(process: Popen) -> bool:
     except ProcessLookupError:
         return False
     return True
-
-
-def _resolve_server_dir(rel_path: Path) -> Path:
-    """Resolve a relative server dir (e.g. ``resources_servers/<name>``) to an absolute path.
-
-    Searches NEMO_GYM_EXTRA_ROOTS, the current working directory (a user's local server), then the Gym
-    install root (``PARENT_DIR``) where built-in servers live in both editable and wheel installs. A
-    directory counts as a server only if it ships an install marker for one of our two venv setups. This
-    lets ``gym env test`` find and run built-in (and plugin) servers from any cwd, not just a repo checkout.
-
-    A directory at a higher-priority root that holds a server entrypoint (``app.py``) but no install marker is
-    refused rather than skipped, so a local server is never silently replaced by an installed server of the same
-    name. A directory without an entrypoint, such as a local copy of a server's data with its helper scripts, is
-    still skipped.
-    """
-
-    def has_install_marker(d: Path) -> bool:
-        return any((d / name).is_file() for name in ("pyproject.toml", "requirements.txt"))
-
-    resolved = _resolve_under_cwd_or_install(rel_path, validator=has_install_marker)
-    if not rel_path.is_absolute():
-        for root in component_search_roots():
-            candidate = root / rel_path
-            if candidate == resolved:
-                break
-            if (candidate / "app.py").is_file():
-                raise ConfigError(
-                    f"Server directory {candidate} contains server code but no requirements.txt or pyproject.toml, "
-                    f"so Gym would use {resolved} instead. Add a requirements.txt or pyproject.toml listing the "
-                    f"server's dependencies to {candidate}, or move it aside to use {resolved}."
-                )
-    return resolved
 
 
 class _ConfiguredServer(NamedTuple):
@@ -792,6 +762,11 @@ class ServerSupervisor:  # pragma: no cover
         self._startup.mark("init_telemetry")
 
         configured_servers = list(_configured_servers(global_config_dict))
+        harness_sources = {
+            server.top_level_path: resolve_harness_version(server.name, server.config)
+            for server in configured_servers
+            if server.server_type == "responses_api_agents"
+        }
 
         # Start or join Ray only when a configured server may use it. Servers inherit the cluster address through
         # the config dict below, so this has to happen before any of them are spawned.
@@ -837,6 +812,8 @@ class ServerSupervisor:  # pragma: no cover
             command = _server_launch_command(dir_path, global_config_dict, top_level_path, entrypoint_fpath)
 
             extra_env = config_dict_env | {NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME: top_level_path}
+            if hermes_source := harness_sources.get(top_level_path):
+                extra_env["HERMES_SPEC"] = hermes_source
             if top_level_path not in ray_server_names:
                 # A server that uses Ray without declaring it then fails on its first Ray call, rather than
                 # starting a private cluster in each of its processes.
@@ -981,16 +958,22 @@ class ServerSupervisor:  # pragma: no cover
         A head server thread that ended (a failed bind) never will: that is a typed start failure, with EADDRINUSE when
         its port is taken now, so `start` moves it to a fresh port once. A live head server that never answers is a
         `HeadServerUnresponsiveError`, which stops the run instead of holding its allocation.
+
+        An answer on the head server's address counts only once this process's own head server has bound and started:
+        when another Gym run holds the port, its head server answers there while ours fails to bind.
         """
         print("Waiting for head server to spin up")
         timeout_seconds = getattr(self, "_head_server_spinup_timeout_seconds", _DEFAULT_HEAD_SERVER_SPINUP_TIMEOUT_SEC)
         deadline = monotonic() + timeout_seconds if timeout_seconds > 0 else None
         poll_count = 0
         while True:
+            # Checked before trusting an answer: a dead thread means our head server never bound its port.
+            thread_alive = self._head_server_thread.is_alive()
             status = self._server_client.poll_for_status(HEAD_SERVER_KEY_NAME)
-            if status == "success":
+            own_started = self._own_head_server_started()
+            if status == "success" and thread_alive and own_started:
                 return
-            if not self._head_server_thread.is_alive():
+            if not thread_alive:
                 head = getattr(getattr(self, "_head_server_instance", None), "config", None)
                 bind_errno = _port_bind_errno(head.host, head.port) if head is not None else None
                 raise ServerStartFailedError(
@@ -1004,9 +987,20 @@ class ServerSupervisor:  # pragma: no cover
                     errno=bind_errno,
                 )
             if deadline is not None and monotonic() >= deadline:
+                if status == "success" and not own_started:
+                    head = getattr(getattr(self, "_head_server_instance", None), "config", None)
+                    where = f"port {head.port}" if head is not None else "its port"
+                    reason = (
+                        f"the head server did not start within {timeout_seconds:g}s, while another server answered on "
+                        f"its {where} (another Gym run?)"
+                    )
+                else:
+                    reason = (
+                        f"the head server did not answer within {timeout_seconds:g}s although it is running "
+                        f"(last status `{status}`)"
+                    )
                 raise HeadServerUnresponsiveError(
-                    f"server_start_failed: the head server did not answer within {timeout_seconds:g}s although it is "
-                    f"running (last status `{status}`). Stopping instead of waiting on the allocation. Raise the "
+                    f"server_start_failed: {reason}. Stopping instead of waiting on the allocation. Raise the "
                     f"limit with `++{HEAD_SERVER_SPINUP_TIMEOUT_SECONDS_KEY_NAME}=<seconds>`, or set it to 0 to wait "
                     "without a limit.",
                     server_name=HEAD_SERVER_KEY_NAME,
@@ -1014,10 +1008,23 @@ class ServerSupervisor:  # pragma: no cover
                 )
 
             if poll_count % 10 == 0:  # Print every 30s
-                print(f"Head server is not up yet (status `{status}`). Sleeping...")
+                if status == "success":
+                    head = getattr(getattr(self, "_head_server_instance", None), "config", None)
+                    where = f"port {head.port}" if head is not None else "its port"
+                    print(
+                        f"Another server already answers on the head server's {where} (another Gym run?); waiting "
+                        "for this run's head server to bind it. Sleeping..."
+                    )
+                else:
+                    print(f"Head server is not up yet (status `{status}`). Sleeping...")
 
             poll_count += 1
             sleep(3)
+
+    def _own_head_server_started(self) -> bool:
+        """Whether this process's head server has bound its port and started serving (uvicorn's `started`)."""
+        head_server = getattr(self, "_head_server", None)
+        return head_server is None or bool(getattr(head_server, "started", True))
 
     def wait_for_server_readiness(self, global_config_dict: DictConfig) -> None:
         """Mark the head ready only after every managed server and model endpoint is reachable."""

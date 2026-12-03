@@ -16,7 +16,9 @@ import nemo_gym.cli.main as cli_main
 import nemo_gym.rollouts.health.checks as health_checks
 import nemo_gym.rollouts.rollout_collection as rollout_collection
 import nemo_gym.rollouts.rollout_health as health
+from nemo_gym.core.failure_kinds import VERIFIER_ERROR
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
@@ -268,6 +270,21 @@ def test_task_no_successful_model_calls_remains_turn_bound(tmp_path: Path) -> No
     assert "task_no_successful_model_calls" in result.summary["tasks"]["8"]["flags"]
 
 
+def _scored_despite_failure_events(*kinds: str) -> dict:
+    """Saved failure events as a server leaves them where it carried on past a failure, one per kind."""
+    return {
+        f"event-{index}": {
+            "event_id": f"event-{index}",
+            "boundary": "resources_server",
+            "failure_kind": kind,
+            "failure_reason": f"{kind} reason",
+            "operation": "scored_despite_failure",
+            "stage": "verification",
+        }
+        for index, kind in enumerate(kinds)
+    }
+
+
 def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Path) -> None:
     rows = [
         (_record(0, 0, include_turn=False, include_response_output=False), [_call()]),
@@ -296,6 +313,11 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
         {"invocation_id": "root", "tool_call_id": "t1", "output": "ripgrep execution failed: x", "tool_name": "grep"}
     ]
     rows.append((failed_tool, [_call()]))
+    scored_despite_failure = _record(10, 0)
+    scored_despite_failure["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
+    rows.append((scored_despite_failure, [_call()]))
+    verifier_error = _record(11, 0) | {"failure_kind": VERIFIER_ERROR, "mask_sample": True}
+    rows.append((verifier_error, [_call()]))
     rows.append(deepcopy(rows[0]))
     rollout_path = _write_fixture(tmp_path, rows)
 
@@ -417,7 +439,9 @@ async def test_health_on_and_off_leave_collection_and_metrics_byte_identical(
                 futures.append(future)
             return futures
 
-        async def _call_aggregate_metrics(self, results, rows, output_fpath, *, raise_on_error: bool = True):
+        async def _call_aggregate_metrics(
+            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+        ):
             metrics_path = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             metrics_path.write_bytes(orjson.dumps([{"key_metrics": {"reward": 1.0}}]))
             return metrics_path
@@ -1521,6 +1545,8 @@ def test_malformed_records_and_check_failures_become_findings(tmp_path: Path, mo
         "rollout_token_count_mismatch",
         "model_call_runaway_generation",
         "rollout_tool_call_failed",
+        "rollout_verifier_error",
+        "rollout_scored_despite_failure",
     }
 
     # A malformed line must not be grouped with a valid rollout whose numeric
@@ -2795,6 +2821,17 @@ def test_usage_still_reports_incorrect_invocation_total(tmp_path: Path) -> None:
         "capture_prompt": 8,
         "capture_completion": 5,
     }
+
+
+def test_a_rollout_without_response_usage_leaves_the_token_comparison_unobserved(tmp_path: Path) -> None:
+    # An agent that cannot determine its usage reports none, along with a gap, rather than a partial sum. The captured
+    # calls still have token counts, but there is nothing to compare them against.
+    record = _record(0, 0)
+    record["ng_trajectory"]["gaps"] = [{"code": "model_call_usage_unavailable", "detail": "msg_2: step stopped"}]
+    calls = [_call(), _call(model_call_id="c2", response_id="r2", tokens_in=5, tokens_out=3)]
+    [digest] = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1).rollouts
+    assert "rollout_token_count_mismatch" not in {finding.check for finding in digest.findings}
+    assert "rollout_token_count_mismatch" in digest.unobserved
 
 
 def test_health_cli_reports_config_error_without_traceback(monkeypatch, capsys):
@@ -4332,7 +4369,11 @@ def _tool_call_failed_findings(tmp_path: Path, tool_calls: list[dict], **record_
 
 def test_tool_outputs_that_report_the_harness_tool_could_not_run_are_one_counted_finding(tmp_path: Path) -> None:
     failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") for i in range(129)]
-    ok = [_tool_call(1000, "3 matches"), _tool_call(1001, None), _tool_call(1002, "the ripgrep execution failed")]
+    ok = [
+        _tool_call(1000, "3 matches") | {"tool_name": "bash"},
+        _tool_call(1001, None),
+        _tool_call(1002, "the ripgrep execution failed") | {"tool_name": "bash"},
+    ]
 
     record, findings = _tool_call_failed_findings(tmp_path, [*failed, *ok], reward=0.0)
 
@@ -4358,6 +4399,58 @@ def test_a_completed_tool_call_that_prints_the_marker_is_not_a_tool_failure(tmp_
     _, findings = _tool_call_failed_findings(tmp_path, [completed, failed, other_tool])
     [finding] = findings
     assert finding.detail["count"] == 1
+
+
+def test_a_marked_search_next_to_a_search_that_ran_is_not_a_tool_failure(tmp_path: Path) -> None:
+    # OpenCode returns the marker when a search names a path that does not exist; a search that returned
+    # output in the same rollout shows ripgrep runs, so the marked call is a model path error.
+    bad_path = _tool_call(1, "ripgrep execution failed: no such file or directory") | {"status": "failed"}
+    matches = _tool_call(2, "src/app.py:3: def main()") | {"status": "completed"}
+    glob_ok = _tool_call(3, "src/app.py") | {"tool_name": "glob", "status": "completed"}
+
+    _, findings = _tool_call_failed_findings(tmp_path, [bad_path])
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+    _, findings = _tool_call_failed_findings(tmp_path, [bad_path, matches])
+    assert findings == []
+
+    _, findings = _tool_call_failed_findings(tmp_path, [glob_ok, bad_path])
+    assert findings == []
+
+
+@pytest.mark.parametrize("marked_first", [True, False])
+@pytest.mark.parametrize(
+    "unsuccessful",
+    [
+        _tool_call(2, "ripgrep: permission denied") | {"status": "failed"},
+        _tool_call(2, "Tool execution aborted") | {"status": "cancelled"},
+        _tool_call(2, "src/app.py") | {"tool_name": "glob"},
+    ],
+    ids=["failed", "cancelled", "no-status"],
+)
+def test_a_search_that_did_not_complete_does_not_show_the_search_tool_runs(
+    tmp_path: Path, unsuccessful: dict, marked_first: bool
+) -> None:
+    # OpenCode keeps the error text of a failed or cancelled call as its output, so only a completed search
+    # shows that ripgrep runs.
+    marked = _tool_call(1, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"}
+    calls = [marked, unsuccessful] if marked_first else [unsuccessful, marked]
+
+    _, findings = _tool_call_failed_findings(tmp_path, calls)
+
+    assert [finding.detail["count"] for finding in findings] == [1]
+
+
+def test_a_search_with_no_output_or_another_tool_does_not_show_the_search_tool_runs(tmp_path: Path) -> None:
+    failed = [_tool_call(i, "ripgrep execution failed: spawn rg ENOENT") | {"status": "failed"} for i in range(3)]
+    no_output = [_tool_call(10, None), _tool_call(11, "  "), _tool_call(12, {"unrelated": "x"})]
+    other_tool = _tool_call(13, "3 matches") | {"tool_name": "bash", "status": "completed"}
+    completed_marker = _tool_call(14, "ripgrep execution failed: quoted") | {"status": "completed"}
+
+    _, findings = _tool_call_failed_findings(tmp_path, [*failed, *no_output, other_tool, completed_marker])
+
+    [finding] = findings
+    assert finding.detail["count"] == 3
 
 
 def test_a_trajectory_without_failed_tool_outputs_has_no_tool_call_failed_finding(tmp_path: Path) -> None:
@@ -4463,3 +4556,93 @@ def test_interrupted_tool_label_preserves_failure_marker_health(tmp_path, status
     )
     assert len(findings) == 1
     assert findings[0].detail["count"] == 1
+
+
+def test_verifier_error_is_unhealthy_while_its_reward_is_masked(tmp_path: Path) -> None:
+    usage = {"input_tokens": 3, "output_tokens": 2}
+    passing = _record(0, 0, usage=usage) | {"reward": 1.0}
+    scored_zero = _record(0, 1, usage=usage) | {"reward": 0.0}
+    verifier_error = _record(0, 2, usage=usage) | {
+        "reward": 0.0,
+        "mask_sample": True,
+        "failure_kind": VERIFIER_ERROR,
+        "failure_reason": "reward function raised: check_answer",
+    }
+    records = [passing, scored_zero, verifier_error]
+    rollout_path = _write_fixture(tmp_path, [(record, [_call()]) for record in records])
+
+    metrics = compute_aggregate_metrics(records)
+    assert metrics.key_metrics["mean/reward"] == 0.5
+    assert metrics.key_metrics["coverage/masked_rollouts"] == 1
+
+    result = run_health_checks(rollout_path, workers=1)
+    assert result.summary["run"]["artifacts"]["completed"] == 3
+    assert result.summary["run"]["artifacts"]["scored"] == 2
+
+    verdicts = [json.loads(line) for line in result.verdicts_path.read_text().splitlines()]
+    assert [row["verdict"] for row in verdicts] == ["healthy", "healthy", "unhealthy"]
+    [finding] = verdicts[2]["findings"]
+    assert verdicts[2]["_ng_rollout_index"] == 2
+    assert finding["check"] == "rollout_verifier_error"
+    assert finding["detail"]["failure_reason"] == verifier_error["failure_reason"]
+
+
+class TestScoredDespiteFailureCheck:
+    """`rollout_scored_despite_failure` counts only the events a server recorded while carrying on past a failure."""
+
+    def _findings(self, tmp_path: Path, events) -> list:
+        record = _record(0, 0)
+        if events is not None:
+            record["_ng_failure_events"] = events
+        result = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1)
+        return [
+            finding for finding in result.rollouts[0].findings if finding.check == "rollout_scored_despite_failure"
+        ]
+
+    def test_a_recorded_failure_that_was_carried_past_is_a_finding_with_its_detail(self, tmp_path: Path) -> None:
+        findings = self._findings(
+            tmp_path, _scored_despite_failure_events("judge_failed", "judge_failed", "agent_limit")
+        )
+
+        assert len(findings) == 1
+        assert findings[0].detail["count"] == 3
+        assert findings[0].detail["failure_kinds"] == {"agent_limit": 1, "judge_failed": 2}
+        assert findings[0].detail["first_failure_reason"] == "judge_failed reason"
+
+    def test_the_rollout_is_unhealthy_though_its_reward_stands(self, tmp_path: Path) -> None:
+        record = _record(0, 0)
+        record["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
+        result = run_health_checks(_write_fixture(tmp_path, [(record, [_call()])]), workers=1)
+
+        assert result.rollouts[0].verdict == "unhealthy"
+
+    def test_the_attempts_of_a_model_call_that_a_retry_recovered_are_not_counted(self, tmp_path: Path) -> None:
+        recovered_attempt = {
+            "attempt-1": {
+                "event_id": "attempt-1",
+                "boundary": "model",
+                "failure_kind": "model_request_error",
+                "failure_reason": "HTTP 503 from the model server",
+                "operation": "model_request",
+            }
+        }
+
+        assert self._findings(tmp_path, recovered_attempt) == []
+
+    def test_a_row_without_failure_events_has_no_finding(self, tmp_path: Path) -> None:
+        assert self._findings(tmp_path, None) == []
+
+    @pytest.mark.parametrize("events", ["not a mapping", {"a": "not an event"}, {}])
+    def test_a_malformed_events_field_is_ignored_rather_than_raised(self, tmp_path: Path, events) -> None:
+        assert self._findings(tmp_path, events) == []
+
+    def test_the_check_can_be_ignored_like_any_other(self, tmp_path: Path) -> None:
+        record = _record(0, 0)
+        record["_ng_failure_events"] = _scored_despite_failure_events("judge_failed")
+        result = run_health_checks(
+            _write_fixture(tmp_path, [(record, [_call()])]),
+            workers=1,
+            ignored_checks=("rollout_scored_despite_failure",),
+        )
+
+        assert all(finding.check != "rollout_scored_despite_failure" for finding in result.rollouts[0].findings)
