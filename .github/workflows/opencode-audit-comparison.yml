@@ -1,4 +1,4 @@
-name: OpenCode audit comparison
+name: OpenCode cold startup trace
 on:
   push:
     branches: [glovisotto/opencode-audit-comparison]
@@ -7,45 +7,54 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        runner_sample: [1, 2, 3]
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
+          path: diagnostics
+          persist-credentials: false
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 6b45a90f196ff53446ab3408e09a72bf44bcb02f
+          path: gym
           submodules: recursive
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '22'
       - name: Install pinned runtime
-        env:
-          GYM_DIAGNOSTIC_NPM_AUDIT: 'true'
+        working-directory: gym
         run: |
           export NPM_CONFIG_PREFIX="$RUNNER_TEMP/harness-runtime"
           source scripts/ci/setup_dev.sh
           python -m scripts.harness_conformance.ci install --harness opencode
           echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
           dirname "$(command -v uv)" >> "$GITHUB_PATH"
-      - name: Compare both full suites and reverse the startup comparison
-        shell: bash
+      - name: Run PR preflight
+        working-directory: gym
+        timeout-minutes: 5
         run: |
-          results="$RUNNER_TEMP/audit-results"
+          .venv/bin/python -m pytest -o addopts= --import-mode=importlib -q scripts/harness_conformance/tests tests/unit_tests/tooling/test_check_suite_artifacts.py tests/unit_tests/rollouts/harness_capabilities responses_api_agents/opencode_agent/tests
+      - name: Trace first and second tool success episodes
+        working-directory: gym
+        run: |
+          results="$RUNNER_TEMP/trace"
           mkdir -p "$results"
-          python3 scripts/harness_conformance/observe_startup.py "$results/timing.jsonl" &
+          python ../diagnostics/scripts/harness_conformance/trace_cold.py "$results" &
           observer=$!
           trap 'kill "$observer" || true' EXIT
-          for trial in on off off-repeat on-repeat; do
-            args=()
-            if [[ "$trial" == *repeat ]]; then args=(--scenario tool_success); fi
-            if [[ "$trial" == on* ]]; then export GYM_DIAGNOSTIC_NPM_AUDIT=true; else export GYM_DIAGNOSTIC_NPM_AUDIT=false; fi
-            code=0
-            .venv/bin/python -m scripts.run_harness_conformance --harness opencode --timeout 90 --gate-tier P1 --output "$results/$trial" "${args[@]}" || code=$?
-            echo "$code" > "$results/$trial.exit"
+          for trial in cold warm; do
+            date +%s.%N > "$results/$trial.start"
+            .venv/bin/python -m scripts.run_harness_conformance --harness opencode --timeout 90 --scenario tool_success --output "$results/$trial" || echo "$?" > "$results/$trial.exit"
           done
-          test "$(cat "$results/off.exit")" = 0
-      - name: Upload evidence
+      - name: Upload timing evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: opencode-audit-comparison
-          path: ${{ runner.temp }}/audit-results
+          name: cold-start-${{ matrix.runner_sample }}
+          path: ${{ runner.temp }}/trace
           retention-days: 7
