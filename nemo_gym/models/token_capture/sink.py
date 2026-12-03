@@ -26,6 +26,7 @@ Untagged traffic has no capture context.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -145,6 +146,8 @@ class CaptureContext:
     parent_staging_chain: list[str] = field(default_factory=list)
     # Only admitted writers participate in completion/failure accounting.
     intent_registered: bool = False
+    scored_context_armed: bool = False
+    scored_context_delivery_candidate: bool = False
     parent_chain_hash: str = ""
     # The request items as received from the harness, stashed by
     # ``resolve_parent`` so the commit hook can publish the ledger row with
@@ -276,6 +279,15 @@ async def resolve_parent(request_messages: list | None) -> None:
     context = _CAPTURE_CONTEXT.get()
     if context is None or request_messages is None:
         return
+    if (
+        context.external_staging
+        and context.parent_resolution_mode == "fingerprint"
+        and not context.intent_registered
+        and getattr(context.lineage_store, "scored_context_window", None) is not None
+    ):
+        context.scored_context_armed = context.intent_registered = await asyncio.to_thread(
+            context.lineage_store.begin_scored_call, context.capture_key, context.model_call_id, context.identity
+        )
     context.request_items = list(request_messages)
     if context.match_chat_tool_reasoning:
         request_messages = capture_chat_tool_turns(request_messages)

@@ -805,6 +805,42 @@ def _consume_terminal_sse_event(buffer: bytearray, dialect: str) -> Optional[str
     return None
 
 
+def _cutoff_delivery_sender(context: CaptureContext, dialect: str, send: Any):
+    success = False
+    streaming = False
+    settled = False
+    buffer = bytearray()
+
+    async def deliver(message: dict[str, Any]) -> None:
+        nonlocal success, streaming, settled
+        await send(message)
+        if message["type"] == "http.response.start":
+            success = 200 <= int(message["status"]) < 300
+            streaming = _headers_content_type(message.get("headers", [])).startswith(b"text/event-stream")
+        elif (
+            message["type"] == "http.response.body"
+            and success
+            and not settled
+            and context.scored_context_delivery_candidate
+        ):
+            if streaming:
+                buffer.extend(message.get("body", b""))
+                terminal = _consume_terminal_sse_event(buffer, dialect)
+                if terminal == "error":
+                    settled = True
+                    return
+                complete = terminal in ("complete", "incomplete")
+            else:
+                complete = not message.get("more_body", False)
+            if complete:
+                settled = True
+                await asyncio.to_thread(
+                    context.lineage_store.acknowledge_cutoff_delivery, context.capture_key, context.model_call_id
+                )
+
+    return deliver
+
+
 def make_capture_store(config: ModelCallCaptureConfig) -> Optional[CaptureStore]:
     """Build a CaptureStore when observability is enabled; otherwise None."""
     if not config.observability_enabled:
@@ -1443,6 +1479,8 @@ class _CaptureMiddleware:
             )
             sink_token = set_token_sink(capture_context)
             attach_capture_context(capture_context)
+            if getattr(capture_context.lineage_store, "scored_context_window", None) is not None:
+                send = _cutoff_delivery_sender(capture_context, dialect, send)
 
         # Training-only capture has no evaluation record.
         # Persist capture failure before forwarding a terminal event or finishing a JSON response.
@@ -1703,6 +1741,13 @@ def install_model_call_capture(
             )
     external_staging = capture_settings is not None and capture_settings.token_id_capture.external_staging
     if external_staging:
+        from nemo_gym.models.token_capture.scored_cutoff import training_context_window
+
+        cutoff_window = training_context_window(global_config_dict)
+        if cutoff_window is not None:
+            if not isinstance(lineage_store, FileLineageStore):
+                raise ValueError("training_context_cutoff_window requires the process-shared file capture ledger")
+            lineage_store.scored_context_window = cutoff_window
         if lineage_store is None:
             raise ValueError(
                 "token_id_capture.external_staging requires a lineage resolver that implements CaptureLedger"

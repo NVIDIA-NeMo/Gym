@@ -45,10 +45,11 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal
 
 import orjson
 
@@ -84,6 +85,7 @@ from nemo_gym.models.token_capture.records import CallIdentity, ParentResolution
 
 
 if TYPE_CHECKING:
+    from nemo_gym.models.token_capture.scored_cutoff import SealedContextCutoff
     from nemo_gym.models.token_capture.staging.records import CallRecord, CaptureLedgerCommit
 
 
@@ -254,7 +256,7 @@ def _rows_of_lineage_scope(rows: list[dict], scope: LineageScopeKey) -> list[dic
     return [
         row
         for row, columns in zip(rows, inherited_identity_columns(rows))
-        if "model_call_id" in row and row_lineage_scope(columns) == scope
+        if "model_call_id" in row and not row.get("cutoff_intent") and row_lineage_scope(columns) == scope
     ]
 
 
@@ -270,8 +272,18 @@ def _failure_row(model_call_id: str, reason: str, identity: CallIdentity | None)
     }
 
 
-def _validate_call_intent(rows: list[dict], model_call_id: str) -> None:
-    if any(row.get("admissions_closed") for row in rows):
+@contextmanager
+def _open_ledger_file(path: Path, mode: Literal["ab", "wb"], *, private: bool) -> Iterator[BinaryIO]:
+    # A restored empty journal or a rewrite temporary may already exist under a broader umask.
+    opener = (lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) if private else None
+    with open(path, mode, opener=opener) as handle:
+        if private:
+            os.fchmod(handle.fileno(), 0o600)
+        yield handle
+
+
+def _validate_call_intent(rows: list[dict], model_call_id: str, capture_key: str) -> None:
+    if any(row.get("admissions_closed") or row.get("cutoff_sealed_for") == capture_key for row in rows):
         raise CaptureAdmissionError("Capture admissions are closed for this rollout")
     if any(row.get("model_call_id") == model_call_id for row in rows):
         raise CaptureAdmissionError(f"Capture call ID already registered: {model_call_id}")
@@ -648,7 +660,7 @@ class InMemoryLineageStore:
         if rollout_id in self._retired:
             raise RolloutRetiredError(f"rollout {rollout_id} is retired")
         rows = self._ledgers.setdefault(rollout_id, [])
-        _validate_call_intent(rows, model_call_id)
+        _validate_call_intent(rows, model_call_id, rollout_id)
         rows.append(_intent_row(model_call_id, identity))
 
     async def refuse_call(self, rollout_id: str, model_call_id: str, *, identity: CallIdentity | None = None) -> None:
@@ -1002,6 +1014,7 @@ _CAPTURE_FILE_SUFFIXES = (
     _LEDGER_SUFFIX,
     _STARTED_SUFFIX,
     ".lineage.retired",
+    ".lineage.cutoff-ready",
     ".tokens.jsonl",
     ".tokens.state.json",
     ".tokens.intents",
@@ -1023,11 +1036,13 @@ class FileLineageStore(IncrementalLineageStore):
         *,
         max_cached_rollouts: int = 65536,
         max_cached_tokens: int = 8_000_000,
+        scored_context_window: int | None = None,
     ) -> None:
         from nemo_gym.models.token_capture.store import TokenCaptureStore
 
         super().__init__(max_cached_rollouts=max_cached_rollouts, max_cached_tokens=max_cached_tokens)
         self._store = TokenCaptureStore(root)
+        self.scored_context_window = scored_context_window
         # The capture-ledger rows live beside the token JSONL. Each worker
         # caches parsed rows through its last byte offset; locked appends
         # provide read-after-write visibility across workers.
@@ -1162,7 +1177,7 @@ class FileLineageStore(IncrementalLineageStore):
         path = self._ledger_path(rollout_id)
         created = not path.exists()
         payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode() + b"\n"
-        with path.open("ab") as handle:
+        with _open_ledger_file(path, "ab", private=bool(record.get("cutoff_armed_for"))) as handle:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1256,7 +1271,7 @@ class FileLineageStore(IncrementalLineageStore):
             if self._is_retired(rollout_id):
                 raise RolloutRetiredError(f"rollout {rollout_id} is retired")
             rows = self._read(rollout_id)
-            _validate_call_intent(rows, model_call_id)
+            _validate_call_intent(rows, model_call_id, rollout_id)
             self._append(rollout_id, _intent_row(model_call_id, identity), rows)
 
     async def refuse_call(self, rollout_id: str, model_call_id: str, *, identity: CallIdentity | None = None) -> None:
@@ -1313,7 +1328,14 @@ class FileLineageStore(IncrementalLineageStore):
                 for existing in records
                 if existing.get("model_call_id") == model_call_id and not existing.get("intent")
             ]
+            arm = None
+            if self.scored_context_window is not None:
+                arm = next((r for r in records if r.get("cutoff_armed_for") == commit.capture_key), None)
+            if arm is not None and commit._cutoff_output is not None:
+                record["cutoff_output"] = commit._cutoff_output
             if matches:
+                if matches[0].get("cutoff_sealed_for") == commit.capture_key:
+                    record["cutoff_sealed_for"] = commit.capture_key
                 # A replay of a pre-column row remains a no-op. Without the original
                 # output in that row, a reader cannot safely backfill its fallback key.
                 existing = matches[0]
@@ -1325,7 +1347,97 @@ class FileLineageStore(IncrementalLineageStore):
                 if existing != comparable:
                     raise ValueError(f"conflicting lineage record for model call {model_call_id}")
                 return
+            if (
+                arm is not None
+                and self.scored_context_window is not None
+                and commit.record.cum_len == self.scored_context_window
+                and commit.record.finish_reason == "length"
+                and self._cutoff_view(commit.capture_key, [*records, record], arm, model_call_id) is not None
+            ):
+                # One fsynced custody row also fences admission, including a competing uvicorn worker.
+                record["cutoff_sealed_for"] = commit.capture_key
             self._append(commit.capture_key, record, records)
+
+    def begin_scored_call(self, capture_key: str, call_id: str, identity: CallIdentity) -> bool:
+        """Register the next call before resolving its parent if this attempt is armed."""
+        # Fingerprint mode normally stages directly without ledger intents. An armed cutoff must
+        # account for every concurrent writer before doing parent resolution or contacting the model.
+        with self._locked(capture_key):
+            if self._is_retired(capture_key):
+                raise RolloutRetiredError("cannot admit a retired cutoff attempt")
+            rows = self._read(capture_key)
+            if not any(row.get("cutoff_armed_for") == capture_key for row in rows):
+                return False
+            _validate_call_intent(rows, call_id, capture_key)
+            self._append(capture_key, {**_intent_row(call_id, identity), "cutoff_intent": True}, rows)
+            return True
+
+    def acknowledge_cutoff_delivery(self, capture_key: str, model_call_id: str) -> None:
+        """Acknowledge that the gateway sent the sealed terminal response."""
+        # Settle only a successful terminal model HTTP send. A transport failure after staging
+        # leaves a fenced but unscored attempt, so a later native reply cannot stand in for it.
+        with self._locked(capture_key):
+            rows = self._read(capture_key)
+            if not any(
+                r.get("cutoff_sealed_for") == capture_key and r["model_call_id"] == model_call_id for r in rows
+            ):
+                return
+            ack = {"cutoff_delivered_for": capture_key, "cutoff_terminal": model_call_id}
+            if ack not in rows:
+                self._append(capture_key, ack, rows)
+            # An empty wakeup hint for the environment. The fsynced journal alone authorizes the score.
+            self.cutoff_signal_path(capture_key).touch(mode=0o600)
+
+    def cutoff_signal_path(self, capture_key: str) -> Path:
+        """Return the wakeup path whose journal read supplies the cutoff decision."""
+        return self._ledger_path(capture_key).with_suffix(".cutoff-ready")
+
+    def arm_context_cutoff(self, capture_key: str, model_server: str) -> None:
+        """Bind a new attempt to its configured model server and context window."""
+        if self.scored_context_window is None or self.scored_context_window <= 0:
+            raise ValueError("arming a scored cutoff requires the configured engine context window")
+        arm = {"cutoff_armed_for": capture_key, "model_server": model_server, "window": self.scored_context_window}
+        with self._locked(capture_key):
+            if self._is_retired(capture_key):
+                raise RolloutRetiredError("cannot arm a retired cutoff attempt")
+            rows = self._read(capture_key)
+            if arm in rows:
+                return
+            if rows:
+                # A restore or a started episode without the original arm cannot become eligible retroactively.
+                return
+            self._append(capture_key, arm, rows)
+
+    def _cutoff_view(self, capture_key: str, rows: list[dict], arm: dict, terminal: str) -> SealedContextCutoff | None:
+        from nemo_gym.models.token_capture.scored_cutoff import seal_full_context
+        from nemo_gym.models.token_capture.staging.records import RolloutManifest
+
+        if arm["window"] != self.scored_context_window or any(row.get("refused_before_generation") for row in rows):
+            return None
+        manifest = RolloutManifest.model_validate(_manifest_from_rows(capture_key, rows))
+        return seal_full_context(
+            manifest, rows, model_server=arm["model_server"], terminal_id=terminal, window=arm["window"]
+        )
+
+    def sealed_context_cutoff(self, capture_key: str) -> SealedContextCutoff | None:
+        """Read the eligible delivered response from this attempt’s journal."""
+        return self.read_context_cutoff(capture_key)[1]
+
+    def read_context_cutoff(self, capture_key: str) -> tuple[bool, SealedContextCutoff | None]:
+        """Return fence and eligible score input in one locked read; an unsettled fence can never use an ordinary reward."""
+        with self._locked(capture_key):
+            rows = self._read(capture_key)
+            sealed = [r["model_call_id"] for r in rows if r.get("cutoff_sealed_for") == capture_key]
+            if not sealed:
+                return False, None
+            if len(sealed) != 1:
+                return True, None
+            if {"cutoff_delivered_for": capture_key, "cutoff_terminal": sealed[0]} not in rows:
+                return True, None
+            arms = [row for row in rows if row.get("cutoff_armed_for") == capture_key]
+            if len(arms) != 1:
+                return True, None
+            return True, self._cutoff_view(capture_key, rows, arms[0], sealed[0])
 
     async def record_failure(
         self, capture_key: str, model_call_id: str, reason: str, *, identity: CallIdentity | None = None
@@ -1467,6 +1579,7 @@ class FileLineageStore(IncrementalLineageStore):
                         changed = True
                     except FileNotFoundError:
                         pass
+                self.cutoff_signal_path(rollout_id).unlink(missing_ok=True)
                 self._ledger_cache_pop(rollout_id)
         # A retire with nothing left to remove has already synced its fences. A delete always syncs a non-empty
         # batch: an overlapping delete may have removed the files without syncing yet, and a caller that reuses
@@ -1497,7 +1610,9 @@ class FileLineageStore(IncrementalLineageStore):
             path = self._ledger_path(rollout_id)
             payload = b"".join(json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n" for row in kept)
             temporary = path.with_name(f".{path.name}.delete-calls")
-            with temporary.open("wb") as handle:
+            with _open_ledger_file(
+                temporary, "wb", private=any(r.get("cutoff_armed_for") or "cutoff_output" in r for r in kept)
+            ) as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1543,7 +1658,9 @@ class FileLineageStore(IncrementalLineageStore):
                     json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n" for row in rows
                 )
                 temporary = path.with_name(f".{path.name}.import")
-                with temporary.open("wb") as handle:
+                with _open_ledger_file(
+                    temporary, "wb", private=any(r.get("cutoff_armed_for") or "cutoff_output" in r for r in rows)
+                ) as handle:
                     handle.write(payload)
                 os.replace(temporary, path)
                 self._ledger_cache_pop(rollout_id)

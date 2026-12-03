@@ -424,6 +424,12 @@ For a multi-process deployment, run the check against the real shared backend ra
 
 A sink that implements `begin_call` but not the optional `record_engine_refusal` extension passes with a `ConformanceWarning` named `engine_refusal_resolution` in place of that check. Such a sink cannot resolve the capture intent of a call the engine refuses, so a rollout that runs into the context window freezes incomplete and is masked by default (see `mask_incomplete_when_attributed` above).
 
+### End an episode when a generated call fills the context window
+
+For single-activation math training with worker-owned token capture, set the top-level `training_context_cutoff_window` to the serving model's actual context window in tokens. The option is disabled by default. It supports fingerprint parent resolution, the process-shared file ledger, and the `math_with_judge` and `stem_judge` resources servers.
+
+When a delivered call ends with `finish_reason=length` and its captured sequence exactly fills that window, Gym closes further model admissions for the rollout. The environment passes the assistant text from the captured prefix to its configured verifier and returns an ordinary incomplete response with that call's response ID. The framework can train the generated tokens using its existing receipt path. A smaller per-call output limit leaves the episode running when there is room for another turn. While the option is active, the private capture ledger also stores the assistant text needed for grading. Treat the ledger directory as rollout data and use the normal capture cleanup.
+
 ## Let the framework own context reconstruction
 
 For compaction-aware training with a compatible framework worker, enable
