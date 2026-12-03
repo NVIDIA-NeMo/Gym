@@ -603,6 +603,14 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
             if built is None and image is None:
                 raise _build_required(dockerfile, exc, root) from exc
             parsed = None
+        if parsed is not None and image is None and _recorded_as_forced(root, path.name):
+            # A pull or overlay mode Dockerfile prepare built under `builds.force` (Harbor's --force-build builds every
+            # Dockerfile): the recorded build runs, its RUN lines baked in, instead of the lines replayed at seed.
+            built = recorded_builds().get(MAIN_SERVICE)
+            if path.name in forced_tasks and built is not None:
+                parsed = None
+            else:
+                built = None
         if parsed is not None and image is not None and _recorded_as_forced(root, path.name):
             # A pull or overlay mode Dockerfile next to a declared image contributes its settings to that image,
             # unless prepare built it for this task under `builds.force` (Harbor's --force-build builds the file

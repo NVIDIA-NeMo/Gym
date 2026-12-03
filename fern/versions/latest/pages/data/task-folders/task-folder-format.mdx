@@ -72,7 +72,7 @@ Dockerfile's final `USER`, else the image's.
 
 `network_mode` and `allowed_hosts` (`public`, none) are the agent phase's network: `no-network`, or `allowlist` with
 `allowed_hosts`. Unset, `[environment]`'s apply. Gym creates the agent's sandbox under that policy, so it holds from
-the seed on, an overlay Dockerfile's `RUN` lines included. It
+the seed on, an overlay Dockerfile's `RUN` lines included (`builds.force` builds them into the image instead). It
 needs OpenSandbox, a single-step task without Compose and a verifier in separate mode; an allowlist fails at seed if
 the deployment's `network_policy` denies by default.
 
