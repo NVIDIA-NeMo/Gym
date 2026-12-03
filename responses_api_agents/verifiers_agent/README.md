@@ -93,9 +93,12 @@ verifiers_agent:
 
 ```
 
-A row's own `vf_env_id` is used before the config's. If rows name an environment that you want to replace, set
-`vf_env_id_map`, for example `vf_env_id_map: {old_env: new_env}`. The agent then loads `new_env` with this config's
-`vf_env_args` for those rows, and you do not edit the data.
+A row's own `vf_env_id` is used before the config's. To run rows that name one verifiers environment on another,
+set `vf_env_id_map`, for example `vf_env_id_map: {env_a: env_b}`. The agent then loads `env_b` with this config's
+`vf_env_args` for those rows, and you do not edit the data. The map is one lookup, not chained, so a target cannot
+also be a key that maps elsewhere. A rollout record names the environment that ran (`response.env_id`), not the ID
+in the row. To split results by the row's ID, join the rollouts with the input rows (the run's
+`*_materialized_inputs.jsonl`) on `_ng_task_index`. The agent logs each mapping once, the first time a row uses it.
 
 ```
 # return to Gym/ root and activate Gym/ virtual environment
