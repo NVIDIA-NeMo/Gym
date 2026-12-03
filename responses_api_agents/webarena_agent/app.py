@@ -7,21 +7,30 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
 from uuid import uuid4
 
 import aiohttp
 from fastapi import Body, HTTPException, Request, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import Self
 
+from nemo_gym.agents import (
+    AgentCloseSessionResponse,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    AgentSessionConflictError,
+    AgentSessionState,
+)
 from nemo_gym.agents.context_management import (
     ContextGuardRejected,
     ContextHistoryConfig,
     ContextManagedResponsesClient,
 )
 from nemo_gym.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.client import request as http_request
 from nemo_gym.config import TOKEN_CAPTURE_BLOCK
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import VERIFIER_ERROR, accumulate_response_usage
@@ -32,7 +41,9 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseUsage,
 )
+from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.server_utils import get_response_json, raise_for_status
+from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from resources_servers.cuagym import schemas as webarena_schemas
 from resources_servers.cuagym.actions import decode_tool_arguments, validate_tool_arguments
 from resources_servers.cuagym.schemas import WebArenaAgentRunRequest
@@ -130,7 +141,7 @@ _CLOSE_TIMEOUT_SECONDS = 30.0
 
 
 class WebAgentConfig(BaseResponsesAPIAgentConfig):
-    resources_server: ResourcesServerRef
+    resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
     max_steps: int = Field(default=50, ge=1)
     return_transitions: Literal[False] = False
@@ -282,7 +293,97 @@ def _incomplete_reason(response: NeMoGymResponse) -> str | None:
     return getattr(details, "reason", None)
 
 
+@dataclass
+class WebAgentSessionState(AgentSessionState):
+    access: DirectHTTPToolAccess
+    env_id: str
+    group_id: str
+    seed_obs_count: int
+    activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
+    task: asyncio.Task | None = None
+    resources_cookies: Any = None
+
+
+class WebAgentContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    env_id: str = Field(min_length=1)
+    group_id: str = Field(min_length=1)
+    seed_obs_count: int = Field(gt=0, strict=True)
+
+
 class WebAgent(SimpleResponsesAPIAgent):
+    agent_context_model = WebAgentContext
+
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> WebAgentSessionState:
+        if body.sandbox_access is not None:
+            raise AgentSeedRejectedError("WebAgent does not support sandbox access; the environment owns the browser")
+        if body.continuation is not None:
+            raise AgentSeedRejectedError("WebAgent supports one activation, not continuation")
+        accesses = [grant for grant in body.tool_accesses if isinstance(grant, DirectHTTPToolAccess)]
+        if len(accesses) != 1 or any(grant.required and grant not in accesses for grant in body.tool_accesses):
+            raise AgentSeedRejectedError("WebAgent requires exactly one direct_http browser grant")
+        self.parse_agent_context(body)
+        context = body.agent_context
+        values = context.values if context is not None else {}
+        if context is None or context.artifacts or set(values) != {"env_id", "group_id", "seed_obs_count"}:
+            raise AgentSeedRejectedError("WebAgent requires browser episode identity and seed observation count")
+        if not all(isinstance(values[key], str) and values[key] for key in ("env_id", "group_id")):
+            raise AgentSeedRejectedError("WebAgent browser episode identity must be non-empty strings")
+        count = values["seed_obs_count"]
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            raise AgentSeedRejectedError("WebAgent seed_obs_count must be a positive integer")
+        return WebAgentSessionState(
+            request=body,
+            access=accesses[0],
+            env_id=values["env_id"],
+            group_id=values["group_id"],
+            seed_obs_count=count,
+            resources_cookies=dict(accesses[0].cookies),
+        )
+
+    async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+        if not isinstance(state, WebAgentSessionState):
+            raise TypeError("Expected WebAgent session state")
+        if state.task is not None and not state.task.done():
+            state.task.cancel()
+            async with asyncio.timeout(self.config.session_close_timeout_seconds):
+                await asyncio.gather(state.task, return_exceptions=True)
+        return AgentCloseSessionResponse(
+            agent_session_id=state.request.agent_session_id,
+            cleanup_confirmed=True,
+            resources_cookies=state.resources_cookies,
+            agent_observations=AgentObservationBundle(
+                source="webarena_agent",
+                gaps=[
+                    ObservationGap(
+                        code="observation_capture_failed",
+                        detail="WebAgent does not yet emit invocation and tool timing records",
+                    )
+                ],
+            ),
+        )
+
+    async def _activate_browser_session(
+        self, state: WebAgentSessionState, params: NeMoGymResponseCreateParamsNonStreaming
+    ):
+        items = list(params.input) if not isinstance(params.input, str) else []
+        if len(items) < state.seed_obs_count:
+            raise HTTPException(422, "Activation is missing the environment's seed observation")
+        incoming, observations = items[: -state.seed_obs_count], items[-state.seed_obs_count :]
+        seed = WebArenaSeedSessionResponse(env_id=state.env_id, obs=observations, tools=list(params.tools or []))
+        result, state.resources_cookies = await self._interact(
+            params.model_copy(update={"input": incoming}),
+            {},
+            seed,
+            state.resources_cookies,
+            group_id=state.group_id,
+            logical_rollout_id=state.request.episode_id.capture_key,
+            close_on_success=False,
+            manage_cleanup=False,
+            access=state.access,
+        )
+        return result
+
     config: WebAgentConfig
 
     async def _post_json(
@@ -518,9 +619,8 @@ class WebAgent(SimpleResponsesAPIAgent):
     ) -> tuple[BaseModel, Any]:
         body = body.model_copy(deep=True)
         # CC v2 identity is validated before any environment mutation.
-        owner_id = (
-            self._require_logical_rollout_id(logical_rollout_id) if self.config.context_history.enabled else None
-        )
+        if self.config.context_history.enabled:
+            self._require_logical_rollout_id(logical_rollout_id)
         if not self.config.context_history.enabled and self._token_id_capture_enabled():
             raise ValueError(
                 "Training token capture needs context_history.enabled: max_recent_screenshots pruning sends "
@@ -548,12 +648,40 @@ class WebAgent(SimpleResponsesAPIAgent):
         if not seed.obs:
             raise WebArenaRolloutError(TerminationReason.ENVIRONMENT_ERROR, "Seed response contained no observation")
 
+        return await self._interact(
+            body.responses_create_params,
+            initial_cookies,
+            seed,
+            resource_cookies,
+            group_id=str(getattr(body, "task_idx", None) or body.task_payload.task_id),
+            logical_rollout_id=logical_rollout_id,
+            close_on_success=close_on_success,
+        )
+
+    async def _interact(
+        self,
+        params: NeMoGymResponseCreateParamsNonStreaming,
+        initial_cookies: Any,
+        seed: BaseModel,
+        resource_cookies: Any,
+        *,
+        group_id: str,
+        logical_rollout_id: str | None,
+        close_on_success: bool = True,
+        manage_cleanup: bool = True,
+        access: DirectHTTPToolAccess | None = None,
+    ) -> tuple[BaseModel, Any]:
+        owner_id = (
+            self._require_logical_rollout_id(logical_rollout_id) if self.config.context_history.enabled else None
+        )
+        if not self.config.context_history.enabled and self._token_id_capture_enabled():
+            raise ValueError("Training token capture needs context_history.enabled")
         interaction_deadline = asyncio.get_running_loop().time() + (
             self.config.rollout_timeout_seconds - self.config.finalization_reserve_seconds
         )
         env_id = seed.env_id
         seed_obs = list(seed.obs)
-        incoming = self._incoming_input(body.responses_create_params)
+        incoming = self._incoming_input(params)
         complete_history: list[Any] = [*incoming, *seed_obs]
         rollout_output: list[Any] = []
         model_cookies = initial_cookies
@@ -573,9 +701,7 @@ class WebAgent(SimpleResponsesAPIAgent):
         # pruning is bypassed entirely (see WebAgentConfig validator).
         context_client: ContextManagedResponsesClient | None = None
         context_client_failed = False
-        contract_body = body.responses_create_params.model_copy(
-            update={"tools": list(seed.tools), "parallel_tool_calls": False}
-        )
+        contract_body = params.model_copy(update={"tools": list(seed.tools), "parallel_tool_calls": False})
         offered_tools = frozenset(name for name in map(_tool_name, seed.tools) if name)
         if self.config.context_history.enabled:
             initial_context_items, session_seed_items = self._compaction_seed_split(
@@ -658,13 +784,27 @@ class WebAgent(SimpleResponsesAPIAgent):
                             "action": [self._function_calls(model_response)[0].model_dump(mode="json")],
                         }
                         try:
-                            step_data, resource_cookies = await self._post_json(
-                                self.config.resources_server.name,
-                                "/step",
-                                step_payload,
-                                resource_cookies,
-                                self.config.resource_request_timeout_seconds,
-                            )
+                            if access is None:
+                                step_data, resource_cookies = await self._post_json(
+                                    self.config.resources_server.name,
+                                    "/step",
+                                    step_payload,
+                                    resource_cookies,
+                                    self.config.resource_request_timeout_seconds,
+                                )
+                            else:
+                                async with asyncio.timeout(self.config.resource_request_timeout_seconds):
+                                    raw = await http_request(
+                                        method="POST",
+                                        url=f"{str(access.base_url).rstrip('/')}/step",
+                                        json=step_payload,
+                                        cookies=resource_cookies,
+                                        headers=dict(access.headers),
+                                        _internal=True,
+                                    )
+                                    await raise_for_status(raw)
+                                    step_data = await get_response_json(raw)
+                                    resource_cookies = _cookies_after(resource_cookies, raw)
                             step_response = WebArenaStepResponse.model_validate(step_data)
                         except Exception as exc:
                             reason = TerminationReason.ENVIRONMENT_ERROR
@@ -694,11 +834,11 @@ class WebAgent(SimpleResponsesAPIAgent):
                 raise
             rollout_phase_completed = True
         finally:
-            if close_on_success or not rollout_phase_completed:
+            if manage_cleanup and (close_on_success or not rollout_phase_completed):
                 close_error = await asyncio.shield(self._close(env_id, resource_cookies, str(uuid4())))
 
         if last_model_response is None:
-            if not close_on_success:
+            if manage_cleanup and not close_on_success:
                 close_error = await asyncio.shield(self._close(env_id, resource_cookies, str(uuid4())))
             if primary_error is not None:
                 raise primary_error
@@ -712,7 +852,7 @@ class WebAgent(SimpleResponsesAPIAgent):
             try:
                 context_client.finish(last_model_response)
             except Exception as exc:
-                if not close_on_success:
+                if manage_cleanup and not close_on_success:
                     await asyncio.shield(self._close(env_id, resource_cookies, str(uuid4())))
                 raise (
                     primary_error or WebArenaRolloutError(reason, f"Context client finish failed: {exc!r}")
@@ -729,7 +869,7 @@ class WebAgent(SimpleResponsesAPIAgent):
         metadata["webarena_termination"] = termination.model_dump_json()
         web_extras = {
             "env_id": env_id,
-            "group_id": str(getattr(body, "task_idx", None) or body.task_payload.task_id),
+            "group_id": group_id,
             "contains_transitions": self.config.return_transitions,
             "usage": usage.model_dump(mode="json") if usage is not None else None,
             "metadata": metadata,
@@ -752,7 +892,7 @@ class WebAgent(SimpleResponsesAPIAgent):
             )
             result = WebArenaNeMoGymResponse.model_validate(response_data)
         except BaseException:
-            if not close_on_success:
+            if manage_cleanup and not close_on_success:
                 await asyncio.shield(self._close(env_id, resource_cookies, str(uuid4())))
             raise
         return result, resource_cookies
@@ -761,8 +901,25 @@ class WebAgent(SimpleResponsesAPIAgent):
         self,
         request: Request,
         response: Response,
-        body: WebArenaAgentRunRequest = Body(),
+        body: NeMoGymResponseCreateParamsNonStreaming | WebArenaAgentRunRequest = Body(),
     ) -> WebArenaNeMoGymResponse:
+        session_id = self._agent_session_id_from_request(request)
+        if session_id is not None:
+            state = self._require_agent_session(session_id)
+            if not isinstance(state, WebAgentSessionState):
+                raise TypeError("Expected WebAgent session state")
+            if _path_rollout_id(request) != state.request.episode_id.capture_key:
+                raise AgentSessionConflictError("Agent-session episode_id does not match the rollout route")
+            params = body
+            if state.task is None:
+                state.activation_request = params.model_copy(deep=True)
+                state.task = asyncio.create_task(self._activate_browser_session(state, params))
+            elif params != state.activation_request:
+                raise AgentSessionConflictError("WebAgent supports one activation; retry the same request")
+            return (await asyncio.shield(state.task)).model_copy(deep=True)
+        if self.config.resources_server is None:
+            raise AgentSessionConflictError("WebAgent requires an environment-seeded agent session")
+        body = WebArenaAgentRunRequest.model_validate(body.model_dump(mode="python", exclude_unset=True))
         result, cookies = await self._rollout(body, request.cookies, logical_rollout_id=_path_rollout_id(request))
         for key, value in (cookies or {}).items():
             response.set_cookie(key, getattr(value, "value", value))
@@ -803,6 +960,8 @@ class WebAgent(SimpleResponsesAPIAgent):
         request: Request,
         body: WebArenaAgentRunRequest = Body(),
     ) -> WebArenaAgentVerifyResponse:
+        if self.config.resources_server is None:
+            raise HTTPException(422, "Use the CUA Environment Server /run endpoint for agent sessions")
         rollout_response: BaseModel | None = None
         resource_cookies = request.cookies
         finalized = False

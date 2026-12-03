@@ -302,3 +302,17 @@ def test_agentvista_session_template_does_not_get_a_legacy_relay(tmp_path: Path)
     before = config.read_text()
     assert migration.main([str(config)]) == 0
     assert config.read_text() == before
+
+
+def test_cuagym_pairings_keep_one_environment_and_an_unbound_session_agent() -> None:
+    for path in (SCRIPT.parents[1] / "resources_servers/cuagym/configs").glob("*.yaml"):
+        document = yaml.safe_load(path.read_text())
+        before = path.read_text()
+        assert _environment_servers(document) == {"cuagym_agent": ["cuagym_environment_server"]}
+        assert document["cuagym_agent"]["responses_api_agents"]["webarena_agent"]["resources_server"] is None
+        environment = document["cuagym_environment_server"]["environment_servers"]
+        assert set(environment) == {"single_agent_turn_legacy"}
+        assert environment["single_agent_turn_legacy"]["entrypoint"] == "cuagym.py"
+        assert (SCRIPT.parents[1] / "environment_servers/single_agent_turn_legacy/cuagym.py").is_file()
+        assert migration.main(["--check", str(path)]) == 0
+        assert path.read_text() == before

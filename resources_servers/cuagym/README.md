@@ -2,8 +2,9 @@
 
 Multimodal browser environment over [CUA-Gym-Hub](https://github.com/xlang-ai/CUA-Gym-Hub)
 mock web applications, speaking the `/seed_session`, `/step`, `/verify`,
-`/finalize`, and `/close` session protocol driven by
-`responses_api_agents/webarena_agent`.
+`/finalize`, and `/close` session protocol. `environment_servers/single_agent_turn_legacy/cuagym.py` owns
+browser seeding, finalization and episode cleanup. It seeds the WebAgent with a
+direct HTTP grant; the agent owns only its model/tool interaction and agent close.
 
 ## Dataset program sandbox
 
