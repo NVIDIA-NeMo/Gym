@@ -865,6 +865,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # The native model ID affects OpenCode's model-family prompts and tools.
     # Preserve the existing alias unless a benchmark explicitly qualifies another ID.
     sandbox_model_id: str = "dummy_model"
+    # OpenCode 1 sessions: OpenCode's provider for that model. OpenCode's system prompt names the model as
+    # "<opencode_provider_id>/<sandbox_model_id>", so set both to the line a checkpoint was trained on.
+    opencode_provider_id: str = Field(default="nemo_gym", pattern=r"^[^/]+$")
 
     # Used only when Resources does not supply a borrowed sandbox.
     sandbox_provider: str | None = None
@@ -2005,6 +2008,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
+                    ("opencode_provider_id", self.config.opencode_provider_id != opencode2_config.PROVIDER),
                 )
                 if value
             ]
@@ -3270,17 +3274,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             model["options"] = {"reasoningEffort": self.config.reasoning_effort}
         if state.declares_image_input:
             model.update(copy.deepcopy(IMAGE_INPUT_MODEL_OPTIONS))
+        provider_id = self.config.opencode_provider_id
         config = {
-            "model": f"nemo_gym/{model_id}",
-            "small_model": f"nemo_gym/{model_id}",
-            "enabled_providers": ["nemo_gym"],
+            "model": f"{provider_id}/{model_id}",
+            "small_model": f"{provider_id}/{model_id}",
+            "enabled_providers": [provider_id],
             "autoupdate": False,
             "share": "disabled",
             # A session's opencode_config "attachment" replaces this, so a run on an endpoint with image limits can
             # restore one.
             **({"attachment": copy.deepcopy(UNRESTRICTED_IMAGE_ATTACHMENT)} if state.declares_image_input else {}),
             "provider": {
-                "nemo_gym": {
+                provider_id: {
                     "npm": "@ai-sdk/openai-compatible",
                     "options": {
                         "baseURL": base_url,
@@ -3305,7 +3310,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 agents.setdefault(agent, {}).update(sampling)
             if "temperature" in sampling:
                 # OpenCode sends temperature only for models that declare the capability.
-                config["provider"]["nemo_gym"]["models"][model_id]["temperature"] = True
+                config["provider"][provider_id]["models"][model_id]["temperature"] = True
         mcp_servers, mcp_grants = self._granted_mcp_servers(state.request)
         if mcp_servers:
             config["mcp"] = mcp_servers
@@ -3350,10 +3355,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             # OpenCode calls the model through the relay, which a restore re-points; without a relay in the sandbox,
             # the runner's fallback environment points it at the model server directly.
             relay_url = f"http://127.0.0.1:{self.config.sandbox_model_relay_port}/v1"
-            provider = config["provider"]["nemo_gym"]
+            provider = config["provider"][provider_id]
             launch_config = {
                 **config,
-                "provider": {"nemo_gym": {**provider, "options": {**provider["options"], "baseURL": relay_url}}},
+                "provider": {provider_id: {**provider, "options": {**provider["options"], "baseURL": relay_url}}},
             }
             relay = {
                 "port": self.config.sandbox_model_relay_port,
@@ -3375,6 +3380,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "OPENCODE_CONFIG_CONTENT": serialize(launch_config),
                 **_OPENCODE_ISOLATION,
                 "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": str(self.config.max_output_tokens),
+                # The remaining-context plugin acts only on this provider's requests.
+                **(
+                    {"NEMO_GYM_OPENCODE_PROVIDER_ID": provider_id}
+                    if self.config.output_token_policy == "remaining_context"
+                    else {}
+                ),
             },
             "raise_oom_score_adj": self.config.raise_oom_score_adj,
         }

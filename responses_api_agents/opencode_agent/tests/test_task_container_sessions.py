@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -105,24 +106,50 @@ def test_default_request_settings_keep_the_declared_limits(setup):
     assert not any(path.endswith(REMAINING_CONTEXT_PLUGIN) for path in sandbox.files)
 
 
+@pytest.mark.parametrize(
+    ("settings", "provider"),
+    [({}, "nemo_gym"), ({"opencode_provider_id": "custom"}, "custom")],
+    ids=["default", "configured"],
+)
+def test_remaining_context_names_the_session_provider_to_its_plugin(setup, settings, provider):
+    agent, sandbox = setup
+    configure_task_container(agent, output_token_policy="remaining_context", **settings)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    assert payload["env"]["NEMO_GYM_OPENCODE_PROVIDER_ID"] == provider
+    assert json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])["model"] == f"{provider}/deepseek-flash"
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
-def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only():
+@pytest.mark.parametrize("provider", [None, "custom"], ids=["default", "configured"])
+def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only(provider):
     script = """
 import assert from 'node:assert/strict';
 const { RemainingContext } = await import(process.argv[1]);
 const hooks = await RemainingContext();
-for (const [providerID, kept] of [['nemo_gym', false], ['other', true]]) {
+for (const providerID of ['nemo_gym', 'custom', 'other']) {
   const output = { maxOutputTokens: 32000, temperature: 1 };
   await hooks['chat.params']({ model: { providerID } }, output);
-  assert.equal('maxOutputTokens' in output, kept);
+  assert.equal('maxOutputTokens' in output, providerID !== process.argv[2]);
   assert.equal(output.temperature, 1);
 }
 """
+    env = {name: value for name, value in os.environ.items() if name != "NEMO_GYM_OPENCODE_PROVIDER_ID"}
+    if provider is not None:
+        env["NEMO_GYM_OPENCODE_PROVIDER_ID"] = provider
     completed = subprocess.run(
-        [shutil.which("node"), "--input-type=module", "-e", script, (PACKAGE / REMAINING_CONTEXT_PLUGIN).as_uri()],
+        [
+            shutil.which("node"),
+            "--input-type=module",
+            "-e",
+            script,
+            (PACKAGE / REMAINING_CONTEXT_PLUGIN).as_uri(),
+            provider or "nemo_gym",
+        ],
         capture_output=True,
         text=True,
         timeout=30,
+        env=env,
     )
     assert completed.returncode == 0, completed.stderr
 

@@ -457,6 +457,11 @@ exist; the sandbox owner supplies mounts or image contents.
 family-specific prompts, tools and defaults behind a Gym model route; the route
 still controls the actual provider/model. Native ID changes can affect scores.
 
+`opencode_provider_id` names OpenCode's provider for that model (default `nemo_gym`).
+OpenCode's system prompt names the model as `<opencode_provider_id>/<sandbox_model_id>`,
+so set both to the line a checkpoint saw in training. OpenCode 2 sessions refuse any
+other provider.
+
 ## Owner extensions
 
 These sandbox-session settings are off by default; unset, sessions behave as described
