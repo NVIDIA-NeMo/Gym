@@ -739,6 +739,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Response parsing remains controlled independently by
     # ``uses_reasoning_parser``.
     preserve_reasoning_in_assistant_content: bool = False
+    # Serve reasoning_content separately on the Chat Completions route.
+    separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
@@ -1034,6 +1036,20 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "dynamo_frontend needs reasoning_field: reasoning_content; with 'both' (from config or "
                 "NEMO_GYM_REASONING_FIELD), every echoed reasoning turn fails with 400 duplicate field 'reasoning'"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_separate_reasoning_in_chat_replies(self) -> "VLLMModelConfig":
+        if self.separate_reasoning_in_chat_replies and not self.uses_reasoning_parser:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies needs uses_reasoning_parser: true; without it the engine "
+                "returns no reasoning apart from `content`"
+            )
+        if self.separate_reasoning_in_chat_replies and self.use_completions_api:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies requires use_completions_api=false: /v1/completions returns "
+                "one text, with no reasoning apart from it"
             )
         return self
 
@@ -1765,6 +1781,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)
 
+                # In separate-field mode a literal <think> in the visible answer stays visible.
+                if self._separate_chat_reasoning(request):
+                    continue
+
                 if "content" not in message_dict:
                     continue
 
@@ -2075,6 +2095,14 @@ class VLLMModel(SimpleResponsesAPIModel):
                 total,
             )
 
+    def _separate_chat_reasoning(self, request: Request | None) -> bool:
+        # Responses uses the same engine call, but its converter expects inline reasoning.
+        return (
+            self.config.separate_reasoning_in_chat_replies
+            and request is not None
+            and getattr(request.scope.get("route"), "path", None) == "/v1/chat/completions"
+        )
+
     async def _prepare_chat_request(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> Dict[str, Any]:
@@ -2282,7 +2310,18 @@ class VLLMModel(SimpleResponsesAPIModel):
                 },
             )
         self._verify_generation_prefix(body_dict, chat_completion_dict)
-        if self.config.uses_reasoning_parser:
+        if self._separate_chat_reasoning(request):
+            for choice in chat_completion_dict["choices"]:
+                message = choice["message"]
+                alias = message.pop("reasoning", None)
+                if body_dict.get("continue_final_message"):
+                    # The engine may report the continuation of an assistant prefix as reasoning.
+                    continuation = message.pop("reasoning_content", None) or alias
+                    if continuation:
+                        message["content"] = continuation + (message.get("content") or "")
+                elif alias and not message.get("reasoning_content"):
+                    message["reasoning_content"] = alias
+        elif self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above
             reasoning_content = choice_dict["message"].get("reasoning_content") or choice_dict["message"].get(
                 "reasoning"
