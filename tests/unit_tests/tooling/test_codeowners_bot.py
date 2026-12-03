@@ -14,6 +14,7 @@
 # limitations under the License.
 """The automation bot is listed on enforced CODEOWNERS lines, but never by name on protected paths."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -21,67 +22,98 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BOT = "@svcnvidia-nemo-ci"
-PROTECTED_PATTERNS = {".github/", ".gitlab/", "/docker/", "/pyproject.toml", "/uv.lock"}
-
-
 TEAM_PREFIX = "@nvidia-nemo/"
+PROTECTED_PATTERNS = {".github/", ".gitlab/", "/docker/", "/pyproject.toml", "/uv.lock"}
+COMMENT_START = re.compile(r"(?:^|\s)#")
+CODEOWNERS_TEXT = (REPO_ROOT / ".github" / "CODEOWNERS").read_text()
 
 
-def enforced_rules(text: str) -> dict[str, list[str]]:
-    """Map each enforced CODEOWNERS pattern to its owners.
+def active_rules(text: str) -> dict[str, list[str]]:
+    """Map each active (uncommented) CODEOWNERS pattern to its owners.
 
-    Comment lines, including the advisory ``# suggest:`` entries, and inline comments are dropped,
-    wherever they sit in the file. A repeated pattern keeps its last owners, as GitHub applies the
-    last matching line.
+    A comment starts at a ``#`` that opens the line or follows whitespace, so the advisory ``# suggest:``
+    entries and inline comments are dropped wherever they sit. A repeated pattern keeps its last owners, as
+    GitHub applies the last matching line.
     """
     rules: dict[str, list[str]] = {}
     for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
+        line = COMMENT_START.split(raw, maxsplit=1)[0].strip()
         if line:
             pattern, *owners = line.split()
             rules[pattern] = owners
     return rules
 
 
-RULES = enforced_rules((REPO_ROOT / ".github" / "CODEOWNERS").read_text())
+RULES = active_rules(CODEOWNERS_TEXT)
 
 
-def _lower(owners: list[str]) -> set[str]:
-    return {owner.lower() for owner in owners}
+def _owners(rules: dict[str, list[str]], pattern: str) -> set[str]:
+    return {owner.lower() for owner in rules[pattern]}
 
 
-def test_parser_skips_comments_but_reads_active_rules_after_the_suggested_heading() -> None:
+def check_protected(rules: dict[str, list[str]], pattern: str) -> None:
+    assert pattern in rules, f"protected pattern {pattern} is no longer an active CODEOWNERS rule"
+    assert rules[pattern], f"protected pattern {pattern} has no owner"
+    assert BOT.lower() not in _owners(rules, pattern), f"{BOT} must not be listed on protected pattern {pattern}"
+    assert all(owner.startswith(TEAM_PREFIX) for owner in rules[pattern]), f"{pattern} must be owned by teams only"
+
+
+def check_bot_listed(rules: dict[str, list[str]], pattern: str) -> None:
+    assert BOT.lower() in _owners(rules, pattern), f"{pattern} must list {BOT} so its approval can satisfy the owners"
+
+
+def check_not_nested_under_protected(rules: dict[str, list[str]]) -> None:
+    roots = {protected.strip("/") for protected in PROTECTED_PATTERNS}
+    nested = sorted(
+        pattern
+        for pattern in set(rules) - PROTECTED_PATTERNS
+        if any(pattern.strip("/") == root or pattern.strip("/").startswith(f"{root}/") for root in roots)
+    )
+    assert not nested, f"{nested} nest under a protected path, so the protected rules cannot cover them"
+
+
+def test_parser_drops_comments_and_keeps_active_rules_below_the_suggested_heading() -> None:
     text = (
         "# note\n/a/ @org/team @bot # inline\n\n# ── Suggested (advisory)\n"
-        "# suggest: /s/ @org/advisory\n/b/ @org/other\n/a/ @org/last\n"
+        "# suggest: /s/ @org/advisory\n/b/ @org/other\n/a/ @org/last\n/odd\\#name/ @org/hash\n"
     )
-    assert enforced_rules(text) == {"/a/": ["@org/last"], "/b/": ["@org/other"]}
+    assert active_rules(text) == {"/a/": ["@org/last"], "/b/": ["@org/other"], "/odd\\#name/": ["@org/hash"]}
 
 
-@pytest.mark.parametrize(
-    "appended", [".github/ @svcnvidia-nemo-ci\n", "/new-enforced/ @nvidia-nemo/gym_maintainers\n"]
-)
-def test_a_rule_appended_below_the_suggested_heading_is_still_checked(appended: str) -> None:
-    text = (REPO_ROOT / ".github" / "CODEOWNERS").read_text() + appended
-    pattern = appended.split()[0]
-    assert pattern in enforced_rules(text)
-
-
-def test_some_enforced_rule_is_not_protected() -> None:
-    assert set(RULES) - PROTECTED_PATTERNS, "no non-protected enforced rule: the bot tests below would pass vacuously"
+def test_some_active_rule_is_not_protected() -> None:
+    assert set(RULES) - PROTECTED_PATTERNS, "every active rule is protected, so the bot checks below check nothing"
 
 
 @pytest.mark.parametrize("pattern", sorted(PROTECTED_PATTERNS))
 def test_protected_path_is_owned_by_teams_and_not_by_the_bot_by_name(pattern: str) -> None:
-    assert pattern in RULES, f"protected pattern {pattern} is no longer an enforced CODEOWNERS rule"
-    owners = RULES[pattern]
-    assert owners, f"protected pattern {pattern} has no owner"
-    assert BOT.lower() not in _lower(owners), f"{BOT} must not be listed on protected pattern {pattern}"
-    assert all(owner.startswith(TEAM_PREFIX) for owner in owners), f"{pattern} must be owned by teams only"
+    check_protected(RULES, pattern)
 
 
 @pytest.mark.parametrize("pattern", sorted(set(RULES) - PROTECTED_PATTERNS))
-def test_every_other_enforced_rule_includes_the_bot(pattern: str) -> None:
-    assert BOT.lower() in _lower(RULES[pattern]), (
-        f"{pattern} must list {BOT} so its approval can satisfy the owning teams"
-    )
+def test_every_other_active_rule_includes_the_bot(pattern: str) -> None:
+    check_bot_listed(RULES, pattern)
+
+
+def test_no_active_rule_nests_under_a_protected_path() -> None:
+    check_not_nested_under_protected(RULES)
+
+
+@pytest.mark.parametrize(
+    ("appended", "pattern", "check"),
+    [
+        (".github/ @svcnvidia-nemo-ci", ".github/", check_protected),
+        (".github/ @someone", ".github/", check_protected),
+        ("/new-enforced/ @nvidia-nemo/gym_maintainers", "/new-enforced/", check_bot_listed),
+    ],
+    ids=["bot-on-protected", "person-on-protected", "enforced-rule-without-bot"],
+)
+def test_a_rule_appended_below_the_suggested_heading_is_rejected(appended: str, pattern: str, check) -> None:
+    rules = active_rules(f"{CODEOWNERS_TEXT}\n{appended}\n")
+    with pytest.raises(AssertionError):
+        check(rules, pattern)
+
+
+def test_a_rule_nested_under_a_protected_path_is_rejected() -> None:
+    rules = active_rules(f"{CODEOWNERS_TEXT}\n/.github/workflows/ @nvidia-nemo/gym_maintainers {BOT}\n")
+    with pytest.raises(AssertionError):
+        check_not_nested_under_protected(rules)
