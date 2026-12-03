@@ -49,6 +49,31 @@ def test_native_responses_reasoning_stays_reasoning_and_is_not_ignored():
     assert output_item_fingerprint(reasoning) != output_item_fingerprint(edited)
 
 
+@pytest.mark.parametrize("output", ["text", "tool", "reasoning_only"])
+def test_chat_structured_reasoning_matches_returned_history(output):
+    message = {"role": "assistant", "reasoning_content": "check the result", "content": None}
+    expected = [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "check the result"}]}]
+    if output == "text":
+        message["content"] = "literal <think>example</think>"
+        expected.append(
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": message["content"]}]}
+        )
+    elif output == "tool":
+        message["tool_calls"] = [
+            {"id": "call-1", "type": "function", "function": {"name": "check", "arguments": "{}"}}
+        ]
+        expected.append({"type": "function_call", "call_id": "call-1", "name": "check", "arguments": "{}"})
+    served = {"choices": [{"message": message}]}
+    original = deepcopy(served)
+    items = completion_items(served)
+    assert [item["type"] for item in items] == [item["type"] for item in expected]
+    assert [output_item_fingerprint(item) for item in items] == [output_item_fingerprint(item) for item in expected]
+    edited = deepcopy(expected[0])
+    edited["summary"][0]["text"] = "changed reasoning"
+    assert output_item_fingerprint(items[0]) != output_item_fingerprint(edited)
+    assert served == original
+
+
 def test_chat_reasoning_removal_changes_evidence():
     def evidence(text):
         return output_item_fingerprint(
