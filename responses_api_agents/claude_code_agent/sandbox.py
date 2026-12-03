@@ -244,7 +244,7 @@ class ClaudeCodeSandboxSession(AgentSessionState):
             async with asyncio.timeout(wait):
                 result = await asyncio.shield(copy)
             if result.return_code != 0 or result.error_type:
-                # A copy that timeout(1) ended leaves no message, only the exit status 137.
+                # A copy that timeout(1) ended leaves no message, only the exit status 137, or 124 from uutils.
                 status = result.error_type or f"exit status {result.return_code}"
                 LOG.warning("Claude Code transcripts not copied (%s): %s", status, result.stderr or result.stdout)
         except TimeoutError:

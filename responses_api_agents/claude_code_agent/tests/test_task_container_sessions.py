@@ -282,7 +282,8 @@ def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), 
     return state, commands
 
 
-# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host.
+# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host, unless a test
+# puts a stand-in for it first on PATH.
 requires_timeout = pytest.mark.skipif(shutil.which("timeout") is None, reason="timeout is required")
 
 
@@ -310,7 +311,7 @@ async def test_failed_copy_keeps_the_artifacts(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch):
+async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch, caplog):
     logs = tmp_path / "logs"
     # The cancelled copy takes longer to end than the capture budget has left.
     state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",), cancel_s=3)
@@ -322,6 +323,9 @@ async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch)
         artifacts = await state.collect_artifacts()
     assert artifacts.events == RESULT + "\n" and artifacts.transcripts
     assert "cp -R" in commands[-1] and not logs.exists()
+    assert [record.getMessage() for record in caplog.records if record.name == adapter.LOG.name] == [
+        "Claude Code transcripts not copied: no result within 1.2s"
+    ]
 
 
 # A timeout(1) that signals only the process that it starts, as BusyBox's does, and uutils' with -s KILL.
