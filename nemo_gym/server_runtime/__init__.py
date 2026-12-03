@@ -103,6 +103,7 @@ if TYPE_CHECKING:
         ReverifyMode,
         SimpleResourcesServer,
         lost_session_verification,
+        normalize_tool_name,
         reject_partial_typed_seed,
     )
     from nemo_gym.server_runtime.base_server import (
@@ -280,6 +281,7 @@ _PUBLIC_API = {
     "lost_session_verification": "base_resources_server",
     "maybe_auto_expose": "mcp_auto_exposure",
     "next_attempt": "_checkpoint.control",
+    "normalize_tool_name": "base_resources_server",
     "reject_partial_typed_seed": "base_resources_server",
     "observe_llm_judge_grading": "verifier_observability",
     "observe_programmatic_grading": "verifier_observability",

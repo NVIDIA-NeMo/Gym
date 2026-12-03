@@ -45,6 +45,7 @@ from starlette.routing import Mount
 pytest.importorskip("mcp")
 
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient  # noqa: E402
+from nemo_gym.server_runtime import normalize_tool_name
 from nemo_gym.server_runtime.base_resources_server import (  # noqa: E402
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
@@ -54,7 +55,6 @@ from nemo_gym.server_runtime.base_resources_server import (  # noqa: E402
     ResourcesSeedSessionResponse,
     SimpleResourcesServer,
     mcp_session_token_serializer,
-    normalize_tool_name,
 )
 from nemo_gym.server_runtime.base_server import SimpleServer, run_session_secret  # noqa: E402
 from nemo_gym.server_runtime.mcp_auto_exposure import (  # noqa: E402
