@@ -30,11 +30,18 @@ def classify_opencode_run(
     session_id: str | None,
     stdout: str,
     continuation: bool,
+    capped: bool = False,
 ) -> OpenCodeRunOutcome:
-    """Require an OpenCode terminal result or a confirmed interrupted checkpoint."""
+    """Require an OpenCode terminal result or a confirmed interrupted checkpoint.
+
+    ``capped``: run_limits.mjs refused the run's next model call at ``max_turns``, and ``export`` leaves out the
+    message OpenCode opened for that call. ``opencode run`` exits 1 on the refusal, as on any error that ends a
+    session, and the run is incomplete on the turns it made.
+    """
     error = cleanup["error"] if cleanup is not None else None
     timed_out = bool(cleanup is not None and cleanup["timed_out"])
-    if cleanup is not None and cleanup["return_code"] not in (0, None) and not timed_out:
+    expected_exit = (0, None, 1) if capped else (0, None)
+    if cleanup is not None and cleanup["return_code"] not in expected_exit and not timed_out:
         error = error or f"OpenCode exited with code {cleanup['return_code']}"
     assistants = [message for message in export.get("messages", []) if message["info"].get("role") == "assistant"]
     for message in assistants:
@@ -54,7 +61,7 @@ def classify_opencode_run(
     if not assistants and not resumable_checkpoint:
         error = error or "OpenCode produced no assistant result"
     permission_denied = False
-    incomplete = timed_out
+    incomplete = timed_out or capped
     if assistants and not incomplete:
         last = assistants[-1]
         info = last["info"]
@@ -88,6 +95,8 @@ def classify_opencode_run(
         return OpenCodeRunOutcome(status="failed", error_type="server_error", error=error)
     if timed_out:
         return OpenCodeRunOutcome(status="incomplete", error_type="timeout")
+    if capped:
+        return OpenCodeRunOutcome(status="incomplete")
     if permission_denied:
         return OpenCodeRunOutcome(status="incomplete", error_type="permission_denied")
     if incomplete:

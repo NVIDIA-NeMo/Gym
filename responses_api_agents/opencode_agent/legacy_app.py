@@ -37,6 +37,10 @@ class OpenCodeLegacyAgent(OpenCodeAgent):
             raise HTTPException(
                 422, "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_turns is not None:
+            raise HTTPException(
+                422, "OpenCode requires an agent session for max_turns. Unset max_turns to run locally."
+            )
         if self.config.resources_server is None:
             raise HTTPException(422, "Local OpenCode /run requires resources_server")
         participant = self.checkpoint_participant
