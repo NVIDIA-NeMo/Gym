@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_gym.server_utils import ServerClient
 from resources_servers.cuagym import app as cuagym_app
@@ -524,3 +526,55 @@ def test_example_rows_are_self_contained() -> None:
             assert "launch_gui" not in code and "google-chrome" not in code
             compile(code, "<row-code>", "exec")
         assert "REWARD:" in info.eval_reward_code
+
+
+@pytest.mark.parametrize(
+    "config_name", [None, "cuagym", "cuagym_cc_authority", "cuagym_cc_authority_n2k2", "cuagym_cc_authority_n2k4"]
+)
+@pytest.mark.parametrize("normalize_override", [None, False])
+def test_configured_keyboard_behavior_reaches_browser_worker(
+    config_name: str | None, normalize_override: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = {}
+    if config_name is not None:
+        path = Path(__file__).resolve().parents[1] / "configs" / f"{config_name}.yaml"
+        loaded = OmegaConf.load(path)
+        values = OmegaConf.to_container(loaded.cuagym_resources_server.resources_servers.cuagym, resolve=True)
+    values.update(host="127.0.0.1", port=8080, name="cuagym", entrypoint="app.py")
+    if normalize_override is not None:
+        values["normalize_key_names"] = normalize_override
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.config = CuaGymResourcesServerConfig.model_validate(values)
+    worker.config.post_action_screenshot_delay_seconds = 0
+    worker.context = MagicMock(pages=[MagicMock(url="http://example.test")])
+    worker.page = worker.context.pages[0]
+    worker.page.bring_to_front = AsyncMock()
+    worker.task = MagicMock()
+    worker.typer = None
+    worker.pyautogui = MagicMock()
+    worker._internals_scope = None
+    worker._blocked_in_history = False
+    worker._screenshot = MagicMock(return_value=b"png")
+    worker.loop = asyncio.new_event_loop()
+
+    async def context(page) -> dict:
+        return {"current_tab_id": 0, "tab_count": 1, "tabs": []}
+
+    monkeypatch.setattr(cuagym_browser_worker, "tab_context", context)
+    try:
+        result = worker.step(
+            {
+                "name": "computer",
+                "call_id": "keyboard",
+                "arguments": {"actions": [{"action": "key_press", "keys": ["Command", "Return"]}]},
+            }
+        )
+    finally:
+        worker.loop.close()
+    assert result["tool_error"] is None
+    assert result["screenshot"] == b"png"
+    worker.pyautogui.hotkey.assert_called_once_with(
+        *(["Command", "Return"] if normalize_override is False else ["ctrl", "enter"])
+    )
+    worker.page.bring_to_front.assert_not_awaited()
