@@ -789,13 +789,8 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
             H2PingSidecarManager start_h2_ping_sidecar
             """,
         ),
-        **_names(
-            "nemo_gym.server_runtime.supervisor.server_supervisor",
-            "0.8.0",
-            """
-            ListConfig _resolve_under_cwd_or_install pprint
-            """,
-        ),
+        **_names("nemo_gym", "0.8.0", "_resolve_under_cwd_or_install"),
+        **_names("nemo_gym.server_runtime.supervisor.server_supervisor", "0.8.0", "ListConfig pprint"),
         **_names(
             "nemo_gym.server_runtime.ray_support",
             "0.8.0",
