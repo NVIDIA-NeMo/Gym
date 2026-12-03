@@ -1061,11 +1061,11 @@ def test_spark_declares_no_verifier_group(tmp_path, monkeypatch):
     declaration = server.sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
 
     assert declaration == {"sandbox_group": None, "verifier_mode": "none"}
-    assert ResourcesSeedSessionResponse(resources_session_id="s", **declaration).model_dump() == {
-        "resources_session_id": "s",
-        "resources_tools": None,
-        "sandbox_access": None,
-    }
+    # What the Environment Server reads back from the seed reply. Whether the dump keeps an explicit "none" differs
+    # between base versions; the parsed placement does not.
+    wire = ResourcesSeedSessionResponse(resources_session_id="s", **declaration).model_dump(mode="json")
+    seen = ResourcesSeedSessionResponse.model_validate(wire)
+    assert (seen.sandbox_group, seen.sandbox_access, seen.verifier_mode) == (None, None, "none")
 
 
 @pytest.mark.parametrize("dialect", ["spark", "postgres"])
