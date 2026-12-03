@@ -282,7 +282,9 @@ sandbox, so the task reaches the model without any credential in the sandbox. Th
   agent sandbox, declare it under `sandbox_config.sidecars` instead, as a sidecar with the same name, image and port.
 - The agent (mini-SWE or OpenCode) sets `model_sidecar`. At seed it stages the resolved `policy_model` settings in
   the sidecar, starts the model server there and waits for it. At session close it stops the server before it
-  releases the sandbox.
+  releases the sandbox. A stop that cannot be confirmed is reported as a `model_sidecar_shutdown_failed` observation
+  gap. It leaves `cleanup_confirmed`, which reports harness termination, as it was, and the owner's teardown removes
+  the sidecar.
 - The image has Gym and the vLLM model server already installed, and `python` resolves through its `PATH` unless
   `model_sidecar.python` names another interpreter. `upstream_base_url` is required. It is the task's own route to the
   model, which the provider's network must allow. The host's API key and default headers never reach the sidecar,

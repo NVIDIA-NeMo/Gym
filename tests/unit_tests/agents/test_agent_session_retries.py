@@ -609,7 +609,7 @@ async def test_an_unconfirmed_close_is_final_and_releases_the_session(agent):
 
     first = await agent.close_agent_session(request, _close(seed))
 
-    # A failed auxiliary stop is on the receipt. The agent does not hold the session for a retry.
+    # A final negative receipt is on the response. The agent does not hold the session for a retry.
     assert first.cleanup_confirmed is False
     assert agent._session_records[seed.agent_session_id].state is None
     assert await agent.close_agent_session(request, _close(seed)) == first

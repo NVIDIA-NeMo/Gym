@@ -451,9 +451,6 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                 await state.close(self.config.session_close_timeout_seconds)
             except BaseException:
                 raise AgentSessionSetupError(state, error=error) from error
-            if not state.session.cleanup_confirmed:
-                # A cleanup left unconfirmed, such as a model sidecar's stop, stays for the close to report.
-                raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
 
@@ -472,8 +469,6 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            # Only a sidecar adds cleanup whose outcome the close reports.
-            cleanup_confirmed=state.session.cleanup_confirmed if state.session.model_sidecar is not None else None,
             resources_cookies=state.resources_cookies,
         )
 

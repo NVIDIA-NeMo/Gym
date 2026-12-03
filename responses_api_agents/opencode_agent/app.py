@@ -2217,9 +2217,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             except BaseException:
                 LOG.exception("OpenCode seed cleanup failed; retaining session %s", body.agent_session_id)
                 raise AgentSessionSetupError(state, error=error) from error
-            if not state.session.cleanup_confirmed:
-                # A cleanup left unconfirmed, such as a model sidecar's stop, stays for the close to report.
-                raise AgentSessionSetupError(state, error=error) from error
             raise
         return state
 
