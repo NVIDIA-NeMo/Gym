@@ -29,10 +29,12 @@ if TYPE_CHECKING:
         AgentOutcomePolicyConfig,
         OutcomeAction,
         OutcomePolicyConfig,
+        agent_outcome_credentials_rejected,
         agent_outcome_policy,
         confirmed_policy_response_timeout,
         failure_outcome_policy,
         queued_policy_response_timeout,
+        report_rejected_request,
     )
     from nemo_gym.agents.agent_tools import (
         restricted_network_policy,
@@ -172,6 +174,7 @@ _PUBLIC_API = {
     "SandboxSessionCheckpoint": "utils.sandbox_session",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",
     "abandon_launch": "utils.supervisor_client",
+    "agent_outcome_credentials_rejected": "agent_outcome",
     "agent_outcome_policy": "agent_outcome",
     "assert_model_url_reachable_from_sandbox": "base_responses_api_agent",
     "check_agent_seed_rejected": "testing.agent_session_conformance",
@@ -179,6 +182,7 @@ _PUBLIC_API = {
     "check_restored": "utils.supervisor_client",
     "confirmed_policy_response_timeout": "agent_outcome",
     "queued_policy_response_timeout": "agent_outcome",
+    "report_rejected_request": "agent_outcome",
     "exec_idempotent": "utils.setup_retry",
     "exec_timeout": "utils.supervisor_client",
     "failure_outcome_policy": "agent_outcome",

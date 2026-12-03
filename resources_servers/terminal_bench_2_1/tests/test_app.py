@@ -135,7 +135,16 @@ class TestApp:
             call("bash /tests/test.sh", timeout_s=timeout),
         ]
 
-    async def test_create_sandbox_uses_start_with_setup(self, monkeypatch, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("config", "expected_image"),
+        [
+            ({}, "terminal-bench/test-task:latest"),
+            ({"image_rewrites": [{"from": "terminal-bench/", "to": "mirror/tb/"}]}, "mirror/tb/test-task:latest"),
+        ],
+    )
+    async def test_create_sandbox_uses_start_with_setup(
+        self, monkeypatch, tmp_path: Path, config, expected_image
+    ) -> None:
         sandbox = AsyncMock()
         sandbox.start_with_setup = AsyncMock(return_value=sandbox)
         monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
@@ -145,7 +154,7 @@ class TestApp:
         server = TerminalBench21ResourcesServer(
             config=TerminalBench21ResourcesServerConfig(
                 sandbox_provider="test",
-                sandbox_config={},
+                sandbox_config=config,
                 evaluation_timeout=30,
                 host="",
                 port=0,
@@ -166,7 +175,7 @@ class TestApp:
         assert result is sandbox
         sandbox.start_with_setup.assert_awaited_once()
         spec, setup = sandbox.start_with_setup.call_args.args
-        assert spec is not None
+        assert spec.image == expected_image
         sandbox.exec.return_value = MagicMock(return_code=0)
         await setup(sandbox)
         assert sandbox.exec.await_count == 2
@@ -339,13 +348,15 @@ def _recording_sandbox(uploads: dict[str, str]) -> AsyncMock:
 class TestPatchedUpload:
     async def test_matching_patch_changes_only_the_uploaded_script(self, tmp_path: Path) -> None:
         (tmp_path / "test.sh").write_text("apt-get update\npytest\n")
-        (tmp_path / "test_outputs.py").write_text("apt-get update  # not a script\n")
+        (tmp_path / "test_outputs.py").write_text("apt-get update  # a Python test file\n")
+        (tmp_path / "notes.txt").write_text("apt-get update  # not a script\n")
         uploads: dict[str, str] = {}
 
         await _server()._upload_folder(_recording_sandbox(uploads), tmp_path, "/tests", PATCHES, TASK)
 
         assert uploads["/tests/test.sh"] == "apt-get update && echo patched\npytest\n"
-        assert uploads["/tests/test_outputs.py"] == "apt-get update  # not a script\n"
+        assert uploads["/tests/test_outputs.py"] == "apt-get update && echo patched  # a Python test file\n"
+        assert uploads["/tests/notes.txt"] == "apt-get update  # not a script\n"
 
     async def test_patch_may_match_any_one_script_in_the_folder(self, tmp_path: Path) -> None:
         (tmp_path / "helper.sh").write_text("echo helper\n")
@@ -371,7 +382,7 @@ class TestPatchedUpload:
 
         assert uploads == {f"/tests/{name}": content for name, content in scripts.items()}
         warning = warnings.getvalue()
-        assert "WARNING: terminal-bench/example: patches matched no .sh file" in warning
+        assert "WARNING: terminal-bench/example: patches matched no script" in warning
         assert "apt-get update" in warning
 
     async def test_task_without_patches_uploads_unchanged(self, tmp_path: Path) -> None:
@@ -399,7 +410,8 @@ def _configured_patches() -> list[tuple[str, str, str]]:
     ("subfolder", "task", "old"), _configured_patches(), ids=lambda value: str(value).replace("\n", " ")[:40]
 )
 def test_configured_patches_match_the_pinned_task_scripts(subfolder: str, task: str, old: str) -> None:
-    scripts = (PINNED_TASKS / task.split("/", 1)[1] / subfolder).rglob("*.sh")
+    folder = PINNED_TASKS / task.split("/", 1)[1] / subfolder
+    scripts = [*folder.rglob("*.sh"), *folder.rglob("*.py")]
     assert any(old in script.read_text() for script in scripts)
 
 
