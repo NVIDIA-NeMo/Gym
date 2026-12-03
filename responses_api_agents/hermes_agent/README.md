@@ -148,6 +148,12 @@ carry the same reason but stay infrastructure failures. When Hermes stops
 continuing a truncated reply, Gym keeps each continuation fragment (with its token IDs) instead of the single
 stitched reply Hermes writes.
 
+Hermes collapses repeated `(tool name, arguments)` calls within a turn, keeping the first call after
+its normal validation and ID normalization. JSON key order and whitespace do not evade that collapse.
+Gym preserves the resulting single execution, history entry, and tool result. Model-call and token capture
+retain the original full batch and its tokens; the existing `all_captured` forest policy selects whole calls
+without inventing executions or results for the suppressed calls.
+
 Images: user messages, earlier user turns included, may hold base64 data-URI `input_image` parts (PNG, JPEG, GIF
 or WebP). Each is checked with `nemo_gym.core.MediaFile`, and its media type is corrected to match its bytes. Hermes
 gets them as Chat Completions `image_url` parts in their original order and sends them to the model unresized.
