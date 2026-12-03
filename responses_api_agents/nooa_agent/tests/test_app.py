@@ -279,22 +279,10 @@ async def test_sessions_and_required_grants_are_validated_before_execution(monke
     body = NeMoGymResponseCreateParamsNonStreaming(input="task")
     with pytest.raises(HTTPException, match="requires an agent session"):
         await instance.responses(request(), body)
-    with pytest.raises(HTTPException, match="direct HTTP"):
-        await open_session(
-            instance,
-            tool_accesses=[
-                {
-                    "kind": "mcp",
-                    "name": "tools",
-                    "required": True,
-                    "connection": {"transport": "streamable_http", "url": "http://resources/mcp"},
-                }
-            ],
-        )
     req = await open_session(instance)
     with pytest.raises(HTTPException, match="rollout route"):
         await instance.responses(request(session_id="session", rollout_id="other"), body)
-    with pytest.raises(HTTPException, match="direct HTTP grant"):
+    with pytest.raises(HTTPException, match="Resource tools require a direct HTTP or MCP grant"):
         await instance.responses(req, body.model_copy(update={"tools": [{"type": "function", "name": "tool"}]}))
     runner_run.assert_not_called()
     await close(instance)

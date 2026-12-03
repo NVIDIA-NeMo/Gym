@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from collections.abc import Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -204,8 +205,12 @@ def create_agent_class_with_resource_methods(
     *,
     dispatcher: ResourceToolDispatcher,
     tools: list[Any],
+    attributes: Mapping[str, Any] | None = None,
 ) -> type[Any]:
-    """Create a per-rollout agent subclass exposing resource methods directly."""
+    """Create a per-rollout agent subclass exposing resource methods directly.
+
+    ``attributes`` adds objects the agent reaches as ``self.<name>``, such as connected MCP servers.
+    """
 
     seen: set[str] = set()
     methods: dict[str, Any] = {"__module__": agent_class.__module__}
@@ -240,6 +245,18 @@ def create_agent_class_with_resource_methods(
         methods[name] = method
 
     methods["__gym_resource_method_names__"] = tuple(name for name in methods if name != "__module__")
+    annotations: dict[str, Any] = {}
+    for name, value in (attributes or {}).items():
+        if not name.isidentifier() or name.startswith("_"):
+            raise ValueError(f"agent attribute name must be a public Python identifier, received {name!r}")
+        if name in seen or hasattr(agent_class, name):
+            raise ValueError(f"duplicate or conflicting agent attribute name {name!r}")
+        seen.add(name)
+        methods[name] = value
+        annotations[name] = type(value)
+    if annotations:
+        methods["__annotations__"] = annotations
+    methods["__gym_attribute_names__"] = tuple(annotations)
     metaclass = type(agent_class)
     execution = getattr(agent_class, "_execution_config", None)
     if execution is None:

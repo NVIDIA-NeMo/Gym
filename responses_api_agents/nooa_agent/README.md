@@ -119,10 +119,18 @@ a configured provider, seeding fails before inference. NOOA closes its worker an
 Resources owns their teardown. NOOA stops its own sandboxes, including after failed or cancelled runtime setup.
 
 `network_access` controls agent-owned sandboxes: `inherit` keeps provider defaults, `model_only` allows the model
-host, and `model_and_tools` also allows direct HTTP tool hosts. Restricted modes require an offline runtime bundle
+host, and `model_and_tools` also allows the tool hosts of direct HTTP and MCP grants. Restricted modes require an offline runtime bundle
 and a provider that enforces network policies. Required tool grants blocked by `model_only`, conflicting explicit
 network policies, unsupported providers and restricted settings on borrowed sandboxes are rejected before creation.
-MCP grants remain a separate capability; this change does not add MCP transport support.
+
+NOOA accepts a direct HTTP grant (at most one) and MCP grants (streamable HTTP). An agent whose constructor takes
+`mcp_servers` (Atom's `nooa_atom.gym:AtomHarness`) receives each MCP grant as an inline definition
+`{url, headers, transport, required}` under its attribute-safe name. The harness approves those servers for that
+session, connects them before the first turn, and its child sessions inherit them. Any other NOOA agent gets each
+server as `self.<name>`, with one typed method per MCP tool, connected before the agent is built. A required server
+that cannot connect fails the rollout. An optional server that cannot connect is skipped with a warning. When an
+environment grants both transports for the same server (`<name>.direct_http` and `<name>`, each optional), NOOA
+keeps the direct grant, so the model does not see each tool twice.
 
 When `runtime_wheelhouse` is supplied, its wheels, Python archive, source identity and platform define the worker
 runtime. The controller uses the bundle directly and needs neither Git nor a checkout. It validates the bundle's
