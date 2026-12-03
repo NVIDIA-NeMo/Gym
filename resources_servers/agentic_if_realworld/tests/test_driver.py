@@ -585,6 +585,7 @@ def test_adaptive_capture_selected_parameters_and_resume(
 
 
 GYM_RECEIPT = {"status": "generated", "response_format": "gym_responses_v1"}
+SYNTHETIC_TOOL_CALL = {"id": "call", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
 
 
 def raw_receipt(finish, **message):
@@ -650,11 +651,13 @@ def raw_receipt(finish, **message):
         (raw_receipt("stop"), {"usage": {"output_tokens": 5}}, True),
         (raw_receipt("length"), {"usage": {"output_tokens": 32768}}, True),
         (raw_receipt("repetition"), {"usage": {"output_tokens": 5}}, True),
-        # A generation the provider cancelled or filtered, a tool call and any other ending are not.
+        # So is a tool call the request never offered, whichever finish reason the provider gives it.
+        (raw_receipt("tool_calls", tool_calls=[{"id": "call"}]), {"usage": {"output_tokens": 5}}, True),
+        (raw_receipt("stop", tool_calls=[{"id": "call"}]), {"usage": {"output_tokens": 5}}, True),
+        (raw_receipt("function_call", function_call={"name": "call"}), {"usage": {"output_tokens": 5}}, True),
+        # A generation the provider cancelled or filtered and any other ending are not.
         (raw_receipt("abort"), {"usage": {"output_tokens": 5}}, False),
         (raw_receipt("content_filter"), {"usage": {"output_tokens": 5}}, False),
-        (raw_receipt("tool_calls"), {"usage": {"output_tokens": 5}}, False),
-        (raw_receipt("stop", tool_calls=[{"id": "call"}]), {"usage": {"output_tokens": 5}}, False),
         (raw_receipt(None), {"usage": {"output_tokens": 5}}, False),
         (raw_receipt(["stop"]), {"usage": {"output_tokens": 5}}, False),
         ({"status": "generated", "response": {"choices": []}}, {"usage": {"output_tokens": 5}}, False),
@@ -686,6 +689,8 @@ def test_model_responded_only_when_the_model_ended_the_generation(receipt, respo
         # The model server hands reasoning to the converter inside think tags.
         ({"content": "<think>thinking</think>"}, "stop", {}, True),
         ({"content": "<think>thinking</think>"}, "length", {}, True),
+        # A tool call the request never offered: the profile's agent does not run it.
+        ({"content": None, "tool_calls": [SYNTHETIC_TOOL_CALL]}, "tool_calls", {}, True),
         ({"content": "partial"}, "content_filter", {}, False),
     ],
 )
@@ -716,6 +721,8 @@ def test_model_responded_on_the_agent_response_to_each_ending(message, finish, e
             rollout_id="synthetic",
             task_id="synthetic",
             collect_trajectory=True,
+            # As config.yaml sets it.
+            execute_tools=False,
         )
     )
     rollout = {"response": projected.model_dump(mode="json")}
@@ -730,6 +737,7 @@ STREAMED_ENDINGS = {
     "repetition_finish": ({"content": "again again"}, {"finish_reason": "repetition"}),
     "empty": ({"content": ""}, {"finish_reason": "stop"}),
     "reasoning_only": ({"reasoning_content": "thinking"}, {"finish_reason": "stop"}),
+    "tool_call": ({"tool_calls": [{"index": 0, **SYNTHETIC_TOOL_CALL}]}, {"finish_reason": "tool_calls"}),
     "provider_cancelled": ({"content": "partial"}, {"finish_reason": "abort"}),
 }
 
@@ -738,6 +746,9 @@ STREAMED_ENDINGS = {
     "endings,outcome",
     [
         (["length", "repetition", "empty", "reasoning_only", "repetition_finish"], "undelivered"),
+        (["tool_call"] * 5, "undelivered"),
+        (["tool_call", "provider_cancelled", "tool_call", "tool_call", "tool_call"], "masked"),
+        (["tool_call", "complete"], "judged"),
         (["length", "provider_cancelled", "length", "length", "length"], "masked"),
         (["provider_cancelled"] * 5, "masked"),
         (["length", "complete"], "judged"),

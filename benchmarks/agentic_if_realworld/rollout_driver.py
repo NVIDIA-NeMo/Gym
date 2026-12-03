@@ -451,10 +451,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
 def model_responded(receipt: dict, rollout: dict) -> bool:
     """Return whether the model itself ended an attempt's generation, with a complete answer or not.
 
-    True only for an ending the model owns: it stopped by itself, at its output cap or for repetition. False for
-    a provider or transport error, a request refused before generation (it has no output tokens, such as one beyond
-    the context window), a generation the provider cancelled or filtered, a raw receipt that carries a tool call
-    and any other ending: none is the model's failure.
+    True only for an ending the model owns: it stopped by itself (with text, with nothing or with a tool call the
+    request never offered), at its output cap or for repetition. False for a provider or transport error, a request
+    refused before generation (it has no output tokens, such as one beyond the context window), a generation the
+    provider cancelled or filtered and any other ending: none is the model's failure.
     """
     response = rollout.get("response") or {}
     if (
@@ -471,17 +471,16 @@ def model_responded(receipt: dict, rollout: dict) -> bool:
             # The agent marks a turn the model ended with reasoning only, or with nothing, this way.
             ended = (response.get("metadata") or {}).get("ng_termination_reason")
             return ended in {"incomplete_reasoning", "empty_output"}
+        # A completed response that holds a tool call is the model's ending too: the agent does not run the call.
         return (status, reason) in {("completed", None), ("incomplete", "max_output_tokens")}
     # A raw receipt keeps the provider's own finish reason; "abort" is a generation the provider cancelled.
     # The tuple compares by equality, so a finish reason that is not a string is simply not the model's.
     choices = (receipt.get("response") or {}).get("choices")
     if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
         return False
-    message = choices[0].get("message")
-    return (
-        choices[0].get("finish_reason") in ("stop", "length", "repetition")
-        and isinstance(message, dict)
-        and not (message.get("tool_calls") or message.get("function_call"))
+    finish = choices[0].get("finish_reason")
+    return finish in ("stop", "length", "repetition", "tool_calls", "function_call") and isinstance(
+        choices[0].get("message"), dict
     )
 
 

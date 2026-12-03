@@ -527,9 +527,20 @@ def test_sse_replay_terminal_and_native_rejection(tmp_path):
     path.write_text(event({"content": "partial"}))
     with pytest.raises(ValueError, match="terminal"):
         replay_sse(path)
-    path.write_text(event({"tool_calls": [{"name": "forbidden"}]}, "tool_calls"))
-    with pytest.raises(ValueError, match="Native"):
-        replay_sse(path)
+    # A tool call is saved as the model's reply, with its deltas as received, and is never a delivery.
+    call = [{"index": 0, "function": {"name": "forbidden", "arguments": "{}"}}]
+    for finish, refusal in [("tool_calls", "Incomplete"), ("stop", "Native")]:
+        path.write_text(event({"tool_calls": call}) + event({}, finish) + "data: [DONE]\n\n")
+        replayed = replay_sse(path, require_done=True)
+        assert replayed["choices"][0]["message"]["tool_calls"] == [call]
+        assert replayed["choices"][0]["finish_reason"] == finish
+        with pytest.raises(ValueError, match=refusal):
+            delivered(replayed)
+    path.write_text(event({"function_call": {"name": "forbidden"}}) + event({}, "function_call") + "data: [DONE]\n\n")
+    replayed = replay_sse(path, require_done=True)
+    assert replayed["choices"][0]["message"]["function_call"] == [{"name": "forbidden"}]
+    with pytest.raises(ValueError, match="Incomplete"):
+        delivered(replayed)
 
 
 @pytest.mark.parametrize(
