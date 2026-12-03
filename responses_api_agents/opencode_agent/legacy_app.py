@@ -37,6 +37,10 @@ class OpenCodeLegacyAgent(OpenCodeAgent):
             raise HTTPException(
                 422, "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.pin_task_date:
+            raise HTTPException(
+                422, "OpenCode states the task's date only in agent sessions. Set pin_task_date=false to run locally."
+            )
         if self.config.resources_server is None:
             raise HTTPException(422, "Local OpenCode /run requires resources_server")
         participant = self.checkpoint_participant

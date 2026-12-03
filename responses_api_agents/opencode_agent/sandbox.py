@@ -42,6 +42,8 @@ from responses_api_agents.opencode_agent.opencode2.store import message_labels, 
 from responses_api_agents.opencode_agent.runtime import (
     REQUIRED_MCP_PLUGIN_FILE,
     REQUIRED_MCP_PLUGIN_SOURCE,
+    TASK_DATE_PLUGIN_FILE,
+    TASK_DATE_PLUGIN_SOURCE,
     TASK_ENVIRONMENT_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_SOURCE,
 )
@@ -124,10 +126,10 @@ printf '{"HOME": %s, "XDG_DATA_HOME": %s, "XDG_CONFIG_HOME": %s, "XDG_CACHE_HOME
 
 
 def runner_setup(directory: str, private_directories: list[str]) -> str:
-    """Bash run in the sandbox before the CLI: fresh receipt, task directories, private directories."""
+    """Bash run in the sandbox before the CLI: fresh receipts, task directories, private directories."""
     return (
         # Never accept an initialization receipt left by an earlier invocation.
-        f"rm -f -- {quote(f'{directory}/task-environment.ready')} || exit 1\n"
+        f"rm -f -- {quote(f'{directory}/task-environment.ready')} {quote(f'{directory}/task-date.ready')} || exit 1\n"
         f"task_env={quote(f'{directory}/task-env.json')}\n"
         + _TASK_ENV_SETUP
         + f"mkdir -p -- {' '.join(quote(path) for path in private_directories)}\n"
@@ -240,6 +242,8 @@ class OpenCodeSandboxSession(AgentSessionState):
     opencode2: bool = False
     # Whether the OpenCode 2 plugin records model-call labels, which it does with model-call capture on.
     model_call_labels: bool = False
+    # Whether launches state the task's date through task_date.mjs (pin_task_date), so a run needs its receipt.
+    pins_task_date: bool = False
     _export_gaps: list[ObservationGap] = field(default_factory=list, init=False, repr=False)
     # Gaps of the latest capture's store translation, added to that capture's observations.
     _capture_gaps: list[ObservationGap] = field(default_factory=list, init=False, repr=False)
@@ -531,6 +535,13 @@ class OpenCodeSandboxSession(AgentSessionState):
                 TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{self.session.session_dir}/{TASK_ENVIRONMENT_PLUGIN_FILE}"
             )
         directory = self.session.session_dir
+        if payload.get("task_date") is not None:
+            await self.session.sandbox.upload(TASK_DATE_PLUGIN_SOURCE, f"{directory}/{TASK_DATE_PLUGIN_FILE}")
+            await upload_text(
+                self.session.sandbox,
+                path=f"{directory}/task-date.json",
+                text=json.dumps({"day": payload["task_date"]}),
+            )
         if payload.get("gzip_requests_enabled"):
             await self.session.sandbox.upload(REQUEST_GZIP_SCRIPT, f"{directory}/request_gzip.mjs")
             await self.session.sandbox.upload(
@@ -930,10 +941,10 @@ class OpenCodeSandboxSession(AgentSessionState):
             return await self._read_export(directory)
         try:
             await self._check_task_environment()
-        except Exception as error:
+        except Exception:
             # A process can exhaust its relative budget before plugins load.
             # Accept only an empty OpenCode checkpoint and confirmed timeout;
-            # any newly accepted input still requires the task-environment receipt.
+            # any newly accepted input still requires the plugins' receipts.
             if (
                 self.harness_session_id is not None
                 and (previous_session_id is None or self.harness_session_id == previous_session_id)
@@ -944,9 +955,7 @@ class OpenCodeSandboxSession(AgentSessionState):
                 and export.get("messages") == []
             ):
                 return export_text
-            raise RuntimeError(
-                format_error_message("OpenCode task environment initialization was not confirmed", stderr=self.stderr)
-            ) from error
+            raise
         return export_text
 
     async def _read_export(self, directory: Path) -> str:
@@ -961,13 +970,17 @@ class OpenCodeSandboxSession(AgentSessionState):
             ) from error
 
     async def _check_task_environment(self) -> None:
-        try:
-            if await self.read_text("task-environment.ready") != "ready\n":
-                raise ValueError("Invalid task environment initialization receipt")
-        except Exception as error:
-            raise RuntimeError(
-                format_error_message("OpenCode task environment initialization was not confirmed", stderr=self.stderr)
-            ) from error
+        """Require the receipt of each plugin the run depends on: the task environment's, and with ``pins_task_date``
+        task_date.mjs's. OpenCode logs a plugin that fails to load and runs on without it."""
+        receipts = [("task-environment.ready", "OpenCode task environment initialization was not confirmed")]
+        if self.pins_task_date:
+            receipts.append(("task-date.ready", "OpenCode's task date was not confirmed: task_date.mjs did not load"))
+        for name, message in receipts:
+            try:
+                if await self.read_text(name) != "ready\n":
+                    raise ValueError(f"Invalid receipt {name}")
+            except Exception as error:
+                raise RuntimeError(format_error_message(message, stderr=self.stderr)) from error
 
     @property
     def store_directory(self) -> str:
