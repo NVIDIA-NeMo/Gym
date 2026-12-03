@@ -64,7 +64,7 @@ from resources_servers.competitive_coding_challenges.app import (
     CompetitiveCodingChallengesResourcesServerConfig,
     CompetitiveCodingChallengesVerifyRequest,
 )
-from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY, CCCEvaluator
+from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY, SANDBOX_KILLS_KEY, CCCEvaluator
 from resources_servers.competitive_coding_challenges.split_problem_metadata import split_problem_metadata
 
 
@@ -1245,6 +1245,39 @@ class TestLentVerifierGroup:
         placement, other = ("(lent)", "(own)") if lent else ("(own)", "(lent)")
         assert placement in message and other not in message
         assert "prob-1" in message and VERIFIER_ERROR in message and "runner failed" in message
+
+    @pytest.mark.parametrize("lent", [True, False], ids=["lent", "own"])
+    async def test_a_grade_the_sandbox_killed_in_is_scored_as_graded_and_warned_about(
+        self, monkeypatch, caplog, lent
+    ) -> None:
+        """A kill or refused fork during a grade changes nothing in the row: the official judge scores a submission
+        that forks or allocates until refused 0 too. The server only warns, since a sandbox too small for the grade
+        fails correct code the same way."""
+        kills = {"pids.events max": 3, "memory.events oom_kill": 1}
+        results = iter([self._RESULT, {**self._RESULT, SANDBOX_KILLS_KEY: kills}])
+
+        async def _graded(*_args, **_kwargs):
+            return dict(next(results))
+
+        async def _borrow(access):
+            return _LentSandbox()
+
+        monkeypatch.setattr(ccc_app, "borrow", _borrow)
+        monkeypatch.setattr(ccc_app, "evaluate_in_lent_sandbox", _graded)
+        monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", _graded)
+        server = self._server()
+        request = _lent_request() if lent else _make_verify_request()
+
+        with caplog.at_level(logging.WARNING, logger=ccc_app.LOG.name):
+            plain = await server.verify(request)
+            assert "process slots" not in caplog.text
+            killed = await server.verify(request)
+
+        assert killed.model_dump() == plain.model_dump()
+        assert (killed.mask_sample, killed.failure_kind) == (False, None) and killed.reward > 0
+        [message] = [record.getMessage() for record in caplog.records if "process slots" in record.getMessage()]
+        assert f"the {'lent' if lent else 'own'} sandbox that graded problem prob-1" in message
+        assert "(memory.events oom_kill +1, pids.events max +3)" in message and "correct code 0" in message
 
     async def test_aggregate_metrics_count_masked_rows_by_failure_kind(self) -> None:
         """Masked rows never reach compute_metrics, so a sandbox outage shows only in these counts."""

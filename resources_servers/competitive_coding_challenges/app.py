@@ -46,6 +46,7 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from nemo_gym.verification import SandboxVerificationError
 from resources_servers.competitive_coding_challenges.ccc_eval import (
     GRADED_ANSWER_KEY,
+    SANDBOX_KILLS_KEY,
     CCCEvaluator,
     extract_final_code_block,
 )
@@ -486,6 +487,18 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             details = {"error": str(e)}
             failure_kind, failure_reason = VERIFIER_ERROR, str(e)
 
+        if kills := details.pop(SANDBOX_KILLS_KEY, None):
+            # Scored as graded, as the official judge scores a submission that forks or allocates until refused. A
+            # sandbox too small for the grade fails correct code the same way, so make that visible.
+            LOG.warning(
+                "competitive_coding_challenges: the %s sandbox that graded problem %s killed processes for memory or "
+                "refused forks (%s). The row is scored as graded, but a sandbox too small in memory or process slots "
+                "scores correct code 0: if this repeats across rows, give that sandbox more memory or a higher process "
+                "limit, or lower test_batch_size",
+                "lent" if body.ng_sandbox_access is not None else "own",
+                body.problem_id,
+                ", ".join(f"{name} +{count}" for name, count in sorted(kills.items())),
+            )
         answer = details.pop(GRADED_ANSWER_KEY, None)
         if answer is None:
             answer = extract_final_code_block(generation, ("cpp",))

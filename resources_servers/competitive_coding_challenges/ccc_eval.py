@@ -143,6 +143,9 @@ def _exec_sync(tls: threading.local, sandbox: ShellSandbox, cmd: str, *, languag
 
 # Key under which eval_single returns the answer it graded (the extracted code block, before includes).
 GRADED_ANSWER_KEY = "graded_answer"
+# Key under which the sandbox runner adds the OOM kills and refused forks its sandbox counted during the grade; the
+# server logs them and leaves them out of the response.
+SANDBOX_KILLS_KEY = "sandbox_kills"
 
 SandboxFactory = Callable[[], ShellSandbox]
 

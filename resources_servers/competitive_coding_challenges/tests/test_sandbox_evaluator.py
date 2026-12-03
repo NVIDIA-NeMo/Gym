@@ -35,7 +35,7 @@ from nemo_gym.sandbox.providers import create_provider
 from nemo_gym.server_runtime import OwnedSandboxes, borrow
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.verification import RUNNER_FILE, SandboxVerificationError
-from resources_servers.competitive_coding_challenges.ccc_eval import _load_metadata_file
+from resources_servers.competitive_coding_challenges.ccc_eval import SANDBOX_KILLS_KEY, _load_metadata_file
 from resources_servers.competitive_coding_challenges.sandbox_evaluator import (
     _HARNESS_FILES,
     _RUNNER,
@@ -449,12 +449,17 @@ class TestUsableCpus:
 
 
 class TestCgroupKills:
-    """A grade during which the sandbox killed a process for its memory, or refused a fork, is the sandbox's size."""
+    """OOM kills and refused forks during a grade: counted on the runner's own cgroup, and reported with the grade,
+    which stands."""
 
     @pytest.mark.parametrize(
         "proc, files, expected",
         [
-            ("0::/\n", {"memory.events": "low 0\nhigh 0\nmax 0\noom 1\noom_kill 1\n", "pids.events": "max 2\n"}, 3),
+            (
+                "0::/\n",
+                {"memory.events": "low 0\nhigh 0\nmax 0\noom 1\noom_kill 1\n", "pids.events": "max 2\n"},
+                {"memory.events oom_kill": 1, "pids.events max": 2},
+            ),
             # Docker's --cgroupns=host: the own cgroup sits under the host's root; an ancestor's counters are others'.
             (
                 "0::/system.slice/docker-abc.scope\n",
@@ -462,7 +467,7 @@ class TestCgroupKills:
                     "system.slice/docker-abc.scope/memory.events": "oom_kill 1\n",
                     "system.slice/memory.events": "oom_kill 5\n",
                 },
-                1,
+                {"memory.events oom_kill": 1},
             ),
             (
                 "9:memory:/docker/abc\n8:pids:/docker/abc\n",
@@ -470,11 +475,15 @@ class TestCgroupKills:
                     "memory/docker/abc/memory.oom_control": "oom_kill_disable 0\nunder_oom 0\noom_kill 2\n",
                     "pids/docker/abc/pids.events": "max 1\n",
                 },
-                3,
+                {"memory.oom_control oom_kill": 2, "pids.events max": 1},
             ),
             # cgroup v1 in Docker: the mount is the container's own cgroup, which /proc names from the host's root.
-            ("9:memory:/docker/abc\n", {"memory/memory.oom_control": "oom_kill 4\n"}, 4),
-            ("0::/\n", {}, 0),
+            (
+                "9:memory:/docker/abc\n",
+                {"memory/memory.oom_control": "oom_kill 4\n"},
+                {"memory.oom_control oom_kill": 4},
+            ),
+            ("0::/\n", {}, {}),
         ],
         ids=["v2", "v2-host-cgroupns", "v1-nested", "v1-mount-is-own", "none"],
     )
@@ -489,12 +498,16 @@ class TestCgroupKills:
         assert _load_runner().cgroup_kills(mount, proc_cgroup) == expected
 
     @pytest.mark.parametrize("killed", [False, True])
-    def test_a_grade_the_sandbox_killed_in_fails_instead_of_scoring(
+    def test_a_grade_the_sandbox_killed_in_stands_and_carries_the_counts_that_rose(
         self, tmp_path: Path, monkeypatch, killed: bool
     ) -> None:
+        """The official judge scores a submission that forks or allocates until refused 0, so the grade stands; the
+        server warns from the counts, since a sandbox too small for the grade fails correct code the same way."""
         runner = _load_runner()
         monkeypatch.setattr(runner, "usable_cpus", lambda: 8.0)
-        counts = iter([3, 4 if killed else 3])  # before and after the grade
+        before = {"memory.events oom_kill": 2, "pids.events max": 3}
+        after = {**before, "pids.events max": 5} if killed else before
+        counts = iter([before, after])
         monkeypatch.setattr(runner, "cgroup_kills", lambda: next(counts))
 
         class _Evaluator:
@@ -513,13 +526,10 @@ class TestCgroupKills:
         )
         result = tmp_path / "result.json"
 
-        if killed:
-            with pytest.raises(SystemExit, match="ran out of memory or process slots"):
-                runner.main(request, result)
-            assert not result.exists()
-        else:
-            runner.main(request, result)
-            assert json.loads(result.read_text()) == {"score": 0.0}
+        runner.main(request, result)
+
+        reported = {SANDBOX_KILLS_KEY: {"pids.events max": 2}} if killed else {}
+        assert json.loads(result.read_text()) == {"score": 0.0, **reported}
 
     def test_the_kill_baseline_is_read_once_this_runner_holds_the_sandbox(self, tmp_path: Path, monkeypatch) -> None:
         """A runner an earlier /verify left in a lent group may still be grading: what it is killed for before this
@@ -529,9 +539,9 @@ class TestCgroupKills:
         order = []
         monkeypatch.setattr(runner.fcntl, "flock", lambda *_args: order.append("lock"))
 
-        def kills() -> int:
+        def kills() -> dict[str, int]:
             order.append("kills")
-            return 0
+            return {}
 
         monkeypatch.setattr(runner, "cgroup_kills", kills)
 

@@ -39,7 +39,7 @@ import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from ccc_eval import CCCEvaluator
+from ccc_eval import SANDBOX_KILLS_KEY, CCCEvaluator
 
 
 # NeMo Skills sandbox default RLIMIT_AS/RLIMIT_DATA (NEMO_SKILLS_SANDBOX_MEM_LIMIT, 50 GiB).
@@ -167,8 +167,8 @@ def _cgroup_cpu_quotas(cgroup_root: Path, proc_cgroup: Path) -> list[float]:
     return quotas
 
 
-def cgroup_kills(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SELF_CGROUP) -> int:
-    """OOM kills and refused forks counted on this process's own cgroup.
+def cgroup_kills(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SELF_CGROUP) -> dict[str, int]:
+    """OOM kills and refused forks counted on this process's own cgroup, by counter (``"<file> <field>"``).
 
     cgroup v2 counts them in ``memory.events`` (``oom_kill``, its descendants included) and ``pids.events`` (``max``);
     v1 in the memory controller's ``memory.oom_control`` and the pids controller's ``pids.events``. Only the own cgroup
@@ -184,7 +184,7 @@ def cgroup_kills(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SEL
         (cgroup_root / "memory", paths.get("memory", "/"), "memory.oom_control", "oom_kill"),
         (cgroup_root / "pids", paths.get("pids", "/"), "pids.events", "max"),
     )
-    kills = 0
+    kills: dict[str, int] = {}
     for mount, cgroup_path, name, field in counters:
         # The own cgroup, or the mount itself when it is the own cgroup (cgroup v1 in Docker, see _up_to_mount).
         levels = _up_to_mount(mount, cgroup_path)
@@ -193,7 +193,7 @@ def cgroup_kills(cgroup_root: Path = _CGROUP_ROOT, proc_cgroup: Path = _PROC_SEL
             for line in (own / name).read_text().splitlines():
                 key, _, value = line.partition(" ")
                 if key == field:
-                    kills += int(value)
+                    kills[f"{name} {field}"] = kills.get(f"{name} {field}", 0) + int(value)
         except (OSError, ValueError):
             continue
     return kills
@@ -238,8 +238,8 @@ def main(request_path: Path, result_path: Path) -> None:
         # or that ran on another worker) finishes before this one's tests start their wall-clock limits. The lock is
         # held until this process exits; the tests do not inherit it.
         fcntl.flock(os.open(request["lock_path"], os.O_RDWR | os.O_CREAT, 0o600), fcntl.LOCK_EX)
-    # Counted once this runner holds the sandbox: a kill during its grade is the sandbox's size, not the submission's
-    # score (a test's own memory limit is its ulimit, which fails the test without a kill).
+    # Counted once this runner holds the sandbox, so what a runner an earlier /verify left behind is killed for is not
+    # counted for this grade.
     kills_before = cgroup_kills()
     # Absolute: ccc_eval cds into per-test directories and exports TMPDIR relative to this path.
     work_dir = request_path.resolve().parent / "work"
@@ -257,13 +257,17 @@ def main(request_path: Path, result_path: Path) -> None:
     finally:
         if evaluator.pool is not None:
             evaluator.pool.shutdown(wait=True)
-    if cgroup_kills() > kills_before:
-        # A compile or test killed for the sandbox's memory, or a fork it refused, scores the submission 0. Fail the
-        # grade, which the server masks, as for too few CPUs.
-        sys.exit(
-            "the sandbox ran out of memory or process slots while grading (its cgroup counted an OOM kill or a refused "
-            "fork): give the grading sandbox more memory or a higher process limit, or lower test_batch_size"
-        )
+    rose = {
+        name: count - kills_before.get(name, 0)
+        for name, count in cgroup_kills().items()
+        if count > kills_before.get(name, 0)
+    }
+    if rose:
+        # A compile or test the sandbox killed for its memory, or whose fork it refused, failed, and the grade stands:
+        # the official judge scores a submission that forks or allocates until refused 0 too. The server warns, since a
+        # sandbox too small for the grade fails correct code the same way (a test's own memory limit is its ulimit,
+        # which fails the test without a kill).
+        result[SANDBOX_KILLS_KEY] = rose
     # Publish atomically so the server never reads a partially written result.
     pending = result_path.with_name(result_path.name + ".pending")
     pending.write_text(json.dumps(result), encoding="utf-8")
