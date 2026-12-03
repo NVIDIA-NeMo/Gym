@@ -271,6 +271,31 @@ async def test_a_setup_that_never_finishes_is_an_engine_failure(monkeypatch):
 
 @requires_fakesnow
 @pytest.mark.asyncio
+async def test_a_cancelled_request_holds_its_slot_until_its_query_stops():
+    # Review on #6483: cancelling the request (a client gone, a server shutting down) must stop and drain the worker
+    # before the semaphore slot is released, or the next query runs beside a still-running one.
+    from resources_servers.bird_sql.eval_utils import execute_snowflake_async
+
+    engine = _SlowEngine(query_s=0.5)
+    interrupts = []
+    engine.interrupt = lambda conn: interrupts.append(conn)
+    sem, sql = asyncio.Semaphore(1), 'SELECT "x" FROM "t"'
+    first = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
+    while engine.executed == 0:
+        await asyncio.sleep(0.01)
+    first.cancel()
+    second = asyncio.ensure_future(execute_snowflake_async(engine, DB_ID, sql, sem, timeout_s=30))
+    await asyncio.sleep(0)
+    first.cancel()  # a second cancel while it drains doesn't release the slot early either
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert engine.active == 0 and interrupts  # the cancelled query was interrupted and its thread has stopped
+    assert await second == [(1,)]
+    assert (engine.executed, engine.most_active, engine.active) == (2, 1, 0)
+
+
+@requires_fakesnow
+@pytest.mark.asyncio
 async def test_an_engine_that_times_out_itself_gets_the_buffer():
     # On an account the server stops the query at timeout_s; the client waits timeout_buffer_s longer for that verdict.
     assert await _run_three(_SlowEngine(query_s=0.3, timeout_buffer_s=1.0), timeout_s=0.1) == [[(1,)]] * 3
@@ -394,6 +419,14 @@ _TABLES = {
         ),
         ('SELECT DISTINCT a."n" FROM "Mixed Case" AS a JOIN "Mixed Case" AS b ON a."ID" = b."ID" ORDER BY "n"', None),
         ('SELECT DISTINCT "n" FROM "Mixed Case" AS a ORDER BY a."n"', None),
+        # A table alias can rename the table's columns (review on #6483): the new names are its columns.
+        ('SELECT a.y FROM "t" AS a(y)', None),
+        ('SELECT a.y, y FROM "t" AS a(y) WHERE a.y > 0 ORDER BY y', None),
+        ('SELECT a.z FROM "t" AS a(y)', "unknown_column:Z"),
+        # Every column renamed: the old name is gone (Snowflake and PostgreSQL both refuse a."x" here).
+        ('SELECT a."x" FROM "t" AS a(y)', "unknown_column:A.x"),
+        # Some renamed (the table's column order isn't known here): the old names stay accepted, the new ones too.
+        ('SELECT m.k, m."n" FROM "Mixed Case" AS m(k)', None),
     ],
 )
 def test_snowflake_rejection(sql, reason):

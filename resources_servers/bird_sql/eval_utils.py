@@ -528,7 +528,11 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
             if isinstance(column.this, exp.Star):
                 continue
             source = scope.sources.get(column.table) if column.table else None
-            if isinstance(source, exp.Table) and source.name in tables and column.name not in tables[source.name]:
+            if (
+                isinstance(source, exp.Table)
+                and source.name in tables
+                and column.name not in _table_columns(source, tables[source.name])
+            ):
                 return f"unknown_column:{column.table}.{column.name}"
             # A scope's columns can include a subquery's unqualified ones; each is judged in its own SELECT's scope.
             own = column.find_ancestor(exp.Select) is scope.expression
@@ -541,6 +545,17 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
             ):
                 return f"unknown_column:{column.name}"
     return None
+
+
+def _table_columns(table: Any, catalog: frozenset) -> set:
+    """The columns a catalog table shows under its alias. ``AS a(y)`` renames the table's columns in order; with every
+    column renamed only the new names exist. With fewer names than columns, which ones are renamed depends on the
+    table's column order, which the catalog doesn't keep, so the old names stay accepted beside the new ones."""
+    alias = table.args.get("alias")
+    renamed = {c.name for c in alias.columns} if alias is not None else set()
+    if renamed and len(alias.columns) >= len(catalog):
+        return renamed
+    return set(catalog) | renamed
 
 
 def _is_snowflake_infra_error(e: Exception) -> bool:
@@ -637,19 +652,32 @@ async def execute_snowflake_async(
         worker = asyncio.ensure_future(
             asyncio.to_thread(execute_snowflake, snowflake, db_id, sql, connections, cancelled, on_start)
         )
-        await asyncio.wait({worker, started}, timeout=_SNOWFLAKE_SETUP_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
-        if not worker.done() and not started.done():
-            await _stop_snowflake_worker(snowflake, worker, connections, cancelled)
-            raise RuntimeError(f"Snowflake engine took over {_SNOWFLAKE_SETUP_TIMEOUT_S:.0f}s to start a query")
-        deadline = timeout_s + getattr(snowflake, "timeout_buffer_s", 0.0)
-        elapsed = time.monotonic() - started.result() if started.done() else 0.0
         try:
-            return await asyncio.wait_for(asyncio.shield(worker), timeout=max(0.0, deadline - elapsed))
-        except (asyncio.TimeoutError, TimeoutError):
-            await _stop_snowflake_worker(snowflake, worker, connections, cancelled)
-            if raise_on_timeout:
-                raise asyncio.TimeoutError from None
-            return None
+            await asyncio.wait(
+                {worker, started}, timeout=_SNOWFLAKE_SETUP_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not worker.done() and not started.done():
+                await _stop_snowflake_worker(snowflake, worker, connections, cancelled)
+                raise RuntimeError(f"Snowflake engine took over {_SNOWFLAKE_SETUP_TIMEOUT_S:.0f}s to start a query")
+            deadline = timeout_s + getattr(snowflake, "timeout_buffer_s", 0.0)
+            elapsed = time.monotonic() - started.result() if started.done() else 0.0
+            try:
+                return await asyncio.wait_for(asyncio.shield(worker), timeout=max(0.0, deadline - elapsed))
+            except (asyncio.TimeoutError, TimeoutError):
+                await _stop_snowflake_worker(snowflake, worker, connections, cancelled)
+                if raise_on_timeout:
+                    raise asyncio.TimeoutError from None
+                return None
+        except asyncio.CancelledError:
+            # The request was cancelled: stop the query and wait for its thread before the slot is released, even if
+            # cancelled again meanwhile, then let the cancellation through.
+            stop = asyncio.ensure_future(_stop_snowflake_worker(snowflake, worker, connections, cancelled))
+            while not stop.done():
+                try:
+                    await asyncio.shield(stop)
+                except asyncio.CancelledError:
+                    continue
+            raise
 
 
 async def _stop_snowflake_worker(
