@@ -90,6 +90,8 @@ from nemo_gym.config.global_config import (
     SKILLS_REF_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
     allowed_agents_for,
     dataset_agent_pins,
     environment_server_agent_names,
@@ -188,6 +190,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     record_resubmit_offset as record_resubmit_offset,
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
+from nemo_gym.rollouts.token_metadata import strip_duplicate_token_metadata
 from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap, _turn_content
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
@@ -1292,6 +1295,11 @@ def _stamp_collector_fields(completed: "_CompletedRollout", result: dict[str, An
         result[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
     if completed.environment_server_type is not None:
         result[NG_RESULT_TYPE_KEY] = completed.environment_server_type
+    # Every record of a dataset that declares a taskset names it: an episode request in task_id, a flat row in the
+    # stamp collation wrote.
+    taskset = _materialized_taskset(row) or row.get(TASKSET_STAMP_KEY_NAME)
+    if taskset is not None:
+        result[TASKSET_STAMP_KEY_NAME] = taskset
 
 
 @dataclass
@@ -4091,6 +4099,7 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
+    _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
 
@@ -4665,6 +4674,8 @@ executions → not run again (left to recovery)
         # With --no-serve, local config may contain only collector options.
         # Fingerprint the running servers, as dispatch does, in every route mode.
         identity_client = environment_server_client or self.setup_server_client()
+        if self._on_deployment_config is not None:
+            self._on_deployment_config(identity_client.global_config_dict)
         global_config = (
             environment_server_client.global_config_dict
             if environment_server_client is not None
@@ -4814,6 +4825,7 @@ executions → not run again (left to recovery)
         observability_enabled = observability_enabled_from_config(global_config)
         model_call_payloads = model_call_payloads_from_config(global_config)
         row_media = row_media_from_config(global_config)
+        strip_token_metadata = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
         # Live health metrics follow the metrics exporter alone: `disable_health_check` only gates the post-run
         # report. A traced dispatch also gets a `gym.rollout.health` span, whatever the metrics exporter does.
         health_metrics_enabled = is_metrics_exporter_active()
@@ -5210,6 +5222,10 @@ executions → not run again (left to recovery)
                                 f"Mask reasons: {dict(mask_reasons)}. Aborting instead of collecting "
                                 "mostly token-less data."
                             )
+
+                # Last change to the record: everything that copies token metadata has been built by now.
+                if strip_token_metadata and not no_result:
+                    strip_duplicate_token_metadata(result)
 
                 if failure_class is not None:
                     result[NG_FAILURE_MAX_ATTEMPTS_KEY] = store.attempt_cap
@@ -6858,6 +6874,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 snapshot = await _enrich_run_result(
                     completed.row, record, rollout_latency_ms=completed.rollout_latency_ms, **options
                 )
+                if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
+                    strip_duplicate_token_metadata(record)
                 _reflect_enrichment(completed.result, record)
                 if row_media == "reference":
                     # Only the shard's row references its media; the returned result keeps it inline. A staged

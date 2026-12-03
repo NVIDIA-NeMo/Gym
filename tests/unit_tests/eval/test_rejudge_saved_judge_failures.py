@@ -296,6 +296,61 @@ def test_a_judge_failure_of_either_class_binds_its_rejudgment_and_a_repeat_failu
     assert not is_rejudgment_failure_of(classless, again)  # a classless saved result is not a judge failure
 
 
+# A saved answer with usage, as the response schema of the collecting run wrote it.
+USAGE_ANSWER = ANSWER | {
+    "usage": {"input_tokens": 3, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2}
+}
+
+
+def _reparsed(answer: dict) -> dict:
+    """``answer`` as a newer response schema parses it again: two fields the saved answer lacks, with no value."""
+    details = answer["usage"]["input_tokens_details"] | {"cache_write_tokens": None}
+    return answer | {"prompt_cache_options": None, "usage": answer["usage"] | {"input_tokens_details": details}}
+
+
+def test_a_rejudgment_binds_its_saved_answer_when_the_schema_adds_or_drops_empty_fields(tmp_path):
+    _, (first, *_) = _run(tmp_path, judge_failures=1, failure_fields={"response": USAGE_ANSWER | {"user": None}})
+    failure = first | {"_ng_run_id": "run-1", "_ng_attempt_index": 0}
+    scored = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | {
+        "failure_kind": None,
+        "mask_sample": False,
+        "reward": 1.0,
+        "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+    }
+    again = failure | {"_ng_failure_id": "judge-again", "_ng_rejudged_failure_id": failure["_ng_failure_id"]}
+    saved = failure["response"]
+    # Fields added with no value, and an empty field dropped, leave the saved answer as it was.
+    for same in (_reparsed(saved), {k: v for k, v in saved.items() if k != "user"}):
+        assert is_rejudgment_of(failure, scored | {"response": same})
+        assert is_rejudgment_failure_of(failure, again | {"response": same})
+    # A field added with a value, a changed value or a dropped value is another answer.
+    for other in (
+        _reparsed(saved) | {"prompt_cache_options": {"key": "k"}},
+        saved | {"id": "resp_other"},
+        {k: v for k, v in saved.items() if k != "usage"},
+        saved | {"output": [{"type": "message"}]},
+    ):
+        assert not is_rejudgment_of(failure, scored | {"response": other})
+        assert not is_rejudgment_failure_of(failure, again | {"response": other})
+
+
+async def test_a_grade_returned_with_a_newer_response_schema_settles_the_judge_failure(tmp_path, monkeypatch):
+    output, [failure] = _run(tmp_path, judge_failures=1, failure_fields={"response": USAGE_ANSWER})
+
+    async def reply(task, json):
+        # The resources server parses the saved answer with its own response schema and returns it with the grade.
+        return json | {"response": _reparsed(json["response"]), "reward": 1.0}
+
+    posted = _verifier(monkeypatch, reply)
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert posted == [failure["_ng_task_index"]]
+    scored, failed, pending = _state(output)
+    assert scored[logical_rollout_id(failure)] == 1.0 and failed == [] and pending == {}
+    assert due_judge_failures(output) == []
+
+
 async def test_a_run_without_due_judge_failures_judges_nothing(tmp_path, monkeypatch):
     output, _ = _run(tmp_path, judge_failures=0)
 

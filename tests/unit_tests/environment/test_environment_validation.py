@@ -664,11 +664,28 @@ def test_manifest_resolves_taskset_datasets_through_environment(tmp_path: Path, 
     assert len(report.datasets) == len(tasksets)
     assert resolve_config_servers(config_path) == ("demo", "simple_agent")
 
-    # Every declared taskset must be checked, even if another route already resolved.
-    del config["environment_server_routes"]["demo:test"]
+    # Every declared taskset's route must be checked, even if another route already resolved.
+    config["environment_server_routes"]["demo:test"] = "demo_agent"
     config_path.write_text(yaml.safe_dump(config))
-    with pytest.raises(EnvironmentValidationError, match="No Environment Server route for taskset 'demo:test'"):
+    with pytest.raises(EnvironmentValidationError, match="route 'demo_agent' must name an Environment Server"):
         validate_environment(path)
+
+
+def test_manifest_resolves_an_unrouted_taskset_like_a_flat_dataset(tmp_path: Path) -> None:
+    # Without a route, a taskset only names the tasks: the dataset resolves through the agent that binds its resources
+    # server, as a dataset without a taskset does.
+    path = _asset(tmp_path)
+    config_path = path.with_name("config.yaml")
+    config = yaml.safe_load(config_path.read_text())
+    agent = config["demo_agent"]["responses_api_agents"]["simple_agent"]
+    (dataset,) = agent.pop("datasets")
+    config["demo_resources"]["resources_servers"]["demo"]["datasets"] = [dict(dataset, taskset="demo")]
+    config_path.write_text(yaml.safe_dump(config))
+
+    report = validate_environment(path, sync=True)
+
+    assert next(c.name for c in report.components if c.role == "agent_server") == "demo_agent"
+    assert resolve_config_servers(config_path) == ("demo", "simple_agent")
 
 
 def _manifest(*, kind: str = "environment", profile: str = "custom-gym-verifier") -> dict:

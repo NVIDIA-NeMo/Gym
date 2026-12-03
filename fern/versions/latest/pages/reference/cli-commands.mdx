@@ -1071,7 +1071,7 @@ gym eval resubmit GYM_JOB_ID BENCHMARK [options]
 | `--recover` | Decide from the run's saved evidence first: do nothing when it is complete, re-judge saved answers when only judge failures remain, and queue only within the stored retry and walltime budgets. |
 | `--inspect` | With `--recover`: report the decision and the gates without dispatching anything. |
 | `--record PATH` | With `--inspect`: read a submission record (`gym-job.json`) without the local job index. |
-| `--run-dir PATH` | Restore a lost job-index entry from the run's `gym-job.json`; see [Job Records](/orchestration/job-records#restoring-a-lost-index-entry). Writes the index, also with `--inspect`. |
+| `--run-dir PATH` | Restore a lost job-index entry from the run's `gym-job.json`; see [Job Records](/orchestration/job-records#restoring-a-lost-index-entry). Writes the index, also with `--inspect`. Refused when the index has the submission in another run directory. |
 | `--max-walltime HH:MM:SS`, `--walltime-reason TEXT` | With `--recover`: raise the run's Slurm walltime and chain cap, never below the recorded walltime; journaled in `walltime-extension-journal.jsonl`. Also queues the fresh restart of a run that ended before its task inventory was written. |
 | `--extend-retries N` | With `--recover`: add N infrastructure retries on top of the configured cap; the spent count is kept and the extension is journaled. |
 | `--extend-attempts N` | With `--recover`: add N (1 to 100) attempts per rollout on top of the saved `max_rollout_attempts`, so rollouts that used every attempt on infrastructure failures or allocation cuts run again; a rollout that ended with a model failure never does. Journaled. |
