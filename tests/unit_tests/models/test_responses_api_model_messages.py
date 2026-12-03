@@ -152,6 +152,18 @@ class TestDefaultMessagesRoute:
         assert result.status_code == 200
         assert server.last_params.model_dump(exclude_unset=True).get("reasoning") == reasoning
 
+    def test_forwarding_the_effort_is_refused_where_the_server_would_drop_it(self) -> None:
+        class _TextOnlyConfig(BaseResponsesAPIModelConfig):
+            def reasoning_effort_unsupported_reason(self) -> str:
+                return "the backend takes a prompt only"
+
+        settings = {"host": "0.0.0.0", "port": 8099, "entrypoint": "", "name": ""}
+        assert not _TextOnlyConfig(**settings).forward_anthropic_reasoning_effort
+        with pytest.raises(
+            ValueError, match="forward_anthropic_reasoning_effort is not supported: the backend takes a prompt only"
+        ):
+            _TextOnlyConfig(**settings, forward_anthropic_reasoning_effort=True)
+
     def test_nonleading_system_message_becomes_user_message_when_configured(self) -> None:
         body = {
             "model": "synthetic",
