@@ -1,0 +1,51 @@
+name: OpenCode audit comparison
+on:
+  push:
+    branches: [glovisotto/opencode-audit-comparison]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+      - name: Install pinned runtime
+        env:
+          GYM_DIAGNOSTIC_NPM_AUDIT: 'true'
+        run: |
+          export NPM_CONFIG_PREFIX="$RUNNER_TEMP/harness-runtime"
+          source scripts/ci/setup_dev.sh
+          python -m scripts.harness_conformance.ci install --harness opencode
+          echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
+          dirname "$(command -v uv)" >> "$GITHUB_PATH"
+      - name: Compare both full suites and reverse the startup comparison
+        shell: bash
+        run: |
+          results="$RUNNER_TEMP/audit-results"
+          mkdir -p "$results"
+          python3 scripts/harness_conformance/observe_startup.py "$results/timing.jsonl" &
+          observer=$!
+          trap 'kill "$observer" || true' EXIT
+          for trial in on off off-repeat on-repeat; do
+            args=()
+            if [[ "$trial" == *repeat ]]; then args=(--scenario tool_success); fi
+            if [[ "$trial" == on* ]]; then export GYM_DIAGNOSTIC_NPM_AUDIT=true; else export GYM_DIAGNOSTIC_NPM_AUDIT=false; fi
+            code=0
+            .venv/bin/python -m scripts.run_harness_conformance --harness opencode --timeout 90 --gate-tier P1 --output "$results/$trial" "${args[@]}" || code=$?
+            echo "$code" > "$results/$trial.exit"
+          done
+          test "$(cat "$results/off.exit")" = 0
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: opencode-audit-comparison
+          path: ${{ runner.temp }}/audit-results
+          retention-days: 7
