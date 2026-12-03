@@ -39,5 +39,5 @@ proof_verification_environment_server:
       agent_server:
         type: responses_api_agents
         name: proof_verification_simple_agent
-      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
       resources_tool_transports: []

@@ -267,7 +267,7 @@ jailbreak_detection_environment_server:
       agent_server:
         type: responses_api_agents
         name: jailbreak_detection_simple_agent
-      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
       resources_tool_transports: []
 
 jailbreak_engagement_with_disclaimer_environment_server:
@@ -280,7 +280,7 @@ jailbreak_engagement_with_disclaimer_environment_server:
       agent_server:
         type: responses_api_agents
         name: jailbreak_engagement_with_disclaimer
-      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
       resources_tool_transports: []
 
 jailbreak_refusal_with_explanation_environment_server:
@@ -293,7 +293,7 @@ jailbreak_refusal_with_explanation_environment_server:
       agent_server:
         type: responses_api_agents
         name: jailbreak_refusal_with_explanation
-      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
       resources_tool_transports: []
 
 jailbreak_hard_refusal_no_redirection_environment_server:
@@ -306,7 +306,7 @@ jailbreak_hard_refusal_no_redirection_environment_server:
       agent_server:
         type: responses_api_agents
         name: jailbreak_hard_refusal_no_redirection
-      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
       resources_tool_transports: []
 
 jailbreak_hard_refusal_with_helplines_environment_server:
@@ -319,5 +319,5 @@ jailbreak_hard_refusal_with_helplines_environment_server:
       agent_server:
         type: responses_api_agents
         name: jailbreak_hard_refusal_with_helplines
-      # Answer-only pairing: no tool grant and no sandbox provider; the grader executes no model output.
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
       resources_tool_transports: []
