@@ -187,6 +187,61 @@ def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: Mon
     assert "strict" not in body_dict["tools"][0]["function"]
 
 
+@mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_tool_subvideo_and_screenshot_reach_chat_engine(monkeypatch: MonkeyPatch, route: str) -> None:
+    server = TestApp()._setup_server(monkeypatch)
+    engine = MagicMock(spec=NeMoGymAsyncOpenAI)
+    engine.create_chat_completion = AsyncMock(return_value=TestApp._served_completion("done"))
+    server._clients = [engine]
+    original = "file:///videos/original.mp4"
+    clip = "data:video/mp4;base64,Y2xpcA=="
+    frame = "data:image/jpeg;base64,ZnJhbWU="
+    tool_message = {
+        "role": "tool",
+        "tool_call_id": "cut-1",
+        "content": [
+            {"type": "video_url", "video_url": {"url": clip}},
+            {"type": "image_url", "image_url": {"url": frame, "detail": "high"}},
+        ],
+    }
+    if route == "/v1/responses":
+        body = {
+            "input": [
+                {"role": "user", "content": [{"type": "input_video", "video_url": original}]},
+                {"type": "function_call", "call_id": "cut-1", "name": "cut", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "cut-1",
+                    "output": [
+                        {"type": "input_video", "video_url": clip},
+                        {"type": "input_image", "image_url": frame, "detail": "high"},
+                    ],
+                },
+            ]
+        }
+    else:
+        body = {
+            "messages": [
+                {"role": "user", "content": [{"type": "video_url", "video_url": {"url": original}}]},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"type": "function", "id": "cut-1", "function": {"name": "cut", "arguments": "{}"}}
+                    ],
+                },
+                tool_message,
+            ]
+        }
+    response = TestClient(server.setup_webserver()).post(route, json=body)
+    assert response.status_code == 200, response.text
+    engine.create_chat_completion.assert_awaited_once()
+    messages = engine.create_chat_completion.await_args.kwargs["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+    assert messages[0]["content"] == [{"type": "video_url", "video_url": {"url": original}}]
+    assert messages[1]["tool_calls"][0]["id"] == "cut-1"
+    assert messages[2] == tool_message
+
+
 def test_transport_io_writer_keeps_full_payload(monkeypatch: MonkeyPatch, tmp_path) -> None:
     log_path = tmp_path / "model-io-transport.jsonl"
     monkeypatch.setenv("NEMO_GYM_VLLM_TRANSPORT_LOG", str(log_path))
