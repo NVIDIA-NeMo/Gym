@@ -129,11 +129,11 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
 
     def _verify_body(self, request: SingleAgentTurnRequest, agent_response: NeMoGymResponse) -> dict[str, Any]:
         body = super()._verify_body(request, agent_response)
-        if self.config.forward_verifier_group and isinstance(request, _FlatRequest):
+        if self.config.forward_verifier_group:
             # A nested task_data field of the same name is task-authored. Only the flat /run caller groups rollouts.
             body.pop("_ng_group_id", None)
             body.pop("_ng_group_attempt", None)
-            if request.verifier_group is not None:
+            if isinstance(request, _FlatRequest) and request.verifier_group is not None:
                 body["_ng_group_id"], body["_ng_group_attempt"] = request.verifier_group
         return body
 
