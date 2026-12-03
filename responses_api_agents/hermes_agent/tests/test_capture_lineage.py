@@ -119,8 +119,11 @@ SCENARIOS = {
 def test_every_hermes_call_after_the_first_resolves_to_the_call_before_it(tmp_path, scenario) -> None:
     replies, max_turns = SCENARIOS[scenario]
     with _ModelServer(replies) as model:
-        _run(_payload(model.base_url, max_turns=max_turns), tmp_path)
+        output = _run(_payload(model.base_url, max_turns=max_turns), tmp_path)
 
+    # Only the requests carry the served text: Hermes' saved history keeps its own text.
+    saved = [message["content"] or "" for message in output["result"]["messages"] if message["role"] == "assistant"]
+    assert saved and all("<think>" not in text and text == text.strip() for text in saved), saved
     assert len(model.requests) == len(replies)
     decisions = _resolutions(model.requests, replies)
     # The strict fingerprint matches (no fallback reason): the history Hermes sent holds the served text and IDs.
