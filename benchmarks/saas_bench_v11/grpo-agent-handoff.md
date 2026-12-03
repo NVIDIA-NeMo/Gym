@@ -17,6 +17,8 @@ and preparation are described separately in the
 handoff for the receiving agent; site account, network, GPU and container
 bindings must be established on that cluster before submitting a training job.
 
+AGA deployment paths and current wrapper-v2 evaluation/training bindings: [AGA ARM64 site handoff](aga-arm64.md).
+
 ## Sources and evidence boundary
 
 | Component | Source/pin |
