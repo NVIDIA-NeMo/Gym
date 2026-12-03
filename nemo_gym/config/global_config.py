@@ -159,6 +159,9 @@ OBSERVABILITY_ENABLED_KEY_NAME = "observability_enabled"
 # Agents add the /ng-rollout/<id> prefix to model calls without capturing them, so model servers know the rollout.
 ROLLOUT_CORRELATION_KEY_NAME = "rollout_correlation"
 MODEL_CALL_CAPTURE_DIR_KEY_NAME = "model_call_capture_dir"
+TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME = "token_ids_in_all_trajectory_fields"
+# How capture files store each call: ``full`` or ``delta``. See ``nemo_gym/models/capture_format.py``.
+MODEL_CALL_CAPTURE_FORMAT_KEY_NAME = "model_call_capture_format"
 # Run-wide training-token capture settings.
 # See ``nemo_gym/models/token_capture/config.py``.
 TOKEN_CAPTURE_BLOCK = "token_id_capture"
@@ -226,6 +229,8 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     OBSERVABILITY_ENABLED_KEY_NAME,
     ROLLOUT_CORRELATION_KEY_NAME,
     MODEL_CALL_CAPTURE_DIR_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
+    MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
     MODEL_CALL_SAMPLING_BLOCK,
     COMPONENT_NAME_KEY_NAME,
@@ -1750,7 +1755,8 @@ For example, on the command line:
                 # Iterate without resolving so a missing ('???') element doesn't raise mid-swap (it's
                 # a scalar, so it's skipped here and reported later by raise_on_missing_values).
                 for i in range(len(v)):
-                    if isinstance(v, ListConfig) and OmegaConf.is_missing(v, i):
+                    # An interpolated item is not resolved here: it may need a value the planning process lacks.
+                    if isinstance(v, ListConfig) and (OmegaConf.is_missing(v, i) or OmegaConf.is_interpolation(v, i)):
                         continue
                     inner_v = v[i]
                     if isinstance(inner_v, (DictConfig, dict)):
