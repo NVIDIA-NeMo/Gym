@@ -682,3 +682,29 @@ async def test_unavailable_exec_status_is_not_reported_as_process_exit():
     with pytest.raises(NgFailureEvent, match="Model sidecar status unavailable") as failure:
         runtime.check_running()
     assert failure.value.failure_kind == MODEL_TRANSPORT_ERROR
+
+
+def test_the_sidecar_gets_the_telemetry_settings_when_telemetry_is_on(monkeypatch):
+    monkeypatch.setenv("NEMO_GYM_OTEL_ENABLED", "1")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4317")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer secret")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=Bearer secret")
+    monkeypatch.setenv("UNRELATED_SECRET", "x")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env["NEMO_GYM_OTEL_ENABLED"] == "1"
+    assert spec.env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] == "http://collector:4317"
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in spec.env
+    assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in spec.env
+    assert "UNRELATED_SECRET" not in spec.env
+
+
+def test_the_sidecar_gets_no_telemetry_settings_when_telemetry_is_off(monkeypatch):
+    monkeypatch.delenv("NEMO_GYM_OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("NEMO_LENS_ENABLED", raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector:4317")
+
+    (spec,) = ModelSidecarConfig(image="gym-model:1", upstream_base_url="https://inference.example/v1").sidecars()
+
+    assert spec.env == {}
