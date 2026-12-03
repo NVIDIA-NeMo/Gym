@@ -430,12 +430,11 @@ def _build_agent_to_resources_server_mapping(
     mapping = _agent_to_rs_mapping_from_agent_blocks(global_config_dict)
     if mapping:
         return mapping
-    try:
-        return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
-    except ConfigError:
-        # Several resources servers: the environment servers' pairs route their agents, and every row can still
-        # route by its task_source or environment server stamp, so an empty mapping is not an error.
+    if len(_resources_server_names(global_config_dict)) > 1:
+        # The environment servers' pairs route their agents, and every row can still route by its task_source or
+        # environment server stamp, so an empty mapping is not an error.
         return _agent_to_rs_mapping_from_environment_server_blocks(global_config_dict)
+    return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
 
 
 def _selected_atif_resources_server_routes(
@@ -1112,12 +1111,12 @@ async def _guard_reverify_mode(config: RolloutReverificationConfig) -> Optional[
         return None
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
-    if not _agent_to_rs_mapping_from_agent_blocks(server_client.global_config_dict):
-        # Without agent routes a row may route by its stamps to any resources server in the config.
-        agent_to_rs = {
-            **agent_to_rs,
-            **{name: name for name in _resources_server_names(server_client.global_config_dict)},
-        }
+    # A row's task_source or environment server stamp can route it to any declared resources server, whatever the
+    # agent routes say, so check them all.
+    agent_to_rs = {
+        **agent_to_rs,
+        **{name: name for name in _resources_server_names(server_client.global_config_dict)},
+    }
     non_stateless_rs = await _check_reverify_mode(server_client, agent_to_rs)
     if not non_stateless_rs:
         return None
