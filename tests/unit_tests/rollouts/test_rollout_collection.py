@@ -17005,6 +17005,17 @@ class TestRunRecordWriter:
 
         assert received == []
 
+    def test_records_orjson_cannot_encode_are_written_readable(self, tmp_path: Path) -> None:
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+
+        received: list[dict] = []
+        writer = _RunRecordWriter(tmp_path, "step_1", sink=lambda kind, record: received.append(record))
+        writer.write({TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, "reward": 1.0, "arguments": {"n": 2**70 + 1}})
+
+        [saved] = self._lines(writer.rollouts_fpath)
+        assert type(saved["arguments"]["n"]) is float and saved["arguments"]["n"] == float(2**70 + 1)
+        assert received == [saved]
+
     def test_a_sink_that_raises_leaves_the_record_and_later_records_in_place(self, tmp_path: Path) -> None:
         from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
 

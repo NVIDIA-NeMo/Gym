@@ -186,7 +186,7 @@ from nemo_gym.rollouts.rollout_recovery import (
 from nemo_gym.rollouts.rollout_recovery import (
     record_resubmit_offset as record_resubmit_offset,
 )
-from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
+from nemo_gym.rollouts.rollout_store import RolloutStore, dumps_rollout, incomplete_run_export_error
 from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
@@ -1566,17 +1566,17 @@ class _RunRecordWriter:
                 if self._status_expected is not None and self._status_written >= self._status_expected:
                     self.flush_status()
                 return None
-            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted_rollout_record(result))
+            kind, fpath, line = "omitted", self.failures_fpath, dumps_rollout(omitted_rollout_record(result))
         elif result.get(NG_FAILURE_CLASS_KEY) is not None:
             # The cap this attempt ran under travels with it, as collection stamps it from the run manifest.
             kind, fpath = "failure", self.failures_fpath
-            line = orjson.dumps(
+            line = dumps_rollout(
                 result
                 if NG_FAILURE_MAX_ATTEMPTS_KEY in result
                 else {**result, NG_FAILURE_MAX_ATTEMPTS_KEY: get_max_rollout_attempts()}
             )
         else:
-            kind, fpath, line = "rollout", self.rollouts_fpath, orjson.dumps(result)
+            kind, fpath, line = "rollout", self.rollouts_fpath, dumps_rollout(result)
         staged = self._staging is not None
         # A staging folder is this writer's alone; a later writer of the same shard is noticed when it publishes.
         with nullcontext() if staged else self._locked() as lock:
@@ -4388,7 +4388,7 @@ class RolloutCollectionHelper(BaseModel):
                 ),
                 rows,
                 results,
-                [[orjson.dumps(r)] for r in results],
+                [[dumps_rollout(r)] for r in results],
             )
         with config.materialized_jsonl_fpath.open() as f:
             original_input_rows = list(map(orjson.loads, tqdm(f, desc="Reading materialized input rows")))
@@ -4972,7 +4972,7 @@ executions → not run again (left to recovery)
                 )
                 upload_spool = output_files.enter_context(upload_spool_fpath.open("w+b"))
                 for record in store.selected_records("success").values():
-                    upload_spool.write(orjson.dumps(_rollout_for_export(record.read())) + b"\n")
+                    upload_spool.write(dumps_rollout(_rollout_for_export(record.read())) + b"\n")
             if run_timing is not None:
 
                 async def _timing_heartbeat() -> None:
@@ -5142,7 +5142,7 @@ executions → not run again (left to recovery)
                     rows.append(row)
                     results.append(result)
                 if upload_spool is not None:
-                    upload_spool.write(orjson.dumps(_rollout_for_export(result)) + b"\n")
+                    upload_spool.write(dumps_rollout(_rollout_for_export(result)) + b"\n")
 
                 dispatch_name = self._dispatch_name(row)
                 if completed.run_error is not None:
@@ -7239,7 +7239,7 @@ class RolloutAggregationHelper(BaseModel):
             try:
                 with os.fdopen(fd, "wb") as out:
                     for r in results:
-                        out.write(orjson.dumps(r) + b"\n")
+                        out.write(dumps_rollout(r) + b"\n")
                     out.flush()
                     os.fsync(out.fileno())
                 if prior_mode is not None:
