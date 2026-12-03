@@ -291,7 +291,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     applies_model_sampling = True
     response_model = SingleAgentTurnResponse
     # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
-    # refuses a provider no other process can connect to, such as the local provider that runs commands on this host.
+    # checks that another process can connect to the provider. Local borrowers must run on the same host and account.
     lends_sandboxes: ClassVar[bool] = True
     # The base class starts the attempt sandbox from sandbox_config through self.sandboxes, so startup checks that
     # block's network rule against sandbox_provider.

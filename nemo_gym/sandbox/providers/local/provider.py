@@ -62,10 +62,16 @@ class LocalProvider:
         default_timeout_s: float = 180.0,
         concurrency: int = 8,
     ) -> None:
-        self._workspace_root = Path(workspace_root).expanduser() if workspace_root else None
+        self._workspace_root = (
+            Path(workspace_root).expanduser().resolve() if workspace_root else Path(tempfile.gettempdir())
+        )
         self._shell = shell
         self._default_timeout_s = default_timeout_s
         self._semaphore = LocalProvider._semaphores.setdefault(concurrency, asyncio.Semaphore(concurrency))
+
+    def workspace_path(self, sandbox_id: str, *, workdir: str | None) -> Path:
+        """The absolute workspace shared with processes that borrow this local sandbox."""
+        return Path(workdir).expanduser().resolve() if workdir else self._workspace_root / sandbox_id
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         """A caller-supplied workdir is theirs to keep. One we allocate is ours to delete."""
@@ -85,12 +91,9 @@ class LocalProvider:
                 f"Commands run unconfined on the host."
             )
         sandbox_id = f"local-{uuid.uuid4().hex[:12]}"
-        if spec.workdir:
-            workspace, owned = Path(spec.workdir).expanduser(), False
-        else:
-            root = self._workspace_root or Path(tempfile.gettempdir())
-            workspace, owned = root / sandbox_id, True
-        workspace.mkdir(parents=True, exist_ok=True)
+        workspace = self.workspace_path(sandbox_id, workdir=spec.workdir)
+        owned = not spec.workdir
+        workspace.mkdir(parents=True, exist_ok=not owned, mode=0o700 if owned else 0o777)
         return SandboxHandle(
             sandbox_id=sandbox_id,
             provider_name=self.name,

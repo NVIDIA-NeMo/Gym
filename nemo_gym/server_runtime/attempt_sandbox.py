@@ -149,8 +149,7 @@ class SandboxGroupSpec(BaseModel):
 class AttemptSandbox(BaseModel):
     """One attempt's sandbox groups as their Environment Server tracks them.
 
-    An episode that holds one is a restart (see ``BaseEnvironmentServer.seed_attempt_sandbox``), so no checkpoint
-    exports it, nor the declared files and environment variables in ``group``.
+    The local provider can allocate a host directory for the attempt without an image or an explicit workdir.
 
     Attributes:
         key: The agent's group's key in the server's ``OwnedSandboxes``, unique to the attempt; a separate verifier's
@@ -167,8 +166,8 @@ class AttemptSandbox(BaseModel):
     verifier_mode: VerifierMode = "none"
     group: SandboxGroupSpec | None = None
     verifier_group: SandboxGroupSpec | None = None
-    image: str
-    workdir: str
+    image: str | None
+    workdir: str | None
 
     @property
     def verifier_key(self) -> str:

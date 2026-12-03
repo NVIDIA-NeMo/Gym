@@ -6,6 +6,7 @@ import asyncio
 import json
 import typing
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,6 +34,7 @@ from nemo_gym.server_runtime import (
     OwnedSandboxes,
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
+    borrow,
 )
 from tests.helpers.single_agent_turn import _environment_server, _request, _Response
 
@@ -181,6 +183,53 @@ async def test_an_attempt_borrows_one_model_only_sandbox_for_its_turn_and_its_ve
     # It is stopped once the episode ends.
     assert provider.running() == []
     assert server.sandboxes.keys == []
+
+
+@pytest.mark.parametrize("supply_directory", [False, True])
+async def test_local_episode_lends_the_agent_workspace_to_the_verifier_and_releases_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, supply_directory: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    settings = {"network": "inherit", "ttl_s": 25200}
+    if supply_directory:
+        settings["workdir"] = "project"
+    server, client = _lending_server(None, sandbox_config=settings)
+    configs = OmegaConf.merge(client.global_config_dict, {"attempt_sandboxes": {"local": {"workspace_root": "runs"}}})
+    client.global_config_dict = configs
+    client.responses[0] = _Response({"resources_session_id": "resources-session", "verifier_mode": "shared"})
+    server.check_sandbox_provider()
+    grants = []
+    original = type(client).post
+
+    async def borrow_during_request(self, server_name, url_path, **kwargs):
+        reply = await original(self, server_name, url_path, **kwargs)
+        if url_path not in {"/v1/agent_sessions", "/verify"}:
+            return reply
+        key = "sandbox_access" if url_path == "/v1/agent_sessions" else NG_SANDBOX_ACCESS_KEY
+        grant = SandboxAccess.model_validate(self.calls[-1][2]["json"][key])
+        grants.append(grant)
+        workspace = await borrow(grant, named_configs=configs)
+        try:
+            if url_path == "/v1/agent_sessions":
+                assert (await workspace.exec("printf 42 > answer")).return_code == 0
+            else:
+                assert (await workspace.exec("cat answer")).stdout == "42"
+        finally:
+            await workspace.disconnect()
+        return reply
+
+    monkeypatch.setattr(type(client), "post", borrow_during_request)
+    result = await server.run_request(_request())
+    assert result.failure is None, result.failure
+    first, second = grants
+    assert first == second
+    directory = Path(first.workdir)
+    if supply_directory:
+        assert directory == tmp_path / "project" and (directory / "answer").read_text() == "42"
+    else:
+        assert directory.parent == tmp_path / "runs" and not directory.exists()
+    with pytest.raises(ValueError, match="expired"):
+        await borrow(first, named_configs=configs)
 
 
 async def test_a_resources_server_that_lends_a_sandbox_of_its_own_fails_the_attempt_and_none_is_started() -> None:

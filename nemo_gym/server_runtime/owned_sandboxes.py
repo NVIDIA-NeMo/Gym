@@ -123,6 +123,7 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxSnapshot,
     provider_capabilities,
 )
+from nemo_gym.sandbox.providers.local.provider import LocalProvider
 from nemo_gym.sandbox.providers.registry import create_provider
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.utils.network_policy import reachable_host
@@ -1034,7 +1035,7 @@ class OwnedSandboxes:
         if not self._pending:
             self._none_pending.set()
 
-    async def access(self, key: str, *, workdir: str, provider_config_ref: str | None = None) -> SandboxAccess:
+    async def access(self, key: str, *, workdir: str | None, provider_config_ref: str | None = None) -> SandboxAccess:
         """Access to ``key``'s current sandbox for a borrower, such as an agent that runs a harness in it.
 
         A restore rebuilds the sandbox from its snapshot under a new id, so a borrower that kept an older access must
@@ -1056,6 +1057,12 @@ class OwnedSandboxes:
         provider_config_ref = provider_config_ref or self._provider_config_ref
         if provider_config_ref is None:
             raise ValueError("lending needs provider_config_ref: the borrower resolves the provider by that name")
+        if isinstance(self._provider, LocalProvider) and workdir == entry.spec.workdir:
+            sandbox_id = entry.sandbox.sandbox_id
+            assert sandbox_id is not None
+            workdir = str(self._provider.workspace_path(sandbox_id, workdir=workdir))
+        if workdir is None:
+            raise ValueError("lending needs the sandbox working directory")
         descriptor = await entry.sandbox.serialize(scope="operate")
         connection = DirectSandboxConnection(provider_config_ref=provider_config_ref, descriptor=descriptor)
         return SandboxAccess(connection=connection, workdir=workdir)

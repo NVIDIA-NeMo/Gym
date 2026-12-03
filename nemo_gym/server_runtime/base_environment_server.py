@@ -57,6 +57,7 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxSidecars,
     SupportsSandboxSnapshot,
 )
+from nemo_gym.sandbox.providers.local.provider import LocalProvider
 from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
 from nemo_gym.server_runtime._checkpoint.errors import ControlError
@@ -886,7 +887,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             return None
         declared = (verifier_group if settings.verifier_sandbox is not None else None) or group or SandboxGroupSpec()
         image, workdir = declared.image or config.image, declared.workdir or config.workdir
-        if image is None or workdir is None:
+        if (image is None or workdir is None) and not isinstance(self.sandboxes.provider, LocalProvider):
             missing = " or ".join(name for name, value in (("image", image), ("workdir", workdir)) if value is None)
             raise self._attempt_sandbox_refusal(
                 f"the attempt's sandbox group has no {missing}: set it in sandbox_config or declare it in the seed's "
@@ -1078,13 +1079,15 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             sandbox = await self.sandboxes.create(key, spec)
             # Every borrower runs its commands in the working directory, and a provider need not create the one it
             # starts a sandbox with; where it does, this is a no-op.
-            made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
-            if made.error_type is not None or made.return_code != 0:
-                output = (made.stderr or made.stdout or "").strip()[:500]
-                raise RuntimeError(
-                    f"the working directory {workdir!r} could not be created "
-                    f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
-                )
+            if not isinstance(provider, LocalProvider):
+                assert workdir is not None
+                made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
+                if made.error_type is not None or made.return_code != 0:
+                    output = (made.stderr or made.stdout or "").strip()[:500]
+                    raise RuntimeError(
+                        f"the working directory {workdir!r} could not be created "
+                        f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
+                    )
             access = await self.sandboxes.access(key, workdir=workdir)
         except Exception as error:
             raise dependency_failure(
