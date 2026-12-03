@@ -51,6 +51,7 @@ if TYPE_CHECKING:
         exercise_verifier_fixture,
         load_verifier_fixture,
     )
+    from nemo_gym.verification.verifier_sandbox_pool import VerifierSandboxPool
 
 
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
@@ -63,6 +64,7 @@ _PUBLIC_API = {
     "SandboxVerificationConfig": "sandbox_verification",
     "SandboxVerificationError": "sandbox_verification",
     "VerifierFixture": "verifier_fixture",
+    "VerifierSandboxPool": "verifier_sandbox_pool",
     "call_judge": "judge",
     "exercise_verifier_fixture": "verifier_fixture",
     "is_judge_failure": "judge",

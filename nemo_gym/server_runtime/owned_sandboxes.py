@@ -616,19 +616,6 @@ def _name_of(provider: object) -> str:
 
 
 @dataclass
-class VerifierSandboxUse:
-    """One exclusive checkout. Mark it reusable only after the check and its cleanup completed."""
-
-    key: str
-    sandbox: AsyncSandbox
-    spec: SandboxSpec
-    expires_at: float
-    max_uses: int
-    uses: int = 0
-    reusable: bool = False
-
-
-@dataclass
 class _Entry:
     sandbox: AsyncSandbox
     spec: SandboxSpec
@@ -705,7 +692,6 @@ class OwnedSandboxes:
             snapshot_attempts=snapshot_attempts,
             snapshot_retry_delay_s=snapshot_retry_delay_s,
         )
-        self._idle_verifiers: list[VerifierSandboxUse] = []
         self._provider = provider
         self._owns_provider = owns_provider
         self._provider_config_ref = provider_config_ref
@@ -1057,44 +1043,6 @@ class OwnedSandboxes:
         if not self._pending:
             self._none_pending.set()
 
-    @contextlib.asynccontextmanager
-    async def verifier_use(self, spec: SandboxSpec, *, max_uses: int) -> AsyncIterator[VerifierSandboxUse]:
-        """Exclusively use one offline verifier sandbox. The owner retains every handle until stop succeeds."""
-        self._require_open()
-        use = next(
-            (entry for entry in reversed(self._idle_verifiers) if entry.spec == spec and entry.max_uses == max_uses),
-            None,
-        )
-        if use is not None:
-            # No await between selecting and removing: concurrent requests cannot take the same entry.
-            self._idle_verifiers.remove(use)
-            if time.monotonic() >= use.expires_at or self.get(use.key) is not use.sandbox:
-                await self._retire_verifier(use.key)
-                use = None
-        if use is None:
-            key = f"verifier/{secrets.token_hex(16)}"
-            expires_at = time.monotonic() + spec.ttl_s if spec.ttl_s is not None else float("inf")
-            sandbox = await self.create(key, spec)
-            use = VerifierSandboxUse(key, sandbox, spec, expires_at, max_uses)
-        use.uses += 1
-        use.reusable = False
-        try:
-            yield use
-        except BaseException:
-            use.reusable = False
-            raise
-        finally:
-            if use.reusable and use.uses < max_uses and not self._closed and time.monotonic() < use.expires_at:
-                self._idle_verifiers.append(use)
-            else:
-                await self._retire_verifier(use.key)
-
-    async def _retire_verifier(self, key: str) -> None:
-        try:
-            await self.stop(key)
-        except Exception:
-            LOGGER.warning("Could not stop verifier sandbox %s; its owner will retry at shutdown", key, exc_info=True)
-
     async def access(self, key: str, *, workdir: str, provider_config_ref: str | None = None) -> SandboxAccess:
         """Access to ``key``'s current sandbox for a borrower, such as an agent that runs a harness in it.
 
@@ -1146,7 +1094,6 @@ class OwnedSandboxes:
         Snapshots are not touched: the controller may still restore from them, and only its release deletes them.
         """
         self._closed = True
-        self._idle_verifiers.clear()
         # What runs now is stopped first: a create cancelled at shutdown may take its whole start to settle.
         running = [key for key in self._entries if key not in self._pending]
         await self._stop_at_shutdown(running)

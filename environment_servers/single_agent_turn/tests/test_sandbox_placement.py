@@ -100,7 +100,7 @@ async def test_an_offline_verifier_is_returned_after_each_episode_and_replaced_a
         sandbox_id = "sb-1" if index < 8 else "sb-2"
         assert access.connection.descriptor["sandbox_id"] == sandbox_id
         assert provider.running() == ([] if index == 7 else [sandbox_id])
-    await server.sandboxes.aclose()
+    await server.aclose_sandboxes()
     assert provider.running() == []
 
 

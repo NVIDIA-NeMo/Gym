@@ -27,7 +27,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
+from pydantic import BaseModel, Field, PositiveFloat, PositiveInt, PrivateAttr
 
 from nemo_gym.agents import SandboxPythonRuntime, SandboxRuntimeInstallError, probe_sandbox_platform
 from nemo_gym.config import ConfigError, ModelServerRef, get_global_config_dict
@@ -58,7 +58,7 @@ from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.server_runtime.owned_sandboxes import is_sandbox_config_error
 from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import call_judge, normalize_math_judge_verdict
+from nemo_gym.verification import VerifierSandboxPool, call_judge, normalize_math_judge_verdict
 
 
 LOG = logging.getLogger(__name__)
@@ -500,6 +500,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
     JUDGE_PARSING_ERROR_LABEL: ClassVar[str] = "judge_parsing_error"
 
     config: LibraryJudgeMathResourcesServerConfig
+    _verifier_pool: VerifierSandboxPool = PrivateAttr(default_factory=VerifierSandboxPool)
     # Startup checks that own_verifier_sandbox's provider applies no_network; its sandboxes start through this server's
     # owner for that provider field, which applies the rule.
     owned_sandbox_blocks: ClassVar[Mapping[str, str]] = {"own_verifier_sandbox": _OWN_VERIFIER_SANDBOX_PROVIDER}
@@ -709,6 +710,10 @@ Example output: "My final verdict is different [[A!=B]]"."""
             except Exception:
                 LOG.warning("math_with_judge could not release its client of the lent sandbox", exc_info=True)
 
+    async def aclose_sandboxes(self) -> None:
+        self._verifier_pool.close()
+        await super().aclose_sandboxes()
+
     async def _check_in_own_sandbox(
         self, expected_answer: str, generated_answer: str
     ) -> tuple[float, str | None, str]:
@@ -720,7 +725,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 image = config.image or self.config.verifier_sandbox_image
                 spec = owner.spec(config, image=image, workdir=config.workdir or VERIFIER_SANDBOX_WORKDIR)
                 use = await cleanup.enter_async_context(
-                    owner.verifier_use(spec, max_uses=self.config.verifier_sandbox_max_uses)
+                    self._verifier_pool.checkout(owner, spec, max_uses=self.config.verifier_sandbox_max_uses)
                 )
             except Exception as error:
                 if is_sandbox_config_error(error):

@@ -27,6 +27,7 @@ from pydantic import (
     JsonValue,
     PositiveFloat,
     PositiveInt,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
@@ -73,7 +74,7 @@ from nemo_gym.server_runtime.episode_tokens import (
     episode_token_secret,
 )
 from nemo_gym.server_runtime.episode_tools import EpisodeToolset, ToolArgumentsError, ToolCallRecord, ToolSpec
-from nemo_gym.server_runtime.owned_sandboxes import VerifierSandboxUse, check_network_rule, is_sandbox_config_error
+from nemo_gym.server_runtime.owned_sandboxes import check_network_rule, is_sandbox_config_error
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import (
@@ -86,6 +87,7 @@ from nemo_gym.server_runtime.tool_access import (
     ToolAccess,
 )
 from nemo_gym.telemetry.concurrency import MeteredSemaphore
+from nemo_gym.verification.verifier_sandbox_pool import VerifierSandboxPool, VerifierSandboxUse
 
 
 if TYPE_CHECKING:
@@ -377,6 +379,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     config: BaseEnvironmentServerConfig
     request_model: ClassVar[type[EpisodeRequestT]]
     response_model: ClassVar[type[EpisodeResponseT]]
+    _verifier_pool: VerifierSandboxPool = PrivateAttr(default_factory=VerifierSandboxPool)
     _admission: asyncio.Semaphore | None = None
     _checkpoint: EnvironmentParticipant | None = None
     # Each episode's cleanups until all of them have finished, for the shutdown sweep. Keyed by id(): two attempts
@@ -1023,6 +1026,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         )
         return dataclasses.replace(spec, env=spec.env | group.env, sidecars=sidecars)
 
+    async def aclose_sandboxes(self) -> None:
+        self._verifier_pool.close()
+        await super().aclose_sandboxes()
+
     @asynccontextmanager
     async def verifier_checkout(
         self, request: EpisodeRequestT, attempt: AttemptSandbox | None, **evidence: Any
@@ -1038,7 +1045,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 # A shared container spans attempts, so its metadata cannot identify one task or rollout.
                 spec = self._attempt_group_spec(attempt, for_verifier=True, metadata={})
                 use = await cleanup.enter_async_context(
-                    self.sandboxes.verifier_use(spec, max_uses=group.max_verifier_uses)
+                    self._verifier_pool.checkout(self.sandboxes, spec, max_uses=group.max_verifier_uses)
                 )
                 workdir = spec.workdir or "/"
                 if use.uses == 1:
