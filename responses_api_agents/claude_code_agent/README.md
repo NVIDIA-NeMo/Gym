@@ -233,12 +233,13 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   summary call. A call that an invocation names is not captured exactly once. The capture holds a
   request for a summary that used tokens, that no invocation names and that states the session of
   one of the activation's invocations, or no session. The invocations name no call. A named call
-  lacks a token count. A request for a summary used tokens where it was answered. A request that was
-  not answered is taken to have used tokens too where the model server began an answer with a
-  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
-  without its last event, raised or was cancelled. A refused request does not leave the usage
-  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
-  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  lacks a token count. A request for a summary is taken to have used tokens where the model server
+  began an answer with a successful status, also where the answer was not completed: a stream that
+  ended without its last event, raised or was cancelled, whatever token counts the capture holds for
+  it. The exception is an answer whose record states the `response_source` `local`: the model server
+  wrote that answer itself. By default, `vllm_model` writes such an answer where its backend refuses
+  a request for its length. A request that got an HTTP error does not leave the usage unreconciled
+  either. The agent names no request for a summary that was not answered. It names
   one whose answer Claude Code did not use only where the run has one invocation, that invocation
   has a compaction, and the request states the invocation's session in `metadata.user_id`. The
   requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
