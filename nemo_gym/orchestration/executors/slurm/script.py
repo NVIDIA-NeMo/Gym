@@ -200,6 +200,11 @@ def _resolve_env(env: dict[str, str]) -> str:
 # surrounding spaces and one pair of matching quotes. The last line that sets a name wins.
 _ENV_FILE_READ_TEMPLATE = """\
 # --- Re-read forwarded variables from compute.env_file ---
+# Match names case-sensitively and trace no value, whatever shell options the job inherited; both come back below.
+_gym_env_nocase=; shopt -q nocasematch && _gym_env_nocase=1
+shopt -u nocasematch
+_gym_env_trace=; [[ $- == *x* ]] && _gym_env_trace=1
+{{ set +x; }} 2>/dev/null
 _gym_env_file={path}
 if [[ -f "$_gym_env_file" && -r "$_gym_env_file" ]]; then
     _gym_env_read=
@@ -232,7 +237,9 @@ if [[ -f "$_gym_env_file" && -r "$_gym_env_file" ]]; then
 else
     echo "WARNING: cannot read $_gym_env_file; this job keeps the forwarded values it started with."
 fi
-unset _gym_env_file _gym_env_line _gym_env_name _gym_env_value _gym_env_read"""
+[[ -z "$_gym_env_nocase" ]] || shopt -s nocasematch
+[[ -z "$_gym_env_trace" ]] || set -x
+unset _gym_env_file _gym_env_line _gym_env_name _gym_env_value _gym_env_read _gym_env_nocase _gym_env_trace"""
 
 
 def _render_env_file_read(compute: SlurmComputeConfig) -> str:

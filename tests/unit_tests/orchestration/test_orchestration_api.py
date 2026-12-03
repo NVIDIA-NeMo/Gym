@@ -502,6 +502,8 @@ def test_env_file_without_forward_env_is_refused():
         "_gym_env_name",
         "_gym_env_value",
         "_gym_env_read",
+        "_gym_env_nocase",
+        "_gym_env_trace",
     ],
 )
 def test_env_file_refuses_names_bash_slurm_or_the_job_script_use(name):

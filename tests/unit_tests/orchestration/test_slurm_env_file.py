@@ -112,7 +112,15 @@ def test_a_file_that_sets_none_of_the_forwarded_names_is_a_warning(tmp_path):
 
 @needs_bash
 def test_the_reader_never_logs_the_values_of_its_own_names(tmp_path):
-    names = ("_gym_env_file", "_gym_env_line", "_gym_env_name", "_gym_env_value", "_gym_env_read")
+    names = (
+        "_gym_env_file",
+        "_gym_env_line",
+        "_gym_env_name",
+        "_gym_env_value",
+        "_gym_env_read",
+        "_gym_env_nocase",
+        "_gym_env_trace",
+    )
     values, printed = _read(tmp_path, "JUDGE_API_KEY=key-b\n", {name: "CANARY" for name in names})
 
     assert values["JUDGE_API_KEY"] == "key-b"
@@ -125,6 +133,52 @@ def test_the_file_is_read_as_data_and_never_run(tmp_path):
 
     assert values["JUDGE_API_KEY"] == "$(touch ran)`touch ran`"
     assert not (tmp_path / "ran").exists()
+
+
+def _run_reader_after(
+    tmp_path: Path, options: str, content: str, forward_env: list[str], after: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the re-read block in a shell that turned on `options` first, as a job inheriting them does, then `after`."""
+    env_file = tmp_path / "keys.env"
+    env_file.write_text(content)
+    compute = SlurmComputeConfig(type="slurm", account="acct", forward_env=forward_env, env_file=str(env_file))
+    return subprocess.run(
+        ["bash", "-c", f"{options}\n{_render_env_file_read(compute)}\n{after}"],
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=tmp_path,
+    )
+
+
+@needs_bash
+def test_an_inherited_nocasematch_widens_no_name_and_is_kept(tmp_path):
+    # Matched to `random`, a `RANDOM` line would run its payload: Bash 5 evaluates what is assigned to RANDOM.
+    content = f"RANDOM=x[$(touch {tmp_path / 'ran'})]\njudge_api_key=wrong\nJUDGE_API_KEY=key-b\n"
+    after = 'echo "random=${random-<unset>} JUDGE_API_KEY=$JUDGE_API_KEY"; shopt -q nocasematch && echo nocasematch-on'
+
+    result = _run_reader_after(tmp_path, "shopt -s nocasematch", content, ["random", "JUDGE_API_KEY"], after)
+
+    assert not (tmp_path / "ran").exists()
+    assert result.stdout.splitlines() == [
+        f"Re-read from {tmp_path / 'keys.env'}: JUDGE_API_KEY",
+        "random=<unset> JUDGE_API_KEY=key-b",
+        "nocasematch-on",
+    ]
+
+
+@needs_bash
+def test_an_inherited_xtrace_prints_no_value_from_the_file_and_is_kept(tmp_path):
+    content = "OTHER_KEY=CANARY\nJUDGE_API_KEY=key-b\n"
+    after = "echo reader-done >&2\nprintenv JUDGE_API_KEY"
+
+    result = _run_reader_after(tmp_path, "set -x", content, ["JUDGE_API_KEY"], after)
+
+    reader_trace = result.stderr.split("reader-done")[0]
+    assert "CANARY" not in reader_trace and "key-b" not in reader_trace
+    assert "+ echo reader-done" in result.stderr
+    assert result.stdout.splitlines() == [f"Re-read from {tmp_path / 'keys.env'}: JUDGE_API_KEY", "key-b"]
 
 
 @needs_bash
