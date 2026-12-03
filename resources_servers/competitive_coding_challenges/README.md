@@ -289,18 +289,19 @@ executor. It cannot keep one submission away from another's files or from the ne
 The following allows users to launch the environment followed by the request for generating and collecting rollouts.
 `$config_paths` includes a sandbox provider config (see [Sandbox](#sandbox)), and `CCC_SANDBOX_IMAGE` is set.
 ```bash
-gym env start \
-  --config "$config_paths" \
-  +simple_agent.responses_api_agents.simple_agent.resources_server.name=competitive_coding_challenges_resources_server
+gym env start --config "$config_paths"
 
 gym eval run --no-serve \
-  --agent simple_agent \
+  --agent competitive_coding_challenges_simple_agent \
   --input $input_jsonl_fpath \
   --output $output_jsonl_fpath \
   --limit null \
   --num-repeats 1 \
-  --concurrency null
+  --concurrency 16
 ```
+
+Rows go to the Environment Server in front of the agent, which lends `/verify` the verifier group; `--concurrency 16`
+matches its episode cap (see "Concurrency" above).
 
 ## Additional Information
 
