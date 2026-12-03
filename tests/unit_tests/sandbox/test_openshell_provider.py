@@ -381,6 +381,8 @@ def test_provider_options_validation() -> None:
         OpenShellProviderOptions.from_mapping({"template_resources": ["not", "a", "mapping"]})
     with pytest.raises(TypeError, match="driver_config"):
         OpenShellProviderOptions.from_mapping({"driver_config": ["not", "a", "mapping"]})
+    with pytest.raises(TypeError, match="privileged"):
+        OpenShellProviderOptions.from_mapping({"privileged": "true"})
     options = OpenShellProviderOptions.from_mapping({"providers": "solo"})
     assert options.providers == ["solo"]
 
@@ -536,6 +538,16 @@ async def test_create_template_resources_and_driver_config(make_provider, fake_c
     template = fake_client.create_calls[0]["spec"].template
     assert dict(template.resources) == {"cpu": "2", "memory": "4Gi"}
     assert dict(template.driver_config) == {"runtime": "kata"}
+
+
+async def test_create_privileged_sets_spec_field_16(make_provider, fake_client: FakeClient) -> None:
+    provider = make_provider()
+    await provider.create(SandboxSpec(image="python:3.13", provider_options={"privileged": True}))
+    await provider.create(SandboxSpec(image="python:3.13"))
+    privileged, default = (call["spec"].SerializeToString() for call in fake_client.create_calls)
+
+    # Field 16 as a varint is the tag bytes 0x80 0x01; the value 1 is true.
+    assert privileged == default + b"\x80\x01\x01"
 
 
 async def test_create_policy_from_mapping_and_path(make_provider, fake_client: FakeClient, tmp_path: Path) -> None:
