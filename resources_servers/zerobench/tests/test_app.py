@@ -9,8 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import BaseModel, Field, ValidationError
 
 from nemo_gym.client import ServerClient
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
 from nemo_gym.core import MODEL_CONTEXT_LIMIT, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.data import TaskDataValidator, load_task_data_schema
 from nemo_gym.server_runtime import ReverifyMode
@@ -39,16 +41,21 @@ def _make_server() -> ZerobenchResourcesServer:
     return ZerobenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
-def _make_response(text: str | None = "", *, metadata: dict[str, str] | None = None) -> NeMoGymResponse:
+def _make_response(
+    text: str | list[str] | None = "",
+    *,
+    metadata: dict[str, str] | None = None,
+) -> NeMoGymResponse:
     output = []
     if text is not None:
+        parts = [text] if isinstance(text, str) else text
         output.append(
             {
                 "id": "msg_1",
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
-                "content": [{"type": "output_text", "text": text, "annotations": []}],
+                "content": [{"type": "output_text", "text": part, "annotations": []} for part in parts],
             }
         )
     return NeMoGymResponse(
@@ -65,7 +72,7 @@ def _make_response(text: str | None = "", *, metadata: dict[str, str] | None = N
 
 
 def _make_verify_request(
-    text: str | None,
+    text: str | list[str] | None,
     *,
     answer: str = "42",
     question_id: str = "1",
@@ -87,6 +94,39 @@ def _make_verify_request(
             num_images=1,
         ),
     )
+
+
+def _make_aggregate_row(
+    *,
+    task_index: int,
+    rollout_index: int,
+    reward: float,
+    extracted_answer: str | None,
+    no_answer: float = 0.0,
+    mask_sample: bool = False,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        TASK_INDEX_KEY_NAME: task_index,
+        ROLLOUT_INDEX_KEY_NAME: rollout_index,
+        "reward": reward,
+        "extracted_answer": extracted_answer,
+        "no_answer": no_answer,
+    }
+    if mask_sample:
+        row["mask_sample"] = True
+    if input_tokens is not None and output_tokens is not None:
+        row["response"] = {
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "total_tokens": input_tokens + output_tokens,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            }
+        }
+    return row
 
 
 class TestTextExtractionAndScoring:
@@ -114,6 +154,11 @@ class TestTextExtractionAndScoring:
         assert extract_candidate_answer(_make_response("<think>ok</think>[error] failed")) == ""
         assert extract_candidate_answer(_make_response("<think>cut off {42}")) == ""
         assert extract_candidate_answer(_make_response(None)) == ""
+
+        # Multiple output_text parts concatenate without inserting a separator (matching response.output_text)
+        split_resp = _make_response(["Final answer: {", "4}"])
+        assert split_resp.output_text == "Final answer: {4}"
+        assert extract_candidate_answer(split_resp) == "Final answer: {4}"
 
         # String content fallback on assistant message item
         fake_response = SimpleNamespace(
@@ -180,6 +225,11 @@ class TestVerifyAndMetrics:
         assert correct.no_answer == 0.0
         assert correct.evaluation_completed is True
 
+        # Re-verifying a previously verified payload (carrying reward/extracted_answer/etc.) succeeds cleanly.
+        reverified = await server.verify(ZerobenchVerifyRequest.model_validate(correct.model_dump()))
+        assert reverified.reward == 1.0
+        assert reverified.extracted_answer == "42"
+
         wrong = await server.verify(_make_verify_request("Therefore {41}", answer="42"))
         assert wrong.reward == 0.0
         assert wrong.extracted_answer == "41"
@@ -194,6 +244,27 @@ class TestVerifyAndMetrics:
         assert truncated.reward == 0.0
         assert truncated.extracted_answer is None
         assert truncated.no_answer == 1.0
+
+    async def test_verify_preserves_text_across_multiple_output_parts(self) -> None:
+        server = _make_server()
+
+        # Provider splits a curly-brace answer across output_text parts: must not inject a newline.
+        split_main = await server.verify(_make_verify_request(["Final answer: {", "4}"], answer="4"))
+        assert split_main.reward == 1.0
+        assert split_main.extracted_answer == "4"
+        assert split_main.no_answer == 0.0
+
+        split_sub = await server.verify(
+            _make_verify_request(
+                ["<think>scratch {0}</think>", "The answer is {", "cam", "bridge}."],
+                answer="cambridge",
+                question_id="7_2",
+                split="zerobench_subquestions",
+            )
+        )
+        assert split_sub.reward == 1.0
+        assert split_sub.extracted_answer == "cambridge"
+        assert split_sub.no_answer == 0.0
 
     async def test_verify_context_window_exceeded_marks_model_failure(self) -> None:
         server = _make_server()
@@ -255,9 +326,10 @@ class TestVerifyAndMetrics:
             "majority@5/accuracy",
         }
 
-    def test_compute_metrics_single_repeat_and_empty(self) -> None:
+    def test_compute_metrics_single_repeat_empty_and_direct_incomplete(self) -> None:
         server = _make_server()
         assert server.compute_metrics([]) == {}
+        assert server.compute_metrics([[{"reward": 1.0, "mask_sample": True}]]) == {}
 
         tasks = [
             [{"reward": 1.0, "extracted_answer": "yes"}],
@@ -268,11 +340,187 @@ class TestVerifyAndMetrics:
         assert metrics["pass^1/accuracy"] == pytest.approx(50.0)
         assert metrics["majority@1/accuracy"] == pytest.approx(50.0)
 
-        # Uneven rollout counts skip shorter tasks when computing higher-k pass^k
+        # Direct call with uneven rollout counts withholds full-run headlines and never drops shorter
+        # task groups to compute higher-k metrics.
         uneven = server.compute_metrics(
-            [[{"reward": 1.0, "extracted_answer": "a"}] * 2, [{"reward": 1.0, "extracted_answer": "b"}]]
+            [[{"reward": 1.0, "extracted_answer": "a"}] * 2, [{"reward": 0.0, "extracted_answer": "b"}]]
         )
-        assert uneven["pass^2/accuracy"] == pytest.approx(100.0)
+        assert "pass@2/accuracy" not in uneven
+        assert "pass^2/accuracy" not in uneven
+        assert "partial/pass@2/accuracy" not in uneven
+        assert "partial/pass^2/accuracy" not in uneven
+        assert "pass@1/accuracy" not in uneven
+        assert uneven["partial/pass@1/accuracy"] == pytest.approx(50.0)
+        assert uneven["partial/pass^1/accuracy"] == pytest.approx(50.0)
+
+        # Direct call with masked rows excludes them rather than counting them as wrong answers.
+        direct_masked = server.compute_metrics(
+            [
+                [
+                    {"reward": 1.0, "extracted_answer": "a"},
+                    {"reward": 0.0, "extracted_answer": "x", "mask_sample": True},
+                ],
+                [{"reward": 1.0, "extracted_answer": "b"}, {"reward": 1.0, "extracted_answer": "b"}],
+            ]
+        )
+        assert "pass@2/accuracy" not in direct_masked
+        assert "partial/pass@2/accuracy" not in direct_masked
+        assert direct_masked["partial/pass@1/accuracy"] == pytest.approx(100.0)
+        assert direct_masked["partial/pass^1/accuracy"] == pytest.approx(100.0)
+
+    async def test_aggregate_metrics_complete_vs_partial_and_fully_masked(self) -> None:
+        server = _make_server()
+
+        # Two questions x five attempts: Q0 all correct, Q1 all wrong.
+        def build_two_question_rows(
+            *, mask_q1_repeats: set[int] | None = None, mask_q0_repeats: set[int] | None = None
+        ):
+            mask_q1 = mask_q1_repeats or set()
+            mask_q0 = mask_q0_repeats or set()
+            rows = []
+            for repeat in range(5):
+                rows.append(
+                    _make_aggregate_row(
+                        task_index=0,
+                        rollout_index=repeat,
+                        reward=1.0,
+                        extracted_answer="a",
+                        mask_sample=repeat in mask_q0,
+                    )
+                )
+                rows.append(
+                    _make_aggregate_row(
+                        task_index=1,
+                        rollout_index=repeat,
+                        reward=0.0,
+                        extracted_answer="x",
+                        mask_sample=repeat in mask_q1,
+                    )
+                )
+            return rows
+
+        # 1. Complete two-question case must publish exact 50% headlines.
+        complete = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=build_two_question_rows()))
+        assert complete.agent_metrics["pass@5/accuracy"] == pytest.approx(50.0)
+        assert complete.agent_metrics["pass^5/accuracy"] == pytest.approx(50.0)
+        assert complete.agent_metrics["pass@1[avg-of-5]/accuracy"] == pytest.approx(50.0)
+        assert complete.agent_metrics["majority@5/accuracy"] == pytest.approx(50.0)
+        assert complete.key_metrics["pass@5/accuracy"] == pytest.approx(50.0)
+        assert complete.key_metrics["pass^5/accuracy"] == pytest.approx(50.0)
+        assert complete.key_metrics["mean/reward"] == pytest.approx(0.5)
+        assert not any(k.startswith("partial/") for k in complete.agent_metrics)
+
+        # 2. Partially masked task group: mask 1 attempt on the wrong question.
+        # Masked sample stays excluded (mean/reward = 5/9), coverage reports 2 measured tasks / 9 attempts,
+        # full-run pass@5/pass^5 headlines are withheld, and biased 100% k=5 scores are never emitted.
+        partial = await server.aggregate_metrics(
+            AggregateMetricsRequest(verify_responses=build_two_question_rows(mask_q1_repeats={4}))
+        )
+        assert partial.agent_metrics["coverage/measured_tasks"] == 2
+        assert partial.agent_metrics["coverage/measured_rollouts"] == 9
+        assert partial.agent_metrics["coverage/masked_rollouts"] == 1
+        assert partial.agent_metrics["coverage/fully_masked_tasks"] == 0
+        assert partial.agent_metrics["mean/reward"] == pytest.approx(5.0 / 9.0)
+        for full_key in ("pass@5/accuracy", "pass^5/accuracy", "pass@1[avg-of-5]/accuracy", "majority@5/accuracy"):
+            assert full_key not in partial.agent_metrics
+            assert full_key not in partial.key_metrics
+        assert "partial/pass@5/accuracy" not in partial.agent_metrics
+        assert "partial/pass^5/accuracy" not in partial.agent_metrics
+        assert partial.agent_metrics["partial/pass@4/accuracy"] == pytest.approx(50.0)
+        assert partial.agent_metrics["partial/pass^4/accuracy"] == pytest.approx(50.0)
+        assert partial.agent_metrics["partial/pass@1[avg-of-4]/accuracy"] == pytest.approx(50.0)
+        assert partial.agent_metrics["partial/majority@4/accuracy"] == pytest.approx(50.0)
+        assert not any(k.startswith(("pass@", "pass^", "majority@", "partial/")) for k in partial.key_metrics)
+
+        # 3. Fully masked task group: mask all 5 attempts on the wrong question.
+        # Full-run headlines must still be withheld even though remaining measured tasks all have 5 attempts.
+        fully_masked_q1 = await server.aggregate_metrics(
+            AggregateMetricsRequest(verify_responses=build_two_question_rows(mask_q1_repeats={0, 1, 2, 3, 4}))
+        )
+        assert fully_masked_q1.agent_metrics["coverage/measured_tasks"] == 1
+        assert fully_masked_q1.agent_metrics["coverage/fully_masked_tasks"] == 1
+        assert fully_masked_q1.agent_metrics["coverage/masked_rollouts"] == 5
+        assert fully_masked_q1.agent_metrics["mean/reward"] == pytest.approx(1.0)
+        for full_key in ("pass@5/accuracy", "pass^5/accuracy", "pass@1[avg-of-5]/accuracy", "majority@5/accuracy"):
+            assert full_key not in fully_masked_q1.agent_metrics
+            assert full_key not in fully_masked_q1.key_metrics
+        assert fully_masked_q1.agent_metrics["partial/pass@5/accuracy"] == pytest.approx(100.0)
+        assert fully_masked_q1.agent_metrics["partial/pass^5/accuracy"] == pytest.approx(100.0)
+        assert not any(k.startswith(("pass@", "pass^", "majority@", "partial/")) for k in fully_masked_q1.key_metrics)
+
+        # 4. Uniformly masked repeat across all tasks (repeat 4 masked on both questions).
+        uniform_masked = await server.aggregate_metrics(
+            AggregateMetricsRequest(verify_responses=build_two_question_rows(mask_q0_repeats={4}, mask_q1_repeats={4}))
+        )
+        assert "pass@4/accuracy" not in uniform_masked.agent_metrics
+        assert "pass^4/accuracy" not in uniform_masked.agent_metrics
+        assert uniform_masked.agent_metrics["partial/pass@4/accuracy"] == pytest.approx(50.0)
+        assert uniform_masked.agent_metrics["partial/pass^4/accuracy"] == pytest.approx(50.0)
+
+        # 5. All rollouts masked -> coverage only, no quality metrics.
+        all_masked = await server.aggregate_metrics(
+            AggregateMetricsRequest(
+                verify_responses=build_two_question_rows(
+                    mask_q0_repeats={0, 1, 2, 3, 4},
+                    mask_q1_repeats={0, 1, 2, 3, 4},
+                )
+            )
+        )
+        assert all_masked.agent_metrics["coverage/masked_rollouts"] == 10
+        assert all_masked.agent_metrics["coverage/fully_masked_tasks"] == 2
+        assert "mean/reward" not in all_masked.agent_metrics
+        assert "pass@5/accuracy" not in all_masked.agent_metrics
+
+    async def test_aggregate_metrics_two_row_units_match_documentation(self) -> None:
+        server = _make_server()
+        rows = [
+            _make_aggregate_row(
+                task_index=0,
+                rollout_index=0,
+                reward=1.0,
+                extracted_answer="4",
+                no_answer=0.0,
+                input_tokens=6,
+                output_tokens=8,
+            ),
+            _make_aggregate_row(
+                task_index=1,
+                rollout_index=0,
+                reward=0.0,
+                extracted_answer=None,
+                no_answer=1.0,
+                input_tokens=8,
+                output_tokens=10,
+            ),
+        ]
+        result = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+        assert result.agent_metrics["mean/reward"] == pytest.approx(0.5)
+        assert result.agent_metrics["mean/no_answer"] == pytest.approx(0.5)
+        assert result.agent_metrics["mean/input_tokens"] == pytest.approx(7.0)
+        assert result.agent_metrics["mean/output_tokens"] == pytest.approx(9.0)
+        assert result.agent_metrics["pass@1/accuracy"] == pytest.approx(50.0)
+        assert result.agent_metrics["pass^1/accuracy"] == pytest.approx(50.0)
+        assert result.agent_metrics["majority@1/accuracy"] == pytest.approx(50.0)
+
+    def test_http_aggregate_metrics_withholds_incomplete_headlines(self) -> None:
+        from starlette.testclient import TestClient
+
+        server = _make_server()
+        rows = [
+            _make_aggregate_row(task_index=0, rollout_index=r, reward=1.0, extracted_answer="a") for r in range(5)
+        ] + [
+            _make_aggregate_row(task_index=1, rollout_index=r, reward=0.0, extracted_answer="x", mask_sample=(r == 4))
+            for r in range(5)
+        ]
+        client = TestClient(server.setup_webserver())
+        response = client.post("/aggregate_metrics", json={"verify_responses": rows})
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert "pass@5/accuracy" not in payload["agent_metrics"]
+        assert "pass^5/accuracy" not in payload["agent_metrics"]
+        assert "pass@5/accuracy" not in payload["key_metrics"]
+        assert payload["agent_metrics"]["partial/pass@4/accuracy"] == pytest.approx(50.0)
+        assert payload["agent_metrics"]["partial/pass^4/accuracy"] == pytest.approx(50.0)
 
 
 class TestFixtureAndTaskDataContract:
@@ -293,14 +541,26 @@ class TestFixtureAndTaskDataContract:
     def test_task_data_schema_validates_prepared_shape(self) -> None:
         from resources_servers.zerobench.task_data import TaskData
 
-        def verifier_contract(model: type) -> dict[str, object]:
+        def verifier_contract(model: type[BaseModel]) -> dict[str, object]:
+            schema = model.model_json_schema()
+            properties = {
+                name: {k: v for k, v in prop.items() if k not in ("description", "title")}
+                for name, prop in schema.get("properties", {}).items()
+                if name != "task_id"
+            }
+            required = sorted(name for name in schema.get("required", []) if name != "task_id")
             return {
                 "extra": model.model_config.get("extra"),
+                "additionalProperties": schema.get("additionalProperties"),
+                "required": required,
+                "properties": properties,
                 "fields": {
-                    name: (info.annotation, info.is_required(), info.default)
+                    name: (info.annotation, info.is_required(), info.default, tuple(info.metadata))
                     for name, info in model.model_fields.items()
                     if name != "task_id"
                 },
+                "field_validators": sorted(model.__pydantic_decorators__.field_validators),
+                "model_validators": sorted(model.__pydantic_decorators__.model_validators),
             }
 
         assert verifier_contract(TaskData) == verifier_contract(ZerobenchVerifierMetadata)
@@ -308,9 +568,28 @@ class TestFixtureAndTaskDataContract:
         server_dir = Path(__file__).resolve().parents[1]
         adapter = load_task_data_schema(server_dir)
         assert adapter is not None
-        validator = TaskDataValidator("zerobench", adapter, "synthetic.jsonl")
-        validator.validate_row(
-            0,
+        loaded_task_data = adapter._type
+        assert verifier_contract(loaded_task_data) == verifier_contract(ZerobenchVerifierMetadata)
+
+        # Changing a constraint on either declaration must fail the drift check.
+        class StricterRuntimeMetadata(ZerobenchVerifierMetadata):
+            answer: str = Field(min_length=2)
+
+        assert verifier_contract(TaskData) != verifier_contract(StricterRuntimeMetadata)
+        # Valid one-character reference answer accepted by TaskData & ZerobenchVerifierMetadata,
+        # rejected by the drifted runtime probe.
+        assert ZerobenchVerifierMetadata(question_id="1", question="Q?", answer="4").answer == "4"
+        with pytest.raises(ValidationError):
+            StricterRuntimeMetadata(question_id="1", question="Q?", answer="4")
+
+        class StricterTaskData(TaskData):
+            num_images: int | None = Field(default=None, ge=2)
+
+        assert verifier_contract(StricterTaskData) != verifier_contract(ZerobenchVerifierMetadata)
+
+        # Valid rows from both splits (with full optional provenance and with optional provenance omitted)
+        # validate cleanly under TaskDataValidator AND construct ZerobenchVerifyRequest.
+        valid_rows = [
             {
                 "task_id": "zerobench_1",
                 "responses_create_params": {"input": [{"role": "user", "content": "Q"}]},
@@ -324,8 +603,64 @@ class TestFixtureAndTaskDataContract:
                     "dataset_revision": "8fcdfd9138c802cac52b774b36946e70f738f500",
                 },
             },
-        )
+            {
+                "task_id": "zerobench_subquestions_7_2",
+                "responses_create_params": {"input": [{"role": "user", "content": "Q sub"}]},
+                "verifier_metadata": {
+                    "question_id": "7_2",
+                    "question": "What city is written on the signpost?",
+                    "answer": "cambridge",
+                    "split": "zerobench_subquestions",
+                },
+            },
+        ]
+        validator = TaskDataValidator("zerobench", adapter, "synthetic.jsonl")
+        for idx, row in enumerate(valid_rows):
+            validator.validate_row(idx, row)
+            req = ZerobenchVerifyRequest(
+                **row,
+                response=_make_response("{4}"),
+            )
+            assert req.verifier_metadata.question_id == row["verifier_metadata"]["question_id"]
         assert validator.report.clean, validator.report.summary()
+
+        # Unknown extra fields remain allowed (extra="allow") on both TaskData and ZerobenchVerifyRequest
+        # while TaskDataValidator surfaces them as non-error unknown_keys.
+        extra_row = {
+            "task_id": "zerobench_1",
+            "responses_create_params": {"input": [{"role": "user", "content": "Q"}]},
+            "verifier_metadata": {
+                "question_id": "1",
+                "question": "How many red blocks?",
+                "answer": "4",
+                "split": "zerobench",
+                "custom_provenance_field": "kept",
+            },
+        }
+        extra_validator = TaskDataValidator("zerobench", adapter, "extra_fields.jsonl")
+        extra_validator.validate_row(0, extra_row)
+        assert extra_validator.report.error_rows == 0
+        assert extra_validator.report.unknown_keys == {"custom_provenance_field": 1}
+        extra_req = ZerobenchVerifyRequest(**extra_row, response=_make_response("{4}"))
+        assert extra_req.verifier_metadata.custom_provenance_field == "kept"  # type: ignore[attr-defined]
+
+        # Zero images must be rejected consistently by both TaskDataValidator and ZerobenchVerifyRequest.
+        zero_image_row = {
+            "task_id": "zerobench_1",
+            "responses_create_params": {"input": [{"role": "user", "content": "Q"}]},
+            "verifier_metadata": {
+                "question_id": "1",
+                "question": "How many red blocks?",
+                "answer": "4",
+                "split": "zerobench",
+                "num_images": 0,
+            },
+        }
+        bad_validator = TaskDataValidator("zerobench", adapter, "zero_images.jsonl")
+        bad_validator.validate_row(0, zero_image_row)
+        assert not bad_validator.report.clean
+        with pytest.raises(ValidationError):
+            ZerobenchVerifyRequest(**zero_image_row, response=_make_response("{4}"))
 
     def test_fastapi_verify_records_programmatic_grading_observation(self) -> None:
         from starlette.testclient import TestClient

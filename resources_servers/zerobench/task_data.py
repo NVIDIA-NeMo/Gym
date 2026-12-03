@@ -1,18 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Task-data schema for the zerobench resources server."""
+"""Task-data and verifier-metadata schemas for the zerobench resources server.
+
+``ZerobenchVerifierMetadata`` is the shared contract validated inside ``verifier_metadata`` on
+``ZerobenchVerifyRequest`` (imported by ``app.py``). ``TaskData`` extends it with the top-level
+``task_id`` field so dataset validation and runtime verification share one declaration and set of
+constraints.
+"""
 
 from pydantic import BaseModel, ConfigDict, Field
 
 
-class TaskData(BaseModel):
+class ZerobenchVerifierMetadata(BaseModel):
+    """Verifier metadata carried inside ``verifier_metadata`` on each ZeroBench row/request."""
+
     model_config = ConfigDict(extra="allow")
 
-    task_id: str | None = Field(
-        default=None,
-        description="Stable upstream task identifier (zerobench_<question_id> or zerobench_subquestions_<question_id>).",
-        json_schema_extra={"consumed_by": ["provenance"]},
-    )
     question_id: str = Field(
         min_length=1,
         description="Upstream ZeroBench question_id ('1'..'100' for main, '<parent>_<sub>' for subquestions).",
@@ -49,4 +52,14 @@ class TaskData(BaseModel):
         default=None,
         description="Pinned Hugging Face dataset revision commit SHA.",
         json_schema_extra={"consumed_by": ["provenance"], "legacy_location": "verifier_metadata"},
+    )
+
+
+class TaskData(ZerobenchVerifierMetadata):
+    """Prepared ZeroBench task row fields: verifier metadata plus top-level ``task_id``."""
+
+    task_id: str | None = Field(
+        default=None,
+        description="Stable upstream task identifier (zerobench_<question_id> or zerobench_subquestions_<question_id>).",
+        json_schema_extra={"consumed_by": ["provenance"]},
     )

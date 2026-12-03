@@ -3,7 +3,7 @@ zerobench_resources_server:
     zerobench:
       entrypoint: app.py
       domain: other
-      verified: true
+      verified: false
       description: ZeroBench visual reasoning exact-match verifier (main and subquestions splits)
       value: Evaluate multimodal models on ZeroBench with official curly-brace exact-match scoring
 
