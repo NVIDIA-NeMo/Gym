@@ -5,6 +5,9 @@ harness_exa_search_claude_code:
       domain: agent
       description: Run a Gym harness with Exa search in a sandbox
       value: Evaluate and train sandboxed search agents
+      resources_server:
+        type: resources_servers
+        name: ???
       model_server:
         type: responses_api_models
         name: policy_model

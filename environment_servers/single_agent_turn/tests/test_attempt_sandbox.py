@@ -478,7 +478,7 @@ def test_the_attempt_sandbox_must_outlive_the_episode_and_its_cleanup() -> None:
 
 async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp_path, monkeypatch) -> None:
     from nemo_gym.core import EpisodeId
-    from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
+    from nemo_gym.server_runtime import EnvironmentParticipant
     from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
 
     provider = FakeSnapshotProvider()

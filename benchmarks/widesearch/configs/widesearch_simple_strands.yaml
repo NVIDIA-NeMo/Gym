@@ -21,6 +21,9 @@ widesearch_simple_strands_benchmark:
       domain: agent
       description: Run WideSearch with SimpleStrandsAgent in a sandbox
       value: Evaluate agentic web search
+      resources_server:
+        type: resources_servers
+        name: widesearch
       model_server:
         type: responses_api_models
         name: policy_model

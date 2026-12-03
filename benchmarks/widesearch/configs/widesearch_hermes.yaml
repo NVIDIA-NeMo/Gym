@@ -21,6 +21,9 @@ widesearch_hermes_benchmark:
       domain: agent
       description: Run WideSearch with HermesAgent in a sandbox
       value: Evaluate agentic web search
+      resources_server:
+        type: resources_servers
+        name: widesearch
       model_server:
         type: responses_api_models
         name: policy_model

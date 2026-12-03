@@ -812,7 +812,7 @@ def test_an_unknown_mode_in_effect_stops_the_server_at_setup() -> None:
 
 
 async def test_a_carried_forward_checkpoint_restores_the_environment_workspace_and_next_step(tmp_path: Path):
-    from nemo_gym.sandbox import SandboxSpec
+    from nemo_gym.sandbox.providers.base import SandboxSpec
     from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
     from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
 

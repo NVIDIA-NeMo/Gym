@@ -18,6 +18,9 @@ widesearch_example_agent:
   responses_api_agents:
     harness_exa_search:
       entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: widesearch
       model_server:
         type: responses_api_models
         name: policy_model

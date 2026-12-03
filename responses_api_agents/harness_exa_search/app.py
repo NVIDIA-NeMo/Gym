@@ -26,11 +26,11 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.client import trace_context_path_segment
-from nemo_gym.config import ModelServerRef, get_first_server_config_dict
+from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.config.harness_version import hermes_source_spec
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import AsyncSandbox, SandboxEndpoint, SupportsSandboxEndpoint
-from nemo_gym.server_runtime.sandbox_borrow import borrow
+from nemo_gym.server_runtime import borrow
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.harness_agent.app import _FABRIC_ADAPTERS, resolve_agent
 
@@ -149,6 +149,8 @@ async def _pump_model_relay(endpoint: SandboxEndpoint, upstream: str) -> None:
 
 
 class HarnessExaSearchConfig(BaseResponsesAPIAgentConfig):
+    # Dataset tooling resolves row schemas on the benchmark Resources Server.
+    resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
     agent: str
     agent_kwargs: dict[str, Any] = Field(default_factory=dict)
