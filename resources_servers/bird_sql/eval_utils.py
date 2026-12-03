@@ -759,7 +759,8 @@ async def _stop_snowflake_worker(
                     failure = None
                 except Exception as e:  # keep the slot until the thread ends anyway; raised once it has, if failing
                     failure = e
-        await asyncio.wait({worker}, timeout=_SNOWFLAKE_INTERRUPT_RETRY_S)
+        next_round = last_interrupt[-1] + _SNOWFLAKE_INTERRUPT_RETRY_S - time.monotonic()
+        await asyncio.wait({worker}, timeout=max(0.0, next_round))
     if not worker.cancelled():
         worker.exception()  # retrieved here; the caller sees the timeout or failure instead
     if failure is not None:
