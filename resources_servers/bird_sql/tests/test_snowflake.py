@@ -485,6 +485,9 @@ _TABLES = {
         ('SELECT "X" FROM "t" AS a("X")', None),
         ('SELECT "x" FROM "t" AS a("X")', "unknown_column:x"),  # renamed away, though DuckDB folds case
         ('SELECT y AS "x" FROM "t" AS a(y) WHERE "x" > 0', None),  # "x" is the select alias, not t's old column
+        # ...but only in its own SELECT: an alias in another UNION branch is no column here.
+        ('SELECT "X" FROM "t" UNION ALL SELECT 0 AS "X"', "unknown_column:X"),
+        ('SELECT "x" FROM "t" AS a("X") UNION ALL SELECT 0 AS "x"', "unknown_column:x"),
         ('SELECT a.y FROM "t" AS a(y, z)', "alias_columns:A"),  # more names than columns
         # An alias named like a refused function still trips the token scan (a known, contrived false positive):
         # exempting alias names would let a real call of that name through anywhere in the statement.

@@ -540,13 +540,19 @@ def snowflake_rejection(sql: str, db_id: str, tables: dict[str, frozenset[str]],
                 return f"unknown_column:{column.table}.{column.name}"
             # A scope's columns can include a subquery's unqualified ones; each is judged in its own SELECT's scope.
             own = column.find_ancestor(exp.Select) is scope.expression
+            own_aliases = (
+                {e.alias for e in scope.expression.expressions if isinstance(e, exp.Alias)}
+                if isinstance(scope.expression, exp.Select)
+                else set()
+            )
             if (
                 not column.table
                 and own
                 and sources
                 and all_catalog
-                # A select alias may share a catalog column's name (y AS "x" over a(y)): it is still an alias here.
-                and column.name not in reach | (columns - catalog_columns) | {a.alias for a in aliases}
+                # A select alias may share a catalog column's name (y AS "x" over a(y)): it is still an alias in
+                # its own SELECT (not in another branch of a UNION).
+                and column.name not in reach | (columns - catalog_columns) | own_aliases
             ):
                 return f"unknown_column:{column.name}"
     return None
@@ -719,8 +725,10 @@ def _start_snowflake_thread(
         except RuntimeError:
             pass  # the event loop has closed: nobody is waiting
 
-    # Not a daemon: as with the default executor's workers, the interpreter waits for a running query at exit.
-    threading.Thread(target=run, name="bird-sql-snowflake").start()
+    # Not a daemon (set explicitly: a thread otherwise inherits its creator's flag): as with the default executor's
+    # workers, the interpreter waits for a running query at exit. One thread per running query, so at most the
+    # semaphore's size, as a cancelled query's thread keeps its slot until it ends.
+    threading.Thread(target=run, name="bird-sql-snowflake", daemon=False).start()
     return outcome
 
 
