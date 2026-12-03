@@ -87,19 +87,22 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
             config["probe_environment"]["environment_servers"][environment_type]
         )
         assert "resources_server" not in agent
+        assert "sandbox_provider" not in agent and "sandbox_config" not in agent
+        environment = config["probe_environment"]["environment_servers"][environment_type]
         if harness == "simple":
-            assert "sandbox_provider" not in agent
             assert "probe_sandbox" not in config
             assert config["probe_environment"]["environment_servers"][environment_type][
                 "resources_tool_transports"
             ] == ["direct_http"]
         elif harness == "nooa":
             assert agent["nooa"]["execution_mode"] == "sandboxed"
-            assert "sandbox_config" not in agent and "sandbox_provider" not in agent
             assert config["probe_sandbox"] == {"conformance_local": {"concurrency": 1}}
+        elif _settings(harness, tmp_path, 12)["requires_sandbox"]:
+            assert "sandbox_provider" not in environment
+            assert config["probe_sandbox"] == {"local": {"concurrency": 1}}
         else:
-            assert agent["sandbox_config"]["workdir"] == str(tmp_path / "workspace")
-            assert config[agent["sandbox_provider"]] == {"local": {"concurrency": 1}}
+            assert environment["sandbox_config"]["workdir"] == str(tmp_path / "workspace")
+            assert config[environment["sandbox_provider"]] == {"local": {"concurrency": 1}}
         if harness == "codex":
             assert "cwd" not in agent and "extra_config" not in agent
         if harness == "opencode":
@@ -157,7 +160,7 @@ async def test_episode_selects_interface_and_collects_through_environment(tmp_pa
         SimpleResponsesAPIAgent,
     )
     from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-    from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
+    from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, borrow
     from nemo_gym.trajectory import AgentObservationBundle
 
     calls = []
@@ -191,7 +194,12 @@ async def test_episode_selects_interface_and_collects_through_environment(tmp_pa
     class SessionAgent(LegacyAgent):
         async def _seed_agent_session_state(self, body):
             calls.append("seed")
-            assert body.sandbox_access is None
+            assert body.sandbox_access.workdir == str(tmp_path / "workspace")
+            sandbox = await borrow(body.sandbox_access)
+            try:
+                assert (await sandbox.exec("pwd")).stdout.strip() == body.sandbox_access.workdir
+            finally:
+                await sandbox.disconnect()
             if interface == "session_setup_error":
                 raise HTTPException(422, "controlled setup failure")
             return AgentSessionState(request=body)

@@ -26,9 +26,9 @@ Always use a **new output directory**; existing directories are rejected.
   `/logs/agent`; each episode uses a separate tmux socket directory that is cleaned up.
   For example: `sudo .venv/bin/python -m scripts.run_harness_conformance
   --harness terminus_2_sandboxed --output /tmp/terminus-new-run`.
-- NOOA's CI definition uses a disposable container. Mini-SWE, Terminus and NOOA
-  borrow Resources-owned local workspaces; other sandboxed probes use agent-owned
-  workspaces. Commands execute through Gym's local provider.
+- The Environment Server lends local workspaces to the session probes. Mini-SWE, Terminus
+  and NOOA still receive workspaces prepared by their dedicated test fixtures. Commands
+  execute through Gym’s local provider. NOOA’s CI definition uses a disposable container.
 
 The adapter runs its real harness. The runner uses `single_agent_turn_legacy` for
 adapters implementing session seed and close, otherwise `legacy_agent` forwards to

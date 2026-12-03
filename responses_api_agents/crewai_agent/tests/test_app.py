@@ -34,7 +34,6 @@ from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
     SandboxAccess,
-    SandboxSpec,
 )
 from nemo_gym.server_runtime import BaseRunRequest, DirectHTTPToolAccess
 from responses_api_agents.crewai_agent import app
@@ -120,7 +119,7 @@ def test_crewai_runs_with_a_private_home_and_sends_nothing_to_crewai_services(tm
             ),
             "only MCP tool grants",
         ),
-        (_seed(), "lends none and the agent has no sandbox_provider"),
+        (_seed(), "requires sandbox_access from the Environment Server"),
         (_seed(sandbox_access=_access(user="agent")), "SandboxAccess user override"),
         (_seed(sandbox_access=_access("app")), "absolute sandbox workdir"),
     ],
@@ -651,40 +650,6 @@ async def test_usage_is_unknown_when_a_model_call_reports_none(lent_sandbox, run
 
 
 @linux_only
-async def test_without_a_lent_sandbox_the_agent_runs_in_its_own_and_stops_it(tmp_path, runtime, monkeypatch):
-    workdir = tmp_path / "owned"
-    workdir.mkdir()
-    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
-    started: list[SandboxSpec] = []
-    start = AsyncSandbox.start
-
-    async def recording_start(self, spec=None, **options):
-        started.append(spec)
-        return await start(self, spec, **options)
-
-    monkeypatch.setattr(AsyncSandbox, "start", recording_start)
-    model = _model(
-        monkeypatch,
-        completion(None, ("shell", {"command": "pwd > where.txt"}), id="chatcmpl-1"),
-        completion("Done.", id="chatcmpl-2"),
-    )
-    agent = _agent(sandbox_provider="sandbox", sandbox_config={"workdir": str(workdir)}, timeout=300)
-    try:
-        response, close = await _episode(agent, None)
-    finally:
-        model.close()
-
-    assert response.status == "completed"
-    assert (workdir / "where.txt").read_text().strip() == str(workdir)
-    [spec] = started
-    assert spec.ttl_s == 900 + 300 + 600
-    assert spec.metadata["nemo_gym_agent"] == "crewai_agent" and spec.metadata["agent_session"] == "agent-session"
-    [record] = _records(close, "sandbox")
-    assert (record.role, record.outcome, record.teardown_confirmed) == ("agent", "completed", True)
-    assert close.cleanup_confirmed is True
-
-
-@linux_only
 async def test_a_large_tool_result_reaches_the_model_whole(lent_sandbox, runtime, monkeypatch):
     _, access = lent_sandbox
     # Without a context window CrewAI assumes 4,096 tokens, where its compaction would move this result to a file.
@@ -880,31 +845,22 @@ async def test_parallel_tool_calls_and_top_p_reach_the_model_with_the_tools(lent
     assert (sent["parallel_tool_calls"], sent["top_p"], len(sent["tools"])) == (False, 0.5, 1)
 
 
-async def test_an_owned_sandbox_takes_the_network_policy_and_a_lent_one_refuses_it(
-    lent_sandbox, runtime, monkeypatch, tmp_path
-):
+async def test_a_lent_sandbox_refuses_an_agent_egress_rule(lent_sandbox):
     _, access = lent_sandbox
-    with pytest.raises(AgentSeedRejectedError, match="not a lent one"):
+    with pytest.raises(AgentSeedRejectedError, match="network access on the Environment Server"):
         await _agent(network_access="model_only")._seed_agent_session_state(_seed(sandbox_access=access))
-
-    # The local provider has no network policies, so a restricted owned sandbox is refused before it starts.
-    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
-    agent = _agent(sandbox_provider="sandbox", sandbox_config={"workdir": str(tmp_path)}, network_access="model_only")
-    with pytest.raises(AgentSeedRejectedError):
-        await agent._seed_agent_session_state(_seed())
 
 
 @pytest.mark.parametrize("provider_config", [{"missing_provider": {}}, {"local": 17}])
-@pytest.mark.parametrize("borrowed", [False, True])
-def test_invalid_provider_configuration_is_a_final_seed_refusal(monkeypatch, provider_config, borrowed):
+def test_invalid_provider_configuration_is_a_final_seed_refusal(monkeypatch, provider_config):
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {"lender": provider_config})
     monkeypatch.setattr(app, "assert_model_url_reachable_from_sandbox", lambda *args, **kwargs: None)
     monkeypatch.setattr(CrewAIAgent, "resolve_model_base_url", lambda *args, **kwargs: "http://model:8000/v1")
     connect, start = AsyncMock(), AsyncMock()
     monkeypatch.setattr(AsyncSandbox, "connect", connect)
     monkeypatch.setattr(AsyncSandbox, "start", start)
-    agent = _agent(**({} if borrowed else {"sandbox_provider": "lender", "sandbox_config": {"workdir": "/app"}}))
-    seed = _seed(sandbox_access=_access()) if borrowed else _seed()
+    agent = _agent()
+    seed = _seed(sandbox_access=_access())
 
     from nemo_gym.agents import check_agent_seed_rejected
 
