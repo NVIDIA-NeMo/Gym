@@ -6,6 +6,7 @@ run's coverage, aggregate metrics and quality summary, and ends with a receipt; 
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -206,14 +207,18 @@ def test_a_server_that_refuses_to_aggregate_part_of_the_run_does_not_fail_the_jo
     (output.parent / "rollouts_resolved_config.yaml").write_text("fixture: true\n")
     # The judge-only job's command does not turn aggregation off.
     config = _job_config(output, settle_source_snapshot_json=_snapshot(output), disable_aggregation=False)
+    # The judge fails again, so the re-verified output holds one of the run's two rows.
+    verifier["grade"] = lambda json: json | {"reward": 0.0, "mask_sample": True}
     client = rollout_reverification.setup_server_client()
     verify = client.post
 
     async def post(*, server_name, url_path, json, **kwargs):
-        if url_path == "/aggregate_metrics":
-            verifier["posted"].append((server_name, url_path))
-            raise RuntimeError("expected 2 rows, got 1")  # a server that aggregates only a complete row set
-        return await verify(server_name=server_name, url_path=url_path, json=json, **kwargs)
+        if url_path != "/aggregate_metrics":
+            return await verify(server_name=server_name, url_path=url_path, json=json, **kwargs)
+        verifier["posted"].append((server_name, url_path))
+        if len(json.verify_responses) < 2:  # a server that aggregates only a complete row set
+            raise RuntimeError(f"expected 2 rows, got {len(json.verify_responses)}")
+        return MagicMock(verified={})
 
     client.post = post
 
@@ -221,11 +226,16 @@ def test_a_server_that_refuses_to_aggregate_part_of_the_run_does_not_fail_the_jo
 
     receipt = read_settle_receipt(Path(config.settle_receipt_fpath))
     assert receipt["state"] == "completed" and receipt["error"] is None
-    assert receipt["settled"] == 1 and receipt["due_after"] == 0
-    # Only the saved answer is graded again; the source run's metrics are recomputed after the settlement.
+    assert {key: receipt[key] for key in ("judged", "settled", "withdrawn", "due_after")} == {
+        "judged": 1,
+        "settled": 0,
+        "withdrawn": 1,
+        "due_after": 1,
+    }
+    # Only the saved answer is graded again; the source run's metrics are recomputed after the pass.
     assert verifier["posted"] == [("rs", "/verify")]
     assert len(aggregation) == 1 and aggregation[0].input_glob == str(output)
-    assert receipt["metrics_recomputed"] is True and due_judge_failures(output) == []
+    assert receipt["metrics_recomputed"] is True and len(due_judge_failures(output)) == 1
 
 
 def test_a_health_check_that_reads_the_store_selection_gets_the_settled_history_as_is(
