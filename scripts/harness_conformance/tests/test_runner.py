@@ -89,7 +89,7 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
         assert "resources_server" not in agent
         if harness == "simple":
             assert "sandbox_provider" not in agent
-            assert "probe_sandbox" not in config
+            assert config["probe_sandbox"] == {"docker": {}}
             assert config["probe_environment"]["environment_servers"][environment_type][
                 "resources_tool_transports"
             ] == ["direct_http"]
@@ -99,7 +99,12 @@ def test_launch_uses_local_endpoints_and_isolated_workspaces(harness, use_agent_
             assert config["probe_sandbox"] == {"conformance_local": {"concurrency": 1}}
         else:
             assert agent["sandbox_config"]["workdir"] == str(tmp_path / "workspace")
-            assert config[agent["sandbox_provider"]] == {"local": {"concurrency": 1}}
+            backend = "local" if harness in {"miniswe_sandboxed", "terminus_2_sandboxed"} else "docker"
+            assert config[agent["sandbox_provider"]] == {backend: {} if backend == "docker" else {"concurrency": 1}}
+            if backend == "docker":
+                assert agent["sandbox_config"]["provider_options"]["volumes"] == [
+                    f"{tmp_path}/markers:{tmp_path}/markers:rw"
+                ]
         if harness == "codex":
             assert "cwd" not in agent and "extra_config" not in agent
         if harness == "opencode":
@@ -216,15 +221,25 @@ async def test_episode_selects_interface_and_collects_through_environment(tmp_pa
     module = SimpleNamespace(
         TestAgent=LegacyAgent if interface == "legacy" else SessionAgent, TestAgentConfig=BaseResponsesAPIAgentConfig
     )
-    monkeypatch.setitem(episode.HARNESSES, "codex", dataclasses.replace(HARNESSES["codex"], agent="TestAgent"))
+    monkeypatch.setitem(
+        episode.HARNESSES,
+        "simple",
+        dataclasses.replace(
+            HARNESSES["simple"],
+            agent="TestAgent",
+            base_settings=lambda directory, timeout: {
+                "session": {"harness_overrides": None, "tool_transports": [], "sandbox_backend": None}
+            },
+        ),
+    )
     import_module = episode.importlib.import_module
     monkeypatch.setattr(
         episode,
         "importlib",
         SimpleNamespace(
-            import_module=lambda name, **kwargs: module
-            if name == "responses_api_agents.codex_agent.app"
-            else import_module(name, **kwargs)
+            import_module=lambda name, **kwargs: (
+                module if name == "responses_api_agents.simple_agent.app" else import_module(name, **kwargs)
+            )
         ),
     )
     monkeypatch.setattr(episode, "sys", SimpleNamespace(platform="linux"))
@@ -234,9 +249,9 @@ async def test_episode_selects_interface_and_collects_through_environment(tmp_pa
     monkeypatch.setenv("NEMO_GYM_CONFIG_DICT", "{}")
     if interface.endswith("error"):
         with pytest.raises(RuntimeError, match="None of the 1 dispatched rollouts produced a result"):
-            await episode.run_episode(harness="codex", scenario_name="tool_success", directory=tmp_path, timeout=10)
+            await episode.run_episode(harness="simple", scenario_name="tool_success", directory=tmp_path, timeout=10)
     else:
-        await episode.run_episode(harness="codex", scenario_name="tool_success", directory=tmp_path, timeout=10)
+        await episode.run_episode(harness="simple", scenario_name="tool_success", directory=tmp_path, timeout=10)
 
     runtime = json.loads((tmp_path / "runtime.json").read_text())
     witness = json.loads((tmp_path / "witness.json").read_text())

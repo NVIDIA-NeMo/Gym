@@ -112,7 +112,8 @@ jobs:
           } 2>&1 | tee "$RESULTS/setup.log"
           echo "$NPM_CONFIG_PREFIX/bin" >> "$GITHUB_PATH"
       - name: Validate probes, checker, and adapter
-        timeout-minutes: 5
+        # OpenClaw also runs eight pinned-CLI fault regressions in fresh containers.
+        timeout-minutes: ${{ matrix.harness == 'openclaw' && 12 || 5 }}
         env:
           HARNESS: ${{ matrix.harness }}
         run: |

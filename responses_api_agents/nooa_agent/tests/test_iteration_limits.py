@@ -233,11 +233,11 @@ async def test_real_codeact_response_retains_partial_evidence_without_verificati
     [*PARTIAL_SCENARIOS, ("output_then_success", None), ("output_then_outage", None), ("model_outage", None)],
 )
 async def test_real_codeact_environment_verifies_partial_response_once(
-    scenario: str, reason: NOOATerminationReason | None, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, scenario: str, reason: NOOATerminationReason | None, tmp_path: Path
 ) -> None:
     sentinel = tmp_path / "must-not-execute"
     instance, model_calls = iteration_agent(scenario=scenario, sentinel=sentinel)
-    environment, client = _environment(instance)
+    environment, client = _environment(instance, monkeypatch)
     original = client.post.side_effect
     verified: list[dict[str, object]] = []
 
@@ -399,7 +399,7 @@ async def test_codeact_cleanup_failure_after_policy_stop_skips_verification(
     reason: NOOATerminationReason,
 ) -> None:
     instance, model_calls = iteration_agent(scenario=scenario)
-    environment, client = _environment(instance)
+    environment, client = _environment(instance, monkeypatch)
     cleanup_failure = ConnectionError("sandbox cleanup connection lost")
     cleanup = AsyncMock(side_effect=cleanup_failure)
     monkeypatch.setattr(CodeActStrategy, "_close_sandbox", cleanup)

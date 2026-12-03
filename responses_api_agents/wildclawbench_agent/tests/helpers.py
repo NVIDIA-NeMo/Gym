@@ -8,6 +8,10 @@ from unittest.mock import MagicMock, patch
 
 from omegaconf import OmegaConf
 
+from environment_servers.single_agent_turn_legacy.app import (
+    SingleAgentTurnLegacyEnvironmentServer,
+    SingleAgentTurnLegacyEnvironmentServerConfig,
+)
 from nemo_gym.client import ServerClient
 from responses_api_agents.wildclawbench_agent.app import WildClawAgent, WildClawConfig
 
@@ -53,12 +57,18 @@ def make_agent(tmp_path: Path, worker_python: str) -> WildClawAgent:
         return agent
 
 
-def make_pipeline(tmp_path, worker_python, monkeypatch):
-    """Exercise the actual Environment/Resources/Agent lifecycle with a local worker fixture.
+class NativeWorkerTestDriver(SingleAgentTurnLegacyEnvironmentServer):
+    """Drive the native component APIs with a test worker to exercise activation, grading and cleanup."""
 
-    Only the native asset validation and HTTP transport are replaced. Requests still pass through the
-    production seed/activate/close/verify methods and their ownership records.
-    """
+    async def seed_episode_sessions(self, request, handles, *, register_agent_cleanup=None):
+        seed = await self._seed_resources(request, handles)
+        cleanup = register_agent_cleanup() if register_agent_cleanup is not None else None
+        await self._seed_agent(request, handles, seed)
+        return cleanup
+
+
+def make_pipeline(tmp_path, worker_python, monkeypatch, *, driver=SingleAgentTurnLegacyEnvironmentServer):
+    """Wire real component endpoints to a local worker fixture, using the shipped environment by default."""
     import json
     import socket
     from http.cookies import SimpleCookie
@@ -66,10 +76,6 @@ def make_pipeline(tmp_path, worker_python, monkeypatch):
 
     from starlette.requests import Request
 
-    from environment_servers.single_agent_turn_legacy.app import (
-        SingleAgentTurnLegacyEnvironmentServer,
-        SingleAgentTurnLegacyEnvironmentServerConfig,
-    )
     from nemo_gym.agents import AgentCloseSessionRequest, AgentSeedSessionRequest
     from nemo_gym.client import SESSION_ID_KEY
     from nemo_gym.config import AggregateMetricsRequest
@@ -168,7 +174,7 @@ def make_pipeline(tmp_path, worker_python, monkeypatch):
             },
         }
     )
-    environment = SingleAgentTurnLegacyEnvironmentServer(
+    environment = driver(
         config=SingleAgentTurnLegacyEnvironmentServerConfig(
             name="wildclaw_environment_server",
             host="127.0.0.1",

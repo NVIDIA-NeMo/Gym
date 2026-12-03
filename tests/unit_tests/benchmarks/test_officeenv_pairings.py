@@ -1,20 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """OfficeEnv's config resolves and starts its environment server without OfficeEnv installed: the simple agent on the
-step loop, as shipped and as `--agent-type simple_agent` composes it, and an agent that keeps no agent session
-relayed through legacy_agent."""
+step loop, as shipped and as `--agent-type simple_agent` composes it, and refusal of an agent that cannot borrow the attempt sandbox."""
 
 from pathlib import Path
 
+import pytest
 from omegaconf import DictConfig, OmegaConf
 
-from environment_servers.legacy_agent.app import LegacyAgentEnvironmentServer, LegacyAgentEnvironmentServerConfig
 from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServer,
     SingleAgentTurnLegacyEnvironmentServerConfig,
 )
 from nemo_gym.client.server_client import ServerClient
-from nemo_gym.config.config_types import BaseServerConfig
+from nemo_gym.config.config_types import BaseServerConfig, UnsupportedAgentPairingError
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 
 
@@ -82,19 +81,10 @@ def test_selecting_the_simple_agent_keeps_the_step_loop() -> None:
     assert "simple_agent" not in config
 
 
-def test_an_agent_without_agent_sessions_is_relayed_to_its_own_run() -> None:
-    """The compaction agent keeps no agent session, so composition replaces the step loop's server with a legacy_agent
-    relay to the composed agent's /run, which runs its own loop."""
-    config = _resolve(
-        OFFICEENV, MODEL, "responses_api_agents/simple_agent_with_compaction/configs/simple_agent_with_compaction.yaml"
-    )
-
-    servers = config[ENVIRONMENT].environment_servers
-    assert list(servers) == ["legacy_agent"]
-    relay_config = LegacyAgentEnvironmentServerConfig.model_validate(
-        OmegaConf.to_container(servers.legacy_agent, resolve=True) | {"name": ENVIRONMENT}
-    )
-    relay = LegacyAgentEnvironmentServer(config=relay_config, server_client=_client(config))
-    assert relay.config.agent_server.name == "officeenv_simple_agent_with_compaction"
-    agent = config.officeenv_simple_agent_with_compaction.responses_api_agents.simple_agent_with_compaction
-    assert (agent.resources_server.name, agent.model_server.name) == ("officeenv_resources_server", "policy_model")
+def test_compaction_agent_cannot_replace_the_sandbox_borrower() -> None:
+    with pytest.raises(UnsupportedAgentPairingError, match="simple_agent_with_compaction"):
+        _resolve(
+            OFFICEENV,
+            MODEL,
+            "responses_api_agents/simple_agent_with_compaction/configs/simple_agent_with_compaction.yaml",
+        )

@@ -1,4 +1,7 @@
 # The mock-tool example: the example NotesBackend (example_tools.py) over data/mock_tools_example.jsonl.
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 config_paths:
   - resources_servers/partner_if/configs/judge.yaml
   - responses_api_models/openai_model/configs/openai_model.yaml
@@ -45,6 +48,14 @@ partner_if_mock_tools_environment_server:
       resources_server:
         type: resources_servers
         name: partner_if_mock_tools
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports:
         - direct_http
       agent_server:

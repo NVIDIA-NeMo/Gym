@@ -5,6 +5,9 @@
 #   gym eval run --benchmark automationbench --split benchmark --output <rollouts.jsonl> ...
 #
 # The verifiers_agent recipe behind the legacy_agent relay is config_legacy_agent.yaml (deprecated).
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 config_paths:
   - resources_servers/automationbench/configs/automationbench.yaml
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
@@ -55,5 +58,13 @@ automationbench_environment_server:
       agent_server:
         type: responses_api_agents
         name: automationbench
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports:
         - direct_http

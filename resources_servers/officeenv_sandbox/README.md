@@ -394,18 +394,18 @@ Gym:
 The caller check is not a network boundary: a gateway that exposes only MCP and the file API to
 sandboxes would be one.
 
-## Episodes without a sandbox
+## Simple Agent alongside coding harnesses
 
-`configs/officeenv_sandboxless.yaml` runs OfficeEnv's rows without a sandbox in the same run as
-the sandboxed harnesses. It composes the OfficeEnv server's config
-(`resources_servers/officeenv/configs/officeenv.yaml`) and copies its three instances (`_copy`, so
-they keep their names) as `officeenv_sandboxless_resources_server`,
-`officeenv_sandbox_simple_agent` and `officeenv_sandbox_environment_server`, each copy pointing at
-the other copies and taking whatever the OfficeEnv server's instances configure. Rows that name
-`officeenv_sandbox_simple_agent` (`agent_ref`) run on the copies; the copied agent declares no
-dataset, so the OfficeEnv server's example rows and their taskset stay with its own instances.
-All six sandboxless services bind to `127.0.0.1` in this preset, including when the launcher sets
-`default_host` to the node address. The sandboxed resources servers and model keep their configured addresses.
+`configs/officeenv_sandboxless.yaml` retains its historical filename and instance names.
+The Environment Server now lends Simple Agent an attempt sandbox. The agent uses direct HTTP to call
+the OfficeEnv Resources Server and needs a provider that enforces `model_and_tools`.
+
+The preset copies the three OfficeEnv instances as `officeenv_sandboxless_resources_server`,
+`officeenv_sandbox_simple_agent` and `officeenv_sandbox_environment_server`. Rows with
+`agent_ref: officeenv_sandbox_simple_agent` use those copies. The original example taskset still uses
+the original instances. Both agents and Environment Servers bind to loopback. The model and the two
+Resources Servers advertise addresses reachable from the sandbox. Each sandbox's allowlist selects
+its own paired Resources Server.
 
 # Licensing information
 Code: this server, Apache 2.0; the `officeenv` package, NVIDIA, not yet published (its open-source release is under review)

@@ -98,26 +98,21 @@ def changed_harnesses(base: str, *, root: Path = ROOT, compare: CompareMode = CO
 
 
 def _build_crewai_sandbox_runtime() -> None:
-    """Build CrewAI's sandbox runtime before the probes run.
-
-    The runtime, CrewAI and its dependencies for the sandbox's platform, takes longer to build than one probe episode
-    lasts, so the probes' first seed would time out building it. Installing it once into a throwaway local sandbox
-    leaves it in Gym's cache and under the local provider's ``/tmp``, where every probe seed finds it.
-    """
+    """Warm the host archive for the Docker image's libc before the first timed episode."""
     import asyncio
-    import tempfile
 
     from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, create_provider
     from responses_api_agents.crewai_agent.sandbox import RUNTIME
 
+    from .local_sandbox import DOCKER_PROBE_IMAGE
+
     async def build() -> None:
-        with tempfile.TemporaryDirectory() as workdir:
-            sandbox = AsyncSandbox(create_provider({"local": {}}))
-            await sandbox.start(SandboxSpec(workdir=workdir))
-            try:
-                await RUNTIME.install(sandbox, timeout_s=600)
-            finally:
-                await sandbox.stop()
+        sandbox = AsyncSandbox(create_provider({"docker": {}}))
+        await sandbox.start(SandboxSpec(image=DOCKER_PROBE_IMAGE, workdir="/workspace"))
+        try:
+            await RUNTIME.install(sandbox, timeout_s=600)
+        finally:
+            await sandbox.stop()
 
     asyncio.run(build())
 

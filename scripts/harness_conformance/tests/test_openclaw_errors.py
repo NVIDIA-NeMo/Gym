@@ -21,6 +21,7 @@ import pytest
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from scripts.harness_conformance import episode
+from scripts.harness_conformance.local_sandbox import docker_bridge_host
 from scripts.harness_conformance.probes import OpenClawProbe
 from scripts.harness_conformance.runner import run_process
 from scripts.harness_conformance.scenarios import SCENARIOS, Scenario
@@ -188,11 +189,9 @@ async def run_case(case: str, output: Path) -> None:
     ):
         try:
             if case in {"reset", "stream-reset", "idle"}:
-                fault = await asyncio.start_server(handle, "127.0.0.1", 0)
-                port = fault.sockets[0].getsockname()[1]
-                with patch.object(
-                    OpenClawAgent, "_resolve_model_base_url", return_value=f"http://127.0.0.1:{port}/v1"
-                ):
+                fault = await asyncio.start_server(handle, docker_bridge_host(), 0)
+                host, port = fault.sockets[0].getsockname()[:2]
+                with patch.object(OpenClawAgent, "_resolve_model_base_url", return_value=f"http://{host}:{port}/v1"):
                     await episode.run_episode(
                         harness="openclaw", scenario_name=scenario.name, directory=output, timeout=150
                     )

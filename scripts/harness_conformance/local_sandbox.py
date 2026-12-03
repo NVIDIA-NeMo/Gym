@@ -1,15 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Borrowable local execution for the controlled conformance fixture.
+"""Sandbox fixtures for controlled conformance episodes.
 
-Like the other probes, commands execute on the Linux runner. The descriptor only
+The local-provider probes run their commands on the disposable Linux runner. The descriptor only
 hands the fixture's existing workspace to an adapter that requires a resources-
 owned sandbox; this does not qualify a remote sandbox provider.
 """
 
 import os
 import pwd
+import subprocess
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
@@ -24,6 +25,28 @@ from nemo_gym.sandbox import (
     get_provider_class,
     register_provider,
 )
+
+
+DOCKER_PROBE_IMAGE = "node:22-bookworm"
+
+
+def docker_bridge_host() -> str:
+    """The Linux bridge address reachable by the probe container and its model server."""
+    return subprocess.check_output(
+        ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
+        text=True,
+        timeout=10,
+    ).strip()
+
+
+def docker_sandbox_spec(directory: Path, *, image: str = DOCKER_PROBE_IMAGE) -> dict:
+    """Only expose the disposable marker directory. The runner owns the evidence and model logs."""
+    markers = directory / "markers"
+    return {
+        "image": image,
+        "workdir": str(directory / "workspace"),
+        "provider_options": {"volumes": [f"{markers}:{markers}:rw"]},
+    }
 
 
 class ProbeLocalProvider(LocalProvider):

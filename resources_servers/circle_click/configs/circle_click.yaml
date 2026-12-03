@@ -1,3 +1,6 @@
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
+
 circle_click:
   resources_servers:
     circle_click:
@@ -32,5 +35,13 @@ circle_click_environment_server:
       agent_server:
         type: responses_api_agents
         name: circle_click_simple_agent
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: ["${...resources_server.name}"]
       resources_tool_transports:
       - direct_http
