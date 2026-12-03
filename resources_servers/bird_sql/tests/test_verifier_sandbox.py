@@ -197,14 +197,28 @@ class TestRunner:
 
     def test_every_database_to_check_must_open(self, tmp_path, database, wal_database):
         (tmp_path / "corrupt.sqlite").write_bytes(b"not a sqlite database")
-        checked = [str(wal_database), str(tmp_path / "absent.sqlite"), str(tmp_path / "corrupt.sqlite")]
-
-        process, result = run_runner(
-            tmp_path, database, pred_sql="SELECT x FROM t", immutable=True, check_databases=checked
-        )
+        pending = tmp_path / "pending" / "PendingDB.sqlite"
+        pending.parent.mkdir()
+        writer = sqlite3.connect(str(pending))
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE t (x INTEGER)")
+        writer.commit()
+        checked = [str(wal_database), str(tmp_path / "absent.sqlite"), str(tmp_path / "corrupt.sqlite"), str(pending)]
+        # databases_dir is usually a read-only mount, where only an immutable open reads a WAL-mode database.
+        wal_database.parent.chmod(0o555)
+        try:
+            assert pending.with_name(f"{pending.name}-wal").stat().st_size > 0
+            process, result = run_runner(
+                tmp_path, database, pred_sql="SELECT x FROM t", immutable=True, check_databases=checked
+            )
+        finally:
+            wal_database.parent.chmod(0o755)
+            writer.close()
 
         assert process.returncode != 0 and result is None
         assert "absent.sqlite is missing" in process.stderr and "corrupt.sqlite cannot be opened" in process.stderr
+        assert "PendingDB.sqlite-wal" in process.stderr
         assert "WalDB" not in process.stderr
 
     def test_a_second_runner_in_the_group_reads_its_database_only_after_the_first_exits(self, tmp_path, database):
@@ -507,7 +521,8 @@ class TestFreshSandbox:
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
+            async with asyncio.timeout(10):  # a grade that ignores the cancel fails here instead of hanging the suite
+                await task
 
         assert provider.closed == ["fake-1"]
 
