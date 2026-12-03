@@ -19,6 +19,7 @@ import asyncio
 import copy
 import inspect
 import logging
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,6 +95,10 @@ class NOOARunFailure(RuntimeError):
         self.result = result
 
 
+class BenchmarkPolicyFailure(RuntimeError):
+    """An otherwise successful rollout whose harness benchmark policy receipt is missing or not a pass."""
+
+
 class NOOARunner(Protocol):
     async def run(self, request: NOOARunRequest) -> NOOARunResult: ...
 
@@ -112,6 +117,32 @@ def _validate_agent_llm_bindings(agent_class: type) -> None:
             "NOOA method-level LLM overrides bypass Gym's model server and are unsupported; "
             f"remove llm= from @strategy on: {names}"
         )
+
+
+# The harness's benchmark policy receipt file. The runner chooses it per rollout, so a receipt is never reused.
+BENCHMARK_POLICY_PATH = "benchmark_policy_path"
+BENCHMARK_POLICY_PATH_OWNED = (
+    "init_kwargs.benchmark_policy_path is reserved; Gym writes a fresh receipt file for every rollout"
+)
+
+
+def _benchmark_policy_verdict(agent: Any, path: Path) -> BenchmarkPolicyFailure | None:
+    """Read the harness's final policy receipt; return the failure for a missing receipt or a non-pass verdict."""
+    try:
+        receipt = agent.benchmark_policy_receipt()
+    except Exception as error:  # noqa: BLE001 - a missing verdict fails the rollout, it does not crash the runner
+        logger.info("Atom benchmark policy verdict missing (receipt %s): %s", path, error)
+        return BenchmarkPolicyFailure(f"Atom benchmark policy verdict missing: {error}")
+    if not isinstance(receipt, dict):
+        logger.info("Atom benchmark policy verdict missing (receipt %s)", path)
+        return BenchmarkPolicyFailure("Atom benchmark policy verdict missing")
+    verdict = receipt.get("verdict")
+    codes = sorted({str(row.get("code")) for row in receipt.get("violations") or [] if isinstance(row, dict)})
+    logger.info("Atom benchmark policy verdict %r (receipt %s)", verdict, path)
+    if verdict == "pass":
+        return None
+    detail = f": {', '.join(codes)}" if codes else ""
+    return BenchmarkPolicyFailure(f"Atom benchmark policy verdict {verdict!r}{detail}")
 
 
 _PROCESS_TRACE_DIR: Path | None = None
@@ -156,8 +187,18 @@ class InProcessNOOARunner:
         self._on_progress = on_progress
         self._policy = policy
         self._trace_dir = trace_dir
+        if BENCHMARK_POLICY_PATH in invocation.init_kwargs:
+            raise ValueError(BENCHMARK_POLICY_PATH_OWNED)
         self._agent_class, self._invocation_adapter = validate_invocation(invocation)
         _validate_agent_llm_bindings(self._agent_class)
+
+    def _benchmark_policy_path(self, rollout_id: str) -> Path:
+        """A fresh receipt file path for one rollout; the harness creates the file and refuses an existing one."""
+        directory = (
+            self._trace_dir if self._trace_dir is not None else Path(tempfile.mkdtemp(prefix="gym-atom-policy-"))
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"{rollout_id}-{uuid4().hex[:8]}.atom-policy.json"
 
     async def run(self, request: NOOARunRequest) -> NOOARunResult:
         if self._trace_dir is not None:
@@ -216,6 +257,7 @@ class InProcessNOOARunner:
             context_window=self._policy.context_window if self._policy is not None else None,
             media_inputs=self._policy.media_inputs if self._policy is not None else (),
             instructions=_task_instructions(request.responses_create_params),
+            current_invocation=trace.current_invocation,
         )
         dispatcher = ResourceToolDispatcher(
             tool_access=request.tool_access,
@@ -223,6 +265,12 @@ class InProcessNOOARunner:
             trace_hooks=trace,
         )
         init_kwargs = copy.deepcopy(self._invocation.init_kwargs)
+        policy_path: Path | None = None
+        if "benchmark_policy" in init_kwargs:
+            if BENCHMARK_POLICY_PATH in init_kwargs:
+                raise ValueError(BENCHMARK_POLICY_PATH_OWNED)
+            policy_path = self._benchmark_policy_path(request.rollout_id)
+            init_kwargs[BENCHMARK_POLICY_PATH] = str(policy_path)
         mcp_tools: dict[str, Any] = {}
         if request.mcp_servers:
             if accepts_mcp_servers(self._agent_class):
@@ -268,6 +316,14 @@ class InProcessNOOARunner:
             failure = fatal_error
             termination_reason = None
             termination_error = None
+        if policy_path is not None:
+            # Read after success or failure; the receipt file stays on disk as the rollout's evidence.
+            policy_failure = _benchmark_policy_verdict(agent, policy_path)
+            if policy_failure is not None and failure is None:
+                # Only an otherwise valid rollout fails on its verdict; an earlier failure or stop keeps its cause.
+                failure = policy_failure
+                termination_reason = None
+                termination_error = None
 
         episode, trajectory = trace.project(
             create_params=request.responses_create_params,

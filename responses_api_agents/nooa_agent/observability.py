@@ -96,6 +96,10 @@ class GymTraceHooks:
         self._python_output_gaps: set[tuple[str, str]] = set()
         self._on_progress = on_progress
 
+    def current_invocation(self) -> str:
+        """The NOOA agent call ID of the running invocation (``"root"`` outside any agent call)."""
+        return self._current.get()
+
     def _invocation(self, identity: str) -> AgentInvocation:
         return self._invocations.setdefault(identity, AgentInvocation(invocation_id=identity))
 

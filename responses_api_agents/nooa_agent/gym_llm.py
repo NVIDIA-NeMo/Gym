@@ -372,6 +372,7 @@ class GymResponsesLLM(UnifiedLLM):
         context_window: int | None = None,
         media_inputs: tuple[str, ...] = (),
         instructions: str | None = None,
+        current_invocation: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(model=model, context_window=context_window, media_inputs=media_inputs)
         self._server_client = server_client
@@ -388,6 +389,23 @@ class GymResponsesLLM(UnifiedLLM):
         self._cookies = cookies
         self._calls = 0
         self._lock = asyncio.Lock()
+        # The NOOA invocation each policy call belongs to, for an episode policy guard (see bind_episode_policy).
+        self._current_invocation = current_invocation
+        self._episode_policy_guard: Any = None
+
+    def bind_episode_policy(self, guard: Any) -> None:
+        """Bind a harness's episode policy guard (Atom's benchmark policy) to every later call of this client.
+
+        The guard refuses forbidden calls (``check_model``) before a request is built or charged, and checks each
+        request (``check_dispatch``) before it is sent. Its violations propagate to the caller unchanged.
+        """
+        if self._episode_policy_guard is not None:
+            raise RuntimeError("episode policy was already bound")
+        self._episode_policy_guard = guard
+        guard.bind_client(self)
+
+    def _invocation_id(self) -> str | None:
+        return self._current_invocation() if self._current_invocation is not None else None
 
     def get_context_limits(
         self, overrides: dict[str, Any] | None = None, *, fallback_reserve: int = 0
@@ -445,6 +463,10 @@ class GymResponsesLLM(UnifiedLLM):
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
+        guard = self._episode_policy_guard
+        if guard is not None:
+            # Before preparation and charging: a refused call never reaches the model and is not counted.
+            guard.check_model(self._invocation_id(), output_model)
         try:
             limits = self.get_context_limits(kwargs)
             # NOOA's own clients apply the media policy in their acall; this adapter replaces that path, so media
@@ -493,6 +515,9 @@ class GymResponsesLLM(UnifiedLLM):
                 self._state.fatal_error = error
             raise
 
+        if guard is not None:
+            # The exact request about to be sent; a refusal is a policy violation, not a transport failure.
+            guard.check_dispatch(self._invocation_id(), body.model_dump(mode="json", exclude_none=True))
         # Preparation failures are recorded but never consume a policy request.
         self._state.charge()
         self._calls += 1

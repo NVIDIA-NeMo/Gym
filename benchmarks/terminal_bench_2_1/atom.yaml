@@ -28,3 +28,7 @@ agent:
         execution_mode: sandboxed
         init_kwargs:
           turn_method: handle_batch
+          # NOOA's benchmark policy: no done-reflection, no session titles or renames; a per-rollout receipt.
+          benchmark_policy: no_reflection_no_titles_v1
+          experimental_done_reflection: false
+          benchmark_allow_session_titles: false

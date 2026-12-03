@@ -16,6 +16,7 @@
 import asyncio
 import json
 from http.cookies import SimpleCookie
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -1097,3 +1098,131 @@ async def test_a_policy_without_a_reasoning_setting_sends_none() -> None:
     runner._policy = policy_settings(reasoning_effort="none")
     request = await _captured_request(runner, NeMoGymResponseCreateParamsNonStreaming(input="hello"))
     assert "reasoning" not in request
+
+
+class ReceiptAgent(Agent):
+    """Stands in for Atom's harness: writes its receipt file, solves without a model, reports a set verdict."""
+
+    paths: list[Path] = []
+
+    def __init__(
+        self,
+        *,
+        llm: Any,
+        benchmark_policy: str | None = None,
+        benchmark_policy_path: str | None = None,
+        verdict: str = "pass",
+        codes: tuple[str, ...] = (),
+        fail: bool = False,
+        missing: bool = False,
+    ) -> None:
+        super().__init__(llm=llm)
+        self.missing = missing
+        self.receipt = {"verdict": verdict, "violations": [{"code": code} for code in codes], "run_id": "run"}
+        self.fail = fail
+        if benchmark_policy_path is not None:
+            path = Path(benchmark_policy_path)
+            with path.open("x") as stream:
+                stream.write(json.dumps(self.receipt))
+            ReceiptAgent.paths.append(path)
+
+    async def solve(self, task: str) -> str:
+        if self.fail:
+            raise RuntimeError("the task failed")
+        return "solved"
+
+    def benchmark_policy_receipt(self) -> dict[str, Any] | None:
+        if self.missing:
+            raise RuntimeError("final policy verdict missing")
+        return self.receipt
+
+
+async def invoke_receipt(agent: Any, request: NeMoGymResponseCreateParamsNonStreaming) -> object:
+    return await agent.solve("task")
+
+
+def receipt_runner(trace_dir: Path | None = None, **init_kwargs: Any) -> InProcessNOOARunner:
+    return InProcessNOOARunner(
+        invocation=NOOAInvocationConfig.model_validate(
+            {
+                "agent_class": f"{__name__}:ReceiptAgent",
+                "invocation_adapter": f"{__name__}:invoke_receipt",
+                "init_kwargs": {"benchmark_policy": "no_reflection_no_titles_v1", **init_kwargs},
+            }
+        ),
+        server_client=MagicMock(),
+        model_server_name="policy_model",
+        max_policy_calls=1,
+        trace_dir=trace_dir,
+    )
+
+
+def receipt_request(rollout_id: str = "rollout-1") -> NOOARunRequest:
+    return NOOARunRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="task"),
+        model_url_path="/v1/responses",
+        rollout_id=rollout_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_benchmark_policy_receipt_path_is_fresh_for_every_rollout(tmp_path, monkeypatch, caplog) -> None:
+    monkeypatch.setattr("responses_api_agents.nooa_agent.runner._enable_process_trace_export", lambda _: None)
+    ReceiptAgent.paths = []
+    runner = receipt_runner(tmp_path / "traces")
+    with caplog.at_level("INFO", logger="responses_api_agents.nooa_agent.runner"):
+        first = await runner.run(receipt_request())
+        await runner.run(receipt_request())
+    assert first.return_value == "solved"
+    first_path, second_path = ReceiptAgent.paths
+    assert first_path != second_path
+    assert all(
+        path.parent == tmp_path / "traces" and path.name.startswith("rollout-1-") for path in ReceiptAgent.paths
+    )
+    assert all(path.name.endswith(".atom-policy.json") and path.is_file() for path in ReceiptAgent.paths)
+    assert "verdict 'pass'" in caplog.text and str(first_path) in caplog.text
+
+    # Without a trace directory the receipt goes to a fresh temporary directory.
+    ReceiptAgent.paths = []
+    await receipt_runner().run(receipt_request())
+    [path] = ReceiptAgent.paths
+    assert path.is_file() and path.parent != tmp_path / "traces"
+
+
+def test_benchmark_policy_path_is_runner_owned() -> None:
+    with pytest.raises(ValueError, match="benchmark_policy_path is reserved"):
+        receipt_runner(benchmark_policy_path="/tmp/mine.json")
+    invocation = NOOAInvocationConfig.model_construct(
+        agent_class=f"{__name__}:ReceiptAgent",
+        invocation_adapter=f"{__name__}:invoke_receipt",
+        execution_mode="embedded",
+        init_kwargs={"benchmark_policy": "no_reflection_no_titles_v1", "benchmark_policy_path": "/tmp/mine.json"},
+    )
+    with pytest.raises(ValueError, match="benchmark_policy_path is reserved"):
+        InProcessNOOARunner(
+            invocation=invocation, server_client=MagicMock(), model_server_name="policy_model", max_policy_calls=1
+        )
+
+
+@pytest.mark.asyncio
+async def test_failing_benchmark_policy_verdict_fails_a_successful_rollout(tmp_path) -> None:
+    runner = receipt_runner(verdict="fail", codes=["reflection", "rename"])
+    with pytest.raises(NOOARunFailure, match="verdict 'fail': reflection, rename") as info:
+        await runner.run(receipt_request())
+    assert info.value.result.termination_reason is None
+    assert info.value.result.return_value == "solved"  # the evidence of the run is kept
+
+
+@pytest.mark.asyncio
+async def test_benchmark_policy_verdict_does_not_replace_an_earlier_failure(caplog) -> None:
+    runner = receipt_runner(verdict="fail", codes=["reflection"], fail=True)
+    with caplog.at_level("INFO", logger="responses_api_agents.nooa_agent.runner"):
+        with pytest.raises(NOOARunFailure, match="the task failed"):
+            await runner.run(receipt_request())
+    assert "verdict 'fail'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_missing_benchmark_policy_verdict_fails_the_rollout() -> None:
+    with pytest.raises(NOOARunFailure, match="verdict missing"):
+        await receipt_runner(missing=True).run(receipt_request())

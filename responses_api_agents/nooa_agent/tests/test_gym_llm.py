@@ -1353,3 +1353,80 @@ async def test_images_the_declared_model_accepts_reach_it_as_responses_input_ima
         "image_url": "data:image/png;base64,iVBORw0KGgo=",
         "detail": "auto",
     }
+
+
+class FakePolicyGuard:
+    """Records the episode policy calls Atom's BenchmarkPolicyGuard receives from the client."""
+
+    def __init__(self, refuse_model: bool = False) -> None:
+        self.refuse_model = refuse_model
+        self.client = None
+        self.models: list[tuple[str | None, type | None]] = []
+        self.dispatches: list[tuple[str | None, dict]] = []
+
+    def bind_client(self, client) -> None:
+        self.client = client
+
+    def check_model(self, invocation_id, output_model=None) -> None:
+        self.models.append((invocation_id, output_model))
+        if self.refuse_model:
+            raise PermissionError("reflection")
+
+    def check_dispatch(self, invocation_id, request) -> None:
+        self.dispatches.append((invocation_id, request))
+
+
+def guarded_llm(guard: FakePolicyGuard, payload: dict) -> tuple[GymResponsesLLM, MagicMock, RolloutLLMState]:
+    llm, client, state = make_llm(payload)
+    llm._current_invocation = lambda: "invocation-1"
+    llm.bind_episode_policy(guard)
+    return llm, client, state
+
+
+def test_episode_policy_binds_once() -> None:
+    guard = FakePolicyGuard()
+    llm, _, _ = guarded_llm(guard, model_response())
+    assert guard.client is llm and llm._episode_policy_guard is guard
+    with pytest.raises(RuntimeError, match="already bound"):
+        llm.bind_episode_policy(FakePolicyGuard())
+    assert llm._episode_policy_guard is guard
+
+
+@pytest.mark.asyncio
+async def test_episode_policy_checks_each_call_and_its_exact_request() -> None:
+    guard = FakePolicyGuard()
+    output = NeMoGymResponseOutputMessage(
+        id="msg-1",
+        content=[NeMoGymResponseOutputText(annotations=[], text=json.dumps({"verdict": "ok"}))],
+    )
+    llm, client, state = guarded_llm(guard, model_response(output))
+
+    async def post(**kwargs):
+        # Both checks ran before the request went out.
+        assert guard.models and guard.dispatches
+        return FakeHTTPResponse(model_response(output))
+
+    client.post = AsyncMock(side_effect=post)
+    await llm.acall([{"role": "user", "content": "judge"}], output_model=StructuredAnswer)
+
+    assert guard.models == [("invocation-1", StructuredAnswer)]
+    [(invocation_id, request)] = guard.dispatches
+    assert invocation_id == "invocation-1"
+    assert request == client.post.await_args.kwargs["json"].model_dump(mode="json", exclude_none=True)
+    assert request["text"]["format"]["name"] == "StructuredAnswer"
+    assert state.used == 1
+
+
+@pytest.mark.asyncio
+async def test_episode_policy_refusal_never_reaches_or_charges_the_model() -> None:
+    guard = FakePolicyGuard(refuse_model=True)
+    llm, client, state = guarded_llm(guard, model_response())
+
+    with pytest.raises(PermissionError, match="reflection"):
+        await llm.acall([{"role": "user", "content": "reflect"}])
+
+    client.post.assert_not_awaited()
+    assert guard.dispatches == []
+    assert state.used == 0 and state.calls == [] and llm.calls == 0
+    # A policy refusal is not a model transport failure.
+    assert state.fatal_error is None

@@ -27,6 +27,13 @@ ROOT = Path(__file__).resolve().parents[3]
 atom_gym = pytest.importorskip("nooa_atom.gym", reason="nooa-atom not installed in this venv")
 
 
+BENCHMARK_POLICY = {
+    "benchmark_policy": "no_reflection_no_titles_v1",
+    "experimental_done_reflection": False,
+    "benchmark_allow_session_titles": False,
+}
+
+
 def atom_config() -> NOOAAgentConfig:
     configs_dir = ROOT / "responses_api_agents/nooa_agent/configs"
     base = yaml.safe_load((configs_dir / "nooa_agent.yaml").read_text())["nooa_agent"]["responses_api_agents"][
@@ -199,6 +206,65 @@ async def test_atom_root_and_child_sessions_route_through_gym(tmp_path: Path, mo
     assert all(call["cookies"]["session"] == "fixture" for call in calls)
 
 
+@pytest.mark.asyncio
+async def test_atom_runs_under_the_benchmark_policy_through_the_runner(tmp_path: Path, monkeypatch):
+    """The benchmark configs' policy, end to end: Atom binds its guard to Gym's client and the receipt passes."""
+    from responses_api_agents.nooa_agent import runner as runner_module
+
+    workdir = tmp_path / "task"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+    # The receipt goes under the trace directory; process-wide trace export stays off in tests.
+    monkeypatch.setattr(runner_module, "_enable_process_trace_export", lambda _: None)
+    config = atom_config()
+    invocation = NOOAInvocationConfig.model_validate(
+        config.nooa.model_dump()
+        | {
+            "init_kwargs": {
+                "turn_method": "handle_batch",
+                "sessions_dir": str(tmp_path / "sessions"),
+                **BENCHMARK_POLICY,
+            }
+        }
+    )
+    code = (
+        "return_result(Done(explanation='done', result=TaskResult(solution_description='policy run', "
+        "evidence='none', how_to_verify='none', report='done')))"
+    )
+    calls: list[dict] = []
+
+    async def post(**kwargs):
+        calls.append(kwargs)
+        output = NeMoGymResponseFunctionToolCall(
+            id=f"function-{len(calls)}",
+            call_id=f"call-{len(calls)}",
+            name="python_cell",
+            arguments=json.dumps({"code": code}),
+        )
+        return FakeHTTPResponse(model_response(output, response_id=f"response-{len(calls)}"))
+
+    runner = InProcessNOOARunner(
+        invocation=invocation,
+        server_client=SimpleNamespace(post=post),
+        model_server_name=config.model_server.name,
+        max_policy_calls=3,
+        trace_dir=tmp_path / "traces",
+    )
+    result = await runner.run(
+        NOOARunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="Finish at once."),
+            model_url_path="/v1/responses",
+            rollout_id="atom-policy-rollout",
+        )
+    )
+    assert result.termination_reason is None, result.termination_error
+    assert result.return_value.solution_description == "policy run"
+    [receipt_path] = (tmp_path / "traces").glob("atom-policy-rollout-*.atom-policy.json")
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["verdict"] == "pass", receipt.get("violations")
+    assert receipt["violations"] == []
+
+
 @pytest.mark.parametrize(
     "config_path",
     ["benchmarks/terminal_bench_2_1/atom.yaml", "benchmarks/swebench/pro/atom.yaml", "benchmarks/gdpval/atom.yaml"],
@@ -249,7 +315,7 @@ def test_atom_benchmark_configs_route_every_benchmark_dataset_to_atom(
             # GDPval has Atom save its files for the adapter to submit; the other benchmarks grade in the sandbox.
             assert adapter is (atom_adapter.invoke_atom_with_submission if "gdpval" in config_path else invoke_atom)
             assert agent.nooa.execution_mode == "sandboxed"
-            assert agent.nooa.init_kwargs == {"turn_method": "handle_batch"}
+            assert agent.nooa.init_kwargs == {"turn_method": "handle_batch", **BENCHMARK_POLICY}
             resolved.append((str(dataset.get("name")), agent_name))
     assert resolved, f"{config_path} declares no benchmark dataset"
 

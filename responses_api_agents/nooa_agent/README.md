@@ -89,6 +89,27 @@ earlier `dynamic` runs set `dynamic` explicitly. Benchmark `instructions` and le
 NOOA's own prompt on every model request, including wrapper and child calls. Atom's `solve()` receives the user task
 separately. Non-text system/developer instructions are rejected explicitly.
 
+## Benchmark policy
+
+The Atom benchmark configs (`benchmarks/<bench>/atom.yaml`) run Atom under NOOA's benchmark policy
+`no_reflection_no_titles_v1`: their `init_kwargs` set `benchmark_policy: no_reflection_no_titles_v1`,
+`experimental_done_reflection: false` and `benchmark_allow_session_titles: false`. Atom's harness then binds a policy
+guard to Gym's model client (`GymResponsesLLM.bind_episode_policy`). The guard refuses done-reflection, session-title
+generation and session renames: a refused model call is never sent to the model server and is not charged to the
+policy-call budget, and the guard also checks each request just before it is sent.
+
+The runner owns the guard's receipt file: it writes a fresh JSON file per rollout,
+`<artifacts_dir>/embedded/<rollout_id>-<id>.atom-policy.json` for embedded runs, or a new temporary directory
+when there is no trace directory (sandboxed runs today). A configured `init_kwargs.benchmark_policy_path` is refused.
+After the invocation the runner reads the final receipt and logs its verdict and path at INFO; the file stays on disk
+as evidence. A missing receipt or any verdict other than `pass` fails an otherwise successful rollout, naming the
+violation codes (for example `Atom benchmark policy verdict 'fail': reflection`). A rollout that already failed or
+stopped keeps its own cause.
+
+Workspace trust is on by default under the policy: the benchmark chose the workspace, and the home folder and `/`
+are never trusted. This default and the receipt's `inputs` field need a NOOA pin that includes NOOA PR #716,
+which is not yet re-pinned here.
+
 ## Policy model settings
 
 The agent server declares the policy model as NOOA must know it, and refuses to start without every value: a run
