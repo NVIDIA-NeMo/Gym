@@ -349,9 +349,10 @@ class BaseResponsesAPIModelConfig(BaseRunServerInstanceConfig):
             "of another role, to the backend as a user message that begins with this text, in a text block of its "
             "own. The content of the system message follows: a string, or a list of blocks in which the text blocks "
             "that a `mid_conv_system` block wraps take its place and every other block is converted as in a user "
-            "message. The Claude Code CLI describes its environment in such a message after the prompt, and a chat "
-            "template can refuse a system message that is not the first message. The system messages that open a "
-            "conversation keep their role. Unset by default, which passes every system message on with its role."
+            "message. A system message that is left without a block is dropped. The Claude Code CLI describes its "
+            "environment in such a message after the prompt, and a chat template can refuse a system message that "
+            "is not the first message. The system messages that open a conversation keep their role. Unset by "
+            "default, which passes every system message on with its role."
         ),
     )
     stream_keepalive_s: Optional[float] = Field(

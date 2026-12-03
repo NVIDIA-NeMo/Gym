@@ -377,11 +377,12 @@ class AnthropicConverter:
         """Return ``messages`` with each ``system`` message after the first message of another role as a user message.
 
         The user message begins with ``note`` as a text block of its own, followed by the blocks of the system
-        message (``_system_message_blocks``). The system messages that open the conversation keep their role. A
-        converted message that precedes tool results is placed after the last of them, so the results still
-        follow their tool calls. A user message that holds more than tool results is split there, so the
-        converted message precedes the rest of it. A message whose content is neither a string nor a list keeps
-        its role, so the conversion of the messages handles it as it does without a note.
+        message (``_system_message_blocks``). A system message without a block is dropped, so no user message
+        holds the note alone. The system messages that open the conversation keep their role. A converted
+        message that precedes tool results is placed after the last of them, so the results still follow their
+        tool calls. A user message that holds more than tool results is split there, so the converted message
+        precedes the rest of it. A message whose content is neither a string nor a list keeps its role, so the
+        conversion of the messages handles it as it does without a note.
         """
         converted: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
@@ -390,7 +391,8 @@ class AnthropicConverter:
             role, content = message.get("role"), message.get("content", "")
             if role == "system" and not leading and isinstance(content, (str, list)):
                 blocks = self._system_message_blocks(content)
-                pending.append({"role": "user", "content": [{"type": "text", "text": note}, *blocks]})
+                if blocks:
+                    pending.append({"role": "user", "content": [{"type": "text", "text": note}, *blocks]})
                 continue
             leading = leading and role == "system"
             # A converted message waits until the tool results that follow it have passed. It precedes whatever

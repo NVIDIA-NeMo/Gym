@@ -251,6 +251,20 @@ class TestAnthropicRequestToResponses:
             "a reminder",
         ]
 
+    def test_nonleading_system_message_without_a_block_adds_no_user_message(self) -> None:
+        contents = {"no block": [], "an empty mid_conv_system block": [{"type": "mid_conv_system", "content": []}]}
+        converted = {}
+        for form, content in contents.items():
+            body = {
+                "max_tokens": 10,
+                "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": content}],
+            }
+            params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+            converted[form] = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # No user message holds the note alone.
+        assert converted == dict.fromkeys(contents, [{"role": "user", "content": "hi", "type": "message"}])
+
     @pytest.mark.parametrize(
         ("first", "malformed"),
         [
