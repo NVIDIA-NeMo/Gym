@@ -523,6 +523,7 @@ _MCP_PROBE_TIMEOUT_SECONDS = 120
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+_CONTEXT_WINDOW_EXCEEDED = re.compile(r"Context window exceeded: estimated input .+ leaves only .+")
 _PROBE_LIMIT = re.compile(r"probe exceeded [0-9.]+ s")
 # Bootstrap failures before OpenClaw starts, as the runner or interpreter reports them in output.log.
 _BOOTSTRAP = (
@@ -660,16 +661,18 @@ def _required_mcp_failure(operation: str, detail: str, cause: BaseException | No
 _SESSION_SETTINGS = {"retry": {"provider": {"maxRetries": 2}}}
 
 
-def _envelope_reports_error(envelope: dict[str, Any]) -> bool:
-    """Whether a 2026.11.5 stdout envelope reports that the run failed.
+def _envelope_error(envelope: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the error from either form of the 2026.11.5 stdout envelope.
 
     A rejected model request prints ``{"ok": false, "error": {...}}``; a run that ends on a model idle timeout or a
     context overflow prints its result envelope with ``meta.error``. Both exit 1.
     """
+    error = envelope.get("error")
+    if envelope.get("ok") is False and isinstance(error, dict):
+        return error
     meta = envelope.get("meta")
-    return (envelope.get("ok") is False and isinstance(envelope.get("error"), dict)) or (
-        isinstance(meta, dict) and isinstance(meta.get("error"), dict)
-    )
+    error = meta.get("error") if isinstance(meta, dict) else None
+    return error if isinstance(error, dict) else None
 
 
 # OpenClaw ends a turn when the model keeps making one tool call that fails the same way three times in a row. The
@@ -836,7 +839,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
-        if context_overflow:
+        if context_overflow or (
+            native_result.get("stopReason") == "error" and _CONTEXT_WINDOW_EXCEEDED.fullmatch(message)
+        ):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if native_result.get("stopReason") in {"error", "aborted"}:
             if (
@@ -1595,7 +1600,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
         error = result["error"] if result else "OpenClaw activation ended without a cleanup receipt"
         last = assistants[-1] if assistants else {}
-        envelope_error = meta.get("error") if isinstance(meta, dict) else None
+        envelope_error = _envelope_error(envelope)
         context_error = (
             envelope_error
             if isinstance(envelope_error, dict) and envelope_error.get("kind") == "context_overflow"
@@ -1604,6 +1609,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         terminal_result = context_error if context_error is not None else last
         if context_error is not None:
             error = error or str(context_error.get("message") or "OpenClaw context overflow")
+        elif isinstance(envelope_error, dict) and self.classify_outcome(last).failure_kind == MODEL_CONTEXT_LIMIT:
+            # The CLI can recover from an overflow and fail later. Its final
+            # structured error wins when it reports a different cause.
+            final_message = envelope_error.get("message")
+            if isinstance(final_message, str) and final_message and final_message != last.get("errorMessage"):
+                terminal_result = envelope_error
+                error = error or final_message
         if last.get("stopReason") == "error" or (
             last.get("stopReason") == "aborted" and not (result and result["timed_out"])
         ):
@@ -1611,6 +1623,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         if result and result["return_code"] and not result["timed_out"]:
             stderr = artifacts.get("stderr.log", "stderr unavailable")[-4000:]
             error = error or f"OpenClaw exited {result['return_code']}: {stderr}"
+        if error and self.classify_outcome(terminal_result).failure_kind == MODEL_CONTEXT_LIMIT:
+            # An error payload in the CLI envelope is a diagnostic, not generated
+            # assistant text. Only transcript content can survive this outcome.
+            if output is fallback:
+                output = []
         incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
@@ -1688,7 +1705,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                     result["return_code"] == 1
                     and (
                         artifacts.get("stderr.log", "").strip().rsplit("\n", 1)[-1].startswith("FailoverError: ")
-                        or _envelope_reports_error(envelope)
+                        or envelope_error is not None
                     )
                 )
             )
