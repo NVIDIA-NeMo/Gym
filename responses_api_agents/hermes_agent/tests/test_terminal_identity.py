@@ -104,41 +104,33 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps(checks))
 
 
 def test_failed_summary_does_not_assign_the_last_retry_to_a_synthetic_final(tmp_path):
+    tool = _completion(
+        {
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "type": "function",
+                    "function": {"name": "terminal", "arguments": json.dumps({"command": "printf checked"})},
+                }
+            ],
+        }
+    ) | {"id": "tool-before-summary"}
     answers = [
+        tool,
         _completion({"content": ""}) | {"id": "empty-summary-first"},
         _completion({"content": ""}) | {"id": "empty-summary-last"},
     ]
-    probe = """
-import json, pathlib, sys
-sys.path.insert(0, sys.argv[1])
-from run_agent import AIAgent
-from model_kwargs import configure_model_calls, retained_terminal_response_id
-agent = AIAgent(base_url=sys.argv[2], api_key='gym', model='policy_model', provider='custom',
-    api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
-    skip_context_files=True, skip_background_review=True, max_iterations=1)
-configure_model_calls(agent, preserve_reasoning_history=False)
-messages = [{'role':'user','content':'task'}]
-summary = agent._handle_max_iterations(messages, 1)
-# The native finalizer may close a failed summary with an unsampled fallback row.
-messages.append({'role':'assistant','content':summary})
-pathlib.Path(sys.argv[3]).write_text(json.dumps({
-    'terminal':retained_terminal_response_id(agent, {'messages':messages}), 'summary':summary}))
-"""
-    output = tmp_path / "summary.json"
     with _ModelServer(answers) as model:
-        completed = subprocess.run(
-            [str(host_python()), "-I", "-c", probe, str(Path(__file__).parents[1]), model.base_url, str(output)],
-            env={**os.environ, "HERMES_HOME": str(tmp_path / "home")},
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=60,
-        )
-    assert completed.returncode == 0, completed.stderr
-    assert len(model.requests) == 2
-    result = json.loads(output.read_text())
-    assert result["summary"]
-    assert result["terminal"] is None
-    response = _export_response({"messages": [{"role": "assistant", "content": result["summary"]}]})
+        output = _run(_payload(model.base_url, max_turns=1), tmp_path)
+    assert len(model.requests) == 3
+    result = output["result"]
+    assert result["stop_reason"] == "max_iterations"
+    assert result["final_response"]
+    assert result.get("terminal_response_id") is None
+    # Inspect the actual finalized history; adding another synthetic row would hide a bad ID on this final.
+    assert result["messages"][-1]["role"] == "assistant"
+    assert result["messages"][-1]["content"] == result["final_response"]
+    response = _export_response(result)
     assert response.id.startswith("resp_")
     assert response.id not in {answer["id"] for answer in answers}
