@@ -52,6 +52,8 @@ MAX_ONGOING_REQUESTS_PER_INSTANCE = 65536
 # aiohttp's default 300 s total timeout would cut off long generations with a 500; vLLM
 # bounds each request itself, so the proxy adds no limit of its own.
 PROXY_TIMEOUT = aiohttp.ClientTimeout(total=None)
+# The job's collector port variable, as executors/otel.py names it: this file runs in the model container, without Gym.
+COLLECTOR_HTTP_PORT_ENV = "GYM_OTEL_HTTP_PORT"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -71,9 +73,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--served-model-name", default=None)
     parser.add_argument("--extra-args", default="", help="Raw extra flags appended verbatim to `vllm serve`.")
     args = parser.parse_args(argv)
-    # The traces flag names the job's collector port as a shell variable, which reaches the gateway unexpanded. It is
-    # expanded here, in the process job.sh started, not in a Serve replica.
-    args.extra_args = os.path.expandvars(args.extra_args)
+    # The traces flag names the job's collector port as a shell variable, which reaches the gateway unexpanded. Only
+    # that variable is replaced, here in the process job.sh started: every other flag reaches `vllm serve` as written.
+    port = os.environ.get(COLLECTOR_HTTP_PORT_ENV)
+    if port:
+        args.extra_args = args.extra_args.replace(f"${{{COLLECTOR_HTTP_PORT_ENV}}}", port)
     return args
 
 

@@ -22,7 +22,10 @@ import pytest
 # The gateway imports Ray Serve at module level, and Ray is an optional dependency.
 pytest.importorskip("ray")
 
+from nemo_gym.orchestration.executors import otel  # noqa: E402
+from nemo_gym.orchestration.executors.otel import vllm_traces_flag  # noqa: E402
 from nemo_gym.orchestration.ray_serve_gateway import (  # noqa: E402
+    COLLECTOR_HTTP_PORT_ENV,
     MAX_ONGOING_REQUESTS_PER_INSTANCE,
     PROXY_TIMEOUT,
     build_instance_command,
@@ -267,3 +270,34 @@ def test_parse_args_expands_the_jobs_collector_port(monkeypatch):
         ]
     )
     assert args.extra_args == "--otlp-traces-endpoint http://localhost:5502/v1/traces"
+
+
+@pytest.mark.parametrize("traced", [True, False])
+def test_parse_args_keeps_every_other_variable_in_the_raw_flags_literal(monkeypatch, traced):
+    # `vllm serve` gets a quoted value as written, whether or not the job's collector port is set.
+    monkeypatch.setenv("HOME", "/a/user/home")
+    literal = """--hf-overrides '{"text": "The literal variable is $HOME"}'"""
+    extra_args = literal
+    if traced:
+        monkeypatch.setenv(COLLECTOR_HTTP_PORT_ENV, "5502")
+        extra_args += f" {vllm_traces_flag()}"
+    else:
+        monkeypatch.delenv(COLLECTOR_HTTP_PORT_ENV, raising=False)
+    args = parse_args(["--model", "m", "--port", "8000", "--extra-args", extra_args])
+    expected = f"{literal} --otlp-traces-endpoint http://localhost:5502/v1/traces" if traced else literal
+    assert args.extra_args == expected
+    cmd = build_instance_command(
+        model="m",
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        trust_remote_code=False,
+        port=8001,
+        extra_args=args.extra_args,
+    )
+    assert cmd[cmd.index("--hf-overrides") + 1] == '{"text": "The literal variable is $HOME"}'
+
+
+def test_the_gateway_replaces_the_variable_the_traces_flag_names():
+    # The gateway runs in the model container without Gym, so it names the variable itself.
+    assert f"${{{COLLECTOR_HTTP_PORT_ENV}}}" in vllm_traces_flag()
+    assert COLLECTOR_HTTP_PORT_ENV == otel.COLLECTOR_HTTP_PORT_ENV
