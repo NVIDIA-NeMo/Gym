@@ -69,6 +69,40 @@ def test_rejects_inconsistent_model_request_evidence(fields):
         AgentOutcome.model_validate(fields)
 
 
+def test_optional_provider_error_details_preserve_existing_serialization() -> None:
+    assert AgentOutcome(failure_kind="model_request_error", status_code=400).model_dump_json() == (
+        '{"failure_kind":"model_request_error","status_code":400}'
+    )
+    outcome = AgentOutcome(
+        failure_kind="model_request_error",
+        status_code=400,
+        provider_error_code="context_length_exceeded",
+        provider_error_message="context window exceeded",
+    )
+    assert AgentOutcome.model_validate_json(outcome.model_dump_json()) == outcome
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"failure_kind": "unknown", "provider_error_code": "context_length_exceeded"},
+        {"failure_kind": "model_request_error", "status_code": 413, "provider_error_code": "context_length_exceeded"},
+        {"failure_kind": "model_request_error", "status_code": 400, "provider_error_message": "unbound"},
+        {"failure_kind": "model_request_error", "status_code": 400, "provider_error_code": "bad code"},
+        {"failure_kind": "model_request_error", "status_code": 400, "provider_error_code": "x" * 129},
+        {
+            "failure_kind": "model_request_error",
+            "status_code": 400,
+            "provider_error_code": "x",
+            "provider_error_message": "x" * (64 * 1024 + 1),
+        },
+    ],
+)
+def test_rejects_unselected_or_unbounded_provider_error_details(fields) -> None:
+    with pytest.raises(ValidationError):
+        AgentOutcome.model_validate(fields)
+
+
 @pytest.mark.parametrize("kind", sorted(FAILURE_KINDS | {"unknown"}))
 def test_accepts_shared_failure_vocabulary(kind):
     fields = {"failure_kind": kind}

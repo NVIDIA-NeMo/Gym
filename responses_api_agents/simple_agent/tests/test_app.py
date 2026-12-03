@@ -25,7 +25,8 @@ from uuid import uuid4
 import httpx
 import orjson
 import pytest
-from aiohttp import ClientResponseError, RequestInfo
+from aiohttp import ClientResponseError, ClientSession, RequestInfo, web
+from aiohttp.test_utils import TestServer
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -4274,6 +4275,86 @@ def _seed_continuation(client: TestClient, **seed_fields: Any) -> httpx.Response
             **seed_fields,
         ).model_dump(mode="json"),
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "enabled", "expected_code", "expected_message"),
+    [
+        (
+            400,
+            {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}},
+            True,
+            "context_length_exceeded",
+            "context window exceeded",
+        ),
+        (
+            400,
+            {"detail": {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}}},
+            True,
+            "context_length_exceeded",
+            "context window exceeded",
+        ),
+        (
+            400,
+            {"error": {"code": "invalid_request_error", "message": "context_length_exceeded in text"}},
+            True,
+            "invalid_request_error",
+            None,
+        ),
+        (400, {"error": {"type": "context_length_exceeded", "message": "context window exceeded"}}, True, None, None),
+        (400, {"error": {"code": 123, "message": "context window exceeded"}}, True, None, None),
+        (
+            400,
+            {"error": {"code": "context_length_exceeded", "message": "x" * 513}},
+            True,
+            "context_length_exceeded",
+            "x" * 513,
+        ),
+        (413, {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}}, True, None, None),
+        (400, {"error": {"code": "context_length_exceeded", "message": "context window exceeded"}}, False, None, None),
+    ],
+)
+async def test_selected_provider_error_metadata_comes_only_from_opted_in_structured_http_body(
+    status: int, payload: dict, enabled: bool, expected_code: str | None, expected_message: str | None
+) -> None:
+    hits = []
+
+    async def fail(request):
+        hits.append(request.path)
+        await request.read()
+        selected = FailureEvent(
+            boundary=FailureBoundary.MODEL,
+            failure_kind=MODEL_REQUEST_ERROR,
+            failure_reason="synthetic provider rejection",
+            http_status=status,
+        )
+        report = FailureReport(failure_id=selected.event_id, events={selected.event_id: selected})
+        return web.json_response(payload, status=status, headers=FailureHeader.encode(report))
+
+    app = web.Application()
+    app.router.add_post("/v1/responses", fail)
+    server, client = _make_agent(True)
+    server.config.expose_provider_error_metadata = enabled
+    async with TestServer(app) as upstream, ClientSession() as http:
+
+        async def model_post(**kwargs):
+            return await http.post(upstream.make_url("/v1/responses"), json={"synthetic": True})
+
+        client.post = AsyncMock(side_effect=model_post)
+        response, _, _, _ = await server._create_episode(
+            NeMoGymResponseCreateParamsNonStreaming(input="synthetic"),
+            model_url_path="/v1/responses",
+            in_session=True,
+        )
+    outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+    assert hits == ["/v1/responses"] and client.post.await_count == 1
+    assert response.status == "failed" and outcome.failure_kind == MODEL_REQUEST_ERROR
+    assert outcome.status_code == status
+    assert (outcome.provider_error_code, outcome.provider_error_message) == (expected_code, expected_message)
+    if not enabled:
+        assert outcome.model_dump_json() == f'{{"failure_kind":"model_request_error","status_code":{status}}}'
+    report = FailureReport.model_validate(response.failure_report)
+    assert report.failure_id is not None and report.events[report.failure_id].http_status == status
 
 
 class TestContinuationSessions:
