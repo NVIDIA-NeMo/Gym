@@ -80,7 +80,7 @@ from nemo_gym.eval.rollout_reverification import (
 from nemo_gym.rollouts.rollout_collection import NG_OMITTED_ROLLOUT_KEY, NG_TERMINAL_KEY
 from nemo_gym.server_runtime.base_resources_server import ReverifyMode
 from nemo_gym.trajectory.atif_reverification import AtifProjectionError
-from nemo_gym.utils.path_utils import aggregation_sources_path_for
+from nemo_gym.utils.path_utils import aggregation_sources_path_for, failures_path_for
 
 
 _TOOL_TRAJECTORY_SHA256 = (
@@ -359,7 +359,7 @@ class TestBuildAgentToResourcesServerMapping:
         mapping = _build_agent_to_resources_server_mapping(config)
         assert _rs_for_row({AGENT_REF_KEY_NAME: {"name": "renamed_agent"}}, mapping, config) == "graded_rs"
 
-    def test_agent_paired_with_two_resources_servers_is_left_out(self) -> None:
+    def test_agent_paired_with_two_resources_servers_routes_each_row_by_its_stamp(self) -> None:
         config = self._environment_server_config()
         config["second_episode_server"] = {
             "environment_servers": {
@@ -369,8 +369,15 @@ class TestBuildAgentToResourcesServerMapping:
                 }
             }
         }
-        with pytest.raises(ConfigError, match="multiple resources servers"):
-            _build_agent_to_resources_server_mapping(config)
+        mapping = _build_agent_to_resources_server_mapping(config)
+        assert mapping == {}
+        stamped = {
+            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode_server",
+            AGENT_REF_KEY_NAME: {"name": "opencode_agent"},
+        }
+        assert _rs_for_row(stamped, mapping, config) == "rs_unused_two"
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            _rs_for_row({AGENT_REF_KEY_NAME: {"name": "opencode_agent"}}, mapping, config)
 
 
 class TestAtifPreflight:
@@ -2637,6 +2644,77 @@ class TestGuardReverifyMode:
 
         assert captured == [{"agent_a": "rs_a", "agent_b": "rs_b"}]
 
+    @staticmethod
+    def _shared_agent_config() -> dict:
+        """One agent paired only with a stateless verifier, another paired with it and with an unsupported one."""
+
+        def pair(agent: str, resources_server: str) -> dict:
+            return {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "agent_server": {"type": "responses_api_agents", "name": agent},
+                        "resources_server": {"type": "resources_servers", "name": resources_server},
+                    }
+                }
+            }
+
+        return {
+            "safe": {"resources_servers": {"impl_safe": {}}},
+            "stateful": {"resources_servers": {"impl_stateful": {}}},
+            "unique_agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "shared_agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "unique_episode": pair("unique_agent", "safe"),
+            "shared_safe_episode": pair("shared_agent", "safe"),
+            "shared_stateful_episode": pair("shared_agent", "stateful"),
+        }
+
+    def _patch_modes(self, monkeypatch: pytest.MonkeyPatch, config: dict, modes: dict[str, ReverifyMode]) -> list:
+        queried: list[str] = []
+        mock_client = MagicMock()
+        mock_client.global_config_dict = config
+
+        async def fake_get(**kwargs: object) -> str:
+            queried.append(kwargs["server_name"])
+            return kwargs["server_name"]
+
+        async def mode_of(rs_name: str) -> ReverifyMode:
+            return modes[rs_name]
+
+        mock_client.get = fake_get
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: mock_client)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_response_json", mode_of)
+        return queried
+
+    async def test_verifier_reachable_only_by_a_stamp_is_checked(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A row stamped with an environment server reaches a verifier the agent map leaves out; it is checked."""
+        config = self._shared_agent_config()
+        mapping = _build_agent_to_resources_server_mapping(config)
+        assert mapping == {"unique_agent": "safe"}
+        stamped = {ENVIRONMENT_SERVER_STAMP_KEY_NAME: "shared_stateful_episode"}
+        assert _rs_for_row(stamped, mapping, config) == "stateful"
+        assert _rs_for_row({ENVIRONMENT_SERVER_STAMP_KEY_NAME: "unique_episode"}, mapping, config) == "safe"
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            _rs_for_row({AGENT_REF_KEY_NAME: {"name": "shared_agent"}}, mapping, config)
+
+        modes = {"safe": ReverifyMode.STATELESS, "stateful": ReverifyMode.UNSUPPORTED}
+        queried = self._patch_modes(monkeypatch, config, modes)
+        with pytest.raises(ConfigError, match="stateful"):
+            await _guard_reverify_mode(self._make_config(tmp_path, force=False))
+        assert sorted(queried) == ["safe", "stateful"]
+
+        warning = await _guard_reverify_mode(self._make_config(tmp_path, force=True))
+        assert warning is not None and "stateful" in warning and "unsafe_" in warning
+
+    async def test_stateless_verifiers_reachable_by_stamps_pass(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        modes = {"safe": ReverifyMode.STATELESS, "stateful": ReverifyMode.STATELESS}
+        self._patch_modes(monkeypatch, self._shared_agent_config(), modes)
+        assert await _guard_reverify_mode(self._make_config(tmp_path, force=False)) is None
+
 
 class TestRolloutReverificationRunFromConfig:
     """Tests for RolloutReverificationHelper.run_from_config.
@@ -3219,6 +3297,234 @@ class TestRunFromConfigForceFlag:
 
         out = capsys.readouterr().out
         assert out.count(warning) == 2
+
+
+class TestRunFromConfigVerifierSafety:
+    """run_from_config checks every resources server a row can reach before it touches outputs or calls /verify."""
+
+    @staticmethod
+    def _mixed_config() -> dict:
+        """An agent with a direct route to a stateless verifier, and an environment server stamping rows to another."""
+        return {
+            "safe": {"resources_servers": {"impl_safe": {}}},
+            "stamped": {"resources_servers": {"impl_stamped": {}}},
+            "agent_a": {"responses_api_agents": {"impl": {"resources_server": {"name": "safe"}}}},
+            "stamped_episode": {
+                "environment_servers": {
+                    "single_agent_turn": {"resources_server": {"type": "resources_servers", "name": "stamped"}}
+                }
+            },
+        }
+
+    def _make_config(
+        self, tmp_path: Path, *, force: bool = False, resume: bool = False
+    ) -> RolloutReverificationConfig:
+        return RolloutReverificationConfig(
+            materialized_inputs_jsonl_fpath=str(tmp_path / "inputs.jsonl"),
+            rollouts_jsonl_fpath=str(tmp_path / "rollouts.jsonl"),
+            output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+            disable_aggregation=True,
+            overwrite=not resume,
+            resume_from_cache=resume,
+            force=force,
+        )
+
+    def _patch(self, monkeypatch: pytest.MonkeyPatch, config: dict, modes: dict[str, ReverifyMode]) -> list[str]:
+        verified: list[str] = []
+        row = {
+            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "stamped_episode",
+            AGENT_REF_KEY_NAME: {"name": "agent_a"},
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+        }
+        mock_client = MagicMock()
+        mock_client.global_config_dict = config
+
+        async def fake_get(**kwargs: object) -> str:
+            return kwargs["server_name"]
+
+        async def mode_of(rs_name: str) -> ReverifyMode:
+            return modes[rs_name]
+
+        def fake_verify(payloads: list, *_a: object, **_kw: object) -> list:
+            async def result(payload: dict) -> tuple[dict, dict]:
+                return payload, {"reward": 1.0}
+
+            verified.extend(_rs_for_row(payload, {}, config) for payload in payloads)
+            return [result(payload) for payload in payloads]
+
+        mock_client.get = fake_get
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: mock_client)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_response_json", mode_of)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", lambda *_a, **_kw: [row])
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._run_verification_payloads", fake_verify)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification.get_exporters", list)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._resolve_under_cwd_or_install", lambda p: Path(p))
+        return verified
+
+    async def test_unsupported_verifier_reached_by_a_stamp_is_refused_before_outputs_change(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        verified = self._patch(
+            monkeypatch,
+            self._mixed_config(),
+            {"safe": ReverifyMode.STATELESS, "stamped": ReverifyMode.UNSUPPORTED},
+        )
+        (tmp_path / "output.jsonl").write_text('{"kept": true}\n')
+
+        with pytest.raises(ConfigError, match="stamped"):
+            await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
+
+        assert verified == []
+        assert (tmp_path / "output.jsonl").read_text() == '{"kept": true}\n'
+
+    async def test_force_names_the_stamped_verifier_and_writes_unsafe_output(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
+    ) -> None:
+        verified = self._patch(
+            monkeypatch,
+            self._mixed_config(),
+            {"safe": ReverifyMode.STATELESS, "stamped": ReverifyMode.UNSUPPORTED},
+        )
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, force=True))
+
+        assert verified == ["stamped"]
+        assert "['stamped']" in capsys.readouterr().out
+        assert (tmp_path / "unsafe_output.jsonl").exists()
+        assert not (tmp_path / "output.jsonl").exists()
+
+    async def test_stateless_verifiers_reached_by_stamps_write_ordinary_output(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        verified = self._patch(
+            monkeypatch,
+            self._mixed_config(),
+            {"safe": ReverifyMode.STATELESS, "stamped": ReverifyMode.STATELESS},
+        )
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
+
+        assert verified == ["stamped"]
+        assert (tmp_path / "output.jsonl").exists()
+        assert not (tmp_path / "unsafe_output.jsonl").exists()
+
+    @staticmethod
+    def _shared_agent_config() -> dict:
+        """No agent routes: one agent paired with two stateless verifiers by two environment servers."""
+
+        def pair(resources_server: str) -> dict:
+            return {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "agent_server": {"type": "responses_api_agents", "name": "shared_agent"},
+                        "resources_server": {"type": "resources_servers", "name": resources_server},
+                    }
+                }
+            }
+
+        return {
+            "first": {"resources_servers": {"impl_first": {}}},
+            "second": {"resources_servers": {"impl_second": {}}},
+            "shared_agent": {"responses_api_agents": {"impl": {"resources_server": None}}},
+            "first_episode": pair("first"),
+            "second_episode": pair("second"),
+        }
+
+    def _patch_selected_rows(self, monkeypatch: pytest.MonkeyPatch, rows: list[dict | InputRolloutPair]) -> None:
+        pairs = [row if isinstance(row, InputRolloutPair) else InputRolloutPair(input={}, rollout=row) for row in rows]
+        monkeypatch.setattr(
+            "nemo_gym.eval.rollout_reverification._yield_inputs_and_rollouts_paired", lambda *_a, **_kw: iter(pairs)
+        )
+
+    async def test_unroutable_row_is_refused_before_outputs_change(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        unstamped = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        self._patch_selected_rows(monkeypatch, [{**unstamped, "response": {}}])
+        output = tmp_path / "output.jsonl"
+        failures = failures_path_for(output)
+        output.write_text('{"kept": "output"}\n')
+        failures.write_text('{"kept": "failure"}\n')
+
+        with pytest.raises(ConfigError, match="cannot find a resources server for row"):
+            await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
+
+        assert verified == []
+        assert output.read_text() == '{"kept": "output"}\n'
+        assert failures.read_text() == '{"kept": "failure"}\n'
+
+    async def test_stamped_row_routes_when_no_agent_is_routed(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        stamped = {
+            ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode",
+            AGENT_REF_KEY_NAME: {"name": "shared_agent"},
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+        }
+        self._patch_selected_rows(monkeypatch, [{**stamped, "response": {}}])
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", lambda *_a, **_kw: [stamped])
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path))
+
+        assert verified == ["second"]
+        assert (tmp_path / "output.jsonl").exists()
+
+    @pytest.mark.parametrize("cached_as", ["success", "terminal_failure"])
+    async def test_resume_routes_only_the_rows_the_cache_leaves(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cached_as: str
+    ) -> None:
+        """A cached row is never verified again, so one that no longer routes (its environment server left the config)
+        does not stop a resume. Payload preparation and its cache filter run for real."""
+        modes = {"first": ReverifyMode.STATELESS, "second": ReverifyMode.STATELESS}
+        prepare_payloads = sys.modules["nemo_gym.eval.rollout_reverification"]._prepare_payloads
+        verified = self._patch(monkeypatch, self._shared_agent_config(), modes)
+        monkeypatch.setattr("nemo_gym.eval.rollout_reverification._prepare_payloads", prepare_payloads)
+        cached = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+        pending = {AGENT_REF_KEY_NAME: {"name": "shared_agent"}, TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0}
+        retired = {ENVIRONMENT_SERVER_STAMP_KEY_NAME: "retired_episode"}
+        self._patch_selected_rows(
+            monkeypatch,
+            [
+                InputRolloutPair(input=cached, rollout={"response": {}, **retired}),
+                InputRolloutPair(
+                    input=pending, rollout={"response": {}, ENVIRONMENT_SERVER_STAMP_KEY_NAME: "second_episode"}
+                ),
+            ],
+        )
+        if cached_as == "success":
+            (tmp_path / "output.jsonl").write_bytes(orjson.dumps({**cached, **retired, "reward": 1.0}) + b"\n")
+        else:
+            (tmp_path / "output_failures.jsonl").write_bytes(
+                orjson.dumps({**cached, **retired, NG_FAILURE_CLASS_KEY: "timeout_exceeded", NG_TERMINAL_KEY: True})
+                + b"\n"
+            )
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, resume=True))
+
+        assert verified == ["second"]
+
+    async def test_config_without_resources_servers_fails_before_outputs_change(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        verified = self._patch(monkeypatch, {"policy_model": {"responses_api_models": {"vllm_model": {}}}}, {})
+        output = tmp_path / "output.jsonl"
+        failures = failures_path_for(output)
+        output.write_text('{"kept": "output"}\n')
+        failures.write_text('{"kept": "failure"}\n')
+
+        with pytest.raises(ConfigError, match="no resources server found"):
+            await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, force=True))
+
+        assert verified == []
+        assert output.read_text() == '{"kept": "output"}\n'
+        assert failures.read_text() == '{"kept": "failure"}\n'
 
 
 class TestRunFromConfigResumeFromCache:
