@@ -74,6 +74,12 @@ dataset page, then `hf auth login`. The zip is pinned to revision `86f2c4ec` and
 | `neutron` | 6 MB | 175 | 1,017 |
 | `nova` | 2.1 GB | 109 | 1,053 |
 
+The `dw` dump holds 421,707 rows, and 39 of its 97 tables stop at exactly 10,000 rows; the dataset card doesn't say
+so. The same tables in BEAVER's Oracle release ([`oracle-samples/beaver`](https://github.com/oracle-samples/beaver))
+hold 9,838,284 rows in all. Gold results and scores here are computed on the dump as published, so they are
+consistent with each other, but a `dw` gold that touches a capped table can return different rows than on the full
+data.
+
 With `mysql_admin_dsn` set, startup downloads the zip into `cache_dir`, loads each database in `databases` that isn't
 loaded yet (about 15 s for dw), records it with its dump hash in `_beaver_meta.loaded`, and creates the verifier's user
 from `mysql_dsn` with `SELECT` on those databases and on the `_beaver_meta.loaded` table only (a grant on all of
