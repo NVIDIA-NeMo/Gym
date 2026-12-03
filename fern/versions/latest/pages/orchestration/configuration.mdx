@@ -151,17 +151,32 @@ That covers each job of a resumable chain, a job queued by `gym eval resubmit`, 
 in the queue uses the value the file holds when it starts. A job that is already running keeps the values it started
 with, and so does a name the file does not set.
 
+Only a value the job reads when it runs follows the file: an `env` entry with `runtime:`, as in the `forward_env`
+example above, or a run setting that leaves `${oc.env:...}` for the driver to resolve. Write that setting in single
+quotes with one backslash, so submit does not resolve it:
+
+```yaml
+driver:
+  benchmarks:
+    my_benchmark:
+      run:
+        judge_api_key: '\${oc.env:INFERENCE_API_KEY}'
+```
+
+A `host:` value, an unescaped `${oc.env:...}` and a literal key are fixed at submit, so the file does not change them.
+
 - The file is read as data and never run. Each line is `NAME=value`, optionally after `export`. The value loses its
   surrounding spaces and one pair of matching quotes. Other lines are skipped, and the last line that sets a name wins.
   A job whose file sets none of the forwarded names logs a warning.
+- With `env_file`, `forward_env` may not name a variable that Bash, Slurm or the job script itself uses: Bash's own
+  variables (such as `RANDOM`, `PATH` or `IFS`), names that start with `BASH`, `SLURM_`, `SBATCH_` or `SRUN_`, and
+  names that start with `_`. Bash evaluates some of these on assignment, so a value from the file could run a command.
 - Use a path the compute nodes can read, such as one in your home or a shared project directory. Submit checks it on
   the login node and fails when it is not a readable file. A job that cannot read it later keeps its values and logs a
   warning.
-- Only a value the job reads when it runs follows the file: a `runtime:` entry, or an `${oc.env:...}` reference escaped
-  as `\${oc.env:...}` so that submit leaves it for the driver. A `host:` value, an unescaped `${oc.env:...}` and a
-  literal key are fixed at submit.
 - Replace the file in one step, for example write a new file and rename it over the old one, so a job that starts
-  meanwhile never reads half a value. Keep it readable only by the people who run the job, since it holds credentials.
+  meanwhile never reads half a value. Only the people who run the job should be able to read or write it: it holds
+  credentials, and whoever writes it sets these variables in the jobs.
 
 #### Node pools
 

@@ -486,6 +486,33 @@ def test_env_file_without_forward_env_is_refused():
         SubmitConfig.model_validate(_config(compute=compute))
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "RANDOM",
+        "SRANDOM",
+        "OPTIND",
+        "HISTCMD",
+        "IFS",
+        "PATH",
+        "BASH_ENV",
+        "SLURM_JOB_ID",
+        "_gym_env_file",
+        "_gym_env_line",
+        "_gym_env_name",
+        "_gym_env_value",
+        "_gym_env_read",
+    ],
+)
+def test_env_file_refuses_names_bash_slurm_or_the_job_script_use(name):
+    # Bash evaluates some of these on assignment, and the reader's own names would log a value.
+    compute = {"cluster": {**COMPUTE["cluster"], "forward_env": ["JUDGE_API_KEY", name]}}
+    assert name in SubmitConfig.model_validate(_config(compute=compute)).compute["cluster"].forward_env
+    compute["cluster"]["env_file"] = "/shared/keys.env"
+    with pytest.raises(ValidationError, match=rf"env_file cannot re-read {name}: Bash, Slurm or the job script"):
+        SubmitConfig.model_validate(_config(compute=compute))
+
+
 @pytest.mark.parametrize("path", ["keys.env", "~/keys.env"])
 def test_env_file_must_be_an_absolute_path(path):
     compute = {"cluster": {**COMPUTE["cluster"], "forward_env": ["JUDGE_API_KEY"], "env_file": path}}

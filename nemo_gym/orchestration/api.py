@@ -385,6 +385,22 @@ class BaseComputeConfig(_StrictModel):
     pass
 
 
+# Names env_file may not re-read: Bash and Slurm act on them, and a leading `_` marks the job script's own variables.
+# Bash evaluates some assignments (`RANDOM='x[$(cmd)]'` runs cmd), so a value read into one could run a command.
+_ENV_FILE_RESERVED_PREFIXES = ("_", "BASH", "SLURM_", "SBATCH_", "SRUN_")
+_SHELL_VARIABLES = frozenset(
+    """
+    CDPATH CHILD_MAX COLUMNS COMPREPLY COMP_CWORD COMP_KEY COMP_LINE COMP_POINT COMP_TYPE COMP_WORDBREAKS COMP_WORDS
+    COPROC DIRSTACK EMACS ENV EPOCHREALTIME EPOCHSECONDS EUID EXECIGNORE FCEDIT FIGNORE FUNCNAME FUNCNEST GLOBIGNORE
+    GLOBSORT GROUPS HISTCMD HISTCONTROL HISTFILE HISTFILESIZE HISTIGNORE HISTSIZE HISTTIMEFORMAT HOME HOSTFILE HOSTNAME
+    HOSTTYPE IFS IGNOREEOF INPUTRC INSIDE_EMACS LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_NUMERIC LC_TIME LINENO
+    LINES MACHTYPE MAIL MAILCHECK MAILPATH MAPFILE OLDPWD OPTARG OPTERR OPTIND OSTYPE PATH PIPESTATUS POSIXLY_CORRECT
+    PPID PROMPT_COMMAND PROMPT_DIRTRIM PS0 PS1 PS2 PS3 PS4 PWD RANDOM READLINE_ARGUMENT READLINE_LINE READLINE_MARK
+    READLINE_POINT REPLY SECONDS SHELL SHELLOPTS SHLVL SRANDOM TIMEFORMAT TMOUT TMPDIR UID histchars
+    """.split()
+)
+
+
 class SlurmComputeConfig(BaseComputeConfig):
     type: Literal["slurm"]
     account: str
@@ -420,8 +436,19 @@ class SlurmComputeConfig(BaseComputeConfig):
 
     @model_validator(mode="after")
     def _env_file_reads_forwarded_names(self) -> "SlurmComputeConfig":
-        if self.env_file is not None and not self.forward_env:
+        if self.env_file is None:
+            return self
+        if not self.forward_env:
             raise ValueError("env_file is re-read only for the forward_env variables; list them in forward_env.")
+        reserved = sorted(
+            name
+            for name in set(self.forward_env)
+            if name in _SHELL_VARIABLES or name.startswith(_ENV_FILE_RESERVED_PREFIXES)
+        )
+        if reserved:
+            raise ValueError(
+                f"env_file cannot re-read {', '.join(reserved)}: Bash, Slurm or the job script itself uses these names."
+            )
         return self
 
     @model_serializer(mode="wrap")
