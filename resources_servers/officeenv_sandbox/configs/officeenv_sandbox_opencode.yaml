@@ -28,6 +28,9 @@ officeenv_sandbox_opencode_agent:
       # Only on 127.0.0.1, also under an explicit default_host (NeMo RL sets one): no sandbox calls this server.
       host: 127.0.0.1
       timeout: 1800
+      # At most 100 model calls a run, as configs/officeenv_sandbox.yaml holds Pi's: run_limits.mjs refuses the next one
+      # before OpenCode sends it.
+      max_turns: 100
       # OpenCode's default, set here for the admission cap below to follow.
       concurrency: 8
 
