@@ -15,7 +15,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Optional
 
 from nemo_gym.core.episode_types import EpisodeId
@@ -85,17 +85,55 @@ class EnvironmentParticipant(CheckpointParticipant):
     def claim_key(record: CheckpointRecord) -> Optional[str]:
         return next_attempt(record.episode_id).capture_key
 
-    async def claim(self, episode_id: EpisodeId) -> None:
-        """Take this attempt's restored boundary from the coordinator, if there is one; call before ``begin``."""
-        if self.claim_restored is None:
-            return
+    @asynccontextmanager
+    async def _claim(self, episode_id: EpisodeId) -> AsyncIterator[bool]:
         self.retired.check(episode_id)
-        async with self.claim_restored(episode_id.capture_key) as record:
-            if record is not None:
-                # Read back from storage and parsed from the coordinator's reply: its payloads are JSON.
-                self._restored[episode_id.capture_key] = EpisodeRecord.model_validate(
-                    record, context=PARSED_JSON_CONTEXT
-                )
+        key = episode_id.capture_key
+        lease = self.claim_restored(key) if self.claim_restored is not None else nullcontext(None)
+        async with lease as payload:
+            if payload is not None:
+                self._restored[key] = EpisodeRecord.model_validate(payload, context=PARSED_JSON_CONTEXT)
+            try:
+                yield payload is not None
+            except BaseException:
+                if payload is not None:
+                    self._restored.pop(key, None)
+                raise
+
+    async def claim(self, episode_id: EpisodeId) -> None:
+        """Install a restored record here. Data-plane admission holds the lease through workspace recovery."""
+        async with self._claim(episode_id):
+            pass
+
+    async def admit(
+        self,
+        episode_id: EpisodeId,
+        task: Any,
+        deadline: asyncio.Timeout | None,
+        *,
+        restart: bool,
+        workspace_key: Callable[[object], str],
+    ) -> None:
+        """Admit an episode and recover its workspace before acknowledging the restored record."""
+        key = episode_id.capture_key
+        async with self._claim(episode_id) as coordinated:
+            saved = self._restored.get(key)
+            self.begin(episode_id, task, deadline, restart=restart)
+            if saved is None or saved.sandbox_snapshot is None:
+                return
+            try:
+                if self._sandbox_owner is None:
+                    raise ControlError("The saved workspace requires its checkpoint-enabled Environment Server")
+                sandbox_key = workspace_key(saved.boundary)
+                # OwnedSandboxes.restore rolls back partial forks. No downstream session is closed
+                # when provisioning fails, so a later request can retry the exact saved boundary.
+                await self._sandbox_owner().restore({sandbox_key: saved.sandbox_snapshot})
+                self.track_sandbox(episode_id, sandbox_key)
+            except BaseException:
+                if not coordinated:
+                    self._restored[key] = saved
+                await self.end(episode_id)
+                raise
 
     def begin(
         self, episode_id: EpisodeId, task: Any, deadline: Optional[asyncio.Timeout], *, restart: bool = False
@@ -117,10 +155,6 @@ class EnvironmentParticipant(CheckpointParticipant):
         if restored is not None and restored.task_digest != digest:
             raise ControlError(f"episode {key} continues a checkpoint recorded for a different task")
         boundary = restored.boundary if restored is not None else None
-        if restored is not None and restored.sandbox_snapshot is not None:
-            if not isinstance(boundary, dict):
-                raise ControlError("A saved sandbox requires an episode boundary")
-            boundary = {**boundary, "sandbox_snapshot": restored.sandbox_snapshot}
         try:
             self.steps.begin(key, continuation=boundary, deadline=deadline, restart=restart)
         except ValueError as error:

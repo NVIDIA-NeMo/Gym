@@ -844,10 +844,9 @@ async def test_a_carried_forward_checkpoint_restores_the_environment_workspace_a
     newest.restore_records(saved_again)
     await newest.open_admission()
     resumed = EpisodeId(rollout_id=episode.rollout_id, attempt=2)
-    newest.begin(resumed, TASK, None)
+    await newest.admit(resumed, TASK, None, restart=False, workspace_key=lambda boundary: "attempt/session")
     boundary = newest.continuation(resumed)
     assert (boundary["next"], boundary["activation"]) == ("invoke_agent", 3)
-    await replacement.restore({"attempt/session": boundary["sandbox_snapshot"]})
     fork = replacement.get("attempt/session")
     assert fork is not None and fork.sandbox_id != sandbox.sandbox_id
     assert provider.files(fork.sandbox_id) == ["saved-file"]

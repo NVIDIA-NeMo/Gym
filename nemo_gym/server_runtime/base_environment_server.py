@@ -509,12 +509,12 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     deadline = asyncio.timeout(await self.episode_timeout_seconds(request))
                     async with deadline:
                         if self._checkpoint is not None:
-                            await self._checkpoint.claim(request.episode_id)
-                            self._checkpoint.begin(
+                            await self._checkpoint.admit(
                                 request.episode_id,
                                 request.task.model_dump(mode="json"),
                                 deadline,
                                 restart=self.checkpoint_mode_in_effect() == "restart_only",
+                                workspace_key=self.restored_workspace_key,
                             )
                             begun = True
                         response = await self.run(request, cleanup)
@@ -675,6 +675,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     def _recorded_episode_failure(self, request: EpisodeRequestT) -> NgFailureEvent | None:
         """A handled failure that this episode met outside ``run``; the episode fails with it when ``run`` returns."""
         return None
+
+    def restored_workspace_key(self, boundary: object) -> str:
+        """Identify the sandbox the saved protocol boundary assigns to this attempt."""
+        raise ControlError(f"{type(self).__name__} cannot recover a workspace from an episode boundary")
 
     def checkpoint_continuation(self, request: EpisodeRequestT) -> dict[str, JsonValue] | None:
         """Return the protocol state this attempt continues from a checkpoint, once, or ``None``."""

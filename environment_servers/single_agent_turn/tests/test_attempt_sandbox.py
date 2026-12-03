@@ -476,7 +476,7 @@ def test_the_attempt_sandbox_must_outlive_the_episode_and_its_cleanup() -> None:
         )
 
 
-async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp_path) -> None:
+async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp_path, monkeypatch) -> None:
     from nemo_gym.core import EpisodeId
     from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
     from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
@@ -523,6 +523,18 @@ async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp
     fresh._checkpoint.restore_records([record])
     await fresh._checkpoint.open_admission()
     request.episode_id = EpisodeId(rollout_id=request.episode_id.rollout_id, attempt=request.episode_id.attempt + 1)
+    # A transient provider failure must keep the saved boundary available and the
+    # participant sessions intact. The same request can then resume the saved files.
+    with monkeypatch.context() as patch:
+
+        async def unavailable(self, states):
+            raise RuntimeError("temporarily unavailable")
+
+        patch.setattr(type(fresh.sandboxes), "restore", unavailable)
+        failed = await fresh.run_request(request)
+    assert failed.failure is not None
+    assert not fresh_client.calls
+    assert fresh._checkpoint.status_extra()["unclaimed"] == [request.episode_id.capture_key]
     result = await fresh.run_request(request)
     assert result.failure is None, result.failure
     grant = next(kw["json"]["sandbox_access"] for _, path, kw in fresh_client.calls if path == "/v1/agent_sessions")

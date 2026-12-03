@@ -649,15 +649,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cleanup.register_cleanup(
                 "attempt sandbox", lambda: self.stop_attempt_sandbox(self._attempt_sandbox_key(handles))
             )
-        if snapshot := continuation.get("sandbox_snapshot"):
-            if not self.checkpoints_attempt_workspace or self._checkpoint is None or handles.attempt_sandbox is None:
-                raise ValueError("The saved workspace requires its checkpoint-enabled Environment Server")
-            key = self._attempt_sandbox_key(handles)
-            if key != handles.attempt_sandbox.key:
-                raise ValueError("The saved workspace is bound to another agent session")
-            await self.sandboxes.restore({key: snapshot})
-            self._checkpoint.track_sandbox(request.episode_id, key)
-
         closed_agent: list[AgentCloseSessionResponse] = []
 
         async def close_agent() -> None:
@@ -953,6 +944,15 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     def _attempt_sandbox_key(handles: "SessionHandles") -> str:
         # The agent session is unique to the attempt and assigned before seeding, as the sandbox's key must be.
         return f"attempt/{handles.agent_session_id}"
+
+    def restored_workspace_key(self, boundary: object) -> str:
+        if not self.checkpoints_attempt_workspace or not isinstance(boundary, dict):
+            raise ValueError("The saved workspace requires its checkpoint-enabled Environment Server")
+        handles = SessionHandles.model_validate(boundary.get("handles"))
+        key = self._attempt_sandbox_key(handles)
+        if handles.attempt_sandbox is None or handles.attempt_sandbox.key != key:
+            raise ValueError("The saved workspace is bound to another agent session")
+        return key
 
     async def reseed_after_restore(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> None:
         """Seed both sessions again for a replacement attempt that continues a checkpoint before the agent closed.
