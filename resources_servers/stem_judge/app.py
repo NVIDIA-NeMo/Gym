@@ -69,7 +69,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -243,6 +243,10 @@ class JudgeEvaluation(BaseModel):
         return data
 
 
+class PriorInstanceMask(BaseModel):
+    value: JsonValue
+
+
 class StemJudgeVerifyResponse(BaseVerifyResponse):
     """Echoes the request's extra row fields (``id``, dataset labels) so saved rollouts keep them."""
 
@@ -253,7 +257,7 @@ class StemJudgeVerifyResponse(BaseVerifyResponse):
     # "judged", "judge_unresolved", "judge_unparsed", or why the judge was not called.
     grading_status: str
     # Restore the input instance mask when a saved verification is submitted for grading again.
-    prior_instance_mask: Literal["absent", "false"] | None = Field(
+    prior_instance_mask: PriorInstanceMask | Literal["absent", "false"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     # Rubric rows only: earned / total positive points, before rubric_reward.
@@ -740,6 +744,8 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
                 instance.pop("mask_sample")
             elif prior_mask == "false":
                 instance["mask_sample"] = False
+            elif isinstance(prior_mask, dict) and "value" in prior_mask:
+                instance["mask_sample"] = prior_mask["value"]
         # Fields this server sets; a row that carries them (e.g. one rebuilt from a rollout) must not override them.
         for key in (
             *RESPONSE_FIELDS,
@@ -766,6 +772,8 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
                     payload["prior_instance_mask"] = "absent"
                 elif instance["mask_sample"] is False:
                     payload["prior_instance_mask"] = "false"
+                elif instance["mask_sample"] is not True:
+                    payload["prior_instance_mask"] = {"value": instance["mask_sample"]}
                 payload["instance_config"] = {**(instance if isinstance(instance, dict) else {}), "mask_sample": True}
             if status == "judge_unparsed":
                 payload["failure_kind"] = JUDGE_UNPARSEABLE

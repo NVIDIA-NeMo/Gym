@@ -1155,7 +1155,17 @@ class TestVerify:
         assert result.mask_sample is masked and result.instance_config.get("mask_sample", False) is masked
         assert result.instance_config["source"] == "archive"
 
-    @mark.parametrize("task_settings", [{}, {"mask_sample": False}, {"mask_sample": True}])
+    @mark.parametrize(
+        "task_settings",
+        [
+            {},
+            {"mask_sample": False},
+            {"mask_sample": True},
+            {"mask_sample": None},
+            {"mask_sample": 0},
+            {"mask_sample": 1},
+        ],
+    )
     async def test_rubric_reverification_restores_input_mask(self, question_bank_config, task_settings):
         instance = {"source": "archive", **task_settings}
         server = _server(question_bank_config, "unparseable", "unparseable", '{"r1":true,"r2":true,"r3":false}')
@@ -1163,11 +1173,27 @@ class TestVerify:
         for _ in range(2):
             unknown = await server.verify(row)
             assert unknown.mask_sample and unknown.instance_config["mask_sample"]
-            row = StemJudgeVerifyRequest.model_validate(unknown.model_dump())
+            row = StemJudgeVerifyRequest.model_validate_json(unknown.model_dump_json())
         graded = await server.verify(row)
         assert graded.reward == 1 and not graded.mask_sample
         assert graded.instance_config == instance
+        if "mask_sample" in instance:
+            assert type(graded.instance_config["mask_sample"]) is type(instance["mask_sample"])
         assert "prior_instance_mask" not in graded.model_dump()
+
+    @mark.parametrize("marker,expected", [("absent", {}), ("false", {"mask_sample": False})])
+    async def test_saved_legacy_mask_marker_is_restored(self, question_bank_config, marker, expected):
+        server = _server(question_bank_config, '{"r1":true,"r2":true,"r3":false}')
+        row = _request(
+            _split("two"),
+            rubric=RUBRIC,
+            answer_format="free",
+            instance_config={"mask_sample": True},
+            prior_instance_mask=marker,
+        )
+        result = await server.verify(row)
+        assert result.reward == 1 and not result.mask_sample
+        assert result.instance_config == expected
 
     async def test_rubric_does_not_score_an_earlier_block(self, config):
         reply = _msg('{"r1":true,"r2":true,"r3":false}')
