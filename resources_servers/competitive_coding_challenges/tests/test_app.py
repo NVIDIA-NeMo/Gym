@@ -720,6 +720,30 @@ class TestSandboxPath:
         with pytest.raises(ValueError, match="'sandbox' is not defined in the merged config"):
             server.setup_webserver()
 
+    @pytest.mark.parametrize("paired_cpu, refused", [(4, True), ("8", False)], ids=["too_few", "enough"])
+    def test_setup_refuses_a_paired_verifier_group_with_fewer_cpus_than_a_test_batch(
+        self, monkeypatch, paired_cpu, refused
+    ) -> None:
+        """The runner would refuse every grade in such a group, masking every row only after its generation ran."""
+        environment = {
+            "resources_server": {"type": "resources_servers", "name": "competitive_coding_challenges"},
+            "verifier_sandbox": {"provider": "sandbox", "resources": {"cpu": paired_cpu}},
+        }
+        configs = {
+            "sandbox": {"e2b": {}},
+            "ioi_environment_server": {"environment_servers": {"single_agent_turn_legacy": environment}},
+        }
+        monkeypatch.setattr(ccc_app, "get_global_config_dict", lambda: configs)
+        monkeypatch.setattr(ccc_app, "_resolve_test_file", lambda path: path)
+        monkeypatch.setattr(ccc_app, "CCCEvaluator", MagicMock())
+        server = _make_server(test_batch_size=8)
+
+        if refused:
+            with pytest.raises(ValueError, match=r"verifier group with 4 CPUs, fewer than test_batch_size \(8\)"):
+                server.setup_webserver()
+        else:
+            server.setup_webserver()
+
     def test_test_batch_size_must_fit_the_sandbox_cpus(self) -> None:
         with pytest.raises(ValueError, match="must not exceed sandbox_config.resources.cpu"):
             _make_server(sandbox_config={"image": "x", "resources": {"cpu": 4}}, test_batch_size=32)

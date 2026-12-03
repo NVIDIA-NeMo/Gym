@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from collections import Counter
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 from weakref import WeakValueDictionary
@@ -409,6 +410,7 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
         app = super().setup_webserver()
         # Fail at startup: a missing or unknown provider would otherwise mask every sample as a verifier error.
         self._resolve_sandbox_target()
+        self._check_paired_verifier_group(get_global_config_dict())
 
         print(
             f"Initializing CompetitiveCodingChallenges evaluator with config: {self.config.model_dump_json(indent=2)}"
@@ -512,6 +514,29 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
             total_test_execution_time_s=details.get("total_test_execution_time_s", 0.0),
             mean_test_execution_time_s=details.get("mean_test_execution_time_s", 0.0),
         )
+
+    def _check_paired_verifier_group(self, named_configs: Mapping[str, Any]) -> None:
+        """Refuse an Environment Server pairing whose verifier group has fewer CPUs than test_batch_size.
+
+        The runner refuses such a group at every grade, which would mask every row only after its generation ran. The
+        shipped pairing aliases sandbox_config.resources, but a YAML alias is copied when the file loads, so an
+        override of one side does not reach the other.
+        """
+        for instance, block in named_configs.items():
+            servers = block.get("environment_servers") if isinstance(block, Mapping) else None
+            for server in servers.values() if isinstance(servers, Mapping) else ():
+                if (server.get("resources_server") or {}).get("name") != self.config.name:
+                    continue
+                # Without verifier_sandbox, the verifier group starts from the agent's sandbox_config.
+                group = server.get("verifier_sandbox") or server.get("sandbox_config") or {}
+                cpu = (group.get("resources") or {}).get("cpu")
+                # An environment-variable interpolation arrives as text.
+                if cpu is not None and float(cpu) < self.config.test_batch_size:
+                    raise ValueError(
+                        f"{instance} lends this server a verifier group with {cpu} CPUs, fewer than test_batch_size "
+                        f"({self.config.test_batch_size}), so its runner would refuse every grade: set its "
+                        "verifier_sandbox.resources together with sandbox_config.resources, or lower test_batch_size"
+                    )
 
     def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str], CCCSandboxConfig]:
         """Resolve the provider, metadata and offline verifier settings once at startup."""
