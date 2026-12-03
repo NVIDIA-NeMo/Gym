@@ -82,7 +82,7 @@ def seed(*, workdir="/repo", tools=None, user=None, borrowed=True) -> AgentSeedS
         ),
         (seed(user="nobody"), "Simple Strands Agent does not support a SandboxAccess user override"),
         (seed(workdir="repo"), "Simple Strands Agent task workdir must be an absolute path"),
-        (seed(borrowed=False), "Simple Strands Agent requires sandbox_access or a configured sandbox_provider"),
+        (seed(borrowed=False), "Simple Strands Agent requires sandbox_access from the Environment Server"),
     ],
 )
 def test_unsupported_seeds_are_final_refusals(request_seed, reason):
@@ -100,7 +100,6 @@ async def test_session_runs_tools_in_the_task_sandbox_and_releases_it(monkeypatc
     state = SimpleStrandsSession(
         request=seed(),
         sandbox=sandbox,
-        owns_sandbox=False,
         provider_name="opensandbox",
         provider_config={"opensandbox": {"api_key": "secret"}},  # pragma: allowlist secret
         workdir="/repo",
@@ -222,13 +221,11 @@ def test_runner_sandbox_outage_fails_the_run_instead_of_an_exit_code(exec_mock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("owns_sandbox", "confirmed"), [(False, False), (True, True)])
-async def test_close_during_a_run_confirms_cleanup_only_for_an_owned_sandbox(owns_sandbox, confirmed):
+async def test_closing_an_interrupted_runner_disconnects_and_reports_unconfirmed_cleanup():
     sandbox = MagicMock(sandbox_id="task", stop=AsyncMock(), disconnect=AsyncMock())
     state = SimpleStrandsSession(
         request=seed(),
         sandbox=sandbox,
-        owns_sandbox=owns_sandbox,
         provider_name="opensandbox",
         provider_config={},
         workdir="/repo",
@@ -237,9 +234,9 @@ async def test_close_during_a_run_confirms_cleanup_only_for_an_owned_sandbox(own
     server = agent()
     close = await server._close_agent_session_state(state)
     # A borrowed sandbox may still run the interrupted tool command, which disconnect does not stop.
-    assert close.cleanup_confirmed is confirmed and state.task.cancelled()
-    release = sandbox.stop if owns_sandbox else sandbox.disconnect
-    release.assert_awaited_once_with(timeout_s=server.config.session_close_timeout_seconds)
+    assert not close.cleanup_confirmed and state.task.cancelled()
+    sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once_with(timeout_s=server.config.session_close_timeout_seconds)
 
 
 def test_runner_upload_outage_fails_the_run_instead_of_a_tool_error():
@@ -310,11 +307,11 @@ def test_runner_error_result_carries_the_model_request_status(tmp_path, monkeypa
     assert json.loads(result.read_text())["status_code"] == 413
 
 
-def borrowed_state(**kwargs) -> SimpleStrandsSession:
+def borrowed_state() -> SimpleStrandsSession:
     sandbox = MagicMock(sandbox_id="task", disconnect=AsyncMock(), stop=AsyncMock())
     sandbox.serialize = AsyncMock(return_value={"id": "task"})
     return SimpleStrandsSession(
-        request=seed(), sandbox=sandbox, provider_name="opensandbox", provider_config={}, workdir="/repo", **kwargs
+        request=seed(), sandbox=sandbox, provider_name="opensandbox", provider_config={}, workdir="/repo"
     )
 
 
@@ -340,7 +337,7 @@ async def activate(server, state, run_ssa, body=None):
     ],
 )
 async def test_runner_failures_are_classified_failed_responses(tmp_path, error, outcome, confirmed):
-    server, state = agent(workspace_root=str(tmp_path)), borrowed_state(owns_sandbox=False)
+    server, state = agent(workspace_root=str(tmp_path)), borrowed_state()
     response = await activate(server, state, AsyncMock(side_effect=error))
     assert response.status == "failed"
     assert json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY]) == outcome
@@ -357,7 +354,7 @@ async def test_runner_failures_are_classified_failed_responses(tmp_path, error, 
 
 @pytest.mark.asyncio
 async def test_deadline_grades_the_saved_transcript_as_incomplete(tmp_path):
-    server, state = agent(workspace_root=str(tmp_path)), borrowed_state(owns_sandbox=False)
+    server, state = agent(workspace_root=str(tmp_path)), borrowed_state()
 
     async def run_ssa(self, payload, host_dir, sandbox):
         messages = [{"role": "assistant", "content": [{"text": "Partial."}]}]
@@ -375,7 +372,7 @@ async def test_deadline_grades_the_saved_transcript_as_incomplete(tmp_path):
 
 @pytest.mark.asyncio
 async def test_iteration_limit_is_a_stop_reason_not_an_error(tmp_path):
-    server, state = agent(workspace_root=str(tmp_path)), borrowed_state(owns_sandbox=False)
+    server, state = agent(workspace_root=str(tmp_path)), borrowed_state()
     run_ssa = AsyncMock(return_value={"messages": [], "stop_reason": "max_iterations"})
     assert (await activate(server, state, run_ssa)).status == "incomplete"
     invocation, observation = (await server._close_agent_session_state(state)).agent_observations.records
@@ -405,7 +402,7 @@ async def test_run_ssa_raises_the_error_result_of_a_failed_runner(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_one_activation_per_session(tmp_path):
-    server, state = agent(workspace_root=str(tmp_path)), borrowed_state(owns_sandbox=False)
+    server, state = agent(workspace_root=str(tmp_path)), borrowed_state()
     release = asyncio.Event()
 
     calls = []
@@ -434,31 +431,17 @@ async def test_one_activation_per_session(tmp_path):
 
 @pytest.mark.asyncio
 async def test_close_before_activation_reports_no_observations():
-    state = borrowed_state(owns_sandbox=False)
+    state = borrowed_state()
     close = await agent()._close_agent_session_state(state)
     assert close.cleanup_confirmed
     assert [gap.code for gap in close.agent_observations.gaps] == ["observation_capture_failed"]
     state.sandbox.disconnect.assert_awaited_once()
 
 
-class ConnectableProvider:
-    name = "docker"
-
-    def __init__(self):
-        self.aclose = AsyncMock()
-
-    async def serialize_handle(self, handle, *, scope=None):
-        return {}
-
-    async def connect(self, descriptor):
-        return None
-
-
 def seed_patches(provider, sandbox):
     return (
         patch(f"{APP}.get_global_config_dict", return_value={}),
         patch(f"{APP}.resolve_provider_config", return_value={"docker": {}}),
-        patch(f"{APP}.resolve_provider_metadata", return_value={"team": "gym"}),
         patch(f"{APP}.create_provider", return_value=provider),
         patch(f"{APP}.AsyncSandbox", MagicMock(return_value=sandbox, connect=AsyncMock(return_value=sandbox))),
     )
@@ -474,33 +457,11 @@ def seed_sandbox(return_code=0):
 async def test_seed_connects_to_a_borrowed_sandbox_and_checks_the_workdir():
     provider, sandbox = MagicMock(name="opensandbox", aclose=AsyncMock()), seed_sandbox()
     patches = seed_patches(provider, sandbox)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3]:
         state = await agent()._seed_agent_session_state(seed())
-    assert (state.owns_sandbox, state.workdir, state.provider_config) == (False, "/repo", {"docker": {}})
+    assert (state.workdir, state.provider_config) == ("/repo", {"docker": {}})
+    sandbox.start.assert_not_awaited()
     assert "test -d /repo" in sandbox.exec.await_args.args[0]
-
-
-@pytest.mark.asyncio
-async def test_seed_starts_an_owned_sandbox_with_merged_metadata():
-    provider, sandbox = ConnectableProvider(), seed_sandbox()
-    server = agent(sandbox_provider="docker", sandbox_config={"image": "img", "metadata": {"task": "t"}})
-    patches = seed_patches(provider, sandbox)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
-        state = await server._seed_agent_session_state(seed(borrowed=False))
-    spec = sandbox.start.await_args.args[0]
-    assert spec.metadata == {"team": "gym", "task": "t", "agent_session_id": "session-1"}
-    assert (spec.workdir, spec.ttl_s, state.owns_sandbox) == ("/app", 1800 + 600, True)
-
-
-@pytest.mark.asyncio
-async def test_seed_refuses_an_owned_sandbox_on_a_provider_that_cannot_reconnect():
-    provider = MagicMock(spec=["name", "aclose"], aclose=AsyncMock())
-    provider.name = "local"
-    patches = seed_patches(provider, seed_sandbox())
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
-        with pytest.raises(AgentSeedRejectedError, match="connectable sandbox provider, not local"):
-            await agent(sandbox_provider="local")._seed_agent_session_state(seed(borrowed=False))
-    provider.aclose.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -508,7 +469,7 @@ async def test_seed_failures_release_the_sandbox():
     # A failed workdir check releases the borrowed sandbox.
     sandbox = seed_sandbox(return_code=1)
     patches = seed_patches(MagicMock(aclose=AsyncMock()), sandbox)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    with patches[0], patches[1], patches[2], patches[3]:
         with pytest.raises(RuntimeError, match="no bash or no workdir"):
             await agent()._seed_agent_session_state(seed())
     sandbox.disconnect.assert_awaited_once()
@@ -516,17 +477,18 @@ async def test_seed_failures_release_the_sandbox():
     # A failed connect closes the provider.
     provider = MagicMock(aclose=AsyncMock())
     patches = seed_patches(provider, sandbox)
-    with patches[0], patches[1], patches[2], patches[3]:
+    with patches[0], patches[1], patches[2]:
         with patch(f"{APP}.AsyncSandbox.connect", AsyncMock(side_effect=ConnectionError("down"))):
             with pytest.raises(ConnectionError):
                 await agent()._seed_agent_session_state(seed())
     provider.aclose.assert_awaited_once()
 
-    # A failed start whose release also fails keeps the state for close.
-    sandbox = seed_sandbox()
-    sandbox.start.side_effect, sandbox.stop.side_effect = RuntimeError("no capacity"), RuntimeError("gone")
-    patches = seed_patches(ConnectableProvider(), sandbox)
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+    # Retain the attached workspace when the seed workdir check and disconnect both fail.
+    sandbox = seed_sandbox(return_code=1)
+    sandbox.disconnect.side_effect = RuntimeError("connection release failed")
+    patches = seed_patches(provider, sandbox)
+    with patches[0], patches[1], patches[2], patches[3]:
         with pytest.raises(AgentSessionSetupError) as error:
-            await agent(sandbox_provider="docker")._seed_agent_session_state(seed(borrowed=False))
-    assert str(error.value.error) == "no capacity" and error.value.state.owns_sandbox
+            await agent()._seed_agent_session_state(seed())
+    assert "no bash or no workdir" in str(error.value.error)
+    assert error.value.state.sandbox is sandbox and not error.value.state.released

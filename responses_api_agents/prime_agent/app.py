@@ -28,11 +28,11 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from time import time
-from typing import Any, ClassVar, Literal, Optional
+from typing import Any, ClassVar, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -71,10 +71,8 @@ from nemo_gym.core import (
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
@@ -319,18 +317,9 @@ class PrimeAgentConfig(BaseResponsesAPIAgentConfig):
     context_window: int = 262144
     max_output_tokens: int = 131072
     prime_agent_version: Optional[str] = None
-    # Agent sessions: Prime Agent runs inside the task sandbox the Resources Server supplies (or an agent-owned one).
+    # Agent sessions: Prime Agent runs inside the workspace lent to it at session seed.
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
-    sandbox_provider: Optional[str] = None
-    sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
-    network_access: Literal["inherit"] = Field(
-        default="inherit",
-        description=(
-            "Egress of a sandbox Prime Agent creates. Only `inherit` (the provider's network): setup installs "
-            "dependencies from the npm registry and PyPI."
-        ),
-    )
 
     @property
     def command_parts(self) -> list[str]:
@@ -516,7 +505,7 @@ class PrimeAgent(SimpleResponsesAPIAgent):
         return state.session if isinstance(state, PrimeSession) else None
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PrimeSession:
-        """Connect to (or start) the task sandbox and install Prime Agent before the activation."""
+        """Connect to the lent task sandbox and install Prime Agent before the activation."""
         if any(access.required for access in self.effective_tool_accesses(body)):
             raise AgentSeedRejectedError(
                 "Prime Agent sessions use Prime Agent's own tools; required tool grants are unsupported"
@@ -528,19 +517,14 @@ class PrimeAgent(SimpleResponsesAPIAgent):
         if self.config.command != "prime-agent" or self.config.extra_args or self.config.env:
             raise AgentSeedRejectedError("Prime Agent sessions do not support command, extra_args, or env overrides")
         access = body.sandbox_access
-        owns_sandbox = access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError("Prime Agent requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Prime Agent requires direct SandboxAccess")
-            if access.user is not None:
-                raise AgentSeedRejectedError("Prime Agent does not support a SandboxAccess user override")
-            provider_ref = access.connection.provider_config_ref
-            workdir = access.workdir
+        if access is None:
+            raise AgentSeedRejectedError("Prime Agent requires sandbox_access from the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Prime Agent requires direct SandboxAccess")
+        if access.user is not None:
+            raise AgentSeedRejectedError("Prime Agent does not support a SandboxAccess user override")
+        provider_ref = access.connection.provider_config_ref
+        workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
         if (
             path is None
@@ -555,14 +539,11 @@ class PrimeAgent(SimpleResponsesAPIAgent):
 
         global_config = get_global_config_dict()
         provider = create_provider(resolve_provider_config(provider_ref, global_config))
-        if owns_sandbox:
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         state = PrimeSession(
             request=body,
             provider_name=provider.name,
@@ -572,28 +553,10 @@ class PrimeAgent(SimpleResponsesAPIAgent):
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
                 workdir=str(path),
                 harness="Prime Agent",
-                owns_sandbox=owns_sandbox,
             ),
         )
         try:
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                if owns_sandbox:
-                    settings = dict(self.config.sandbox_config)
-                    metadata = settings.pop("metadata", None) or {}
-                    settings["metadata"] = {
-                        **resolve_provider_metadata(provider_ref, global_config),
-                        **metadata,
-                        "agent_session_id": body.agent_session_id[:63],
-                    }
-                    settings["workdir"] = str(path)
-                    settings.setdefault(
-                        "ttl_s", int(self.config.sandbox_install_timeout_seconds + self.config.timeout + 600)
-                    )
-                    await sandbox.start(SandboxSpec(**settings))
-                    state.sandbox_id = sandbox.sandbox_id
-                    made = await sandbox.exec(f"mkdir -p -- {shlex.quote(str(path))}", cwd="/", timeout_s=30)
-                    if made.return_code != 0 or made.error_type:
-                        raise RuntimeError(f"Cannot create the Prime Agent task workdir {path}")
                 await state.install(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:

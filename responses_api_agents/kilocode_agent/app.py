@@ -31,7 +31,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from openai.types.responses import ResponseError
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr
+from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -69,10 +69,8 @@ from nemo_gym.core import (
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPToolAccess
 from nemo_gym.trajectory import (
@@ -372,8 +370,6 @@ class KiloCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # named, so without this the reasoning channel is dropped. Null leaves kilo's default in place.
     reasoning_field: Optional[str] = "reasoning_content"
     kilo_version: Optional[str] = None
-    sandbox_provider: str | None = None
-    sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
 
     @property
@@ -436,17 +432,12 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
             )
         if self.config.timeout <= 0 or self.config.setup_timeout <= 0:
             raise HTTPException(422, "Kilo sandbox installation and execution timeouts must be positive")
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise HTTPException(422, "Kilo requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                raise HTTPException(422, "Kilo requires direct SandboxAccess")
-            provider_ref = body.sandbox_access.connection.provider_config_ref
-            workdir = body.sandbox_access.workdir
+        if body.sandbox_access is None:
+            raise HTTPException(422, "Kilo requires sandbox_access from the Environment Server")
+        if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+            raise HTTPException(422, "Kilo requires direct SandboxAccess")
+        provider_ref = body.sandbox_access.connection.provider_config_ref
+        workdir = body.sandbox_access.workdir
         if not isinstance(workdir, str) or not workdir.startswith("/") or ".." in workdir.split("/"):
             raise HTTPException(422, "Kilo sandbox workdir must be an absolute path without '..'")
         session_dir = f"/tmp/nemo-gym-kilo-sessions/{uuid4().hex}"
@@ -454,16 +445,11 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "Kilo task workdir must be disjoint from its session directory")
         global_config = get_global_config_dict()
         provider = create_provider(resolve_provider_config(provider_ref, global_config))
-        if owns_sandbox:
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
-        # Retain the session before starting an owned sandbox: start() can allocate it and then fail, and a
-        # retained session lets close stop it.
+        try:
+            sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         state = KiloSandboxSession(
             request=body,
             runtime_dir=session_dir,
@@ -477,29 +463,10 @@ class KiloCodeAgent(SimpleResponsesAPIAgent):
                 sandbox=sandbox,
                 session_dir=session_dir,
                 workdir=workdir,
-                owns_sandbox=owns_sandbox,
                 harness="KiloCode",
             ),
         )
         try:
-            if owns_sandbox:
-                settings = self.config.sandbox_config.copy()
-                settings["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **(settings.get("metadata") or {}),
-                    "gym-agent": "kilocode",
-                    "gym-session": body.agent_session_id[:63],
-                    "gym-rollout": body.episode_id.capture_key[:63],
-                }
-                settings.setdefault("workdir", workdir)
-                setup_budget = self.config.setup_timeout * (2 if state.required_mcp_servers else 1)
-                settings.setdefault("ttl_s", setup_budget + self.config.timeout + 600)
-                await sandbox.start(SandboxSpec(**settings))
-                state.sandbox_id = sandbox.sandbox_id
-                # Providers need not create the workdir; borrowed task preparation belongs to Resources.
-                workspace = await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30)
-                if workspace.return_code != 0 or workspace.error_type:
-                    raise RuntimeError(f"Cannot create Kilo sandbox workdir: {workspace.stderr or workspace.stdout}")
             await state.install_runtime(version=self.config.kilo_version, timeout=self.config.setup_timeout)
             if state.required_mcp_servers:
                 await state.prepare_mcp(

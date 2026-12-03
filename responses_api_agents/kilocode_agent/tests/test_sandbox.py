@@ -207,18 +207,14 @@ async def test_base_seed_and_close_retry_contract_preserves_partial_output() -> 
         await agent.responses(seeded_request, NeMoGymResponseCreateParamsNonStreaming(input="hi"))
 
 
-@pytest.mark.parametrize("borrowed", [True, False])
-async def test_seed_selects_owner_and_installs_in_sandbox(borrowed: bool) -> None:
-    agent = _make_model_server_agent(
-        kilo_version="7.4.15", sandbox_provider="sandbox", sandbox_config={"image": "test"}
-    )
+async def test_seed_installs_in_the_environment_workspace() -> None:
+    agent = _make_model_server_agent(kilo_version="7.4.15")
     sandbox = AsyncMock()
     sandbox.sandbox_id = "sbx-1"
     sandbox.exec.return_value = SandboxExecResult(return_code=0, stdout="", stderr="")
     provider = AsyncMock()
     with (
         patch(f"{APP}.resolve_provider_config", return_value={}),
-        patch(f"{APP}.resolve_provider_metadata", return_value={"source": "provider", "gym-agent": "overridden"}),
         patch(f"{APP}.get_global_config_dict", return_value={}),
         patch(f"{APP}.create_provider", return_value=provider),
         patch(f"{APP}.AsyncSandbox", return_value=sandbox) as api,
@@ -226,27 +222,15 @@ async def test_seed_selects_owner_and_installs_in_sandbox(borrowed: bool) -> Non
         patch(f"{APP}.ensure_kilo") as host_install,
     ):
         api.connect = AsyncMock(return_value=sandbox)
-        session = await agent._seed_agent_session_state(seed(borrowed=borrowed))
-    assert session.session.owns_sandbox is not borrowed
-    assert session.session.workdir == ("/repo" if borrowed else "/app")
+        session = await agent._seed_agent_session_state(seed(borrowed=True))
+    assert not session.session.owns_sandbox
+    assert session.session.workdir == "/repo"
     assert session.sandbox_id == "sbx-1"
     install.assert_awaited_once_with(version="7.4.15", timeout=900)
     host_install.assert_not_called()
-    if borrowed:
-        api.connect.assert_awaited_once_with({"id": "task"}, provider=provider)
-        sandbox.start.assert_not_awaited()
-        sandbox.exec.assert_not_awaited()
-    else:
-        spec = sandbox.start.call_args.args[0]
-        assert spec.workdir == "/app" and spec.ttl_s == 2400
-        assert spec.metadata == {
-            "source": "provider",
-            "gym-agent": "kilocode",
-            "gym-session": "session-1",
-            "gym-rollout": "rollout-1-a2",
-        }
-        assert agent.config.sandbox_config == {"image": "test"}
-        sandbox.exec.assert_awaited_once_with("mkdir -p -- /app", cwd="/", timeout_s=30)
+    api.connect.assert_awaited_once_with({"id": "task"}, provider=provider)
+    sandbox.start.assert_not_awaited()
+    sandbox.exec.assert_not_awaited()
 
 
 async def test_failed_install_retains_cleanup_only_state() -> None:
@@ -841,25 +825,11 @@ async def test_install_uploads_the_task_environment_plugin() -> None:
     assert session.task_environment_plugin == f"file://{plugin}"
 
 
-async def test_owned_sandbox_whose_start_cleanup_fails_is_retained_for_close() -> None:
-    """start() can allocate a sandbox and then fail; close must still be able to stop it."""
-    agent = _make_model_server_agent(kilo_version="7.4.15", sandbox_provider="sandbox")
-    sandbox = AsyncMock()
-    sandbox.sandbox_id = None
-    sandbox.start.side_effect = RuntimeError("initial upload failed")
-    with (
-        patch(f"{APP}.resolve_provider_config", return_value={}),
-        patch(f"{APP}.resolve_provider_metadata", return_value={}),
-        patch(f"{APP}.get_global_config_dict", return_value={}),
-        patch(f"{APP}.create_provider", return_value=AsyncMock()),
-        patch(f"{APP}.AsyncSandbox", return_value=sandbox),
-        patch.object(KiloSandboxSession, "close", AsyncMock(side_effect=RuntimeError("stop failed"))),
-        pytest.raises(AgentSessionSetupError) as retained,
-    ):
+async def test_a_missing_grant_refuses_to_create_an_agent_workspace() -> None:
+    agent = _make_model_server_agent(kilo_version="7.4.15")
+    with patch(f"{APP}.create_provider") as provider, pytest.raises(HTTPException, match="requires sandbox_access"):
         await agent._seed_agent_session_state(seed(borrowed=False))
-    assert isinstance(retained.value.state, KiloSandboxSession)
-    assert retained.value.state.session.sandbox is sandbox
-    assert retained.value.state.session.owns_sandbox
+    provider.assert_not_called()
 
 
 async def test_cancelled_local_install_is_shared_not_restarted() -> None:
