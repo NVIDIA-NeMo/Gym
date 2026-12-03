@@ -175,10 +175,43 @@ At seed, the Resources Server may declare what the group holds, as `sandbox_grou
 
 | Hook on the Resources Server | Declares |
 |------|------|
-| `sandbox_group(body)` | The task's `image`, `workdir`, `env`, text `files` delivered before anyone borrows the group, and `sidecars` that serve its environment tools. `image` and `workdir` fall back to `sandbox_config`. Each sidecar gets its own egress, never the main container's: only its `egress_hosts` (`hosts_only`), or none (`no_network`). `tools_port` names the port on which it serves the Resources Server's HTTP tools; an Environment Server that does not grant those tools to the agent (`grants_tool_sidecars`, not yet set here) refuses such a sidecar. Sidecars need a provider that starts them and applies those rules. |
+| `sandbox_group(body)` | The task's `image`, `workdir`, `env`, text `files` delivered before anyone borrows the group, and `sidecars` that serve its environment tools. `image` and `workdir` fall back to `sandbox_config`. Each sidecar gets its own egress, never the main container's: only its `egress_hosts` (`hosts_only`), or none (`no_network`). `tools_port` names the port on which it serves the Resources Server's HTTP tools; an Environment Server that does not grant those tools to the agent (`grants_tool_sidecars`) refuses such a sidecar; this one grants them (see "Tools in a sidecar"). Sidecars need a provider that starts them and applies those rules. |
 | `verifier_mode = "separate"` or `"shared"` | Where `/verify` runs, fresh first and shared last. Left at `"none"`, it runs in the Resources Server with no sandbox, which fits only a verifier that executes nothing (rules, a judge call). `separate`, the choice for any verifier that executes something (unit tests, an evaluating parser such as SymPy's), borrows a fresh group with `no_network` that gets the response, not the agent's files. `shared`, the last resort, borrows the agent's group, only when a check must run a command in the environment the agent configured, which the agent can change before grading. |
 | `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent borrows it. |
 
 A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. The Environment Server deliberately marks episodes using its groups for restart at seed. After a crash the replacement attempt starts from its input with a fresh group.
 
 For SWE environments that currently checkpoint a Resources-owned task sandbox, moving to an Environment Server group means losing mid-episode continuation until this lifecycle exports and restores its groups. On the existing Resources-owned path, `OwnedSandboxes` restores the main sandbox from its snapshot with the saved environment. A fork starts each sidecar from its image, with fresh process state.
+
+### Tools in a sidecar
+
+A Resources Server whose config sets `tool_sidecar` serves its HTTP tools from a sidecar of the group instead of its
+own process (`ToolSidecarResources` in `nemo_gym.environment`). Its seed declares the sidecar, and at
+`/prepare_sandbox` it starts its own class there as the tool host and seeds the attempt's session in it. Three roles
+share the attempt: the Resources Server (seed, session lifecycle, copying the tool state back), its tool host (the
+tools, in the sidecar) and the verifier (`/verify`, where the verifier mode says). This server then:
+
+| Step | What it does |
+|------|------|
+| Grant | Grants the provider's address for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`. The agent sends the Resources session's cookies with each tool call. A loopback address or a probe that the tool host sees as local fails the attempt because the seed and state routes trust local callers. |
+| Check | Probes that address from the main container before the agent is seeded, with `python3` or else `bash`; an agent image with neither fails the attempt for good. |
+| Import state | After the agent closes and before `/verify`, asks the Resources Server to copy the session's tool state out of the sidecar (`/tool_sidecar/import_state`), so the grader reads the final state. It runs before the group stops, whatever the verifier mode, so a verifier that executes nothing keeps `none`. Verification before import returns HTTP 409. If the Resources Server loses the imported state after a worker restart, it returns HTTP 503 so Gym can retry the attempt. |
+
+The tool endpoint and its operations run together when a per-attempt service owns mutable state, as in
+AutomationBench. The agent can call that service with `model_only` egress. The Resources Server keeps the rubric
+and grades a snapshot after the agent finishes. A tool that needs host-held credentials can instead expose its
+trusted endpoint through `BaseEnvironmentServerWithTools` and delegate individual operations to the sandbox.
+
+The pairing needs `sandbox_provider`, `sandbox_config`, `resources_tool_transports: [direct_http]` and a provider
+that runs sidecars; startup refuses anything else. Since the tools run in the group,
+`network: model_only` is enough for the main container. A group without the declared sidecar fails the attempt for
+good. A tool host that does not start, cannot be reached from the main container, or whose state cannot be copied
+fails it as a retryable infrastructure failure. No tool call falls back to the Resources Server process.
+
+The agent is granted only the tool host's address, and the tool host answers its seed and state routes only from
+inside the sidecar. OpenSandbox requires port-level egress enforcement for a restricted main container, and opens
+only the declared tools port. The Resources Server rejects configs that would copy credentials into the group.
+The tool host receives only the task fields the server explicitly supplies through `tool_host_task_data`.
+A tool sidecar currently requires the stock `simple_agent` with no agent-local `tools` configured. Its
+direct HTTP tools remain available, including AutomationBench's SaaS APIs. Startup rejects other pairings. If a task
+first declares its tool sidecar at seed, the Environment Server checks the agent before creating the sandbox group.
