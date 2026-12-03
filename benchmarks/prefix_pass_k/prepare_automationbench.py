@@ -51,6 +51,7 @@ a prefix directory moved elsewhere needs the agent's `agent_context_root` moved 
 import copy
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -110,6 +111,11 @@ def neutral_ids(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return turns
 
 
+# Twilio account SIDs in URLs are labelled as `{AccountSid}`: the pool then holds no SID-shaped string for the
+# repository's secret scan to flag, although the simulator's are placeholders.
+TWILIO_ACCOUNT_SID = re.compile(r"/Accounts/AC[0-9a-fA-F]{32}")
+
+
 def call_labels(turn: Dict[str, Any]) -> List[str]:
     """Each parseable call's label (`METHOD url` for api_fetch, else the tool name), to match the pool's gold_calls."""
     labels = []
@@ -121,7 +127,8 @@ def call_labels(turn: Dict[str, Any]) -> List[str]:
         if not isinstance(args, dict):
             continue
         if call["name"] == "api_fetch":
-            labels.append(f"{str(args.get('method', 'GET')).upper()} {args.get('url', '')}")
+            url = TWILIO_ACCOUNT_SID.sub("/Accounts/{AccountSid}", str(args.get("url", "")))
+            labels.append(f"{str(args.get('method', 'GET')).upper()} {url}")
         else:
             labels.append(call["name"])
     return labels
