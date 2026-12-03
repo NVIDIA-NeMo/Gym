@@ -931,6 +931,21 @@ class TestBuildVerifyPayload:
 
         assert json.dumps({"input": pair.input, "rollout": pair.rollout}, sort_keys=True) == before
 
+    @pytest.mark.parametrize("coordinates", [{}, {"_ng_group_id": "collected", "_ng_group_attempt": 3}])
+    def test_only_materialized_row_supplies_verifier_group(self, coordinates) -> None:
+        pair = InputRolloutPair(
+            input={
+                **coordinates,
+                "task_input": {
+                    "_ng_group_id": "authored",
+                    "task_data": {"_ng_group_id": "nested", "_ng_group_attempt": 9, "answer": 42},
+                },
+            },
+            rollout={"response": {}},
+        )
+        assert _build_verify_payload(pair) == {**coordinates, "answer": 42, "response": {}}
+        assert pair.input["task_input"]["task_data"]["_ng_group_id"] == "nested"
+
     def test_generic_task_input_preserves_verifier_fields(self) -> None:
         fields = {"responses_create_params": {"input": "q1"}, "instance_id": "a", "verifier_metadata": {"answer": 42}}
         pair = InputRolloutPair(

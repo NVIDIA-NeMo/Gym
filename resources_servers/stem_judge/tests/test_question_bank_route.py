@@ -54,6 +54,23 @@ def deployment():
         ([{}, {}], 2),
         ([{"_ng_group_id": "g", "_ng_group_attempt": False}] * 2, 2),
         ([{"task_data": {"_ng_group_id": "authored", "_ng_group_attempt": 0}}] * 2, 2),
+        pytest.param(
+            [
+                {"_ng_group_id": "g"},
+                {
+                    "episode_id": {"rollout_id": "typed"},
+                    "task": {
+                        "task_id": {"taskset": "stem_judge", "task_id": "typed"},
+                        "task_input": {
+                            "responses_create_params": {"input": [{"role": "user", "content": "What is 1+1?"}]},
+                            "task_data": {"expected_answer": "2", "_ng_group_id": "g", "_ng_group_attempt": 0},
+                        },
+                    },
+                },
+            ],
+            2,
+            id="typed-task-and-flat-rollout-stay-independent",
+        ),
     ],
 )
 async def test_question_bank_group_through_run(monkeypatch, coordinates, expected_calls):
@@ -75,7 +92,7 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
                 result = policy
             response = httpx.Response(200, json=result.model_dump(mode="json"), request=httpx.Request(method, url))
         else:
-            if url.endswith("/seed_session"):
+            if url.endswith("/seed_session") and not any("episode_id" in item for item in coordinates):
                 assert "_ng_group_id" not in json["task_data"] or "task_data" in coordinates[0]
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=apps[_server_name]), cookies=cookies
@@ -116,7 +133,10 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
     ) as http:
         calls = asyncio.gather(
             *[
-                http.post("/run", json=row | {"_ng_rollout_index": i} | coordinate)
+                http.post(
+                    "/run",
+                    json=coordinate if "episode_id" in coordinate else row | {"_ng_rollout_index": i} | coordinate,
+                )
                 for i, coordinate in enumerate(coordinates)
             ]
         )
@@ -132,4 +152,6 @@ async def test_question_bank_group_through_run(monkeypatch, coordinates, expecte
     assert len(judge_calls) == expected_calls
     for reply in replies:
         reply.raise_for_status()
-        assert reply.json()["reward"] == 1 and not reply.json()["mask_sample"]
+        record = reply.json()
+        result = record.get("result", record)
+        assert result["reward"] == 1 and not result["mask_sample"]
