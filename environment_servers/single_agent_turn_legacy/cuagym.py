@@ -11,13 +11,14 @@ from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLega
 from nemo_gym.agents import AgentSeedSessionRequest, AgentSeedSessionResponse
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import get_first_server_config_dict
-from nemo_gym.core import NeMoGymResponse, dependency_failure
+from nemo_gym.core import NeMoGymResponse
 from nemo_gym.server_runtime import (
     AgentContext,
     DirectHTTPToolAccess,
     ResourcesSeedSessionResponse,
     SingleAgentTurnRequest,
     SingleAgentTurnResult,
+    dependency_failure,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.cuagym.schemas import (

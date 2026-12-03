@@ -14,8 +14,8 @@ from nemo_gym.agents import (
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
+    check_agent_seed_rejected,
 )
-from nemo_gym.agents.testing.agent_session_conformance import check_agent_seed_rejected
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.server_runtime import AgentContext, DirectHTTPToolAccess
@@ -70,6 +70,7 @@ def test_session_routes_seed_once_activate_once_and_close_without_owning_browser
             {
                 "type": "function",
                 "name": "terminate",
+                "strict": False,
                 "parameters": {"type": "object", "properties": {}},
             }
         ],
