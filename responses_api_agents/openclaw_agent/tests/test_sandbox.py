@@ -1768,7 +1768,8 @@ async def test_independent_configs_route_prepared_rows_through_environment_run(
     ):
         _, result = await next(collection.RolloutCollectionHelper().run_examples(rows))
     if not should_verify:
-        assert result["_ng_failure_class"] == "environment_server_failed", result
+        # The row names the failure OpenClaw classified: a model error with a status, otherwise an unknown cause.
+        assert result["_ng_failure_class"] == ("model_request_error" if type(failed) is int else "agent_run_error")
         assert result["_ng_failure_stage"] == "agent"
         assert "reward" not in result
     else:

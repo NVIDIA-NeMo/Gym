@@ -50,8 +50,8 @@ from nemo_gym.agents.agent_activation_types import (
     AgentContinuationRequirements,
 )
 from nemo_gym.agents.agent_outcome import (
-    AGENT_OUTCOME_METADATA_KEY,
     AgentOutcome,
+    attach_agent_outcome,
     policy_timeout_failure,
     reject_configuration_refusal,
     report_rejected_request,
@@ -1675,11 +1675,12 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         refusal), an HTTP 400 whose message says the run's own settings are invalid, such as an output limit above the
         model's cap, is reported as ``model_request_rejected`` (see ``reject_configuration_refusal``). When the reply
         carries the Model Server's ``failure_report``, the rejection is selected there too, caused by that 400.
+
+        The reply's ``failure_report`` then selects the reported failure (``attach_agent_outcome``).
         """
         if response.status != "failed":
             return response
         outcome = AgentOutcome.model_validate(self.classify_outcome(native_result))
-        update: dict[str, Any] = {}
         if self._configuration_refusals_forwarded():
             # ``model_copy(update=...)`` keeps an ``error`` given as a dict unvalidated.
             error = response.error
@@ -1694,12 +1695,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                     parsed = None
                 rejected = report_rejected_request(parsed) if parsed is not None else None
                 if rejected is not None and rejected is not parsed:
-                    update["failure_report"] = rejected.model_dump(mode="json")
-        update["metadata"] = {
-            **(response.metadata or {}),
-            AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
-        }
-        return response.model_copy(update=update)
+                    response = response.model_copy(update={"failure_report": rejected.model_dump(mode="json")})
+        return attach_agent_outcome(response, outcome)
 
     def _configuration_refusals_forwarded(self) -> bool:
         """Whether the run reports a refusal of its own settings as a rejected request (``report_outcome``)."""
