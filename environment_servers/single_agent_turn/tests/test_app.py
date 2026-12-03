@@ -70,10 +70,13 @@ from tests.helpers.single_agent_turn import _agent_response, _Client, _environme
 
 
 @pytest.mark.parametrize(
-    "verification", ["echo", "drops_declaration", "foreign_declaration", "replaces_id", "replaces_output"]
+    "verification",
+    ["echo", "drops_declaration", "foreign_declaration", "replaces_id", "replaces_output", "replaces_both"],
 )
 @pytest.mark.parametrize("declares_terminal", [False, True])
-async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(verification, declares_terminal):
+async def test_agent_owns_the_scored_reply_and_closed_turns_when_verification_rewrites_it(
+    verification, declares_terminal
+):
     environment, client = _environment_server()
     agent_reply = _agent_response().model_copy(
         update={"terminal_response_id": "served-parent" if declares_terminal else None}
@@ -97,6 +100,13 @@ async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(
             }
         ],
     }
+    child = dict(close["trajectory"]["turns"][0]) | {
+        "invocation_id": "child",
+        "model_calls": [
+            {"response_id": "served-child", "model_ref": {"type": "responses_api_models", "name": "policy"}}
+        ],
+    }
+    close["trajectory"]["turns"].append(child)
     client.responses[3] = _Response(close)
     payload = orjson.loads(client.responses[4].body)
     payload["response"] = agent_reply.model_dump(mode="json")
@@ -108,24 +118,25 @@ async def test_only_the_unchanged_graded_reply_inherits_the_adapter_terminal_id(
         payload["response"]["id"] = "different-wrapper"
     elif verification == "replaces_output":
         payload["response"]["output"] = []
+    elif verification == "replaces_both":
+        payload["response"]["id"] = "verifier-extraction"
+        payload["response"]["output"] = []
+    payload["grading_diagnostics"] = {"answer_extracted": True}
     client.responses[4] = _Response(payload)
     episode = await environment.run_request(_request())
     wire = episode.model_dump(mode="json")["result"]
-    if verification.startswith("replaces"):
-        assert "terminal_response_id" not in wire
-    elif declares_terminal:
-        assert wire["terminal_response_id"] == "served-parent"
-    assert wire["ng_trajectory"]["turns"][0]["invocation_id"] == "root"
-    assert bool(wire["ng_trajectory"]["turns"][0]["model_calls"]) != verification.startswith("replaces")
-    assert wire["response"]["id"] == payload["response"]["id"]
+    assert wire.get("terminal_response_id") == ("served-parent" if declares_terminal else None)
+    assert wire["ng_trajectory"] == TrajectoryRecord.model_validate(close["trajectory"]).model_dump(mode="json")
+    assert wire["response"] == agent_reply.model_dump(mode="json")
     assert wire["reward"] == 1.0
+    assert wire["grading_diagnostics"] == {"answer_extracted": True}
     submitted = next(kwargs["json"] for _, path, kwargs in client.calls if path == "/verify")
     assert submitted["response"]["id"] == agent_reply.id
     assert submitted["response"]["output"] == agent_reply.model_dump(mode="json")["output"]
 
 
 @pytest.mark.parametrize("replaces_response", [False, True])
-async def test_verifier_declaration_is_preserved_when_adapter_has_no_declaration(replaces_response):
+async def test_verifier_cannot_declare_a_scored_model_reply_on_the_agents_behalf(replaces_response):
     environment, client = _environment_server()
     verification = orjson.loads(client.responses[4].body)
     verification["terminal_response_id"] = "verifier-owned-reply"
@@ -134,7 +145,36 @@ async def test_verifier_declaration_is_preserved_when_adapter_has_no_declaration
     client.responses[4] = _Response(verification)
     result = await environment.run_request(_request())
     assert result.failure is None
-    assert result.result.terminal_response_id == "verifier-owned-reply"
+    assert result.result.terminal_response_id is None
+
+
+async def test_saved_return_preserves_agent_result_and_rewritten_verifier_diagnostics() -> None:
+    environment, client = _environment_server()
+    agent_reply = _agent_response().model_copy(update={"terminal_response_id": "served-parent"})
+    client.responses[2] = _Response(agent_reply.model_dump(mode="json"))
+    verification = orjson.loads(client.responses[4].body)
+    verification["response"] = agent_reply.model_dump(mode="json") | {"id": "extracted", "output": []}
+    verification["grading_diagnostics"] = {"answer_extracted": True}
+    client.responses[4] = _Response(verification)
+    boundaries = []
+
+    async def save_boundary(request, boundary):
+        boundaries.append(boundary() if callable(boundary) else boundary)
+
+    object.__setattr__(environment, "checkpoint_boundary", save_boundary)
+    first = await environment.run_request(_request())
+    saved = boundaries[-1]
+    assert saved["next"] == "return"
+    restored, restored_client = _environment_server()
+    object.__setattr__(restored, "checkpoint_continuation", lambda request: saved)
+    # Only final resource cleanup may execute; neither the agent nor verifier runs again.
+    restored_client.responses = [_Response({"resources_session_id": "resources-session"})]
+    replay = await restored.run_request(_request())
+    assert replay.result.model_dump(mode="json") == first.result.model_dump(mode="json")
+    assert replay.result.response == agent_reply
+    assert replay.result.terminal_response_id == "served-parent"
+    assert replay.result.model_extra["grading_diagnostics"] == {"answer_extracted": True}
+    assert all(path == "/close_session" for _, path, _ in restored_client.calls)
 
 
 def test_module_exports_app_for_multi_worker_import(monkeypatch: pytest.MonkeyPatch) -> None:
