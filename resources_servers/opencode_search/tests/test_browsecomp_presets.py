@@ -149,7 +149,7 @@ def test_the_agent_runs_opencode_as_the_relay_agent_does() -> None:
     assert agent.system_prompt is None and agent.env == {} and "agent" not in agent.opencode_config
     assert (agent.extra_args, agent.command) == ([], "opencode")
     assert _session_opencode_config_error(agent.opencode_config) is None
-    # A borrowed sandbox keeps the resources server's network, open to the web.
+    # A borrowed sandbox keeps the resources server's network, which reaches the model and the search endpoint.
     assert agent.network_access == "inherit"
     pins = (
         agent.sandbox_executable_path,

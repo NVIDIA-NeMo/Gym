@@ -486,6 +486,34 @@ async def test_model_and_tools_lends_a_sandbox_that_reaches_the_model_and_tool_s
     }
 
 
+async def test_allowed_hosts_add_to_a_restricted_rule_and_are_refused_with_inherit(monkeypatch) -> None:
+    monkeypatch.setattr(sandbox_lending, "get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}})
+    monkeypatch.setattr(sandbox_lending, "get_server_url", lambda name: "http://10.1.2.3:8000")
+    monkeypatch.setattr(_RecordingSandbox, "created", [])
+    monkeypatch.setattr(sandbox_lending, "AsyncSandbox", _RecordingSandbox)
+    lender = LentSandboxes(
+        "sandbox",
+        SandboxConfig(),
+        image="task-image",
+        workdir="/workspace",
+        network_access="model_only",
+        model_server="policy_model",
+        allowed_hosts=["mcp.exa.ai"],
+    )
+
+    await lender.lend("session", TASK)
+
+    (sandbox,) = _RecordingSandbox.created
+    assert sandbox.spec.provider_options["network_policy"] == {
+        "defaultAction": "deny",
+        "egress": [{"action": "allow", "target": "10.1.2.3"}, {"action": "allow", "target": "mcp.exa.ai"}],
+    }
+    with pytest.raises(ValueError, match="allowed_hosts add to network_access"):
+        LentSandboxes(
+            "sandbox", SandboxConfig(), image="task-image", workdir="/workspace", allowed_hosts=["a.example"]
+        )
+
+
 async def test_model_only_on_a_provider_without_network_policies_is_refused_before_a_sandbox_starts(
     workdir, started, monkeypatch
 ) -> None:
