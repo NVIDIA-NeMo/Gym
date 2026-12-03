@@ -1,0 +1,162 @@
+{
+  "benchmark_version": "v1.1",
+  "source_revision": "bc95ed489aa4fc5bc74b0a227568ccd2d1a39756",
+  "image_revision": "7dd94efc5325b8d11a49b5576eaa8abee1fa4aaf",
+  "images": [
+    {
+      "sqsh": "mw-baserow.sqsh",
+      "bytes": 872054784,
+      "sha256": "9ceaf01061754be19dd4ebaafbcb06968ba98cb56b66a9378bb3900fb2daa851"
+    },
+    {
+      "sqsh": "mw-bigcapital.sqsh",
+      "bytes": 2685419520,
+      "sha256": "3f4f19f50847fecac6456cc652541bc808b1e4bfe5f6276d8c1cf2c952458af7"
+    },
+    {
+      "sqsh": "mw-booklore.sqsh",
+      "bytes": 1264689152,
+      "sha256": "931cc00afb0192382c9adf65a7a834941cadbaf6602af2a3864bebe6b111291f"
+    },
+    {
+      "sqsh": "code-server-bundle.sqsh",
+      "bytes": 3671011328,
+      "sha256": "6ef4c1aab2de909d9b186d2df96aa737abbf74b9265c839df1213b7966d712e3"
+    },
+    {
+      "sqsh": "mw-elabel.sqsh",
+      "bytes": 1943142400,
+      "sha256": "686f4240ccbff994420cd2c00bfd4e7169bbe724da26754b244a6b371d3b9def"
+    },
+    {
+      "sqsh": "mw-farmos.sqsh",
+      "bytes": 241594368,
+      "sha256": "7c7f3a12020f79cb2d6349407866cf2276685f5b36eafc24d60c2b30b874ccc6"
+    },
+    {
+      "sqsh": "mw-grocy.sqsh",
+      "bytes": 76902400,
+      "sha256": "a469b0116a012b451dc155619a8ed0bf1b1539c4e7a785cdf4571b3a5b7ed70b"
+    },
+    {
+      "sqsh": "mw-hrms.sqsh",
+      "bytes": 1621131264,
+      "sha256": "84bb82081a142fd4041a678eaf4aa976bc85a4f3452910026a29cdce87231b19"
+    },
+    {
+      "sqsh": "mw-mattermost-postgres.sqsh",
+      "bytes": 375832576,
+      "sha256": "8712ab2aef88368a80e74e1220a3a856344ae351179d67d48117aa77c880448c"
+    },
+    {
+      "sqsh": "mw-mattermost.sqsh",
+      "bytes": 1110564864,
+      "sha256": "1ac08fb45d05a977f9b638fb4c724f928f48756d7f979ba5d8bc7c031680de19"
+    },
+    {
+      "sqsh": "mw-mediacms.sqsh",
+      "bytes": 1286053888,
+      "sha256": "e834b5dd972fafef6b1fbe802abbfc63a698011c2cea160ac87f6be1d659ab00"
+    },
+    {
+      "sqsh": "mw-metabase.sqsh",
+      "bytes": 677830656,
+      "sha256": "979165854adb75ff8e66264fd51726bbc4c0bf3ef8e4b4812d8f33cfc1725bd4"
+    },
+    {
+      "sqsh": "oo-bundle-es.sqsh",
+      "bytes": 670531584,
+      "sha256": "847de1b13772e06b864f8fac403d81f74675360c051f0afa580a57e4a2273bbe"
+    },
+    {
+      "sqsh": "oo-bundle-ds.sqsh",
+      "bytes": 2768236544,
+      "sha256": "55b3d173462775c87fce168ff28177496187a777dce95786da5c47ed7fe1e742"
+    },
+    {
+      "sqsh": "oo-bundle-community2.sqsh",
+      "bytes": 1887580160,
+      "sha256": "3bc240ad559835e64c22a647bc8103581bcda7eed6c6882313036a5896c5502a"
+    },
+    {
+      "sqsh": "oo-bundle-mysql.sqsh",
+      "bytes": 759922688,
+      "sha256": "709a3776d7638d9a33ad97cb252cb9feebe3471ad00b987d8f20e83dabce11d3"
+    },
+    {
+      "sqsh": "mw-openemr.sqsh",
+      "bytes": 2244456448,
+      "sha256": "0f171562d354cb4f53e46ca2e7256f5073735997b73018871a7875be43ba89bb"
+    },
+    {
+      "sqsh": "mw-openproject.sqsh",
+      "bytes": 2153181184,
+      "sha256": "8caf833fab9a36c2d0ae7b492bd8984947db61c0556c618e5c35384de9cec4d7"
+    },
+    {
+      "sqsh": "mw-opnform.sqsh",
+      "bytes": 503836672,
+      "sha256": "93daa16756a0fb2c835963c2780c895d039a75c2f8f19f16c69337262cbc4008"
+    },
+    {
+      "sqsh": "mw-owncloud-mariadb.sqsh",
+      "bytes": 345894912,
+      "sha256": "0ab1078b61eb83ff3df5048feac77ed8e727ffd3a8efa7ee5b021275add35a0f"
+    },
+    {
+      "sqsh": "mw-owncloud-server.sqsh",
+      "bytes": 1137983488,
+      "sha256": "a7f75f43e15574548f358eb4df79ecf6f6f7e4dcb37cb5674c56859e5ed8bd36"
+    },
+    {
+      "sqsh": "redis.sqsh",
+      "bytes": 102719488,
+      "sha256": "6af5db5095a3df6e00b8521425b4a18f5b469a384a5799962a3c92f7297920a2"
+    },
+    {
+      "sqsh": "mw-photoprism.sqsh",
+      "bytes": 3273527296,
+      "sha256": "b34683617102eba38314af1ccf4d248954a0721e89f92b5e909789422094f7a0"
+    },
+    {
+      "sqsh": "mw-pretix.sqsh",
+      "bytes": 2132189184,
+      "sha256": "7681cf515b5aa0bdac376efdb1842f0edbd34658d833cf2dc3d222d9cc8b1b12"
+    },
+    {
+      "sqsh": "mw-recipya.sqsh",
+      "bytes": 304549888,
+      "sha256": "593d6934cd448e440e79c56e8a6f70a3c91a640a534396fa39e8b4df10634add"
+    },
+    {
+      "sqsh": "mw-roundcubemail.sqsh",
+      "bytes": 1083031552,
+      "sha256": "fe405e04838c2f9a2c4828c9401184c65e1f8d88d05594f3848d08309f5b0554"
+    },
+    {
+      "sqsh": "mw-siyuan.sqsh",
+      "bytes": 2828976128,
+      "sha256": "29d1147b7d2e6f696b7c8e60817d160c2617b3db359f5463f1cc5eb2092ccbce"
+    },
+    {
+      "sqsh": "mw-twenty.sqsh",
+      "bytes": 309428224,
+      "sha256": "01019b7954fbbc8290dc117233671b5713251fe247e1aa12836e164b3ccbe097"
+    },
+    {
+      "sqsh": "mw-watcharr.sqsh",
+      "bytes": 246411264,
+      "sha256": "8e531effe7264640cd7e00278feca6ba08d7e5f5a43ee73f6893ae57c1767d78"
+    },
+    {
+      "sqsh": "postgres.sqsh",
+      "bytes": 267878400,
+      "sha256": "cb1b5b790a2aeaebfa1dc0fc5811a8ec63d2735661d909e9c3aed3c7ccff51a0"
+    },
+    {
+      "sqsh": "redis-7-alpine.sqsh",
+      "bytes": 39550976,
+      "sha256": "5233990b0130f068882a04cd476d94d8c4b945cfed70df92ad2e6454e6bd85e9"
+    }
+  ]
+}
