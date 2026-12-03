@@ -13,6 +13,10 @@ cancellation. Evaluation grades the final app state before cleanup. GRPO instead
 runs the frozen-rubric LLM judge against saved rollout evidence after cleanup.
 The GRPO judge does not query the collected app-state API adapters.
 
+For another cluster, use the [GRPO agent handoff](grpo-agent-handoff.md) and
+[separate pilot38 dataset/preparation handoff](grpo-dataset-handoff.md). The
+pilot dataset is distributed as a checksummed S3 asset, outside the Git tree.
+
 ## Configuration presets
 
 | Purpose | Profile | Config | Actor context / output | Actor compaction |
