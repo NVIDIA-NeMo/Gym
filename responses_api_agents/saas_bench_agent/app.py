@@ -159,7 +159,7 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
         requested_version = body.verifier_metadata.get("harness_version")
         if body.verifier_metadata.get("harness", self.config.harness) != self.config.harness:
             raise AgentSessionConflictError("Dataset harness differs; prepare the selected harness again")
-        if requested_version and requested_version != HARNESS_VERSIONS[self.config.harness]:
+        if requested_version and requested_version != self._harness_version():
             raise AgentSessionConflictError(
                 "Prepared dataset targets a different harness version; prepare it again",
             )
@@ -168,7 +168,7 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
                 {
                     "request": body.model_dump(),
                     "config": self.config.model_dump(),
-                    "harness_version": HARNESS_VERSIONS[self.config.harness],
+                    "harness_version": self._harness_version(),
                 },
                 sort_keys=True,
             ).encode()
@@ -187,6 +187,25 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
             if task.done():
                 self._inflight.pop(identity, None)
                 self._fingerprints.pop(identity, None)
+
+    def _harness_version(self) -> str:
+        return HARNESS_VERSIONS[self.config.harness]
+
+    def _worker_module(self) -> str:
+        """Select the isolated worker without changing the existing harness defaults."""
+        return (
+            "saas_bench.opencode.worker"
+            if self.config.harness == "opencode"
+            else "responses_api_agents.saas_bench_agent.browser_worker"
+        )
+
+    def _worker_config(self, config: dict) -> dict:
+        """Adapt public configuration before persisting worker-visible inputs."""
+        return config
+
+    def _worker_environment(self, env: dict[str, str]) -> dict[str, str]:
+        """Prepare the child environment; specialized reward paths can remove judge secrets."""
+        return env
 
     async def _episode(self, body, output: Path, fingerprint: str, rollout_id: str) -> dict:
         async with self._semaphore:
@@ -214,25 +233,25 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
                 endpoint=self.resolve_model_base_url(self.config.model_server.name, rollout_id),
             )
             config["harness"] = self.config.harness
-            config["harness_version"] = HARNESS_VERSIONS[self.config.harness]
+            config["harness_version"] = self._harness_version()
             config["slot_lock_root"] = self.config.slot_lock_root or str(
                 Path(self.config.cache_root) / "slot-locks" / __import__("socket").gethostname()
             )
+            config = self._worker_config(config)
             config_path = output / "worker.json"
             config_path.write_text(json.dumps(config, indent=2))
             env = dict(os.environ)
             env["PYTHONPATH"] = (
                 str(Path(self.config.source_root).resolve()) + os.pathsep + str(Path(__file__).resolve().parents[2])
             )
+            env = self._worker_environment(env)
             process = None
             with (output / "worker.log").open("w") as log:
                 try:
                     process = await asyncio.create_subprocess_exec(
                         self.config.worker_python or sys.executable,
                         "-m",
-                        "saas_bench.opencode.worker"
-                        if self.config.harness == "opencode"
-                        else "responses_api_agents.saas_bench_agent.browser_worker",
+                        self._worker_module(),
                         str(config_path),
                         env=env,
                         stdout=log,
@@ -398,8 +417,11 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
         health = [r["execution_health"] for r in rows if r.get("execution_health")]
         metrics["saas_bench/num_execution_health_unobserved"] = len(rows) - len(health)
         if health:
-            metrics["saas_bench/tool_calls"] = sum(h["tool_calls"] for h in health)
-            metrics["saas_bench/tool_errors"] = sum(h["tool_errors"] for h in health)
+            for field in ("tool_calls", "tool_errors"):
+                observed = [h[field] for h in health if type(h.get(field)) is int]
+                metrics[f"saas_bench/{field}_unobserved_total"] = len(rows) - len(observed)
+                if len(observed) == len(rows):
+                    metrics[f"saas_bench/{field}"] = sum(observed)
             metrics["saas_bench/execution_healthy_rate"] = sum(h["execution_healthy"] for h in health) / len(health)
             metrics["saas_bench/malformed_terminations"] = sum(
                 h["termination"] in {"malformed_tool_call", "model_protocol_error"} for h in health
@@ -407,7 +429,7 @@ class SaasBenchAgent(SimpleResponsesAPIAgent):
             metrics["saas_bench/incomplete_tasks"] = sum(h.get("task_success") is False for h in health)
         if valid:
             metrics["saas_bench/mean_score"] = sum(r["reward"] for r in valid) / len(valid)
-            metrics["saas_bench/pass_rate"] = sum(r["verify_status"] == "PASS" for r in valid) / len(valid)
+            metrics["saas_bench/pass_rate"] = sum(r["reward"] == 1.0 for r in valid) / len(valid)
             for domain in sorted({r["category_id"] for r in valid}):
                 subset = [r for r in valid if r["category_id"] == domain]
                 metrics[f"saas_bench/{domain}/mean_score"] = sum(r["reward"] for r in subset) / len(subset)

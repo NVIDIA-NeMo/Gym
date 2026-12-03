@@ -6,8 +6,8 @@ name = "gym-responses-api-agents-saas-bench-agent"
 version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
-    "nemo-gym[dev]",
-
+    "nemo-gym[dev,sandbox]",
+    "opensandbox==1.2.1",
 ]
 
 [tool.uv]

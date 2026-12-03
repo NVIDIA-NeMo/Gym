@@ -1,0 +1,12 @@
+# App backend overlay only: preserve the caller's dataset, purpose and sampling.
+saas_bench_agent:
+  responses_api_agents:
+    saas_bench_agent:
+      environment_backend: opensandbox
+      app_images_dir: ""
+      enroot_helper_dir: ""
+      opensandbox_secret_file: ${oc.env:SAAS_OPENSANDBOX_SECRET_FILE}
+      opensandbox_rpc_dir: ${oc.env:SAAS_OPENSANDBOX_RPC_DIR,/tmp}
+      opensandbox_tls_verify: true
+      # The operator supplies the deployment's shared storage for Compose apps.
+      opensandbox_shared_storage: {}
