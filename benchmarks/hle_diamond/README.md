@@ -1370,6 +1370,13 @@ What differs:
   every number.
 - **Rows:** the 728 text rows. There is no full-set Pi variant yet.
 
+Two limits are the same as on `opencode_hle_tools` but no test holds them equal:
+
+- **Tool-call timeout:** 300 s for each call to a granted tool. `opencode_hle_tools` sets it
+  (`mcp_tool_timeout_seconds: 300`); here it is `pi_agent`'s default for `sandbox_mcp_timeout_seconds`.
+- **Sandbox lifetime:** `ttl_s: 16200` from the `offline_science` profile, which is the 1,200 s ready wait
+  plus `pi_agent`'s default 600 s for setup plus the 14,400 s run budget.
+
 The agent is `hle_diamond_pi_reference_agent`, renamed for the reason the reference preset gives:
 `sandbox_docker_local.yaml` refuses it unless `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted`
 is exported.
@@ -1389,9 +1396,10 @@ settings and the server hosts equal to `opencode_hle_tools`, and the note equal 
 
 What differs:
 
-- **Harness:** `hermes_agent` at the release its package pins. Only Hermes's `terminal` and `file` toolsets
-  are enabled, so its own web, browser, code-execution and delegation tools are off and `web_tools` is the
-  only route to the web.
+- **Harness:** `hermes_agent` at Hermes v0.23.2 (commit `ae2a81ccc00e`), the source its `pyproject.toml`
+  pins; the preset sets no `hermes_version`. Only Hermes's `terminal` and `file` toolsets are enabled, so
+  its own web, browser, code-execution and delegation tools are off and `web_tools` is the only route to
+  the web.
 - **Tool names:** Hermes shows granted MCP tools as `mcp__<grant>__<tool>`, so the note names
   `mcp__web_tools__web_search` and `mcp__web_tools__web_fetch`.
 - **Image:** the `bare` target of the reference image (`docker build --target bare`, selected with
@@ -1403,18 +1411,34 @@ What differs:
 - **Tool results:** Hermes wraps each MCP result in an `<untrusted_tool_result>` notice before the model
   reads it, and by its own rule moves a result above 50,000 characters to a file. A `web_fetch` page at the
   60,000-character cap is therefore not read inline, which a run confirmed (Long `web_fetch` replies).
+- **Tool-call timeout:** `hermes_agent` has no setting for it and writes none into Hermes's configuration,
+  so Hermes's own default applies: 300 s for each MCP tool call at the pinned commit
+  (`_DEFAULT_TOOL_TIMEOUT` in `tools/mcp_tool_common.py`). That equals the 300 s `opencode_hle_tools`
+  sets. It is read from Hermes's source, not measured in a run.
+- **Sandbox lifetime:** the preset sets `ttl_s: 17400`, which is the 1,200 s ready wait plus the 1,800 s
+  allowed for installing the runtime plus the 14,400 s run budget. Left unset, `hermes_agent` derives
+  installation plus run budget plus 600 s (16,800 s here), which is 600 s short when the ready wait takes
+  its full 1,200 s.
 - **Rows:** the 728 text rows.
 
 The agent is `hle_diamond_hermes_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
 `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
 
 **Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model calls
-offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`, `search_files` and the two
+effort requested on the model server, judge `azure/openai/o3-mini`). Both rows completed and were judged.
+The captured model calls offered `terminal`, `process_manage`, `read_file`, `write_file`, `patch`,
+`search_files` and the two
 `mcp__web_tools__*` tools, and carried no temperature. The rows made 5 `web_search` and 2 `web_fetch`
 calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
 runs; it is not a score. One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). Not yet shown: the image rows.
+
+**Reasoning effort is not confirmed for Hermes.** The preset sets none and `hermes_agent` has no setting
+for one. The captured policy calls (12 in the 2026-11-26 run, 7 in the 2026-12-01 long-reply run) are
+chat-completions requests with no `reasoning_effort` or `reasoning` field, so Hermes sent none. Both runs
+put `extra_body.reasoning_effort=high` on the policy model server, which merges it into each body Hermes
+sends, after the point the capture records. A chat-completions response does not echo the effort, so the
+captures show neither that the effort reached the endpoint nor that it did not.
 
 ### Upstream web tools on Codex (`codex_hle_tools`)
 
@@ -1423,7 +1447,12 @@ settings and the server hosts equal to `opencode_hle_tools`, and the note equal 
 
 What differs:
 
-- **Harness:** `codex_agent` at Codex CLI 0.144.4. Codex sends the note as developer instructions.
+- **Harness:** `codex_agent` at Codex CLI 0.144.4. Upstream ran Codex CLI 0.155.1, so the harness release
+  differs from upstream's: state this next to every number. 0.144.4 is the release `codex_agent` pins
+  (`configs/codex_agent.yaml`) and names as tested (`TESTED_CODEX_VERSION`); a sandbox session on any
+  other release logs it as untested, because error classification and transcript parsing are validated
+  on 0.144.4. The image's `codex` target installs that release from a lockfile. Codex sends the note as
+  developer instructions.
 - **Tool names:** Codex offers the grant as one namespace tool, `mcp__web_tools`, holding `web_search` and
   `web_fetch`; the note names them `mcp__web_tools__web_search` and `mcp__web_tools__web_fetch`.
 - **Image:** the `codex` target of the reference image (`docker build --target codex`, selected with
@@ -1433,6 +1462,11 @@ What differs:
 - **Codex's own tools:** the model is also offered `exec_command`, `write_stdin`, `update_plan`,
   `view_image`, goal tools, `request_user_input` and MCP resource tools, which upstream's setup does not
   have.
+- **Tool-call timeout:** `mcp_tool_timeout_seconds: 300`, as on `opencode_hle_tools`. It is also the
+  default of the pinned CLI.
+- **Sandbox lifetime:** `ttl_s: 16200`, which is the 1,200 s ready wait plus `codex_agent`'s default 600 s
+  for setup plus the 14,400 s run budget. The runtime is in the image, so setup installs nothing: it
+  prepares the session directory and checks the runtime's version.
 - **Rows:** the 728 text rows.
 
 The agent is `hle_diamond_codex_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
@@ -1445,6 +1479,13 @@ shows the preset runs; it is not a score. One row has also run on an OpenSandbox
 (OpenSandbox cell runs). Codex cuts a reply at the 60,000-character cap to about 12,000
 characters (Long `web_fetch` replies). Not yet shown: the image rows.
 
+**Reasoning effort, confirmed in the captured calls.** The preset sets no `reasoning_effort`: `codex_agent`
+refuses one in a sandbox session unless `model_server_forwards_reasoning_effort` is set. In the captured
+policy calls (12 in the 2026-11-30 run, 4 in the 2026-12-01 long-reply run) Codex's own request carried
+`reasoning: null`, and every response reported `reasoning.effort: high`. The effort therefore came from
+`extra_body.reasoning_effort=high` on the policy model server, not from Codex. This is confirmed for
+`litellm_model` with GPT-6 Astra only.
+
 ### Upstream web tools on OpenClaw (`openclaw_hle_tools`)
 
 `hle_diamond/openclaw_hle_tools` runs the same setup on OpenClaw. The same test holds the tool server, the
@@ -1453,8 +1494,8 @@ names.
 
 What differs:
 
-- **Harness:** `openclaw_agent` at the release its package pins. OpenClaw prepends the note to the user
-  message instead of sending a system message.
+- **Harness:** `openclaw_agent` at OpenClaw 2026.11.5, the release `configs/openclaw_agent.yaml` pins.
+  OpenClaw prepends the note to the user message instead of sending a system message.
 - **Tool names:** OpenClaw shows granted MCP tools as `<grant>__<tool>`, so the note names
   `web_tools__web_search` and `web_tools__web_fetch`.
 - **Image:** the `bare` target of the reference image, as on Hermes (selected with
@@ -1463,22 +1504,41 @@ What differs:
   sandbox under `/tmp`.
 - **Model-call deadline:** `model_timeout_seconds` equals the run budget, because OpenClaw applies it to
   each model call and a long reasoning call can exceed the 600 s default.
-- **No MCP tool timeout:** the preset leaves `mcp_tool_timeout_seconds` unset. With it set, `openclaw_agent`
-  writes a `timeout` key that OpenClaw 2026.11.5 rejects, and every granted tool server fails to start with
-  "Required Gym MCP tools could not be initialized: web_tools: exit 1" (seen 2026-11-28; the adapter is
-  not changed here). A test keeps the setting unset.
+- **Tool-call timeout, a workaround:** the preset leaves `mcp_tool_timeout_seconds` unset, so OpenClaw's
+  own default applies: 60 s for each MCP request (`DEFAULT_REQUEST_TIMEOUT_MS` in the 2026.11.5 package).
+  The other five `*_hle_tools` presets allow 300 s for each tool call. The tool server allows each of its
+  backend requests 60 s (`http_timeout_s`), so a slow `web_search` or `web_fetch` can be cut on OpenClaw
+  and not on the others; how often that happens was not measured.
+  The cause is a defect in `openclaw_agent`, which this change does not fix and which is not reported yet.
+  The adapter writes the setting as a `timeout` key, and the `mcp.servers` schema of OpenClaw 2026.11.5
+  rejects that key (`Unrecognized key: "timeout"`); its key is `requestTimeoutMs`, in milliseconds. Two
+  local runs on 2026-11-28 failed with "Required Gym MCP tools could not be initialized: web_tools: exit 1".
+  Their logs do not record the setting; the next run, whose recorded configuration has no
+  `mcp_tool_timeout_seconds`, got past tool start-up. A test keeps the setting unset. When the adapter is
+  fixed, set 300 here and delete that assertion.
+- **Sandbox lifetime:** `ttl_s: 17400`, which is the 1,200 s ready wait plus the 1,800 s allowed for
+  uploading the runtime plus the 14,400 s run budget.
 - **Rows:** the 728 text rows.
 
 The agent is `hle_diamond_openclaw_reference_agent`; `sandbox_docker_local.yaml` refuses it unless
 `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` is exported.
 
 **Evidence so far (2026-11-30):** a 1-row run on local Docker with open egress (GPT-6 Astra, `high`
-effort, judge `openai/openai/gpt-5.6-luna` at `medium`). The row completed and was judged. The captured
-model calls offered `apply_patch`, `edit`, `exec`, `process`, `read`, `write` and the two `web_tools__*`
+effort requested on the model server, judge `openai/openai/gpt-5.6-luna` at `medium`). The row completed
+and was judged. The captured model calls offered `apply_patch`, `edit`, `exec`, `process`, `read`,
+`write` and the two `web_tools__*`
 tools; the row made 5 `web_search` and 3 `exec` calls and no `web_fetch` call. This shows the preset runs;
 it is not a score. One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). A reply at the 60,000-character cap reaches the model whole
 (Long `web_fetch` replies). Not yet shown: the image rows.
+
+**Reasoning effort is not confirmed for OpenClaw.** The preset leaves `thinking` at `openclaw_agent`'s
+default, `off`. The 5 captured policy calls of the 2026-11-30 run are chat-completions requests with no
+`reasoning_effort` or `reasoning` field, so OpenClaw sent none. The run put
+`extra_body.reasoning_effort=high` on the policy model server, which merges it into each body OpenClaw
+sends, after the point the capture records. A chat-completions response does not echo the effort, so the
+captures show neither that the effort reached the endpoint nor that it did not. Whether `thinking: high`
+would make OpenClaw send an effort to this provider was not tried.
 
 ### Upstream web tools on OpenCode 2 (`opencode2_hle_tools`)
 
@@ -1492,6 +1552,10 @@ runs on the same agent, so `sandbox_docker_local.yaml` refuses it without the ac
 What differs for the model: OpenCode 2 names its shell tool `shell` and offers `question` and `skill`
 tools that OpenCode 1 does not. The granted tools keep the names `web_tools_web_search` and
 `web_tools_web_fetch`, so the note is unchanged.
+
+The tool-call timeout (`mcp_tool_timeout_seconds: 300`) and the sandbox lifetime (`ttl_s: 16200`: the
+1,200 s ready wait plus `opencode_agent`'s default 600 s for setup plus the 14,400 s run budget) are
+`opencode_hle_tools`' own, inherited unchanged.
 
 **Evidence so far (2026-11-26):** a 2-row run on local Docker with open egress (GPT-6 Astra, `high`
 effort, judge `azure/openai/o3-mini`). Both rows completed and were judged. The captured model call
