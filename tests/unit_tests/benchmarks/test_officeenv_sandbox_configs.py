@@ -136,6 +136,16 @@ def test_pis_run_ends_once_its_task_has_ended_on_every_exposure() -> None:
     assert resolved["officeenv_sandbox_pi_agent"]["responses_api_agents"]["pi_agent"]["finish_tool_names"] == []
 
 
+@pytest.mark.parametrize("harness", ["pi", "codex", "opencode"])
+def test_a_run_makes_at_most_100_model_calls(harness: str) -> None:
+    """Pi, Codex and OpenCode hold a run to 100 model calls (their agent's max_turns), alone and composed with the
+    other harness configs."""
+    _, agent_type, _, _ = HARNESSES[harness]
+    for config_paths in ((harness_config(harness),), tuple(harness_config(other) for other in HARNESSES)):
+        _, _, resolved = resolve(*config_paths, DOCKER)
+        assert resolved[f"officeenv_sandbox_{harness}_agent"]["responses_api_agents"][agent_type]["max_turns"] == 100
+
+
 def test_stirrups_run_ends_once_its_task_has_ended() -> None:
     """Stirrup's environment server stops the run at the task's end (end_on_task_state, no step loop), which it can do
     only for an agent type whose run a rollout stop ends."""
