@@ -75,6 +75,9 @@ COLLECTOR_PORTS_MARKER = f"export {COLLECTOR_GRPC_PORT_ENV}="
 FIXED_COLLECTOR_PORTS = (4317, 4318, 4319)
 # The fixed ports under their earlier names, so existing imports keep resolving.
 OTLP_GRPC_PORT, OTLP_HTTP_PORT, COLLECTOR_HEALTH_PORT = FIXED_COLLECTOR_PORTS
+# What a collector on per-job ports answers its health check with once all its listeners are up. It names the job,
+# so job.sh never takes another job's collector on the same ports for its own.
+COLLECTOR_HEALTHY_BODY = "Gym telemetry collector of Slurm job {job_id}"
 GYM_TELEMETRY_EXTRA = "telemetry"
 
 
@@ -211,15 +214,17 @@ def render_collector_config(
     `SubmissionRecord.cluster` records. Values only known inside the job (`SLURM_JOB_ID`, the
     token, the node-local directory) are left as `${env:...}` for the collector to expand at startup.
     `node_local=False` writes the jsonl straight into the job directory, for a job.sh that predates the copy.
-    The listener ports are the job's own, from job.sh; `job_ports=False` keeps the fixed ones a job.sh that predates
-    them sends to.
+    The listener ports are the job's own, from job.sh, and the health check names the job; `job_ports=False` keeps
+    the fixed ports and the default health answer that a job.sh from before the per-job ports expects.
     """
     obs = config.otel
+    health_check: dict[str, dict[str, str]] = {}
     if job_ports:
         grpc_port, http_port, health_port = (
             f"${{env:{name}}}"
             for name in (COLLECTOR_GRPC_PORT_ENV, COLLECTOR_HTTP_PORT_ENV, COLLECTOR_HEALTH_PORT_ENV)
         )
+        health_check["response_body"] = {"healthy": COLLECTOR_HEALTHY_BODY.format(job_id="${env:SLURM_JOB_ID}")}
     else:
         grpc_port, http_port, health_port = FIXED_COLLECTOR_PORTS
     file_dir = f"${{env:{COLLECTOR_LOCAL_DIR_ENV}}}" if node_local else str(remote_bench_dir / COLLECTOR_DIR)
@@ -325,7 +330,7 @@ def render_collector_config(
     local_filters = [NODE_METRICS_FILTER] if node_filter else []
     trace_transforms = ["transform/identity"] + (["transform/engine_rollout_id"] if obs.vllm_traces else [])
     doc = {
-        "extensions": {"health_check": {"endpoint": f"0.0.0.0:{health_port}"}},
+        "extensions": {"health_check": {"endpoint": f"0.0.0.0:{health_port}", **health_check}},
         "connectors": {"span_metrics": span_metrics},
         "receivers": {
             **({"prometheus": {"config": {"scrape_configs": scrape_configs}}} if scrape_configs else {}),

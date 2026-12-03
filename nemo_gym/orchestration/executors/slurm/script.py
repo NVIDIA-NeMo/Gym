@@ -44,6 +44,7 @@ from nemo_gym.orchestration.executors.otel import (
     COLLECTOR_GRPC_PORT_ENV,
     COLLECTOR_HEALTH_PORT,  # noqa: F401  # still importable from here, as before the per-job ports
     COLLECTOR_HEALTH_PORT_ENV,
+    COLLECTOR_HEALTHY_BODY,
     COLLECTOR_HTTP_PORT_ENV,
     COLLECTOR_LOCAL_DIR_ENV,
     COLLECTOR_LOCAL_DIR_PREFIX,
@@ -797,43 +798,89 @@ def _collector_command(config: SubmitConfig, remote_bench_dir: Path) -> str:
     return f"sh -c {shlex.quote(script)}"
 
 
-# The per-job collector ports, picked on the collector's node. Each attempt takes three consecutive ports from a slot
-# that starts at the job id, and skips a slot when a port in it already answers on the node or is reserved for one of
-# the job's own services, which start after the collector.
+# The per-job collector ports: three consecutive ports from a slot that starts at the job id, on the collector's node.
+# A slot is skipped when a socket on the node already uses one of its ports on any address (without /proc, only a
+# listener on 127.0.0.1 is seen), when one of the job's own services will listen on one, or when an earlier start of
+# this job's collector could not bind them ($1).
 _COLLECTOR_PORT_PROBE = """\
 slots=$(( ({high} - {low} + 1) / 3 ))
+used=
+if [ -r /proc/net/tcp ]; then
+    while read -r _ address _; do used="$used $((16#${{address##*:}}))"; done \\
+        < <(tail -q -n +2 /proc/net/tcp /proc/net/tcp6 2>/dev/null)
+fi
 for attempt in $(seq 0 {attempts}); do
     base=$(( {low} + 3 * ((SLURM_JOB_ID + attempt) % slots) ))
     free=1
     for port in $base $((base + 1)) $((base + 2)); do
-        case " {reserved} " in *" $port "*) free=0 ;; esac
-        if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; fi
+        case " {reserved} $1 $used " in *" $port "*) free=0; break ;; esac
+        if [ ! -r /proc/net/tcp ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then free=0; break; fi
     done
     if [ $free -eq 1 ]; then echo $base; exit 0; fi
 done
 exit 1"""
-
-_COLLECTOR_PORTS = """\
-# Telemetry collector ports for this job: another job on the node may hold the ports a fixed choice would take.
-# A collector config from a launcher that predates them listens on the fixed ports instead.
-if grep -qF -- {marker} {collector_config}; then
-    GYM_OTEL_PORT_BASE=$({probe}) || GYM_OTEL_PORT_BASE=
-else
-    GYM_OTEL_PORT_BASE={fixed}
-fi
-if [ -z "$GYM_OTEL_PORT_BASE" ]; then
-    echo "ERROR: no free telemetry collector ports in {low}-{high} on the collector's node." >&2
-    exit 1
-fi
-export {grpc}=$GYM_OTEL_PORT_BASE {http}=$((GYM_OTEL_PORT_BASE + 1)) {health}=$((GYM_OTEL_PORT_BASE + 2))
-export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:${http}"
-echo "Telemetry collector ports: OTLP gRPC ${grpc}, OTLP HTTP ${http}, health ${health}"
-"""
 _COLLECTOR_PORT_ATTEMPTS = 50
+
+_COLLECTOR_START = """\
+# Telemetry collector for this job, on ports of its own: another job on the node may hold the ports a fixed choice
+# would take. A collector config from a launcher that predates the per-job ports listens on the fixed ones.
+gym_otel_pick_ports() {{
+    if grep -qF -- {marker} {collector_config}; then
+        GYM_OTEL_PORT_BASE=$({probe} gym-otel-ports "$GYM_OTEL_TRIED") || GYM_OTEL_PORT_BASE=
+        GYM_OTEL_OWNER="{owner}"
+    else
+        GYM_OTEL_PORT_BASE={fixed} GYM_OTEL_OWNER=
+    fi
+    if [ -z "$GYM_OTEL_PORT_BASE" ]; then
+        echo "ERROR: no free telemetry collector ports in {low}-{high} on the collector's node." >&2
+        exit 1
+    fi
+    export {grpc}=$GYM_OTEL_PORT_BASE {http}=$((GYM_OTEL_PORT_BASE + 1)) {health}=$((GYM_OTEL_PORT_BASE + 2))
+    export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:${http}"
+    echo "Telemetry collector ports: OTLP gRPC ${grpc}, OTLP HTTP ${http}, health ${health}"
+}}
+# It counts as started once its health check answers with this job's id, so another job's collector on the same ports
+# never passes for it. A start that cannot bind its ports is repeated on others, before any step that sends to them.
+GYM_OTEL_TRIED=
+for _start in $(seq 1 {starts}); do
+    gym_otel_pick_ports
+{service}
+    echo "Waiting for {name} at {url}..."
+    GYM_OTEL_STATE=timeout
+    for _i in $(seq 1 {polls}); do
+        # Its own step first: another job's collector may answer on these ports while this one could not bind them.
+        if ! kill -0 ${pid} 2>/dev/null; then
+            GYM_OTEL_STATE=exited
+            break
+        fi
+        if GYM_OTEL_BODY=$(curl -sf "{url}/" 2>/dev/null) \\
+            && {{ [ -z "$GYM_OTEL_OWNER" ] || [ "$GYM_OTEL_BODY" = "$GYM_OTEL_OWNER" ]; }}; then
+            GYM_OTEL_STATE=ready
+            break
+        fi
+        sleep 1
+    done
+    if [ $GYM_OTEL_STATE != exited ] || [ -z "$GYM_OTEL_OWNER" ]; then break; fi
+    echo "  {name} exited on ports $GYM_OTEL_PORT_BASE-$((GYM_OTEL_PORT_BASE + 2)). The end of its log:"
+    tail -n 3 {log} 2>/dev/null | sed 's/^/    /'
+    GYM_OTEL_TRIED="$GYM_OTEL_TRIED $GYM_OTEL_PORT_BASE"
+done
+case $GYM_OTEL_STATE in
+ready) echo "  {name} ready." ;;
+exited) echo "  {name} died during startup."; exit 1 ;;
+*) echo "ERROR: {name} did not become healthy after {polls} seconds."; exit 1 ;;
+esac"""
+_COLLECTOR_STARTS = 5
+
+# A port a raw flag sets for a service, such as Ray's `--dashboard-port=8266` or `--dashboard-port 8266`.
+_PORT_FLAG = re.compile(r"--[\w-]*port(?:=|\s+)(\d+)\b")
 
 
 def _collector_reserved_ports(config: SubmitConfig) -> list[int]:
-    """Ports the job's own services and scrape targets will listen on, so the collector does not take one first."""
+    """Ports the job's own services and scrape targets will listen on, so the collector does not take one first.
+
+    A service names a port in a typed field (`port`, `*_port`) or in a raw flag among its arguments.
+    """
     obs = config.otel
     ports = {obs.gpu_metrics_port, obs.node_metrics_port, 6379, 8265}  # Ray's GCS and dashboard
 
@@ -846,39 +893,22 @@ def _collector_reserved_ports(config: SubmitConfig) -> list[int]:
         elif isinstance(value, list):
             for item in value:
                 collect(item)
+        elif isinstance(value, str):
+            ports.update(int(port) for port in _PORT_FLAG.findall(value))
 
     for service in config.deployed_services.values():
         collect(service.model_dump())
     return sorted(port for port in ports if port is not None)
 
 
-def _render_collector_ports(
-    config: SubmitConfig, remote_bench_dir: Path, driver_node: int | None, account: str | None
-) -> str:
-    """Pick and export the job's collector ports, on the node the collector runs on (see _render_collector_service)."""
+def _collector_port_probe(config: SubmitConfig) -> str:
+    """The bash script that prints the first port of a free slot for the job's collector (see _COLLECTOR_PORT_PROBE)."""
     low, high = COLLECTOR_PORT_RANGE
-    probe = _COLLECTOR_PORT_PROBE.format(
+    return _COLLECTOR_PORT_PROBE.format(
         low=low,
         high=high,
         attempts=_COLLECTOR_PORT_ATTEMPTS - 1,
         reserved=" ".join(str(port) for port in _collector_reserved_ports(config)),
-    )
-    command = f"bash -c {shlex.quote(probe)}"
-    if driver_node:
-        account_flag = f" --account={shlex.quote(account)}" if account else ""
-        command = (
-            f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1{account_flag} {command}'
-        )
-    return _COLLECTOR_PORTS.format(
-        marker=shlex.quote(f"${{env:{COLLECTOR_HEALTH_PORT_ENV}}}"),
-        collector_config=shlex.quote(str(collector_config_path(remote_bench_dir))),
-        fixed=FIXED_COLLECTOR_PORTS[0],
-        probe=command,
-        low=low,
-        high=high,
-        grpc=COLLECTOR_GRPC_PORT_ENV,
-        http=COLLECTOR_HTTP_PORT_ENV,
-        health=COLLECTOR_HEALTH_PORT_ENV,
     )
 
 
@@ -890,8 +920,8 @@ def _render_collector_service(
     driver_node: int | None = None,
     account: str | None = None,
 ) -> str:
-    """The collector's srun step. Started before the model services so the scrape covers their
-    startup.
+    """The collector's srun step, on ports picked for this job and waited for before the model services start, so
+    every step that sends telemetry gets the ports this job's collector holds and the scrape covers their startup.
 
     Runs on exactly one node, the batch host. That is the first node of the allocation, which is
     also where the Ray prelude puts the head of a multi-node vLLM service and where the driver runs,
@@ -900,13 +930,17 @@ def _render_collector_service(
     node it is simply there, so no mounts or workdir are passed.
     """
     obs = config.otel
+    probe = f"bash -c {shlex.quote(_collector_port_probe(config))}"
+    if driver_node:
+        account_flag = f" --account={shlex.quote(account)}" if account else ""
+        probe = f'srun --overlap --nodelist="${{gym_nodes[{driver_node}]}}" --nodes=1 --ntasks=1{account_flag} {probe}'
     command = _collector_command(config, remote_bench_dir)
     container_kwargs = (
         {"mounts": [f"{remote_bench_dir}:{remote_bench_dir}"], "workdir": str(remote_bench_dir)}
         if obs.container is not None
         else {}
     )
-    return _render_collector_ports(config, remote_bench_dir, driver_node, account) + _render_service_command(
+    service = _render_service_command(
         COLLECTOR_SERVICE_NAME,
         obs.container,
         command,
@@ -924,16 +958,26 @@ def _render_collector_service(
         account=account,
         **container_kwargs,
     )
-
-
-def _render_collector_health_check(config: SubmitConfig, driver_node: int | None = None) -> str:
-    # The collector runs beside the driver (see _render_collector_service).
-    return render_health_check(
-        COLLECTOR_SERVICE_NAME,
-        f"${{{COLLECTOR_HEALTH_PORT_ENV}}}",
-        "/",
-        config.otel.health_check_timeout_seconds,
-        _probe_host(driver_node or 0),
+    low, high = COLLECTOR_PORT_RANGE
+    return _COLLECTOR_START.format(
+        marker=shlex.quote(f"${{env:{COLLECTOR_HEALTH_PORT_ENV}}}"),
+        collector_config=shlex.quote(str(collector_config_path(remote_bench_dir))),
+        probe=probe,
+        owner=COLLECTOR_HEALTHY_BODY.format(job_id=_RUNTIME_JOB_ID),
+        fixed=FIXED_COLLECTOR_PORTS[0],
+        low=low,
+        high=high,
+        grpc=COLLECTOR_GRPC_PORT_ENV,
+        http=COLLECTOR_HTTP_PORT_ENV,
+        health=COLLECTOR_HEALTH_PORT_ENV,
+        starts=_COLLECTOR_STARTS,
+        service="\n".join(f"    {line}" for line in service.splitlines()),
+        name=COLLECTOR_SERVICE_NAME,
+        # The collector runs beside the driver, which the batch host reaches as _probe_host says.
+        url=f"http://{_probe_host(driver_node or 0)}:${{{COLLECTOR_HEALTH_PORT_ENV}}}",
+        pid=f"{bash_var(COLLECTOR_SERVICE_NAME)}_PID",
+        polls=obs.health_check_timeout_seconds,
+        log=log_path(COLLECTOR_SERVICE_NAME, _RUNTIME_JOB_ID),
     )
 
 
@@ -1333,9 +1377,9 @@ def build_sbatch_script(
         ]
     )
 
+    # The collector is waited for where it starts (see _render_collector_service).
     health_checks = "\n\n".join(
-        ([_render_collector_health_check(config, driver_node)] if observed else [])
-        + [
+        [
             render_health_check(
                 name,
                 service.health_check.port,

@@ -61,8 +61,8 @@ disables remote export for that attempt without changing the saved requested con
 
 ## What runs
 
-The collector is the first `srun --overlap` step of the sbatch script and must answer its health
-check before the services start. By default it runs as a host process from `binary`; the upstream
+The collector is the first `srun --overlap` step of the sbatch script, and the script waits for its health
+check before it starts the services. By default it runs as a host process from `binary`; the upstream
 collector image is distroless and cannot start under enroot, so use `container` only with an image
 that has a shell. The step copies `binary` into a node-local `/tmp/gym-otel-<slurm job id>.*` directory and runs
 the copy, so nothing executes from shared storage.
@@ -82,13 +82,19 @@ signals the collector process (not its `srun`) on its node, waits for a clean sh
 driver's return code. Once the collector stops, its step appends the node-local jsonl to the job directory.
 
 Each job picks its own collector ports when it starts: three consecutive free ports between 4320 and 5599
-on the collector's node (OTLP gRPC, OTLP HTTP, health), starting from a slot set by the Slurm job id and
-skipping ports that are in use or that the job's own services will take. The script exports them as
-`GYM_OTEL_GRPC_PORT`, `GYM_OTEL_HTTP_PORT` and `GYM_OTEL_HEALTH_PORT`, with `OTEL_EXPORTER_OTLP_ENDPOINT` for
-Gym's servers; the collector config reads them as `${env:...}`, and the health check
-probes the job's own health port, so two jobs on one node never send to each other's collector. The
-collector's own metrics are off (`service.telemetry.metrics.level: none`), so it opens no listener on 8888. The
-health check fails as soon as the collector's step has exited, even when another process answers on the port.
+on the collector's node (OTLP gRPC, OTLP HTTP, health), starting from a slot set by the Slurm job id. A slot
+is skipped when a socket on the node already uses one of its ports, on any of the node's addresses, or when
+one of the job's own services will listen on one, whether a typed field such as `port` or a raw flag such as
+`--dashboard-port` names it. The script exports the ports as `GYM_OTEL_GRPC_PORT`, `GYM_OTEL_HTTP_PORT` and
+`GYM_OTEL_HEALTH_PORT`, with `OTEL_EXPORTER_OTLP_ENDPOINT` for Gym's servers, and the collector config reads
+them as `${env:...}`.
+
+The collector counts as started only when its health check answers with this job's Slurm job id
+(`response_body`), so another job's collector on the same ports never passes for it. When the collector
+cannot bind its ports, for example because another job started on the same slot at the same moment, the
+script starts it again on another slot, up to five times, and only then starts the model services and the
+driver. Every step that sends telemetry therefore gets the ports of this job's own collector. The
+collector's own metrics are off (`service.telemetry.metrics.level: none`), so it opens no listener on 8888.
 A collector config written by a launcher from before the per-job ports keeps the fixed ports 4317-4319.
 
 With `vllm_traces: true`, each vLLM service whose API server runs on the collector's node is started

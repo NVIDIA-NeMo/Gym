@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import glob
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -522,9 +524,13 @@ def test_collector_receives_otlp_on_the_ports_the_job_picked():
     assert protocols["http"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_HTTP_PORT}"
 
 
-def test_collector_exposes_a_health_check_on_the_job_port():
+def test_collector_exposes_a_health_check_on_the_job_port_that_names_the_job():
     doc = _rendered()
     assert doc["extensions"]["health_check"]["endpoint"] == "0.0.0.0:${env:GYM_OTEL_HEALTH_PORT}"
+    # job.sh takes the collector on these ports for its own only when it answers with the job's id.
+    assert doc["extensions"]["health_check"]["response_body"] == {
+        "healthy": "Gym telemetry collector of Slurm job ${env:SLURM_JOB_ID}"
+    }
     assert doc["service"]["extensions"] == ["health_check"]
 
 
@@ -538,7 +544,7 @@ def test_collector_config_for_a_job_sh_without_job_ports_keeps_the_fixed_ports()
     grpc, http, health = FIXED_COLLECTOR_PORTS
     assert doc["receivers"]["otlp"]["protocols"]["grpc"]["endpoint"] == f"0.0.0.0:{grpc}"
     assert doc["receivers"]["otlp"]["protocols"]["http"]["endpoint"] == f"0.0.0.0:{http}"
-    assert doc["extensions"]["health_check"]["endpoint"] == f"0.0.0.0:{health}"
+    assert doc["extensions"]["health_check"] == {"endpoint": f"0.0.0.0:{health}"}
 
 
 def test_collector_config_never_contains_the_token_value(monkeypatch):
@@ -557,7 +563,9 @@ def test_script_starts_the_collector_before_the_model_service():
 
 
 def _collector_line(script):
-    return next(line for line in script.splitlines() if "--output=logs/otel_collector-$SLURM_JOB_ID.log" in line)
+    return next(
+        line.strip() for line in script.splitlines() if "--output=logs/otel_collector-$SLURM_JOB_ID.log" in line
+    )
 
 
 def test_script_pins_the_collector_to_one_node_of_a_multi_node_job():
@@ -703,26 +711,31 @@ def test_script_copies_a_binary_on_shared_storage_and_never_runs_it_there():
     assert "--container" not in line
 
 
-def _picked_collector_ports(script: str, job_id: int) -> tuple[int, int, int]:
-    """Run job.sh's port selection as it runs on the collector's node, and read the ports it exported.
+def _picked_collector_ports(script: str, job_id: int, tried: str = "") -> tuple[int, int, int]:
+    """Run job.sh's choice of collector ports as it runs on the collector's node, and read the ports it exported.
 
-    The job directory's collector config is the one submit wrote, unless a test wrote another one already.
+    `tried` lists the first ports of slots an earlier start of the job's collector could not bind. The job
+    directory's collector config is the one submit wrote, unless a test wrote another one already.
     """
-    start = script.index("# Telemetry collector ports for this job")
-    end = script.index("\n", script.index('echo "Telemetry collector ports:'))
-    block = script[start:end] + '\necho "$GYM_OTEL_GRPC_PORT $GYM_OTEL_HTTP_PORT $GYM_OTEL_HEALTH_PORT"'
-    if str(collector_config_path(BENCH_DIR)) in block:
-        with tempfile.TemporaryDirectory() as directory:
+    start = script.index("gym_otel_pick_ports() {")
+    end = script.index("\n}\n", start) + len("\n}\n")
+    block = (
+        script[start:end]
+        + f"GYM_OTEL_TRIED={shlex.quote(tried)}\ngym_otel_pick_ports\n"
+        + 'echo "$GYM_OTEL_GRPC_PORT $GYM_OTEL_HTTP_PORT $GYM_OTEL_HEALTH_PORT"'
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        if str(collector_config_path(BENCH_DIR)) in block:
             current = Path(directory) / "collector.yaml"
             current.write_text(render_collector_config(_config(), "scicode", BENCH_DIR))
-            return _picked_collector_ports(block.replace(str(collector_config_path(BENCH_DIR)), str(current)), job_id)
-    picked = subprocess.run(
-        ["bash", "-c", block],
-        env={"PATH": os.environ["PATH"], "SLURM_JOB_ID": str(job_id)},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
+            block = block.replace(str(collector_config_path(BENCH_DIR)), str(current))
+        picked = subprocess.run(
+            ["bash", "-c", block],
+            env={"PATH": os.environ["PATH"], "SLURM_JOB_ID": str(job_id)},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
     grpc, http, health = (int(port) for port in picked.stdout.split()[-3:])
     return grpc, http, health
 
@@ -757,6 +770,41 @@ def test_the_collector_leaves_the_ports_of_the_jobs_own_services_free():
     assert picked == (5439, 5440, 5441)
 
 
+@pytest.mark.parametrize("flag", ["--dashboard-port=4322", "--dashboard-port 4322"])
+def test_the_collector_leaves_a_port_a_raw_flag_sets_free(flag):
+    # Job id 426 starts at the slot 4320-4322, and the Ray head binds its dashboard on 4322 after the collector starts.
+    services = {
+        "policy": {"type": "vllm", "container": "vllm:latest", "model": "/checkpoint", "port": 8000},
+        "head": {"type": "ray", "container": "ray:latest", "extra_args": f"--include-dashboard=true {flag}"},
+    }
+    picked = _picked_collector_ports(_script(_config(services=services)), 426)
+    assert 4322 not in picked
+    assert picked == (4323, 4324, 4325)
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/net/tcp"), reason="reads the node's sockets from /proc")
+def test_the_collector_skips_ports_held_on_another_address_of_the_node():
+    # A listener on another of the node's addresses refuses connections to 127.0.0.1, yet the collector's 0.0.0.0
+    # bind fails on its port.
+    script = _script(_config())
+    free = _picked_collector_ports(script, 2100)
+    holder = socket.socket()
+    try:
+        holder.bind(("127.0.0.2", free[0]))
+        holder.listen()
+        taken = _picked_collector_ports(script, 2100)
+    finally:
+        holder.close()
+    assert free[0] not in taken and taken != free
+
+
+def test_the_collector_skips_the_ports_an_earlier_start_could_not_bind():
+    script = _script(_config())
+    first = _picked_collector_ports(script, 2200)
+    again = _picked_collector_ports(script, 2200, tried=f"{first[0] - 300} {first[0]}")
+    assert not set(again) & set(first)
+
+
 def test_a_collector_config_from_an_older_launcher_keeps_the_fixed_ports(tmp_path):
     # A resubmit by a launcher from before the per-job ports writes a collector config on the fixed ones.
     bench_dir = tmp_path / "gym-job-x" / "scicode"
@@ -772,50 +820,146 @@ def test_the_driver_sends_to_the_port_the_job_picked():
     script = _script(_config(driver=_DRIVER_WITH_INSTALL))
     export = 'export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:$GYM_OTEL_HTTP_PORT"'
     # Exported once the ports are picked and before any step starts, so the driver and its servers inherit it.
-    assert script.index("# Telemetry collector ports for this job") < script.index(export)
+    assert script.index("# Telemetry collector for this job") < script.index(export)
     assert script.index(export) < script.index("logs/otel_collector-") < script.index(_driver_line(script))
     assert "OTEL_EXPORTER_OTLP_ENDPOINT=" not in _driver_line(script)
 
 
-def test_a_dead_collector_fails_its_health_check_even_when_its_port_answers():
-    # Another job's collector answers on the port while this job's collector step has already exited.
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
-    server = subprocess.Popen(
-        [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + 10
-    while subprocess.run(["curl", "-sf", f"http://127.0.0.1:{port}/"], capture_output=True).returncode != 0:
-        assert time.monotonic() < deadline, "the stand-in collector never answered"
-        time.sleep(0.1)
-    try:
-        script = _script(_config())
-        start = script.index("# Wait for otel_collector")
-        end = script.index("fi\n", script.index("did not become healthy", start)) + 3
-        check = "sleep 0 & OTEL_COLLECTOR_PID=$!; wait $OTEL_COLLECTOR_PID\n" + script[start:end]
-        result = subprocess.run(
-            ["bash", "-c", check],
-            env={"PATH": os.environ["PATH"], "GYM_OTEL_HEALTH_PORT": str(port)},
-            text=True,
-            capture_output=True,
-            timeout=30,
-        )
-    finally:
-        server.terminate()
-        server.wait()
-    assert result.returncode == 1
-    assert "otel_collector died during startup" in result.stdout
-
-
-def test_script_health_checks_the_collector_before_the_model_service():
+def test_script_waits_for_the_collector_before_starting_the_model_service():
     script = _script(_config())
     assert "Waiting for otel_collector at http://localhost:${GYM_OTEL_HEALTH_PORT}" in script
-    assert script.index("Waiting for otel_collector") < script.index("Waiting for policy")
-    assert "seq 1 60" in script  # 300s / 5s
+    # The policy's step starts with the ports the collector ended on in its environment.
+    assert script.index('"  otel_collector ready."') < script.index("# service: policy")
+    assert "for _i in $(seq 1 300); do" in script  # 300 s, one probe a second
+
+
+_FAKE_OTELCOL = Path(__file__).parent / "fixtures" / "fake_otelcol.py"
+_NEEDS_SHELL_TOOLS = pytest.mark.skipif(
+    any(shutil.which(tool) is None for tool in ("bash", "curl", "mktemp")), reason="bash, curl and mktemp needed"
+)
+
+
+def _fake_slurm_tools(tmp_path: Path) -> Path:
+    """A bin directory with an `srun` that runs its step right here and a stand-in `otelcol-contrib`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    srun = bin_dir / "srun"
+    srun.write_text(
+        "#!/bin/sh\n"
+        "out=/dev/null\n"
+        "while [ $# -gt 0 ]; do\n"
+        "    case $1 in --output=*) out=${1#--output=} ;; --*) ;; *) break ;; esac\n"
+        "    shift\n"
+        "done\n"
+        'exec "$@" > "$out" 2>&1\n'
+    )
+    collector = bin_dir / "otelcol-contrib"
+    collector.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(_FAKE_OTELCOL))} "$@"\n')
+    for tool in (srun, collector):
+        tool.chmod(0o755)
+    return bin_dir
+
+
+def _start_collector(bin_dir: Path, job_dir: Path, job_id: int, *, otel=None, **env: str) -> subprocess.Popen:
+    """Run job.sh's collector start for one job as its batch shell would; then print the health port and endpoint it
+    ended on, and what that health check answers."""
+    bench_dir = job_dir / "scicode"
+    (bench_dir / "otel").mkdir(parents=True)
+    (bench_dir / "logs").mkdir()
+    config = _config(otel={"binary": str(bin_dir / "otelcol-contrib"), **(otel or {})})
+    (bench_dir / "otel" / "collector.yaml").write_text(render_collector_config(config, "scicode", bench_dir))
+    script = _script(config, bench_dir)
+    start = script.index("# Telemetry collector for this job")
+    end = script.index("\nesac\n", start) + len("\nesac\n")
+    report = (
+        'echo "PICKED $GYM_OTEL_HEALTH_PORT $OTEL_EXPORTER_OTLP_ENDPOINT"\n'
+        'curl -sf "http://localhost:$GYM_OTEL_HEALTH_PORT/"\n'
+    )
+    return subprocess.Popen(
+        ["bash", "-c", script[start:end] + report],
+        cwd=bench_dir,
+        env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "SLURM_JOB_ID": str(job_id), **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+
+
+def _finish(jobs: dict[int, subprocess.Popen]) -> dict[int, str]:
+    """Each job's output once its collector start is over. The collectors the jobs left running are stopped."""
+    try:
+        return {job_id: job.communicate(timeout=60)[0] for job_id, job in jobs.items()}
+    finally:
+        for job_id, job in jobs.items():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(job.pid, signal.SIGKILL)
+            for leftover in glob.glob(f"/tmp/gym-otel-{job_id}.*"):
+                shutil.rmtree(leftover, ignore_errors=True)
+
+
+@_NEEDS_SHELL_TOOLS
+def test_two_jobs_whose_ids_pick_the_same_ports_each_start_a_collector_of_their_own(tmp_path):
+    # Job ids 426 apart pick the same first slot, and both collectors start before either binds. The one that loses
+    # the bind exits, and its job starts its collector again on other ports before any of its steps sends to them.
+    bin_dir = _fake_slurm_tools(tmp_path)
+    barrier = tmp_path / "bind"
+    jobs = {
+        job_id: _start_collector(bin_dir, tmp_path / str(job_id), job_id, FAKE_OTELCOL_BARRIER=str(barrier))
+        for job_id in (852271, 852697)
+    }
+    deadline = time.monotonic() + 30
+    while not all(Path(f"{barrier}.{job_id}").exists() for job_id in jobs):
+        assert time.monotonic() < deadline, "the collectors never started"
+        time.sleep(0.05)
+    barrier.touch()
+    outputs = _finish(jobs)
+
+    health_ports = set()
+    for job_id, output in outputs.items():
+        assert jobs[job_id].returncode == 0, output
+        assert "otel_collector ready." in output
+        health, endpoint = re.search(r"PICKED (\d+) (\S+)", output).groups()
+        assert endpoint == f"http://localhost:{int(health) - 1}"
+        # The health check that let the job go on is its own collector's.
+        assert output.endswith(f"Gym telemetry collector of Slurm job {job_id}")
+        health_ports.add(health)
+    assert len(health_ports) == 2
+    assert sum("otel_collector exited on ports" in output for output in outputs.values()) == 1
+
+
+@_NEEDS_SHELL_TOOLS
+def test_a_collector_that_cannot_bind_its_ports_starts_again_on_other_ports(tmp_path):
+    # A socket bound to the first-choice port without listening: no probe sees it, but the collector's bind fails.
+    first = _picked_collector_ports(_script(_config()), 852300)
+    holder = socket.socket()
+    holder.bind(("0.0.0.0", first[0]))
+    try:
+        job = _start_collector(_fake_slurm_tools(tmp_path), tmp_path / "job", 852300)
+        output = _finish({852300: job})[852300]
+    finally:
+        holder.close()
+    assert job.returncode == 0, output
+    assert f"otel_collector exited on ports {first[0]}-{first[2]}. The end of its log:" in output
+    assert "address already in use" in output.lower()
+    assert "otel_collector ready." in output
+    assert int(re.search(r"PICKED (\d+)", output).group(1)) not in first
+
+
+@_NEEDS_SHELL_TOOLS
+def test_a_health_check_that_names_another_job_never_counts_as_this_jobs_collector(tmp_path):
+    # The step is alive and its health port answers, but not with this job's id: another job's collector holds it.
+    job = _start_collector(
+        _fake_slurm_tools(tmp_path),
+        tmp_path / "job",
+        852400,
+        otel={"health_check_timeout_seconds": 3},
+        FAKE_OTELCOL_BODY="Gym telemetry collector of Slurm job 852826",
+    )
+    output = _finish({852400: job})[852400]
+    assert job.returncode == 1
+    assert "otel_collector did not become healthy after 3 seconds." in output
+    assert "otel_collector ready." not in output
 
 
 def test_script_flushes_the_collector_after_the_driver_and_keeps_the_driver_exit_code():
