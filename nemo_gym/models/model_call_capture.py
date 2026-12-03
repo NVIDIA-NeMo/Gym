@@ -805,40 +805,15 @@ def _consume_terminal_sse_event(buffer: bytearray, dialect: str) -> Optional[str
     return None
 
 
-def _cutoff_delivery_sender(context: CaptureContext, dialect: str, send: Any):
-    success = False
-    streaming = False
-    settled = False
-    buffer = bytearray()
-
-    async def deliver(message: dict[str, Any]) -> None:
-        nonlocal success, streaming, settled
-        await send(message)
-        if message["type"] == "http.response.start":
-            success = 200 <= int(message["status"]) < 300
-            streaming = _headers_content_type(message.get("headers", [])).startswith(b"text/event-stream")
-        elif (
-            message["type"] == "http.response.body"
-            and success
-            and not settled
-            and context.scored_context_delivery_candidate
-        ):
-            if streaming:
-                buffer.extend(message.get("body", b""))
-                terminal = _consume_terminal_sse_event(buffer, dialect)
-                if terminal == "error":
-                    settled = True
-                    return
-                complete = terminal in ("complete", "incomplete")
-            else:
-                complete = not message.get("more_body", False)
-            if complete:
-                settled = True
-                await asyncio.to_thread(
-                    context.lineage_store.acknowledge_cutoff_delivery, context.capture_key, context.model_call_id
-                )
-
-    return deliver
+async def _ack_cutoff(context: CaptureContext | None, status: int | None, terminal: str | None) -> None:
+    """Only a successful final ASGI send can publish the answer to the environment."""
+    if context is None or not context.scored_context_delivery_candidate or terminal is None:
+        return
+    context.scored_context_delivery_candidate = False
+    if status is not None and 200 <= status < 300 and terminal in ("complete", "incomplete"):
+        await asyncio.to_thread(
+            context.lineage_store.acknowledge_cutoff_delivery, context.capture_key, context.model_call_id
+        )
 
 
 def make_capture_store(config: ModelCallCaptureConfig) -> Optional[CaptureStore]:
@@ -1479,27 +1454,31 @@ class _CaptureMiddleware:
             )
             sink_token = set_token_sink(capture_context)
             attach_capture_context(capture_context)
-            if getattr(capture_context.lineage_store, "scored_context_window", None) is not None:
-                send = _cutoff_delivery_sender(capture_context, dialect, send)
 
         # Training-only capture has no evaluation record.
         # Persist capture failure before forwarding a terminal event or finishing a JSON response.
         if store is None:
+            status = None
             streaming = False
             sse_event_buffer = bytearray()
 
             async def _send_training_only(message: dict[str, Any]) -> None:
-                nonlocal streaming
+                nonlocal streaming, status
+                terminal = None
                 if message.get("type") == "http.response.start":
+                    status = message.get("status")
                     streaming = _headers_content_type(message.get("headers") or []).startswith(b"text/event-stream")
                 elif message.get("type") == "http.response.body":
-                    terminal = None
                     if streaming:
                         sse_event_buffer.extend(message.get("body", b"") or b"")
                         terminal = _consume_terminal_sse_event(sse_event_buffer, dialect)
+                    elif not message.get("more_body", False):
+                        terminal = "complete"
                     if terminal is not None or not message.get("more_body", False):
                         await _fail_uncommitted_external_call(capture_context)
                 await send(message)
+                if terminal is not None:
+                    await _ack_cutoff(capture_context, status, terminal)
 
             try:
                 with rollout_context(rollout_id):
@@ -1559,10 +1538,13 @@ class _CaptureMiddleware:
                     deferred_response_messages.append(dict(message))
                     return
             await send(message)  # forward unchanged -> streaming is preserved
+            if message_type == "http.response.body" and not state["streaming"] and not message.get("more_body", False):
+                await _ack_cutoff(capture_context, state["status"], "complete")
 
         async def _flush_deferred_response() -> None:
             for message in deferred_response_messages:
                 await send(message)
+                await _ack_cutoff(capture_context, state["status"], state["stream_terminal"])
 
         # Off the event loop, since it waits on the claims file's lock. A task, so a call cancelled while
         # claiming still claims, and its release can wait for the claim.
@@ -1741,9 +1723,7 @@ def install_model_call_capture(
             )
     external_staging = capture_settings is not None and capture_settings.token_id_capture.external_staging
     if external_staging:
-        from nemo_gym.models.token_capture.scored_cutoff import training_context_window
-
-        cutoff_window = training_context_window(global_config_dict)
+        cutoff_window = capture_settings.training_context_cutoff_window
         if cutoff_window is not None:
             if not isinstance(lineage_store, FileLineageStore):
                 raise ValueError("training_context_cutoff_window requires the process-shared file capture ledger")

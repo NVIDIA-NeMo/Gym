@@ -208,6 +208,7 @@ class TokenCaptureConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     token_id_capture: TokenCaptureSettings = TokenCaptureSettings()
+    training_context_cutoff_window: int | None = Field(default=None, gt=0, strict=True)
     # Shared with evaluation capture, which owns it, so it stays top-level.
     model_call_capture_dir: Path | None = None
 

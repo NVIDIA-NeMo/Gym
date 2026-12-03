@@ -3,22 +3,28 @@
 
 """A worker acknowledgement, not a harness claim, authorizes the prefix score."""
 
+import json
+from contextlib import nullcontext
+from pathlib import Path
+
 import pytest
+import yaml
 
 from nemo_gym.models import VLLMWorkerCaptureHandler
-from nemo_gym.models.model_call_capture import _cutoff_delivery_sender
+from nemo_gym.models.model_call_capture import CaptureStore, _CaptureMiddleware
 from nemo_gym.models.token_capture import (
     CaptureAdmissionError,
-    CaptureContext,
     FileLineageStore,
-    reset_token_sink,
+    current_capture_context,
     resolve_parent,
-    set_token_sink,
 )
-from nemo_gym.models.token_capture.records import ModelRef
-from nemo_gym.models.token_capture.scored_cutoff import delivered_output
+from nemo_gym.models.token_capture.scored_cutoff import verifier_text
+from resources_servers.stem_judge.tests import test_app as stem_test
 from tests.helpers.single_agent_turn import _agent_response, _Client, _environment_server, _request, _Response
 from tests.unit_tests.models.test_external_capture_handlers import _staged_coords
+
+
+stem_config = stem_test.config
 
 
 async def serve(
@@ -33,20 +39,15 @@ async def serve(
     length=3,
     delivery="ok",
     snapshot=None,
+    observed=None,
 ):
     history = [{"role": "user", "content": "Solve"}]
     if previous:
         history += [{"role": "assistant", "content": previous}, {"role": "user", "content": "continue"}]
-    context = CaptureContext(
-        capture_key=key,
-        model_call_id=cid,
-        token_sink=None,
-        lineage_store=store,
-        external_staging=True,
-        model_ref=ModelRef(name=model_server),
-    )
-    reset = set_token_sink(context)
-    try:
+
+    async def app(_scope, receive, send):
+        await receive()
+        context = current_capture_context()
         await resolve_parent(history)
         handler = VLLMWorkerCaptureHandler()
         coords = _staged_coords(
@@ -70,20 +71,49 @@ async def serve(
         handler.prepare_response(reply)
         await handler.finalize_response(reply)
 
-        async def transport(message):
-            if delivery == "disconnect" and message["type"] == "http.response.body":
-                raise ConnectionError("disconnected")
-
-        send = _cutoff_delivery_sender(context, "chat", transport)
+        if delivery in ("json", "http_error"):
+            await send({"type": "http.response.start", "status": 200 if delivery == "json" else 500, "headers": []})
+            await send({"type": "http.response.body", "body": json.dumps(reply).encode()})
+            return
+        if delivery == "disconnect_after_terminal":
+            await send(
+                {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}
+            )
+            await send({"type": "http.response.body", "body": b"data: [DONE]\n\n", "more_body": True})
+            await send({"type": "http.response.body", "body": b""})
+            return
         await send(
             {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/event-stream")]}
         )
         if delivery == "error":
-            await send({"type": "http.response.body", "body": b"event: error\n\ndata: [DONE]\n\n"})
+            await send({"type": "http.response.body", "body": b"event: error\n\n", "more_body": True})
+            await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
         elif delivery != "absent":
             await send({"type": "http.response.body", "body": b"data: [DONE]\n\n"})
-    finally:
-        reset_token_sink(reset)
+
+    async def transport(message):
+        if message["type"] == "http.response.body" and (
+            delivery == "disconnect" or (delivery == "disconnect_after_terminal" and not message.get("body"))
+        ):
+            raise ConnectionError("disconnected")
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    path = f"/ng-rollout/{key}/training-token-capture/v1/chat/completions"
+    capture = _CaptureMiddleware(
+        app,
+        store=observed,
+        model_server_name=model_server,
+        lineage_store=store,
+        external_staging=True,
+        token_capture_enabled=True,
+    )
+    with patch("nemo_gym.models.model_call_capture.uuid4", return_value=SimpleNamespace(hex=cid)):
+        await capture({"type": "http", "path": path, "raw_path": path.encode(), "headers": []}, receive, transport)
 
 
 async def test_armed_siblings_fence_before_any_later_model_dispatch(tmp_path):
@@ -92,18 +122,18 @@ async def test_armed_siblings_fence_before_any_later_model_dispatch(tmp_path):
     key = "rollout-a2"
     env.arm_context_cutoff(key, "policy")
     await serve(worker, key, "first", "Part 1", reason="stop", length=3)
-    assert env.sealed_context_cutoff(key) is None
+    assert env.read_context_cutoff(key)[1] is None
     await serve(worker, key, "second", "Part 2", previous="Part 1", length=8)
-    sealed = env.sealed_context_cutoff(key)
+    sealed = env.read_context_cutoff(key)[1]
     assert (await env.manifest(key))["attempted_call_ids"] == ["first", "second"]
-    assert [item.content[0].text for item in sealed.response.output] == ["Part 1", "Part 2"]
-    assert sealed.response.id == "resp-second"
-    assert sealed.response.incomplete_details.reason == "max_output_tokens"
+    assert [item.content[0].text for item in sealed.output] == ["Part 1", "Part 2"]
+    assert sealed.id == "resp-second"
+    assert sealed.incomplete_details.reason == "max_output_tokens"
     with pytest.raises(CaptureAdmissionError, match="closed"):
         await serve(worker, key, "late", "Conflicting answer", previous="Part 2", length=10)
-    assert env.sealed_context_cutoff(key) == sealed
+    assert env.read_context_cutoff(key)[1] == sealed
     await worker.retire([key])
-    assert not env.cutoff_signal_path(key).exists()
+    assert not env._ledger_path(key).exists()
 
 
 @pytest.mark.parametrize("variant", ["short", "stop", "pending", "failed", "unarmed", "other_model", "second_root"])
@@ -127,11 +157,11 @@ async def test_no_cutoff_for_unproven_or_unaccounted_attempts(tmp_path, variant)
         length=2 if variant == "short" else 3,
         model_server="other" if variant == "other_model" else "policy",
     )
-    assert store.sealed_context_cutoff(key) is None
+    assert store.read_context_cutoff(key)[1] is None
 
 
 def test_verifier_text_excludes_tools_reasoning_and_private_scaffolding():
-    assert delivered_output(
+    assert verifier_text(
         {
             "model": "unit",
             "output": [
@@ -140,7 +170,7 @@ def test_verifier_text_excludes_tools_reasoning_and_private_scaffolding():
                 {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
             ],
         }
-    ).messages == [["answer"]]
+    ) == {"model": "unit", "messages": [["answer"]]}
 
 
 @pytest.mark.parametrize(
@@ -213,8 +243,8 @@ async def test_sealed_prefix_survives_a_hung_or_failed_agent_and_wins_before_nex
             stopped.set()
 
     monkeypatch.setattr(SingleAgentTurnEnvironmentServer, "_invoke_agent", stuck)
-    response, seal = await asyncio.wait_for(server._invoke_until_context_cutoff(_request(), None, store), 7)
-    assert stopped.is_set() and response.id == seal.response.id == "resp-c"
+    response = await asyncio.wait_for(server._invoke_until_context_cutoff(_request(), None, store), 7)
+    assert stopped.is_set() and response.id == "resp-c"
     assert store._ledger_path(_request().episode_id.capture_key).stat().st_mode & 0o077 == 0
 
 
@@ -236,82 +266,49 @@ def test_only_configured_math_training_resources_can_arm_their_episode(tmp_path,
     assert (actual._cutoff_store is not None) == (resource_kind != "other")
 
 
-async def test_pinned_stem_resource_grades_true_full_cap_as_truncated_even_with_correct_box(tmp_path):
-    from pathlib import Path
-    from unittest.mock import AsyncMock, MagicMock
-
-    import yaml
-
-    from nemo_gym.client import ServerClient
-    from resources_servers.stem_judge import app as stem
-
-    root = Path(stem.__file__).parent
-    base = yaml.safe_load((root / "configs/stem_judge.yaml").read_text())["stem_judge"]["resources_servers"][
-        "stem_judge"
-    ]
-    preset = yaml.safe_load((root / "configs/question_bank.yaml").read_text())["stem_judge"]["resources_servers"][
-        "stem_judge"
-    ]
-    config = {**base, **preset, "host": "localhost", "port": 12345}
-    for field in ("answer_prompt_template_fpath", "rubric_prompt_template_fpath"):
-        config[field] = str(root / config[field])
-    client = MagicMock(spec=ServerClient)
-    client.post = AsyncMock()
-    resource = stem.StemJudgeResourcesServer(config=stem.StemJudgeConfig.model_validate(config), server_client=client)
+async def test_stem_grades_the_committed_full_cap_and_the_training_receipt_rebuilds(tmp_path, stem_config):
     from nemo_gym.models.token_capture.staging import RolloutManifest, RolloutReceipt, verify_and_linearize
+    from resources_servers.stem_judge import app as stem
     from tests.unit_tests.models.test_token_capture_staging_rebuild import _snapshot
 
     store = FileLineageStore(tmp_path, scored_context_window=3)
-    request = _request()
-    request.task.task_input.task_data["expected_answer"] = "2"
-    key = request.episode_id.capture_key
-    staged = _snapshot("cut", token_ids=[4, 5, 6], masks=[0.0, 1.0, 1.0], logprobs=[0.0, -0.2, -0.1], rollout_id=key)
-
-    class Client(_Client):
-        async def post(self, server_name, url_path, **kwargs):
-            if url_path.endswith("/v1/responses"):
-                await serve(store, key, "cut", r"\boxed{2}", snapshot=staged)
-                # The native fixture returns a different ordinary agent result after the seal.
-            if url_path == "/verify":
-                verdict = await resource.verify(stem.StemJudgeVerifyRequest.model_validate(kwargs["json"]))
-                self.responses[0] = _Response(verdict.model_dump(mode="json"))
-            return await super().post(server_name, url_path, **kwargs)
-
-    env, _ = _environment_server(token_capture=True, client_type=Client)
-    env._cutoff_store, env._cutoff_model_server = store, "policy"
-    episode = await env.run_request(request)
-    assert episode.failure is None, episode.failure
-    verdict = episode.result
-    assert verdict.grading_status == "truncated"
-    assert verdict.reward == 0 and verdict.evaluation_completed and verdict.mask_sample is False
-    assert verdict.response.id == verdict.terminal_response_id == "resp-cut"
-
-    live = RolloutManifest.model_validate(await store.manifest(key))
-    physical = RolloutReceipt(
-        capture_key=key,
+    store.arm_context_cutoff("r", "policy")
+    staged = _snapshot("cut", token_ids=[4, 5, 6], masks=[0.0, 1.0, 1.0], logprobs=[0.0, -0.2, -0.1], rollout_id="r")
+    await serve(store, "r", "cut", r"\boxed{2}", snapshot=staged)
+    _, response = store.read_context_cutoff("r")
+    preset = yaml.safe_load((Path(stem.__file__).parent / "configs/question_bank.yaml").read_text())
+    judge = stem_test._server(stem_config.model_copy(update=preset["stem_judge"]["resources_servers"]["stem_judge"]))
+    grade = await judge.verify(stem_test._request(response))
+    assert (
+        grade.grading_status == "truncated"
+        and grade.reward == 0
+        and grade.evaluation_completed
+        and not grade.mask_sample
+    )
+    judge.server_client.post.assert_not_awaited()
+    live = RolloutManifest.model_validate(await store.manifest("r"))
+    receipt = RolloutReceipt(
+        capture_key="r",
         terminal_model_call_id="cut",
         terminal_selection="declared",
         manifest=live.records,
         attempted_call_ids=live.attempted_call_ids,
     )
-    assert "context_cutoff" not in verdict.model_dump(mode="json")
-    selected = verify_and_linearize(physical, [staged])
-    assert list(selected.token_ids) == [4, 5, 6]
-    assert list(selected.token_mask) == [0.0, 1.0, 1.0]
-    client.post.assert_not_awaited()
+    selected = verify_and_linearize(receipt, [staged])
+    assert list(selected.token_ids) == [4, 5, 6] and list(selected.token_mask) == [0.0, 1.0, 1.0]
 
 
-@pytest.mark.parametrize("delivery", ["absent", "error", "disconnect"])
-async def test_failed_or_unconfirmed_terminal_http_send_never_becomes_a_score(tmp_path, delivery):
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize(
+    "delivery", ["ok", "json", "http_error", "absent", "error", "disconnect", "disconnect_after_terminal"]
+)
+async def test_cutoff_uses_the_actual_terminal_http_send(tmp_path, delivery, observed):
     store = FileLineageStore(tmp_path, scored_context_window=3)
     store.arm_context_cutoff("r", "policy")
-    if delivery == "disconnect":
-        with pytest.raises(ConnectionError):
-            await serve(store, "r", "cut", "answer", delivery=delivery)
-    else:
-        await serve(store, "r", "cut", "answer", delivery=delivery)
-    assert store.sealed_context_cutoff("r") is None
-    assert not store.cutoff_signal_path("r").exists()
+    preview = CaptureStore(tmp_path / "eval") if observed else None
+    with pytest.raises(ConnectionError) if delivery.startswith("disconnect") else nullcontext():
+        await serve(store, "r", "cut", "answer", delivery=delivery, observed=preview)
+    assert (store.read_context_cutoff("r")[1] is not None) == (delivery in ("ok", "json", "disconnect_after_terminal"))
     with pytest.raises(CaptureAdmissionError):
         await serve(store, "r", "later", "changing the answer")
 
