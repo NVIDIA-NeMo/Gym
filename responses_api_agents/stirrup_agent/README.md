@@ -73,17 +73,11 @@ it writes anything (during the seed, before the activation or while the runner s
 ### Model server sidecar
 
 With `model_sidecar` set, the policy model's Gym server runs in a sidecar container of the task sandbox and the runner
-calls the model there. The mapping requires `image`, a trusted image with Gym and the vLLM model server already
-installed. The sandbox provider must support sidecars and let the task reach the declared model port (19001 by
-default). A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already, as the GDPVal
-resources server does with `sandbox_config.sidecars` (see `resources_servers/gdpval/README.md`).
-
-Gym stages the resolved `policy_model.responses_api_models.vllm_model` settings in the sidecar. The required
-`upstream_base_url` is the task's own network-authorized route to the model, and the host's API key and default
-headers never reach the sidecar. `max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and
-`session_close_timeout_seconds`, and a run that captures training tokens is refused because the sidecar cannot export
-them. The sidecar stops before the sandbox is released. A stop that fails is reported as a
-`model_sidecar_shutdown_failed` observation gap, and the sandbox owner's teardown removes the sidecar.
+calls the model there. A sandbox the agent starts declares the sidecar itself. A lent sandbox must declare it already,
+as the GDPVal resources server does with `sandbox_config.sidecars` (see `resources_servers/gdpval/README.md`).
+`max_lifetime_s` must cover `sandbox_runner_timeout_seconds` and `session_close_timeout_seconds`.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and what a stop that fails reports.
 
 ### Web tools
 
