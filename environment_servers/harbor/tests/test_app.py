@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -24,10 +25,12 @@ from yarl import URL
 
 import environment_servers.harbor.overlay as overlay
 import nemo_gym.sandbox.providers.base as sandbox_base
+import nemo_gym.server_runtime.base_environment_server as base_environment_server
 from environment_servers.harbor.app import (
     HarborEnvironmentServer,
     HarborEnvironmentServerConfig,
     HarborEpisodeRequest,
+    _split_request_sampling,
 )
 from environment_servers.harbor.sandboxes import SEED_CREATE_GRACE_S, _is_image_pull_failure
 from environment_servers.harbor.tests.conftest import (
@@ -38,6 +41,7 @@ from environment_servers.harbor.tests.conftest import (
     OVERLAY_DOCKERFILE,
     SEPARATE_IN_TASK_IMAGE_TOML,
     SEPARATE_TOML,
+    SKILL_MD,
     SOLVE_SH,
     TASK_TOML,
     VERIFIER_TESTS_DOCKERFILE,
@@ -69,19 +73,21 @@ from environment_servers.harbor.verifier import (
     summing_components,
     verifier_command,
 )
-from nemo_gym import failure_kinds
-from nemo_gym.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, OutcomeAction
-from nemo_gym.base_environment_server import BaseEnvironmentServerConfig
-from nemo_gym.config_types import AggregateMetricsRequest
-from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxHandle, SandboxSpec
-from nemo_gym.sandbox.utils import CPU_CAP_ENV_VARS, cpu_cap_env
-from nemo_gym.server_utils import ServerClient
-from nemo_gym.tasks.harbor import load_task
-from nemo_gym.tasks.harbor.digest import DIGEST_KEY
-from nemo_gym.tasks.harbor.dockerfile import RECORD_VERSION
-from nemo_gym.tasks.harbor.errors import HarborTaskError
-from nemo_gym.tasks.harbor.models import HarborEnvironment
-from nemo_gym.tasks.harbor.records import BUILT_IMAGES_FILE, IMAGE_CONFIGS_FILE
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcomePolicyConfig, OutcomeAction
+from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.core import ModelCallSampling, NgFailureEvent, RequestFailureLog, encode_model_sampling, failure_kinds
+from nemo_gym.data.tasks.harbor import (
+    BUILT_IMAGES_FILE,
+    DIGEST_KEY,
+    IMAGE_CONFIGS_FILE,
+    RECORD_VERSION,
+    HarborEnvironment,
+    HarborTaskError,
+    load_task,
+)
+from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
+from nemo_gym.server_runtime import BaseEnvironmentServerConfig
 
 
 def harness_trajectory(step_count: int) -> dict:
@@ -122,6 +128,22 @@ def uploaded_file(sandbox, name: str) -> list[bytes]:
 
 
 class TestRewardFile:
+    def test_non_numeric_keys_beside_a_numeric_reward_are_metrics_not_errors(self, tmp_path):
+        # Harbor keeps reward.json as written and the benchmark reads `reward`; a judge that writes a nested
+        # `details` block or a `reason` string beside the score keeps its score here too.
+        (tmp_path / "reward.json").write_text(
+            json.dumps({"reward": 1.0, "details": {"match": True, "samples": [1, 2]}, "reason": "ok", "ssim": 0.5})
+        )
+        rewards, problem = parse_reward_file(tmp_path)
+        assert problem is None and rewards == {"reward": 1.0, "ssim": 0.5}
+        assert select_reward(rewards) == 1.0
+        # Without a numeric `reward` every key is a component, so a non-numeric key is still a malformed file.
+        (tmp_path / "reward.json").write_text(json.dumps({"accuracy": 1.0, "details": {"a": 1}}))
+        rewards, problem = parse_reward_file(tmp_path)
+        assert rewards is None and "'details' is not a finite number" in problem
+        (tmp_path / "reward.json").write_text(json.dumps({"reward": True, "details": {"a": 1}}))
+        assert parse_reward_file(tmp_path)[0] is None
+
     def test_text_and_json(self, tmp_path):
         (tmp_path / "reward.txt").write_text("0.5\n")
         assert parse_reward_file(tmp_path) == ({"reward": 0.5}, None)
@@ -205,6 +227,98 @@ class TestRewardFile:
 
 
 class TestEpisode:
+    async def test_the_trained_agents_activation_carries_the_episodes_sampling_values(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+        sampling = ModelCallSampling(temperature=0.6, top_p=0.95, max_output_tokens=64)
+
+        response = await server.run_request(episode(task).model_copy(update={"model_sampling": sampling}))
+
+        assert response.failure is None, response.failure
+        assert server.server_client.paths() == [
+            "/v1/agent_sessions",
+            f"/ng-rollout/r1/ng-sampling/{encode_model_sampling(sampling)}/v1/responses",
+            "/v1/agent_sessions/close",
+        ]
+
+    @staticmethod
+    def _episode_with_request_sampling(task, **sampling):
+        request = episode(task)
+        params = request.task.task_input.responses_create_params
+        request.task.task_input.responses_create_params = type(params).model_validate(
+            {**params.model_dump(mode="json", exclude_unset=True), **sampling}
+        )
+        return request
+
+    @staticmethod
+    def _turn_bodies(server) -> list[dict]:
+        return [
+            call[2]["json"].model_dump(mode="json", exclude_unset=True)
+            for call in server.server_client.calls
+            if call[1].endswith("/v1/responses")
+        ]
+
+    async def test_request_sampling_moves_to_the_model_calls_when_the_server_is_told_to(self, tmp_path, monkeypatch):
+        """A framework that writes its values into the row: the harness gets a request without them, and its model
+        calls carry them as an episode's own values would. The result keeps the row's request."""
+        server, task, _, _ = make_server(tmp_path, monkeypatch, request_sampling_to_model_calls=True)
+        request = self._episode_with_request_sampling(task, temperature=1, top_p=0.95, max_output_tokens=8192)
+
+        response = await server.run_request(request)
+
+        assert response.failure is None, response.failure
+        sampling = ModelCallSampling(temperature=1.0, top_p=0.95, max_output_tokens=8192)
+        assert server.server_client.paths() == [
+            "/v1/agent_sessions",
+            f"/ng-rollout/r1/ng-sampling/{encode_model_sampling(sampling)}/v1/responses",
+            "/v1/agent_sessions/close",
+        ]
+        assert self._turn_bodies(server) == [{"input": [{"role": "user", "content": "Create hello.txt"}]}]
+        recorded = response.result.responses_create_params
+        assert (recorded.temperature, recorded.top_p, recorded.max_output_tokens) == (1.0, 0.95, 8192)
+
+    async def test_request_sampling_stays_in_the_request_by_default(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        response = await server.run_request(self._episode_with_request_sampling(task, temperature=0.5))
+
+        assert response.failure is None, response.failure
+        assert server.server_client.paths()[1] == "/ng-rollout/r1/v1/responses"
+        assert self._turn_bodies(server)[0]["temperature"] == 0.5
+
+    async def test_an_episodes_own_sampling_values_take_precedence_over_the_requests(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, request_sampling_to_model_calls=True)
+        sampling = ModelCallSampling(temperature=0.6)
+        request = self._episode_with_request_sampling(task, temperature=0.5).model_copy(
+            update={"model_sampling": sampling}
+        )
+
+        response = await server.run_request(request)
+
+        assert response.failure is None, response.failure
+        assert (
+            server.server_client.paths()[1]
+            == f"/ng-rollout/r1/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
+        )
+        # The request is sent as the row wrote it.
+        assert self._turn_bodies(server)[0]["temperature"] == 0.5
+
+    async def test_a_request_without_sampling_is_sent_as_it_is(self, tmp_path, monkeypatch):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, request_sampling_to_model_calls=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert server.server_client.paths()[1] == "/ng-rollout/r1/v1/responses"
+
+    def test_split_request_sampling_handles_a_mapping_and_refuses_values_a_call_cannot_carry(self):
+        row = {"input": "hi", "temperature": 1, "max_output_tokens": 16}
+        stripped, sampling = _split_request_sampling(row)
+        assert stripped == {"input": "hi"} and row["temperature"] == 1
+        assert sampling == ModelCallSampling(temperature=1.0, max_output_tokens=16)
+        assert _split_request_sampling({"input": "hi"}) == ({"input": "hi"}, None)
+        with pytest.raises(ValueError):
+            _split_request_sampling({"input": "hi", "top_p": 0})
+
     async def test_episode_seeds_runs_the_agent_verifies_and_stops_the_sandbox(self, tmp_path, monkeypatch):
         server, task, sandbox, created = make_server(tmp_path, monkeypatch)
         client = server.server_client
@@ -272,6 +386,25 @@ class TestEpisode:
         assert payload["episode_id"] == {"rollout_id": "r1", "attempt": 0}
         assert "sb-1" not in response.text and "sandbox" not in payload["result"]
         assert sandbox.stopped
+
+    @pytest.mark.parametrize("context", [None, {}, {"agent": {"values": {"tag": "figure"}}}])
+    @pytest.mark.parametrize("nested", [False, True], ids=["flat", "task_data"])
+    def test_run_rejects_unsupported_agent_context_before_setup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context: object, nested: bool
+    ) -> None:
+        server, task, sandbox, created = make_server(tmp_path, monkeypatch)
+        body = episode(task).model_dump(mode="json")
+        task_input = body["task"]["task_input"]
+        target = task_input["task_data"] if nested else task_input
+        target["agent_context"] = context
+
+        with TestClient(server.setup_webserver()) as client:
+            response = client.post("/run", json=body)
+
+        assert response.status_code == 422, response.text
+        assert "agent_context" in response.text
+        assert created == [] and sandbox.execs == []
+        assert server.server_client.calls == []
 
     async def test_a_flat_single_turn_row_runs_as_the_canonical_one(self, tmp_path, monkeypatch):
         """Review (CI bot, round 34): a single-turn `/run` request with the task fields beside
@@ -396,6 +529,42 @@ class TestEpisode:
         assert "pull failed" in response.failure.failure_reason
         assert server.server_client.calls == []
 
+    @pytest.mark.parametrize("status", [401, 403, 500, None])
+    async def test_sandbox_credentials_refused_at_seed_are_named(self, tmp_path, monkeypatch, status):
+        """Provider credentials are classified on the cause, without reclassifying the environment outcome."""
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        class SandboxApiException(Exception):  # the provider SDK's error, with its integer status_code
+            status_code = status
+            request_payload = {"secret": "must not be serialized"}
+
+        async def refused(task, workdir, *, episode_key):
+            raise SandboxApiException("Create sandbox failed: Authentication credentials are invalid.")
+
+        monkeypatch.setattr(server, "_create_sandbox", refused)
+        response = await run_episode(server, task)
+        failure = response.failure
+        assert failure.stage == "seed" and not failure.terminal
+        assert "Could not set up sandbox for 'hello'" in failure.failure_reason
+        assert response.failure_report is not None
+        events = list(response.failure_report.events.values())
+        outer = response.failure_report.events[response.failure_report.failure_id]
+        assert outer.boundary == "environment"
+        assert outer.failure_kind == "environment_episode_failed" and failure.failure_kind is None
+        assert outer.foreign_error.http_status == 503
+        setup = response.failure_report.events[outer.cause_id]
+        assert len(events) == 2
+        assert setup.operation == "sandbox.setup"
+        assert setup.boundary == ("sandbox" if status in (401, 403) else "environment")
+        assert setup.foreign_error.exception_type.endswith("SandboxApiException")
+        assert setup.foreign_error.message == "Create sandbox failed: Authentication credentials are invalid."
+        assert setup.foreign_error.http_status == status
+        assert "must not be serialized" not in response.failure_report.model_dump_json()
+        assert setup.cause_id is None
+        assert setup.failure_kind == (
+            "provider_credentials_rejected" if status in (401, 403) else "environment_episode_failed"
+        )
+
     async def test_shutdown_refuses_new_episodes(self, tmp_path, monkeypatch):
         server, task, _, created = make_server(tmp_path, monkeypatch)
         await server.shutdown()
@@ -445,6 +614,26 @@ class TestEpisode:
         assert spec.metadata["harbor_task"] == "hello"
         assert spec.metadata["nemo_gym_environment_server"] == "harbor_environment_server"
         assert spec.user is None  # no USER in the Dockerfile and no [agent].user: the image's own default
+
+    def test_tb4_overlay_leaves_the_shared_s3_bucket_out_of_agent_and_verifier(self, tmp_path, monkeypatch):
+        """The Terminal-Bench 4 deployment overlay opts every sandbox out of the cell's shared /mnt/s3-data bucket."""
+        root = Path(__file__).resolve().parents[3]
+        merged = OmegaConf.to_container(
+            OmegaConf.merge(
+                OmegaConf.load(root / "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"),
+                OmegaConf.load(root / "environments/harbor/terminal_bench_4/harbor_sandbox.yaml"),
+            ),
+            resolve=False,
+        )
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.get_global_config_dict", lambda: merged)
+        verifier_environment = HarborEnvironment(docker_image="org/verifier:1")
+        for spec in (
+            server._sandbox_spec(task, "/app"),
+            server._sandbox_spec(task, None, environment=verifier_environment, role="verifier"),
+        ):
+            assert spec.metadata["nemo.nvidia.com/s3-hostpath"] == "false"
+            assert spec.metadata["sandbox-api"] == "opensandbox-sdk"
 
     def test_sandbox_spec_user_is_the_dockerfile_user_for_the_task_image_only(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch, dockerfile="FROM ubuntu:24.04\nUSER agent\n")
@@ -909,8 +1098,7 @@ class TestSeedWorkdirAndResources:
         assert spec.env["CIRCLE_NODE_TOTAL"] == "3" and "X" not in spec.env
 
     async def test_build_mode_task_seeds_from_its_recorded_image(self, tmp_path, monkeypatch):
-        from nemo_gym.tasks.harbor.digest import context_digest
-        from nemo_gym.tasks.harbor.records import BUILT_IMAGES_FILE
+        from nemo_gym.data.tasks.harbor import BUILT_IMAGES_FILE, context_digest
 
         server, task, _, _ = make_server(tmp_path, monkeypatch)
         # A Dockerfile that needs a build resolves to the image prepare recorded beside the task folders.
@@ -1240,7 +1428,7 @@ class TestAgentStage:
     @pytest.mark.parametrize(
         ("path", "status", "stage", "terminal"),
         [
-            # An agent refuses a seed it cannot serve (AgentSeedRejectedError) with a final 422.
+            # An agent refuses a seed it cannot serve (AgentSeedRejectedError) with a terminal 422.
             ("/v1/agent_sessions", 422, "agent", True),
             ("/ng-rollout/r1/v1/responses", 422, "agent", True),
             ("/v1/agent_sessions/close", 503, "cleanup", False),
@@ -1314,11 +1502,23 @@ class TestAgentStage:
         return response
 
     @pytest.mark.parametrize(
-        ("outcome", "terminal"),
-        [('{"failure_kind":"unknown"}', False), ('{"failure_kind":"model_transport_error"}', False), ("{", True)],
-        ids=["unknown-retried", "transport-retried", "malformed-failed"],
+        ("outcome", "terminal", "kind"),
+        [
+            ('{"failure_kind":"unknown"}', False, None),
+            ('{"failure_kind":"model_transport_error"}', False, None),
+            ('{"failure_kind":"model_request_rejected"}', True, "model_request_rejected"),
+            ('{"failure_kind":"model_request_error","status_code":503}', False, None),
+            ("{", True, None),
+        ],
+        ids=[
+            "unknown-retried",
+            "transport-retried",
+            "rejected-request-failed",
+            "server-error-retried",
+            "malformed-failed",
+        ],
     )
-    async def test_failed_agent_response_is_not_scored(self, tmp_path, monkeypatch, outcome, terminal):
+    async def test_failed_agent_response_is_not_scored(self, tmp_path, monkeypatch, outcome, terminal, kind):
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
         server.server_client.turn_response = self.failed_turn(outcome)
         server.server_client.observations = {"source": "harness", "records": [], "gaps": []}
@@ -1327,6 +1527,10 @@ class TestAgentStage:
 
         assert response.result is None
         assert response.failure.stage == "agent" and response.failure.terminal is terminal
+        # Only a rejected request is named; any other cause stays the environment-side failure it always was.
+        assert response.failure.failure_kind == kind
+        selected = response.failure_report.events[response.failure_report.failure_id]
+        assert (selected.failure_kind, selected.http_status) == (kind or "environment_episode_failed", None)
         assert response.failure.failure_reason == "stream disconnected before completion"
         assert response.failure.partial_response.status == "failed"
         assert response.failure.agent_observations is not None
@@ -1419,10 +1623,32 @@ class TestAgentStage:
         assert dumped["ng_agent_observations"]["source"] == "harness"
 
     async def test_episode_deadline_stops_the_sandbox(self, tmp_path, monkeypatch):
-        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, default_episode_timeout_seconds=0.1)
-        server.server_client.slow_path = "/ng-rollout/r1/v1/responses"
+        # The episode's own deadline expires while the harness turn is running. A short deadline also covered the
+        # task snapshot and the seed, and on a slow runner fired before the turn was reached, so the turn expires
+        # the real deadline itself instead.
+        bound = 3600.0
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, default_episode_timeout_seconds=bound)
+        deadlines = []
 
-        response = await run_episode(server, task)
+        def recording_timeout(delay):
+            timeout = asyncio.timeout(delay)
+            if delay == bound:
+                deadlines.append(timeout)
+            return timeout
+
+        monkeypatch.setattr(
+            base_environment_server, "asyncio", SimpleNamespace(**{**vars(asyncio), "timeout": recording_timeout})
+        )
+
+        def expire_the_episode_deadline():
+            (deadline,) = deadlines
+            deadline.reschedule(asyncio.get_running_loop().time())
+
+        server.server_client.turn_hooks = [expire_the_episode_deadline]
+        server.server_client.slow_path = "/ng-rollout/r1/v1/responses"
+        server.server_client.slow_seconds = bound
+
+        response = await asyncio.wait_for(run_episode(server, task), 10)
 
         assert response.failure is not None and "timed out" in response.failure.failure_reason
         assert not response.failure.terminal
@@ -1638,6 +1864,77 @@ class TestVerify:
         assert result.failure_kind == "harbor:missing_reward"
         assert "pytest exploded" in result.failure_reason
         assert result.verifier_return_code == 1
+
+    async def separately_verified(self, tmp_path, monkeypatch, verifier):
+        """An episode whose turn verifies in a fresh sandbox (``verifier``), the agent's being an ``AgentSandbox``."""
+        toml = TASK_TOML.replace("[verifier]\n", '[verifier]\nenvironment_mode = "separate"\n')
+        toml += '\n[verifier.environment]\ndocker_image = "org/verifier:1"\n'
+        server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox(), toml=toml)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+        )
+
+        async def create_verifier(task, *, episode_key=None):
+            server._sandboxes[f"{episode_key}/verifier"] = verifier
+            return verifier
+
+        monkeypatch.setattr(server, "_create_verifier_sandbox", create_verifier)
+        return await run_episode(server, task)
+
+    async def test_exit_75_without_a_reward_is_masked_only_on_the_separate_path(self, tmp_path, monkeypatch):
+        # EX_TEMPFAIL from a separately run test.sh and no valid reward: the verifier could not grade (judge
+        # service or asset download unavailable), so the rollout is masked with the stdout tail as the reason.
+        unavailable = {"test-stdout.txt": "verifier unavailable: judge route HTTP 403 (not available for this key)"}
+        exit_75 = SandboxExecResult(stdout="", stderr="", return_code=75)
+        response = await self.separately_verified(
+            tmp_path, monkeypatch, FakeSandbox(verifier_files=unavailable, test_result=exit_75)
+        )
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is True and result.verifier_mode == "separate"
+        assert result.failure_kind == "harbor:verifier_unavailable"
+        assert result.verifier_return_code == 75
+        assert "exited 75" in result.failure_reason and "judge route HTTP 403" in result.failure_reason
+        # A malformed reward file beside the code is the verifier's own: still masked, not an invalid reward.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(verifier_files={**unavailable, "reward.txt": "maybe"}, test_result=exit_75),
+        )
+        assert response.result.mask_sample is True
+        assert response.result.failure_kind == "harbor:verifier_unavailable"
+        # A valid written reward wins over the exit code.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(verifier_files={"reward.json": json.dumps({"reward": 1})}, test_result=exit_75),
+        )
+        assert response.result.reward == 1.0 and response.result.failure_kind is None
+        # Any other nonzero exit without a reward is a measured 0 on either path: the agent can cause those.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(
+                verifier_files={"test-stdout.txt": "curl: (22) 429 Too Many Requests"},
+                test_result=SandboxExecResult(stdout="", stderr="", return_code=22),
+            ),
+        )
+        assert response.result.mask_sample is False and response.result.failure_kind == "harbor:missing_reward"
+        # A malformed reward with an ordinary exit is the ordinary invalid reward.
+        response = await self.separately_verified(
+            tmp_path,
+            monkeypatch,
+            FakeSandbox(verifier_files={"reward.txt": "maybe"}, test_result=SandboxExecResult("", "", 1)),
+        )
+        assert response.result.mask_sample is False and response.result.failure_kind == "harbor:invalid_reward"
+        # In the agent's sandbox (shared mode) the code is not trusted: a measured 0, as on any other exit, with
+        # the ignored code in the reason.
+        _, _, _, response = await self.verified(
+            tmp_path, monkeypatch, FakeSandbox(verifier_files=unavailable, test_result=exit_75)
+        )
+        result = response.result
+        assert result.mask_sample is False and result.reward == 0.0 and result.verifier_mode == "shared"
+        assert result.failure_kind == "harbor:missing_reward" and result.verifier_return_code == 75
+        assert "exited 75 in the agent's sandbox" in result.failure_reason
 
     async def test_invalid_reward_scores_zero(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(verifier_files={"reward.txt": "maybe"})
@@ -2364,8 +2661,8 @@ class StubProvider:
 
 
 class TestComposeAndRouting:
-    def compose_server(self, tmp_path, monkeypatch):
-        server, task, _, _ = make_server(tmp_path, monkeypatch)
+    def compose_server(self, tmp_path, monkeypatch, *, skills=False):
+        server, task, _, _ = make_server(tmp_path, monkeypatch, skills=skills)
         (task.path / "task.toml").write_text(COMPOSE_TOML)
         (task.path / "environment" / "docker-compose.yaml").write_text(COMPOSE_YAML)
         (task.path.parent / "compose-images.json").write_text(json.dumps(IMAGE_CONFIGS))
@@ -2381,7 +2678,8 @@ class TestComposeAndRouting:
         verifier = FakeSandbox()
 
         async def start_compose(task, episode_key):
-            documents.append(server._compose_document(task))
+            compose.document = server._compose_document(task)
+            documents.append(compose.document)
             return compose
 
         async def create_verifier(task, *, episode_key=None):
@@ -2468,10 +2766,8 @@ class TestComposeAndRouting:
         recorded images stand in, so the ``build:`` and ``pull_policy: build`` keys that only describe those builds are
         dropped before the Compose adapter, which starts images only, and the sidecar's entrypoint, command and
         ports come from its recorded configuration like any pulled image's."""
-        from nemo_gym.sandbox.adapters.docker_compose import AsyncSandboxCompose
-        from nemo_gym.tasks.harbor.digest import context_digest
-        from nemo_gym.tasks.harbor.records import BUILT_IMAGES_FILE
-        from nemo_gym.tasks.harbor.task import built_service_images
+        from nemo_gym.data.tasks.harbor import BUILT_IMAGES_FILE, built_service_images, context_digest
+        from nemo_gym.sandbox import AsyncSandboxCompose
 
         server, task, _, _ = make_server(tmp_path, monkeypatch)
         (task.path / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nCOPY . /app\n")
@@ -2538,9 +2834,8 @@ class TestComposeAndRouting:
         """``load_task`` (once per task, in a thread) hashes ``environment/`` once and carries Harbor's context id
         and the build record on the task; ``_compose_document``, which runs per episode, hashes nothing, whatever
         the folder's size, and still substitutes the recorded images and defines ``COMPOSE_PROJECT_NAME``."""
-        import nemo_gym.tasks.harbor.digest as digest_module
-        from nemo_gym.tasks.harbor.digest import context_digest
-        from nemo_gym.tasks.harbor.records import BUILT_IMAGES_FILE
+        import nemo_gym.data.tasks.harbor.digest as digest_module
+        from nemo_gym.data.tasks.harbor import BUILT_IMAGES_FILE, context_digest
 
         server, task, _, _ = make_server(tmp_path, monkeypatch)
         (task.path / "environment" / "Dockerfile").write_text("FROM ubuntu:24.04\nCOPY . /app\n")
@@ -2605,8 +2900,8 @@ class TestComposeAndRouting:
         """Harbor's own template already builds ``main`` from ``environment/Dockerfile`` with ``context: ${CONTEXT_DIR}``,
         so a task file that only restates that (orca-bench, terminal_bench_aai) changes nothing there. Gym runs the
         Dockerfile without a build in pull and overlay mode, so the section is dropped and the document starts."""
-        from nemo_gym.sandbox.adapters.docker_compose import AsyncSandboxCompose
-        from nemo_gym.tasks.harbor.image_configs import check_task_compose_fields, load_compose_document
+        from nemo_gym.data.tasks.harbor import check_task_compose_fields, load_compose_document
+        from nemo_gym.sandbox import AsyncSandboxCompose
 
         server, task, _, _ = make_server(tmp_path, monkeypatch, dockerfile=dockerfile)
         (task.path / "environment" / "docker-compose.yaml").write_text(
@@ -2629,9 +2924,12 @@ class TestComposeAndRouting:
         """A ``target`` (or ``args``, ``dockerfile_inline``, another ``dockerfile`` or ``context``) would change the image
         Harbor builds; without a build Gym cannot honour it, so the task is an error naming the key, as prepare already
         reported it into ``skipped.json``, instead of starting on the wrong image."""
-        from nemo_gym.tasks.harbor.errors import HarborTaskError
-        from nemo_gym.tasks.harbor.image_configs import check_task_compose_fields, load_compose_document
-        from nemo_gym.tasks.harbor.registry import ImageConfigError
+        from nemo_gym.data.tasks.harbor import (
+            HarborTaskError,
+            ImageConfigError,
+            check_task_compose_fields,
+            load_compose_document,
+        )
 
         server, task, _, _ = make_server(tmp_path, monkeypatch)
         (task.path / "environment" / "docker-compose.yaml").write_text(
@@ -2657,9 +2955,8 @@ class TestComposeAndRouting:
         invalid value is the task's error, as prepare reports it (review: the key was dropped from every service
         before the field check, by prepare and again here, so the advertised support never saw a task's setting).
         Only ``pull_policy: build`` leaves, with the build it names (``test_built_images_stand_in...``)."""
-        from nemo_gym.sandbox.adapters.docker_compose import AsyncSandboxCompose
-        from nemo_gym.tasks.harbor.image_configs import check_task_compose_fields, load_compose_document
-        from nemo_gym.tasks.harbor.registry import ImageConfigError
+        from nemo_gym.data.tasks.harbor import ImageConfigError, check_task_compose_fields, load_compose_document
+        from nemo_gym.sandbox import AsyncSandboxCompose
 
         class PullPolicyStubProvider(NetworkedStubProvider):
             def pull_policy_options(self, policy):
@@ -2712,9 +3009,8 @@ class TestComposeAndRouting:
         adapter and prepare's check normalizes it the same way; only ``pull_policy: build``, the policy naming that
         build, leaves with it (review: ``with_built_images`` dropped every policy of a built service, so with a
         recorded build preparation succeeded and the server and the adapter received no policy)."""
-        from nemo_gym.sandbox.adapters.docker_compose import AsyncSandboxCompose
-        from nemo_gym.tasks.harbor.digest import context_digest
-        from nemo_gym.tasks.harbor.image_configs import check_task_compose_fields, load_compose_document
+        from nemo_gym.data.tasks.harbor import check_task_compose_fields, context_digest, load_compose_document
+        from nemo_gym.sandbox import AsyncSandboxCompose
 
         class PullPolicyStubProvider(NetworkedStubProvider):
             def pull_policy_options(self, policy):
@@ -2839,7 +3135,7 @@ class TestComposeAndRouting:
         the task) < the task's Compose file < the host-resolved ``[environment].env`` (its env override file). A key
         the file sets beats the Dockerfile's, a ``${FOO:-}`` that interpolated to empty at prepare does not hide the
         host value, and a sidecar keeps its file's environment."""
-        from nemo_gym.sandbox.adapters.docker_compose import AsyncSandboxCompose
+        from nemo_gym.sandbox import AsyncSandboxCompose
 
         server, task, _, _ = make_server(
             tmp_path,
@@ -2878,8 +3174,7 @@ class TestComposeAndRouting:
     def test_a_built_images_recorded_env_sits_under_the_compose_file_too(self, tmp_path, monkeypatch):
         """Build mode: the recorded built image's whole ``Env`` is the image layer, under the file and under the
         host-resolved ``[environment].env``; a key only the image names survives."""
-        from nemo_gym.tasks.harbor.digest import context_digest
-        from nemo_gym.tasks.harbor.records import BUILT_IMAGES_FILE
+        from nemo_gym.data.tasks.harbor import BUILT_IMAGES_FILE, context_digest
 
         server, task, _, _ = make_server(
             tmp_path, monkeypatch, toml=TASK_TOML + '\n[environment.env]\nTOK = "${TOK:-fromtoml}"\n'
@@ -2920,7 +3215,7 @@ class TestComposeAndRouting:
         ``[environment].env``; prepare could only use the dataset-time default. At seed the sidecars' ``environment``
         is read again with the host values (tau3 / hil-bench shape); a literal entry and the structure are untouched,
         and without the variable the default still applies."""
-        from nemo_gym.tasks.harbor.image_configs import load_compose_document
+        from nemo_gym.data.tasks.harbor import load_compose_document
 
         server, task, _, _ = make_server(
             tmp_path,
@@ -2965,7 +3260,7 @@ class TestComposeAndRouting:
         """The compose adapter's bootstrap execs run through the facade default before any overlay RUN line has
         created the task's user, so an overlay task starts with no default user and gets it afterwards."""
         import environment_servers.harbor.sandboxes as sandboxes_module
-        from nemo_gym.sandbox.providers.base import SandboxHandle
+        from nemo_gym.sandbox import SandboxHandle
 
         class DockerLikeProvider:
             """exec behaves like `docker exec --user <name>`: it fails until the user exists in the container."""
@@ -3049,7 +3344,7 @@ class TestComposeAndRouting:
         setup inside the start: RUN lines, then the uploads, then the command (Harbor's build, then `compose up`
         with the mounts). A failing RUN line is still the seed's 422 reason, and leaves no names behind."""
         import environment_servers.harbor.sandboxes as sandboxes_module
-        from nemo_gym.sandbox.providers.base import SandboxHandle
+        from nemo_gym.sandbox import SandboxHandle
 
         class RecordingProvider:
             name = "fake"
@@ -3281,6 +3576,56 @@ class TestComposeAndRouting:
         # Everything above happened before the harness got its session.
         seed = server.server_client.seed_bodies()[0]
         assert seed["sandbox_access"]["connection"]["provider_config_ref"] == "sandbox"
+
+    async def test_a_groups_skills_reach_main_after_the_group_started_and_before_the_harness(
+        self, tmp_path, monkeypatch
+    ):
+        """The adapter starts main, runs its command and waits for its image healthcheck before the seed uploads
+        the task's skills, so in a Compose group they reach the harness session, not main's own startup."""
+        server, task, compose, _, _ = self.compose_server(tmp_path, monkeypatch, skills=True)
+        main = compose.services["main"]
+        start_compose = server._create_compose
+        uploads_at_group_start: list[int] = []
+
+        async def start_compose_recording_uploads(*args, **kwargs):
+            group = await start_compose(*args, **kwargs)
+            uploads_at_group_start.append(len(TestTaskSkills.skills_uploads(main, "/app/.skills")))
+            return group
+
+        monkeypatch.setattr(server, "_create_compose", start_compose_recording_uploads)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert uploads_at_group_start == [0]
+        (upload,) = TestTaskSkills.skills_uploads(main, "/app/.skills")
+        assert upload["user"] == "root"
+        context_write = next(c for c in main.execs if "/tmp/.nemo-gym/task.json" in c["command"])
+        assert main.execs.index(upload) < main.execs.index(context_write)
+        assert len(server.server_client.seed_bodies()) == 1
+
+    @pytest.mark.parametrize("compose_user,expected_user", [("nobody", "nobody"), ("1000", 1000)])
+    async def test_task_healthcheck_uses_own_compose_user_without_job_overlay(
+        self, tmp_path, monkeypatch, compose_user, expected_user
+    ):
+        server, task, compose, documents, _ = self.compose_server(tmp_path, monkeypatch)
+        path = task.path / "environment" / "docker-compose.yaml"
+        document = yaml.safe_load(path.read_text())
+        document["services"]["main"]["user"] = compose_user
+        path.write_text(yaml.safe_dump(document))
+        task = load_task(task.path)
+        server.config.tasksets["ds"].tasks["hello"] = task.digest
+        assert task.needs_compose and server.config.compose_overlay is None
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert documents[0]["services"]["main"]["user"] == compose_user
+        checks = [record for record in compose.services["main"].execs if record["command"] == "test -f /tmp/ready"]
+        assert len(checks) == 3
+        assert all(record["user"] == expected_user for record in checks)
+        assert response.result.reward == 1.0
+        assert compose.stopped and not server._sandboxes
 
     async def test_separate_verifier_collects_from_sidecars_and_stops_the_group(self, tmp_path, monkeypatch):
         server, task, compose, _, verifier = self.compose_server(tmp_path, monkeypatch)
@@ -3551,7 +3896,7 @@ class TestComposeAndRouting:
         assert gpu.closed == ["1"] and sorted(cpu.closed) == ["1", "2"]
 
     def test_platform_at_seed_is_read_from_the_provider_options_as_at_prepare(self, tmp_path, monkeypatch):
-        from nemo_gym.tasks.harbor.registry import ImageConfigError
+        from nemo_gym.data.tasks.harbor import ImageConfigError
 
         server, task, _, _, _ = self.compose_server(tmp_path, monkeypatch)
 
@@ -3583,8 +3928,7 @@ class TestComposeAndRouting:
     async def test_extra_hosts_on_a_non_root_sidecar_fail_prepare_and_seed_for_the_same_reason(
         self, tmp_path, monkeypatch
     ):
-        from nemo_gym.tasks.harbor.image_configs import record_compose_images
-        from nemo_gym.tasks.harbor.registry import ImageConfigError
+        from nemo_gym.data.tasks.harbor import ImageConfigError, record_compose_images
 
         server, task, compose, documents, _ = self.compose_server(tmp_path, monkeypatch)
         (task.path / "environment" / "docker-compose.yaml").write_text(
@@ -3618,7 +3962,7 @@ class TestComposeAndRouting:
         assert kafka["extra_hosts"] == {"licence.example": "198.51.100.7"} and "x-sandbox" not in kafka
 
     def test_a_gpu_sidecars_options_are_checked_against_the_gpu_block_at_seed(self, tmp_path, monkeypatch):
-        from nemo_gym.tasks.harbor.registry import ImageConfigError
+        from nemo_gym.data.tasks.harbor import ImageConfigError
 
         server, task = self.gpu_sidecar_server(tmp_path, monkeypatch, extra="    tmpfs: [/run]\n")
         # Docker task block, OpenSandbox GPU block: kafka runs on the GPU block, which applies no tmpfs.
@@ -3639,7 +3983,7 @@ class TestComposeAndRouting:
     def test_compose_document_normalizes_the_example_fields_and_names_what_the_provider_cannot_apply(
         self, tmp_path, monkeypatch
     ):
-        from nemo_gym.tasks.harbor.registry import ImageConfigError
+        from nemo_gym.data.tasks.harbor import ImageConfigError
 
         server, task, _, _, _ = self.compose_server(tmp_path, monkeypatch)
         # alibaba-ctf style: restart always and a custom network, which need nothing else.
@@ -3748,6 +4092,32 @@ GREETING = "hi"
         assert not any("/solution" in c["command"] for c in sandbox.execs)
         seed = server.server_client.seed_bodies()[0]
         assert "env" not in seed["sandbox_access"]
+
+    @pytest.mark.parametrize("implementation", ["harbor_oracle_agent", "hermes_agent"])
+    async def test_the_oracles_verifier_gets_the_transcript_as_every_harness_does(
+        self, tmp_path, monkeypatch, implementation
+    ):
+        """Harbor's oracle writes no /logs/agent/trajectory.json, but Gym writes the server's ATIF transcript there for
+        the oracle as for any other harness, so a task verifier that reads it also passes under the oracle. The
+        reserved path is cleared, then the transcript uploaded, before test.sh, and the same bytes are kept with the
+        verifier logs."""
+        server, task, sandbox, _ = make_server(
+            tmp_path, monkeypatch, toml=self.SOLUTION_TOML, agent_implementation=implementation, solution=True
+        )
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.reward == 1.0 and result.verifier_mode == "shared"
+        commands = [c["command"] for c in sandbox.execs]
+        test_sh = next(i for i, c in enumerate(commands) if "test.sh" in c and "timeout" in c)
+        cleared = next(i for i, c in enumerate(commands) if "rm -rf -- /logs/agent/trajectory.json" in c)
+        (upload,) = [i for i, c in enumerate(commands) if "tar -xzf" in c and "-C /logs/agent;" in c]
+        assert cleared < upload < test_sh
+        host_copy = (Path(result.verifier_logs_dir) / "trajectory.json").read_bytes()
+        assert uploaded_file(sandbox, "trajectory.json") == [host_copy]
+        assert json.loads(host_copy)["steps"][0]["message"] == "Create hello.txt"
 
     async def test_a_task_without_a_solution_uploads_nothing_for_the_oracle(self, tmp_path, monkeypatch):
         """The oracle finds no /solution/solve.sh and reports the task unvalidated; the seed is not at fault."""
@@ -3939,11 +4309,168 @@ def test_server_config_holds_only_deployment_settings():
         "separate_verifier_for_artifacts",
         "task_mcp_grants",
         "turn_sessions",
+        "request_sampling_to_model_calls",
         "compose_variables",
         "compose_overlay",
     }
     source = inspect.getsource(HarborEnvironmentServerConfig).lower()
     assert not any(word in source for word in ("terminal", "tb4", "tb2", "swe", "nextjs", "hello-world"))
+
+
+class TestTaskSkills:
+    """The seed uploads a task's ``environment/skills/`` to its ``skills_dir`` before the task's entrypoint runs.
+
+    Harbor expects the image to hold ``skills_dir`` already; a task that runs a prebuilt image ships its skills in
+    the build context only (SkillsBench), so the server puts them where the task says, for every harness, unless
+    the image already filled that folder.
+    """
+
+    SKILLS_TOML = TASK_TOML.replace(
+        "storage_mb = 10240\n", 'storage_mb = 10240\nskills_dir = "/root/.agents/skills"\n'
+    )
+
+    @staticmethod
+    def skills_uploads(sandbox, target: str = "/root/.agents/skills") -> list[dict]:
+        return [c for c in sandbox.execs if "tar -xzf" in c["command"] and f"-C {target}" in c["command"]]
+
+    async def test_skills_reach_skills_dir_before_anything_of_the_task_runs(self, tmp_path, monkeypatch):
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=self.SKILLS_TOML, skills=True)
+        uploads_at_seed: list[int] = []
+        uploads_at_entrypoint: list[int] = []
+        start_entrypoint = server._start_entrypoint
+
+        async def start_entrypoint_recording_uploads(*args, **kwargs):
+            uploads_at_entrypoint.append(len(self.skills_uploads(sandbox)))
+            return await start_entrypoint(*args, **kwargs)
+
+        monkeypatch.setattr(server, "_start_entrypoint", start_entrypoint_recording_uploads)
+        post = type(server.server_client).post
+
+        async def post_recording_uploads(client, server_name, url_path, **kwargs):
+            if url_path == "/v1/agent_sessions":
+                uploads_at_seed.append(len(self.skills_uploads(sandbox)))
+            return await post(client, server_name, url_path, **kwargs)
+
+        monkeypatch.setattr(type(server.server_client), "post", post_recording_uploads)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        # One archive, extracted as root into skills_dir, its skill folders opened to every user, before the task's
+        # entrypoint (and so its healthcheck) and the agent seed, as an image that copied them in would hold them.
+        (upload,) = self.skills_uploads(sandbox)
+        assert upload["user"] == "root"
+        assert "chmod" not in upload["command"]
+        (opened,) = [c for c in sandbox.execs if "chmod -R a+rX" in c["command"]]
+        assert opened["user"] == "root"
+        assert "chmod -R a+rX -- /root/.agents/skills/pdf 2>/dev/null; true" in opened["command"]
+        assert uploads_at_entrypoint == [1]
+        assert uploads_at_seed == [1]
+        # The skill folder travels whole, without what the task digest ignores.
+        for data in sandbox.uploaded_archives:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                members = {m.name for m in tar.getmembers()}
+                if "pdf/SKILL.md" in members:
+                    names = members
+        assert names == {"pdf", "pdf/SKILL.md", "pdf/scripts", "pdf/scripts/extract.py"}
+        assert uploaded_file(sandbox, "SKILL.md") == [SKILL_MD.encode()]
+
+    async def test_a_relative_skills_dir_is_read_from_the_working_directory(self, tmp_path, monkeypatch):
+        toml = TASK_TOML.replace("storage_mb = 10240\n", 'storage_mb = 10240\nskills_dir = ".skills"\n')
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml, skills=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert len(self.skills_uploads(sandbox, "/app/.skills")) == 1
+        # The harness reads the path the skills went to, absolute as Harbor asks for it.
+        context_write = next(c for c in sandbox.execs if "/tmp/.nemo-gym/task.json" in c["command"])
+        assert '"skills_dir": "/app/.skills"' in context_write["command"]
+
+    @pytest.mark.parametrize(
+        "probe,uploaded,opened",
+        [
+            pytest.param(1, False, None, id="filled-by-the-image"),
+            pytest.param(0, True, "chmod -R a+rX -- /root/.agents/skills/pdf 2>/dev/null; true", id="empty"),
+            pytest.param(
+                2,
+                True,
+                "chmod -R a+rX -- /root/.agents/skills/pdf 2>/dev/null; chmod a+rX -- /root/.agents/skills 2>/dev/null; true",
+                id="missing",
+            ),
+        ],
+    )
+    async def test_an_image_that_filled_skills_dir_keeps_it_and_only_a_new_folder_is_opened(
+        self, tmp_path, monkeypatch, probe, uploaded, opened
+    ):
+        class Probed(FakeSandbox):
+            async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+                if "ls -A /root/.agents/skills" in command:
+                    self.execs.append({"command": command, "cwd": cwd, "env": env, "user": user, "seen": None})
+                    return SandboxExecResult(stdout="", stderr="", return_code=probe)
+                return await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+
+        sandbox = Probed()
+        server, task, _, _ = make_server(tmp_path, monkeypatch, sandbox, toml=self.SKILLS_TOML, skills=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert len(self.skills_uploads(sandbox)) == int(uploaded)
+        assert [c["command"] for c in sandbox.execs if "chmod -R a+rX" in c["command"]] == ([opened] if opened else [])
+        # The harness is told where the skills are either way.
+        assert any("/tmp/.nemo-gym/task.json" in c["command"] for c in sandbox.execs)
+
+    @pytest.mark.parametrize("skills_dir", ["/", ".", "./", "/app", "/app/skills/..", "~/.skills", "$HOME/skills"])
+    async def test_a_skills_dir_the_upload_would_open_too_widely_is_refused(self, tmp_path, monkeypatch, skills_dir):
+        """The upload opens what it writes to every user: ``/`` or the working directory would open far more than
+        the skills, and the server cannot place a path only a shell resolves."""
+        toml = TASK_TOML.replace("storage_mb = 10240\n", f'storage_mb = 10240\nskills_dir = "{skills_dir}"\n')
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=toml, skills=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure.stage == "seed" and response.failure.terminal
+        assert f"skills_dir {skills_dir!r} names no folder" in response.failure.failure_reason
+        assert uploaded_file(sandbox, "SKILL.md") == [] and server.server_client.paths() == []
+        assert sandbox.stopped and not server._sandboxes
+
+    async def test_a_task_without_skills_dir_uploads_nothing(self, tmp_path, monkeypatch):
+        """Skills in the build context alone are the Dockerfile's to copy; nothing names a place for them."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, skills=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert uploaded_file(sandbox, "SKILL.md") == []
+
+    async def test_a_skills_dir_the_image_provides_is_left_as_built(self, tmp_path, monkeypatch):
+        """Without ``environment/skills/`` there is nothing to upload; the harness still reads task.json."""
+        server, task, sandbox, _ = make_server(tmp_path, monkeypatch, toml=self.SKILLS_TOML)
+
+        response = await run_episode(server, task)
+
+        assert response.failure is None, response.failure
+        assert self.skills_uploads(sandbox) == []
+        assert any("/tmp/.nemo-gym/task.json" in c["command"] for c in sandbox.execs)
+
+    async def test_a_sandbox_that_cannot_take_the_skills_is_a_retryable_seed_failure(self, tmp_path, monkeypatch):
+        class RefusesSkills(FakeSandbox):
+            async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+                if "-C /root/.agents/skills" in command:
+                    self.execs.append({"command": command, "cwd": cwd, "env": env, "user": user, "seen": None})
+                    return _fails("tar: /root/.agents/skills: Cannot mkdir: No space left on device")
+                return await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+
+        sandbox = RefusesSkills()
+        server, task, _, _ = make_server(tmp_path, monkeypatch, sandbox, toml=self.SKILLS_TOML, skills=True)
+
+        response = await run_episode(server, task)
+
+        assert response.failure.stage == "seed" and not response.failure.terminal
+        assert "No space left on device" in response.failure.failure_reason
+        assert server.server_client.paths() == []
+        assert sandbox.stopped and not server._sandboxes
 
 
 class TestSeedGuards:
@@ -4079,8 +4606,144 @@ class TestSeedGuards:
         assert result.reward == 0.0 and result.mask_sample is True
         assert result.failure_kind == "provider_unavailable"
         assert "HarborSeedTimeoutError: the sandbox was not ready within 0.05s" in result.failure_reason
-        # The agent's sandbox was stopped before the verifier's create; the verifier's entry is released too.
-        assert agent.stopped and stopped == [True] and not server._sandboxes
+        # The agent's sandbox was stopped before the verifier's create; both verifier creates are released too.
+        assert agent.stopped and stopped == [True, True] and not server._sandboxes
+
+    def separate_with_verifier_starts(self, tmp_path, monkeypatch, *starts):
+        """A separate-mode server whose real verifier create hands out ``starts`` in order, each a sandbox double
+        or ``None`` for one that never becomes ready."""
+        agent = AgentSandbox()
+        server, task, _, _ = make_server(tmp_path, monkeypatch, agent, sandbox_ready_timeout_s=0.05)
+        (task.path / "task.toml").write_text(SEPARATE_TOML)
+        task = load_task(task.path)
+        server.config.tasksets["ds"].tasks["hello"] = task.digest
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.SEED_CREATE_GRACE_S", 0.0)
+        monkeypatch.setattr(
+            "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+        )
+        stopped = []
+
+        class Hanging:
+            async def start(self, spec):
+                await asyncio.get_running_loop().create_future()
+
+            async def stop(self):
+                stopped.append("hanging")
+
+        made = iter(starts)
+
+        def make(provider_config):
+            sandbox = next(made)
+            return Hanging() if sandbox is None else sandbox
+
+        monkeypatch.setattr("environment_servers.harbor.sandboxes.AsyncSandbox", make)
+        return server, task, agent, stopped
+
+    async def test_separate_verifier_create_is_retried_once_after_a_ready_timeout(self, tmp_path, monkeypatch):
+        """A verifier sandbox that never became ready is released and created again: the rollout is scored."""
+        verifier = VerifierSandbox()
+
+        async def start(spec):
+            pass
+
+        monkeypatch.setattr(verifier, "start", start, raising=False)
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, verifier)
+        response = await run_episode(server, task)
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.mask_sample is not True and result.failure_kind is None, result.failure_reason
+        assert result.verifier_mode == "separate"
+        assert any("bash /tests/test.sh" in call["command"] for call in verifier.execs)
+        assert stopped == ["hanging"] and verifier.stopped and not server._sandboxes
+
+    async def test_separate_verifier_is_not_retried_past_the_task_deadline(self, tmp_path, monkeypatch):
+        """No second create when the episode's deadline cannot hold it and test.sh: masked after one attempt."""
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, None)
+        monkeypatch.setattr(server, "_post_seed_budget_s", lambda task: 5.0)
+        response = await run_episode(server, task)
+        assert response.failure is None, response.failure
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert stopped == ["hanging"] and not server._sandboxes
+
+    async def test_separate_verifier_is_not_retried_when_the_timed_out_one_cannot_be_released(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, None)
+
+        async def stop_fails(episode_key):
+            raise RuntimeError("provider unreachable")
+
+        monkeypatch.setattr(server, "_stop_sandbox", stop_fails)
+        response = await run_episode(server, task)
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert "HarborSeedTimeoutError: the sandbox was not ready within 0.05s" in response.result.failure_reason
+        # Still owned under the verifier key, for the episode cleanup and shutdown to stop.
+        assert [key for key in server._sandboxes if key.endswith("/verifier")]
+
+    async def test_separate_verifier_is_not_retried_when_the_release_used_the_time(self, tmp_path, monkeypatch):
+        """The budget is checked again after the timed-out sandbox is released: a slow release can use the
+        retry's reservation, and the row stays masked instead of ending at the task deadline."""
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, None)
+        release = server._stop_sandbox
+
+        async def slow_release(episode_key):
+            if episode_key.endswith("/verifier"):
+                for session in server._sessions.values():
+                    session.deadline = asyncio.get_running_loop().time() + 1.0
+            await release(episode_key)
+
+        monkeypatch.setattr(server, "_stop_sandbox", slow_release)
+        response = await run_episode(server, task)
+        assert response.failure is None, response.failure
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert stopped == ["hanging"] and not server._sandboxes
+
+    async def test_retried_verifier_start_is_capped_in_time_for_test_sh(self, tmp_path, monkeypatch):
+        """Everything a retried verifier does before test.sh ends in time for test.sh and its grace, whatever its
+        image starts: a setup step that hangs masks the row instead of running into the task deadline."""
+
+        @dataclass
+        class HangingSetup(VerifierSandbox):
+            async def start(self, spec):
+                pass
+
+            async def exec(self, command, *, cwd=None, env=None, timeout_s=None, user=None):
+                if "mkdir -p /tests " in command:
+                    await asyncio.get_running_loop().create_future()
+                return await super().exec(command, cwd=cwd, env=env, timeout_s=timeout_s, user=user)
+
+        verifier = HangingSetup()
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch, None, verifier)
+        settings = task.config.verifier
+        # Room for the retry's create and test.sh, and about a second more: the cap ends there.
+        need = 0.05 + settings.timeout_sec + server.config.verifier_grace_s
+        monkeypatch.setattr(server, "_post_seed_budget_s", lambda task: need + 1.5)
+        started = asyncio.get_running_loop().time()
+        response = await run_episode(server, task)
+        assert asyncio.get_running_loop().time() - started < 10
+        assert response.failure is None, response.failure
+        result = response.result
+        assert result.mask_sample is True and result.failure_kind == "provider_unavailable"
+        assert "in the time left for test.sh" in result.failure_reason
+        assert not any("bash /tests/test.sh" in call["command"] for call in verifier.execs)
+        assert stopped == ["hanging"] and verifier.stopped and not server._sandboxes
+        assert server._verifier_retry_fits(SimpleNamespace(deadline=None), settings)
+
+    async def test_separate_verifier_create_failure_other_than_the_ready_timeout_is_not_retried(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, agent, stopped = self.separate_with_verifier_starts(tmp_path, monkeypatch)
+        calls = []
+
+        async def refused(task, *, episode_key=None):
+            calls.append(episode_key)
+            raise RuntimeError("provider refused the create")
+
+        monkeypatch.setattr(server, "_create_verifier_sandbox", refused)
+        response = await run_episode(server, task)
+        assert response.result.mask_sample is True and response.result.failure_kind == "provider_unavailable"
+        assert "provider refused the create" in response.result.failure_reason
+        assert len(calls) == 1
 
     async def test_a_providers_own_timeout_inside_the_deadline_is_reported_as_is(self, tmp_path, monkeypatch):
         server, task, _, _ = make_server(tmp_path, monkeypatch, sandbox_ready_timeout_s=100)
@@ -4334,7 +4997,7 @@ class TestGeneralization:
         assert "sk-from-the-process" not in str(sandbox.execs)
 
     async def test_failed_trajectory_export_masks_the_turn_before_test_sh(self, tmp_path, monkeypatch):
-        from nemo_gym.atif_export import AtifExportError
+        from nemo_gym.trajectory import AtifExportError
 
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch)
 
@@ -4526,7 +5189,7 @@ class TestGeneralization:
 
     def retrying_server(self, tmp_path, monkeypatch, failures):
         """A server whose real `_create_sandbox` runs against a provider that fails `failures` starts in turn."""
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         server, task, sandbox, _ = make_server(tmp_path, monkeypatch, image_pull_retries=2)
         monkeypatch.setattr(server, "_create_sandbox", HarborEnvironmentServer._create_sandbox.__get__(server))
@@ -4546,7 +5209,8 @@ class TestGeneralization:
             async def start(self, spec):
                 starts.append(spec.image)
                 if len(starts) <= len(failures):
-                    raise SandboxCreateError(failures[len(starts) - 1])
+                    failure = failures[len(starts) - 1]
+                    raise failure if isinstance(failure, BaseException) else SandboxCreateError(failure)
 
             def __getattr__(self, name):
                 return getattr(sandbox, name)
@@ -4569,6 +5233,30 @@ class TestGeneralization:
         assert "ErrImagePull" in response.failure.failure_reason and len(starts) == 3
         assert not server._sandboxes
 
+    @pytest.mark.parametrize("message, failures", [("ErrImagePull", 1), ("ErrImagePull", 3), ("quota exceeded", 1)])
+    async def test_shared_sandbox_failure_preserves_pull_retry_policy(self, tmp_path, monkeypatch, message, failures):
+        cause = RuntimeError(message)
+        error = NgFailureEvent(
+            boundary="sandbox",
+            failure_kind="provider_request_failed",
+            operation="create",
+            failure_reason="Sandbox create failed",
+        )
+        error.__cause__ = cause
+        server, task, sandbox, starts = self.retrying_server(tmp_path, monkeypatch, [error] * failures)
+        with RequestFailureLog.capture() as log:
+            response = await run_episode(server, task)
+        if message == "ErrImagePull" and failures == 1:
+            assert response.failure is None, response.failure
+            assert response.result.reward == 1.0
+            assert starts == ["ubuntu:24.04"] * 2
+            assert log.report.events[error.event_id].foreign_error.exception_type == "RuntimeError"
+        else:
+            assert response.failure is not None
+            assert len(starts) == failures
+        assert error.__cause__ is cause
+        assert not server._sandboxes
+
     async def test_seed_time_is_not_charged_against_the_task_deadline(self, tmp_path, monkeypatch):
         """A start that recovered on a pull retry begins the task with its whole budget (review fix).
 
@@ -4576,7 +5264,7 @@ class TestGeneralization:
         before the sandbox was ready would have expired, while the post-seed path keeps its full budget in real
         time. The second episode jumps the clock during the agent's turn instead and does hit the deadline.
         """
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         toml = TASK_TOML.replace("timeout_sec = 300.0", "timeout_sec = 10.0").replace(
             "timeout_sec = 120.0", "timeout_sec = 10.0"
@@ -4652,7 +5340,7 @@ class TestGeneralization:
         assert len(starts) == 1 and not server._sandboxes
 
     async def test_compose_group_pull_failures_are_retried_in_the_server(self, tmp_path, monkeypatch):
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         server, task, _, _ = make_server(tmp_path, monkeypatch, image_pull_retries=2)
         (task.path / "task.toml").write_text(COMPOSE_TOML)
@@ -4673,6 +5361,7 @@ class TestGeneralization:
                 groups.append(self)
                 self.provider_config = provider_config
                 self.services: dict = {}
+                self.document = yaml.safe_load(path.read_text())
                 self.stopped = False
 
             async def start(self):
@@ -4701,7 +5390,7 @@ class TestGeneralization:
         assert [g.provider_config for g in groups] == [{"opensandbox": {}}] * 2
 
     async def test_exhausted_compose_pull_retries_are_a_retryable_seed_failure(self, tmp_path, monkeypatch):
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         server, task, _, _ = make_server(tmp_path, monkeypatch, image_pull_retries=1)
         (task.path / "task.toml").write_text(COMPOSE_TOML)
@@ -4737,7 +5426,7 @@ class TestGeneralization:
 
     def test_pull_failure_is_found_inside_an_exception_group(self):
         """A Compose group whose cleanup failed too raises an ExceptionGroup; the pull failure is still found."""
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         pull = SandboxCreateError("create failed: ImagePullBackOff for org/kafka:1")
         cleanup = RuntimeError("Shared volume cleanup failed: no space left")
@@ -4755,7 +5444,7 @@ class TestGeneralization:
         assert not _is_image_pull_failure(ExceptionGroup("x", [RuntimeError("quota exceeded")]))
 
     async def test_compose_pull_failure_whose_cleanup_also_failed_is_retried(self, tmp_path, monkeypatch):
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         server, task, _, _ = make_server(tmp_path, monkeypatch, image_pull_retries=1)
         (task.path / "task.toml").write_text(COMPOSE_TOML)
@@ -4775,6 +5464,7 @@ class TestGeneralization:
             ):
                 groups.append(self)
                 self.services: dict = {}
+                self.document = yaml.safe_load(path.read_text())
                 self.stopped = 0
 
             async def start(self):
@@ -4806,7 +5496,7 @@ class TestGeneralization:
     def verifier_retrying_server(self, tmp_path, monkeypatch, failures):
         """A separate-mode server whose real `_create_verifier_sandbox` runs against a provider that fails
         `failures` verifier starts in turn; the agent's sandbox is the usual fake."""
-        from nemo_gym.sandbox.providers.base import SandboxCreateError
+        from nemo_gym.sandbox import SandboxCreateError
 
         agent = AgentSandbox()
         server, task, _, _ = make_server(tmp_path, monkeypatch, agent, image_pull_retries=2)
@@ -5021,6 +5711,10 @@ class TestVerifierNetwork:
         "[verifier]\n",
         '[verifier]\nnetwork_mode = "allowlist"\nallowed_hosts = ["PyPI.org", "*.nvidia.com", "pypi.org", "10.0.0.7"]\n',
     )
+    # Upstream's spelling: the restriction on `[verifier.environment]` only, no `[verifier]` policy, no dataset override.
+    ENVIRONMENT_NO_NETWORK_TOML = SEPARATE_TOML.replace(
+        'docker_image = "org/verifier:1"\n', 'docker_image = "org/verifier:1"\nallow_internet = false\n'
+    )
 
     def prepared(self, tmp_path, monkeypatch, *, toml, provider="opensandbox", **config):
         agent = AgentSandbox()
@@ -5058,6 +5752,25 @@ class TestVerifierNetwork:
         assert spec.image == "org/verifier:1"
         assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
         # The agent's own sandbox is created as before: public, with the deployment's options only.
+        assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
+        assert verifier.stopped and agent.stopped
+
+    async def test_a_verifier_environment_without_internet_gives_only_the_verifier_a_deny_all_policy(
+        self, tmp_path, monkeypatch
+    ):
+        """`[verifier.environment] allow_internet = false` with no `[verifier]` policy is the separate verifier's
+        network, as Harbor resolves it: its sandbox alone is created under the deny-all policy, the agent's stays
+        public, and the result reports `no-network`."""
+        toml = self.ENVIRONMENT_NO_NETWORK_TOML
+        assert "allow_internet = false" in toml and "network_mode" not in toml
+        server, task, agent, verifier, specs, _ = self.prepared(tmp_path, monkeypatch, toml=toml)
+        response = await run_episode(server, task)
+        result = response.result
+        assert result is not None, response.failure
+        assert (result.reward, result.verifier_mode, result.verifier_network) == (1.0, "separate", "no-network")
+        (spec,) = specs
+        assert spec.image == "org/verifier:1"
+        assert spec.provider_options == {"network_policy": {"defaultAction": "deny", "egress": []}}
         assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
         assert verifier.stopped and agent.stopped
 
@@ -5183,10 +5896,11 @@ class TestVerifierNetwork:
         # The deployment's options are not mutated.
         assert server.config.sandbox_provider_options["network_policy"] == baseline
 
+    @pytest.mark.parametrize("toml", ["NO_NETWORK_TOML", "ENVIRONMENT_NO_NETWORK_TOML"])
     @pytest.mark.parametrize("provider", ["docker", "daytona"])
-    async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider):
+    async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider, toml):
         server, task, _, _, specs, created = self.prepared(
-            tmp_path, monkeypatch, toml=self.NO_NETWORK_TOML, provider=provider
+            tmp_path, monkeypatch, toml=getattr(self, toml), provider=provider
         )
         response = await run_episode(server, task)
         failure = response.failure
@@ -5217,3 +5931,21 @@ class TestVerifierNetwork:
         assert server._verifier_network_policy(task) is None
         spec = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
         assert "network_policy" not in spec.provider_options
+
+
+@pytest.mark.parametrize(
+    ("skip_token_capture", "agent_path"),
+    [
+        (False, "/ng-rollout/r1/training-token-capture/v1/responses"),
+        (True, "/ng-rollout/r1/v1/responses"),
+    ],
+)
+def test_an_episode_that_skips_token_capture_activates_the_agent_without_the_training_tag(
+    tmp_path, monkeypatch, skip_token_capture, agent_path
+):
+    server, task, _, _ = make_server(tmp_path, monkeypatch)
+    server.server_client.global_config_dict["token_id_capture"] = {"enabled": True, "all_agents": True}
+
+    request = episode(task).model_copy(update={"skip_token_capture": skip_token_capture})
+
+    assert server._agent_responses_path(request) == agent_path

@@ -22,8 +22,8 @@ from environment_servers.harbor.tests.conftest import (
 )
 from environment_servers.harbor.tests.test_review_regressions import during_turn
 from environment_servers.harbor.verifier import verifier_command
-from nemo_gym.sandbox.providers.base import SandboxExecResult
-from nemo_gym.tasks.harbor import load_task
+from nemo_gym.data.tasks.harbor import load_task
+from nemo_gym.sandbox import SandboxExecResult
 
 
 # What run() hands the verifier: the exported ATIF transcript, written to /logs/agent before test.sh runs.
@@ -319,6 +319,45 @@ async def test_an_artifact_that_reaches_the_tests_or_the_verifier_outputs_is_col
     # Every artifact was collected: the refused one is on the host under its own staging root.
     staged = Path(outcome["verifier_logs_dir"]) / "artifacts" / f"{len(artifacts):02d}" / artifacts[-1].lstrip("/")
     assert staged.is_file() if shape in ("verifier_file", "file_through_link") else staged.is_dir()
+
+
+@pytest.mark.skipif(shutil.which("tar") is None, reason="tar is required")
+async def test_the_oracles_shared_verifier_finds_oracle_txt_exit_code_txt_and_the_transcript(
+    tmp_path, monkeypatch, verifier_tree
+):
+    """An oracle run's /logs/agent holds what Harbor's oracle leaves there (oracle.txt and, after a failed solve.sh,
+    exit-code.txt) and, unlike under Harbor, the server's transcript, so a task verifier that requires
+    trajectory.json passes under the oracle. test.sh records what it finds: the oracle's files as it left them, and
+    the server's transcript in place of one planted at the reserved path."""
+    root, logs, _ = verifier_tree
+    agent_logs = logs / "agent"
+    agent_logs.mkdir(parents=True)
+    (agent_logs / "oracle.txt").write_text("solve.sh output\n")
+    (agent_logs / "exit-code.txt").write_text("1")
+    (agent_logs / "trajectory.json").write_text('{"planted": true}')
+    server, task, _, _ = make_server(tmp_path, monkeypatch)
+    seen = shlex.quote(str(logs / "verifier" / "agent-files.txt"))
+    transcript = shlex.quote(str(agent_logs / "trajectory.json"))
+    reward = shlex.quote(str(logs / "verifier" / "reward.txt"))
+    (task.path / "tests" / "test.sh").write_text(
+        f"#!/bin/bash\nls -1 {shlex.quote(str(agent_logs))} > {seen}\n"
+        f"if test -f {transcript}; then echo 1; else echo 0; fi > {reward}\n"
+    )
+    # The oracle's session, as the seed marks it when the harness is ``harbor_oracle_agent``.
+    oracle = SimpleNamespace(
+        task=task, sandbox=LocalSandbox(), workdir=str(root), entrypoint=None, solution_for_oracle=True
+    )
+
+    outcome = await server._run_verifier(oracle, TRAJECTORY)
+
+    assert outcome["reward"] == 1 and not outcome.get("mask_sample", False), outcome
+    verifier_logs = Path(outcome["verifier_logs_dir"])
+    assert (verifier_logs / "agent-files.txt").read_text() == "exit-code.txt\noracle.txt\ntrajectory.json\n"
+    assert (agent_logs / "trajectory.json").read_bytes() == TRAJECTORY
+    assert (verifier_logs / "trajectory.json").read_bytes() == TRAJECTORY
+    assert (agent_logs / "oracle.txt").read_text() == "solve.sh output\n"
+    assert (agent_logs / "exit-code.txt").read_text() == "1"
+    await server.shutdown()
 
 
 @pytest.mark.parametrize("literal", ["9" * 400, "NaN"], ids=["overflow", "nan"])

@@ -25,20 +25,28 @@ from openai.types.responses.response import IncompleteDetails
 from pydantic import ValidationError
 from pytest import approx, fixture, mark, raises
 
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.openai_utils import (
+from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
+from nemo_gym.core import (
+    JUDGE_NO_VERDICT,
+    FailureClass,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputRefusal,
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
+    classify_failure,
+    rollout_context,
 )
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.eval.recovery.grading import reverification_cause, saved_row_evidence
+from nemo_gym.server_runtime import observe_verifier
+from nemo_gym.verification import judge_failsafe
 from resources_servers.arena.app import (
     ArenaResourcesServer,
     ArenaResourcesServerConfig,
     ArenaVerifyRequest,
+    ArenaVerifyResponse,
 )
 from resources_servers.arena.arena import (
     _ALL_VERDICT_LABELS,
@@ -562,6 +570,7 @@ class TestArenaResourcesServer:
             ("judge_concurrency", 0),
             ("judge_timeout_secs", 0),
             ("bootstrap_rounds", 0),
+            ("judge_max_attempts_per_game", 0),
         ],
     )
     def test_invalid_numeric_config_is_rejected(self, config, field, value):
@@ -610,7 +619,7 @@ class TestArenaResourcesServer:
         # No judge calls should have been made
         server.server_client.post.assert_not_called()
 
-    @mark.parametrize("category", ["lmarena_v3", "vision_arena_v1"])
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4", "vision_arena_v1"])
     async def test_verify_self_comparison_from_response_model_skips_judge(
         self, server: ArenaResourcesServer, category
     ):
@@ -676,7 +685,7 @@ class TestArenaResourcesServer:
         # No judge calls should have been made for an empty/whitespace response
         server.server_client.post.assert_not_called()
 
-    @mark.parametrize("category", ["lmarena_v3", "vision_arena_v1"])
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4", "vision_arena_v1"])
     async def test_verify_max_token_response_returns_zero_without_judging(
         self, server: ArenaResourcesServer, category
     ):
@@ -800,14 +809,180 @@ class TestArenaResourcesServer:
             await asyncio.wait_for(server.verify(self._make_verify_request("My answer.")), timeout=2)
         assert state == {"calls": 2, "cancelled": True}
 
-    async def test_verify_unparseable_judge_output(self, server: ArenaResourcesServer):
-        # Judge doesn't output a valid verdict label → 0.0 for both rounds
-        self._setup_judge_responses(server, ["I cannot decide.", "unclear"])
+    def _setup_judge_texts(
+        self, server: ArenaResourcesServer, texts: list[str], incomplete_reasons: list[str | None] | None = None
+    ) -> None:
+        """Mock the judge with raw reply texts; a reason marks that reply as cut (``incomplete``)."""
+        post_mocks = []
+        for i, text in enumerate(texts):
+            reply = _make_response(f"judge-{i}", _make_output_message(text))
+            reason = incomplete_reasons[i] if incomplete_reasons else None
+            if reason:
+                reply |= {"status": "incomplete", "incomplete_details": {"reason": reason}}
+            post_mocks.append(_make_post_mock(json.dumps(reply)))
+        server.server_client.post = AsyncMock(side_effect=post_mocks)
+
+    @mark.parametrize(
+        "texts,reasons,expected",
+        [
+            (
+                ["I cannot decide.", "unclear", "still unclear", "no idea"],
+                None,
+                "game 1 (no verdict label in the judge output) and game 2 (no verdict label in the judge output)",
+            ),
+            (
+                ["[[A>B]]", "The answer is [[B", "The answer is [[B"],
+                [None, "max_output_tokens", "max_output_tokens"],
+                "game 2 (judge output incomplete: max_output_tokens)",
+            ),
+            (
+                ["", "[[B>A]]", ""],
+                ["content_filter", None, "content_filter"],
+                "game 1 (judge output incomplete: content_filter)",
+            ),
+        ],
+    )
+    async def test_verify_a_game_still_without_verdict_is_a_counted_failure_not_a_masked_row(
+        self, server: ArenaResourcesServer, texts, reasons, expected
+    ):
+        server.config.judge_max_attempts_per_game = 2
+        request = self._make_verify_request("Answer.")
+        self._setup_judge_texts(server, texts, reasons)
+
+        result = await judge_failsafe(server.verify)(body=request)
+
+        # Each game without a verdict is asked until its attempts run out, then the row stays in the main output.
+        assert server.server_client.post.await_count == len(texts)
+        assert isinstance(result, ArenaVerifyResponse)
+        assert "_ng_failure_class" not in result.model_dump()
+        assert result.mask_sample is False
+        assert result.failure_kind == JUDGE_NO_VERDICT
+        assert result.failure_reason == f"The judge gave no verdict for {expected}"
+        assert result.reward == 0.0
+        assert any(game.verdict is None for game in result.games)
+        assert result.policy_answer == "Answer."
+        assert result.response == request.response
+
+    async def test_verify_a_game_that_gets_a_verdict_when_asked_again_is_scored(self, server: ArenaResourcesServer):
+        self._setup_judge_texts(server, ["[[A>B]]", "The answer is [[B", "[[B>A]]"], [None, "max_output_tokens", None])
 
         result = await server.verify(self._make_verify_request("Answer."))
-        assert result.reward == approx(0.0)
-        assert result.games[0].verdict is None
-        assert result.games[1].verdict is None
+
+        assert server.server_client.post.await_count == 3
+        assert [game.verdict for game in result.games] == ["[[A>B]]", "[[B>A]]"]
+        assert result.reward == approx(1.0)
+        assert result.failure_kind is None
+        assert result.mask_sample is False
+
+    async def test_a_game_is_asked_until_a_verdict_up_to_its_attempts(self, server: ArenaResourcesServer):
+        # Game 1 answers at once; game 2's judge replies empty twice, then gives a verdict on its third call.
+        self._setup_judge_texts(server, ["[[A>B]]", "", "", "[[B>A]]"])
+
+        result = await server.verify(self._make_verify_request("Answer."))
+
+        assert server.server_client.post.await_count == 4
+        assert [game.verdict for game in result.games] == ["[[A>B]]", "[[B>A]]"]
+        assert result.reward == approx(1.0)
+        assert result.failure_kind is None
+
+    async def test_one_attempt_per_game_asks_no_game_again(self, server: ArenaResourcesServer):
+        server.config.judge_max_attempts_per_game = 1
+        self._setup_judge_texts(server, ["[[A>B]]", ""])
+
+        result = await server.verify(self._make_verify_request("Answer."))
+
+        assert server.server_client.post.await_count == 2
+        assert result.failure_kind == JUDGE_NO_VERDICT
+
+    async def test_a_game_that_gets_a_verdict_when_asked_again_completes_its_grading(
+        self, server: ArenaResourcesServer
+    ):
+        self._setup_judge_texts(server, ["[[A>B]]", "The answer is [[B", "[[B>A]]"], [None, "max_output_tokens", None])
+        verify = observe_verifier(server.verify, enabled=True)
+
+        with rollout_context("rescued"):
+            result = await verify(self._make_verify_request("Answer."))
+
+        # The rejected reply stays a dependency, but the grading completes on the verdict that replaced it.
+        (invocation,) = result.ng_verifier_invocations
+        (operation,) = invocation.grading_operations
+        assert operation.outcome == "completed"
+        assert sorted(dependency.response_id for dependency in operation.dependencies) == [
+            "judge-0",
+            "judge-1",
+            "judge-2",
+        ]
+        assert result.reward == approx(1.0)
+        # Saved, the row is settled: recovery asks for no other judge pass.
+        row = result.model_dump(mode="json") | {
+            "ng_trial_observations": {"verifier_invocations": [invocation.model_dump(mode="json")]}
+        }
+        assert reverification_cause(saved_row_evidence(row)) is None
+
+    @mark.parametrize(
+        "texts,reasons",
+        [
+            (["[[A>B]]", "", ""], [None, "content_filter", "content_filter"]),
+            (["unclear", "unclear", "still unclear", "no idea"], None),
+        ],
+        ids=["one-game-judged", "no-game-judged"],
+    )
+    async def test_a_row_still_without_verdict_is_final_and_never_judged_again(
+        self, server: ArenaResourcesServer, texts, reasons
+    ):
+        server.config.judge_max_attempts_per_game = 2
+        self._setup_judge_texts(server, texts, reasons)
+        verify = observe_verifier(server.verify, enabled=True)
+
+        with rollout_context("unjudged"):
+            result = await verify(self._make_verify_request("Answer."))
+
+        (invocation,) = result.ng_verifier_invocations
+        row = result.model_dump(mode="json") | {
+            "ng_trial_observations": {"verifier_invocations": [invocation.model_dump(mode="json")]}
+        }
+        # An evaluation-side failure that the trial gate counts exactly; recovery never judges its answer again.
+        assert result.failure_kind == JUDGE_NO_VERDICT
+        assert classify_failure(failure_kind=result.failure_kind) == FailureClass.EVALUATION
+        assert reverification_cause(saved_row_evidence(row)) is None
+
+    async def test_a_row_without_verdict_counts_against_max_rollout_failure_rate(self, server: ArenaResourcesServer):
+        server.config.judge_max_attempts_per_game = 2
+        self._setup_judge_texts(server, ["", "[[B>A]]", ""], ["content_filter", None, "content_filter"])
+        failed = (await server.verify(self._make_verify_request("Answer."))).model_dump(mode="json")
+        scored = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0)
+        rows = [failed | {"_ng_task_index": 0, "_ng_rollout_index": 0}] + [
+            scored | {"_ng_task_index": index, "_ng_rollout_index": 0} for index in range(1, 101)
+        ]
+
+        # 1 of 101 rows is within the 1% cap: the run scores, and the row is counted, not masked.
+        metrics = (await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))).agent_metrics
+
+        assert metrics.get("coverage/masked_rollouts", 0) == 0
+        assert metrics["rollout_failure_rate"] == approx(1 / 101)
+        assert metrics["parse_failure_rate"] == approx(1 / 101)
+        assert metrics["mean/reward"] == approx(100 / 101)
+        # 1 of 2 rows is above it: scoring fails instead of withholding the row.
+        with raises(ValueError, match="Too many failed rollouts"):
+            server.compute_metrics([[failed], [scored]])
+
+    @mark.parametrize(
+        "texts,reward",
+        [
+            (["[[A>B]]", "[[B>A]]"], 1.0),
+            (["[[A=B]]", "[[A=B]]"], 0.5),
+            (["[[BB]]", "[[BB]]"], 0.5),
+            (["[[B>A]]", "[[A>B]]"], 0.0),
+            (["[[A>B]]", "[[A>B]]"], 0.5),
+        ],
+    )
+    async def test_verify_genuine_verdicts_keep_their_scores(self, server: ArenaResourcesServer, texts, reward):
+        self._setup_judge_texts(server, texts)
+
+        result = await server.verify(self._make_verify_request("Answer."))
+
+        assert result.reward == approx(reward)
+        assert all(game.verdict is not None for game in result.games)
 
     async def test_verify_generation_only_skips_judge(self, server: ArenaResourcesServer):
         server.config.generation_only = True
@@ -1396,7 +1571,8 @@ class TestArenaResourcesServer:
         assert metrics["win_rate"] == approx(0.5, abs=0.05)
         assert metrics["verbosity_acceptance_rate"] == approx(0.5)
 
-    def test_compute_metrics_v3_unjudged_model_outputs_score_zero(self, config: ArenaResourcesServerConfig):
+    @mark.parametrize("category", ["lmarena_v3", "lmarena_v4"])
+    def test_compute_metrics_unjudged_model_outputs_score_zero(self, config: ArenaResourcesServerConfig, category):
         config.style_control_method = "reference_length"
         config.style_length_ratio_range = (0.5, 1.75)
         config.style_short_reference_max_tokens = 100
@@ -1407,7 +1583,7 @@ class TestArenaResourcesServer:
         reference_server = ArenaResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
         win = self._rollout("[[A>B]]", "[[B>A]]", reward=1.0)
-        win["category"] = "lmarena_v3"
+        win["category"] = category
         win["style_reference_token_count"] = 10
         truncated = {
             "reward": 0.0,
@@ -1418,12 +1594,29 @@ class TestArenaResourcesServer:
             "policy_answer": "Truncated answer",
             "policy_reasoning": "",
             "baseline_answer": "Baseline answer",
-            "category": "lmarena_v3",
+            "category": category,
             "style_reference_token_count": 10,
             "games": None,
         }
-        context_exceeded = truncated | {
+        # Rollouts saved before vllm_model marked context rejections carry no usage.
+        context_exceeded_without_marker = truncated | {
             "response": {"incomplete_details": {"reason": "max_output_tokens"}, "usage": None}
+        }
+        # vllm_model now reports zero usage for a context rejection and marks it in metadata.
+        context_exceeded = truncated | {
+            "response": {
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                "metadata": {"nemo_gym_context_window_exceeded": "true"},
+            }
+        }
+        # vllm_model also reports zero usage, without the marker, when the output budget alone exceeds the
+        # context window (invalid_output_token_parameter); that rejection stays an output-limit failure.
+        output_budget_rejected = truncated | {
+            "response": {
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            }
         }
         reasoning_only = truncated | {
             "response": {"status": "completed"},
@@ -1431,16 +1624,25 @@ class TestArenaResourcesServer:
             "policy_reasoning": "Reasoning without a final answer",
         }
 
-        metrics = reference_server.compute_metrics([[win], [truncated], [context_exceeded], [reasoning_only]])
+        metrics = reference_server.compute_metrics(
+            [
+                [win],
+                [truncated],
+                [context_exceeded_without_marker],
+                [context_exceeded],
+                [output_budget_rejected],
+                [reasoning_only],
+            ]
+        )
 
-        assert metrics["max_token_reached_rate"] == approx(1 / 4)
-        assert metrics["context_window_exceeded_rate"] == approx(1 / 4)
+        assert metrics["max_token_reached_rate"] == approx(2 / 6)
+        assert metrics["context_window_exceeded_rate"] == approx(2 / 6)
         assert metrics["rollout_failure_rate"] == approx(0.0)
-        assert metrics["reasoning_only_response_rate"] == approx(1 / 4)
+        assert metrics["reasoning_only_response_rate"] == approx(1 / 6)
         assert metrics["missing_judgment_rate"] == approx(0.0)
-        assert metrics["win_rate_no_SC"] == approx(1 / 4, abs=0.05)
-        assert metrics["win_rate"] == approx(1 / 4, abs=0.05)
-        assert metrics["verbosity_acceptance_rate"] == approx(1 / 4)
+        assert metrics["win_rate_no_SC"] == approx(1 / 6, abs=0.05)
+        assert metrics["win_rate"] == approx(1 / 6, abs=0.05)
+        assert metrics["verbosity_acceptance_rate"] == approx(1 / 6)
 
     @mark.parametrize("style_control_method", ["bradley_terry", "none"])
     def test_compute_metrics_v2_max_token_response_remains_failure(
@@ -1661,14 +1863,17 @@ class TestJudgeHttpError:
     _make_verify_request = TestArenaResourcesServer._make_verify_request
 
     async def test_a_judge_500_is_a_judge_failure_with_its_status_and_body_not_a_parse_error(
-        self, server: ArenaResourcesServer
+        self, server: ArenaResourcesServer, monkeypatch
     ):
         import aiohttp
         from aiohttp import web
         from aiohttp.test_utils import TestServer
 
-        from nemo_gym.base_resources_server import judge_failsafe
+        from nemo_gym.verification import judge as judge_module
+        from nemo_gym.verification import judge_failsafe
 
+        monkeypatch.setattr(judge_module, "_judge_retry_wait_s", lambda attempt: 0)
+        attempts = judge_module.JUDGE_CALL_MAX_ATTEMPTS
         body = "Error code: 429 - rate limit exceeded"
         hits = []
 
@@ -1693,4 +1898,6 @@ class TestJudgeHttpError:
         # The judge's real status and body are kept; the 429 in the body text classifies nothing.
         assert "ClientResponseError" in error and "500" in error and "ValidationError" not in error
         assert row["response"] == request.response.model_dump(mode="json")  # the saved answer is kept
-        assert len(hits) == 2  # one call per ordering, no extra request
+        # A 500 is retried up to the bounded attempts of one call; the ordering that exhausts them
+        # first cancels its sibling, so two orderings never make more than twice that bound.
+        assert attempts <= len(hits) <= 2 * attempts

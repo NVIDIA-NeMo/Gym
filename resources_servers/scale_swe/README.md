@@ -82,13 +82,65 @@ from a genuinely nondeterministic test so neither silently corrupts the other's 
 
 ## Running an agent
 
-`configs/scale_swe_opencode.yaml` wires the opencode sandboxed agent to
-`scale_swe_resources_server`, pointed at `data/scale_swe_training.jsonl`. It lives in a separate
-file rather than folded into `scale_swe.yaml` so golden-patch validation (which never touches an
-agent) doesn't need to pull in the agent's much larger sandbox/permission config.
+`configs/scale_swe_opencode.yaml` runs `opencode_agent` through `single_agent_turn` against
+`scale_swe_resources_server`, pointed at `data/scale_swe_training.jsonl`: the server lends the task sandbox to the
+agent session as described under Episode sessions below, and rows reach it through the `scale_swe` taskset. It lives
+in a separate file rather than folded into `scale_swe.yaml` so golden-patch validation (which never touches an agent)
+doesn't need to pull in the agent's much larger sandbox/permission config. The `opencode_agent` README still lists its
+session path as evaluation only, so check its token capture before you train on these rollouts.
 
 ```bash
 gym env start \
   --config resources_servers/scale_swe/configs/scale_swe_opencode.yaml \
   --config responses_api_models/vllm_model/configs/vllm_model.yaml
 ```
+
+`configs/scale_swe_opencode_legacy_agent.yaml` is deprecated. It wires `opencode_sandboxed_agent` to the same
+resources server through the `legacy_agent` relay, and that agent
+[will be removed](../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx) after the Environment
+Server migration.
+
+## Episode sessions
+
+An Environment Server such as `single_agent_turn` seeds with a `ResourcesSeedSessionRequest` whose
+`task_data` is the row. The reply lends the prepared task sandbox as `sandbox_access`. The session cookie
+names the session for `/verify`, and `/close_session` ends it.
+
+- **Seed.** A seed in golden-patch mode is refused with a 422. If `git rev-parse HEAD` does not name a commit
+  in the prepared sandbox, the seed fails with a retryable 503 and stops the sandbox: without a base commit,
+  the agent's patch could never be captured.
+- **Verify once, replay after.** Verification captures the agent's patch, stops the task sandbox and grades
+  the patch in a fresh sandbox. The session keeps its first verification. An identical retry gets it back,
+  and a different request gets a 409. A verification that ended before it replied, such as one its caller
+  cancelled, runs again on the patch it captured.
+- **No verdict is masked, not scored.** A verification without a verdict returns `mask_sample: true`, a
+  `failure_kind` (`verifier_error`, `provider_unavailable` or `session_lost`) and a `failure_reason`, and is
+  replayed like any other result. These count as no verdict:
+  - the capture could not reach the sandbox, or a capture command timed out or ended without an exit status
+    (nothing is graded, because an empty patch would read as a completed 0);
+  - the verifier exec ended without an exit status for a reason other than a timeout;
+  - the eval script exited before it reached the tests.
+
+  A verifier timeout stays a verdict, because a test the patch made hang must still score 0.
+- **A repository the agent broke scores 0.** If git itself exits non-zero on the repository the agent left,
+  the result is a completed 0 with `mask_sample: false`, and `failure_reason` names the git error. Examples
+  are a stale `.git/index.lock` from an interrupted git command, a deleted `.git`, or a pruned base commit.
+- **Close.** A repeated close, or a close for a session that was never seeded, succeeds. A seed after a close
+  is refused for `session_close_retry_window_seconds`, and a verify after a close is masked with
+  `failure_kind: session_lost`. A close waits for a seed or verify in progress on the session. Close stops the
+  task sandbox and any verifier sandbox whose stop has not succeeded yet.
+- **Stops.** Each stop waits for the provider's own stop, as on the other repository-task servers. A stop that
+  failed leaves the sandbox with the session: close then raises so the caller can retry, and a retried close or
+  shutdown starts it again. A task sandbox that does not stop after verify captured its patch fails that verify,
+  and a retry grades the captured patch. `sandbox_stop_timeout_seconds` is deprecated and ignored.
+- **Expiry.** A session that is never closed is closed by the server once its sandbox's `ttl_s` has passed
+  (24 hours without one). A verify after that is masked with `failure_kind: session_expired`, or `session_lost`
+  once the close retry window has passed.
+- **Shutdown.** When the server shuts down, it refuses new seeds and stops every sandbox it still holds, the
+  cookie path's included, after any request in progress on that session finishes. A stop that fails is logged,
+  and the provider's TTL reclaims the sandbox.
+
+The cookie path that an Agent's `/run` uses grades and masks the same way: a verification without a verdict
+(including a capture lost to infrastructure) is masked with a `failure_kind`, and a repository the agent broke
+scores a completed 0. It does not replay, and a verify that finds no task sandbox is masked with
+`failure_kind: session_lost`. A seed whose setup failed stops its sandbox, so a later verify grades nothing.
