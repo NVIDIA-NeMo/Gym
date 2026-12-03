@@ -351,11 +351,9 @@ def _evaluate_record(
     identities = [identity for call in calls if (identity := _replay_identity(call)) is not None]
     duplicated = sum(count - 1 for count in Counter(identities).values() if count > 1)
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
-    try:
-        ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
-    except PayloadUnavailable:
-        # An overflow whose conversation cannot be compared counts as it would without request payloads.
-        ended_on_error = True
+    # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
+    # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
+    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
 
     return RolloutDigest(
         task_index=task_index,

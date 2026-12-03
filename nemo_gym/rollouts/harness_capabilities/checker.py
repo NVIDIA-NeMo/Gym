@@ -1320,12 +1320,42 @@ class Inspector:
         }
 
 
+class PayloadsUnresolved(ValueError):
+    """A row keeps model-call requests only by reference, and they were not resolved before inspection."""
+
+
+def unresolved_payload_refs(record: dict | None) -> list[str]:
+    """The ``capture_file:call_index`` lines whose request a row's trajectory names but does not hold.
+
+    ``model_call_payloads: reference`` (and ``none``) leave ``model_calls[*].request`` and collector-built
+    ``turns[*].question`` empty with a ``payload_ref``; ``resolve_model_call_payloads`` fills them back in.
+    """
+    trajectory = _mapping(_mapping(record).get("ng_trajectory"))
+    lines: dict[str, None] = {}
+    for entries, field in ((trajectory.get("model_calls"), "request"), (trajectory.get("turns"), "question")):
+        for entry in _objects(entries):
+            ref = entry.get("payload_ref")
+            if isinstance(ref, dict) and entry.get(field) is None:
+                lines[f"{ref.get('capture_file')}:{ref.get('call_index')}"] = None
+    return list(lines)
+
+
 def inspect_record(record: dict | None, *, source: str = "record", scope: EvidenceScope = EvidenceScope()) -> dict:
     """Validate designated fields; absent required input fails applicable checks.
 
-    ``content.media`` validates image data, so a row that stores its images by reference (``row_media: reference``)
-    is refused with ``RowMediaUnavailable``; ``inspect_bundle`` restores such rows from the run first.
+    A row that keeps model-call requests by reference is refused with ``PayloadsUnresolved``: its empty requests
+    would read as failed request, media and previous-response checks. ``content.media`` validates image data, so a
+    row that stores its images by reference (``row_media: reference``) is refused with ``RowMediaUnavailable``.
+    ``inspect_bundle`` resolves and restores such rows from the run first.
     """
+    unresolved = unresolved_payload_refs(record)
+    if unresolved:
+        raise PayloadsUnresolved(
+            f"this row keeps {len(unresolved)} model-call request(s) only by reference (model_call_payloads), at "
+            f"capture lines {', '.join(unresolved[:5])}{', ...' if len(unresolved) > 5 else ''}; pass --capture-dir "
+            "with the run's model_call_capture_dir, or resolve the rows first with "
+            "nemo_gym.rollouts.resolve_model_call_payloads"
+        )
     require_inline_media(record, reader="Harness conformance (content.media)")
     inspector = Inspector(record, scope)
     inspector.model_calls()

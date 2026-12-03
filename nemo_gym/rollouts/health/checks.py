@@ -887,8 +887,18 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
 
 
 def _ended_on_failed_call(calls: Sequence[dict[str, Any]]) -> bool:
-    """Whether any model's own last call failed."""
-    return any(_chain_ended_on_failure(chain) for chain in _model_chains(calls).values())
+    """Whether any model's own last call failed, as ``rollout_ended_on_failed_model_call`` would flag it.
+
+    A model whose conversations cannot be compared (a request the row only references, with no capture to read it
+    from) leaves that check unobserved, so it is left out here too.
+    """
+    for chain in _model_chains(calls).values():
+        try:
+            if _chain_ended_on_failure(chain):
+                return True
+        except PayloadUnavailable:
+            continue
+    return False
 
 
 def _rollout_ended_on_failed_model_call(trajectory: dict[str, Any], subject: dict[str, int | str]) -> list[Finding]:

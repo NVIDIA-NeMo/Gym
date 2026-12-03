@@ -110,10 +110,12 @@ even for a row that keeps no payloads; it no longer reads their requests to do s
 |---|---|---|
 | `inline` (default) | Copied, as today | Copied |
 | `reference` | Omitted; `payload_ref` names the capture line | Copied |
-| `none` | Omitted | Omitted (as `include_model_call_payloads=False`) |
+| `none` | Omitted; `payload_ref` names the capture line of each model call, not of turns | Omitted |
 
-`payload_ref` is `{capture_file, call_index, model_call_id}`, relative to the run's `model_call_capture_dir`.
-`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dirs)` restores both omitted fields, and leaves a
+`payload_ref` is `{capture_file, call_index, model_call_id}`, relative to the run's `model_call_capture_dir`. A
+`none` row keeps it on model calls so the health check can read a conversation's opening from the capture;
+`include_model_call_payloads=False` keeps call metadata only, with no `payload_ref`.
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dirs)` restores the omitted fields it names, and leaves a
 reference whose line is unreadable or now holds another call. The turns are those Gym builds from captured calls; a
 turn an agent publishes in its own trajectory keeps its question.
 Responses stay inline: each holds only its own call's output, so they grow linearly, and the health checks and the

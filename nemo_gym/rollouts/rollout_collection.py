@@ -1038,7 +1038,8 @@ async def enrich_run_result(
     from the record. Harness output and reward are never modified. A row that names no task (no task id field,
     task index or trajectory identity) gets no ``ng_trajectory`` rather than a guessed task id.
     ``model_call_payloads`` says where the record keeps each call's request: ``inline`` copies it, ``reference``
-    names its capture line (``payload_ref``), ``none`` keeps call metadata only, as ``include_payloads=False`` does.
+    names its capture line (``payload_ref``), ``none`` keeps call metadata and that ``payload_ref`` but no request or
+    response. ``include_payloads=False`` keeps call metadata only.
     ``delete_capture`` removes the rollout's capture file once it has been merged, so it requires inline payloads.
     A record an earlier ``reference`` enrichment left referencing its requests gets them copied in; while one stays
     only referenced, its capture is kept. The deletion starts in a worker thread as this returns and is not awaited,
@@ -1097,6 +1098,9 @@ async def _enrich_run_result(
     redacted = _has_observation_gap(result, "multimodal_history_redacted")
     # What the record keeps of each call's payloads: none when they are redacted or not wanted.
     kept: ModelCallPayloads = model_call_payloads if include_payloads and not redacted else "none"
+    # `none` asked for by name still names each call's capture line (`payload_ref`), so the health check can read a
+    # conversation's opening from the capture; payloads left out for redaction or `include_payloads=False` do not.
+    names_lines = kept == "none" and model_call_payloads == "none" and include_payloads and not redacted
     if capture_dirs and (
         not no_persist
         or NG_AGENT_OBSERVATIONS_KEY in result
@@ -1138,7 +1142,8 @@ async def _enrich_run_result(
                 for call in trajectory.get("model_calls", []):
                     call["request"] = None
                     call["response"] = None
-                    call.pop("payload_ref", None)
+                    if not names_lines:
+                        call.pop("payload_ref", None)
                 for turn in trajectory.get("turns", []):
                     turn.pop("payload_ref", None)
                 if trajectory_schema_version == "2.0":
@@ -1163,9 +1168,10 @@ async def _enrich_run_result(
     if kept == "none":
         capture = result.get("ng_model_call_capture")
         calls = capture.get("calls") if isinstance(capture, dict) else None
+        dropped = ("request", "response", "request_raw", "response_raw") + (() if names_lines else ("payload_ref",))
         for call in calls if isinstance(calls, list) else []:
             if isinstance(call, dict):
-                for key in ("request", "response", "request_raw", "response_raw", "payload_ref"):
+                for key in dropped:
                     call.pop(key, None)
 
     # Assembles ng_perf from ng_trajectory when observability is enabled.

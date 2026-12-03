@@ -2369,13 +2369,15 @@ def test_an_unreadable_referenced_request_leaves_its_check_unobserved(tmp_path: 
     if captures == "not readable":
         _make_unreadable(tmp_path / "model-calls" / "0-0.capture.jsonl")
 
-    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=capture_dirs).rollouts
+    result = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=capture_dirs)
+    [digest] = result.rollouts
 
     assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
     assert "rollout_ended_on_failed_model_call" in digest.unobserved
     assert "check_execution_error" not in {finding.check for finding in digest.findings}
-    # As without request payloads: the last call failed, and nothing shows it was answered in its conversation.
-    assert digest.ended_on_error is True
+    # `ended_on_error` counts what that check would flag; an unobserved check flags nothing, so it is left out.
+    assert digest.ended_on_error is False
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
 
 
 def test_a_referenced_line_that_now_holds_another_call_leaves_the_check_unobserved(tmp_path: Path) -> None:

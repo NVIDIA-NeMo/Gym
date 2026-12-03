@@ -113,7 +113,90 @@ def test_each_payload_mode_attaches_what_it_promises(tmp_path: Path, capture_for
                 "model_call_id": f"c{index}",
             }
         else:
-            assert not {"request", "response", "request_raw", "response_raw", "payload_ref"} & set(call)
+            # No payload, but the capture line is named, so a reader that needs the request can read it.
+            assert not {"request", "response", "request_raw", "response_raw"} & set(call)
+            assert call["payload_ref"] == {
+                "capture_file": "0-0.capture.jsonl",
+                "call_index": index,
+                "model_call_id": f"c{index}",
+            }
+
+
+def test_a_merge_told_only_to_leave_out_payloads_names_no_capture_line(tmp_path: Path) -> None:
+    """``include_payloads=False`` without ``model_call_payloads`` keeps call metadata only, as before."""
+    _capture_session(CaptureStore(tmp_path, capture_format="delta"), "0-0", 3)
+    record = _record(3)
+
+    merge_model_call_capture_into_record(record, [tmp_path], include_payloads=False)
+
+    calls = record["ng_model_call_capture"]["calls"]
+    assert not any({"request", "response", "request_raw", "response_raw", "payload_ref"} & set(call) for call in calls)
+
+
+@pytest.mark.parametrize("schema_version", ["1.0", "2.0"])
+async def test_a_none_row_names_each_calls_capture_line_and_no_payload(tmp_path: Path, schema_version: str) -> None:
+    """``model_call_payloads: none`` keeps neither request nor response, but each model call keeps its ``payload_ref``
+    (turns keep none), so the requests resolve from the capture like a ``reference`` row's."""
+    written = _capture_session(CaptureStore(tmp_path, capture_format="delta"), "0-0", 3)
+    record = _record(3)
+
+    await enrich_run_result(
+        _row(),
+        record,
+        capture_dirs=[tmp_path],
+        observability_enabled=True,
+        model_call_payloads="none",
+        trajectory_schema_version=schema_version,
+    )
+
+    refs = [
+        {"capture_file": "0-0.capture.jsonl", "call_index": index, "model_call_id": f"c{index}"} for index in range(3)
+    ]
+    calls = record["ng_model_call_capture"]["calls"]
+    assert not any({"request", "response", "request_raw", "response_raw"} & set(call) for call in calls)
+    assert [call["payload_ref"] for call in calls] == refs
+    trajectory = record["ng_trajectory"]
+    assert all(call.get("request") is None and call.get("response") is None for call in trajectory["model_calls"])
+    assert [call["payload_ref"] for call in trajectory["model_calls"]] == refs
+    assert not any("payload_ref" in turn for turn in trajectory["turns"])
+    resolved = resolve_model_call_payloads(trajectory, [tmp_path])
+    assert [call["request"] for call in resolved["model_calls"]] == [exchange["request"] for exchange in written]
+
+
+async def test_a_none_row_lets_health_compare_conversations_through_the_capture(tmp_path: Path) -> None:
+    """An overflow after the model answered in the same conversation is the model's own end. A ``none`` row keeps no
+    request, so health reads the conversation's opening from the capture: not flagged with the capture dirs, and
+    unobserved without them, never a finding."""
+    from nemo_gym.rollouts.rollout_health import run_health_checks
+
+    captures = tmp_path / "model-calls"
+    store = CaptureStore(captures, capture_format="delta")
+    history = [{"role": "user", "content": "Solve the task."}]
+    store.record("0-0", _exchange("c0", history, "step 0"))
+    overflow = _exchange("c1", history + [{"type": "function_call_output", "call_id": "t0", "output": "o"}], "")
+    overflow.update(
+        status_code=400,
+        upstream_status_code=400,
+        upstream_attempted=True,
+        error_category="context_length_exceeded",
+        response_source="upstream",
+        response={"error": {"code": "context_length_exceeded"}},
+    )
+    store.record("0-0", overflow)
+    record = _record(2)
+    await enrich_run_result(
+        _row(), record, capture_dirs=[captures], observability_enabled=True, model_call_payloads="none"
+    )
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+
+    [with_capture] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[captures]).rollouts
+    [without] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in with_capture.findings}
+    assert "rollout_ended_on_failed_model_call" not in with_capture.unobserved
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in without.findings}
+    assert "rollout_ended_on_failed_model_call" in without.unobserved
 
 
 @pytest.mark.parametrize("schema_version", ["1.0", "2.0"])
