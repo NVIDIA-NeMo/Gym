@@ -28,6 +28,9 @@ of the `test` split and downloads it at run time. Nothing from the dataset is co
 | `hle_diamond/opencode_hle_tools_full` | 1000 (272 with an image) | `prompts/opencode.yaml`, baked at prepare time by `prepare_opencode_legacy.py` | `opencode_hle_tools` over the full set on the same agent session: the comparable denominator for the published with-tools column; image rows reach the model through OpenCode's file attachment (Image questions through OpenCode); needs a vision-capable policy model and the OpenSandbox provider |
 | `hle_diamond/pi_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on Pi: the same `web_tools` server, enforced egress, judge settings and environment note, with `pi_agent` in the Pi target of the reference image; needs the OpenSandbox provider (see Upstream web tools on Pi) |
 | `hle_diamond/hermes_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on Hermes: the same `web_tools` server, enforced egress and judge settings, with `hermes_agent` in the harness-free target of the reference image; needs the OpenSandbox provider (see Upstream web tools on Hermes) |
+| `hle_diamond/codex_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on Codex: the same `web_tools` server, enforced egress and judge settings, with `codex_agent` at Codex CLI 0.144.4 in the Codex target of the reference image; needs the OpenSandbox provider (see Upstream web tools on Codex) |
+| `hle_diamond/openclaw_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on OpenClaw: the same `web_tools` server, enforced egress and judge settings, with `openclaw_agent` in the harness-free target of the reference image; needs the OpenSandbox provider (see Upstream web tools on OpenClaw) |
+| `hle_diamond/opencode2_hle_tools` | 728 | `prompts/opencode.yaml` | `opencode_hle_tools` on OpenCode 2: the same agent, `web_tools` server, enforced egress, judge settings and environment note, with OpenCode 2.3.2 in the OpenCode 2 target of the reference image; needs the OpenSandbox provider; selectable with `--benchmark`, not listed (see Upstream web tools on OpenCode 2) |
 | `hle_diamond/opencode_legacy_agent`, `hle_diamond/opencode_search_legacy_agent`, `hle_diamond/pi_legacy_agent`, `hle_diamond/pi_search_legacy_agent`, `hle_diamond/opencode_reference_legacy_agent` | 728 | `prompts/opencode.yaml` | deprecated: the text presets above as they ran before agent sessions, on `opencode_sandboxed_agent` / `pi_sandboxed_agent` |
 
 Two composable overrides live next to the presets and are not benchmarks (no dataset, not listed by
@@ -45,16 +48,21 @@ the default and the text subset is the variant. A `hle_diamond/text` run covers 
 `pi_search` run the 728 text rows, as `benchmarks/hle`'s presets do, so with-tools numbers from them
 cover 728/1000 questions. They run `opencode_agent` and `pi_agent` in agent sessions (Sandboxed agents
 (with tools) > Agent sessions) with the shared settings of `benchmarks/hle`'s presets.
+`pi_hle_tools`, `opencode2_hle_tools`, `hermes_hle_tools`, `codex_hle_tools` and `openclaw_hle_tools` run the
+same 728 text rows in agent sessions of `pi_agent`, `opencode_agent`, `hermes_agent`, `codex_agent` and
+`openclaw_agent`; none of the five has a full-set variant.
 `opencode_hle_tools_full` runs `opencode_hle_tools` over all 1000 rows on the same agent session: the
 `opencode_agent` session accepts the user turn's `input_image` parts, stages each decoded image into the
 sandbox and attaches it with `opencode run --file`, so the image reaches the model call as an `image_url`
 part (Sandboxed agents (with tools) > Image questions through OpenCode). `opencode_full` and
 `opencode_search_full` run all 1000 the same way on the deprecated `opencode_sandboxed_agent`. The
 deprecated Pi adapter accepts `input_text` parts only, so no Pi preset covers the image rows. The search
-presets and `opencode_hle_tools` are selectable with `--benchmark` but, exactly like `hle/opencode_search`
-and `hle/pi_search`, do not appear in `gym list benchmarks` because they extend another preset without
-redeclaring the dataset; `hle_diamond/opencode_reference` restates it (its header says why) and is listed,
-and `hle_diamond/opencode_hle_tools_full` declares its own dataset and is listed too.
+presets, `opencode_hle_tools` and `opencode2_hle_tools` are selectable with `--benchmark` but, exactly like
+`hle/opencode_search` and `hle/pi_search`, do not appear in `gym list benchmarks` because they extend another
+preset without redeclaring the dataset; `hle_diamond/opencode_reference` restates it (its header says why)
+and is listed, `hle_diamond/opencode_hle_tools_full` declares its own dataset and is listed too, and so are
+`pi_hle_tools`, `hermes_hle_tools`, `codex_hle_tools` and `openclaw_hle_tools`, whose agents declare the
+dataset.
 
 **Deprecated relay presets.** A preset named `*_legacy_agent` runs a deprecated sandboxed agent
 (`opencode_sandboxed_agent` or `pi_sandboxed_agent`) behind the `legacy_agent` relay and goes away
@@ -480,6 +488,20 @@ multipleChoice):
   one `task` call the model made anyway came back as "Model tried to call unavailable tool 'task'".
   Before opencode_agent.yaml's `tools` map was removed, the same probe fetched the page and ran the
   subagent.
+- `skill` and `question` on `opencode2_hle_tools`: `opencode_agent` gives OpenCode 2.3.2 the same permission
+  rules as OpenCode 1 and appends `execute: deny`, yet every captured policy call of that preset (8 in the
+  2-row run of 2026-11-26, 7 in the long-reply row of 2026-12-01) offered `skill` and `question` next to
+  `edit`, `glob`, `grep`, `read`, `shell`, `write` and the two `web_tools_*` tools; `webfetch`, `websearch`
+  and `subagent` were not offered. No captured call used `skill` or `question`, and no message listed a
+  skill. Read from OpenCode's source at tag `v2.3.2`, not run: OpenCode withholds a tool only when the last
+  rule naming it denies every resource, and its browser plugin appends a rule for its own `browser` skill
+  after the configured ones, so `skill: deny` no longer hides the tool; a `skill` call is still checked
+  against all rules, under which `skill: deny` refuses every skill. What a `skill` or `question` call returns
+  in a run has not been observed.
+- The `*_hle_tools` presets on Pi, OpenCode 2, Hermes, Codex and OpenClaw have run one or two rows each
+  (their sections and OpenSandbox cell runs): no score, no image row, and none at the committed 14,400 s
+  run budget. What the model is sent for a long `web_fetch` reply differs by harness (Long `web_fetch`
+  replies), and `codex_hle_tools` runs Codex CLI 0.144.4 where upstream ran 0.155.1 (harness mapping).
 - A session's sandbox is created at seed, before the agent's own concurrency limit (`concurrency:
   512`) applies. `pi_agent` waits for a slot only when the activation starts, outside the run
   budget, while the sandbox idles and its TTL runs, so a long wait can use up the 1,800 s of TTL
@@ -521,8 +543,11 @@ Commands that were run from the repository root with `hf_token`, `policy_base_ur
 gym eval prepare --benchmark hle_diamond        # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl (272 with an image)
 gym eval prepare --benchmark hle_diamond/text   # Wrote 728 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_text.jsonl (skipped 272 image questions)
 gym eval prepare --benchmark hle_diamond/opencode_full  # Wrote 1000 problems to benchmarks/hle_diamond/data/hle_diamond_benchmark_opencode_full.jsonl (272 with an image)
-gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, hle_diamond/pi_hle_tools, hle_diamond/hermes_hle_tools, and the listed *_legacy_agent presets
+gym list benchmarks | grep hle_diamond          # hle_diamond, hle_diamond/text, hle_diamond/opencode, hle_diamond/pi, hle_diamond/opencode_reference, hle_diamond/opencode_full, hle_diamond/opencode_hle_tools_full, hle_diamond/pi_hle_tools, hle_diamond/hermes_hle_tools, hle_diamond/codex_hle_tools, hle_diamond/openclaw_hle_tools, hle_diamond/opencode_legacy_agent, hle_diamond/pi_legacy_agent, hle_diamond/opencode_reference_legacy_agent
 ```
+
+Those 14 names are the whole list (rerun 2026-12-03). The search presets, `opencode_hle_tools` and
+`opencode2_hle_tools` are selectable with `--benchmark` and not listed (Scope).
 
 `gym eval prepare --benchmark hle_diamond/opencode_hle_tools_full` prepares the same
 `hle_diamond_benchmark_opencode_full.jsonl` (same `prepare_script`); the 2026-11-18 pilot below ran the
@@ -698,11 +723,11 @@ gym eval run --benchmark hle_diamond/opencode --split benchmark --model-type lit
   `entrypoint: [sleep, infinity]`, so container lifetime relies on the agent's cleanup. Check
   `docker ps -a --filter label=nemo-gym.sandbox` after every run.
 - The first run builds per-server `uv` virtual environments and needs PyPI access from the host.
-- The search presets, `opencode_hle_tools` and `opencode_hle_tools_full` additionally need `TAVILY_API_KEY`;
+- The search presets, every `*_hle_tools` preset and `opencode_hle_tools_full` additionally need `TAVILY_API_KEY`;
   `opencode_hle_tools_full` also needs a vision-capable policy model (`--benchmark hle_diamond/opencode_hle_tools_full`
   in the acknowledged command below, otherwise unchanged).
-- `hle_diamond/opencode_reference`, `hle_diamond/opencode_hle_tools` and `hle_diamond/opencode_hle_tools_full`
-  (all three on the reference agent, which the override addresses by name) are
+- `hle_diamond/opencode_reference`, `hle_diamond/opencode_hle_tools`, `hle_diamond/opencode_hle_tools_full` and
+  `hle_diamond/opencode2_hle_tools` (all four on the reference agent, which the override addresses by name) are
   refused by this override until the run is acknowledged as egress-unrestricted: without `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS=egress-not-restricted` the
   agent's `network_access` resolves to a refusal string and the agent server stops at start with
   `Input should be 'inherit', 'model_only' or 'model_and_tools' [... input_value='refused - ...']`
@@ -728,11 +753,30 @@ gym eval run --benchmark hle_diamond/opencode --split benchmark --model-type lit
   The last override pair is the host-networking form described above, written as overrides instead
   of editing the file (`use_absolute_ip=false` is correct only because the container shares the
   host's network namespace). Reference preset below records the run.
+- `hle_diamond/pi_hle_tools`, `hle_diamond/hermes_hle_tools`, `hle_diamond/codex_hle_tools` and
+  `hle_diamond/openclaw_hle_tools` each run their own reference agent, and the override has a block for each
+  with the same refusal, acknowledgement and note. A test holds the refusal for each; the stop at server
+  start was run for the OpenCode reference agent only. With the acknowledgement they run with the command
+  above, the preset's `--benchmark` value, `TAVILY_API_KEY` and the preset's image variable:
+
+  | Preset | Agent the override addresses | Image variable (default) |
+  | --- | --- | --- |
+  | `opencode_reference`, `opencode_hle_tools`, `opencode_hle_tools_full` | `hle_diamond_opencode_reference_agent` | `OPENCODE_REFERENCE_SANDBOX_IMAGE` (`gym-opencode-hle-reference:local`) |
+  | `opencode2_hle_tools` | `hle_diamond_opencode_reference_agent` | `OPENCODE2_REFERENCE_SANDBOX_IMAGE` (`gym-opencode2-hle-reference:local`) |
+  | `pi_hle_tools` | `hle_diamond_pi_reference_agent` | `PI_REFERENCE_SANDBOX_IMAGE` (`gym-pi-hle-reference:local`) |
+  | `hermes_hle_tools` | `hle_diamond_hermes_reference_agent` | `HERMES_REFERENCE_SANDBOX_IMAGE` (`gym-hle-reference-bare:local`) |
+  | `codex_hle_tools` | `hle_diamond_codex_reference_agent` | `CODEX_REFERENCE_SANDBOX_IMAGE` (`gym-codex-hle-reference:local`) |
+  | `openclaw_hle_tools` | `hle_diamond_openclaw_reference_agent` | `OPENCLAW_REFERENCE_SANDBOX_IMAGE` (`gym-hle-reference-bare:local`) |
+
+  The 1- and 2-row local runs recorded in the sections of `pi_hle_tools`, `opencode2_hle_tools`,
+  `hermes_hle_tools`, `codex_hle_tools` and `openclaw_hle_tools` used this recipe with host networking,
+  `++default_host=<host IP>` and a 1,800 s run budget in place of the presets' 14,400 s.
 
 ### Reading sandboxed results
 
 - Agent-session rows (`opencode`, `opencode_search`, `opencode_hle_tools`, `opencode_hle_tools_full`, `pi`,
-  `pi_search`, `opencode_reference`) carry the agent's own `response.status` (`completed`, or `incomplete` at a limit), its observations in
+  `pi_search`, `opencode_reference` and the `*_hle_tools` presets on Pi, OpenCode 2, Hermes, Codex and
+  OpenClaw) carry the agent's own `response.status` (`completed`, or `incomplete` at a limit), its observations in
   `ng_agent_observations`, and `failure_kind` / `failure_reason` on an episode the Environment Server
   could not grade. Their aggregate carries the partition slices and `judgement_parsing_issue_rate`.
   The rest of this list describes the sandboxed-agent rows of the relay presets (`*_legacy_agent`,
@@ -1188,7 +1232,7 @@ all at upstream commit `22ed3074b1e7b134bcbc09028d0ba320839b0655`: <!-- pragma: 
 
 | Upstream requirement (`docs/evaluation-with-tools.md` at `22ed3074b1e7b134bcbc09028d0ba320839b0655` <!-- pragma: allowlist secret -->, and `hle_eval/` at the same commit) | Status | Where, and why |
 | --- | --- | --- |
-| §1 Disable internet access from the code sandbox, including downloads and package installation | matched (OpenSandbox) | `network_access: model_and_tools` becomes a deny-all OpenSandbox network policy that allows the model server's host and the `web_tools` host; any other provider fails closed (`sandbox_docker_local.yaml` lifts it only behind `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS`, label the run). The image has no `curl`, `git` or Node; `pip` is present and has no network. Gate: the OpenSandbox server must run egress mode `dns+nft` (in `dns` mode a hard-coded IP bypasses the policy); that is a deployment setting, not Gym config, and no OpenSandbox run of this preset exists yet. |
+| §1 Disable internet access from the code sandbox, including downloads and package installation | matched (OpenSandbox) | `network_access: model_and_tools` becomes a deny-all OpenSandbox network policy that allows the model server's host and the `web_tools` host; any other provider fails closed (`sandbox_docker_local.yaml` lifts it only behind `HLE_DIAMOND_ACK_UNRESTRICTED_EGRESS`, label the run). The image has no `curl`, `git` or Node; `pip` is present and has no network. Gate: the OpenSandbox server must run egress mode `dns+nft` (in `dns` mode a hard-coded IP bypasses the policy); that is a deployment setting, not Gym config. The only OpenSandbox run of this preset is one row (OpenSandbox cell runs); on that cell a connection from the sandbox to a raw public IP address timed out, and the deployment's mode setting was not read. |
 | §1 External information is available only through `web_search` and `web_fetch` | matched | `web_tools` is the only tool server; OpenCode's `webfetch`, `websearch` and `task` are denied. Residual: `/seed_session` is unauthenticated, so a sandbox can seed a fresh session and search without the span rule for the real question (NVIDIA-NeMo/Gym#5845); the blocklist families do not depend on the seed. |
 | §1 Network access for the evaluated model is separate from task internet access | matched | The sandbox reaches the model server's host and the `web_tools` host, nothing else: the judge resources server and the judge model pin `host: 127.0.0.1`, which wins over `absolute_ip_server_types`. OpenSandbox's policy is per host, so every port of those two hosts is open. |
 | §2 Python 3.11.16 with a shell | matched | The reference image: `python:3.11.16-slim-bookworm` at a pinned digest, `python --version` asserted at build, bash from the base image. |
@@ -1209,7 +1253,7 @@ all at upstream commit `22ed3074b1e7b134bcbc09028d0ba320839b0655`: <!-- pragma: 
 | §3 `web_search`: check the query before the backend; filter every result by URL, title and snippet; refuse a blocked `site:` domain or a long verbatim span of the question | matched | Query check before the Tavily call; per-result filter; `site:` operands parsed to hostnames (a non-hostname operand is refused); span rule at 8 consecutive words (upstream states no length; the 8 is Gym's choice); a session without a seeded question fails closed. |
 | §3 `web_fetch`: check the URL before fetching, including blocked URLs inside proxy/archive links after percent-decoding; after fetching check title and Markdown; apply to cached responses too | matched | Breadth-first expansion through percent-decoding, WHATWG normalisation and archive/proxy wrappers before any fetch; the final URL, title and Markdown as served are checked on fresh fetches and on cache hits (a blocklist change evicts a cached page). |
 | §3 Log blocked calls and the matching rule for auditing | matched | Every refusal at WARNING with family, rule, where and a 200-character subject, emitted without `--verbose`. Dropped search results are logged with the same fields at INFO, shown only under `--verbose`. |
-| §4 Run each model through its provider's harness (Claude Code 2.1.278/2.1.280, Codex CLI 0.155.1, Gemini CLI 0.60.0, Muse Code 1.3.0) | cannot match | OpenCode 1.17.11 (binary digest checked in the sandbox and at image build) for every model, with OpenCode's own system prompt ahead of the instruction. The harness mapping below says what each row would take in Gym. |
+| §4 Run each model through its provider's harness (Claude Code 2.1.278/2.1.280, Codex CLI 0.155.1, Gemini CLI 0.60.0, Muse Code 1.3.0) | cannot match (this preset) / other release (`codex_hle_tools`) | This preset runs OpenCode 1.17.11 (binary digest checked in the sandbox and at image build) for every model, with OpenCode's own system prompt ahead of the instruction. Of the presets that run this setup on other harnesses, only `codex_hle_tools` runs one upstream used, at Codex CLI 0.144.4 where upstream ran 0.155.1. The harness mapping below lists both sides. |
 | `run_model_predictions.py`: `SYSTEM_PROMPT` verbatim | matched (text) / cannot match (placement) | The text is byte-exact (tested). Upstream sends it as the system message with the bare question as the user message; here it follows the question in one user message behind OpenCode's native prompt. Upstream's with-tools runs went through vendor CLIs whose prompt delivery is undocumented, so no placement is provably theirs; this one is stated. |
 | `run_judge_results.py`: `JUDGE_PROMPT`, structured `correct: yes\|no` | matched (criteria) / cannot match (parse) | `benchmarks/hle/prompts/judge.txt` carries the same criteria with three label renames (`Judgement:`, `Reasoning:`, `Confidence:`), upstream's `0\|\%\|` / `100\|\%\|` spelled `0%` / `100%`, and one blank line fewer; the verdict is the last `Judgement: yes\|no` label in free text, case-insensitive, not a schema-enforced field. |
 | Judge model `o3-mini-2025-01-31` | cannot match (snapshot) | Compose `judge_openai.yaml` (every documented run line does); the gateway stopped serving o3-mini on 2026-11-28, so `HLE_DIAMOND_JUDGE_MODEL` defaults to the gateway alias `openai/openai/gpt-5.6-luna` at medium effort (the Artificial Analysis answer matcher), whose served snapshot is neither pinned nor echoed. Record alias, effort and run date. Without the override the policy grades itself. |
@@ -1229,12 +1273,28 @@ Harness mapping for §4, from the agents Gym has today:
 | Upstream harness | Gym status |
 | --- | --- |
 | Claude Code 2.1.278 / 2.1.280 | `responses_api_agents/claude_code_agent` pins an exact version but rejects `network_access: model_and_tools` and remote MCP tool grants, so it cannot carry `web_tools`: adapter change needed before a preset. |
-| Codex CLI 0.155.1 | `responses_api_agents/codex_agent` supports sandboxed sessions, MCP grants and `model_and_tools`; a preset needs the Codex runtime baked into the reference image (a restricted sandbox cannot download it) and a parsing smoke at 0.155.1, which is outside its tested version (0.144.4). |
+| Codex CLI 0.155.1 | `hle_diamond/codex_hle_tools` runs `responses_api_agents/codex_agent` with the `web_tools` grant under `model_and_tools`, at Codex CLI 0.144.4, the release `codex_agent` pins and tests, baked into the `codex` target of the reference image (a restricted sandbox cannot download it). The release is not upstream's: no run at 0.155.1 is recorded here, and that release is outside the adapter's tested version. |
 | Gemini CLI 0.60.0 | no Gym agent. |
 | Muse Code 1.3.0 | no Gym agent. |
 
-Two residual differences from upstream's wrapper remain in every row above, and a with-tools number from
-this preset should state both:
+The presets that run this setup, by harness. Only the Codex row is a harness upstream ran, and at another
+release; a number from any other row is a number on a harness upstream did not use:
+
+| Preset | Gym agent | Release run here | Release upstream ran | Reference image target |
+| --- | --- | --- | --- | --- |
+| `opencode_hle_tools`, `opencode_hle_tools_full` | `opencode_agent` | OpenCode 1.17.11 | not an upstream harness | default (`runtime`), binary in the image |
+| `opencode2_hle_tools` | `opencode_agent` | OpenCode 2.3.2 | not an upstream harness | `opencode2`, binary in the image |
+| `pi_hle_tools` | `pi_agent` | Pi 1.5.2 | not an upstream harness | `pi`, Pi and a private Node in the image |
+| `hermes_hle_tools` | `hermes_agent` | Hermes v0.23.2 | not an upstream harness | `bare`; the Agent Server uploads Hermes's runtime |
+| `codex_hle_tools` | `codex_agent` | Codex CLI 0.144.4 | Codex CLI 0.155.1 | `codex`, the CLI and a private Node in the image |
+| `openclaw_hle_tools` | `openclaw_agent` | OpenClaw 2026.11.5 | not an upstream harness | `bare`; the Agent Server uploads OpenClaw's runtime |
+
+Each release is the one the preset or its agent's configuration pins (`opencode_version`, `pi_version`,
+`codex_version`, `openclaw_version`, and the Hermes source pinned in `hermes_agent`'s `pyproject.toml`).
+
+Two residual differences from upstream's wrapper remain in every row of the fidelity table and on every
+preset above, which all use the same `web_tools` server; a with-tools number from any of them should state
+both:
 
 - Backend: the protocol names no search or extraction provider, and this server uses Tavily (`/search`
   at `max_results: 20`, `search_depth: advanced`; `/extract` in Markdown). Which pages a query
