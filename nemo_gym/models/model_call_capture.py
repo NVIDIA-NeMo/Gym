@@ -878,7 +878,9 @@ def _with_report_field(payload: dict[str, Any], report: Optional[dict]) -> dict[
     return payload if report is None else {**payload, FailureHeader.STREAM_FIELD: report}
 
 
-_RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+# The typed stream events that end a stream and carry its failure report: Responses terminal events and Messages
+# ``message_stop``. A Chat stream carries it on its last chunk.
+_REPORTING_STREAM_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed", "message_stop"})
 
 
 def _is_chat_done(event: str | bytes) -> bool:
@@ -887,7 +889,8 @@ def _is_chat_done(event: str | bytes) -> bool:
 
 
 def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | bytes:
-    """``event`` with the report added to its data object when it is a terminal Responses event or a Chat chunk."""
+    """``event`` with the report added to its data object when it is a terminal Responses event, a Messages
+    ``message_stop`` or a Chat chunk."""
     if report is None:
         return event
     text = event.decode("utf-8") if isinstance(event, bytes) else event
@@ -896,7 +899,7 @@ def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | byt
         if not line.startswith("data: ") or line == "data: [DONE]":
             continue
         payload = json.loads(line[len("data: ") :])
-        if payload.get("type", "chat.completion.chunk") not in _RESPONSES_TERMINAL_EVENTS and "choices" not in payload:
+        if payload.get("type", "chat.completion.chunk") not in _REPORTING_STREAM_EVENTS and "choices" not in payload:
             return event
         lines[index] = "data: " + json.dumps(_with_report_field(payload, report))
         joined = "\n".join(lines)
@@ -1493,6 +1496,9 @@ class _CaptureMiddleware:
                 ttft_ms=ttft_ms,
                 response_raw=response_raw,
                 execution=request_state.get("nemo_gym_model_execution"),
+                # A stream that opened before its call failed reports the failure in its last event and
+                # returns normally; the route leaves the handled exception here.
+                failure=request_state.get("nemo_gym_streamed_failure"),
                 caller_server=caller_server,
             )
 

@@ -955,8 +955,10 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         HTTP client that bounds the wait for them (the Claude Code CLI's gives up after 300 s and
         re-sends the request) abandons every longer generation. So a streaming call still running
         after ``_MESSAGES_KEEPALIVE_SECONDS`` opens the stream and holds it with SSE comments, which
-        Anthropic clients skip; the events that follow are unchanged. A call that fails after the
-        stream opened ends it with an Anthropic ``error`` event instead of an HTTP error status.
+        Anthropic clients skip. A call that fails after the stream opened ends it with an Anthropic
+        ``error`` event instead of an HTTP error status. The headers went out before the call ended, so
+        that ``error`` event, or the ``message_stop`` of a call that succeeds, carries the request's
+        failure report.
         """
         params = _ANTHROPIC_CONVERTER.anthropic_request_to_responses(body)
 
@@ -999,14 +1001,17 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                 try:
                     anthropic_response = to_anthropic(await pending)
                 except Exception as exc:
-                    # The stream is already open, so only an error event can report the failure.
+                    # The stream is already open, so only an error event can report the failure. The
+                    # handler returns normally, so capture reads the handled failure from the request state.
+                    request.state.nemo_gym_streamed_failure = exc
                     yield self._streamed_messages_failure_event(exc, _stream_report(failure_log, exc))
                     return
                 # Capture finalization and serialization failures must propagate:
                 # an error event would hide an invalid capture.
                 streamed = await served_stream(anthropic_response)
+                report = _stream_report(failure_log, None)
                 async for event in streamed.body_iterator:
-                    yield event
+                    yield _with_stream_report(event, report)
             finally:
                 await _cancel_and_wait_for_backend(pending)
 

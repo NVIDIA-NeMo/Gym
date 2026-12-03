@@ -12,14 +12,21 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.core.failure_records import FailureBoundary
-from nemo_gym.core.failure_transport import FailureHeader, observe_failure
+from nemo_gym.core.failure_transport import (
+    FailureHeader,
+    StreamFailureReportReader,
+    observe_failure,
+    report_for_current_request,
+)
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig
+from nemo_gym.models.model_call_capture import _reconstruct_anthropic_sse
 from tests.unit_tests.models.test_chat_completions_streaming import _EchoChatModel
 from tests.unit_tests.models.test_responses_api_model_streaming import _EchoModel
 
 
 _KEEPALIVE_S = 0.005
+MESSAGES_BODY = {"model": "claude-x", "max_tokens": 8, "stream": True, "messages": [{"role": "user", "content": "hi"}]}
 
 
 def _model_event(reason: str, attempt: str) -> NgFailureEvent:
@@ -147,6 +154,57 @@ def test_a_keepalive_chat_stream_reports_late_failures_on_its_last_event(monkeyp
         assert "".join(
             (choice.get("delta") or {}).get("content") or "" for payload in payloads for choice in payload["choices"]
         )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_keepalive_messages_stream_reports_late_failures_on_its_last_event(monkeypatch, fail: bool) -> None:
+    buffered = _client(_LateResponses, fail=False).post("/v1/messages", json=MESSAGES_BODY)
+    monkeypatch.setattr("nemo_gym.models.base_responses_api_model._MESSAGES_KEEPALIVE_SECONDS", _KEEPALIVE_S)
+    client = _client(_LateResponses, fail=fail, wait_for_keepalive=True)
+    reply = client.post("/v1/messages", json=MESSAGES_BODY)
+    assert reply.status_code == 200
+    assert reply.text.startswith(": keep-alive\n\n"), "a keepalive went out before the backend finished"
+    # The header went out first, so it cannot hold what the backend observed later.
+    assert FailureHeader.decode(reply.headers) is None
+    payloads = _payloads(reply.text)
+    if fail:
+        [error] = payloads
+        assert error["type"] == "error" and error["error"]["type"] == "api_error"
+    else:
+        assert payloads[-1]["type"] == "message_stop"
+        # The report adds a field to message_stop; the message and its usage are what the buffered path sends, under
+        # the id this call's response was given.
+        streamed, expected = _reconstruct_anthropic_sse(payloads), _reconstruct_anthropic_sse(_payloads(buffered.text))
+        assert streamed.pop("id").startswith("resp_") and expected.pop("id").startswith("resp_")
+        assert streamed["usage"] and streamed == expected
+    _assert_report(payloads[-1], final=fail)
+    assert all(FailureHeader.STREAM_FIELD not in payload for payload in payloads[:-1])
+    # A caller reading the body recovers the late observation once, and a failure only from a call that failed.
+    reader = StreamFailureReportReader()
+    reader.feed(reply.content)
+    assert reader.finish() == FailureHeader.decode_stream_event(payloads[-1])
+
+
+def test_the_reader_takes_messages_reports_only_from_the_events_that_end_the_stream() -> None:
+    field = FailureHeader.STREAM_FIELD
+    report = report_for_current_request(RECOVERED).model_dump(mode="json")
+    error = {"type": "error", "error": {"type": "api_error", "message": "HTTP 503: unavailable"}}
+    for payload, accepted in (
+        ({"type": "message_stop"}, True),
+        (error, True),
+        ({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}, False),
+        ({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}}, False),
+        # A Responses error event has no error object.
+        ({"type": "error", "code": "server_error", "message": "failed"}, False),
+    ):
+        reader = StreamFailureReportReader()
+        reader.feed(f"event: {payload['type']}\ndata: {json.dumps({**payload, field: report})}\n\n".encode())
+        read = reader.finish()
+        assert read is not None
+        if accepted:
+            assert not read.omitted and RECOVERED.event_id in read.events
+        else:
+            assert read.omitted and not read.events
 
 
 def test_a_stream_report_that_is_invalid_or_too_large_stays_omitted() -> None:
