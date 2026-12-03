@@ -142,8 +142,9 @@ under the image's existing user.
 
 A judge failure after the seal keeps the sealed archive with the run, as
 `submission/state.tar.gz` beside its manifest in the episode's artifact directory.
-It is as large as the frozen task state. Nothing deletes it: it goes when the run's
-folder goes. Judge-only recovery (`gym eval resubmit <job> swe_together --recover`, or
+It is as large as the frozen task state, about 290 MB per judge failure on the shipped
+tasks, so a run with many judge failures grows by that much each. Nothing deletes it: it
+goes when the run's folder goes. Judge-only recovery (`gym eval resubmit <job> swe_together --recover`, or
 `gym eval reverify --judge-failed-only`) then calls this server's `/verify`, which
 checks the archive against its manifest, seals it into a fresh session, restores it
 on a fresh judge sandbox of the pinned image, leases the episode's saved dependency
@@ -151,7 +152,10 @@ policy again, and runs the same judge on the saved `final.patch`. Its files go t
 `rejudge-<id>` folder beside the first judge's. Interaction metrics are not
 measured again; the settled row keeps the saved ones. An episode without a kept
 archive, such as one whose freeze failed or one collected before this change, fails
-again as a judge failure (`submission_not_kept`).
+again as a judge failure (`submission_not_kept`). A re-judge that fails again, the
+end-of-run pass included, spends one attempt of the rollout's cap
+(`NEMO_GYM_MAX_ROLLOUT_ATTEMPTS`). A judge failure that has used every attempt is not
+re-judged, and `--extend-attempts` does not raise its cap.
 
 Crash recovery currently restarts the entire episode. OpenCode's persisted native
 conversation, simulator state, task filesystem, and remaining interaction time must
