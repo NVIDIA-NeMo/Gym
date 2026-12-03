@@ -14,7 +14,6 @@ from starlette.requests import Request
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
-    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
     check_agent_seed_rejected,
