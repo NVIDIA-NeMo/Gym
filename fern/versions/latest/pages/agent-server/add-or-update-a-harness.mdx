@@ -186,7 +186,7 @@ The base class in [`nemo_gym/agents/base_responses_api_agent.py`](https://github
 - **Activation identity.** Reject an activation whose rollout path does not match the seeded `episode_id.capture_key`.
 - **Saved reply.** The first successful close's response, including its observations, is saved and returned to a retried close for the close retry window, `session_close_retry_window_seconds` (default 300). If harness termination cannot be confirmed yet, the session state is kept so that close can retry. After a final negative termination receipt, the session state is released instead; see [Harness termination](#harness-termination).
 - **Setup failure.** If seed fails and its cleanup cannot finish, raise `AgentSessionSetupError(state, error=...)`. The base class keeps the partial state for close and never activates it.
-- **Deterministic errors.** For a seed the agent cannot serve, such as an unsupported sandbox connection or an unusable required tool grant, raise `AgentSeedRejectedError(reason)` from `_seed_agent_session_state()`. The seed returns HTTP 422 with a string `detail` and binds no session, so the episode fails once with the refusal reason. An adapter that cannot use a lent sandbox at all refuses it this way, with a `detail` that says `does not support sandbox access`; the Environment Server compliance check flags any other failure of a seed that lends a sandbox. Test each refusal with `nemo_gym.agents.testing.agent_session_conformance.check_agent_seed_rejected`. For a request that conflicts with the agent session, such as one for a closed session, raise `AgentSessionConflictError`, which answers HTTP 409. For other errors that a retry cannot fix, such as an invalid request, raise an `HTTPException` with a 4xx status other than 409; it keeps its explicit status. Any other, unexpected exception answers HTTP 500. The Environment Server treats 5xx responses as retryable, so a deterministic 500 seeds the episode again, including a new sandbox, on every attempt.
+- **Deterministic errors.** For a seed the agent cannot serve, such as an unsupported sandbox connection or an unusable required tool grant, raise `AgentSeedRejectedError(reason)` from `_seed_agent_session_state()`. The seed returns HTTP 422 with a string `detail` and binds no session, so the episode fails once with the refusal reason. An adapter that cannot use a lent sandbox at all refuses it this way, with a `detail` that says `does not support sandbox access`; the Environment Server compliance check flags any other failure of a seed that lends a sandbox. Test each refusal with `nemo_gym.agents.testing.agent_session_conformance.check_agent_seed_rejected`. For a request that conflicts with the agent session, such as one for a closed session, raise `AgentSessionConflictError`, which answers HTTP 409. For other errors that a retry cannot fix, such as an invalid request, raise an `HTTPException` with a 4xx status other than 409; it keeps its explicit status. Any other, unexpected exception answers HTTP 500. A deterministic 500 makes the episode eligible for another attempt on resume. See [execution health and reward](#keep-execution-health-separate-from-reward).
 
 Close must return `agent_observations` even when activation failed, and the `trajectory` of the turns taken before the failure when the harness keeps one. When no observations were captured, return a bundle with an `ObservationGap` such as `observation_capture_failed`. Return `resources_cookies` only if the harness changed the Resources Server's cookie jar through tool calls. `None` or an empty jar keeps the cookies from the Resources Server's seed.
 
@@ -395,7 +395,7 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `model_server` | The Gym Model Server reference, for example `{type: responses_api_models, name: policy_model}`. The sandbox must be able to reach it. |
 | `model` | The model name that the harness sends. |
 | `num_workers` | Several workers are fine when all state lives in agent sessions; otherwise the server overrides `multiple_workers_unsupported_reason()`. |
-| Version pin | The exact harness version, for example `pi_version: 1.5.2` or `codex_version: 0.144.4`. Pi, Codex, and OpenClaw reject a missing or inexact version. OpenCode defaults `opencode_version` to its pinned release and rejects an inexact value. Hermes has no version field; it pins its upstream source commit under `[tool.nemo-gym.hermes]` in its `pyproject.toml`. |
+| Version pin | The exact harness version, for example `pi_version: 1.5.2` or `codex_version: 0.144.4`. Pi, Codex, and OpenClaw reject a missing or inexact version. OpenCode defaults `opencode_version` to its pinned release and rejects an inexact value. Hermes defaults to the source revision in its `pyproject.toml`. Override it with `hermes_version`. See [Select a harness release](/evaluation/harness#select-a-harness-release) for the supported startup selectors. |
 | `sandbox_provider`, `sandbox_config` | Used only for agent-owned sessions: a named provider block and the `SandboxSpec` fields. Leave `sandbox_provider` as `null` when the Resources Server supplies the sandbox. |
 | `network_access` | Egress of an agent-owned sandbox: `inherit` (the provider's network), `model_only`, or `model_and_tools`. See [Restrict the egress of an owned sandbox](#restrict-the-egress-of-an-owned-sandbox). |
 | `sandbox_runtime_dir` | A harness runtime baked into the sandbox image, for a sandbox that cannot download one. Setup checks that it runs the pinned version instead of installing. |
@@ -778,7 +778,7 @@ Preserve the model's HTTP status and error bodies, so that context-limit handlin
 | Harness termination not confirmed | Fail the activation and skip verification. The sandbox owner tears the sandbox down. |
 | Verification completed | Report the score, including valid zeros. |
 | Verification missing or inconclusive | Report the missing measurement separately from scored attempts. |
-| Verification infrastructure failure | Raise, or mask the sample with `mask_sample: true`. Do not report it as a reward of 0, and do not cache it as the session's verification result. Terminal Bench 2.1 and SWE-bench Pro do not follow this yet. When verification cannot run, both return a reward of 0 with `evaluation_completed: false`, and Terminal Bench 2.1 caches that result. When SWE-bench Pro cannot extract the patch from the task sandbox, it grades an empty patch and returns a reward of 0 with `evaluation_completed: true` and the extraction failure in `error`. Do not copy that behavior into a new Resources Server. |
+| Verification infrastructure failure | Follow the [repository masking rule](https://github.com/NVIDIA-NeMo/Gym/blob/main/AGENTS.md#sandbox). Keep an inconclusive result out of the session's verification cache so verification can recover. |
 
 Local compatibility paths can have a different evidence contract. For example, [Hermes's local `/run`](https://github.com/NVIDIA-NeMo/Gym/blob/77509af61efe53e6bb01244209e2a6e9c9e8a403/responses_api_agents/hermes_agent/README.md#local-compatibility) keeps terminal provider failures through verification. It then returns `mask_sample: true` and `failure_kind: agent_request_failed`, even if the verifier awards a positive reward. These failed rollouts are excluded from scores. Hermes agent sessions use the Environment Server policy below.
 
@@ -791,7 +791,28 @@ and `report_outcome(response, native_result)`. The default classifier returns
 `unknown`; override it using native evidence when available. Call `report_outcome`
 before returning a failed response; inheritance alone does not attach metadata.
 Keep text parsing in the classifier and document the tested runtime version.
-Pi, Codex, OpenCode and Hermes override it in their agent-session paths.
+Check the selected agent server's implementation when interpreting its reported cause.
+
+On a run that sets `forward_configuration_refusals`, `report_outcome` reports a
+`model_request_error` with status 400 as `model_request_rejected` when the response's error
+message says the run's own settings are invalid: an output limit
+above the model's cap ("max_tokens is too large", "maximum allowed number of output tokens",
+"cannot be greater than max_model_len") or a parameter or value the model does not accept
+("Unsupported parameter", "Unsupported value", "is not supported with this model"). Such a
+request is refused on every call, whatever the conversation holds. Any other 400 stays
+`model_request_error`, and so does a refusal that names the context window: a prompt over
+the window is the model's own limit. Keep the provider's error text in the response's
+`error.message` so the rule can read it. When the reply carries the Model Server's
+`failure_report`, `report_outcome` also adds a selected `model_request_rejected` event caused by
+that 400 and keeps every original event, because an Environment Server fails a reply whose
+selected failure disagrees with its outcome. Only a task-folder run on your machine (`gym eval run <task folder>`,
+not `--benchmark` and not `gym eval submit`) sets `forward_configuration_refusals`, and only for OpenCode and Pi
+(`CONFIGURATION_REFUSAL_HARNESSES` in `nemo_gym/data/tasks/harbor/prepare.py`), whose
+`report_outcome` passes on the provider's text; it also makes `openai_model` forward such a 400
+instead of answering HTTP 500. On every other run, `openai_model` answers that 400 with HTTP 500, and a Model Server
+that passes it on, such as `vllm_model`, has the harness report it as a graded `model_request_error`. OpenCode 2
+(`opencode_version` 2 or later) can report a provider error with a generic message such as `Bad request`, which
+`report_outcome` cannot read as a refusal, so such a refusal stays graded.
 
 `AgentOutcome.failure_kind` accepts names registered in `nemo_gym/core/failure_kinds.py`
 or `unknown`; unregistered names are rejected. The shared names describe causes,
@@ -809,15 +830,31 @@ failed responses after closing the agent:
 
 | Reported cause | Verify | Eligible for episode retry |
 | --- | --- | --- |
-| `agent_invalid_output`, `agent_limit`, or model request rejection 400/413/422 | Yes | No |
+| `agent_invalid_output`, `agent_limit`, or model request errors 400/413/422 | Yes | No |
 | Model request errors 408/425/429/5xx, `model_transport_error`, or `unknown` | No | Yes |
+| Transient sandbox provider failures classified for retry or `model_server_queue_timeout` | No | Yes |
+| `provider_oom_killed` | Yes | No |
+| `model_request_rejected` (on a task-folder run, a 400 that names invalid run settings, such as an output limit above the model's cap) | No | No |
 | Other failures, including 401/403/404 or malformed metadata | No | No |
 
-Excluded attempts retain their partial response and observations in the existing
-failure flow. Retry eligibility does not force a retry; the collector's retry budget
-still applies. Responses without this metadata keep the existing grading behavior,
-and completed or incomplete responses remain gradable. These decisions do not change
-native harness retries or model-adapter retries.
+The environment server classifies and closes one attempt. Failed attempts retain their partial
+response and observations. On `harbor`, an excluded attempt whose cause is `model_request_rejected`
+reports that `failure_kind`. Other excluded causes remain environment failures. Responses without
+this metadata keep their existing grading behavior, and completed or incomplete responses remain gradable.
+
+The collector can redispatch an eligible episode on resume within its rollout attempt budget. A
+request retry inside a harness or the HTTP client has a separate scope. Dependency errors with
+status 408, 425, 429 or 5xx and transient transport failures may be retried. Deterministic client
+errors are terminal. The shared HTTP client returns HTTP error responses to its caller for this
+decision. Internal calls use a 600-second transport retry budget by default. Setting the budget to
+zero disables that bound. Explicit attempt or retry-window limits override the default. External
+connection retries need a caller-supplied bound. Other external exceptions default to three attempts.
+See the bounds in [`request`](https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/client/http_client.py).
+
+For masked results, [rollout recovery](https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/rollouts/rollout_recovery.py)
+can retry a namespaced failure when its owner records `failure_outcome_action: retry`, attribution
+is not to the model, and the other eligibility checks pass. A saved answer is handled separately
+from a fresh rollout.
 
 For Pi, Codex, OpenCode and Hermes agent sessions, this changes some provider failures
 that previously surfaced as retryable agent HTTP 500/502 errors: reported 401/403/404
@@ -837,6 +874,8 @@ For example, `by_failure_kind: {model_request_error: fail}` applies only when no
 status rule matches; it does not override the default 400/408/413/422/425/429/5xx rules.
 Use `by_status_code: {503: fail}` to change 503 handling. Adding
 `by_status_code: {404: retry}` keeps the other default status rules, including 429 and 5xx.
+`model_request_rejected` carries no HTTP status, so a `by_status_code: {400: ...}` rule does
+not reach it; `by_failure_kind: {model_request_rejected: verify}` grades it again.
 
 It applies to `single_agent_turn`, its legacy-response wrapper and `harbor`, not other
 Environment Server implementations or agents' own legacy `/run` methods.
