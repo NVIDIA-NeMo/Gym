@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
+from omegaconf.errors import InterpolationResolutionError
 
 from nemo_gym.benchmarks import BenchmarkConfig, _benchmark_config_name
 from nemo_gym.config import GlobalConfigDictParser
@@ -20,6 +21,25 @@ HARNESSES = {
     "hermes": "hermes_agent",
     "pi": "pi_agent",
     "codex": "codex_agent",
+}
+# Preset file stem -> its image (a name, or the environment variable that names it and its default) and where the
+# harness runtime comes from: the sandbox reaches only the model server and the MCP endpoint, so it cannot download it.
+SANDBOXES = {
+    "opencode": (
+        ("OPENCODE_REFERENCE_SANDBOX_IMAGE", "gym-opencode-hle-reference:local"),
+        {
+            "opencode_version": "1.17.11",
+            "sandbox_executable_path": "/usr/local/bin/opencode",
+            "sandbox_executable_sha256": "0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded",  # pragma: allowlist secret
+        },
+    ),
+    "openclaw": ("python:3.12", {"sandbox_runtime_upload": True, "sandbox_runtime_dir": None}),
+    "hermes": ("python:3.12", {}),
+    "pi": (("PI_SANDBOX_IMAGE", None), {"pi_version": "1.5.2", "sandbox_runtime_dir": "/opt"}),
+    "codex": (
+        ("CODEX_REFERENCE_SANDBOX_IMAGE", "gym-codex-hle-reference:local"),
+        {"codex_version": "0.144.4", "sandbox_runtime_dir": "/opt/codex-runtime"},
+    ),
 }
 
 
@@ -56,9 +76,12 @@ def test_a_preset_binds_its_harness_over_mcp_to_the_config_yaml_resources_server
     )
     agent = config[instance].responses_api_agents[agent_type]
     assert agent.resources_server.name == "automationbench_resources_server"
-    # From the harness's configs/profiles/benchmark.yaml: a sandbox the agent creates, here from the preset's image.
-    assert (agent.entrypoint, agent.sandbox_provider) == ("app.py", "sandbox")
-    assert (agent.sandbox_config.image, agent.sandbox_config.ready_timeout_s) == ("python:3.12", 1200)
+    # From the harness's configs/profiles/benchmark.yaml: a sandbox the agent creates.
+    assert (agent.entrypoint, agent.sandbox_provider, agent.sandbox_config.ready_timeout_s) == (
+        "app.py",
+        "sandbox",
+        1200,
+    )
     # config.yaml's benchmark dataset, but the rows without the tool list and the output budget, which the harnesses
     # refuse in the request.
     (dataset,) = OmegaConf.to_container(agent.datasets)
@@ -77,6 +100,33 @@ def test_a_preset_binds_its_harness_over_mcp_to_the_config_yaml_resources_server
     assert environment.queue_timeout_seconds == 86400
     # The sandbox calls the resources server's /mcp by address.
     assert "resources_servers" in config.absolute_ip_server_types
+
+
+@pytest.mark.parametrize(("preset", "agent_type"), HARNESSES.items())
+def test_a_preset_limits_its_sandbox_to_the_model_and_mcp_servers_and_supplies_the_runtime(
+    preset: str, agent_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image, runtime = SANDBOXES[preset]
+    path = BENCHMARK / f"{preset}.yaml"
+
+    def agent():
+        return _merged(path)[f"automationbench_{preset}_agent"].responses_api_agents[agent_type]
+
+    if isinstance(image, tuple):
+        variable, default = image
+        monkeypatch.delenv(variable, raising=False)
+        if default is None:
+            # No image without the variable: the run stops before it starts a sandbox that holds no runtime.
+            with pytest.raises(InterpolationResolutionError, match=variable):
+                agent().sandbox_config.image
+        else:
+            assert agent().sandbox_config.image == default
+        monkeypatch.setenv(variable, "registry.example/harness-runtime:1")
+        image = "registry.example/harness-runtime:1"
+
+    assert agent().network_access == "model_and_tools"
+    assert agent().sandbox_config.image == image
+    assert {key: agent()[key] for key in runtime} == runtime
 
 
 def test_the_presets_load_together_and_each_environment_server_runs_its_own_harness() -> None:

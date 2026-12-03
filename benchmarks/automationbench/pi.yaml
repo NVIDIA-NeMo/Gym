@@ -29,14 +29,15 @@ automationbench_pi_agent:
       resources_server:
         type: resources_servers
         name: automationbench_resources_server
-      # The task needs no files in the sandbox: any Linux glibc image with bash, curl, tar, gzip and CA certificates.
+      # The sandbox reaches only the model server and the resources server's MCP endpoint, so it cannot download Pi:
+      # the image carries Node at /opt/node and this Pi release at /opt/pi, as the offline science image
+      # (responses_api_agents/pi_sandboxed_agent/offline_science_image) that PI_SANDBOX_IMAGE names for the
+      # offline_science profile does. The task needs no files in it. See "Session harnesses" in README.md.
+      network_access: model_and_tools
+      pi_version: 1.5.2
+      sandbox_runtime_dir: /opt
       sandbox_config:
-        image: python:3.12
-      # The task needs nothing from the internet, but Pi installs Node.js and Pi in the sandbox at the start of each
-      # episode, from nodejs.org and the npm registry. With model_and_tools, supply the runtime in the image instead
-      # (sandbox_runtime_dir).
-      network_access: inherit
-      sandbox_runtime_dir: null
+        image: ${oc.env:PI_SANDBOX_IMAGE}
       context_window: 262144
       # Per model call; the shipped 131,072 leaves no room for a prompt past half a 262,144-token window.
       max_output_tokens: 32768

@@ -103,6 +103,7 @@ example, with Pi:
 
 ```bash
 gym eval prepare --benchmark automationbench/pi
+export PI_SANDBOX_IMAGE=<image with Pi under /opt>
 gym eval run \
     --model-type vllm_model \
     --benchmark automationbench/pi \
@@ -131,15 +132,34 @@ gym eval run \
   hold: a workload that sets run-level `responses_create_params` (`config.yaml` itself, or `lmarena_v3`, for example)
   sends those fields with these presets' rows too, which the harnesses refuse, so run it separately.
 - Each harness runs in a sandbox it creates through the `sandbox` provider, as set up by the agent's
-  `configs/profiles/benchmark.yaml` (OpenSandbox). The task needs no files in it, so the presets use `python:3.12`;
-  any Linux glibc image with `bash`, `curl`, `tar`, `gzip` and CA certificates works, for example
-  `++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_config.image=python:3.13`. The sandbox calls the
-  model server and the resources server's `/mcp` by address, so the presets bind both to the address sandboxes
-  reach (`absolute_ip_server_types`).
-- OpenCode, OpenClaw, Pi and Codex download their runtime at the start of each episode, so their sandboxes keep the
-  provider's network (`network_access: inherit`). To restrict one to the model server and the MCP endpoint
-  (`model_and_tools`), supply the runtime in the image, as the agent's README describes. Hermes's runtime comes from
-  the agent server, so `hermes.yaml` uses `model_and_tools`.
+  `configs/profiles/benchmark.yaml` (OpenSandbox). The sandbox calls the model server and the resources server's
+  `/mcp` by address, so the presets bind both to the address sandboxes reach (`absolute_ip_server_types`), and every
+  preset sets `network_access: model_and_tools`: the sandbox reaches those two servers and nothing else. That needs
+  the OpenSandbox provider, on a deployment whose egress mode enforces the policy (`dns+nft`; in `dns` mode a
+  hard-coded IP bypasses it); any other provider refuses the seed with a 422. The policy opens the resources server's
+  host on every port, so the sandbox can also reach its other routes, such as `/seed_session`, `/verify` and
+  `/close_session`, as with every sandboxed MCP preset.
+- A sandbox limited this way cannot download a harness runtime, so it comes from the agent server or the image. The
+  task needs no files in the sandbox.
+
+  | Preset | Runtime | Image |
+  | --- | --- | --- |
+  | `hermes.yaml`, `openclaw.yaml` | Uploaded by the agent server (OpenClaw: `sandbox_runtime_upload`) | `python:3.12`; any Linux glibc image with `bash`, `tar`, `gzip` and `libstdc++` |
+  | `pi.yaml` | Pi 1.5.2 at `/opt/pi` and Node at `/opt/node` (`sandbox_runtime_dir: /opt`) | `PI_SANDBOX_IMAGE` (required), as for the `offline_science` profile: the image built from `responses_api_agents/pi_sandboxed_agent/offline_science_image` |
+  | `opencode.yaml` | OpenCode 1.17.11 at `/usr/local/bin/opencode` (`sandbox_executable_path` and `sandbox_executable_sha256`) and its plugin dependency | `OPENCODE_REFERENCE_SANDBOX_IMAGE` (default `gym-opencode-hle-reference:local`), as for HLE-Diamond: the default target of `responses_api_agents/opencode_sandboxed_agent/hle_reference_image` |
+  | `codex.yaml` | Codex 0.144.4 and Node under `/opt/codex-runtime`, as `install_codex_runtime.sh` lays them out | `CODEX_REFERENCE_SANDBOX_IMAGE` (default `gym-codex-hle-reference:local`); Gym has no such image yet: [#7015](https://github.com/NVIDIA-NeMo/Gym/pull/7015) adds one, the `codex` target of the HLE-Diamond reference image |
+
+- For development only, on a provider that does not enforce network policies or without these images, give the
+  sandbox the provider's network and let the harness download its runtime at the start of each episode. For Pi:
+
+  ```bash
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.network_access=inherit \
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_runtime_dir=null \
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_config.image=python:3.12
+  ```
+
+  Codex takes the same three; OpenCode sets `sandbox_executable_path` and `sandbox_executable_sha256` to `null`
+  instead of `sandbox_runtime_dir`. The harness's shell can then reach the internet, so do not report those scores.
 - Each preset runs at most 32 episodes at a time: the environment server admits 32 (`max_concurrent_episodes`; the
   rest wait up to `queue_timeout_seconds`, 86,400 s, before their deadline starts) and the harness runs 32
   (`concurrency`). Change both together: an episode admitted beyond the harness's `concurrency` would wait for it
