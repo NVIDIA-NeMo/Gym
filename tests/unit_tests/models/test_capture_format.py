@@ -90,6 +90,16 @@ def _stored_lines(store: CaptureStore, rollout_id: str) -> list[dict]:
     return [orjson.loads(line) for line in store.path_for(rollout_id).read_bytes().splitlines() if line.strip()]
 
 
+def _names(fd: int, path: Path) -> bool:
+    """Whether the open file descriptor ``fd`` is the file or directory at ``path`` (any POSIX system, no /proc)."""
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return False
+    opened = os.fstat(fd)
+    return (opened.st_dev, opened.st_ino) == (status.st_dev, status.st_ino)
+
+
 def test_delta_round_trip_with_images_and_compaction(tmp_path: Path) -> None:
     store = CaptureStore(tmp_path, capture_format="delta")
     expected = _write(store, "0-0", _session())
@@ -366,7 +376,7 @@ def test_a_crash_between_blob_and_line_leaves_a_readable_capture(tmp_path: Path,
 
     def fail_on_line_fsync(fd: int) -> None:
         # Blob file, blob directory, then the line: fail the line's fsync, after its blob is durable.
-        if Path(f"/proc/self/fd/{fd}").resolve() == store.path_for("0-0"):
+        if _names(fd, store.path_for("0-0")):
             raise OSError("killed")
         real_fsync(fd)
 
@@ -391,7 +401,7 @@ def test_a_line_that_reached_the_file_before_a_crash_finds_its_blobs(tmp_path: P
     real_fsync = os.fsync
 
     def fail_on_line_fsync(fd: int) -> None:
-        if Path(f"/proc/self/fd/{fd}").resolve() == store.path_for("0-0"):
+        if _names(fd, store.path_for("0-0")):
             raise OSError("killed")
         real_fsync(fd)
 
@@ -413,7 +423,7 @@ def test_a_line_whose_write_failed_is_never_a_base(tmp_path: Path, monkeypatch) 
     real_fsync = os.fsync
 
     def torn_line(fd: int) -> None:
-        if Path(f"/proc/self/fd/{fd}").resolve() == path:
+        if _names(fd, path):
             os.ftruncate(fd, start + (os.fstat(fd).st_size - start) // 2)
             raise OSError(28, "No space left on device")
         real_fsync(fd)
@@ -671,11 +681,12 @@ def test_a_blob_left_by_a_failed_directory_fsync_is_made_durable_before_a_line_n
     """The blob's rename landed but its directory fsync failed; a later writer finds the file and must not trust it."""
     exchange = _responses_exchange("c0", [{"role": "user", "content": "task"}, _tool_output(0, _image(0))])
     blob_dir = CaptureStore(tmp_path).blob_dir_for("0-0")
+    capture = CaptureStore(tmp_path).path_for("0-0")
     real_fsync = os.fsync
-    synced: list[Path] = []
+    synced: list[Path | None] = []
 
     def fsync(fd: int, *, fail_blob_dir: bool) -> None:
-        path = Path(f"/proc/self/fd/{fd}").resolve()
+        path = next((known for known in (blob_dir, capture) if _names(fd, known)), None)
         if fail_blob_dir and path == blob_dir:
             raise OSError(5, "Input/output error")
         synced.append(path)
@@ -685,7 +696,6 @@ def test_a_blob_left_by_a_failed_directory_fsync_is_made_durable_before_a_line_n
     with pytest.raises(OSError):
         CaptureStore(tmp_path, capture_format="delta").record("0-0", exchange)
     assert len(list(blob_dir.iterdir())) == 1  # the renamed blob stays
-    capture = CaptureStore(tmp_path).path_for("0-0")
     assert not capture.exists() or capture.read_bytes() == b""
 
     # A fresh writer whose barrier fails again appends nothing.
@@ -699,6 +709,30 @@ def test_a_blob_left_by_a_failed_directory_fsync_is_made_durable_before_a_line_n
     expected = _write(store, "0-0", [exchange])
 
     assert blob_dir in synced and synced.index(blob_dir) < synced.index(capture)
+    assert store.read("0-0") == expected
+
+
+def test_a_recreated_blob_directory_is_made_durable_in_its_parents(tmp_path: Path, monkeypatch) -> None:
+    """A retry deletes the rollout's capture and blobs; the same writer must fsync the recreated directory's entries in
+    its parents before a line names its blobs, not trust the fsyncs it made for the deleted one."""
+    store = CaptureStore(tmp_path, capture_format="delta")
+    first = _two_image_calls()[:1]
+    _write(store, "0-0", first)
+    store.delete("0-0")
+    blob_dir, capture = store.blob_dir_for("0-0"), store.path_for("0-0")
+    real_fsync = os.fsync
+    synced: list[Path | None] = []
+
+    def fsync(fd: int) -> None:
+        synced.append(
+            next((known for known in (tmp_path, blob_dir.parent, blob_dir, capture) if _names(fd, known)), None)
+        )
+        real_fsync(fd)
+
+    monkeypatch.setattr("nemo_gym.models.capture_format.os.fsync", fsync)
+    expected = _write(store, "0-0", first)
+
+    assert {tmp_path, blob_dir.parent, blob_dir} <= set(synced[: synced.index(capture)])
     assert store.read("0-0") == expected
 
 

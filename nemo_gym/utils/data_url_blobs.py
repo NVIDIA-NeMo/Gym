@@ -97,10 +97,9 @@ def _ends_in(path: list[Any], fields: frozenset[tuple[str, ...]] | None) -> bool
 def write_blob(directory: Path, digest: str, text: str) -> bool:
     """Write a blob once and atomically; returns whether this call wrote it (``False`` when it was already there).
 
-    The blob's data is fsynced here. Its name is durable once ``fsync_directory(directory)`` succeeds. A caller runs
-    that once, after its writes and before it writes any reference, even when every blob it names was already there:
-    an earlier writer's directory fsync may have failed after the rename. So a reference never names a partial or
-    missing file.
+    The blob's data is fsynced here. Its name is durable once ``make_blob_names_durable(directory)`` succeeds, which a
+    caller runs after its writes and before it writes any reference, so a reference never names a partial or missing
+    file.
     """
     target = directory / digest
     if target.exists():
@@ -109,10 +108,8 @@ def write_blob(directory: Path, digest: str, text: str) -> bool:
     try:
         handle = temporary.open("wb")
     except FileNotFoundError:
-        # The directory's first blob: create it, durably, only then.
+        # The directory's first blob: create it only then (``make_blob_names_durable`` makes it durable).
         directory.mkdir(parents=True, exist_ok=True)
-        fsync_directory(directory.parent.parent)
-        fsync_directory(directory.parent)
         handle = temporary.open("wb")
     try:
         with handle:
@@ -124,6 +121,18 @@ def write_blob(directory: Path, digest: str, text: str) -> bool:
         temporary.unlink(missing_ok=True)
         raise
     return True
+
+
+def make_blob_names_durable(directory: Path) -> None:
+    """Fsync a blob directory and its two parents, before anything names a blob in it.
+
+    Every time, whatever the caller did before: a blob found already there may be left by a write whose directory
+    fsync failed, and the directory itself may be new (deleted and recreated for a retry, or created by a writer that
+    crashed before its own fsyncs). A failed fsync raises, so the caller names nothing.
+    """
+    fsync_directory(directory.parent.parent)
+    fsync_directory(directory.parent)
+    fsync_directory(directory)
 
 
 def fsync_directory(directory: Path) -> None:
