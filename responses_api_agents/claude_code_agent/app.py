@@ -871,6 +871,10 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             ),
         )
 
+    def _sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        """The session's sandbox session, which the base reads for `report_agent_sandbox_oom`."""
+        return state.session if isinstance(state, ClaudeCodeSandboxSession) else None
+
     def _validate_sandbox_request(self, body: NeMoGymResponseCreateParamsNonStreaming) -> None:
         supported = {"input", "model"}
         for name, field in type(body).model_fields.items():
