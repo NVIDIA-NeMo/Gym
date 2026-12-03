@@ -16,45 +16,13 @@ slurm_run:
   qos: short
 
 shared_run_warmup_env_vars:
-  # AGA's cluster NCCL_IB_HCA selects these VF rails. Use the same devices
-  # for Mooncake/UCX, without NCCL's leading '=' exact-match marker.
-  MOONCAKE_DEVICE_NAMES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
-  MC_TE_FILTERS: ${shared_run_warmup_env_vars.MOONCAKE_DEVICE_NAMES}
-  UCX_NET_DEVICES: ${shared_run_warmup_env_vars.MOONCAKE_DEVICE_NAMES}
-  UCX_TLS: rc_x,rc,dc_x,dc,cuda_copy,cuda_ipc
-  UCX_RNDV_SCHEME: get_zcopy
-  UCX_RNDV_THRESH: "0"
-  # Retain the existing defaults; confirm NVLink/MNNVL support and the registration
-  # path on AGA. Each switch can now be disabled without editing the launcher.
-  NCCL_CUMEM_ENABLE: "1"
-  NCCL_MNNVL_ENABLE: "1"
-  NCCL_NVLS_ENABLE: "1"
-  WITH_NVIDIA_PEERMEM: "0"
-  # Inherit AGA's managed NCCL_IB_HCA, NCCL_IB_ADDR_FAMILY, NCCL_IB_TIMEOUT,
-  # NCCL_SOCKET_IFNAME, NCCL_IB_ADAPTIVE_ROUTING, NCCL_DEBUG and NCCL_NET_PLUGIN.
-  # Do not duplicate or override them here. Their NCCL settings do not configure
-  # Mooncake/UCX's address-family or GID selection.
+  UCX_NET_DEVICES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
 
   SEGMENT: 1
-  SLURM_COMMENT: '{"OccupiedIdleGPUsJobReaper":{"exemptIdleTimeMins":"720","reason":"benchmarking","description":"POR - https://nvaiinfa.aha.io/ideas/ideas/NMP-I-791"}}'
-  SBATCH_CPU_PARTITION: cpu
   SBATCH_CPU_QOS: normal
   MOUNTS: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
-  # Copy the same pinned x86_64 ripgrep binary here; it runs in the sandbox.
-  # Check the sandbox connection in env.yaml too. Its /mnt/s3-data runtime
-  # paths are sandbox paths, independent of these Slurm container mounts.
-  LOCAL_RIPGREP_BINARY_PATH: /scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_nemogym/users/bxyu/pipeline/results/rg
 
-  # Capacity examples from HSG, not verified AGA budgets. Check node RAM and
-  # df -hT /tmp inside the container. This path is used directly, not bind-mounted.
-  MOONCAKE_SSD_PATH: /tmp
-  MOONCAKE_CPU_CACHE_GIB: 600
-  MOONCAKE_DISK_QUOTA_GIB: 16384
-  # The inherited model recipe assumes four GPUs/node. On a different topology,
-  # change VLLM_CONFIG as well as Slurm GPU counts and engine/TP/DP/DWDP settings.
-  # Also check the build CPU counts (FlashInfer 128, Mooncake 96, router 16)
-  # and warmup MAX_JOBS=64 against the allocated CPUs. The model recipe also
-  # requests 96 model-loading threads per engine.
+  LOCAL_RIPGREP_BINARY_PATH: /scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_nemogym/users/bxyu/pipeline/results/rg
 
 run:
   env:
