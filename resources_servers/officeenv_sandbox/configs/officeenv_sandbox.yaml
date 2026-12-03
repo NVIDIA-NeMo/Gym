@@ -54,6 +54,9 @@ officeenv_sandbox_pi_agent:
         type: example
         jsonl_fpath: resources_servers/officeenv_sandbox/data/example.jsonl
       timeout: 1800
+      # At most 100 model calls a run: the next one is refused before Pi sends it, and the run answers incomplete
+      # (stop_reason max_turns).
+      max_turns: 100
       # Pi's default, set here for the admission cap below to follow.
       concurrency: 8
 
