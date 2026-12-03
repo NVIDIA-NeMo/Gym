@@ -63,11 +63,12 @@ history. A writer never names a line written by another process.
 fsynced and renamed, and their directory and its two parents are fsynced before every line that names them, even
 when every blob it names was already there: a blob left by a write whose directory fsync failed, or a directory
 recreated for a retry, is durable only after fsyncs that succeed. If one fails, the line is not appended. A crash
-between blob and line leaves an unreferenced blob, which is
-harmless. A writer killed in the middle of an append leaves a partial last line; the next append, in either
-format, ends that line first, so only it is lost and no later line extends it. A reader checks each blob against
-its SHA-256 name, so a damaged blob makes its line unreadable instead of returning other content. Deleting a
-merged capture waits for readers still reading it, since a delta line read later needs its blobs.
+between blob and line leaves an unreferenced blob, which is harmless. A writer killed in the middle of an append
+leaves a partial last line; the next append, in either format, ends that line first, so only it is lost and no later
+line extends it. A reader checks each blob against its SHA-256 name, so a damaged blob makes its line unreadable
+instead of returning other content. Deleting a merged capture that has blobs waits for readers still reading it,
+since a delta line read later needs its blobs; a capture without blobs is deleted at once, as before, because an open
+file keeps its lines.
 
 **Files on shared storage.** Each new image of a rollout costs one blob file: a create, an fsync and a rename, plus
 three directory fsyncs (the blob directory and its parents) per line that names images. An image already written costs one stat. On the `61-0` capture below

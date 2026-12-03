@@ -8,6 +8,7 @@ import gc
 import hashlib
 import os
 import threading
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -62,7 +63,7 @@ def _chat_exchange(call_id: str, messages: list) -> dict:
     }
 
 
-def _session(*, calls: int = 12, compact_at: int | None = 7) -> list[dict]:
+def _session(*, calls: int = 12, compact_at: int | None = 7, images: bool = True) -> list[dict]:
     """A session whose every call re-sends the whole history, earlier images included, with one compaction."""
     history: list = [{"role": "user", "content": "Solve the task."}]
     exchanges = []
@@ -71,7 +72,7 @@ def _session(*, calls: int = 12, compact_at: int | None = 7) -> list[dict]:
             history = [{"role": "user", "content": "Summary of the work so far."}, history[-1]]
         history = history + [
             {"type": "function_call", "call_id": f"call_{index}", "name": "shell", "arguments": "{}"},
-            _tool_output(index, _image(index // 2 % 4) if index % 2 == 0 else None),
+            _tool_output(index, _image(index // 2 % 4) if images and index % 2 == 0 else None),
         ]
         exchanges.append(_responses_exchange(f"c{index}", history, text=f"step {index}"))
     return exchanges
@@ -661,6 +662,29 @@ def test_a_reader_that_opened_a_capture_replaced_before_its_lock_reads_the_new_o
     _run_before_the_readers_lock(monkeypatch, store, "0-0", replace)
 
     assert store.read("0-0") == [orjson.loads(orjson.dumps(second))]
+
+
+@pytest.mark.parametrize("capture_format", ["full", "delta"])
+def test_cleanup_after_a_merge_does_not_wait_for_readers_of_a_capture_without_blobs(
+    tmp_path: Path, capture_format: str
+) -> None:
+    """Only blobs need readers gone: a reader's open file keeps every line it needs, so cleanup neither waits nor
+    holds the claims lock (and with it new calls) behind the reader, as before the delta format."""
+    store = CaptureStore(tmp_path, capture_format=capture_format)
+    expected = _write(store, "0-0", _session(calls=4, compact_at=None, images=False))
+    assert not store.blob_dir_for("0-0").exists()
+    snapshot = store.capture_identity("0-0")
+    reader = store.iter_available("0-0")
+    read = [next(reader)]
+
+    started = time.monotonic()
+    deleted = store.delete_capture_if_unchanged("0-0", snapshot, lock_wait_s=5)
+    waited = time.monotonic() - started
+    read += list(reader)
+
+    assert deleted is True and waited < 1
+    assert not store.path_for("0-0").exists()
+    assert [exchange for _, exchange in read] == expected
 
 
 def test_cleanup_after_a_merge_keeps_the_capture_when_a_reader_holds_it_too_long(tmp_path: Path) -> None:
