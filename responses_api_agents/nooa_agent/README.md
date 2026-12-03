@@ -107,8 +107,7 @@ violation codes (for example `Atom benchmark policy verdict 'fail': reflection`)
 stopped keeps its own cause.
 
 Workspace trust is on by default under the policy: the benchmark chose the workspace, and the home folder and `/`
-are never trusted. This default and the receipt's `inputs` field need a NOOA pin that includes NOOA PR #716,
-which is not yet re-pinned here.
+are never trusted. This default and the receipt's `inputs` field come from NOOA PR #716, included in the current pin.
 
 ## Policy model settings
 
