@@ -1197,6 +1197,8 @@ def build_run(
 ) -> tuple[Path, list[str]]:
     """Write ``run_config.yaml`` and return it with the Hydra overrides for collection.
 
+    The files and their order are :func:`write_run_configs`'; this adds the command-line overrides and the split.
+
     The dataset's ``[gym]`` table sets the run's defaults: the split the collector runs is the entry's
     ``type`` (``+split=`` on the command line still wins), and the run config's top-level ``num_repeats``
     is ``[gym.defaults].num_repeats``, below every config file and command-line override, so
@@ -1219,13 +1221,55 @@ def build_run(
     behaves as any other benchmark run; a run ``gym eval submit`` sends to a cluster turns both off on its command line
     (``render_target_args``).
     """
-    refuse_example_dataset(prepared.dataset)
+    output_limit = harness_output_limit(overrides, agent)
+    config_path, config_paths = write_run_configs(
+        prepared, agent, sandbox=sandbox, benchmark_run=benchmark_run, output_limit=output_limit
+    )
     split = prepared.dataset.effective_type
+    # Later config files win: explicit user overlays must follow component/provider defaults.
+    tokens = [f"+config_paths=[{','.join(json.dumps(str(path), ensure_ascii=False) for path in config_paths)}]"]
+    if output_limit is not None:
+        # A config-file overlay loads after the generated YAML above and would replace the limit there; a command-line
+        # override is merged last, so the requested limit wins over an overlay's value. It comes before the raw
+        # overrides below, as every translated flag does, so an explicit override of the generated agent's own limit
+        # still wins over the flag.
+        tokens.append(
+            f"++{agent_instance(prepared.taskset)}.responses_api_agents.{agent.impl_name}."
+            f"{HARNESS_OUTPUT_LIMIT_FIELD}={output_limit}"
+        )
+    # The output root was read above (`output_root_from_overrides`); it is not a run setting. The harness got the
+    # output limit above; the collector refuses request overrides for task rows.
+    tokens += [
+        token
+        for token in overrides
+        if not token.startswith("+agent_name=")
+        and token.lstrip("+").partition("=")[0] not in (HARBOR_OUTPUT_ROOT_KEY, MAX_OUTPUT_TOKENS_OVERRIDE)
+    ]
+    if not _has_override(tokens, "split"):
+        tokens.append(f"+split={split}")
+    return config_path, tokens
+
+
+def write_run_configs(
+    prepared: PreparedTaskset,
+    agent: AgentSelection,
+    *,
+    sandbox: str | None,
+    benchmark_run: bool,
+    output_limit: int | None = None,
+) -> tuple[Path, list[Path]]:
+    """Write the run config (and the benchmark settings file, when the agent has some) of a prepared taskset.
+
+    Returns the run config's path and the configuration files that start the run, in the order they merge: the
+    run config, the agent's config, the Harbor environment server's, the sandbox provider's when ``sandbox`` is
+    given, and the benchmark settings. Later files win. See :func:`build_run` for what the run config holds,
+    `benchmark_run` included; `output_limit` is the harness's output limit the command line asked for, if any.
+    """
+    refuse_example_dataset(prepared.dataset)
     dataset = prepared.dataset
     if agent.impl_name == ORACLE_AGENT and dataset.allowed_agents is not None:
         dataset = dataset.model_copy(update={"allowed_agents": None})
     agent_overrides = dict(AGENT_OVERRIDES.get(agent.impl_name) or {})
-    output_limit = harness_output_limit(overrides, agent)
     if output_limit is not None:
         agent_overrides[HARNESS_OUTPUT_LIMIT_FIELD] = output_limit
     config = run_config(
@@ -1263,28 +1307,7 @@ def build_run(
         settings_path = prepared.output_dir / f"benchmark_settings_{agent.instance_name}.yaml"
         settings_path.write_text(yaml.safe_dump(agent.benchmark_settings, sort_keys=False))
         config_paths.append(settings_path.resolve())
-    # Later config files win: explicit user overlays must follow component/provider defaults.
-    tokens = [f"+config_paths=[{','.join(json.dumps(str(path), ensure_ascii=False) for path in config_paths)}]"]
-    if output_limit is not None:
-        # A config-file overlay loads after the generated YAML above and would replace the limit there; a command-line
-        # override is merged last, so the requested limit wins over an overlay's value. It comes before the raw
-        # overrides below, as every translated flag does, so an explicit override of the generated agent's own limit
-        # still wins over the flag.
-        tokens.append(
-            f"++{agent_instance(prepared.taskset)}.responses_api_agents.{agent.impl_name}."
-            f"{HARNESS_OUTPUT_LIMIT_FIELD}={output_limit}"
-        )
-    # The output root was read above (`output_root_from_overrides`); it is not a run setting. The harness got the
-    # output limit above; the collector refuses request overrides for task rows.
-    tokens += [
-        token
-        for token in overrides
-        if not token.startswith("+agent_name=")
-        and token.lstrip("+").partition("=")[0] not in (HARBOR_OUTPUT_ROOT_KEY, MAX_OUTPUT_TOKENS_OVERRIDE)
-    ]
-    if not _has_override(tokens, "split"):
-        tokens.append(f"+split={split}")
-    return config_path, tokens
+    return config_path, config_paths
 
 
 # Names that moved to other modules stay importable from here until their removal release; see nemo_gym/_moved_paths.py.
