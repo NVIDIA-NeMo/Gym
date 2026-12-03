@@ -18,6 +18,7 @@ from nemo_gym.trajectory import (
     TrajectoryRecord,
     TrajectoryTurn,
 )
+from responses_api_agents.opencode_agent.runtime import refused_by_run_limits
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -141,6 +142,10 @@ def append_opencode_turns(
         message_parts = parts[message_id]
         types = {part.get("type") for _, part in message_parts if isinstance(part.get("type"), str)}
         if not types.intersection({"step-start", "step-finish"}):
+            # The message of a call run_limits.mjs refused at max_turns: that call was never sent, so it is no turn
+            # and no evidence of one is missing.
+            if refused_by_run_limits(message, [part for _, part in message_parts]):
+                continue
             parent_id = message.get("parentID")
             parent = messages.get(parent_id) if isinstance(parent_id, str) else None
             parent_parts = (

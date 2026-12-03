@@ -1639,17 +1639,22 @@ def test_sessions_the_agent_cannot_capture_restart() -> None:
     owned = borrowed.model_copy(update={"sandbox_access": None})
     continued = AgentSeedSessionRequest.model_validate(borrowed.model_dump() | {"continuation": {}})
     restarts = OpenCodeAgent._seed_restarts
-    agent = SimpleNamespace(config=SimpleNamespace(session_import_path=None), _opencode2=False)
-    importing = SimpleNamespace(config=SimpleNamespace(session_import_path="/imports/session.json"), _opencode2=False)
-    opencode2 = SimpleNamespace(config=SimpleNamespace(session_import_path=None), _opencode2=True)
+
+    def agent_with(*, session_import_path=None, max_turns=None, opencode2=False):
+        config = SimpleNamespace(session_import_path=session_import_path, max_turns=max_turns)
+        return SimpleNamespace(config=config, _opencode2=opencode2)
+
+    agent = agent_with()
 
     assert OpenCodeAgent.checkpoint_mode == "exported" and OpenCodeAgent.rebinds_tool_accesses
     assert not restarts(agent, borrowed)
     assert restarts(agent, owned) and restarts(agent, continued)
     # An imported conversation is not this task's own: a relaunch could not tell it from a foreign one.
-    assert restarts(importing, borrowed)
+    assert restarts(agent_with(session_import_path="/imports/session.json"), borrowed)
     # The relaunch that reprompts a saved conversation speaks OpenCode 1's server API and reads its store.
-    assert restarts(opencode2, borrowed)
+    assert restarts(agent_with(opencode2=True), borrowed)
+    # A relaunch would start a turn cap's count again.
+    assert restarts(agent_with(max_turns=100), borrowed)
 
 
 # -- review of the recovery paths ------------------------------------------------------------------------------------
