@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Asynchronous admission permits one policy version of staleness.
+defaults: base.yaml
+grpo:
+  max_num_steps: 3
+async_rl:
+  sampler:
+    name: ready_first
+    max_staleness_versions: 1
+  max_inflight_prompts: 8
+  max_buffered_rollouts: 8
+policy:
+  generation:
+    colocated:
+      resources:
+        num_nodes: 8
+        gpus_per_node: 8
+cluster:
+  num_nodes: 16
+  segment_size: 8
