@@ -949,6 +949,58 @@ def _seeded_participant_responses() -> list[_Response]:
 
 
 @pytest.mark.asyncio
+async def test_usersim_completion_before_the_first_assistant_turn_is_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = _request()
+    server, client = _lifecycle_server()
+    client.responses = [
+        *_seeded_participant_responses(),
+        _Response(_responses_body([])),
+        *(_Response({}) for _ in range(3)),
+    ]
+    runtime = SimpleNamespace(
+        advance=AsyncMock(
+            side_effect=[
+                usersim_external.ActivationRequest(
+                    activation_id="user-0",
+                    role="user",
+                    model_alias="user_model",
+                    messages=({"role": "user", "content": "Write the opening message."},),
+                    parameters={},
+                ),
+                usersim_external.EpisodeLifecycleComplete(
+                    result={
+                        "trajectory_id": "trajectory",
+                        "conversation_messages": [],
+                        "conversation_status": False,
+                    }
+                ),
+            ]
+        ),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(usersim_external.ProbeEpisodeRuntime, "from_resolved_row", lambda *_args, **_kwargs: runtime)
+
+    response = await server.run_request(request)
+
+    assert response.result is None
+    assert response.failure is not None
+    assert response.failure.stage == "agent"
+    assert response.failure.terminal is False
+    record = _episode_record(response.model_dump(mode="json"))
+    assert record["_ng_failure_terminal"] is False
+    assert "without an assistant_model invocation" in record["_ng_failure_message"]
+    runtime.close.assert_awaited_once()
+    assert [(name, path) for name, path, _ in client.calls[3:]] == [
+        ("user", f"/ng-rollout/{request.episode_id.capture_key}/v1/responses"),
+        ("assistant", "/v1/agent_sessions/close"),
+        ("user", "/v1/agent_sessions/close"),
+        ("resources", "/close_session"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_non_retryable_assistant_response_failure_is_verified_as_reward_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -482,8 +482,6 @@ class UserSimEnvironmentServer(BaseEnvironmentServer[UserSimEpisodeRequest, User
             raw_result = await self._run_usersim(bridge, task.resolved_row)
             result = UserSimSimulationResult.model_validate(raw_result)
             _finalize_termination(bridge.invocations, result)
-            if not any(invocation.role == "assistant" for invocation in bridge.invocations):
-                raise ValueError("UserSim completed without an assistant_model invocation")
         except _ParticipantActivationError as error:
             if (
                 error.alias != "assistant_model"
@@ -507,6 +505,12 @@ class UserSimEnvironmentServer(BaseEnvironmentServer[UserSimEpisodeRequest, User
             _finalize_termination(bridge.invocations, result)
         except Exception as error:
             raise self._failure("agent", error) from error
+        else:
+            if not any(invocation.role == "assistant" for invocation in bridge.invocations):
+                # A simulator that stops before the assistant gets a turn can succeed on another attempt.
+                raise self._failure(
+                    "agent", ValueError("UserSim completed without an assistant_model invocation"), terminal=False
+                )
 
         for alias in reversed(tuple(agent_targets)):
             session = agent_sessions[alias]
