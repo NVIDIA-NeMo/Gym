@@ -174,7 +174,7 @@ function relay(upstream, outgoing, observe) {
     });
 }
 
-async function forward(incoming, outgoing, url, invocationId, record, timeoutMs) {
+async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, turnBudget) {
     if (incoming.method !== "POST") {
         outgoing.writeHead(501, { Connection: "close" }).end();
         return;
@@ -183,6 +183,13 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs)
     for await (const chunk of incoming) chunks.push(chunk);
     const body = Buffer.concat(chunks);
     const compacting = compactionRequest(body);
+    if (!compacting && turnBudget.max !== null && turnBudget.completed >= turnBudget.max) {
+        record({ status: 400, policy_turn_limit: true });
+        outgoing.writeHead(400, { "Content-Type": "application/json", Connection: "close" }).end(
+            JSON.stringify({ error: { message: "Gym policy turn limit reached", code: "policy_turn_limit" } })
+        );
+        return;
+    }
     const headers = {};
     for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
         const name = incoming.rawHeaders[index].toLowerCase();
@@ -237,6 +244,9 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs)
         if (error) attemptRecord.transport_error = error;
         const helper = evidence && !error ? compactionResponse(Buffer.concat(evidence)) : null;
         if (helper) attemptRecord.compaction_response = helper;
+        if (!compacting && upstream.statusCode === 200 && !error && upstream.complete) {
+            turnBudget.completed++;
+        }
         record(attemptRecord);
         outgoing.end();
         return;
@@ -244,12 +254,13 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs)
 }
 
 /** Listen on a loopback port that forwards Responses requests, recording every upstream attempt. */
-export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { timeoutMs }) {
+export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { timeoutMs, maxPolicyTurns = null }) {
+    const turnBudget = { max: maxPolicyTurns, completed: 0 };
     const url = new URL(`${baseUrl}/responses`);
     const record = (attempt) => appendFileSync(attemptsPath, `${JSON.stringify(attempt)}\n`);
     const server = http.createServer((incoming, outgoing) => {
         // One failed request must not end the launcher, and with it Codex.
-        forward(incoming, outgoing, url, invocationId, record, timeoutMs).catch((error) => {
+        forward(incoming, outgoing, url, invocationId, record, timeoutMs, turnBudget).catch((error) => {
             process.stderr.write(`Codex model forwarder failed: ${error.stack}\n`);
             outgoing.destroy();
         });
@@ -270,7 +281,7 @@ async function run(inputPath) {
             params.model_base_url,
             params.invocation_id,
             join(params.directory, "model_attempts.jsonl"),
-            { timeoutMs: params.timeout * 1000 }
+            { timeoutMs: params.timeout * 1000, maxPolicyTurns: params.max_policy_turns }
         );
         const baseUrl = `http://127.0.0.1:${server.address().port}`;
         command.splice(2, 0, "-c", `model_providers.gym.base_url=${JSON.stringify(baseUrl)}`);

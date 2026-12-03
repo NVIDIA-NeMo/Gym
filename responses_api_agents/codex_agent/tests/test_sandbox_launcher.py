@@ -25,19 +25,20 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="Node is re
 
 # Imports the launcher without running it: its first argument is a URL, not the launcher's path.
 _PROXY_DRIVER = """
-const [launcher, baseUrl, attempts, timeoutMs] = process.argv.slice(1);
+const [launcher, baseUrl, attempts, timeoutMs, maxTurns] = process.argv.slice(1);
 const { rateLimitProxy } = await import(launcher);
-const server = await rateLimitProxy(baseUrl, "invocation", attempts, { timeoutMs: Number(timeoutMs) });
+const server = await rateLimitProxy(baseUrl, "invocation", attempts, { timeoutMs: Number(timeoutMs), maxPolicyTurns: maxTurns === undefined ? null : Number(maxTurns) });
 console.log(`http://127.0.0.1:${server.address().port}`);
 process.stdin.on("end", () => process.exit(0)).resume();
 """
 
 
 @contextmanager
-def rate_limit_proxy(base_url, attempts_path, *, timeout):
+def rate_limit_proxy(base_url, attempts_path, *, timeout, max_turns=None):
     process = subprocess.Popen(
         ["node", "--input-type=module", "-e", _PROXY_DRIVER, LAUNCHER.as_uri(), base_url, str(attempts_path)]
-        + [str(timeout * 1000)],
+        + [str(timeout * 1000)]
+        + ([] if max_turns is None else [str(max_turns)]),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -94,6 +95,44 @@ def test_forwarder_retries_only_429_and_retains_every_attempt(tmp_path, statuses
             assert response.read() == b"data: first\n\ndata: last\n\n"
     assert requests == [("/v1/responses", "invocation.unattributed", b'{"input":"task"}')] * len(statuses)
     assert [json.loads(line)["status"] for line in attempts_path.read_text().splitlines()] == statuses
+
+
+def test_forwarder_stops_policy_at_turn_budget_without_counting_compaction(tmp_path):
+    calls = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            calls.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"type":"response.completed"}\n\n')
+
+    policy = b'{"input":"task"}'
+    compaction = json.dumps(
+        {
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Summarize the current conversation."}]}
+            ],
+            "client_metadata": {"x-codex-turn-metadata": json.dumps({"request_kind": "compaction"})},
+        }
+    ).encode()
+    attempts = tmp_path / "attempts.jsonl"
+    with upstream_server(Upstream) as upstream, rate_limit_proxy(upstream, attempts, timeout=10, max_turns=2) as proxy:
+        for payload in (policy, compaction, policy):
+            with urlopen(Request(f"{proxy}/responses", data=payload)) as response:
+                assert response.status == 200
+                response.read()
+        with pytest.raises(HTTPError) as rejected:
+            urlopen(Request(f"{proxy}/responses", data=policy))
+        with rejected.value as response:
+            assert response.status == 400
+            assert json.load(response)["error"]["code"] == "policy_turn_limit"
+    assert calls == [policy, compaction, policy]
+    assert json.loads(attempts.read_text().splitlines()[-1]) == {"status": 400, "policy_turn_limit": True}
 
 
 @pytest.mark.parametrize(

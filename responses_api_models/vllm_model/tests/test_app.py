@@ -2212,6 +2212,28 @@ class TestApp:
         else:
             assert "conversation_params" not in captured_kwargs
 
+    def test_claw_image_profile_reaches_the_provider_through_rollout_sampling_middleware(self, monkeypatch):
+        server = self._setup_server(monkeypatch)
+        mock_client = MagicMock(spec=NeMoGymAsyncOpenAI)
+        mock_client.create_chat_completion = AsyncMock(return_value=self._provider_reply("stop"))
+        server._clients = [mock_client]
+        client = TestClient(server.setup_webserver())
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}}
+        response = client.post(
+            "/ng-rollout/claw-run/ng-sampling/null/v1/ng-image-history/3/1/chat/completions",
+            json={
+                "model": "dummy_model",
+                "messages": [
+                    {"role": "system", "content": "system"},
+                    {"role": "user", "content": "inspect two images"},
+                    {"role": "user", "content": [image, image]},
+                ],
+            },
+        )
+        assert response.status_code == 200, response.text
+        parts = mock_client.create_chat_completion.await_args.kwargs["messages"][-1]["content"]
+        assert parts == [{"type": "text", "text": "[Image dropped: conversation image limit reached]"}, image]
+
     def test_responses_multistep(self, monkeypatch: MonkeyPatch):
         server = self._setup_server(monkeypatch)
         app = server.setup_webserver()

@@ -22,6 +22,7 @@ sys.path.insert(0, str(TESTS))
 from claw_eval.graders.registry import get_grader  # noqa: E402
 from claw_eval.models.scoring import compute_task_score, is_pass  # noqa: E402
 from claw_eval.models.task import TaskDefinition  # noqa: E402
+from claw_eval.models.trace import ToolDispatch, TraceMessage  # noqa: E402
 from judge_transport import create_judge  # noqa: E402
 
 
@@ -68,6 +69,96 @@ def collect_snapshot(task: TaskDefinition) -> dict:
     return snapshot
 
 
+def _text(content: str | list[dict] | None) -> str:
+    if isinstance(content, str):
+        return content
+    return "\n".join(part["text"] for part in content or [] if part.get("type") == "text")
+
+
+def _benchmark_tool_name(name: str) -> str:
+    for prefix in ("mcp__claw__", "mcp_claw_", "claw_"):
+        if name.startswith(prefix):
+            return name.removeprefix(prefix)
+    return name
+
+
+def _tool_body(output: str):
+    try:
+        return json.loads(output)
+    except ValueError:
+        return output
+
+
+def load_grade_trace(path: Path) -> tuple[list[TraceMessage], list[ToolDispatch]]:
+    """Translate the verifier transcript and recorded tool outcomes into ClawEval evidence."""
+    trajectory = json.loads(path.read_text())
+    trace_id = trajectory["session_id"]
+    outcomes = trajectory["extra"]["nemo_gym"]["tool_outcomes"]
+    evidence = {}
+    for outcome in outcomes:
+        for call_id in outcome["call_ids"]:
+            if call_id in evidence and evidence[call_id] != outcome:
+                raise ValueError(f"Ambiguous harness evidence for tool call {call_id}")
+            evidence[call_id] = outcome
+    messages = []
+    dispatches = []
+    for step in trajectory["steps"]:
+        role = "assistant" if step["source"] == "agent" else step["source"]
+        text = _text(step["message"])
+        blocks = [{"type": "text", "text": text}] if text else []
+        calls = {call["tool_call_id"]: call for call in step.get("tool_calls") or []}
+        blocks.extend(
+            {
+                "type": "tool_use",
+                "id": call_id,
+                "name": _benchmark_tool_name(call["function_name"]),
+                "input": call["arguments"],
+            }
+            for call_id, call in calls.items()
+        )
+        messages.append(TraceMessage(trace_id=trace_id, message={"role": role, "content": blocks}))
+        for result in (step.get("observation") or {}).get("results", []):
+            call_id = result.get("source_call_id")
+            output = _text(result.get("content"))
+            if call_id is None:
+                messages.append(TraceMessage(trace_id=trace_id, message={"role": "user", "content": output}))
+                continue
+            call = calls[call_id]
+            status = evidence.get(call_id, {}).get("status")
+            if status not in {"completed", "failed", "timeout"}:
+                raise ValueError(f"Tool call {call_id} has a result but no conclusive harness outcome")
+            response_status = {"completed": 200, "failed": 400, "timeout": 504}[status]
+            dispatches.append(
+                ToolDispatch(
+                    trace_id=trace_id,
+                    tool_use_id=call_id,
+                    tool_name=_benchmark_tool_name(call["function_name"]),
+                    endpoint_url="gym://tool",
+                    request_body=call["arguments"],
+                    response_status=response_status,
+                    response_body=_tool_body(output),
+                    latency_ms=evidence[call_id].get("duration_ms") or 0,
+                )
+            )
+            messages.append(
+                TraceMessage(
+                    trace_id=trace_id,
+                    message={
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": call_id,
+                                "is_error": response_status >= 400,
+                                "content": [{"type": "text", "text": output}],
+                            }
+                        ],
+                    },
+                )
+            )
+    return messages, dispatches
+
+
 def main() -> None:
     task = TaskDefinition.from_yaml(TESTS / "task.yaml")
     for relative in task.sandbox_grader_files:
@@ -96,7 +187,10 @@ def main() -> None:
         "env_snapshot": snapshot,
     }
     accepted = inspect.signature(grader.grade).parameters
-    scores = grader.grade([], [], task, **{key: value for key, value in kwargs.items() if key in accepted})
+    messages, dispatches = load_grade_trace(Path("/logs/agent/trajectory.json"))
+    scores = grader.grade(
+        messages, dispatches, task, **{key: value for key, value in kwargs.items() if key in accepted}
+    )
     reward = compute_task_score(scores)
     record = {
         "reward": reward,

@@ -1860,6 +1860,30 @@ def _transcript(input_items, output_items, **kwargs) -> AtifTrajectoryV1_7:
     )
 
 
+def test_live_verifier_preserves_tool_media_identity_without_embedding_payload() -> None:
+    image = "data:image/png;base64,Yg=="
+    output = [
+        _function_call("clip_call", "ReadMedia", {"path": "clip.mp4"}),
+        _function_output(
+            "clip_call",
+            [
+                {"type": "input_text", "text": "Source time 12–14s"},
+                {"type": "input_image", "image_url": image, "detail": "auto"},
+            ],
+        ),
+    ]
+    with pytest.raises(AtifExportError, match="only text content parts"):
+        _transcript("Inspect the clip.", output)
+    trajectory = _transcript("Inspect the clip.", output, describe_tool_media=True)
+    [observation] = trajectory.steps[-1].observation.results
+    assert observation.source_call_id == "clip_call"
+    assert observation.content == "Source time 12–14s"
+    assert observation.extra["nemo_gym"]["media"] == [
+        {"part_index": 1, "modality": "image", "source_sha256": hashlib.sha256(image.encode()).hexdigest()},
+    ]
+    assert image not in trajectory.model_dump_json()
+
+
 def test_transcript_to_atif_groups_tool_calls_with_their_outputs_and_keeps_reasoning() -> None:
     trajectory = _transcript(
         [{"role": "system", "content": "Be careful."}, {"role": "user", "content": "Create hello.txt"}],

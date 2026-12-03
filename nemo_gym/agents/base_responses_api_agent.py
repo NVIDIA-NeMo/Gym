@@ -38,6 +38,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    PositiveInt,
     PrivateAttr,
     SerializerFunctionWrapHandler,
     ValidationError,
@@ -351,6 +352,9 @@ class BaseResponsesAPIAgentConfig(BaseRunServerInstanceConfig):
             "cover the caller's retry horizon."
         ),
     )
+    image_history_turns: PositiveInt | None = None
+    max_history_images: PositiveInt | None = None
+
     skip_verification: bool = False
     skip_verification_reward: float = 0.0
     # Resources servers, such as a search server, whose MCP tools each episode grants this agent besides its own
@@ -1566,7 +1570,10 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             trace_context=trace_context,
             model_sampling=MODEL_SAMPLING_NULL if untrained else None,
         )
-        return f"{prefixed}/v1"
+        endpoint = f"{prefixed}/v1"
+        if self.config.image_history_turns is not None and self.config.max_history_images is not None:
+            endpoint += f"/ng-image-history/{self.config.image_history_turns}/{self.config.max_history_images}"
+        return endpoint
 
     def model_endpoint(
         self,

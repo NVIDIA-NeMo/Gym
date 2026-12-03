@@ -92,6 +92,7 @@ from nemo_gym.models.token_capture import (
     token_capture_config,
 )
 from nemo_gym.models.token_capture.records import ModelRef
+from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_models.vllm_model.tar_audio import TarAudioReader, resolve_archive_path, validate_relative_path
 
@@ -587,6 +588,46 @@ def _set_reasoning(message_dict: dict[str, Any], reasoning: str, mode: Reasoning
         message_dict["reasoning_content"] = reasoning
     if mode in ("both", "reasoning"):
         message_dict["reasoning"] = reasoning
+
+
+_IMAGE_HISTORY_ROUTE = re.compile(r"/v1/ng-image-history/([1-9][0-9]{0,3})/([1-9][0-9]{0,5})(?=/|$)")
+
+
+class _ImageHistoryMiddleware:
+    """Route image-retention requests through the standard model endpoints."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        match = _IMAGE_HISTORY_ROUTE.search(scope.get("path", "")) if scope["type"] == "http" else None
+        if match is not None:
+            scope.setdefault("state", {})["image_history_limits"] = tuple(map(int, match.groups()))
+            path = scope["path"]
+            scope = scope_with_routed_path(scope, path[: match.start()] + "/v1" + path[match.end() :])
+        await self.app(scope, receive, send)
+
+
+def _limit_image_history(messages: list[dict], recent_turns: int, image_limit: int) -> None:
+    """Apply ClawEval's recent assistant-turn retention and conversation image budget."""
+    assistant_indices = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
+    if len(assistant_indices) > recent_turns:
+        for message in messages[: assistant_indices[-recent_turns]]:
+            content = message.get("content")
+            if isinstance(content, list):
+                message["content"] = [part for part in content if part.get("type") != "image_url"] or ""
+
+    positions = [
+        (i, j)
+        for i, message in enumerate(messages)
+        if isinstance(message.get("content"), list)
+        for j, part in enumerate(message["content"])
+        if part.get("type") == "image_url"
+    ]
+    excess = len(positions) - image_limit
+    removable = [(i, j) for i, j in positions if i >= 2]
+    for i, j in removable[: max(0, excess)]:
+        messages[i]["content"][j] = {"type": "text", "text": "[Image dropped: conversation image limit reached]"}
 
 
 class _ContextErrorMiddleware:
@@ -1167,6 +1208,7 @@ class VLLMModel(SimpleResponsesAPIModel):
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
+        app.add_middleware(_ImageHistoryMiddleware)
         config = token_capture_config(self.server_client.global_config_dict)
         if config.token_id_capture.parent_resolution == "source_history":
             app.post("/context/measure")(self.measure_context)
@@ -1990,6 +2032,9 @@ class VLLMModel(SimpleResponsesAPIModel):
     ) -> Dict[str, Any]:
         """Share engine prompt preparation, including media I/O, with measurement."""
         body_dict = body.model_dump(exclude_unset=True)
+        limits = getattr(request.state, "image_history_limits", None)
+        if limits is not None:
+            _limit_image_history(body_dict["messages"], *limits)
         metadata = body_dict.get("metadata") or {}
         if any(metadata.get(key) for key in ("audio_path", "audio_paths", "audio_ref")):
             # Archive indexing, disk reads, and base64 encoding must not block

@@ -245,7 +245,8 @@ def stage_harbor_task(
 
     definition = yaml.safe_load(Path(task["task_yaml"]).read_text())
     definition["prompt"]["text"] = prompt
-    timeout = int(definition.get("environment", {}).get("timeout_seconds", 1200))
+    timeout = 600
+    definition.setdefault("environment", {}).update(timeout_seconds=timeout, max_turns=30)
     verifier_timeout = max(1800, int(definition.get("environment", {}).get("env_snapshot_timeout", 600)) + 600)
     (destination / "task.toml").write_text(
         "\n".join(

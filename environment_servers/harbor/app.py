@@ -336,6 +336,10 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
 
     # The harness that works in the sandbox; it receives a ``SandboxAccess`` when its session is seeded.
     agent_server: AgentServerRef
+    describe_tool_media_in_atif: bool = Field(
+        default=False, description="Record tool images and videos as ordered source fingerprints in verifier ATIF."
+    )
+    export_tool_outcomes_for_grading: bool = False
     # Whether a failed agent response the harness classified is verified, retried or failed ungraded.
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     tasksets: dict[str, HarborTasksetConfig] = Field(default_factory=dict)
@@ -934,7 +938,13 @@ class HarborEnvironmentServer(
                 )
                 progress.stage = "verification"
                 try:
-                    outcome = await self._verified_outcome(session, request, agent_response)
+                    outcome = await self._verified_outcome(
+                        session,
+                        request,
+                        agent_response,
+                        tool_evidence=agent_observations,
+                        agent_trajectory=agent_trajectory,
+                    )
                 except HTTPException as error:
                     raise self._failure(
                         stage="verification",
@@ -1044,6 +1054,9 @@ class HarborEnvironmentServer(
         request: HarborEpisodeRequest,
         agent_response: NeMoGymResponse,
         turn: tuple[HarborTurn, Any] | None = None,
+        *,
+        tool_evidence: AgentObservationBundle | None = None,
+        agent_trajectory: TrajectoryRecord | None = None,
     ) -> dict[str, Any]:
         """Export the turn's transcript for the verifier and run it: the task's verifier for a single-turn
         episode, or, for ``turn`` (the step and the request it was sent), the turn's collection pass
@@ -1059,10 +1072,13 @@ class HarborEnvironmentServer(
             if getattr(item, "type", None) == "function_call":
                 item.name = normalize_hermes_mcp_tool_name(item.name, verifier_response.metadata)
         try:
-            if turn is None:
-                trajectory = self._export_trajectory(request, verifier_response)
+            args = (request, verifier_response) if turn is None else (request, verifier_response, turn[1])
+            if self.config.export_tool_outcomes_for_grading:
+                trajectory = self._export_trajectory(
+                    *args, tool_evidence=tool_evidence, agent_trajectory=agent_trajectory
+                )
             else:
-                trajectory = self._export_trajectory(request, verifier_response, turn[1])
+                trajectory = self._export_trajectory(*args)
         except AtifExportError as error:
             LOGGER.error(f"{task.task_id}: could not export the agent transcript to ATIF: {error}")
             return self._masked(TRAJECTORY_EXPORT_KIND, f"Could not export the agent transcript to ATIF: {error}")
@@ -1572,7 +1588,12 @@ class HarborEnvironmentServer(
                 # verifier), then the step's user is back in place for the next turn's switch to compare with.
                 with self._as_seed_default_user(session):
                     outcome = await self._verified_outcome(
-                        session, request, response, (turn, turn_input.responses_create_params)
+                        session,
+                        request,
+                        response,
+                        (turn, turn_input.responses_create_params),
+                        tool_evidence=observations if observations is not None else progress.observations,
+                        agent_trajectory=trajectory if trajectory is not None else progress.trajectory,
                     )
             except HTTPException as error:
                 # A continued session's evidence sits on the handle once its close has returned: after the last

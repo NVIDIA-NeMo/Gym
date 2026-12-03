@@ -89,6 +89,9 @@ def test_stage_keeps_private_grader_out_of_agent_workdir(tmp_path: Path) -> None
     assert not (staged / "steps/solve/workdir/judge_transport.py").exists()
     private_task = yaml.safe_load((staged / "steps/solve/tests/task.yaml").read_text())
     assert private_task["prompt"]["text"] == "variant prompt"
+    assert private_task["environment"]["timeout_seconds"] == 600
+    assert private_task["environment"]["max_turns"] == 30
+    assert tomllib.loads((staged / "task.toml").read_text())["steps"][0]["agent"]["timeout_sec"] == 600
     manifest = json.loads((staged / "staging_manifest.json").read_text())
     assert manifest["private_grader_material"].startswith("steps/solve/tests")
 

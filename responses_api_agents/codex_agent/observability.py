@@ -337,6 +337,7 @@ def _parse_codex_transcript(
     compactions = []
     tools = {}
     patch_outcomes = {}
+    mcp_outcomes = {}
     gaps = list(gaps or [])
     # A record that could not be read may have been a tool call, unless it is a native event (token usage, a patch
     # outcome): then the tool history read is not complete, and its timing is unknown.
@@ -356,6 +357,16 @@ def _parse_codex_transcript(
                     _token_usage(payload)
                 if payload.get("type") == "patch_apply_end" and type(payload.get("success")) is bool:
                     patch_outcomes[payload["call_id"]] = payload["success"]
+                if payload.get("type") == "mcp_tool_call_end":
+                    result = payload["result"]
+                    if "Err" in result:
+                        mcp_outcomes[payload["call_id"]] = False
+                    elif "Ok" in result:
+                        mcp_outcomes[payload["call_id"]] = not result["Ok"].get("isError", False)
+                if payload.get("type") == "item_completed":
+                    completed = payload.get("item") or {}
+                    if completed.get("type") == "McpToolCall" and completed.get("status") in {"completed", "failed"}:
+                        mcp_outcomes[completed["id"]] = completed["status"] == "completed"
                 continue
             if event.get("type") == "compacted":
                 native_event = True
@@ -421,6 +432,9 @@ def _parse_codex_transcript(
     for tool in tools.values():
         if tool.tool_name == "apply_patch" and tool.tool_call_id in patch_outcomes:
             tool.status = "completed" if patch_outcomes[tool.tool_call_id] else "failed"
+            tool.error_type = "tool_error" if tool.status == "failed" else None
+        if tool.tool_call_id in mcp_outcomes:
+            tool.status = "completed" if mcp_outcomes[tool.tool_call_id] else "failed"
             tool.error_type = "tool_error" if tool.status == "failed" else None
         if tool.status == "unknown":
             gaps.append(

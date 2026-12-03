@@ -63,6 +63,7 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -620,6 +621,7 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # When model_server is set, the Codex model provider's base_url is resolved from the Gym model
     # server's URL (every Gym model server speaks the streaming Responses dialect on /v1/responses).
     # When None, openai_base_url is used directly (default: the real OpenAI API).
+    max_policy_turns: int | None = Field(default=None, ge=1)
     model_server: Optional[ModelServerRef] = None
     concurrency: int = 32
     # None -> omit `model` from the generated config and use the Codex CLI's own default. Gym model
@@ -765,6 +767,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         Prefer the sandbox forwarder's retained status and body-read failures. Without them, errors
         remain unknown; a provider's arbitrary error.code is not an HTTP status.
         """
+        if (native_result.get("upstream_attempt") or {}).get("policy_turn_limit") is True:
+            return AgentOutcome(failure_kind=AGENT_LIMIT)
         if native_result.get("type") != "turn.failed":
             return AgentOutcome(failure_kind="unknown")
         if "upstream_attempt" in native_result:
@@ -1171,6 +1175,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
             "model_base_url": base_url,
             "invocation_id": invocation_id,
             "timeout": timeout,
+            "max_policy_turns": self.config.max_policy_turns,
             "prompt": prompt,
             "cwd": state.session.workdir,
             "env": {
@@ -1266,6 +1271,16 @@ class CodexAgent(SimpleResponsesAPIAgent):
         )
         error = cleanup["error"] if cleanup else "Codex runner result unavailable"
         errors = usage.get("errors") or []
+        turn_limited = bool(
+            self.config.max_policy_turns is not None
+            and state.model_attempts
+            and state.model_attempts[-1].get("policy_turn_limit") is True
+            and cleanup
+            and not cleanup["error"]
+            and failure is None
+        )
+        if turn_limited:
+            errors = []
         output_limited = (
             bool(errors)
             and all(message == _OUTPUT_LIMIT_ERROR for message in errors)
@@ -1277,9 +1292,11 @@ class CodexAgent(SimpleResponsesAPIAgent):
             cleanup is not None
             and not cleanup["error"]
             and failure is None
-            and (output_limited or (cleanup["timed_out"] and not errors))
+            and (output_limited or turn_limited or (cleanup["timed_out"] and not errors))
         )
-        terminal_error = None if output_limited else _terminal_model_error(events, cleanup, failure, errors)
+        terminal_error = (
+            None if output_limited or turn_limited else _terminal_model_error(events, cleanup, failure, errors)
+        )
         reported_model_error = terminal_error is not None
         if not ((successful_exit and not errors) or gradable_limit or reported_model_error):
             errors = [*startup_warnings, *compaction_warnings, *errors]
@@ -1287,10 +1304,16 @@ class CodexAgent(SimpleResponsesAPIAgent):
             compaction_warnings = []
         if errors and not output_limited:
             error = error or "; ".join(errors)
-        if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not output_limited:
+        if (
+            cleanup
+            and cleanup["return_code"] not in (None, 0)
+            and not cleanup["timed_out"]
+            and not output_limited
+            and not turn_limited
+        ):
             error = error or f"Codex exited with code {cleanup['return_code']}"
         completed = any(event.get("type") == "turn.completed" for _, event in events)
-        if cleanup and not completed and not cleanup["timed_out"] and not output_limited:
+        if cleanup and not completed and not cleanup["timed_out"] and not output_limited and not turn_limited:
             error = error or "Codex ended without turn.completed"
         # Nobody stopped the harness, yet a harness process died: often a tool command signalled it
         # (pkill -f python, kill -9 -1, ...), but also the OOM killer or a crash. Label it so summaries can
@@ -1312,7 +1335,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
         foreign_signals = {
             name: count for name, count in (("supervisor", (cleanup or {}).get("foreign_signals", 0)),) if count
         }
-        status = "failed" if error else "incomplete" if cleanup["timed_out"] or output_limited else "completed"
+        status = "failed" if error else "completed"
+        if not error and (cleanup["timed_out"] or output_limited or turn_limited):
+            status = "incomplete"
         # A reported provider failure keeps its classified outcome, so the Environment Server decides it. A run
         # that never started a turn did no work to grade, and its stderr explains the failure (see below).
         gradable = bool(
@@ -1587,11 +1612,14 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 "codex_version": self.config.codex_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+                **({"agent_stop_reason": "turn_limit"} if turn_limited else {}),
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
             },
         )
 
         response = self.report_rollout_stop(response, state.session)
+        if turn_limited:
+            return self.report_outcome(response.model_copy(update={"status": "failed"}), terminal)
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response

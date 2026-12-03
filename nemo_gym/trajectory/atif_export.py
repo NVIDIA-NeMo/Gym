@@ -1204,6 +1204,7 @@ def transcript_to_atif(
     agent_version: str,
     model_name: str | None = None,
     usage: Mapping[str, Any] | None = None,
+    describe_tool_media: bool = False,
 ) -> AtifTrajectoryV1_7:
     """Convert a live Responses API transcript into an ATIF v1.7 trajectory.
 
@@ -1353,11 +1354,39 @@ def transcript_to_atif(
                     value = getattr(item, key, None)
                     if value is not None:
                         result_extra["source_" + key] = value
+            tool_output = item.output
+            if describe_tool_media and isinstance(tool_output, list):
+                text_parts = []
+                media = []
+                for part_index, part in enumerate(tool_output):
+                    raw = _json_value(part)
+                    part_type = raw.get("type") if isinstance(raw, dict) else None
+                    modality = {"input_image": "image", "input_video": "video"}.get(part_type)
+                    if modality is None:
+                        text_parts.append(part)
+                        continue
+                    source = raw.get(f"{modality}_url") or raw.get(modality) or raw.get("file_id")
+                    if isinstance(source, dict):
+                        source = source.get("url")
+                    if not isinstance(source, str) or not source:
+                        raise _path_error(f"{path}.output[{part_index}]", "missing tool media source")
+                    media.append(
+                        {
+                            "part_index": part_index,
+                            "modality": modality,
+                            "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
+                        }
+                    )
+                if media:
+                    # ATIF has no video block. Keep text and call identity; the
+                    # Responses transcript retains the complete media payload.
+                    tool_output = text_parts
+                    result_extra["media"] = media
             results = list(step.observation.results) if step.observation is not None else []
             results.append(
                 AtifObservationResult(
                     source_call_id=item.call_id,
-                    content=_transcript_text(item.output, path=f"{path}.output"),
+                    content=_transcript_text(tool_output, path=f"{path}.output"),
                     extra={"nemo_gym": result_extra} if result_extra else None,
                 )
             )

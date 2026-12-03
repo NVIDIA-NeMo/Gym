@@ -453,6 +453,8 @@ class SandboxHermesObserver:
             return value.startswith("Error") or '"error"' in lower or '"failed"' in lower
         if not isinstance(payload, dict):
             return False
+        if isinstance(payload.get("isError"), bool):
+            return payload["isError"]
         if tool_name == "terminal" and payload.get("exit_code") not in (None, 0):
             return True
         return payload.get("status") in {"error", "failed"} or bool(payload.get("error"))

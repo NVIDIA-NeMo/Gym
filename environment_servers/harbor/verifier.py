@@ -73,6 +73,7 @@ from nemo_gym.sandbox import (
     upload_path,
 )
 from nemo_gym.trajectory import encode_atif_trajectory, transcript_to_atif
+from nemo_gym.trajectory.trajectory_record import AgentObservationBundle, TrajectoryRecord
 
 
 LOGGER = logging.getLogger(__name__)
@@ -1408,7 +1409,13 @@ class HarborVerificationMixin:
             raise RuntimeError(f"Could not make {target} readable: {readable.stderr or readable.stdout}")
 
     def _export_trajectory(
-        self, request: BaseEpisodeRequest[Any], agent_response: NeMoGymResponse, responses_create_params: Any = None
+        self,
+        request: BaseEpisodeRequest[Any],
+        agent_response: NeMoGymResponse,
+        responses_create_params: Any = None,
+        *,
+        tool_evidence: AgentObservationBundle | None = None,
+        agent_trajectory: TrajectoryRecord | None = None,
     ) -> bytes:
         """The agent's transcript as ATIF v1.7 JSON, for ``/logs/agent/trajectory.json``.
 
@@ -1430,7 +1437,21 @@ class HarborVerificationMixin:
             agent_version=__version__,
             model_name=agent_response.model,
             usage=usage,
+            describe_tool_media=self.config.describe_tool_media_in_atif,
         )
+        if self.config.export_tool_outcomes_for_grading:
+            records = agent_trajectory.tool_calls if agent_trajectory is not None else []
+            if not records and tool_evidence is not None:
+                records = [record for record in tool_evidence.records if record.kind == "tool_call"]
+            trajectory.extra["nemo_gym"]["tool_outcomes"] = [
+                {
+                    "call_ids": list(dict.fromkeys(filter(None, (record.native_tool_call_id, record.tool_call_id)))),
+                    "status": record.status,
+                    "error_type": record.error_type,
+                    "duration_ms": record.duration_ms,
+                }
+                for record in records
+            ]
         return encode_atif_trajectory(trajectory)
 
     @staticmethod

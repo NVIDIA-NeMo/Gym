@@ -136,6 +136,23 @@ def stage_claw(row: dict, task: dict, *, source: Path, destination: Path, enviro
         raise ValueError("Claw prompt hash mismatch")
     stage_harbor_task(task, prompt, destination, claw_eval_source=source, environment_image=environment_image)
     _task_metadata(destination, metadata, source=CLAW)
+    definition = yaml.safe_load(Path(task["task_yaml"]).read_text())
+    if any(service["name"] == "web_real" for service in definition.get("services", [])):
+        endpoint = os.environ.get("CLAW_WEB_REAL_BASE_URL", "")
+        allowed = {"web_search", "web_fetch"}
+        declared = {entry["tool_name"] for entry in definition.get("tool_endpoints", [])}
+        tools = [
+            {"name": spec["name"], "description": spec["description"], "inputSchema": spec["input_schema"]}
+            for spec in definition.get("tools", [])
+            if spec["name"] in allowed & declared
+        ]
+        if not endpoint or not tools:
+            raise ValueError("A ClawEval web_real task needs CLAW_WEB_REAL_BASE_URL and declared search tools")
+        set_toml_values(
+            destination / "task.toml",
+            "environment.env",
+            {"CLAW_WEB_REAL_BASE_URL": endpoint, "CLAW_WEB_REAL_TOOLS": json.dumps(tools)},
+        )
     # Full 256-frame 1280x720 PNG replies can exceed the standalone default
     # of 256 MiB. Keep the decoded pixels and frame allowance unchanged.
     set_toml_values(
@@ -225,6 +242,8 @@ def component_config(
                     "num_workers": 1,
                     "model_server": {"type": "responses_api_models", "name": "policy_model"},
                     "model": "${policy_model_name}",
+                    "image_history_turns": 3,
+                    "max_history_images": 256,
                     "context_window": context_tokens,
                     "max_output_tokens": output_tokens,
                     "image_input": True,
@@ -256,6 +275,8 @@ def component_config(
                         for taskset in (CLAW, *CLAW_HARNESS_TASKSETS.values())
                     },
                     "task_mcp_grants": "required",
+                    "export_tool_outcomes_for_grading": True,
+                    "describe_tool_media_in_atif": True,
                     "cleanup_timeout_seconds": 180,
                     "default_episode_timeout_seconds": 21600,
                     "harness_setup_allowance_s": 600,
@@ -277,6 +298,8 @@ def component_config(
         "entrypoint": "app.py",
         "model_server": {"type": "responses_api_models", "name": "policy_model"},
         "model": "${policy_model_name}",
+        "image_history_turns": 3,
+        "max_history_images": 256,
         "resources_server": None,
         "concurrency": 12,
         "num_workers": 1,
@@ -288,6 +311,7 @@ def component_config(
             | {
                 "timeout": 7200,
                 "model_context_window": context_tokens,
+                "max_policy_turns": max_steps,
                 "codex_version": "0.144.4",
             }
         }
@@ -364,7 +388,7 @@ def prepare(
     environment_image: str | None = None,
     context_tokens: int = 262144,
     output_tokens: int = 8192,
-    max_steps: int = 32,
+    max_steps: int = 30,
     stage_only: bool = False,
     reuse_staged: bool = False,
 ) -> Path:
@@ -399,6 +423,11 @@ def prepare(
         "claw_media_output_bytes": CLAW_MEDIA_OUTPUT_BYTES,
         "claw_media_runtime_sha256": hashlib.sha256(claw_media_source.read_bytes()).hexdigest(),
         "claw_media_server": CLAW_MEDIA_SERVER,
+        "claw_grader_sha256": hashlib.sha256(
+            claw_media_source.with_name("judge_claweval.py").read_bytes()
+        ).hexdigest(),
+        "claw_agent_timeout_seconds": 600,
+        "claw_web_real_base_url": os.environ.get("CLAW_WEB_REAL_BASE_URL", ""),
         "claw_media_transport_sources": {
             name: hashlib.sha256(claw_media_source.with_name(name).read_bytes()).hexdigest()
             for name in ("mcp_http.py", "start_media_http.py")
@@ -548,7 +577,7 @@ def main() -> None:
     parser.add_argument("--environment-image")
     parser.add_argument("--context-tokens", type=int, default=262144)
     parser.add_argument("--output-tokens", type=int, default=8192)
-    parser.add_argument("--max-steps", type=int, default=32)
+    parser.add_argument("--max-steps", type=int, default=30)
     print(prepare(**vars(parser.parse_args())))
 
 
