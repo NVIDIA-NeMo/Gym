@@ -34,7 +34,11 @@ from nemo_gym.models import (
     install_model_call_capture,
     start_model_execution,
 )
-from nemo_gym.rollouts import merge_model_call_capture_into_record, read_model_call_records
+from nemo_gym.rollouts import (
+    await_model_call_capture_quiescence,
+    merge_model_call_capture_into_record,
+    read_model_call_records,
+)
 from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.trajectory import (
     AgentEpisode,
@@ -1278,13 +1282,18 @@ class _ModelWithoutUsage(SimpleResponsesAPIModel):
         raise NotImplementedError
 
 
-async def _disconnect_after_summary_text(capture_dir: Path, session: str | None) -> ModelCallRecord:
+async def _disconnect_after_summary_text(
+    capture_dir: Path, session: str | None, *, with_cancellation: bool
+) -> ModelCallRecord:
     """Send a streamed request for a summary to ``_ModelWithoutUsage`` and disconnect after the summary's text.
 
     The request passes the capture middleware and the Messages handler of the model server, which converts the
     answer of the backend and streams it. The client disconnects on the event that holds the text, before the
-    events that end the message. The capture writes the call to rollout ``0-0`` of ``capture_dir``, and its record
-    is returned. The request states ``session``, or no session for None.
+    events that end the message. ``with_cancellation`` adds the exception middleware and the cancellation
+    middleware as ``run_webserver`` adds them to every server that it starts. The cancellation middleware then
+    receives the disconnect and cancels the request. Without it the streaming response receives the disconnect
+    and ends the stream. The capture writes the call to rollout ``0-0`` of ``capture_dir``, and its record is
+    returned. The request states ``session``, or no session for None.
     """
     server = _ModelWithoutUsage(
         config=BaseResponsesAPIModelConfig(name=MODEL_REF.name, host="127.0.0.1", port=8081, entrypoint="app.py"),
@@ -1303,8 +1312,8 @@ async def _disconnect_after_summary_text(capture_dir: Path, session: str | None)
             await received.put({"type": "http.disconnect"})
             await asyncio.Event().wait()
 
-    # uvicorn states version 2.3 of the ASGI HTTP specification. Under that version a streaming response learns of
-    # a disconnect from a received message.
+    # uvicorn states version 2.3 of the ASGI HTTP specification. Under that version a streaming response ends its
+    # stream on a disconnect that it receives.
     scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
@@ -1313,8 +1322,15 @@ async def _disconnect_after_summary_text(capture_dir: Path, session: str | None)
         "query_string": b"",
         "headers": [(b"content-type", b"application/json")],
     }
+    app = server.setup_webserver()
+    if with_cancellation:
+        # In the order of run_webserver, so that the cancellation middleware is outermost.
+        server.setup_exception_middleware(app)
+        server.setup_cancellation_middleware(app)
     # Bounded, because a stream that the disconnect did not stop would wait in ``send`` without end.
-    await asyncio.wait_for(server.setup_webserver()(scope, received.get, send), 5)
+    await asyncio.wait_for(app(scope, received.get, send), 5)
+    # The capture can write a cancelled call after the request has ended.
+    assert await await_model_call_capture_quiescence("0-0", [capture_dir])
     record = read_model_call_records(CaptureStore(capture_dir), "0-0")[-1]
     assert record.request == request
     return record
@@ -1385,18 +1401,28 @@ async def test_truncated_summary_call_leaves_usage_unreconciled(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["failed", "unknown"])
 @pytest.mark.parametrize("stated", ["session", None], ids=["states its session", "states no session"])
-async def test_truncated_summary_call_with_counts_of_zero_leaves_usage_unreconciled(
-    tmp_path: Path, monkeypatch, outcome: str, stated: str | None
+@pytest.mark.parametrize(
+    ("with_cancellation", "facts"),
+    [
+        (True, ("messages", 200, "cancelled", None, None, "upstream")),
+        (False, ("messages", 200, "stream_truncated", 0, 0, "upstream")),
+    ],
+    ids=["with the cancellation middleware", "without the cancellation middleware"],
+)
+async def test_disconnected_summary_call_leaves_usage_unreconciled(
+    tmp_path: Path, monkeypatch, outcome: str, stated: str | None, with_cancellation: bool, facts: tuple
 ) -> None:
     """The backend of the model server generated the text of a summary and stated no usage, and the client left
-    before the stream of the answer ended. The model server writes counts of zero where its backend states no
-    usage, so the record of the call counts zero tokens for a request that used tokens. No invocation names the
-    request, so the sum over the named calls lacks its tokens and the response keeps Claude Code's count."""
+    before the stream of the answer ended. A model server that ``run_webserver`` starts has the cancellation
+    middleware, so the request is cancelled and the record of the call holds no token count. An app without that
+    middleware ends the stream, and the record holds the counts of zero that the model server writes where its
+    backend states no usage. The request used tokens in both cases. No invocation names it, so the sum over the
+    named calls lacks its tokens and the response keeps Claude Code's count."""
     store = CaptureStore(tmp_path)
     store.record("0-0", _captured_call("call-1", "msg-1"))
-    record = await _disconnect_after_summary_text(tmp_path, stated)
-    assert _facts(record) == ("messages", 200, "stream_truncated", 0, 0, "upstream")
-    assert record.response["content"] == [{"type": "text", "text": SUMMARY_TEXT}]
+    record = await _disconnect_after_summary_text(tmp_path, stated, with_cancellation=with_cancellation)
+    assert _facts(record) == facts
+    assert SUMMARY_TEXT in record.response_raw
     store.record("0-0", _captured_call("call-2", "msg-2"))
 
     episode = await _episode_with_compaction_attempt(tmp_path, monkeypatch, outcome)
