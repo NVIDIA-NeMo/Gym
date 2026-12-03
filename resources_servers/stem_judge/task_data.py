@@ -30,7 +30,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 
 class RubricCriterion(BaseModel):
@@ -63,7 +63,6 @@ class TaskData(BaseModel):
     )
     question: Any = Field(
         default=None,
-        exclude_if=lambda value: value is None,
         description="Original dataset question. String values preserve task-authored instructions when stripping the policy template. Other historic row values are passed through.",
         json_schema_extra={"consumed_by": ["verify"]},
     )
@@ -87,6 +86,13 @@ class TaskData(BaseModel):
         description="Makes this a rubric row: the judge marks every criterion and the server sums the points.",
         json_schema_extra={"consumed_by": ["verify"]},
     )
+
+    @model_serializer(mode="wrap")
+    def _omit_missing_question(self, handler):
+        row = handler(self)
+        if "question" not in self.model_fields_set:
+            row.pop("question", None)
+        return row
 
     @model_validator(mode="after")
     def _row_is_gradable(self) -> TaskData:

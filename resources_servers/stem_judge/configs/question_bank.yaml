@@ -14,3 +14,7 @@ stem_judge:
       strip_boxed_answer_instruction: true
       # Set math_verify: {} to enable a unit-preserving, bidirectional check.
       verified: false
+stem_judge_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      forward_verifier_group: true

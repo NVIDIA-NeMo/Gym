@@ -1,0 +1,135 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import asyncio
+from http.cookies import SimpleCookie
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from omegaconf import OmegaConf
+
+from environment_servers.single_agent_turn_legacy.app import (
+    SingleAgentTurnLegacyEnvironmentServer,
+    SingleAgentTurnLegacyEnvironmentServerConfig,
+)
+from nemo_gym.client import ServerClient
+from resources_servers.stem_judge.app import StemJudgeConfig, StemJudgeResourcesServer
+from resources_servers.stem_judge.tests.test_app import _msg, _response, _split
+from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
+
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
+
+
+def deployment():
+    config = OmegaConf.merge(
+        OmegaConf.load(SERVER_DIR / "configs/stem_judge.yaml"),
+        OmegaConf.load(SERVER_DIR / "configs/question_bank.yaml"),
+    )
+    resource = "stem_judge"
+    agent_name = f"{resource}_simple_agent"
+    environment = f"{resource}_environment_server"
+    config.policy_model = {"responses_api_models": {"test": {"host": "model", "port": 8000}}}
+    for name in (agent_name, resource, environment):
+        instance = next(iter(next(iter(config[name].values())).values()))
+        instance.host, instance.port = "localhost", 8000
+    return (
+        config,
+        resource,
+        agent_name,
+        SingleAgentTurnLegacyEnvironmentServerConfig(
+            name=environment, **config[environment].environment_servers.single_agent_turn_legacy
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "coordinates,expected_calls",
+    [
+        ([{"_ng_group_id": "g"}, {"_ng_group_id": "g", "_ng_group_attempt": 0}], 1),
+        ([{"_ng_group_id": "g", "_ng_group_attempt": i} for i in range(2)], 2),
+        ([{}, {}], 2),
+        ([{"_ng_group_id": "g", "_ng_group_attempt": False}] * 2, 2),
+        ([{"task_data": {"_ng_group_id": "authored", "_ng_group_attempt": 0}}] * 2, 2),
+    ],
+)
+async def test_question_bank_group_through_run(monkeypatch, coordinates, expected_calls):
+    config, resource, agent_name, relay_config = deployment()
+    apps = {}
+    judge_calls = []
+    release = asyncio.Event()
+    policy = _split(r"\boxed{2}")
+    judgment = _response(_msg('{"verdict":"correct","reason_code":"match","evidence":"same answer"}'))
+
+    # Use the deployed wrapper, agent, verifier and their HTTP contracts. Only model generation is synthetic.
+    async def transport(*, method, url, _server_name, json=None, data=None, headers=None, cookies=None, **_):
+        if _server_name == "policy_model":
+            if (json.get("text") or {}).get("format", {}).get("type") == "json_object":
+                judge_calls.append(json)
+                await release.wait()
+                result = judgment
+            else:
+                result = policy
+            response = httpx.Response(200, json=result.model_dump(mode="json"), request=httpx.Request(method, url))
+        else:
+            if url.endswith("/seed_session"):
+                assert "_ng_group_id" not in json["task_data"] or "task_data" in coordinates[0]
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=apps[_server_name]), cookies=cookies
+            ) as http:
+                response = await http.request(method, url, json=json, content=data, headers=headers)
+                assert response.is_success, (method, url, response.text)
+        return SimpleNamespace(
+            status=response.status_code,
+            ok=response.is_success,
+            headers=response.headers,
+            cookies=SimpleCookie(dict(response.cookies)),
+            read=AsyncMock(return_value=response.content),
+        )
+
+    monkeypatch.setattr("nemo_gym.client.server_client.request", transport)
+    client = ServerClient(head_server_config={"host": "head", "port": 1}, global_config_dict=config)
+    resources_config = dict(config[resource].resources_servers.stem_judge)
+    for key in ("answer_prompt_template_fpath", "rubric_prompt_template_fpath"):
+        resources_config[key] = str(SERVER_DIR / resources_config.get(key, StemJudgeConfig.model_fields[key].default))
+    verifier = StemJudgeResourcesServer(
+        config=StemJudgeConfig(name=resource, **resources_config), server_client=client
+    )
+    agent = SimpleAgent(
+        config=SimpleAgentConfig(name=agent_name, **config[agent_name].responses_api_agents.simple_agent),
+        server_client=client,
+    )
+    wrapper = SingleAgentTurnLegacyEnvironmentServer(config=relay_config, server_client=client)
+    apps.update({resource: verifier.setup_webserver(), agent_name: agent.setup_webserver()})
+
+    row = {
+        "_ng_task_index": 0,
+        "task_source": resource,
+        "responses_create_params": {"input": [{"role": "user", "content": "What is 1+1?"}]},
+        "expected_answer": "2",
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=wrapper.setup_webserver()), base_url="http://env"
+    ) as http:
+        calls = asyncio.gather(
+            *[
+                http.post("/run", json=row | {"_ng_rollout_index": i} | coordinate)
+                for i, coordinate in enumerate(coordinates)
+            ]
+        )
+        try:
+            async with asyncio.timeout(5):
+                while len(judge_calls) + sum(p.waiters - 1 for p in verifier._pending_judge_calls.values()) != 2:
+                    if calls.done():
+                        pytest.fail(f"Rollout ended before judging: {[r.text for r in calls.result()]}")
+                    await asyncio.sleep(0.001)
+        finally:
+            release.set()
+            replies = await calls
+    assert len(judge_calls) == expected_calls
+    for reply in replies:
+        reply.raise_for_status()
+        assert reply.json()["reward"] == 1 and not reply.json()["mask_sample"]
