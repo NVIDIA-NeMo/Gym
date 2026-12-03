@@ -32,6 +32,9 @@ from nemo_gym.trajectory import AgentObservationBundle
 LOG = logging.getLogger(__name__)
 # Uploaded beside the runner; runs Codex behind the 429 forwarder on the runtime's Node.
 LAUNCHER_FILE = "sandbox_launcher.mjs"
+# The launcher's record of a run with max_turns: why its cap stopped the run (null until then), the calls sent and the
+# cap. It is written before Codex starts.
+RUN_STOP_RECORD_FILE = "run-stop.json"
 # Session files kept for a failed activation: supervisor + harness diagnostics first.
 FAILURE_ARTIFACT_FILES = (
     "output.log",
