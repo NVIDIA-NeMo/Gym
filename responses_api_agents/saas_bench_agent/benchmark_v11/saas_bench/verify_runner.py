@@ -275,11 +275,6 @@ def build_verify_env(
     normalize_judge_env(env)
 
     sites: list[str] = task.get("meta", {}).get("meta_data", {}).get("sites", [])
-    if "e-label" in sites and os.environ.get("SAAS_ELABEL_HYBRID_STATE"):
-        from saas_bench.elabel_sidecar import state
-
-        env["E_LABEL_DB_CONTAINER"] = state()["database_container"]
-
     for site in sites:
         cfg = SITE_CONFIG.get(site)
         if cfg is None:
@@ -300,6 +295,11 @@ def build_verify_env(
         if cfg["db_var"] is not None:
             db_container = prefix + cfg["db_suffix"]
             env[cfg["db_var"]] = db_container
+
+    if "e-label" in sites and os.environ.get("SAAS_ELABEL_HYBRID_STATE"):
+        from saas_bench.elabel_sidecar import state
+
+        env["E_LABEL_DB_CONTAINER"] = state()["database_container"]
 
     return env
 

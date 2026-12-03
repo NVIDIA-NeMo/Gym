@@ -77,3 +77,23 @@ def test_relay_is_private_and_targets_only_the_owned_sql_port(sidecar, tmp_path)
     assert guest[:6] == ["nsenter", "-t", "123", "-U", "--preserve-credentials", "-n"]
     assert "TCP-LISTEN:1433,bind=127.0.0.1,reuseaddr,fork" in guest
     assert guest[-1] == "UNIX-CONNECT:" + str(tmp_path / "sql.sock")
+
+
+def test_grader_database_override_survives_default_site_mapping(sidecar, monkeypatch):
+    module, _, _ = sidecar
+    import sys
+
+    release = Path(__file__).parents[1] / "benchmark_v11"
+    monkeypatch.syspath_prepend(str(release))
+    monkeypatch.setitem(sys.modules, "saas_bench.elabel_sidecar", module)
+    spec = importlib.util.spec_from_file_location("elabel_verifier", release / "saas_bench/verify_runner.py")
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    monkeypatch.setattr(verifier, "normalize_judge_env", lambda env: None)
+    env = verifier.build_verify_env(
+        {"meta": {"meta_data": {"sites": ["e-label", "farmos"]}}}, 0, {"e-label": 30017, "farmos": 30016}, "localhost"
+    )
+    assert env["E_LABEL_DB_CONTAINER"] == "owned_sql"
+    assert env["E_LABEL_CONTAINER"] != "owned_sql"
+    command, _ = module.verifier_command(["exec", env["E_LABEL_DB_CONTAINER"], "sqlcmd"])
+    assert command[-2:] == ["owned_sql", "sqlcmd"]
