@@ -64,7 +64,11 @@ from nemo_gym.models._checkpoint_workers import (
 )
 from nemo_gym.models.anthropic_converter import AnthropicConverter
 from nemo_gym.models.chat_completions_converter import CustomToolStrategy
-from nemo_gym.models.chat_streaming import sanitize_streaming_chat_body, synthesize_chat_completion_sse
+from nemo_gym.models.chat_streaming import (
+    chat_stream_error_message,
+    sanitize_streaming_chat_body,
+    synthesize_chat_completion_sse,
+)
 from nemo_gym.models.model_call_capture import (
     _SSE_KEEPALIVE,
     ModelCallCaptureConfig,
@@ -861,7 +865,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                         else:
                             status = 500
                     error = {
-                        "message": f"HTTP {status}: {detail}",
+                        "message": chat_stream_error_message(status, detail),
                         "type": "server_error" if status >= 500 else "invalid_request_error",
                         "code": status,
                     }

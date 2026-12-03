@@ -224,9 +224,33 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   started, is in neither and is not counted. Context compaction is missing, since Claude Code leaves
   it out of its transcripts (each compaction is one call over the whole context, about 0.5% of a
   long run's input).
+- With model-call capture, a sandbox activation and the agent's own `/run` take their usage from the
+  captured calls that their observations name. These are the calls of the assistant records and the
+  summary calls of the compactions: the call whose answer is the persisted summary, and the requests
+  for a summary whose answers Claude Code did not use. A run cut off at the timeout then counts its
+  compactions too. The usage stays Claude Code's own count, and the observations hold the gap
+  `model_usage_reconciliation_unavailable`, in five cases. A completed compaction has no captured
+  summary call. A call that an invocation names is not captured exactly once. The capture holds a
+  request for a summary that used tokens, that no invocation names and that states the session of
+  one of the activation's invocations, or no session. The invocations name no call. A named call
+  lacks a token count. A request for a summary used tokens where it was answered. A request that was
+  not answered is taken to have used tokens too where the model server began an answer with a
+  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
+  without its last event, raised or was cancelled. A refused request does not leave the usage
+  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
+  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  one whose answer Claude Code did not use only where the run has one invocation, that invocation
+  has a compaction, and the request states the invocation's session in `metadata.user_id`. The
+  requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
+  not answered and that used tokens. It arises with a request that states such a session in a run
+  with several invocations, such as a run with a subagent, and in a run that states no compaction.
+  It also arises with a request that states no session, which can be a request of this activation or
+  of another one, because the capture of a rollout holds the calls of every activation. A request
+  that states the session of another activation does not leave the usage unreconciled.
 - Through a Gym model server, the Anthropic Messages responses carry the cache reads in
   `cache_read_input_tokens`, so Claude Code counts them as against an Anthropic endpoint.
-- Usage is Claude Code's own count. Against vLLM it counts a call's prompt twice when the call's
+- Without model-call capture, and in a run whose usage stays unreconciled, usage is Claude Code's
+  own count. Against vLLM it counts a call's prompt twice when the call's
   final usage reports no uncached input: Claude Code then keeps the prompt total it was sent when
   the call started and adds the cache reads and writes to it. With DeepSeek V4.1 Flash that is
   about 1 call in 135, or 0.7% extra input.

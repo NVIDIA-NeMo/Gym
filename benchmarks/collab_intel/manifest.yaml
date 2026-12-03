@@ -5,10 +5,32 @@ kind: benchmark
 integration_profile: external-agent-loop
 domain: agent
 description: Collaborative Intelligence, AI agents as teammates (upstream harness, self-hosted partners and judges)
-modality: text
+modality:
+- text
 licensing: CC-BY-4.0 AND CC-BY-NC-SA-4.0 AND MIT
 authors:
 - cmunley1
+maintainers:
+- cmunley1
+capabilities:
+- human_ai_interaction
+- human_ai_interaction/human_in_the_loop_communication
+- reasoning
+- reasoning/social_reasoning
+- safety
+- safety/epistemic_and_autonomy_safety
+- safety/agentic_action_safety
+- multi_agent_orchestration
+- multi_agent_orchestration/failure_containment
+- coding
+- coding/code_generation
+domains:
+- business_management
+- computer_science
+primary_metric: collab_intel/score
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
@@ -26,4 +48,8 @@ datasets:
 model_server: policy_model
 canonical_split: benchmark
 prompt_source: agent
+adopted_from:
+  source: https://github.com/zou-group/collaborative-intelligence
+  ref: 3de5f7d0a652c0b393342b4fbae59b78034034ea  # pragma: allowlist secret
+  reconciled: '2026-11-14'
 lifecycle: active
