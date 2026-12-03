@@ -20,8 +20,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from benchmarks.medxpertqa_text.prepare import convert
-from nemo_gym.openai_utils import NeMoGymResponse
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse
 from resources_servers.medxpertqa.app import (
     MedXpertQAResourcesServer,
     MedXpertQAResourcesServerConfig,

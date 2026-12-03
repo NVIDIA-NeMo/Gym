@@ -52,7 +52,7 @@ def convert(raw: bytes) -> list[dict]:
 def prepare() -> Path:
     from huggingface_hub import hf_hub_download
 
-    from nemo_gym.global_config import HF_TOKEN_KEY_NAME, get_global_config_dict
+    from nemo_gym.config import HF_TOKEN_KEY_NAME, get_global_config_dict
 
     source = hf_hub_download(
         HF_REPO_ID,

@@ -31,10 +31,10 @@ from typing import Any, Literal, Optional
 
 from pydantic import PrivateAttr
 
-from nemo_gym.base_resources_server import BaseResourcesServerConfig
-from nemo_gym.failure_kinds import SESSION_LOST, VERIFIER_ERROR
-from nemo_gym.openai_utils import NeMoGymResponse
-from nemo_gym.reward_profile import compute_pass_majority_metrics, compute_subset_metrics, highest_k_metrics
+from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR, NeMoGymResponse
+from nemo_gym.metrics import compute_pass_majority_metrics, compute_subset_metrics, highest_k_metrics
+from nemo_gym.server_runtime import BaseResourcesServerConfig
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from resources_servers.gymnasium import GymnasiumServer, extract_text
 
 
@@ -164,3 +164,6 @@ class MedXpertQAResourcesServer(GymnasiumServer):
 
 if __name__ == "__main__":
     MedXpertQAResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = MedXpertQAResourcesServer.run_webserver()  # noqa: F401
