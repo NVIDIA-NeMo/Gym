@@ -468,9 +468,10 @@ class CaptureStore:
 
         ``snapshot`` is the ``capture_identity`` taken before the capture was read, so every row it covers was read.
         The claims file's lock is held throughout: no call can claim meanwhile, and with no claim outstanding no write
-        is still on its way to the capture, so a row that landed after the snapshot keeps every file. The capture's
-        own lock is taken too, waiting up to ``lock_wait_s`` for readers to finish: a reader still reading a delta
-        capture needs its blobs, which an open file handle does not keep.
+        is still on its way to the capture, so a row that landed after the snapshot keeps every file. When the capture
+        has blobs, its own lock is taken too, waiting up to ``lock_wait_s`` for readers to finish: a reader still
+        reading a delta capture needs its blobs, which an open file handle does not keep. A capture without blobs is
+        deleted at once, as its readers' open handles keep every line they need.
         """
         claims = self.claims_path_for(rollout_id)
         for _ in range(_CLAIM_APPEND_ATTEMPTS):
@@ -489,7 +490,10 @@ class CaptureStore:
                     except FileNotFoundError:
                         return False
                     with capture:
-                        if not _lock_within(capture, fcntl.LOCK_EX, lock_wait_s):
+                        # Only blobs need readers gone: an open file keeps its own lines readable after the unlink,
+                        # so a capture without blobs (full format, or delta without images) is deleted at once.
+                        has_blobs = self.blob_dir_for(rollout_id).exists()
+                        if has_blobs and not _lock_within(capture, fcntl.LOCK_EX, lock_wait_s):
                             return False
                         # Locked, then checked: the path must still name the file locked, unchanged since the snapshot.
                         try:
