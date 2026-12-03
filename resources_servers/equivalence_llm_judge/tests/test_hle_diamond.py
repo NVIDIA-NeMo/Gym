@@ -1701,7 +1701,7 @@ class TestDocumentedCommands:
             agent_name = BenchmarkConfig.from_config_path(Path(preset), strict=False).agent_name
             if agent_name == REFERENCE_AGENT:
                 # The documented Docker pilot of the reference preset exports the acknowledgement; without
-                # it the same command is refused (TestReferencePreset).
+                # it the same command is refused (TestLocalDockerOverride).
                 assert get_first_server_config_dict(resolved, agent_name)["network_access"].startswith("refused")
                 monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
                 resolved = _resolve_paths(paths)

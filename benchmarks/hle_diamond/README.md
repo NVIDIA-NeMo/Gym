@@ -1359,7 +1359,8 @@ Resources servers) while the judge resources server (`config.yaml`, every preset
 reaches exactly the model server's host and the tool server's, with or without an explicit `default_host`;
 `web_fetch` of a long page or PDF gets `mcp_tool_timeout_seconds: 300`; the effort travels on the model
 server's `extra_body` (Prompting > Reasoning effort); and the rows and aggregate are the session presets'
-(Reading sandboxed results). The judge, on this preset only, runs as upstream's: `[question]` is the bare
+(Reading sandboxed results). The judge, on this preset, `opencode_hle_tools_full` and the other
+`*_hle_tools` presets only, runs as upstream's: `[question]` is the bare
 question (`question_extract_regex` cuts the folded instruction off) and the call is capped at
 `max_output_tokens: 4096` (Scoring). Run it with `TAVILY_API_KEY` exported in the shell that starts the
 servers; the `++count_missing_rollouts_as_zero=true` flag counts a rollout that left no row as wrong and
