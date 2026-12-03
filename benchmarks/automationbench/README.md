@@ -94,6 +94,88 @@ If the rubric could not score a rollout (an assertion raised), the sample is
 masked as `verifier_error`; under `config_legacy_agent.yaml` the key is omitted
 and the agent logs a warning.
 
+## Session harnesses
+
+`opencode.yaml`, `openclaw.yaml`, `hermes.yaml`, `pi.yaml` and `codex.yaml` run that harness in place of
+`simple_agent`, with the same resources server, tasks and `aa_headline` scoring as `config.yaml`. They have no
+manifest and are not AA-comparable runs: the harness's own loop, tools and limits replace `simple_agent`'s. For
+example, with Pi:
+
+```bash
+gym eval prepare --benchmark automationbench/pi
+export PI_SANDBOX_IMAGE=<image with Pi under /opt>
+gym eval run \
+    --model-type vllm_model \
+    --benchmark automationbench/pi \
+    --split benchmark \
+    --output results/automationbench_pi.jsonl \
+    --model-url <vllm_base_url> \
+    --model-api-key <vllm_api_key> \
+    --model <served_model_name> \
+    ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true \
+    '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 1.0}'
+```
+
+- The tools reach the harness over MCP: these harnesses refuse a direct HTTP tool grant. Each preset sets
+  `expose_tools_over_mcp: true` on the resources server, which then lists `api_search`, `api_fetch` and
+  `base64_encode` with the names, descriptions and schemas `config.yaml`'s rows send, and the preset's own
+  environment server (`automationbench_<harness>_environment_server`, so one run can load several presets) grants
+  them with `resources_tool_transports: [mcp]`. Each harness shows them to the model under its own name, such as
+  `automationbench_resources_server_api_fetch` (OpenCode) or `mcp__automationbench_resources_server__api_fetch`
+  (Pi). A tool's text reaches the model unchanged, as over direct HTTP.
+- The harnesses refuse a tool list, an output budget and sampling in the request. The presets run the rows that
+  `prepare_harness_neutral.py` writes (`automationbench-600-harness-neutral.jsonl`; `gym eval prepare --benchmark
+  automationbench/<harness>`): `config.yaml`'s tasks without the tools and the output budget. The resources server
+  serves those rows because the presets set `rows_carry_tools: false`; with the default, it refuses a row without
+  tools at seed, MCP or not. The presets load the resources server's config, not `config.yaml`, so they set no
+  run-level `responses_create_params` and leave other workloads' request fields as they are. The reverse does not
+  hold: a workload that sets run-level `responses_create_params` (`config.yaml` itself, or `lmarena_v3`, for example)
+  sends those fields with these presets' rows too, which the harnesses refuse, so run it separately.
+- Each harness runs in a sandbox it creates through the `sandbox` provider, as set up by the agent's
+  `configs/profiles/benchmark.yaml` (OpenSandbox). The sandbox calls the model server and the resources server's
+  `/mcp` by address, so the presets bind both to the address sandboxes reach (`absolute_ip_server_types`), and every
+  preset sets `network_access: model_and_tools`: the sandbox reaches those two servers and nothing else. That needs
+  the OpenSandbox provider, on a deployment whose egress mode enforces the policy (`dns+nft`; in `dns` mode a
+  hard-coded IP bypasses it); any other provider refuses the seed with a 422. The policy opens the resources server's
+  host on every port, so the sandbox can also reach its other routes, such as `/seed_session`, `/verify` and
+  `/close_session`, as with every sandboxed MCP preset.
+- A sandbox limited this way cannot download a harness runtime, so it comes from the agent server or the image. The
+  task needs no files in the sandbox.
+
+  | Preset | Runtime | Image |
+  | --- | --- | --- |
+  | `hermes.yaml`, `openclaw.yaml` | Uploaded by the agent server (OpenClaw: `sandbox_runtime_upload`) | `python:3.12`; any Linux glibc image with `bash`, `tar`, `gzip` and `libstdc++` |
+  | `pi.yaml` | Pi 1.5.2 at `/opt/pi` and Node at `/opt/node` (`sandbox_runtime_dir: /opt`) | `PI_SANDBOX_IMAGE` (required), as for the `offline_science` profile: the image built from `responses_api_agents/pi_sandboxed_agent/offline_science_image` |
+  | `opencode.yaml` | OpenCode 1.17.11 at `/usr/local/bin/opencode` (`sandbox_executable_path` and `sandbox_executable_sha256`) and its plugin dependency | `OPENCODE_REFERENCE_SANDBOX_IMAGE` (default `gym-opencode-hle-reference:local`), as for HLE-Diamond: the default target of `responses_api_agents/opencode_sandboxed_agent/hle_reference_image` |
+  | `codex.yaml` | Codex 0.144.4 and Node under `/opt/codex-runtime`, as `install_codex_runtime.sh` lays them out | `CODEX_REFERENCE_SANDBOX_IMAGE` (default `gym-codex-hle-reference:local`); Gym has no such image yet: [#7015](https://github.com/NVIDIA-NeMo/Gym/pull/7015) adds one, the `codex` target of the HLE-Diamond reference image |
+
+- For development only, on a provider that does not enforce network policies or without these images, give the
+  sandbox the provider's network and let the harness download its runtime at the start of each episode. For Pi:
+
+  ```bash
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.network_access=inherit \
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_runtime_dir=null \
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_config.image=python:3.12
+  ```
+
+  Codex takes the same three; OpenCode sets `sandbox_executable_path` and `sandbox_executable_sha256` to `null`
+  instead of `sandbox_runtime_dir`. The harness's shell can then reach the internet, so do not report those scores.
+- Each preset runs at most 32 episodes at a time: the environment server admits 32 (`max_concurrent_episodes`; the
+  rest wait up to `queue_timeout_seconds`, 86,400 s, before their deadline starts) and the harness runs 32
+  (`concurrency`). Change both together: an episode admitted beyond the harness's `concurrency` would wait for it
+  with its deadline running.
+- Set sampling on the model server, as above. These harnesses send none of their own, except Hermes, whose
+  `temperature` setting defaults to 1.0. With Pi, also set `propagate_context_overflow_errors=true`, as above: it
+  passes the model server's context-length error to Pi, which then compacts its context and continues; by default
+  `vllm_model` returns an empty, length-capped completion and the episode ends at the context limit.
+- Each preset limits a model call to 32,768 output tokens, except Codex, which sends no limit, and gives the harness a
+  262,144-token window; change `context_window` (Codex `model_context_window`, Hermes `context_length`) for another
+  model.
+- The step limits differ from `config.yaml`'s 49 tool rounds. Hermes stops at 50 turns (`max_turns`). OpenCode,
+  OpenClaw, Pi and Codex have no turn limit: a run that keeps calling tools ends at the harness's 3,600-second
+  `timeout` and is scored on the world as it stands then. The harnesses also keep their own tools (a shell, file
+  tools, OpenCode's subagents), which act only inside the sandbox and not on the task's world.
+
 ## Install
 
 The preparation package is not on PyPI. Its committed project lock pins the
