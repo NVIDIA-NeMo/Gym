@@ -193,7 +193,9 @@ class SandboxLoop:
             try:
                 return json.loads(await read_text(self.session.sandbox, path=output_path))
             except Exception as error:
-                logs = await self.session.read_output_log()
+                if self.session.cleanup and self.session.cleanup.get("timed_out"):
+                    raise TimeoutError(f"Simple Agent loop exceeded its {timeout:g} s runner timeout") from error
+                logs = (await self.session.read_output_log())[-4000:]
                 raise RuntimeError(f"Simple Agent agent loop exited without output: {logs}") from error
 
         output = await self.session.execute(

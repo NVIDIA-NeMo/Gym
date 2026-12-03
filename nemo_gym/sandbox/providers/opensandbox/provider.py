@@ -83,6 +83,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxPtySession,
     SandboxPtySpec,
     SandboxResources,
+    SandboxSidecarSpec,
     SandboxSnapshotError,
     SandboxSnapshotFailedError,
     SandboxSnapshotInfo,
@@ -3140,6 +3141,35 @@ class OpenSandboxProvider:
 
         raise RuntimeError("OpenSandbox create retry loop did not run")
 
+    def validate_sidecar(self, sidecar: SandboxSidecarSpec, *, main_has_network_policy: bool) -> None:
+        """Check a group member and its exposed ports before allocating any containers."""
+        OpenSandboxProviderOptions.from_mapping(sidecar.provider_options)
+        # The name is the sidecar's label value, and its hostname in the main sandbox.
+        _check_hostname(sidecar.name)
+        if len(sidecar.name) > 63:
+            raise ValueError(f"Sandbox sidecar name {sidecar.name!r} is longer than 63 characters")
+        if not sidecar.ports:
+            return
+        if not self._networking.enabled:
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports the sandbox may reach, which needs networking.enabled=true"
+            )
+        if control := sorted(CONTROL_PORTS.intersection(sidecar.ports)):
+            raise ValueError(f"Sidecar {sidecar.name!r} cannot offer the sandbox control ports {control}")
+        if main_has_network_policy and not self._networking.rule_ports_enforced:
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach. An allow rule "
+                "limited to those ports needs an egress layer that applies a rule's ports; set "
+                "networking.rule_ports_enforced=true where the deployment does. Without it the rule would open "
+                "every port of the sidecar, its exec daemon included."
+            )
+        if main_has_network_policy and not _sdk_keeps_rule_ports():
+            raise ValueError(
+                f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach, but the "
+                "installed opensandbox SDK drops a network rule's ports, so the rule would open every port of "
+                "the sidecar; upgrade the SDK."
+            )
+
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         """Create one sandbox through the configured OpenSandbox path.
 
@@ -3155,34 +3185,8 @@ class OpenSandboxProvider:
         group = spec.metadata.get(PLACEMENT_GROUP_KEY) or f"sidecars-{uuid.uuid4().hex}"
         spec = replace(spec, metadata={**spec.metadata, PLACEMENT_GROUP_KEY: group})
         policy = spec.provider_options.get("network_policy")
-        # A sidecar that cannot be created as asked stops the create before any sandbox starts.
         for sidecar in spec.sidecars:
-            OpenSandboxProviderOptions.from_mapping(sidecar.provider_options)
-            # The name is the sidecar's label value, and its hostname in the main sandbox.
-            _check_hostname(sidecar.name)
-            if len(sidecar.name) > 63:
-                raise ValueError(f"Sandbox sidecar name {sidecar.name!r} is longer than 63 characters")
-            if not sidecar.ports:
-                continue
-            if not self._networking.enabled:
-                raise ValueError(
-                    f"Sidecar {sidecar.name!r} names ports the sandbox may reach, which needs networking.enabled=true"
-                )
-            if control := sorted(CONTROL_PORTS.intersection(sidecar.ports)):
-                raise ValueError(f"Sidecar {sidecar.name!r} cannot offer the sandbox control ports {control}")
-            if policy is not None and not self._networking.rule_ports_enforced:
-                raise ValueError(
-                    f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach. An allow rule "
-                    "limited to those ports needs an egress layer that applies a rule's ports; set "
-                    "networking.rule_ports_enforced=true where the deployment does. Without it the rule would open "
-                    "every port of the sidecar, its exec daemon included."
-                )
-            if policy is not None and not _sdk_keeps_rule_ports():
-                raise ValueError(
-                    f"Sidecar {sidecar.name!r} names ports a sandbox with a network policy may reach, but the "
-                    "installed opensandbox SDK drops a network rule's ports, so the rule would open every port of "
-                    "the sidecar; upgrade the SDK."
-                )
+            self.validate_sidecar(sidecar, main_has_network_policy=policy is not None)
         # A sidecar is no task sandbox: it carries the labels that attribute and place it, not what grants the main
         # sandbox shared storage, and one that names it.
         sidecar_metadata = {

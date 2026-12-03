@@ -21,7 +21,7 @@ Configuration (`configs/automationbench.yaml`):
 - `export_assertion_results`: add every assertion's verdict to the verify response as `assertion_results`.
 - `tool_sidecar`: serve the api toolset and each session's world from a sidecar of the attempt's sandbox group
   instead of this process (`configs/automationbench_tool_sidecar.yaml`, on OpenSandbox, with Simple Agent's loop in the
-  group's agent container). The sidecar runs this same class, seeded with the same task, and installs its runtime
+  group's main container). The sidecar runs this same class, seeded with the same task, and installs its runtime
   (Gym, verifiers, `automation-bench`, `datasets` at this server's versions) at the first prepare of each group. Before
   `/verify`, the world the agent's calls left is copied back here (`export_tool_state` there, `import_tool_state` here),
   and the rubric scores it as before; a world that cannot be copied fails the attempt as an infrastructure failure.

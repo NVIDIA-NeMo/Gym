@@ -110,13 +110,26 @@ async def test_a_tool_host_on_the_agent_containers_own_loopback_is_never_granted
 
 def test_a_provider_that_runs_no_sidecar_or_cannot_close_its_egress_is_refused() -> None:
     config = ToolSidecarConfig(image="python:3.13-slim")
-    config.check_provider(_SidecarProvider())
+    config.check_provider(_SidecarProvider(), main_has_network_policy=True)
     with pytest.raises(ValueError, match="runs no sidecars"):
-        config.check_provider(_NoSidecars())
+        config.check_provider(_NoSidecars(), main_has_network_policy=True)
     with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
-        config.check_provider(_OpenEgressOnly())
+        config.check_provider(_OpenEgressOnly(), main_has_network_policy=True)
     with pytest.raises(ValueError, match="cannot reach the tool sidecar 'tools' by its name: .*networking.enabled"):
-        config.check_provider(_UnconnectedGroups())
+        config.check_provider(_UnconnectedGroups(), main_has_network_policy=True)
+
+
+@pytest.mark.parametrize(
+    ("port", "reason"), [(8000, "networking.rule_ports_enforced"), (18080, "cannot offer the sandbox control ports")]
+)
+def test_opensandbox_refuses_an_unusable_tools_port_at_startup(port: int, reason: str) -> None:
+    pytest.importorskip("opensandbox", reason="OpenSandbox is part of the sandbox extra")
+    from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
+
+    provider = OpenSandboxProvider(networking={"enabled": True, "enforces_network_policy": True})
+    config = ToolSidecarConfig(image="tools:1", port=port)
+    with pytest.raises(ValueError, match=reason):
+        config.check_provider(provider, main_has_network_policy=True)
 
 
 def test_a_sidecar_name_must_be_a_host_name() -> None:
@@ -325,6 +338,11 @@ async def test_an_agent_image_that_cannot_probe_is_refused_and_a_group_that_is_g
     with pytest.raises(ToolSidecarGrantError, match="neither python3 nor bash"):
         await tool_sidecar_address(
             _group(_TOOLS), _AttemptGroup(_LocalShell(exit_code=127), "http://tools:8000"), **_GRANT
+        )
+    # The hostname looks external, but the tool host sees the probe coming from the sidecar itself.
+    with pytest.raises(ToolSidecarGrantError, match="sees the main container as a local caller"):
+        await tool_sidecar_address(
+            _group(_TOOLS), _AttemptGroup(_LocalShell(exit_code=42), "http://tools:8000"), **_GRANT
         )
     # A group that stopped under the attempt is an infrastructure failure.
     with pytest.raises(RuntimeError, match="sandbox group is gone"):

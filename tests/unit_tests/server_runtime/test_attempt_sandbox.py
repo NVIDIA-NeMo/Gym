@@ -34,6 +34,7 @@ from nemo_gym.server_runtime.attempt_sandbox import (
     ResourcesPrepareSandboxRequest,
     SandboxGroupSidecar,
     SandboxGroupSpec,
+    VerifierMode,
 )
 from nemo_gym.server_runtime.base_environment_server import (
     ATTEMPT_SANDBOX_BLOCKS,
@@ -127,6 +128,53 @@ def test_an_undeclared_verifier_mode_is_none_and_stays_off_the_wire() -> None:
     assert "verifier_mode" not in reply.model_dump(mode="json")
     with pytest.raises(ValidationError):
         ResourcesSeedSessionResponse(resources_session_id="s", verifier_mode="mixed")
+
+
+class _OwnReply(_Verifier):
+    """Overrides seed_session and builds its reply without sandbox_declaration."""
+
+    verifier_mode = "separate"
+
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id)
+
+
+class _OwnDictReply(_Verifier):
+    verifier_mode = "separate"
+
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
+        return {"resources_session_id": body.resources_session_id}
+
+
+class _OwnReplyWithMode(_Verifier):
+    verifier_mode = "separate"
+
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id, verifier_mode="shared")
+
+
+class _OwnReplyNoMode(_Verifier):
+    async def seed_session(self, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id)
+
+
+@pytest.mark.parametrize("cls", [_OwnReply, _OwnDictReply])
+def test_an_overridden_seed_that_drops_the_declaration_still_sends_the_class_verifier_mode(
+    cls: type[SimpleResourcesServer],
+) -> None:
+    reply = _resources(cls).post("/seed_session", json=SEED)
+
+    assert reply.status_code == 200
+    # Without it, the Environment Server would read "none" and run a separate verifier with no sandbox.
+    assert ResourcesSeedSessionResponse.model_validate(reply.json()).verifier_mode == "separate"
+
+
+def test_an_overridden_seed_keeps_a_mode_its_reply_sets_and_a_server_without_one_sends_none() -> None:
+    explicit = _resources(_OwnReplyWithMode).post("/seed_session", json=SEED).json()
+    undeclared = _resources(_OwnReplyNoMode).post("/seed_session", json=SEED).json()
+
+    assert explicit["verifier_mode"] == "shared"
+    assert "verifier_mode" not in undeclared
 
 
 def test_a_server_that_prepares_the_group_declares_it_and_serves_the_prepare_route() -> None:
@@ -338,53 +386,26 @@ def _refusal(error: pytest.ExceptionInfo[NgFailureEvent]) -> tuple[str, bool]:
     return error.value.stage, error.value.episode_terminal
 
 
-@pytest.mark.parametrize(
-    "tools, runs_without_sandbox, lends_to_agent",
-    [
-        # A task with tools runs in the group, whatever the agent.
-        (["get_weather"], True, True),
-        (["get_weather"], False, True),
-        # A task without tools: only an agent that cannot run its loop without a sandbox borrows a group.
-        ([], False, True),
-        ([], True, False),
-    ],
-)
-def test_the_agent_borrows_a_group_when_the_task_has_tools_or_it_cannot_run_without_one(
-    tools: list[str], runs_without_sandbox: bool, lends_to_agent: bool
+@pytest.mark.parametrize("verifier_mode", ["none", "shared", "separate"])
+async def test_a_configured_server_lends_the_agent_a_group_at_seed_for_every_verifier_mode(
+    verifier_mode: VerifierMode,
 ) -> None:
-    attempt = _server(_Provider()).plan_attempt_sandbox(
-        key="attempt/a",
-        task_tools=tools,
-        agent_runs_loop_without_sandbox=runs_without_sandbox,
-        verifier_mode="separate",
-    )
+    provider = _Provider()
+    server = _server(provider)
 
-    assert (attempt.key, attempt.lend_to_agent, attempt.verifier_mode) == ("attempt/a", lends_to_agent, "separate")
-    assert (attempt.image, attempt.workdir) == ("python:3.13-slim", "/workspace")
+    attempt, access = await server.seed_attempt_sandbox(_request(), key="attempt/a", verifier_mode=verifier_mode)
 
-
-def test_a_sidecar_makes_the_agent_borrow_a_group_whatever_the_agent() -> None:
-    server = _server(_SidecarProvider(), server_type=_ToolGrantingServer)
-    group = SandboxGroupSpec(sidecars=[SandboxGroupSidecar(name="db", image="db")])
-
-    assert server.plan_attempt_sandbox(key="a", group=group, agent_runs_loop_without_sandbox=True).lend_to_agent
-
-
-def test_nothing_starts_when_neither_the_agent_nor_the_verifier_borrows_a_group() -> None:
-    server = _server()
-
-    assert server.plan_attempt_sandbox(key="a", agent_runs_loop_without_sandbox=True) is None
-    # A declared group that nobody borrows starts nothing either.
-    assert (
-        server.plan_attempt_sandbox(key="a", group=SandboxGroupSpec(image="x:1"), agent_runs_loop_without_sandbox=True)
-        is None
-    )
+    assert (attempt.key, attempt.verifier_mode) == ("attempt/a", verifier_mode)
+    assert (attempt.image, access.workdir) == ("python:3.13-slim", "/workspace")
+    assert provider.running() == [access.connection.descriptor["sandbox_id"]]
+    await server.stop_attempt_sandbox(attempt.key)
+    assert provider.running() == []
 
 
 def test_without_a_sandbox_provider_the_agent_runs_where_it_ran_before() -> None:
     server = _server(configured=False)
 
-    assert server.plan_attempt_sandbox(key="a", task_tools=["get_weather"]) is None
+    assert server.plan_attempt_sandbox(key="a") is None
     assert server.plan_attempt_sandbox(key="a", lent=SandboxAccess.model_validate(ACCESS)) is None
 
 
@@ -404,8 +425,8 @@ def test_without_a_sandbox_provider_the_agent_runs_where_it_ran_before() -> None
             "'resources' declares verifier_mode 'separate' at seed, but environment sets no sandbox_provider",
         ),
         (
-            {"verifier_mode": "shared", "agent_runs_loop_without_sandbox": True},
-            "declares verifier_mode 'shared', but the agent borrows no group to share",
+            {"configured": False, "verifier_mode": "shared"},
+            "'resources' declares verifier_mode 'shared' at seed, but environment sets no sandbox_provider",
         ),
         (
             {"provider": _OpenProvider(), "verifier_mode": "separate"},
@@ -519,22 +540,28 @@ async def test_the_group_starts_from_the_config_with_the_declared_group_over_it_
     assert provider.running() == []
 
 
-async def test_a_separate_verifier_without_an_agent_group_gets_a_late_group_with_no_egress() -> None:
+async def test_a_separate_verifier_gets_no_egress_even_when_the_agent_was_allowed_hosts() -> None:
     provider = _Provider()
     server = _server(
-        provider, sandbox_config=SANDBOX_CONFIG | {"network": "model_only", "model_server": "policy_model"}
+        provider, sandbox_config=SANDBOX_CONFIG | {"network": "hosts_only", "allowed_hosts": ["model.example"]}
     )
-    attempt, access = await server.seed_attempt_sandbox(
-        _request(), key="a", verifier_mode="separate", agent_runs_loop_without_sandbox=True
-    )
+    attempt, access = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
 
-    # Nothing starts during the agent's turn.
-    assert (attempt.lend_to_agent, access, provider.boxes) == (False, None, {})
+    agent_id = access.connection.descriptor["sandbox_id"]
+    assert provider.running() == [agent_id]
+    assert provider.boxes[agent_id]["spec"].provider_options["network_policy"] == {
+        "rule": "hosts_only",
+        "allow": ["model.example"],
+    }
+
     lent = await server.verifier_sandbox_access(_request(), attempt)
 
-    assert lent.connection.descriptor["sandbox_id"] == "sb-1"
+    verifier_id = lent.connection.descriptor["sandbox_id"]
+    assert verifier_id != agent_id
+    assert provider.running() == [verifier_id]
     assert server.sandboxes.keys == ["a/verifier"]
-    assert provider.boxes["sb-1"]["spec"].provider_options["network_policy"] == {"rule": "no_network", "allow": []}
+    verifier_policy = provider.boxes[verifier_id]["spec"].provider_options["network_policy"]
+    assert verifier_policy == {"rule": "no_network", "allow": []}
     await server.release_attempt_sandbox(attempt.key)
     assert provider.running() == []
 
@@ -551,7 +578,8 @@ async def test_a_separate_verifier_after_an_agent_group_gets_a_fresh_group_once_
     attempt, access = await server.seed_attempt_sandbox(
         _request(), key="a", group=group, verifier_mode="separate", prepare=prepare
     )
-    lent = await server.verifier_sandbox_access(_request(), attempt, prepare=prepare)
+    assert prepared == [["sb-1"]]
+    lent = await server.verifier_sandbox_access(_request(), attempt)
 
     assert (access.connection.descriptor["sandbox_id"], lent.connection.descriptor["sandbox_id"]) == ("sb-1", "sb-2")
     # The agent's group stopped before the verifier's started, so the verifier gets the response, not its files.
@@ -580,9 +608,7 @@ async def test_a_separate_verifiers_group_stops_even_while_the_agents_group_fail
     provider = _StuckProvider()
     server = _server(provider)
 
-    attempt, _ = await server.seed_attempt_sandbox(
-        _request(), key="a", verifier_mode="separate", task_tools=["run_python"]
-    )
+    attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
     # The agent's group fails to stop when it is released for the verifier; the verifier's group starts anyway.
     lent = await server.verifier_sandbox_access(_request(), attempt)
     assert lent.connection.descriptor["sandbox_id"] == "sb-2"
@@ -603,7 +629,7 @@ async def test_a_verifier_that_runs_in_the_resources_server_is_lent_nothing_and_
     provider = _Provider()
     server = _server(provider)
 
-    attempt, access = await server.seed_attempt_sandbox(_request(), key="a", task_tools=["run_python"])
+    attempt, access = await server.seed_attempt_sandbox(_request(), key="a")
 
     assert (attempt.verifier_mode, access.connection.descriptor["sandbox_id"]) == ("none", "sb-1")
     assert await server.verifier_sandbox_access(_request(), attempt) is None
@@ -652,11 +678,10 @@ async def test_a_declared_prepare_runs_once_the_group_has_started() -> None:
 
 async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_and_leaves_nothing_running() -> None:
     provider = _Provider()
-    provider.fail_create = SandboxCreateError("provider unreachable")
     server = _server(provider)
-    attempt, _ = await server.seed_attempt_sandbox(
-        _request(), key="a", verifier_mode="separate", agent_runs_loop_without_sandbox=True
-    )
+    attempt, access = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
+    assert provider.running() == [access.connection.descriptor["sandbox_id"]]
+    provider.fail_create = SandboxCreateError("provider unreachable")
 
     with pytest.raises(NgFailureEvent) as error:
         await server.verifier_sandbox_access(_request(), attempt, partial_response="kept")
@@ -701,7 +726,6 @@ async def test_seeding_a_plan_marks_the_episode_a_restart() -> None:
         key="a",
         group=SandboxGroupSpec(env={"T": "1"}),
         verifier_mode="separate",
-        agent_runs_loop_without_sandbox=True,
     )
 
     # The plan holds what Resources declared, so no checkpoint may export the episode.

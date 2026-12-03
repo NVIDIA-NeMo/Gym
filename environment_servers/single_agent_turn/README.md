@@ -84,15 +84,17 @@ The agent must be of a type whose run `POST /rollouts/{rollout_id}/stop` can end
 
 With partial-rollout checkpointing on, the agent of an episode that grants `mcp` access or any tool server holds an MCP session token that names the episode's attempt, and the Resources Server refuses that token once a restore replaces the attempt. An episode that grants any tool server restarts from its input after a crash instead of continuing from a checkpoint. One that grants only `mcp` access continues from a checkpoint only if its agent borrows the sandbox the Resources seed lent (`sandbox_access`) and re-binds restored sessions to new tool grants (`rebinds_tool_accesses`, as the OpenCode agent does). Otherwise it restarts from its input.
 
-A restore rebuilds a borrowed sandbox under a new ID. When the replacement attempt continues an episode whose agent had not closed yet, it first seeds the Resources and agent sessions again: the Resources Server returns the restored sandbox, and the agent re-binds its restored session to that sandbox and to the replacement attempt's tool grants, such as a new MCP session token. Seeding again is idempotent, so a checkpoint does not wait for it, and a crash during it seeds again after the next restore. An episode without a borrowed sandbox seeds nothing again.
+When the Resources Server exports a sandbox it lent to the agent, a restore forks that sandbox under a new ID. When the replacement attempt continues an episode whose agent had not closed yet, it first seeds the Resources and agent sessions again: the Resources Server returns the restored sandbox, and the agent re-binds its restored session to that sandbox and to the replacement attempt's tool grants, such as a new MCP session token. Seeding again is idempotent, so a checkpoint does not wait for it, and a crash during it seeds again after the next restore. An episode without a borrowed sandbox seeds nothing again.
 
 The server supports `num_workers > 1`. Episode state and cleanup remain local to the worker handling that request. `max_concurrent_episodes` and queue admission are also enforced independently by each worker, so the deployment-wide concurrency limit is approximately `num_workers * max_concurrent_episodes`.
 
 ## A sandbox for each attempt
 
-The Environment Server starts, lends and stops the sandbox groups an attempt needs. To configure it, set both `sandbox_provider` (a named provider block) and `sandbox_config` (the group settings). The agent borrows a group when the task has tools or sidecars, or when the agent needs a sandbox for its own loop. With no tools or sidecars, Simple Agent runs in the Agent Server process and calls only the model server, even when a provider is configured. The Resources Server chooses where its verifier runs through `verifier_mode`.
+Set both `sandbox_provider` and `sandbox_config` to have the Environment Server start a sandbox group for every attempt and lend it to the agent. The agent must accept the borrowed group at seed. This also applies to a Simple Agent that only calls the model. Omit both settings to have the Environment Server start no sandbox. A sandbox that the Resources Server already lends at seed is still passed to the agent.
 
-Without a configured provider, the agent runs as before and may borrow a sandbox lent by the Resources Server. A Resources Server declaration that requires the Environment Server to start a group fails at seed. For a harness that installs software in a sandbox with restricted egress, include its dependencies in the image or make its package sources reachable under the configured rule.
+An agent that calls tools needs a sandbox. A supported harness can also start its own and return the sandbox ID when seeded. If the agent has no sandbox for its calls, the episode fails before activation. For a model-only pairing, omit unused tool grants such as `resources_tool_transports: [direct_http]`. Simple Agent can predict function calls for grading with `execute_tools: false`. Each tool service runs where it is deployed.
+
+The Resources Server selects the verifier's placement through `verifier_mode`. A declaration that requires the Environment Server to start a group fails at seed when no provider is configured. For a harness that installs software in a sandbox with restricted egress, include its dependencies in the image or make its package sources reachable under the configured rule.
 
 ```yaml
 environment_servers:
@@ -109,12 +111,12 @@ environment_servers:
 For OpenSandbox, the example requires packet-level egress enforcement on the deployment.
 Set `networking.enforces_network_policy: true` in the OpenSandbox provider block once it enforces that policy.
 
-An attempt whose agent borrows a group then runs like this:
+With the example configuration, each attempt follows these steps.
 
 | Step | What happens |
 |------|--------------|
 | Seed | After the Resources and tool server seeds, the server starts the sandbox through its `OwnedSandboxes` with the typed network rule, then seeds the agent with operate-scope `sandbox_access` to it. A Resources seed that lends a sandbox of its own fails the attempt (not retried): one attempt has one sandbox owner. |
-| Agent turn | A sandbox-capable harness such as Simple Agent runs its turn in the borrowed group. `model_only` lets the sandbox reach the model server's host and no other host. |
+| Agent turn | Simple Agent runs its whole loop in the borrowed group. Each harness chooses which operations to run through the borrowed handle. `model_only` limits connections from the sandbox to the model server's host. Operations the harness runs on the agent host use that host's network policy. |
 | Verify | After the agent closes, `/verify` runs where the Resources Server's `verifier_mode` says. When it is lent a group, it receives `ng_sandbox_access` (`NG_SANDBOX_ACCESS_KEY`), operate-scope access to it. A verifier that grades in it declares the field on its own verify request model, excluded from dumps, and borrows it with `borrow()`. Every other verifier ignores it, and this server drops it from the verify reply, so it never reaches the stored result, even from a verifier that echoes its request. |
 | Cleanup | The server stops every group after its last borrower and retries failed stops during episode cleanup. Providers that enforce `ttl_s` also reclaim groups left running after a crash. |
 
@@ -122,21 +124,23 @@ An attempt whose agent borrows a group then runs like this:
 
 A network rule allows each named server's whole host, so `model_only` also reaches other servers on the model server's node. An episode that grants tools (`resources_tool_transports` or `tool_servers`) needs `network: model_and_tools` with those servers in `sandbox_config.tool_servers`, since a harness in the sandbox calls them from there.
 
-At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. There is no host fallback: if the sandbox cannot start, or cannot be lent to the verifier, the attempt fails as a retryable infrastructure failure and records no reward. Choose a harness that runs its loop in the borrowed group when the task requires that placement. Simple Agent accepts a lent sandbox when it can reach the model and its granted tools. A subclass using Simple Agent’s seed must explicitly opt in to the standard loop. A checkpoint cannot rebuild a sandbox this server started, so with partial-rollout checkpointing on, such an episode starts over from its input after a crash.
+At startup the server builds the provider and refuses one that cannot apply the rule, such as Docker for `model_only`, or that no other process can connect to, such as the `local` provider, which runs commands on this host. If the sandbox cannot start, its working directory cannot be created, or a verifier that requires a sandbox cannot borrow its group, the attempt fails as a retryable infrastructure failure and records no reward. The agent harness determines which operations it runs through the borrowed handle. Simple Agent runs its whole loop in the lent sandbox and requires sandbox-reachable addresses for the model and any granted direct HTTP tools. A subclass using Simple Agent's seed must explicitly opt in to the standard loop.
 
 A shared verifier uses the agent group's original network rule, and processes the agent left running stay alive until that group stops. A separate verifier gets a fresh group with `no_network`.
 
 ### What the Resources Server declares
 
-At seed, the Resources Server may declare what the group holds, as `sandbox_group` (`SandboxGroupSpec`) on its seed reply, and where its verifier runs, as `verifier_mode`. The group starts from `sandbox_config` (provider, network rule, `ttl_s`, resources) with the declared fields over it. A server that inherits `SimpleResourcesServer.seed_session` declares through class hooks; one that builds its own seed reply passes the declaration on with `ResourcesSeedSessionResponse(..., **self.sandbox_declaration(body))`.
+At seed, the Resources Server may declare what the group holds, as `sandbox_group` (`SandboxGroupSpec`) on its seed reply, and where its verifier runs, as `verifier_mode`. The group starts from `sandbox_config` (provider, network rule, `ttl_s`, resources) with the declared fields over it. A server that inherits `SimpleResourcesServer.seed_session` declares through class hooks; one that builds its own seed reply passes the declaration on with `ResourcesSeedSessionResponse(..., **self.sandbox_declaration(body))`. A reply that sets no `verifier_mode` still carries the class's.
 
 | Hook on the Resources Server | Declares |
 |------|------|
 | `sandbox_group(body)` | The task's `image`, `workdir`, `env`, text `files` delivered before anyone borrows the group, and `sidecars` that serve its environment tools. `image` and `workdir` fall back to `sandbox_config`. Each sidecar gets its own egress, never the main container's: only its `egress_hosts` (`hosts_only`), or none (`no_network`). `tools_port` names the port on which it serves the Resources Server's HTTP tools; an Environment Server that does not grant those tools to the agent (`grants_tool_sidecars`) refuses such a sidecar; this one grants them (see "Tools in a sidecar"). Sidecars need a provider that starts them and applies those rules. |
-| `verifier_mode = "shared"` or `"separate"` | Where `/verify` runs: `shared` borrows the agent's group, `separate` a fresh group with `no_network`. Left at `"none"`, it runs in the Resources Server with no sandbox. |
-| `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent or the verifier borrows it. |
+| `verifier_mode = "separate"` or `"shared"` | Where `/verify` runs, fresh first and shared last. Left at `"none"`, it runs in the Resources Server with no sandbox, which fits only a verifier that executes nothing (rules, a judge call). `separate`, the choice for any verifier that executes something (unit tests, an evaluating parser such as SymPy's), borrows a fresh group with `no_network` that gets the response, not the agent's files. `shared`, the last resort, borrows the agent's group, only when a check must run a command in the environment the agent configured, which the agent can change before grading. |
+| `prepare_sandbox(body)` | Serves `/prepare_sandbox`: once the group has started, this server sends the seed's `task_data` and operate-scope access to the group, and the Resources Server prepares the task through `borrow()`, such as starting a sidecar's tool service, before the agent borrows it. |
 
-A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. An episode that holds a group this server starts is a restart: no checkpoint exports it, and the declared files and environment variables never reach a checkpoint.
+A seed reply lends a sandbox (`sandbox_access`) or declares one (`sandbox_group`), never both. The Environment Server deliberately marks episodes using its groups for restart at seed. After a crash the replacement attempt starts from its input with a fresh group.
+
+For SWE environments that currently checkpoint a Resources-owned task sandbox, moving to an Environment Server group means losing mid-episode continuation until this lifecycle exports and restores its groups. On the existing Resources-owned path, `OwnedSandboxes` restores the main sandbox from its snapshot with the saved environment. A fork starts each sidecar from its image, with fresh process state.
 
 ### Tools in a sidecar
 
@@ -148,20 +152,25 @@ tools, in the sidecar) and the verifier (`/verify`, where the verifier mode says
 
 | Step | What it does |
 |------|------|
-| Grant | Grants the agent the address the provider gives for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`, with the Resources session's cookies, which the tool host reads as its own, in place of the Resources host. An address on the agent container's own loopback is refused: the tool host's seed and state routes trust loopback callers. |
-| Check | Probes that address from the agent container before the agent is seeded, with `python3` or else `bash`; an agent image with neither fails the attempt for good. |
-| Import state | After the agent closes and before `/verify`, asks the Resources Server to copy the session's tool state out of the sidecar (`/tool_sidecar/import_state`), so the grader reads what the tool calls left. It runs before the group stops, whatever the verifier mode, so a verifier that executes nothing keeps `none`. The Resources Server refuses `/verify` (HTTP 409) for a session whose state was never copied. |
+| Grant | Grants the provider's address for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`. The agent sends the Resources session's cookies with each tool call. A loopback address or a probe that the tool host sees as local fails the attempt because the seed and state routes trust local callers. |
+| Check | Probes that address from the main container before the agent is seeded, with `python3` or else `bash`; an agent image with neither fails the attempt for good. |
+| Import state | After the agent closes and before `/verify`, asks the Resources Server to copy the session's tool state out of the sidecar (`/tool_sidecar/import_state`), so the grader reads the final state. It runs before the group stops, whatever the verifier mode, so a verifier that executes nothing keeps `none`. Verification before import returns HTTP 409. If the Resources Server loses the imported state after a worker restart, it returns HTTP 503 so Gym can retry the attempt. |
+
+The tool endpoint and its operations run together when a per-attempt service owns mutable state, as in
+AutomationBench. The agent can call that service with `model_only` egress. The Resources Server keeps the rubric
+and grades a snapshot after the agent finishes. A tool that needs host-held credentials can instead expose its
+trusted endpoint through `BaseEnvironmentServerWithTools` and delegate individual operations to the sandbox.
 
 The pairing needs `sandbox_provider`, `sandbox_config`, `resources_tool_transports: [direct_http]` and a provider
 that runs sidecars; startup refuses anything else. Since the tools run in the group,
-`network: model_only` is enough for the agent container. A group without the declared sidecar fails the attempt for
-good; a tool host that does not start, cannot be reached from the agent container, or whose state cannot be copied
-fails it as a retryable infrastructure failure. No tool call falls back to the Resources host.
+`network: model_only` is enough for the main container. A group without the declared sidecar fails the attempt for
+good. A tool host that does not start, cannot be reached from the main container, or whose state cannot be copied
+fails it as a retryable infrastructure failure. No tool call falls back to the Resources Server process.
 
 The agent is granted only the tool host's address, and the tool host answers its seed and state routes only from
-inside the sidecar. Code in the agent container can still reach the sidecar's other ports, such as the
-provider's exec daemon on OpenSandbox, so a tool sidecar holds no secret: a config that would copy a credential there is
-refused, and a server keeps what only grading reads out of the tool host's seed (`tool_host_task_data`). For the same
-reason, until the provider limits the agent container to the sidecar's tools port, pair a tool sidecar only with an
-agent that runs no model-written code in the agent container, such as Simple Agent without a code-execution tool: such
-code could change the tool state the grader reads.
+inside the sidecar. OpenSandbox requires port-level egress enforcement for a restricted main container, and opens
+only the declared tools port. The Resources Server rejects configs that would copy credentials into the group.
+The tool host receives only the task fields the server explicitly supplies through `tool_host_task_data`.
+A tool sidecar currently requires the stock `simple_agent` with no agent-local `tools` configured. Its
+direct HTTP tools remain available, including AutomationBench's SaaS APIs. Startup rejects other pairings. If a task
+first declares its tool sidecar at seed, the Environment Server checks the agent before creating the sandbox group.

@@ -172,6 +172,7 @@ if TYPE_CHECKING:
     )
     from nemo_gym.server_runtime.tool_sidecar import (
         TOOL_SIDECAR_IMPORT_STATE_PATH,
+        TOOL_STATE_IMPORTED_HEADER,
         ToolSidecarConfig,
         ToolSidecarGrantError,
         ToolSidecarImportStateRequest,
@@ -296,6 +297,7 @@ _PUBLIC_API = {
     "ToolResult": "episode_tools",
     "ToolSpec": "episode_tools",
     "TOOL_SIDECAR_IMPORT_STATE_PATH": "tool_sidecar",
+    "TOOL_STATE_IMPORTED_HEADER": "tool_sidecar",
     "ToolSidecarImportStateRequest": "tool_sidecar",
     "ToolSidecarImportStateResponse": "tool_sidecar",
     "ToolSidecarConfig": "tool_sidecar",
