@@ -3754,7 +3754,24 @@ class _RowResultIterator:
             raise StopIteration
         return self._without_metadata(next(self._completions))
 
+    def with_metadata(self) -> Iterator[Awaitable[_CompletedRollout]]:
+        """Yield full completions; close this iterator's owner with ``aclose()`` as usual.
+
+        This consumes the same stream as pair iteration, retaining diagnostics and saved
+        verification inputs alongside the canonical result without changing the pair API.
+        """
+        while not self._closed:
+            try:
+                future = next(self._completions)
+            except StopIteration:
+                return
+            yield self._with_metadata(future)
+
     async def _without_metadata(self, future: Future) -> Tuple[Dict, Dict | RolloutFailureRecord]:
+        completed = await self._with_metadata(future)
+        return completed.row, completed.result
+
+    async def _with_metadata(self, future: Future) -> _CompletedRollout:
         try:
             completed = await future
             if self._enrich is not None:
@@ -3763,7 +3780,7 @@ class _RowResultIterator:
             # Whether the row was enriched or raised; an error the hook raises carries the row's own as its context.
             if self._on_settled is not None:
                 self._on_settled()
-        return completed.row, completed.result
+        return completed
 
     async def aclose(self) -> None:
         """Cancel unfinished rollouts and await the end of their client tasks in this process.
