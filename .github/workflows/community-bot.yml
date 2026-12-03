@@ -11,6 +11,6 @@ jobs:
     permissions:
       issues: write
       pull-requests: write
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml@60ab30e64eef6e68648a3c6c31c7521ac686420b
     secrets:
       NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
