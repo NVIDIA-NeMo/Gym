@@ -1606,13 +1606,13 @@ class TestCodexAndOpenClawHleToolsPresets:
 
 
 README = HLE_DIAMOND_DIR / "README.md"
-OVERRIDE_FILES = ("judge_openai.yaml", "sandbox_docker_local.yaml")
+OVERRIDE_FILES = ("judge_openai.yaml", "judge_openai_no_reasoning.yaml", "sandbox_docker_local.yaml")
 CONFIG_PATHS_PREFIX = "+config_paths=["
 
 
 def _documented_command_lines() -> list[str]:
     """Every documented `gym eval run` line (full commands and `...` fragments) in the README and in the
-    two override headers, with backslash continuations joined and comment markers stripped."""
+    override headers, with backslash continuations joined and comment markers stripped."""
     lines: list[str] = []
     for path in (README, *(HLE_DIAMOND_DIR / name for name in OVERRIDE_FILES)):
         text = re.sub(r"\\\n#?[ \t]*", " ", path.read_text(encoding="utf-8"))
