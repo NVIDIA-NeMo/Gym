@@ -88,20 +88,27 @@ without declaring it:
 | `anytime-valid-improvement-auditor` | mount namespaces for its worker | `invalid` ("cannot create worker mount namespace") |
 | `length-extrapolating-architecture` | user, network and IPC namespaces for its launcher (`unshare`), not declared in `task.toml` | `infrastructure_failure` ("unshare: mount /proc failed: Operation not permitted") |
 
-`wanda-llm-pruning`'s verifier declares `gpu_types = ["A100-80GB"]`: its PyTorch build has no sm_90 kernels and the
-judge refuses any other GPU ("unexpected verifier GPU"), so on H100 sandboxes the attempt is invalid. Two of these
-tasks report the deployment's limit as `invalid` rather than as an infrastructure failure, so score them only on a
-deployment that has the runtime (or the GPU), and report them N/A otherwise.
+`vision-encoder-objective` needs the same from its agent phase: the official training service that writes the signed
+`train_manifest.json` its verifier requires isolates each run with `bwrap`, which needs user and mount namespaces. In a
+container sandbox without them every official run fails ("bwrap: Can't mount proc on /proc: Operation not permitted"),
+so every attempt is `invalid` ("train_manifest.json is not signed by the official training service").
 
-Two verifiers serve a model from weights baked into their image and wait a fixed time for it to become healthy:
-`token-budget-policy` (an 8.7 GiB checkpoint, 360 s) and `oversight-protocol-design` (Qwen3-32B-FP8, 34 GB in 7 shards,
-1,200 s). On a deployment whose snapshotter fetches image content lazily on first read (containerd-nydus, for example),
-a cold node reads each shard at about 19 MB/s (about 250 s per 5 GB shard, against 1.4 s once the node has it), so the
-server is not up in time. `token-budget-policy` then reports `infrastructure_failure` ("model server did not start") and
-`oversight-protocol-design` reports `invalid` ("HarnessError: expert server not healthy after 1200.0 s"). A sandbox reaching
-Running says nothing about this, and warming the image only helps on the nodes the warm sandboxes land on. Score these two
-only where image layers are pulled in full before a sandbox starts (or the verifier's node already holds them), and report
-them N/A otherwise.
+`wanda-llm-pruning`'s verifier declares `gpu_types = ["A100-80GB"]`: its PyTorch build has no sm_90 kernels and the
+judge refuses any other GPU ("unexpected verifier GPU"), so on H100 sandboxes the attempt is invalid. Most of these
+tasks report the deployment's limit as `invalid` rather than as an infrastructure failure, so score them only on a
+deployment that has the runtime, the namespaces or the GPU, and report them N/A otherwise.
+
+Three verifiers serve a model from weights baked into their image and wait a fixed time for it to become healthy:
+`token-budget-policy` (an 8.7 GiB checkpoint, 360 s), `oversight-protocol-design` (Qwen3-32B-FP8, 34 GB in 7 shards,
+1,200 s) and `speculative-decoder-discovery` (its target model behind the submission server, 1,200 s). On a deployment
+whose snapshotter fetches image content lazily on first read (containerd-nydus, for example), a cold node reads each
+shard at about 19 MB/s (about 250 s per 5 GB shard, against 1.4 s once the node has it), so the server is not up in
+time. `token-budget-policy` then reports `infrastructure_failure` ("model server did not start"),
+`oversight-protocol-design` reports `invalid` ("HarnessError: expert server not healthy after 1200.0 s") and
+`speculative-decoder-discovery` reports either ("submission server failed: server failed to start"). A sandbox reaching
+Running says nothing about this, and warming the image only helps on the nodes the warm sandboxes land on. Score these
+three only where image layers are pulled in full before a sandbox starts (or the verifier's node already holds them),
+and report them N/A otherwise.
 
 Five tasks grade with a step that drops to uid 65534 under `RLIMIT_NPROC` 64: `compositional-self-improvement`,
 `fixed-state-recall-mixer`, `hybrid-sequence-architecture-search`, `nanoswe-speedrun` and `swe-team-trust`. The limit
