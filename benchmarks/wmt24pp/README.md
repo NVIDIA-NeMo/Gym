@@ -72,10 +72,21 @@ placement-group setup, and Gym launch in one shot.
 
 ### One-time setup
 
+NeMo-Skills is deprecated. Moving this recipe to Gym alone is tracked in
+[#7313](https://github.com/NVIDIA-NeMo/Gym/issues/7313).
+
 ```bash
-# 1. Install NeMo-Skills (provides the `ns` CLI). Pinned to the SHA where
-#    server_type=vllm_dp_ray landed on main; bump as new Skills releases tag.
-pip install git+https://github.com/NVIDIA-NeMo/Skills.git@f57b1735b
+# 1. Install NeMo-Skills (provides the `ns` CLI), pinned to the commit that removed
+#    its code-execution sandbox (NVIDIA-NeMo/Skills#1565). The overrides let its
+#    dependencies resolve: the first two are the ones Skills declares for uv, and
+#    leptonai 0.47+ no longer ships leptonai.api.v1, which nemo_run imports.
+cat > ns-overrides.txt <<'EOF'
+httpx[http2]>=0.28.1
+urllib3>=2.6.3
+leptonai>=0.26.6,<0.47
+EOF
+uv pip install --override ns-overrides.txt \
+    "nemo-skills @ git+https://github.com/NVIDIA-NeMo/Skills.git@b123c1ac994f105a0624c099725229bfd1fd19d8"
 ```
 
 #### Cluster config
