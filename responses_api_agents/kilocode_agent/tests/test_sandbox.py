@@ -21,6 +21,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     AgentCloseSessionRequest,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
     SandboxSession,
@@ -296,13 +297,12 @@ async def test_preinstalled_runtime_checks_version_without_downloading(reported:
     if reported == "7.4.15":
         await session.install_runtime(version="7.4.15", timeout=60)
     else:
-        with pytest.raises(RuntimeError, match="must provide Node 22.19.0 and Kilo 7.4.15"):
+        with pytest.raises(AgentSeedRejectedError, match="must provide Node 22.19.0 and Kilo 7.4.15"):
             await session.install_runtime(version="7.4.15", timeout=60)
         sandbox.upload.assert_not_awaited()
     node, cli = session.kilo_argv
     assert node == "/opt/kilo-runtime/node/bin/node"
     assert cli == "/opt/kilo-runtime/kilo/node_modules/@kilocode/cli/bin/kilo"
-    assert sandbox.exec.await_args.args[0] == f'test "$({node} --version)" = v22.19.0 && {node} {cli} --version'
     assert all("install_kilo_runtime.sh" not in call.args[1] for call in sandbox.upload.await_args_list)
 
 

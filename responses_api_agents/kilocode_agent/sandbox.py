@@ -17,6 +17,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
+    AgentSeedRejectedError,
     AgentSessionState,
     SandboxCommand,
     SandboxSession,
@@ -183,12 +184,16 @@ class KiloSandboxSession(AgentSessionState):
         if self.preinstalled_runtime_dir:
             node, cli = map(quote, self.kilo_argv)
             checked = await sandbox.exec(
-                f'test "$({node} --version)" = v22.19.0 && {node} {cli} --version',
+                f'node_version=$({node} --version) && test "$node_version" = v22.19.0 && {node} {cli} --version',
                 cwd=self.session.workdir,
                 timeout_s=timeout,
             )
-            if checked.return_code != 0 or checked.error_type or checked.stdout.strip() != version:
+            if checked.error_type or checked.return_code not in (0, 1, 126, 127):
                 raise RuntimeError(
+                    f"Could not check the preinstalled Kilo runtime: {checked.error_type or checked.return_code}"
+                )
+            if checked.return_code != 0 or checked.stdout.strip() != version:
+                raise AgentSeedRejectedError(
                     f"Preinstalled Kilo in {self.preinstalled_runtime_dir} must provide Node 22.19.0 and Kilo {version}"
                 )
         else:

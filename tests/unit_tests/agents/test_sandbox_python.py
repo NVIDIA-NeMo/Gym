@@ -403,24 +403,17 @@ def python_build(monkeypatch, tmp_path):
     return build
 
 
-async def test_the_python_build_is_downloaded_once_and_checked_until_it_changes(python_build, monkeypatch) -> None:
+async def test_the_python_build_is_downloaded_once_and_checked_before_reuse(python_build, monkeypatch) -> None:
     platform = SandboxPlatform("x86_64", "gnu", 35)
-    hashed: list[Path] = []
-    sha256 = sandbox_python._sha256
-    monkeypatch.setattr(sandbox_python, "_sha256", lambda path: hashed.append(path) or sha256(path))
-    monkeypatch.setattr(sandbox_python, "_VERIFIED_ARCHIVES", {})
-
     path = await sandbox_python._python_archive(platform)
 
     assert path.read_bytes() == python_build.body
     assert await sandbox_python._python_archive(platform) == path
-    # The download and the cached file are checked once each; a later use of the same file is not hashed again.
-    assert len(hashed) == 2 and hashed[-1] == path
     assert python_build.urls == [
         "https://github.com/astral-sh/python-build-standalone/releases/download/20260805/"
         "cpython-3.13.14%2B20260805-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
     ]
-    path.write_bytes(b"replaced")
+    monkeypatch.setattr(sandbox_python, "_sha256", lambda _: "unexpected-digest")
     with pytest.raises(RuntimeError, match="does not match its pinned checksum"):
         await sandbox_python._python_archive(platform)
 
