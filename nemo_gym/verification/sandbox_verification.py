@@ -30,14 +30,22 @@ import logging
 import shlex
 import uuid
 from collections.abc import Callable, Mapping
-from typing import Any, TypeVar
+from typing import Any, Self, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 
 from nemo_gym.core.failure_kinds import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox.api import AsyncSandbox
-from nemo_gym.sandbox.providers import SandboxProvider, SandboxResources, SandboxSpec
+from nemo_gym.sandbox.providers import (
+    SandboxProvider,
+    SandboxResources,
+    SandboxSpec,
+    SupportsSandboxNetworkRules,
+    create_provider,
+    get_provider_class,
+)
 from nemo_gym.sandbox.utils import cpu_cap_env, read_text
+from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
 
 
 LOG = logging.getLogger(__name__)
@@ -61,6 +69,16 @@ class SandboxVerificationConfig(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     metadata: dict[str, str] = Field(default_factory=dict)
     provider_options: dict[str, Any] = Field(default_factory=dict)
+
+    def with_no_network(self, provider: Mapping[str, Any]) -> Self:
+        """Use the configured provider's offline settings for every sandbox this verifier starts."""
+        name, settings = next(iter(provider.items()))
+        # Check the configuration before constructing a backend (unsupported providers may need a local runtime).
+        check_network_rule(get_provider_class(name), "no_network", provider_config=settings)
+        backend = create_provider(provider)
+        assert isinstance(backend, SupportsSandboxNetworkRules)
+        options = backend.network_options("no_network", (), self.provider_options)
+        return self.model_copy(update={"provider_options": options})
 
     @field_validator("resources", mode="before")
     @classmethod

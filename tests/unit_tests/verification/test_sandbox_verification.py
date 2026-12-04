@@ -194,3 +194,22 @@ async def test_runs_the_runner_through_the_local_provider(tmp_path: Path) -> Non
         work_dir=str(tmp_path / "work"),
     )
     assert result == 42
+
+
+def test_verifier_network_uses_the_provider_rule_without_changing_the_shared_config(monkeypatch):
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+    original = {"network_policy": {"defaultAction": "allow", "egress": []}}
+    config = SandboxVerificationConfig(provider_options=original)
+    deny_all = {"defaultAction": "deny", "egress": []}
+
+    assert config.with_no_network({"docker": {}}).provider_options["run_args"] == ["--network", "none"]
+    assert config.with_no_network({"e2b": {}}).provider_options["network_policy"] == deny_all
+    enforcing = {"opensandbox": {"networking": {"enforces_network_policy": True}}}
+    assert config.with_no_network(enforcing).provider_options["network_policy"] == deny_all
+    assert config.provider_options == original
+    with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
+        config.with_no_network({"opensandbox": {}})
+    with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
+        config.with_no_network({"enroot": {}})
+    with pytest.raises(ValueError, match="cannot also start one with no network"):
+        config.with_no_network({"docker": {"create": {"network": "bridge"}}})
