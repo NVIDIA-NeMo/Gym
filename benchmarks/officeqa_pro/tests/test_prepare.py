@@ -28,6 +28,7 @@ from nemo_gym.server_runtime import SingleAgentTurnTaskInput
 from resources_servers.officeqa.verifiers.officeqa_pro_task import OfficeQAProTask
 from responses_api_agents.claude_code_agent.app import ClaudeCodeAgent, ClaudeCodeAgentConfig
 from responses_api_agents.opencode_agent.app import OpenCodeAgent, OpenCodeAgentConfig
+from responses_api_agents.pi_agent.app import PiAgent, PiAgentConfig
 
 
 @pytest.fixture
@@ -386,6 +387,60 @@ def test_claude_binding_uses_the_same_prepared_questions_and_stock_agents(artifa
     )
     assert environment.agent_server.name == "officeqa_pro_claude_code_agent"
     assert environment.resources_server.name == "officeqa_pro_resources_server"
+
+
+@pytest.mark.parametrize("network_access", [None, "inherit"])
+def test_pi_binding_uses_the_same_prepared_questions_and_stock_agents(artifacts, monkeypatch, network_access):
+    monkeypatch.chdir(preparation.HERE.parents[1])
+    config = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+            initial_global_config_dict=OmegaConf.create(
+                {
+                    "config_paths": ["benchmarks/officeqa_pro/configs/pi.yaml"],
+                    "policy_base_url": "http://unused.invalid/v1",
+                    "policy_api_key": "unused",
+                    "policy_model_name": "fixture-model",
+                    **({"officeqa_network_access": network_access} if network_access is not None else {}),
+                }
+            ),
+        )
+    )
+    assert {instance.name for instance in GlobalConfigDictParser().filter_for_server_instance_configs(config)} == {
+        "officeqa_pro_pi_agent",
+        "officeqa_pro_environment_server",
+        "officeqa_pro_resources_server",
+        "policy_model",
+    }
+    settings = get_first_server_config_dict(config, "officeqa_pro_pi_agent")
+    agent = PiAgent(
+        config=PiAgentConfig.model_validate(
+            OmegaConf.to_container(settings, resolve=True) | {"name": "officeqa_pro_pi_agent"}
+        ),
+        server_client=ServerClient(
+            head_server_config=BaseServerConfig(host="127.0.0.1", port=0), global_config_dict=config
+        ),
+    )
+    row = json.loads(preparation.prepare(**artifacts).read_text())
+    body = NeMoGymResponseCreateParamsNonStreaming.model_validate(row["responses_create_params"])
+    prompt, system = agent._conversation_input(body)
+    assert prompt == body.input[0].content and system == ""
+    resource_settings = get_first_server_config_dict(config, "officeqa_pro_resources_server")
+    assert resource_settings.network_access == (network_access or "model_only")
+    assert "pi_agent" in resource_settings.allowed_agents
+    assert agent.config.sandbox_runtime_dir == "/opt/cli/pi-runtime"
+    assert agent.config.image_input is True
+    assert agent.config.network_access == "inherit"
+    assert get_first_server_config_dict(config, "policy_model").get("sampling_overrides") is None
+    settings = get_first_server_config_dict(config, "officeqa_pro_environment_server")
+    environment = SingleAgentTurnEnvironmentServerConfig.model_validate(
+        OmegaConf.to_container(settings, resolve=True) | {"name": "officeqa_pro_environment_server"}
+    )
+    assert environment.agent_server.name == "officeqa_pro_pi_agent"
+    assert environment.resources_server.name == "officeqa_pro_resources_server"
+    assert environment.max_concurrent_episodes == agent.config.concurrency
 
 
 def test_static_manifest_validation_uses_prepared_inputs_and_actual_wiring(artifacts, monkeypatch):
