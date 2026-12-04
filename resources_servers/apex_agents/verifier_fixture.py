@@ -74,7 +74,7 @@ async def invoke_fixture(server: ApexResourcesServer, body: ApexFixtureRequest) 
         return reply
 
     server.server_client.post = AsyncMock(side_effect=judge_post)
-    result = await server.verify(body)
+    result = await server._grade(body)
     if result.verifier_error:
         raise ValueError(result.verifier_error)
     return result

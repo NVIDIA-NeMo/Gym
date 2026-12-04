@@ -19,23 +19,26 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.responses import FileResponse
 
 from nemo_gym import PARENT_DIR
+from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
-    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesSessionConflictError,
+    ResourcesSessionLostError,
     ReverifyMode,
     SimpleResourcesServer,
+    lost_session_verification,
 )
 from nemo_gym.verification import VerifierFixture, is_judge_failure, is_judge_provider_stop
 from resources_servers.apex_agents.artifacts import (
@@ -59,10 +62,6 @@ _TASK_INPUT_FILES_RE = re.compile(r"^snap_[0-9a-f]{32}$")
 _REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
 # The dataset commit the shipped prepare script downloads; a row records the one it was prepared from.
 DEFAULT_DATASET_REVISION = "92c86856cf1b11f9833a8a076b3a45a63afa3929"
-_SESSION_REVISION_KEY = "apex_dataset_revision"
-_SESSION_WORLD_KEY = "apex_world_id"
-_SESSION_TASK_KEY = "apex_task_id"
-_SESSION_TASK_INPUT_FILES_KEY = "apex_task_input_files"
 
 
 class ApexResourcesServerConfig(BaseResourcesServerConfig):
@@ -98,10 +97,8 @@ class ApexSeedSessionRequest(BaseSeedSessionRequest):
     task_input_files: Optional[str] = Field(default=None, pattern=_TASK_INPUT_FILES_RE.pattern)
     # The dataset commit the row was prepared from; its world and attachments are read from the cache at it.
     dataset_revision: Optional[str] = Field(default=None, pattern=_REVISION_RE.pattern)
-
-
-class ApexSeedSessionResponse(BaseSeedSessionResponse):
-    world_ready: bool = True
+    # A prebuilt world ships inside its own image, so it is not read from the cache.
+    runtime_mode: Literal["world_zip", "prebuilt_world"] = "world_zip"
 
 
 class ApexVerifierMetadata(BaseModel):
@@ -126,6 +123,60 @@ class ApexVerifyRequest(BaseVerifyRequest):
     artifact_snapshot_b64: str = Field(default="", exclude=True)
     artifact_manifest: List[str] = Field(default_factory=list)
     apex_trajectory: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ApexOutcome(BaseModel):
+    """An ending the policy caused (its time or context ran out, it did not finish, or its final snapshot is over
+    the limit): scored 0 without grading. These are the fields the zero row carries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    failure_kind: str = Field(min_length=1)
+    apex_error: str
+    container_exit_code: Optional[int] = None
+    apex_trajectory: List[Dict[str, Any]] = Field(default_factory=list)
+    apex_completion_status: Optional[str] = None
+    # Where the agent kept the ungraded snapshots of a run that did not finish.
+    artifact_output_dir: Optional[str] = None
+    initial_snapshot_path: Optional[str] = None
+    final_snapshot_path: Optional[str] = None
+
+
+class ApexSubmission(BaseModel):
+    """What an agent session's run leaves for ``/verify``: its snapshots to grade, or the ending that scores it 0.
+
+    The fields of a graded run are the ones an agent's ``/run`` sends inline in its verify body.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    initial_artifact_snapshot_b64: str = ""
+    artifact_snapshot_b64: str = ""
+    artifact_manifest: List[str] = Field(default_factory=list)
+    apex_trajectory: List[Dict[str, Any]] = Field(default_factory=list)
+    outcome: Optional[ApexOutcome] = None
+
+    @model_validator(mode="after")
+    def snapshots_or_outcome(self) -> "ApexSubmission":
+        if self.outcome is not None and (self.initial_artifact_snapshot_b64 or self.artifact_snapshot_b64):
+            raise ValueError("a submission carries either snapshots to grade or an outcome, not both")
+        return self
+
+
+class ApexSubmissionResponse(BaseModel):
+    accepted: bool = True
+
+
+@dataclass
+class _ApexSession:
+    """One task's session: where its inputs are in the cache, and what its run left for grading."""
+
+    task_id: str
+    world_id: str
+    task_input_files: Optional[str]
+    revision: str
+    prebuilt: bool = False
+    submission: Optional[ApexSubmission] = None
 
 
 class ApexFixtureRequest(ApexVerifyRequest):
@@ -234,11 +285,15 @@ def _task_instruction(params_input: Any) -> str:
 
 class ApexResourcesServer(SimpleResourcesServer):
     config: ApexResourcesServerConfig
+    # Episode seeds (task_data) and an agent's own /run seed both validate as this; it opens the session's state.
+    seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = ApexSeedSessionRequest
     _semaphore: Any = None
     _executor: Any = None
+    _sessions: Any = None
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
+        self._sessions: dict[str, _ApexSession] = {}
         self._semaphore = asyncio.Semaphore(self.config.num_processes)
         # Extraction, document conversion and persistence block; they run here, never on the event loop.
         self._executor = ThreadPoolExecutor(
@@ -249,6 +304,7 @@ class ApexResourcesServer(SimpleResourcesServer):
         app = super().setup_webserver()
         app.get("/world")(self.world)
         app.get("/task_files")(self.task_files)
+        app.post("/submission")(self.submission)
         app.router.on_startup.append(self._preflight_world_cache)
         app.router.on_startup.append(self._preflight_document_converter)
         return app
@@ -305,22 +361,22 @@ class ApexResourcesServer(SimpleResourcesServer):
                 "`gym eval prepare --benchmark apex_agents` before starting the environment"
             )
 
-    async def seed_session(
-        self,
-        request: Request,
-        body: ApexSeedSessionRequest,
-    ) -> ApexSeedSessionResponse:
+    def has_session_state(self, session_id: str) -> bool:
+        return session_id in self._sessions
+
+    async def initialize_session_state(self, session_id: str, body: ApexSeedSessionRequest) -> None:
+        """Check the task's world and attachments are in the offline cache, then open the session."""
         revision = body.dataset_revision or self.config.dataset_revision
+        if body.runtime_mode == "prebuilt_world":
+            self._sessions[session_id] = _ApexSession(
+                task_id=body.task_id, world_id=body.world_id, task_input_files=None, revision=revision, prebuilt=True
+            )
+            return
         try:
             async with self._semaphore:
                 await asyncio.to_thread(self._download_world, body.world_id, revision)
                 if body.task_input_files:
-                    await asyncio.to_thread(
-                        self._task_files_archive,
-                        body.task_id,
-                        body.task_input_files,
-                        revision,
-                    )
+                    await asyncio.to_thread(self._task_files_archive, body.task_id, body.task_input_files, revision)
         except Exception as exc:
             input_name = "world and task attachments" if body.task_input_files else "world"
             raise HTTPException(
@@ -330,47 +386,60 @@ class ApexResourcesServer(SimpleResourcesServer):
                     "preprocessed Apex cache; run `gym eval prepare --benchmark apex_agents`"
                 ),
             ) from exc
-        request.session[_SESSION_REVISION_KEY] = revision
-        request.session[_SESSION_WORLD_KEY] = body.world_id
-        request.session[_SESSION_TASK_KEY] = body.task_id
-        if body.task_input_files:
-            request.session[_SESSION_TASK_INPUT_FILES_KEY] = body.task_input_files
-        else:
-            request.session.pop(_SESSION_TASK_INPUT_FILES_KEY, None)
-        return ApexSeedSessionResponse()
+        self._sessions[session_id] = _ApexSession(
+            task_id=body.task_id,
+            world_id=body.world_id,
+            task_input_files=body.task_input_files,
+            revision=revision,
+        )
+
+    async def release_session_state(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+
+    def _session(self, request: Request) -> _ApexSession:
+        """The request's open session; a closed or never seeded one is lost (404), so nothing recreates it."""
+        session = self._sessions.get(request.session.get(SESSION_ID_KEY, ""))
+        if session is None:
+            raise ResourcesSessionLostError("Call seed_session first; this Apex session is not open")
+        return session
 
     async def world(self, request: Request) -> FileResponse:
-        has_task_files = bool(request.session.get(_SESSION_TASK_INPUT_FILES_KEY))
-        if has_task_files:
-            world_id = str(request.session.get(_SESSION_WORLD_KEY, ""))
-        else:
-            world_id = str(request.session.pop(_SESSION_WORLD_KEY, ""))
-            request.session.pop(_SESSION_TASK_KEY, None)
-        revision = str(request.session.get(_SESSION_REVISION_KEY) or self.config.dataset_revision)
-        if not _WORLD_ID_RE.fullmatch(world_id) or not _REVISION_RE.fullmatch(revision):
-            raise HTTPException(status_code=404, detail="Call seed_session before requesting the world")
+        session = self._session(request)
+        if session.prebuilt:
+            raise HTTPException(status_code=404, detail=f"world {session.world_id} ships in its prebuilt image")
         async with self._semaphore:
-            world_path = Path(await asyncio.to_thread(self._download_world, world_id, revision))
-        if world_path is None or not world_path.is_file():
-            raise HTTPException(status_code=404, detail="Call seed_session before requesting the world")
+            world_path = Path(await asyncio.to_thread(self._download_world, session.world_id, session.revision))
+        if not world_path.is_file():
+            raise ResourcesSessionLostError(f"world {session.world_id} is no longer in the Apex cache")
         return FileResponse(world_path, media_type="application/zip", filename="world.zip")
 
     async def task_files(self, request: Request) -> FileResponse:
-        task_id = str(request.session.pop(_SESSION_TASK_KEY, ""))
-        task_input_files = str(request.session.pop(_SESSION_TASK_INPUT_FILES_KEY, ""))
-        request.session.pop(_SESSION_WORLD_KEY, None)
-        revision = str(request.session.get(_SESSION_REVISION_KEY) or self.config.dataset_revision)
-        if (
-            not _TASK_ID_RE.fullmatch(task_id)
-            or not _TASK_INPUT_FILES_RE.fullmatch(task_input_files)
-            or not _REVISION_RE.fullmatch(revision)
-        ):
-            raise HTTPException(status_code=404, detail="Call seed_session before requesting task files")
+        session = self._session(request)
+        if not session.task_input_files:
+            raise HTTPException(status_code=404, detail=f"task {session.task_id} has no input files")
         async with self._semaphore:
-            archive_path = Path(await asyncio.to_thread(self._task_files_archive, task_id, task_input_files, revision))
+            archive_path = Path(
+                await asyncio.to_thread(
+                    self._task_files_archive, session.task_id, session.task_input_files, session.revision
+                )
+            )
         if not archive_path.is_file():
-            raise HTTPException(status_code=404, detail="Call seed_session before requesting task files")
+            raise ResourcesSessionLostError(f"attachments of {session.task_id} are no longer in the Apex cache")
         return FileResponse(archive_path, media_type="application/zip", filename="task_files.zip")
+
+    async def submission(self, request: Request, body: ApexSubmission) -> ApexSubmissionResponse:
+        """Hold what an agent session's run left for grading, until this session's ``/verify``.
+
+        On an episode session the agent hands over its run here, because ``/verify`` carries only the task and
+        the agent's response. A repeated identical hand-over is accepted; a different one conflicts.
+        """
+        session_id = request.session.get(SESSION_ID_KEY, "")
+        async with self.session_lock(session_id):
+            session = self._session(request)
+            if session.submission is not None and session.submission != body:
+                raise ResourcesSessionConflictError("this Apex session already holds a different submission")
+            session.submission = body
+        return ApexSubmissionResponse()
 
     def _download_world(self, world_id: str, revision: str) -> str:
         from huggingface_hub import hf_hub_download
@@ -571,7 +640,53 @@ class ApexResourcesServer(SimpleResourcesServer):
         )
         return _PreparedSubmission(final_root, changes, artifact_paths, persisted_output_dir)
 
-    async def verify(self, body: ApexVerifyRequest) -> ApexVerifyResponse:
+    async def verify(self, request: Request, body: ApexVerifyRequest) -> ApexVerifyResponse:
+        """Grade the session's run once; an identical retry gets the first verdict back.
+
+        On an episode session the agent handed its snapshots, or the ending that scores it 0, to ``/submission``
+        before this call. An agent's own ``/run`` still sends its snapshots inline in this body, and a request
+        without a session (the verifier fixture) is graded from the body alone.
+        """
+        session_id = request.session.get(SESSION_ID_KEY) or f"unseeded-{uuid.uuid4().hex}"
+        async with self.verifying(session_id, allow_missing=True) as verification:
+            if verification.is_lost:
+                return ApexVerifyResponse(
+                    **(self._row_fields(body) | lost_session_verification("this Apex session was closed"))
+                )
+            if verification.retained is not None:
+                return ApexVerifyResponse.model_validate(verification.retained)
+            session = self._sessions.get(session_id) if verification.is_live else None
+            submission = session.submission if session is not None else None
+            if submission is not None and submission.outcome is not None:
+                result = self._outcome(body, submission.outcome)
+            else:
+                if submission is not None:
+                    body = body.model_copy(update=submission.model_dump(exclude={"outcome"}))
+                result = await self._grade(body)
+            # The verdict, not the snapshots: a retry replays it without grading again.
+            verification.retain(result.model_dump(mode="json"))
+            return result
+
+    @staticmethod
+    def _row_fields(body: ApexVerifyRequest) -> dict[str, Any]:
+        return body.model_dump(exclude={"initial_artifact_snapshot_b64", "artifact_snapshot_b64"})
+
+    def _outcome(self, body: ApexVerifyRequest, outcome: ApexOutcome) -> ApexVerifyResponse:
+        """The zero row of an ending the policy caused, as an agent's ``/run`` returns it without grading."""
+        fields = outcome.model_dump(exclude_none=True)
+        return ApexVerifyResponse(
+            **(
+                self._row_fields(body)
+                | fields
+                | {
+                    "reward": 0.0,
+                    "failure_reason": outcome.apex_error,
+                    "container_exit_code": outcome.container_exit_code,
+                }
+            )
+        )
+
+    async def _grade(self, body: ApexVerifyRequest) -> ApexVerifyResponse:
         try:
             metadata = ApexVerifierMetadata.model_validate(body.verifier_metadata)
         except Exception as exc:

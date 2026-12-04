@@ -35,6 +35,10 @@ def _snapshot(content: str | None = "deliverable") -> str:
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
+def _request(session_id: str = "session-1") -> Request:
+    return Request(scope={"type": "http", "session": {SESSION_ID_KEY: session_id}})
+
+
 def _body(snapshot: str | None = None) -> ApexVerifyRequest:
     return ApexVerifyRequest.model_validate(
         {
@@ -101,7 +105,7 @@ async def test_verify_scores_artifacts_without_returning_snapshot(monkeypatch) -
         return 1.0, {"v1": {"score": 1.0}}, {"ok": True, "grading_run_id": "run-1"}
 
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", fake_judge)
-    result = await _server().verify(_body())
+    result = await _server()._grade(_body())
 
     assert result.reward == 1.0
     assert result.artifact_paths == ["filesystem/final.txt"]
@@ -119,7 +123,7 @@ async def test_verify_passes_the_row_scoring_method_to_the_grader(monkeypatch) -
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", fake_judge)
     body = _body()
     body.verifier_metadata["scoring"] = "weighted_average"
-    result = await _server().verify(body)
+    result = await _server()._grade(body)
 
     assert result.reward == 0.75
 
@@ -130,7 +134,7 @@ async def test_verify_persists_snapshots_and_grading_result(monkeypatch, tmp_pat
         return 0.5, {"v1": {"score": 0.5}}, {"ok": True, "grading_run_id": "run-1"}
 
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", fake_judge)
-    result = await _server(artifact_output_dir=str(tmp_path / "saved")).verify(_body())
+    result = await _server(artifact_output_dir=str(tmp_path / "saved"))._grade(_body())
 
     output_dir = Path(result.artifact_output_dir)
     assert Path(result.initial_snapshot_path) == output_dir / "initial_snapshot.zip"
@@ -151,7 +155,7 @@ async def test_verify_returns_saved_snapshots_when_grading_fails(monkeypatch, tm
         raise RuntimeError("judge unavailable")
 
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", failing_judge)
-    result = await _server(artifact_output_dir=str(tmp_path / "saved")).verify(_body())
+    result = await _server(artifact_output_dir=str(tmp_path / "saved"))._grade(_body())
 
     assert result.reward == 0.0
     # The verifier failed, not the policy: masked, not a scored 0.
@@ -189,7 +193,7 @@ async def test_a_snapshot_over_its_limit_is_the_policy_s_zero_only_for_the_final
     field = "artifact_snapshot_b64" if over_limit == "final" else "initial_artifact_snapshot_b64"
     setattr(body, field, _snapshot_with_files(3))
 
-    result = (await server.verify(body)).model_dump()
+    result = (await server._grade(body)).model_dump()
 
     # The policy wrote the final snapshot; the world and the task files make the initial one.
     assert result["reward"] == 0.0
@@ -216,7 +220,7 @@ async def test_verify_routes_a_judge_failure_to_the_judge_failed_row(monkeypatch
     server = _server(artifact_output_dir=str(tmp_path / "saved"))
 
     # The endpoint is registered behind judge_failsafe; call it the same way.
-    response = await judge_failsafe(server.verify)(body=_body())
+    response = await judge_failsafe(server.verify)(request=_request(), body=_body())
 
     row = json.loads(response.body)
     assert row["_ng_failure_class"] == "judge_failed"
@@ -229,7 +233,7 @@ async def test_verify_routes_a_judge_failure_to_the_judge_failed_row(monkeypatch
 
 @pytest.mark.asyncio
 async def test_verify_rejects_bad_snapshot() -> None:
-    result = await _server().verify(_body("not-base64"))
+    result = await _server()._grade(_body("not-base64"))
     assert result.reward == 0.0
     assert result.invalid_judge_response is True
     assert "encoding" in result.verifier_error
@@ -261,10 +265,9 @@ async def test_seed_session_binds_world_to_session(monkeypatch, tmp_path: Path) 
         world_id="world_9797d81fa71c4dbfb192e89a0f2ac811",
     )
 
-    response = await server.seed_session(request, body)
+    await server.seed_session(body, request=request)
     download = await server.world(request)
 
-    assert response.world_ready is True
     assert Path(download.path) == world
     assert calls == [
         {
@@ -284,8 +287,12 @@ async def test_seed_session_binds_world_to_session(monkeypatch, tmp_path: Path) 
             "local_files_only": True,
         },
     ]
-    with pytest.raises(HTTPException, match="seed_session"):
+    # Served while the session is open, and a 404 once it is released, so a late call recreates nothing.
+    assert Path((await server.world(request)).path) == world
+    await server.release_session_state("session-1")
+    with pytest.raises(HTTPException, match="seed_session") as lost:
         await server.world(request)
+    assert lost.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -314,7 +321,7 @@ async def test_seed_session_serves_prefetched_task_files_overlay(monkeypatch, tm
         task_input_files="snap_0123456789abcdef0123456789abcdef",
     )
 
-    await server.seed_session(request, body)
+    await server.seed_session(body, request=request)
     world_download = await server.world(request)
     task_download = await server.task_files(request)
 
@@ -331,6 +338,7 @@ async def test_seed_session_serves_prefetched_task_files_overlay(monkeypatch, tm
         local_files_only=True,
     )
     assert Path(task_download.path).parent == cache_dir / "task_overlays" / DEFAULT_DATASET_REVISION
+    await server.release_session_state("session-1")
     with pytest.raises(HTTPException, match="seed_session"):
         await server.task_files(request)
 
@@ -361,7 +369,7 @@ async def test_seed_session_reads_the_cache_at_the_row_s_recorded_revision(monke
         dataset_revision=recorded,
     )
 
-    await server.seed_session(request, body)
+    await server.seed_session(body, request=request)
     await server.world(request)
     await server.task_files(request)
 
@@ -448,7 +456,7 @@ async def test_seed_session_reports_missing_preprocessed_world(monkeypatch, tmp_
     )
 
     with pytest.raises(HTTPException, match="gym eval prepare --benchmark apex_agents") as exc_info:
-        await server.seed_session(request, body)
+        await server.seed_session(body, request=request)
 
     assert exc_info.value.status_code == 503
 
@@ -527,7 +535,7 @@ async def _judged_instruction(monkeypatch, body: ApexVerifyRequest) -> str:
         return 1.0, {}, {"ok": True}
 
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", recording_judge)
-    result = await _server().verify(body)
+    result = await _server()._grade(body)
     assert result.reward == 1.0
     assert "held out" not in seen["instruction"]
     return seen["instruction"]
@@ -578,7 +586,7 @@ async def test_document_preprocessing_does_not_block_the_event_loop(monkeypatch,
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", judge)
     server = _server(world_cache_dir=str(tmp_path), artifact_output_dir=str(tmp_path / "saved"))
 
-    verifying = asyncio.ensure_future(server.verify(_body()))
+    verifying = asyncio.ensure_future(server._grade(_body()))
     await asyncio.to_thread(started.wait, 30)
     # While the conversion is stuck the loop still turns, and an unrelated request is served.
     ticks = 0
@@ -586,7 +594,7 @@ async def test_document_preprocessing_does_not_block_the_event_loop(monkeypatch,
         await asyncio.sleep(0)
         ticks += 1
     await server._preflight_world_cache()
-    rejected = await server.verify(_body("not-base64"))
+    rejected = await server._grade(_body("not-base64"))
     assert ticks == 50
     assert "encoding" in rejected.verifier_error
     assert not verifying.done()
@@ -618,7 +626,7 @@ async def test_a_cancelled_verify_keeps_its_scratch_until_the_worker_returns(mon
     monkeypatch.setattr("resources_servers.apex_agents.app.snapshot_changes", slow_changes)
     server = _server()
 
-    verifying = asyncio.ensure_future(server.verify(_body()))
+    verifying = asyncio.ensure_future(server._grade(_body()))
     await asyncio.to_thread(started.wait, 30)
     verifying.cancel()
     await asyncio.sleep(0.05)
@@ -668,7 +676,7 @@ async def test_verify_extracts_each_changed_file_once_for_all_criteria(monkeypat
     server = _server()
     server.server_client.post = AsyncMock(side_effect=lambda **_kwargs: _judge_reply(True))
 
-    result = await server.verify(_rubric_body(_snapshot("the deliverable text"), criteria=10))
+    result = await server._grade(_rubric_body(_snapshot("the deliverable text"), criteria=10))
 
     assert result.reward == 1.0
     assert server.server_client.post.call_count == 10
@@ -703,7 +711,7 @@ async def test_a_converter_that_cannot_run_masks_the_verify_instead_of_grading_t
     server.config.document_converter_image = str(image)
     server.server_client.post = AsyncMock(side_effect=lambda **_kwargs: _judge_reply(True))
 
-    result = await server.verify(_rubric_body(_workbook_snapshot(), criteria=1))
+    result = await server._grade(_rubric_body(_workbook_snapshot(), criteria=1))
 
     assert result.reward == 0.0
     assert result.mask_sample is True
@@ -714,7 +722,7 @@ async def test_a_converter_that_cannot_run_masks_the_verify_instead_of_grading_t
 
     # With no converter configured the same workbook is graded on its text, with the judge told what is missing.
     server.config.document_converter_image = None
-    graded = await server.verify(_rubric_body(_workbook_snapshot(), criteria=1))
+    graded = await server._grade(_rubric_body(_workbook_snapshot(), criteria=1))
     assert graded.reward == 1.0
     assert (
         "formula cells could not be recalculated"
@@ -787,7 +795,7 @@ async def test_without_a_converter_documents_are_graded_on_text_and_never_masked
     server.server_client.post = AsyncMock(side_effect=lambda **_kwargs: _judge_reply(True))
 
     for snapshot in (_docx_snapshot(), _workbook_snapshot()):
-        result = await server.verify(_rubric_body(snapshot, criteria=2))
+        result = await server._grade(_rubric_body(snapshot, criteria=2))
 
         assert result.reward == 1.0
         assert result.mask_sample is not True
@@ -818,7 +826,7 @@ async def test_a_conversion_timeout_is_recorded_in_the_grading_result(monkeypatc
     server.config.document_converter_image = str(image)
     server.server_client.post = AsyncMock(side_effect=lambda **_kwargs: _judge_reply(True))
 
-    result = await server.verify(_rubric_body(_docx_snapshot(), criteria=3))
+    result = await server._grade(_rubric_body(_docx_snapshot(), criteria=3))
 
     # Graded on the document's text, not masked, with the timeout on record: once, though three criteria used it.
     assert result.reward == 1.0
@@ -833,5 +841,5 @@ async def test_a_conversion_timeout_is_recorded_in_the_grading_result(monkeypatc
         "resources_servers.apex_agents.file_extraction.subprocess.run",
         lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, b"", b"Error"),
     )
-    again = await server.verify(_rubric_body(_docx_snapshot(), criteria=1))
+    again = await server._grade(_rubric_body(_docx_snapshot(), criteria=1))
     assert "document_conversion_timeouts" not in again.judge_response
