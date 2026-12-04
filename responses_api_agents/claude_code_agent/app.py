@@ -52,6 +52,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
     restrict_sandbox_network,
+    shell_assignments,
     stage_skills,
 )
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
@@ -102,6 +103,7 @@ from responses_api_agents.claude_code_agent.sandbox import (
     ClaudeCodeSandboxSession,
     parse_artifact_observations,
     read_artifact_transcripts,
+    unreserved_access_env,
 )
 from responses_api_agents.claude_code_agent.setup_claude_code import ensure_claude_code
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
@@ -235,6 +237,24 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Further Claude Code client environment, e.g. {API_TIMEOUT_MS: "3600000"}. The variables the agent
     # sets itself (endpoint, credentials, model, CLAUDE_CONFIG_DIR, the output cap) are rejected.
     extra_env: dict[str, str] = Field(default_factory=dict)
+    # Sandbox sessions: copy Claude Code's transcripts (CLAUDE_CONFIG_DIR/projects, one JSONL file for each session
+    # and for each subagent, with per-call token counts and timestamps) into <sandbox_logs_dir>/sessions/projects
+    # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
+    # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
+    # which ends the copy at its limit.
+    sandbox_logs_dir: str | None = None
+
+    @field_validator("sandbox_logs_dir")
+    @classmethod
+    def _absolute_logs_dir(cls, value: str | None) -> str | None:
+        """Accept an absolute sandbox directory other than ``/`` without a ``..`` part, and return it without a
+        trailing slash."""
+        if value is None:
+            return None
+        path = PurePosixPath(value)
+        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
+            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
+        return str(path)
 
     @field_validator("extra_env", mode="before")
     @classmethod
@@ -705,6 +725,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         *,
         status: str | None = None,
         error: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
         incomplete_details: dict[str, str] | None = None,
     ) -> NeMoGymResponse:
         if not any(
@@ -737,6 +758,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         return NeMoGymResponse(
             **({"status": status} if status is not None else {}),
             error=error,
+            metadata=metadata,
             incomplete_details=incomplete_details,
             id=response_id,
             created_at=int(time()),
@@ -777,6 +799,20 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         if not owns_sandbox and self.config.network_access != "inherit":
             raise AgentSeedRejectedError(
                 "Claude network_access applies only to a sandbox it creates, not a borrowed one"
+            )
+        # The activation stages these entries as NAME=VALUE words for env(1). env(1) could take a name that is not a
+        # shell variable name for an option or for an assignment to another variable, and a bash word cannot hold a
+        # NUL character. Each entry is checked alone, so the refusal lists names only: a value can be a credential.
+        invalid = []
+        for name, value in unreserved_access_env(access).items():
+            try:
+                shell_assignments({"access_env": {name: value}})
+            except ValueError:
+                invalid.append(name)
+        if invalid:
+            raise AgentSeedRejectedError(
+                "Claude does not accept SandboxAccess.env entries whose name is not a shell variable name or whose "
+                f"value holds a NUL character: {sorted(invalid)}"
             )
         if owns_sandbox and not self.config.sandbox_provider:
             raise HTTPException(422, "Claude requires sandbox_access or a configured sandbox_provider")
@@ -830,6 +866,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 harness="Claude Code",
                 owns_sandbox=owns_sandbox,
             ),
+            logs_dir=self.config.sandbox_logs_dir,
         )
         try:
             dependencies = self.config.harbor_system_dependencies
@@ -968,6 +1005,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 ANTHROPIC_AUTH_TOKEN="gym" if self.config.model_server else self.config.anthropic_api_key or "local",
             )
         env.update(self._client_env())
+        timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         artifacts = None
         failure = None
         try:
@@ -990,7 +1028,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
                     },
-                    timeout=resolve_agent_timeout(body.metadata, ceiling=self.config.timeout),
+                    timeout=timeout,
                     close_timeout=self.config.session_close_timeout_seconds,
                 )
         except BaseException as error:
@@ -1034,6 +1072,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 source="claude_code", gaps=[ObservationGap(code="agent_artifact_unavailable")]
             )
         model_request_failed = status == "failed" and outcome.failure_kind != "unknown"
+        runtime = state.runtime_info
         response = self._response_from_output(
             body,
             items,
@@ -1046,6 +1085,12 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             }
             if model_request_failed
             else None,
+            metadata={
+                "harness_execution": "sandbox",
+                **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
+                **({"claude_code_version": version} if (version := self.config.claude_code_version) else {}),
+                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+            },
             incomplete_details={"reason": "max_output_tokens"} if reason == OUTPUT_LIMIT_API_ERROR else None,
         )
         if model_request_failed:

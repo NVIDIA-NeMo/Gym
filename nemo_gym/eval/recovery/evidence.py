@@ -158,6 +158,7 @@ def model_call_facts(r):
         events = report.get("events") if isinstance(report, dict) else None
         category = meta.get("error_category")
         out.append({"status_code": count(meta.get("status_code")), "upstream_status_code": count(meta.get("upstream_status_code")),
+                    "local_status_code": count(meta.get("local_status_code")),
                     "error_category": category[:64] if isinstance(category, str) else None,
                     "failure_events": [{"failure_kind": event.get("failure_kind") if isinstance(event.get("failure_kind"), str) else None,
                                         "http_status": count(event.get("http_status")), "stage": event.get("stage")}
@@ -504,7 +505,8 @@ def kept_paths():
     add("ng_trajectory verifier_invocations sandbox_observations",
         "role provider sandbox_id outcome exit_code teardown_confirmed error_type")
     add("ng_trajectory gaps", "code")
-    add("ng_trajectory model_calls", "model_call_id started_at status_code upstream_status_code error_category")
+    add("ng_trajectory model_calls",
+        "model_call_id started_at status_code upstream_status_code local_status_code error_category")
     add("ng_trajectory model_calls response output", "type role status call_id name")
     add("ng_trajectory model_calls request input", "type call_id")
     for call in ("model_calls", "model_calls response_metadata"):
