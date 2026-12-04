@@ -2353,6 +2353,52 @@ def test_a_judge_on_the_agents_model_server_is_judged_by_its_own_conversation(tm
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
 
 
+@pytest.mark.parametrize(
+    ("judge_recovers", "flagged"), [(False, True), (True, False)], ids=["judge-503-unresolved", "judge-503-retried"]
+)
+def test_a_judge_failure_before_the_agents_cut_keeps_its_own_ending(tmp_path, judge_recovers, flagged):
+    """Each conversation on the agent's model server keeps its own ending: the agent's cut, last in the chain, does
+    not excuse a judge call that failed earlier and was never retried."""
+    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
+    judge = {"request": {"input": "grade this answer"}, "client_session_id": "judge"}
+    retried = (
+        [_call(model_call_id="j3", started_at=3.5, response_id="r3", **policy, **judge)] if judge_recovers else []
+    )
+    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
+    agent_cut = _call(model_call_id="p2", started_at=4.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
+    calls = [
+        agent_first,
+        _call(model_call_id="j1", started_at=2.0, response_id="r2", **policy, **judge),
+        _call(model_call_id="j2", started_at=3.0, tokens_in=None, tokens_out=None, **policy, **judge, **HTTP_503),
+        *retried,
+        agent_cut,
+    ]
+    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
+
+
+def test_an_agent_cut_its_turn_binds_is_excused_without_request_payloads(tmp_path):
+    """A row saved without request payloads (`enrich_run_result(..., include_payloads=False)`) has no openings to
+    compare. The call a turn of the agent binds is still the agent's own, and an unbound judge call that answered on
+    the same server opens a conversation of its own."""
+    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}, "request": None}
+    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
+    judge = _call(model_call_id="j1", started_at=2.0, response_id="r2", client_session_id="judge", **policy)
+    agent_cut = _call(model_call_id="p2", started_at=3.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
+    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [agent_first, judge, agent_cut])]), workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 1
+
+
 @pytest.mark.parametrize("reverse", [False, True], ids=["503-first", "cancelled-first"])
 def test_an_unordered_chain_is_excused_only_when_every_failed_call_is_a_cut(tmp_path, reverse):
     """Without timestamps a chain has no known last call, so an HTTP 503 among its failed calls stays a failure

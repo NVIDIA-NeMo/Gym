@@ -895,8 +895,12 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
     return len(failed) == len(chain)
 
 
+def _time_order(call: dict[str, Any]) -> tuple[float, int]:
+    return (call.get("started_at") or 0.0, call.get("call_index") or 0)
+
+
 def _last_call(chain: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    return sorted(chain, key=lambda call: (call.get("started_at") or 0.0, call.get("call_index") or 0))[-1]
+    return sorted(chain, key=_time_order)[-1]
 
 
 def _has_model_outcome_timeout(record: dict[str, Any]) -> bool:
@@ -915,27 +919,63 @@ def _is_cancelled_cut(call: dict[str, Any]) -> bool:
     }
 
 
-def _in_agent_conversation(
-    call: dict[str, Any], chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]]
-) -> bool:
-    """Whether a call continues the agent's own conversation: it shares one with a call the agent's turns own, or its
-    model's chain holds no other conversation. A judge or user simulator on the agent's model server opens another."""
-    return any(_same_conversation(call, owned) for owned in owned_calls) or all(
-        _same_conversation(call, other) for other in chain
-    )
+def _agent_call_test(
+    chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]]
+) -> tuple[Callable[[dict[str, Any]], bool], Callable[[dict[str, Any], dict[str, Any]], bool]]:
+    """Two tests over one chain: whether a call is the agent's own, and whether two calls continue one conversation
+    (`_same_conversation`), reading each call's opening at most once.
+
+    A call is the agent's own when one of its turns binds it, when it continues a conversation the agent's turns own,
+    or when its model's chain holds no other conversation. A judge or user simulator on the agent's model server opens
+    another. A bound call needs no opening, so a row saved without request payloads keeps it.
+    """
+    owned_ids = {id(call) for call in owned_calls}
+    heads: dict[int, Any] = {}
+
+    def head(call: dict[str, Any]) -> Any:
+        if id(call) not in heads:
+            heads[id(call)] = _conversation_head(call)
+        return heads[id(call)]
+
+    def same(call: dict[str, Any], other: dict[str, Any]) -> bool:
+        sessions = {call.get("session"), other.get("session")} - {None}
+        return head(call) is not None and head(call) == head(other) and len(sessions) <= 1
+
+    def is_agent(call: dict[str, Any]) -> bool:
+        return (
+            id(call) in owned_ids
+            or any(same(call, owned) for owned in owned_calls)
+            or all(same(call, other) for other in chain)
+        )
+
+    return is_agent, same
 
 
 def _is_typed_model_outcome(
     chain: Sequence[dict[str, Any]], timed_out: bool, owned_calls: Sequence[dict[str, Any]]
 ) -> bool:
-    """A chain's failed ending the row's typed events account for: a call of the agent's own conversation, cancelled
-    when a model-outcome limit fired. A call with an HTTP error status, such as a 5xx, stays a failure. Without
-    timestamps on every call the chain has no known last call, so each of its failed calls must qualify."""
+    """A chain's failed ending the row's typed events account for: the agent's own call, cancelled when a
+    model-outcome limit fired. A call with an HTTP error status, such as a 5xx, stays a failure.
+
+    Every other conversation on the model keeps its own ending, so a judge that failed earlier on the agent's model
+    server and never recovered stays a failure. Without timestamps on every call the chain has no known order, so each
+    of its failed calls must be such a cut."""
     if not timed_out:
         return False
-    ordered = all(call.get("started_at") is not None for call in chain)
-    endings = [_last_call(chain)] if ordered else [call for call in chain if _is_failed(call)]
-    return all(_is_cancelled_cut(call) and _in_agent_conversation(call, chain, owned_calls) for call in endings)
+    is_agent, same = _agent_call_test(chain, owned_calls)
+    if all(call.get("started_at") is not None for call in chain):
+        # The last call of the agent's own calls, and of each other conversation.
+        agent_last: dict[str, Any] | None = None
+        others: list[dict[str, Any]] = []
+        for call in sorted(chain, key=_time_order):
+            if is_agent(call):
+                agent_last = call
+            else:
+                others = [other for other in others if not same(other, call)] + [call]
+        endings = [agent_last, *others] if agent_last is not None else others
+    else:
+        endings = list(chain)
+    return all(not _is_failed(call) or (_is_cancelled_cut(call) and is_agent(call)) for call in endings)
 
 
 def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record: dict[str, Any]) -> frozenset[Any]:
@@ -1005,7 +1045,7 @@ def _rollout_ended_on_failed_model_call(
     model has answered earlier in the same conversation: that zero is the
     model's own result. A producer opts its agent's own endings out with typed
     events on the row (`_is_typed_model_outcome`, `_agent_models`,
-    `_in_agent_conversation`); a row without them is judged as before. A model
+    `_agent_call_test`); a row without them is judged as before. A model
     whose conversations cannot be compared is not judged; the other models
     still are.
     """
