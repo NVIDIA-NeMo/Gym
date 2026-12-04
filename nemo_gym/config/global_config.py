@@ -1869,6 +1869,7 @@ the check."""
         resources = {}
         workspace_checkpoints = set()
         nested_terminal = {}
+        visual_profiles = {}
         for name, value in config.items_ex(resolve=False):
             if not isinstance(value, DictConfig):
                 continue
@@ -1879,6 +1880,23 @@ the check."""
                 if backend:
                     nested_terminal[name] = backend.get("name")
             block = entries.get("terminal_bench_2_1")
+            visual = next((entries[key] for key in ("visual_coding_opencode", "chartography") if key in entries), None)
+            if isinstance(visual, DictConfig):
+                if visual.get("sandbox_provider"):
+                    resources[name] = visual
+                    visual_profiles[name] = visual
+                else:
+                    if visual.get("sandbox_network_access", "inherit") != "inherit":
+                        raise ConfigError(f"{name}: restricted workspace egress requires sandbox_provider")
+                    with open_dict(visual):
+                        for key in (
+                            "sandbox_provider",
+                            "sandbox_config",
+                            "sandbox_workdir",
+                            "sandbox_network_access",
+                            "sandbox_model_server",
+                        ):
+                            visual.pop(key, None)
             classic = entries.get("swebench")
             if block is None and isinstance(classic, DictConfig) and classic.get("sandbox_provider"):
                 pairings = bindings.get(name, [])
@@ -1911,6 +1929,38 @@ the check."""
                     environment.import_resources_workspace_checkpoints = True
                     if resource.get("sandbox_checkpoint"):
                         environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
+                if name in visual_profiles:
+                    spec = dict(resource.get("sandbox_config") or {})
+                    existing = environment.get("sandbox_config")
+                    spec["require_image"] = True
+                    if existing is not None:
+                        with open_dict(existing):
+                            existing.require_image = True
+                    spec["workdir"] = resource.get("sandbox_workdir", "/workspace")
+                    spec["network"] = resource.get("sandbox_network_access", "inherit")
+                    if spec["network"] == "model_only":
+                        model = (resource.get("sandbox_model_server") or {}).get("name")
+                        if not model:
+                            raise ConfigError(f"{name}: a model_only workspace needs sandbox_model_server")
+                        spec["model_server"] = model
+                    if (
+                        existing is not None
+                        and spec["network"] == "model_only"
+                        and (
+                            existing.get("network") != "model_only"
+                            or existing.get("model_server") != spec["model_server"]
+                            or existing.get("allowed_hosts")
+                            or existing.get("tool_servers")
+                        )
+                    ):
+                        raise ConfigError(f"{name}: the environment must enforce the visual profile's egress")
+                    if existing is None:
+                        deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                        cleanup = environment.get("cleanup_timeout_seconds", 180)
+                        spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                        environment.sandbox_config = spec
+                        environment.sandbox_provider = resource.sandbox_provider
+                    continue
                 if environment.get("sandbox_config") is None:
                     spec = dict(resource.get("sandbox_config") or {})
                     spec.pop("image_rewrites", None)
@@ -1923,8 +1973,12 @@ the check."""
                     spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
                     environment.sandbox_provider = resource.sandbox_provider
                     environment.sandbox_config = spec
-        for resource in resources.values():
+        for resource_name, resource in resources.items():
             with open_dict(resource):
+                if resource_name in visual_profiles:
+                    resource.workspace_enabled = True
+                    for key in ("sandbox_workdir", "sandbox_model_server", "sandbox_network_access"):
+                        resource.pop(key, None)
                 spec = resource.pop("sandbox_config", {})
                 if spec.get("image_rewrites"):
                     resource.image_rewrites = spec.image_rewrites

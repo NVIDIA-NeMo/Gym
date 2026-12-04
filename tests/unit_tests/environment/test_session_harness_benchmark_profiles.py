@@ -207,3 +207,48 @@ def test_workspace_profile_applies_only_the_harnesses_consumed_hosts_and_its_run
     if network != "inherit":
         assert owner.sandbox_config.model_server == "model"
     assert bool(runner.get("upload_pinned_runtime")) == (harness == "cline_agent")
+
+
+@pytest.mark.parametrize("package", ["chartography", "visual_coding_opencode"])
+def test_visual_task_profile_moves_egress_and_image_to_the_environment(package):
+    from nemo_gym.config.global_config import GlobalConfigDictParser
+    from nemo_gym.server_runtime import AttemptSandboxConfig
+
+    model = {"type": "responses_api_models", "name": "policy"}
+    cfg = OmegaConf.create(
+        {
+            "visual": {
+                "resources_servers": {
+                    package: {
+                        "entrypoint": "app.py",
+                        "sandbox_provider": "provider",
+                        "sandbox_network_access": "model_only",
+                        "sandbox_model_server": model,
+                        "sandbox_config": {"image": "pixels", "metadata": {"team": "eval"}},
+                    }
+                }
+            },
+            "episode": {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "resources_server": {"type": "resources_servers", "name": "visual"},
+                    }
+                }
+            },
+        }
+    )
+    GlobalConfigDictParser().place_workspace_servers(cfg)
+    resource = get_first_server_config_dict(cfg, "visual")
+    owner = get_first_server_config_dict(cfg, "episode")
+    assert resource.workspace_enabled and "sandbox_provider" not in resource
+    assert owner.sandbox_provider == "provider"
+    spec = AttemptSandboxConfig.model_validate(OmegaConf.to_container(owner.sandbox_config))
+    assert (spec.image, spec.workdir, spec.network, spec.model_server) == (
+        "pixels",
+        "/workspace",
+        "model_only",
+        "policy",
+    )
+    assert spec.metadata == {"team": "eval"}
+    with pytest.raises(ValueError, match="requires sandbox_config.image"):
+        AttemptSandboxConfig.model_validate(spec.model_dump() | {"image": None})

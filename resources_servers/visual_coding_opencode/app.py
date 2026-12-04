@@ -13,34 +13,34 @@ Grading:
 - a judge failure (a failed call, or a reply without a valid verdict) is not scored: the base class's
   judge_failsafe returns the row masked (judge_failed).
 
-With ``sandbox_provider`` set, each episode's seed lends the harness a sandbox for its tools, and the episode's close
-stops it. ``sandbox_network_access: model_only`` lets that sandbox reach only ``sandbox_model_server``, so the model
-cannot look answers up. Grading never reads the sandbox.
+The Environment Server applies the profile's egress policy and owns the workspace. Resources stages the row's images
+in that workspace and grades the model's final answer.
 """
 
 import asyncio
 import json
 import re
-from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, Optional
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+from typing import Annotated, Any, ClassVar, Optional
 
-from fastapi import FastAPI, Request
+from fastapi import Request
 from pydantic import BeforeValidator, ConfigDict, Field, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, MediaFile, NeMoGymChatCompletion, TaskId, UnsupportedContentError
-from nemo_gym.sandbox import SandboxConfig
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
     BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    LentSandboxes,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
@@ -48,7 +48,9 @@ from nemo_gym.server_runtime import (
     ResourcesSessionFences,
     ResourcesSessionLocks,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    borrow,
     observe_llm_judge_grading,
     reject_partial_typed_seed,
 )
@@ -163,24 +165,11 @@ def parse_verdict(content: str) -> dict[str, Any]:
 MAX_INPUT_IMAGES = 8
 
 
-class VisualCodingOpenCodeSandboxConfig(SandboxConfig):
-    # An OCI image built from sandbox_image/Dockerfile: OpenCode, Python 3 and the image toolkit.
-    image: Optional[str] = None
-
-
 class VisualCodingOpenCodeConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
-    # With sandbox_provider set, each episode's seed lends the harness a sandbox, and its close stops it. Unset keeps
-    # the server stateless, and the harness brings its own sandbox.
-    sandbox_provider: Optional[str] = None
-    sandbox_config: VisualCodingOpenCodeSandboxConfig = Field(default_factory=VisualCodingOpenCodeSandboxConfig)
-    # The working directory of the lent sandbox. The image must create it (WORKDIR in sandbox_image/Dockerfile).
-    sandbox_workdir: str = "/workspace"
-    # model_only: the lent sandbox reaches only sandbox_model_server's host. inherit keeps the provider's network.
-    sandbox_network_access: Literal["inherit", "model_only"] = "inherit"
+    workspace_enabled: bool = False
     # The largest decoded image a row's input_images may carry into the lent sandbox.
     max_input_image_bytes: int = Field(default=8 * 1024 * 1024, ge=1)
-    sandbox_model_server: Optional[ModelServerRef] = None
     # The judge's model server picks the judge model (openai_model's openai_model), so this server names none.
     judge_model_server: ModelServerRef
     judge_temperature: float = 0.0
@@ -203,53 +192,29 @@ class VisualCodingOpenCodeVerifyResponse(BaseVerifyResponse):
     failure_reason: Optional[str] = None
 
 
+@dataclass
+class _ImageSession:
+    episode_id: EpisodeId
+    task_id: TaskId
+    files: dict[str, bytes]
+    prepared_access: SandboxAccess | None = None
+
+
 class VisualCodingOpenCodeServer(SimpleResourcesServer):
     config: VisualCodingOpenCodeConfig
     _judge_slots: Optional[asyncio.Semaphore] = None
     # The episode and task each open session was seeded for, keyed by resources_session_id.
-    _sessions: dict[str, tuple[EpisodeId, TaskId]] = PrivateAttr(default_factory=dict)
+    _sessions: dict[str, _ImageSession] = PrivateAttr(default_factory=dict)
     _locks: ResourcesSessionLocks = PrivateAttr()
     _fences: ResourcesSessionFences[EpisodeId] = PrivateAttr()
-    _lent_sandboxes: LentSandboxes | None = PrivateAttr(default=None)
 
     def multiple_workers_unsupported_reason(self) -> str:
-        return "lent sandboxes live in one worker's memory"
+        return "pending image uploads live in one worker's memory"
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._locks = ResourcesSessionLocks()
         self._fences = ResourcesSessionFences(self.config.session_close_retry_window_seconds)
-        if self.config.sandbox_provider is not None:
-            if not self.config.sandbox_config.image:
-                raise ValueError(
-                    "Set sandbox_config.image to an image built from resources_servers/visual_coding_opencode/sandbox_image"
-                )
-            model_server = self.config.sandbox_model_server
-            self._lent_sandboxes = LentSandboxes(
-                self.config.sandbox_provider,
-                self.config.sandbox_config,
-                image=self.config.sandbox_config.image,
-                workdir=self.config.sandbox_workdir,
-                network_access=self.config.sandbox_network_access,
-                model_server=model_server.name if model_server is not None else None,
-            )
-        elif self.config.sandbox_network_access != "inherit":
-            raise ValueError("sandbox_network_access applies to a lent sandbox; set sandbox_provider")
-
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        parent_lifespan = app.router.lifespan_context
-
-        @asynccontextmanager
-        async def lifespan(app: FastAPI):
-            try:
-                async with parent_lifespan(app) as maybe_state:
-                    yield maybe_state
-            finally:
-                await self.shutdown()
-
-        app.router.lifespan_context = lifespan
-        return app
 
     def _input_image_files(self, task_data: dict[str, Any]) -> dict[str, bytes]:
         """The row's ``input_images`` data URLs as files in the lent sandbox: ``<workdir>/input-<i>.<ext>``.
@@ -272,7 +237,7 @@ class VisualCodingOpenCodeServer(SimpleResourcesServer):
                 raise ResourcesSeedRejectedError(f"input_images[{index}]: {error}") from error
             if len(image.data) > self.config.max_input_image_bytes:
                 raise ResourcesSeedRejectedError(f"input_images[{index}] exceeds max_input_image_bytes")
-            files[f"{self.config.sandbox_workdir}/input-{index}.{image.extension}"] = image.data
+            files[f"input-{index}.{image.extension}"] = image.data
         return files
 
     async def seed_session(
@@ -281,52 +246,64 @@ class VisualCodingOpenCodeServer(SimpleResourcesServer):
         body: ResourcesSeedSessionRequest
         | Annotated[BaseSeedSessionRequest, BeforeValidator(reject_partial_typed_seed)],
     ) -> ResourcesSeedSessionResponse | BaseSeedSessionResponse:
-        """Lend the episode a sandbox when the server lends one; otherwise keep no state.
-
-        A malformed typed seed is refused (422) instead of being taken as a cookie seed. While the server lends
-        sandboxes, a cookie seed is refused too: an agent's own /run seeds that way and then runs OpenCode on its own
-        host, outside any lent sandbox, and without the prompt image.
-        """
-        if self._lent_sandboxes is None:
-            return await super().seed_session(body)
+        """Validate the row's image files before the Environment Server allocates the workspace."""
+        if not self.config.workspace_enabled:
+            return await super().seed_session(body, request=request)
         if not isinstance(body, ResourcesSeedSessionRequest):
             raise ResourcesSeedRejectedError(
-                "This server lends a sandbox only to an Environment Server's episode seed"
+                "A workspace requires a typed episode seed from the Environment Server"
             )
         session_id = body.resources_session_id
         async with self._locks.locked(session_id):
             self._fences.raise_if_fenced(session_id)
             seeded = self._sessions.get(session_id)
-            if seeded is not None and seeded != (body.episode_id, body.task_id):
+            if seeded is not None and (seeded.episode_id, seeded.task_id) != (body.episode_id, body.task_id):
                 raise ResourcesSessionConflictError("resources_session_id is already bound to another episode or task")
-            files = self._input_image_files(body.task_data)
-            # A repeated seed gets the sandbox it already has.
-            sandbox_access = await self._lent_sandboxes.lend(session_id, body.task_id, files=files)
-            self._sessions[session_id] = (body.episode_id, body.task_id)
+            if seeded is None:
+                self._sessions[session_id] = _ImageSession(
+                    episode_id=body.episode_id, task_id=body.task_id, files=self._input_image_files(body.task_data)
+                )
             request.session[SESSION_ID_KEY] = session_id
-            return ResourcesSeedSessionResponse(resources_session_id=session_id, sandbox_access=sandbox_access)
+            return ResourcesSeedSessionResponse(
+                resources_session_id=session_id, sandbox_group=SandboxGroupSpec(prepare=True, rebind_on_restore=True)
+            )
+
+    def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
+        return super().sandbox_declaration(body) if self.config.workspace_enabled else {}
+
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        """Stage images once. A restored workspace already contains the agent's working copies."""
+        async with self._locks.locked(body.resources_session_id):
+            state = self._sessions.get(body.resources_session_id)
+            if state is None or (state.episode_id, state.task_id) != (body.episode_id, body.task_id):
+                raise ResourcesSessionConflictError("No matching visual coding session")
+            if state.prepared_access == body.sandbox_access:
+                return
+            if state.prepared_access is not None and not body.restored:
+                raise ResourcesSessionConflictError("The image session is already bound to another workspace")
+            if state.files and not body.restored:
+                async with await borrow(body.sandbox_access) as workspace:
+                    with TemporaryDirectory() as temp:
+                        for name, data in state.files.items():
+                            staged = Path(temp) / name
+                            await asyncio.to_thread(staged.write_bytes, data)
+                            await workspace.upload(staged, str(PurePosixPath(body.sandbox_access.workdir) / name))
+            state.prepared_access = body.sandbox_access
+            state.files.clear()
 
     async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
-        """Stop the episode's sandbox. Safe to repeat, and for a session never seeded."""
+        """Release staged images and fence this session against a late seed."""
         session_id = body.resources_session_id
         async with self._locks.locked(session_id):
             closed_episode = self._fences.get(session_id)
             if closed_episode is not None and closed_episode != body.episode_id:
                 raise ResourcesSessionConflictError("episode_id does not match the closed resources session")
             seeded = self._sessions.get(session_id)
-            if seeded is not None and seeded[0] != body.episode_id:
+            if seeded is not None and seeded.episode_id != body.episode_id:
                 raise ResourcesSessionConflictError("episode_id does not match the seeded resources session")
-            # A failed stop raises before the fence, so the caller can close again.
-            if self._lent_sandboxes is not None:
-                await self._lent_sandboxes.release(session_id)
             self._sessions.pop(session_id, None)
             self._fences.fence(session_id, body.episode_id)
         return ResourcesCloseSessionResponse(resources_session_id=session_id)
-
-    async def shutdown(self) -> None:
-        if self._lent_sandboxes is not None:
-            await self._lent_sandboxes.release_all()
-        self._sessions.clear()
 
     async def judge(self, question: str, expected: str, extracted: Optional[str], text: str) -> dict[str, Any]:
         if self._judge_slots is None:

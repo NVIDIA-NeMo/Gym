@@ -19,12 +19,12 @@ Users of it:
 `responses_api_agents/opencode_agent` (OpenCode 1.17.11) runs each task in a sandbox session: the Environment
 Server opens an agent session, sends the task and closes the session.
 
-- Each task runs OpenCode in its own sandbox. The resources server lends it: the episode's seed starts the sandbox
-  and the episode's close stops it. With `sandbox_network_access: model_only`, the sandbox can reach only the policy
+- Each task runs OpenCode in its own sandbox. The Environment Server creates it for the episode and closes it after grading.
+  Resources uploads the validated input images before the agent connects. With `sandbox_network_access: model_only`, the sandbox can reach only the policy
   model server's host, on every port. This keeps the model off the internet only on an OpenSandbox server that
   enforces egress at the IP layer (`dns+nft`). The config gives every other Gym server the address `127.0.0.1`, so the
   sandbox cannot reach the judge, the agent or the resources and Environment Servers. The sandbox size (2 CPUs, 8 GiB)
-  is in the resources server's `sandbox_config`.
+  comes from the visual profile's `sandbox_config` and is applied by the Environment Server.
 - Under NeMo RL, the sandbox can still reach Gym's head server. NeMo RL sets the head server's host to the node
   address, which is the policy host whose every port `model_only` opens. The head server's `/global_config_dict_yaml`
   returns the merged config, including any key passed literally. Other environments' servers in an RL blend that do

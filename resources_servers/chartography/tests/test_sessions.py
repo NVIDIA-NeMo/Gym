@@ -5,7 +5,7 @@ sandbox provider in a temporary directory."""
 
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -32,13 +32,7 @@ from resources_servers.chartography.tests.test_app import (
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch) -> Path:
-    """The sandbox working directory on the host; the local provider runs commands there."""
-    monkeypatch.setattr(
-        "nemo_gym.server_runtime.sandbox_lending.get_global_config_dict", lambda: {"sandbox": {"local": {}}}
-    )
-    # The local provider cannot be reattached from another process, so it has no descriptor to hand out.
-    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
+def root(tmp_path) -> Path:
     return tmp_path / "workspace"
 
 
@@ -70,9 +64,7 @@ def _config(**fields: Any) -> ChartographyConfig:
 
 def _server(root: Path, **fields: Any) -> ChartographyResourcesServer:
     config = _config(
-        sandbox_provider="sandbox",
-        sandbox_config={"image": "unused-by-the-local-provider"},
-        sandbox_workdir=str(root),
+        workspace_enabled=True,
         **fields,
     )
     return ChartographyResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
@@ -106,29 +98,20 @@ def _verify_body() -> dict:
 # ---------------------------------------------------------------------------
 
 
-def test_seed_lends_a_sandbox_and_close_stops_it(root, stopped) -> None:
+def test_typed_seed_requests_an_environment_workspace_and_close_only_fences_the_session(root, stopped):
     server = _server(root)
-    client = TestClient(server.setup_webserver())
-
-    seeded = client.post("/seed_session", json=_seed().model_dump(mode="json"))
-
-    assert seeded.status_code == 200, seeded.text
-    assert seeded.json()["sandbox_access"] == {
-        "connection": {"kind": "direct", "provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "local"}},
-        "workdir": str(root),
-    }
-    # A repeated seed returns the same session and starts no second sandbox.
-    again = client.post("/seed_session", json=_seed().model_dump(mode="json"))
-    assert again.status_code == 200
-    assert again.json()["sandbox_access"] == seeded.json()["sandbox_access"]
-    assert server._lent_sandboxes.get("session") is not None
-
-    assert client.post("/close_session", json=_close()).status_code == 200
-    assert len(stopped) == 1
-    assert server._lent_sandboxes.get("session") is None
-    # A repeated close succeeds and stops nothing more.
-    assert client.post("/close_session", json=_close()).status_code == 200
-    assert len(stopped) == 1
+    with TestClient(server.setup_webserver()) as client:
+        body = _seed().model_dump(mode="json")
+        reply = client.post("/seed_session", json=body)
+        assert reply.status_code == 200, reply.text
+        assert reply.json()["sandbox_access"] is None
+        assert reply.json()["sandbox_group"] is not None
+        assert client.post("/seed_session", json=body).json() == reply.json()
+        close = {"resources_session_id": "session", "episode_id": body["episode_id"]}
+        assert client.post("/close_session", json=close).status_code == 200
+        assert client.post("/close_session", json=close).status_code == 200
+        assert client.post("/seed_session", json=body).status_code == 409
+        assert stopped == []
 
 
 def test_lent_sandbox_follows_the_session_contract(root, stopped) -> None:
@@ -137,35 +120,20 @@ def test_lent_sandbox_follows_the_session_contract(root, stopped) -> None:
         server.setup_webserver(),
         _seed("contract"),
         keeps_state=True,
-        holds_state=lambda session_id: server._lent_sandboxes.get(session_id) is not None,
+        holds_state=lambda session_id: server.has_session_state(session_id),
         verify_body=_verify_body(),
     )
 
 
-def test_verify_stops_the_sandbox_before_the_judge_runs(root, stopped) -> None:
-    """Grading never reads the sandbox, so it is not kept alive while the verify waits on the judge."""
+def test_grade_and_close_never_release_the_environment_workspace(root, stopped):
     server = _server(root)
-    client = TestClient(server.setup_webserver())
-    assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
-    mock = _mock_judge(server, _judge_content(1))
-    stops_at_judge: list[int] = []
-    judge_post = mock.side_effect
-
-    async def post(*args: Any, **kwargs: Any) -> Any:
-        stops_at_judge.append(len(stopped))
-        return await judge_post(*args, **kwargs)
-
-    mock.side_effect = post
-
-    verified = client.post("/verify", json=_verify_body())
-
-    assert verified.status_code == 200, verified.text
-    assert verified.json()["reward"] == 1.0
-    assert stops_at_judge == [1]
-    assert server._lent_sandboxes.get("session") is None
-    # The episode's close then finds nothing left to stop.
-    assert client.post("/close_session", json=_close()).status_code == 200
-    assert len(stopped) == 1
+    with TestClient(server.setup_webserver()) as client:
+        assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
+        _mock_judge(server, _judge_content(1))
+        verified = client.post("/verify", json=_verify_body())
+        assert verified.status_code == 200 and verified.json()["reward"] == 1.0
+        assert client.post("/close_session", json=_close()).status_code == 200
+        assert stopped == []
 
 
 def test_a_verify_retried_after_a_judge_failure_is_graded(root, stopped) -> None:
@@ -183,36 +151,7 @@ def test_a_verify_retried_after_a_judge_failure_is_graded(root, stopped) -> None
     retried = client.post("/verify", json=_verify_body())
     assert retried.status_code == 200, retried.text
     assert retried.json()["reward"] == 1.0 and not retried.json().get("mask_sample")
-    assert len(stopped) == 1
-
-
-@pytest.mark.parametrize("failed_stops", [1, 2])
-def test_a_failed_stop_before_the_judge_keeps_the_grade_and_is_retried(
-    root, stopped, monkeypatch, failed_stops
-) -> None:
-    """verifying() stops the sandbox again on exit, and a stop that fails there too is left for the close."""
-    server = _server(root)
-    client = TestClient(server.setup_webserver())
-    assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
-    _mock_judge(server, _judge_content(1))
-    attempts: list[AsyncSandbox] = []
-    recording_stop = AsyncSandbox.stop
-
-    async def stop(self: AsyncSandbox, **kwargs: object) -> None:
-        attempts.append(self)
-        if len(attempts) <= failed_stops:
-            raise RuntimeError("the provider refused the stop")
-        await recording_stop(self, **kwargs)
-
-    monkeypatch.setattr(AsyncSandbox, "stop", stop)
-
-    verified = client.post("/verify", json=_verify_body())
-
-    assert verified.status_code == 200, verified.text
-    assert verified.json()["reward"] == 1.0 and not verified.json().get("mask_sample")
-    assert client.post("/close_session", json=_close()).status_code == 200
-    assert len(attempts) == failed_stops + 1 and len(stopped) == 1
-    assert server._lent_sandboxes.get("session") is None
+    assert stopped == []
 
 
 def test_a_verify_after_the_close_is_masked_as_lost(root, stopped) -> None:
@@ -228,51 +167,6 @@ def test_a_verify_after_the_close_is_masked_as_lost(root, stopped) -> None:
     assert verified.json()["mask_sample"] is True
     assert verified.json()["failure_kind"] == "session_lost"
     assert mock.await_count == 0
-
-
-def test_shutdown_stops_every_sandbox_still_lent(root, stopped) -> None:
-    server = _server(root)
-    with TestClient(server.setup_webserver()) as client:
-        for session in ("a", "b"):
-            assert client.post("/seed_session", json=_seed(session).model_dump(mode="json")).status_code == 200
-        assert stopped == []
-
-    assert len(stopped) == 2
-    assert server._lent_sandboxes.get("a") is None and server._lent_sandboxes.get("b") is None
-
-
-def test_model_only_lends_a_sandbox_that_reaches_only_the_policy_model(root, monkeypatch) -> None:
-    """The config's model_only setting reaches the lent sandbox's spec as an egress rule for the model's host."""
-    monkeypatch.setattr(
-        "nemo_gym.server_runtime.sandbox_lending.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
-    )
-    # Only the policy model resolves to the address the egress rule should allow.
-    monkeypatch.setattr(
-        "nemo_gym.server_runtime.sandbox_lending.get_server_url",
-        lambda name: {"policy_model": "http://10.1.2.3:9000", "judge": "http://10.9.9.9:9001"}[name],
-    )
-    specs = []
-
-    async def start(self: AsyncSandbox, spec) -> None:
-        specs.append(spec)
-
-    monkeypatch.setattr(AsyncSandbox, "__init__", lambda self, provider: None)
-    monkeypatch.setattr(AsyncSandbox, "start", start)
-    server = _server(
-        root,
-        sandbox_network_access="model_only",
-        sandbox_model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-    )
-    client = TestClient(server.setup_webserver())
-
-    assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
-
-    (spec,) = specs
-    assert spec.image == "unused-by-the-local-provider"
-    assert spec.provider_options["network_policy"] == {
-        "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": "10.1.2.3"}],
-    }
 
 
 # A malformed typed seed: it names a resources session but has no episode, task or task_data.
@@ -295,24 +189,8 @@ def test_a_lending_server_lends_only_to_a_typed_episode_seed(root, stopped, body
     refused = client.post("/seed_session", json=body)
 
     assert refused.status_code == 422, refused.text
-    assert server._lent_sandboxes.get("s") is None and server._lent_sandboxes.get("session") is None
+    assert not server.has_session_state("s") and not server.has_session_state("session")
     assert stopped == []
-
-
-@pytest.mark.parametrize(
-    ("fields", "message"),
-    [
-        ({"sandbox_provider": "sandbox"}, "Set sandbox_config.image"),
-        ({"sandbox_network_access": "model_only"}, "set sandbox_provider"),
-        (
-            {"sandbox_provider": "sandbox", "sandbox_config": {"image": "i"}, "sandbox_network_access": "model_only"},
-            "needs model_server",
-        ),
-    ],
-)
-def test_sandbox_settings_that_cannot_work_are_refused_at_startup(fields, message) -> None:
-    with pytest.raises(ValueError, match=message):
-        ChartographyResourcesServer(config=_config(**fields), server_client=MagicMock(spec=ServerClient))
 
 
 # ---------------------------------------------------------------------------
@@ -355,11 +233,6 @@ def test_without_a_sandbox_provider_a_cookie_seed_is_accepted() -> None:
 
     assert client.post("/seed_session", json=_ID_ONLY_SEED).status_code == 422
     assert client.post("/seed_session", json={"task_id": "t-1"}).status_code == 200
-
-
-def test_only_the_no_tools_setting_runs_with_several_workers(root) -> None:
-    assert _plain_server().multiple_workers_unsupported_reason() is None
-    assert _server(root).multiple_workers_unsupported_reason() == "lent sandboxes live in one worker's memory"
 
 
 @pytest.mark.parametrize(
