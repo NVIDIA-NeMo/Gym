@@ -536,6 +536,10 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             "preserves NeMo Gym's default behavior."
         ),
     )
+    max_total_http_attempts: Literal[1] | None = Field(
+        default=None,
+        description="Set to 1 to prevent another HTTP send even when a failed key is replaced.",
+    )
 
     request_timeout_seconds: Optional[float] = Field(
         default=None,
@@ -669,7 +673,7 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         request_kwargs = request_kwargs | {
             "headers": headers,
             "_internal": self.internal,
-            "_max_num_tries": self.max_num_tries,
+            "_max_num_tries": self.max_total_http_attempts or self.max_num_tries,
             "_max_connection_retries": connection_retries,
         }
         if self.request_timeout_seconds is not None:
@@ -687,7 +691,7 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
         resend = request_kwargs.get("_resend_after_disconnect", True)
         # A status response may follow generation too. Keep permanent-error detection,
         # but do not resend it; safe connection setup retries remain in the transport.
-        max_num_tries = (self.max_num_tries or self.max_http_attempts) if resend else 1
+        max_num_tries = (self.max_total_http_attempts or self.max_num_tries or self.max_http_attempts) if resend else 1
         request_started = monotonic()
         tries = 0
         waited = 0.0
@@ -831,6 +835,14 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                 content = _bounded_error_body(body)
                 del body
                 if permanent_auth and self._switch_to_next_api_key(sent_authorization):
+                    if self.max_total_http_attempts == 1:
+                        observe_terminal(
+                            operation_id=operation_id,
+                            outcome="failed",
+                            final_attempt_id=f"{operation_id}-{tries}",
+                            failure_id=failure.event_id if failure else None,
+                        )
+                        return response
                     # The provider never ran the request, so it is resent with the next key at once.
                     key_switches += 1
                     max_num_tries += 1
@@ -874,6 +886,14 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             content = _bounded_error_body(body)
             del body
             if permanent_quota and self._switch_to_next_api_key(sent_authorization):
+                if self.max_total_http_attempts == 1:
+                    observe_terminal(
+                        operation_id=operation_id,
+                        outcome="failed",
+                        final_attempt_id=f"{operation_id}-{tries}",
+                        failure_id=last_failure.event_id if last_failure else None,
+                    )
+                    return response
                 key_switches += 1
                 max_num_tries += 1
                 continue
@@ -907,6 +927,7 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             if (
                 resend
                 and self.max_num_tries is None
+                and self.max_total_http_attempts is None
                 and response.status in wait_out_codes
                 and self.max_rate_limit_wait_seconds > 0
             ):

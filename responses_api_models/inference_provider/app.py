@@ -22,7 +22,7 @@ For training workloads that require token IDs, use vllm_model instead.
 
 from asyncio import Semaphore
 from time import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import Request
 from pydantic import Field, PositiveFloat, PositiveInt
@@ -61,6 +61,9 @@ class InferenceProviderConfig(BaseResponsesAPIModelConfig):
     """Wall-clock seconds one call may spend retrying connection errors before raising the first one. Any answer from
     the provider closes the window. None retries without a time limit."""
 
+    max_total_http_attempts: Literal[1] | None = None
+    """Set to one to prevent another HTTP send, including after replacing a rejected provider key."""
+
     correlate_via_user_field: bool = False
     """Forward the current rollout id (see ``nemo_gym.core.episode_context``) as
     the outbound request's standard OpenAI ``user`` field, so a downstream
@@ -81,6 +84,7 @@ class InferenceProvider(SimpleResponsesAPIModel):
             request_timeout_seconds=self.config.request_timeout_seconds,
             max_connection_retries=self.config.max_connection_retries,
             connection_retry_timeout_s=self.config.connection_retry_timeout_s,
+            max_total_http_attempts=self.config.max_total_http_attempts,
         )
         self._converter = ChatCompletionsConverter(
             return_token_id_information=False,
