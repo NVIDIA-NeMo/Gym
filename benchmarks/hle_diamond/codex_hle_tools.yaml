@@ -68,7 +68,9 @@ hle_diamond_codex_reference_agent:
         image: ${oc.env:CODEX_REFERENCE_SANDBOX_IMAGE,gym-codex-hle-reference:local}
         # The TTL starts when the seed creates the sandbox, so it covers the ready wait (ready_timeout_s, 1,200 s,
         # which bounds the image pull), setup in the started sandbox (sandbox_install_timeout_seconds, 600 s by
-        # default: the runtime is in the image) and the run budget: 1,200 + 600 + 14,400.
+        # default: the runtime is in the image) and the run budget: 1,200 + 600 + 14,400. The sum is nominal,
+        # not a hard bound: the install timeout applies to each setup command and is counted once, and no time
+        # is left after a run that uses its full budget (README, Agent sessions > Sandbox, "Known limit").
         ttl_s: 16200
         workdir: /workspace
         entrypoint:

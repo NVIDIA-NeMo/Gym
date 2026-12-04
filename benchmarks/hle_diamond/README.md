@@ -279,9 +279,10 @@ dedicated judge override adds `reasoning.effort` (medium by default) or, with
 `judge_openai_no_reasoning.yaml`, no reasoning parameter (see Dedicated judge); without that override the
 judge model runs at its default effort. Upstream caps the judge at `max_completion_tokens=4096`. The
 divergence is deliberate: a long reasoning trace must not cut the verdict off, because a judge reply that
-is cut off gives no grade (next paragraph). The `*_hle_tools` presets
-(`opencode_hle_tools`, `opencode_hle_tools_full`, `opencode2_hle_tools`, `pi_hle_tools`,
-`hermes_hle_tools`, `codex_hle_tools`, `openclaw_hle_tools`) do cap the judge: it runs as upstream's,
+is cut off gives no grade (next paragraph). The six `*_hle_tools` presets
+(`opencode_hle_tools`, `opencode2_hle_tools`, `pi_hle_tools`, `hermes_hle_tools`, `codex_hle_tools`,
+`openclaw_hle_tools`) and the full-set `opencode_hle_tools_full`, which this README always names
+separately, do cap the judge: it runs as upstream's,
 `max_output_tokens: 4096` and a `question_extract_regex` that hands the judge the bare question rather than
 the question plus the folded answer-format instruction; on the full set's image rows the judge joins the
 text parts of the multimodal user turn before the regex applies (Sandboxed agents (with tools) > Upstream
@@ -388,7 +389,9 @@ recorded in this README with judge o3-mini predates the change, and its numbers 
 The two judges have been compared on the same rows. On 2026-10-27, 6,799 stored judge prompts from real
 rollouts (4,643 HLE-Diamond, 2,156 HLE) were replayed to GPT-5.6 Luna at medium effort, and its verdict
 matched the recorded o3-mini verdict on 6,678 of them (98.2 %); 50 rows went from no to yes and 71 from
-yes to no. (An earlier count of 6,871 judge calls for that replay included 72 rows that had no stored
+yes to no, and the direction differs by setting: GPT-5.6 Luna was the more lenient judge on the 1,714
+with-tools rows (29 and 13) and the stricter one on the other 5,085 (21 and 58; Harness validation > Judge
+agreement on gold). (An earlier count of 6,871 judge calls for that replay included 72 rows that had no stored
 judge evaluation and were not judged.) That replay used the `azure/openai/gpt-5.6-luna` route; the default
 is the `openai/openai/gpt-5.6-luna` route, on which the gold sweep and one negative control were rerun on
 2026-12-03 and scored 1000/1000 and 0/100 (Harness validation > Judge agreement on gold). The verdicts
@@ -403,7 +406,10 @@ override has to merge after the preset. The raw Hydra token above does: the CLI 
 after every translated flag (`--benchmark`, `--model-type`), wherever the token stands on the command
 line. `--config <file>` does not: in this Gym version the CLI translates `--config` before
 `--benchmark`, so a `--config` override merges first and silently loses every key the preset sets
-(`judge_model_server`; for the search presets also `network_access` and the environment note). Never
+(`judge_model_server`; for the search presets also `network_access` and the environment note). A key no
+preset sets survives that order: passed with `--config`, `judge_openai.yaml` loses the judge model and
+keeps its `reasoning` block, so the policy model grades itself and each of its judge requests also carries
+`reasoning.effort` (read from the resolved config, not seen in a run). Never
 pass `judge_openai.yaml` or `sandbox_docker_local.yaml` with `--config`;
 `resources_servers/equivalence_llm_judge/tests/test_hle_diamond.py` composes the commands in this README through the CLI's own flag
 translation to keep that true.
@@ -553,8 +559,19 @@ are too short to test the cap (the longest was 592 output tokens), and reasoning
   max 2,243. No reply exceeded 4096 tokens, 2 exceeded 2048 and 9 exceeded 1024; the visible text never
   exceeded 324 tokens, so the long replies are long in reasoning. All 6,799 replies completed with a
   parsed verdict, which agreed with the recorded o3-mini verdict on 6,678 rows (98.2 %); 50 rows went from
-  no to yes and 71 from yes to no. This replay used the `azure/` route, not the default `openai/openai/`
-  route; both are gateway aliases and neither reports its snapshot.
+  no to yes and 71 from yes to no. The pooled counts hide a split by setting. On the 1,714 with-tools rows
+  (three runs) GPT-5.6 Luna was the more lenient judge: 29 rows went from no to yes and 13 from yes to no,
+  agreement 1,672 of 1,714 (97.5 %), a net 16 rows (0.9 points) more scored correct than by o3-mini. On
+  the other 5,085 rows it was the stricter one: 21 rows went from no to yes and 58 from yes to no, agreement
+  5,006 of 5,085 (98.4 %), a net 37 rows (0.7 points) fewer; of these, the 2,929 no-tools HLE-Diamond rows
+  gave 12 and 26 and the 2,156 HLE rows 9 and 32. Those with-tools rows come from the with-tools runs of
+  2026-10-17, 2026-10-19 and 2026-10-26, whose judge request held the question with the answer-format
+  instruction folded after it and had no output cap, where the `*_hle_tools` presets send the bare question
+  under the 4096-token cap. The size of the shift on those presets is therefore not measured. The
+  with-tools pilot's 827/1000 (Sandboxed agents (with tools) > Upstream web tools) is o3-mini's number, so
+  a rerun under the default judge can differ from it through the judge alone. This replay used the
+  `azure/` route, not the default `openai/openai/` route; both are gateway aliases and neither reports its
+  snapshot.
 - The 150 HLE-Diamond rows with the longest judge replies in that replay (259 output tokens or more),
   judged again on 2026-12-03 from the stored model answers by the default `openai/openai/gpt-5.6-luna`
   with the cap: no reply cut off, no row masked, 0 parsing issues; median 315 tokens, p95 1,136, max 3,254
@@ -589,7 +606,8 @@ run: the collector's routing of such a row to the failures sidecar, and
   999/1000 on gold. GPT-5.6 Luna, the default judge now, scored the row 1.0 in both gold runs of
   2026-12-03 (Judge agreement on gold); two passes do not show that it accepts the row every time. The row
   is kept because upstream keeps it.
-- The `*_hle_tools` presets cap the judge at 4096 output tokens, reasoning included, as upstream does. No
+- The `*_hle_tools` presets and `opencode_hle_tools_full` cap the judge at 4096 output tokens, reasoning
+  included, as upstream does. No
   reply was cut in 1,250 capped calls with the default judge, but the largest took 3,254 tokens and reply
   length varies between calls on the same prompt (Judge agreement on gold). A cut reply masks the row
   (Scoring), so it lowers the number of measured rows and not `mean/reward`, where upstream counts the
@@ -673,8 +691,10 @@ run: the collector's routing of such a row to the failures sidecar, and
   in a run has not been observed.
 - The `*_hle_tools` presets on Pi, OpenCode 2, Hermes, Codex and OpenClaw have run one or two rows each
   (their sections and OpenSandbox cell runs): no score, no image row, and none at the committed 14,400 s
-  run budget. What the model is sent for a long `web_fetch` reply differs by harness (Long `web_fetch`
-  replies), and `codex_hle_tools` runs Codex CLI 0.144.4 where upstream ran 0.155.1 (harness mapping).
+  run budget. What the model is sent for a long `web_fetch` reply differs by harness, and Codex cut every
+  web tool reply of its 2026-11-30 and 2026-12-01 local runs, `web_search` results included, to about
+  12,000 characters (Long `web_fetch` replies). `codex_hle_tools` runs Codex CLI 0.144.4 where upstream
+  ran 0.155.1 (harness mapping).
 - A session's sandbox is created at seed, before the agent's own concurrency limit (`concurrency:
   512`) applies. `pi_agent` waits for a slot only when the activation starts, outside the run
   budget, while the sandbox idles and its TTL runs, so a long wait can use up the 1,800 s of TTL
@@ -688,8 +708,8 @@ run: the collector's routing of such a row to the failures sidecar, and
   exclusions). A reproduction-grade with-tools run needs the OpenSandbox provider with
   `network_access: model_and_tools`; `opencode_reference.yaml` requests exactly that and refuses the
   Docker override unless the run is acknowledged as egress-unrestricted (Reference preset). The only
-  OpenSandbox runs so far are single rows of the `*_hle_tools` presets (OpenSandbox cell runs); none of
-  `opencode_reference.yaml` and no full set.
+  OpenSandbox runs so far are single rows of the six `*_hle_tools` presets (OpenSandbox cell runs); none of
+  `opencode_hle_tools_full` or `opencode_reference.yaml` and no full set.
 - Gateway timeout: the LiteLLM gateway used for the pilot enforces a 360 s per-attempt limit
   (HTTP 408, `litellm.Timeout ... Timeout passed=360.0`) and the model server (`litellm_model`
   inherits `openai_model`'s retry layer) retries a 408 with a fresh generation, so an answer that
@@ -1213,8 +1233,8 @@ equal to `opencode_search`'s apart from the image and the note.
 
 **OpenSandbox gate: open for this preset.** No OpenSandbox run of this preset or of
 `opencode_hle_tools_full` exists; its only run is the acknowledged local Docker pilot below, whose egress
-was not restricted. The reference image itself has run under the provider network policy, one row per
-`*_hle_tools` preset (OpenSandbox cell runs).
+was not restricted. The reference image itself has run under the provider network policy, one row for
+each of the six `*_hle_tools` presets (OpenSandbox cell runs).
 
 **Acknowledged Docker pilot, 2026-10-26** (the command of Sandboxed presets on a local Docker host
 with `--model-type openai_model`, GPT-6 Astra `azure/openai/gpt-6-astra`, judge `azure/openai/o3-mini`,
@@ -1660,7 +1680,8 @@ What differs:
   (`hermes_agent.yaml` defaults to 1.0).
 - **Tool results:** Hermes wraps each MCP result in an `<untrusted_tool_result>` notice before the model
   reads it, and by its own rule moves a result above 50,000 characters to a file. A `web_fetch` page at the
-  60,000-character cap is therefore not read inline, which a run confirmed (Long `web_fetch` replies).
+  60,000-character cap is therefore not read inline, and neither is a shorter reply above 50,000
+  characters; two runs showed it (Evidence so far, below; Long `web_fetch` replies).
 - **Tool-call timeout:** `hermes_agent` has no setting for it and writes none into Hermes's configuration,
   so Hermes's own default applies: 300 s for each MCP tool call at the pinned commit
   (`_DEFAULT_TOOL_TIMEOUT` in `tools/mcp_tool_common.py`). That equals the 300 s `opencode_hle_tools`
@@ -1681,7 +1702,9 @@ The 12 captured policy calls offered `terminal`, `process_manage`, `read_file`, 
 `search_files` and the two
 `mcp__web_tools__*` tools, and carried no temperature (the capture files also hold the 2 judge calls,
 which are not counted). The rows made 5 `web_search` and 2 `web_fetch`
-calls; both fetch results were short (about 2,600 characters with the notice). This shows the preset
+calls. Both fetch results were above Hermes's 50,000-character limit (51,936 and 60,546 characters), so
+Hermes moved each to a file and sent the model a 2,559-character preview; the model read one of the two
+files through `terminal` and never read the other. This shows the preset
 runs; it is not a score. One row has also run on an OpenSandbox cell
 (OpenSandbox cell runs). Not yet shown: the image rows.
 
@@ -1731,8 +1754,10 @@ completed and were judged. The rows
 made 3 `web_search` and 1 `web_fetch` calls through the namespace tool, and 5 `exec_command` calls. The
 capture files hold 12 policy calls and the 2 judge calls. This
 shows the preset runs; it is not a score. One row has also run on an OpenSandbox cell
-(OpenSandbox cell runs). Codex cuts a reply at the 60,000-character cap to about 12,000
-characters (Long `web_fetch` replies). Not yet shown: the image rows.
+(OpenSandbox cell runs). Codex cut every web tool reply of this run, the 3 `web_search` results and the
+fetched page, to between 11,383 and 11,673 characters, keeping the start and the end. It cuts a reply at
+the 60,000-character cap the same way, to 12,020 characters (Long `web_fetch` replies). Not yet shown: the
+image rows.
 
 **Reasoning effort, confirmed in the captured calls.** The preset sets no `reasoning_effort`: `codex_agent`
 refuses one in a sandbox session unless `model_server_forwards_reasoning_effort` is set. In the captured
@@ -1761,16 +1786,19 @@ What differs:
   each model call and a long reasoning call can exceed the 600 s default.
 - **Tool-call timeout, a workaround:** the preset leaves `mcp_tool_timeout_seconds` unset, so OpenClaw's
   own default applies: 60 s for each MCP request (`DEFAULT_REQUEST_TIMEOUT_MS` in the 2026.11.5 package).
-  The other five `*_hle_tools` presets allow 300 s for each tool call. The tool server allows each of its
+  The other five `*_hle_tools` presets and `opencode_hle_tools_full` allow 300 s for each tool call. The
+  tool server allows each of its
   backend requests 60 s (`http_timeout_s`), so a slow `web_search` or `web_fetch` can be cut on OpenClaw
   and not on the others; how often that happens was not measured.
   The cause is a defect in `openclaw_agent`, which this change does not fix and which is not reported yet.
   The adapter writes the setting as a `timeout` key, and the `mcp.servers` schema of OpenClaw 2026.11.5
-  rejects that key (`Unrecognized key: "timeout"`); its key is `requestTimeoutMs`, in milliseconds. Two
+  rejects that key (`Unrecognized key: "timeout"`); its key is `requestTimeoutMs`, in milliseconds. The
+  rejection is confirmed in the package's config schema, read from the 2026.11.5 package and not run:
+  `McpServerSchema` declares `requestTimeoutMs` and reports that issue for a `timeout` key. Two
   local runs on 2026-11-28 failed with "Required Gym MCP tools could not be initialized: web_tools: exit 1".
-  Their logs do not record the setting; the next run, whose recorded configuration has no
-  `mcp_tool_timeout_seconds`, got past tool start-up. A test keeps the setting unset. When the adapter is
-  fixed, set 300 here and delete that assertion.
+  Their logs do not record the setting, so that the rejected key caused those two failures is inferred; the
+  next run, whose recorded configuration has no `mcp_tool_timeout_seconds`, got past tool start-up. A test
+  keeps the setting unset. When the adapter is fixed, set 300 here and delete that assertion.
 - **Sandbox lifetime:** `ttl_s: 17400`, which is the 1,200 s ready wait plus the 1,800 s allowed for
   uploading the runtime plus the 14,400 s run budget.
 - **Rows:** the 728 text rows.
@@ -1829,9 +1857,10 @@ rows, and what a call to the `skill` tool returns. Known limitations (`skill` an
 
 ### OpenSandbox cell runs
 
-One row of each `*_hle_tools` preset has run on an OpenSandbox cell, where the provider enforces
-`network_access: model_and_tools`. These runs show that each preset starts, reaches the model and the web
-tools from inside the restricted sandbox, and gets judged. They are not scores.
+One row of each of the six `*_hle_tools` presets has run on an OpenSandbox cell, where the provider
+enforces `network_access: model_and_tools`; `opencode_hle_tools_full` has not run on one. These runs show
+that each of the six starts, reaches the model and the web tools from inside the restricted sandbox, and
+gets judged. They are not scores.
 
 | Preset | Result | Tool calls in the row |
 | --- | --- | --- |
@@ -1842,7 +1871,12 @@ tools from inside the restricted sandbox, and gets judged. They are not scores.
 | `codex_hle_tools` | completed, judged | 3 `web_search`, 3 `exec_command`, 1 `update_plan` |
 | `openclaw_hle_tools` | completed, judged | 4 `web_search`, 1 `web_fetch`, 3 `exec` |
 
-All six rows ran on 2026-11-30 at one commit. Common settings: GPT-6 Astra through
+All six rows ran on 2026-11-30 at one commit, `308acfacd3`. A rebase has since replaced that commit on
+this branch with `9149f9ba21`, in which the six preset files are byte-identical. Since those rows, `ttl_s`
+was set to 17,400 on Hermes (unset before) and OpenClaw (16,200 before), `mcp_tool_timeout_seconds` was
+made an explicit `null` on OpenClaw, and the Codex preset dropped its 1,800 s install timeout
+(`sandbox_install_timeout_seconds`, now `codex_agent`'s default 600 s); those changes are covered by unit
+tests only. Common settings: GPT-6 Astra through
 `--model-type litellm_model` with `high` effort requested on the model server
 (`extra_body.reasoning_effort=high`), `judge_openai.yaml` with its default judge
 (`openai/openai/gpt-5.6-luna` at `medium`), `--limit 1`, each image pulled by digest from a private
@@ -1883,7 +1917,7 @@ call).
 | `pi_hle_tools` | all 61,742 characters | nothing withheld |
 | `openclaw_hle_tools` | all of it (61,761 characters in OpenClaw's wrapper) | nothing withheld |
 | `opencode2_hle_tools` | the first 50 KiB (51,386 characters with the notice) | saved to a file the notice names |
-| `codex_hle_tools` | 12,020 characters: the start and the end, the middle replaced by a "chars truncated" mark | not kept anywhere |
+| `codex_hle_tools` | 12,020 characters: the start and the end, the middle replaced by a "chars truncated" mark. Codex cut every other web tool reply the same way (below) | not kept anywhere |
 | `hermes_hle_tools` | a 2,559-character preview | saved to a file the notice names |
 | `opencode_hle_tools` (OpenCode 1) | none of it: a 318-character notice | saved to a file the notice names |
 
@@ -1897,8 +1931,15 @@ near the cap is partly or wholly out of the model's direct view, which upstream'
 this next to every with-tools number from those presets. One page, one row per preset, one model: the
 sizes are each harness's rule, but how well a model recovers the hidden part was not measured.
 
-In the same runs `web_search` replies of 34,000 to 43,000 characters reached the model whole on Pi,
-OpenCode 1, OpenCode 2, Hermes and OpenClaw.
+In the same runs `web_search` replies of 33,252 to 42,842 characters reached the model whole on Pi,
+OpenCode 1, OpenCode 2, Hermes and OpenClaw. On Codex no web tool reply did. In that row the `web_search`
+reply arrived as 11,429 characters and the second fetch, a PDF whose reply was 24,603 characters on Pi, as
+11,703, each with the same mark; the four web tool replies of the 2026-11-30 run arrived as 11,383 to
+11,673 characters (`codex_hle_tools`). All 7 web tool replies of those two local Codex runs were cut to
+between 11,383 and 12,020 characters, so Codex cuts an ordinary `web_search` result too, not only a page
+near the cap: state this next to every with-tools number from `codex_hle_tools`. The shortest reply known
+to be cut is that 24,603-character one, so the length at which the cut starts was not measured. Whether
+Codex CLI 0.155.1, the release upstream ran, cuts replies the same way was not checked.
 
 ### Search exclusions
 
