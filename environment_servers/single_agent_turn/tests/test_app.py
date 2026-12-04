@@ -2066,7 +2066,7 @@ async def test_a_stopped_run_is_verified_and_its_result_keeps_the_stop_marker(ac
 
 def _budget_cut_episode(
     *,
-    roots: list[tuple[int, str | None]],
+    roots: list[tuple[int | None, str | None]],
     status: str = "incomplete",
     metadata: dict[str, str] | None = None,
     verifier_timeouts: Any = None,
@@ -2099,12 +2099,14 @@ def _budget_cut_episode(
     return environment
 
 
-async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_timeout() -> None:
-    """The row names the cut, so rollout health counts the timeout and does not flag the call it cancelled."""
+@pytest.mark.parametrize("activation", [1, None], ids=["stepped-session", "plain-session"])
+async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_timeout(activation: int | None) -> None:
+    """The row names the cut, so rollout health counts the timeout and does not flag the call it cancelled. A plain
+    OpenCode session records its top-level invocation without an activation id."""
     from nemo_gym.rollouts.health.checks import _has_model_outcome_timeout
     from nemo_gym.rollouts.health.timeouts import TimeoutEvent, _timeout_events
 
-    environment = _budget_cut_episode(roots=[(1, "timeout")])
+    environment = _budget_cut_episode(roots=[(activation, "timeout")])
 
     result = await environment.run_request(_request())
 
