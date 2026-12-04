@@ -1,0 +1,20 @@
+# Step 1 of 2 for the Nano 3.5 Lightning P2D2 image. bxyu-nvidia's fixduplicatemambaforward image with only vLLM rebuilt
+# from a branch that adds, directly on top of bxyu/v0.32.0-fixduplicatemambaforward, skipping already-computed prompt
+# tokens when sending new requests to workers (VLLM_SKIP_COMPUTED_PROMPT_TOKENS=1, off by default). The input image
+# already has the router and Mooncake builds, so only the vllm stage runs. Step 2 is nano35_skipcomputed_standalone_gym.yaml.
+input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym_vllmfixes___mooncakemetricstry2___fixduplicatemambaforward.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym_vllmfixes___mooncakemetricstry2___skipcomputedstandalone.sqsh
+
+slurm:
+  account: nemotron_rl_algo
+  partition: batch
+  qos: short
+  gpus-per-node: "4"
+  mem: "0"
+
+vllm:
+  repo: https://github.com/bxyu-nvidia/vllm.git
+  branch: fsiino/v0.32.0-skip-computed-prompt-tokens-standalone
+  commit: 24907ddb251ccc7a2eb43dbc3ef7a6ee76d829df
+  version: "0.32.0"
+  precompiled_wheel_commit: v0.32.0
