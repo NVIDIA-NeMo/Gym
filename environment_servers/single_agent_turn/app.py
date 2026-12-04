@@ -215,6 +215,7 @@ class SessionHandles(BaseModel):
     attempt_sandbox: AttemptSandbox | None = None
     # Where the agent was granted the Resources Server's tools in the group's tool sidecar, if it was.
     tool_sidecar_url: str | None = None
+    collect_tool_sidecar_state: bool = True
 
     @classmethod
     def new(cls, tool_servers: Sequence[str] = ()) -> "SessionHandles":
@@ -939,6 +940,10 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 configured=self.tool_sidecar is not None,
                 transports=self.config.resources_tool_transports,
             )
+            if handles.tool_sidecar_url and seed.sandbox_group:
+                handles.collect_tool_sidecar_state = any(
+                    member.collect_tool_state for member in seed.sandbox_group.sidecars if member.tools_port
+                )
         except ToolSidecarGrantError as refusal:
             raise self._failure(stage="seed", failure_reason=str(refusal), terminal=True) from refusal
         except Exception as error:
@@ -1525,7 +1530,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         sandbox_field = {}
         attempt = handles.attempt_sandbox
         verify_headers = {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
-        if handles.tool_sidecar_url is not None and attempt is not None:
+        if handles.tool_sidecar_url is not None and handles.collect_tool_sidecar_state and attempt is not None:
             # The tool state the agent's calls left lives in the group's tool sidecar: copy it to the Resources Server
             # before /verify grades it, and before the group is released, whether or not the verifier borrows it.
             # State that cannot be copied is an infrastructure failure: the attempt is retried, never graded without it.

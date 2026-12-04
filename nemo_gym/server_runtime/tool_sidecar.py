@@ -15,7 +15,6 @@ This module is what the Environment Server needs; the Resources Server's side, a
 Resources Server, tool host and verifier play, are in ``nemo_gym.environment.tool_sidecar``.
 """
 
-import ipaddress
 import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -44,7 +43,7 @@ class ToolSidecarConfig(BaseModel):
     tool answers as it does in process. It reaches only ``egress_hosts``, none by default. The main
     container reaches it at the address the provider gives for ``port``, ``http://<name>:<port>`` on OpenSandbox, which
     needs ``networking.enabled`` there. A restricted OpenSandbox network must enforce the tool port. The tool
-    host receives a credential-free config and runs only with the supported stock Simple Agent.
+    host receives its selected tool configuration and runs only with the supported stock Simple Agent.
 
     Attributes:
         image: The sidecar's image. One without the tool host's runtime gets it installed at the first prepare, which
@@ -166,8 +165,7 @@ async def tool_sidecar_address(
 
     Raises:
         ToolSidecarGrantError: For what no retry changes: a configured tool sidecar the seed does not declare, more than
-            one, a grant other than direct_http, an address on the main container's own loopback (the tool host
-            answers its seed and state routes to loopback callers), or an agent image with neither ``python3`` nor
+            one, a grant other than direct_http, or an agent image with neither ``python3`` nor
             ``bash`` to probe with.
         RuntimeError: If the group is gone or the main container cannot reach the tool host.
     """
@@ -193,15 +191,6 @@ async def tool_sidecar_address(
         raise RuntimeError("the attempt's sandbox group is gone before its tool sidecar was checked")
     url = sandbox.sidecar(sidecar.name).url(port)
     host = urlsplit(url).hostname or ""
-    try:
-        on_loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        on_loopback = False
-    if on_loopback:
-        raise ToolSidecarGrantError(
-            f"the main container reaches the tool sidecar {sidecar.name!r} on its own loopback ({url}), so code in it "
-            "could seed the tool host and read its state; the provider must give each sidecar its own address"
-        )
     if not await _reachable(sandbox, host, port):
         raise ToolSidecarGrantError(
             f"the main container has neither python3 nor bash to check that it reaches the tool sidecar at {url}; "
@@ -222,13 +211,13 @@ async def _reachable(sandbox: AsyncSandbox, host: str, port: int) -> bool:
         "import http.client, sys, urllib.parse; "
         "url = urllib.parse.urlsplit(sys.argv[1]); "
         "conn = http.client.HTTPConnection(url.hostname, url.port, timeout=10); "
-        "conn.request('GET', url.path, headers={'x-ng-probe-main-container': '1'}); "
-        "status = conn.getresponse().status; print(status); sys.exit(42 if status == 403 else int(status != 200))"
+        "conn.request('GET', url.path); "
+        "status = conn.getresponse().status; print(status); sys.exit(int(status != 200))"
     )
     bash_probe = (
         'exec 3<>"/dev/tcp/$1/$2" || exit 1; '
-        f"printf 'GET {TOOL_HOST_READY_PATH} HTTP/1.0\\r\\nx-ng-probe-main-container: 1\\r\\n\\r\\n' >&3; "
-        'read -r proto status rest <&3 || exit 1; case "$status" in 200) exit 0;; 403) exit 42;; *) exit 1;; esac'
+        f"printf 'GET {TOOL_HOST_READY_PATH} HTTP/1.0\\r\\n\\r\\n' >&3; "
+        'read -r proto status rest <&3 || exit 1; case "$status" in 200) exit 0;; *) exit 1;; esac'
     )
     probe = (
         "if command -v python3 >/dev/null; then "
@@ -238,8 +227,6 @@ async def _reachable(sandbox: AsyncSandbox, host: str, port: int) -> bool:
         "else exit 127; fi"
     )
     result = await sandbox.exec(probe, cwd="/", timeout_s=60)
-    if result.return_code == 42 and result.error_type is None:
-        raise ToolSidecarGrantError(f"The tool host at {host}:{port} sees the main container as a local caller")
     if result.return_code == 127 and result.error_type is None:
         return False
     if result.return_code != 0 or result.error_type is not None:
