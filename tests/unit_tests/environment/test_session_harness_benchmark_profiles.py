@@ -61,8 +61,10 @@ def test_profile_composes_onto_hle_with_its_limits_and_a_loopback_head_server(
     assert owner.sandbox_config.ready_timeout_s == 1200
     if agent in ENVIRONMENT_OWNED_HARNESSES:
         assert not settings.get("sandbox_provider")
-        assert owner.sandbox_config.network == "model_only"
-        assert owner.sandbox_config.model_server == "policy_model"
+        policy = "model_only" if agent in MODEL_ONLY_PROFILES else "inherit"
+        assert owner.sandbox_config.network == policy
+        if policy == "model_only":
+            assert owner.sandbox_config.model_server == "policy_model"
         assert owner.sandbox_config.ttl_s > 21600 + 180
     else:
         assert settings.get("network_access", "inherit") == (
@@ -107,3 +109,41 @@ def test_restricted_profile_without_its_required_setting_fails_at_resolve(
     ]
     with pytest.raises(ConfigMissingValuesError, match=rf"hle_equivalence_llm_judge_{agent}\..*{key}"):
         compose_profile_on_hle(agent, monkeypatch, required=False, cli_args=tuple(supplied))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"network": "inherit"},
+        {"network": "model_only", "model_server": "policy_model", "allowed_hosts": ["other.example"]},
+    ],
+)
+def test_restricted_agent_profile_keeps_its_network_boundary_on_preconfigured_environments(extra):
+    from nemo_gym.config import GlobalConfigDictParser
+    from nemo_gym.config.config_types import ConfigError
+
+    cfg = OmegaConf.create(
+        {
+            "harness": {
+                "responses_api_agents": {
+                    "codex_agent": {
+                        "entrypoint": "app.py",
+                        "sandbox_provider": "provider",
+                        "network_access": "model_only",
+                        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+                    }
+                }
+            },
+            "episode": {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "agent_server": {"type": "responses_api_agents", "name": "harness"},
+                        "sandbox_provider": "provider",
+                        "sandbox_config": extra,
+                    }
+                }
+            },
+        }
+    )
+    with pytest.raises(ConfigError, match="enforce the harness profile's egress"):
+        GlobalConfigDictParser().place_workspace_servers(cfg)

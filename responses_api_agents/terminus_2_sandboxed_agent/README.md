@@ -15,10 +15,9 @@
 > session-capable harness such as `pi_agent`, `codex_agent`, `opencode_agent` or `openclaw_agent`; see
 > [Choose a harness](../../benchmarks/terminal_bench_2_1/README.md#choose-a-harness).
 
-This agent runs Harbor's `Terminus2` control loop in the task sandbox supplied by
-the NeMo Gym resources server. It adapts the small Harbor environment interface
-that Terminus uses (`exec` and `is_dir`) to `AsyncSandbox`; task state therefore
-remains owned by the resources server.
+The Environment Server creates the task sandbox and grants it to Terminus 2. The agent runs Harbor's control loop,
+adapting its `exec` and `is_dir` calls to the granted connection. On completion or failure, the agent disconnects
+and the Environment Server closes the sandbox.
 
 The agent drives only its tmux terminal. An episode session that is seeded with a required tool
 grant (an MCP or direct HTTP tool from the environment server) is refused with HTTP 422 at seed, so the

@@ -69,14 +69,11 @@ from nemo_gym.core import (
     sdk_error_details,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, BorrowedSandbox
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -175,7 +172,7 @@ class Terminus2AgentConfig(BaseResponsesAPIAgentConfig):
     timeout: float = Field(default=10800, gt=0, allow_inf_nan=False)
     keep_logs: bool = False
     logs_root: str = "outputs/terminus_2_agent/runs"
-    # Agent sessions without sandbox_access start a sandbox from this provider block and SandboxSpec fields.
+    # Workspace defaults that configuration composition places on the Environment Server.
     sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
@@ -437,29 +434,22 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             },
         )
 
-    # ----- Agent sessions: Terminus-2 in a borrowed or owned task sandbox -----
+    # ----- Agent sessions: Terminus-2 in the environment-owned task sandbox -----
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> Terminus2SandboxSession:
-        """Connect to or start the episode's sandbox and prepare Terminus-2 in it before activation."""
+        """Connect to the episode's workspace and prepare Terminus-2 in it before activation."""
         required = [access.name for access in self.effective_tool_accesses(body) if access.required]
         if required:
             raise AgentSeedRejectedError(
                 "Terminus 2 runs only its terminal; required tool grants it cannot use: " + ", ".join(sorted(required))
             )
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if self.config.sandbox_provider is None:
-                raise AgentSeedRejectedError(
-                    "Terminus 2 needs sandbox_access or a configured sandbox_provider for an agent session"
-                )
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir")
-        else:
-            connection = body.sandbox_access.connection
-            if not isinstance(connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Terminus 2 supports only direct sandbox connections")
-            provider_ref = connection.provider_config_ref
-            workdir = body.sandbox_access.workdir
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("Terminus 2 requires sandbox_access from the Environment Server")
+        connection = body.sandbox_access.connection
+        if not isinstance(connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Terminus 2 supports only direct sandbox connections")
+        provider_ref = connection.provider_config_ref
+        workdir = body.sandbox_access.workdir
         if not isinstance(workdir, str) or not workdir.startswith("/"):
             raise AgentSeedRejectedError(f"Terminus 2 needs an absolute sandbox workdir, got {workdir!r}")
 
@@ -472,31 +462,11 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
                 provider_name=next(iter(provider_config), None),
             )
-            spec = None
-            if owns_sandbox:
-                sandbox_config = self.config.sandbox_config.copy()
-                sandbox_config["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **(sandbox_config.get("metadata") or {}),
-                    "gym-agent": "terminus_2",
-                    "gym-session": body.agent_session_id[:63],
-                    "gym-rollout": body.episode_id.capture_key[:63],
-                }
-                # Provider TTLs outlive this server; reserve both setup steps (runtime and tmux install), the run,
-                # and ten minutes for cleanup.
-                sandbox_config.setdefault(
-                    "ttl_s", 2 * self.config.sandbox_install_timeout_seconds + self.config.timeout + 600
-                )
-                spec = SandboxSpec(**sandbox_config)
             provider = create_provider(provider_config)
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
         try:
-            if owns_sandbox:
-                sandbox = AsyncSandbox(provider)
-                await sandbox.start(spec)
-            else:
-                sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(connection.descriptor, provider=provider)
         except BaseException:
             try:
                 await provider.aclose()
@@ -522,7 +492,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 sandbox=sandbox,
                 workdir=workdir,
                 session_dir=f"/tmp/nemo-gym-terminus-2-sessions/{uuid4().hex}",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
                 harness="Terminus 2",
             ),
             sandbox_id=sandbox.sandbox_id,

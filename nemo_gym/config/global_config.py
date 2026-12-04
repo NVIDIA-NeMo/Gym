@@ -1883,6 +1883,8 @@ the check."""
                 "opencode_agent",
                 "pi_agent",
                 "codex_agent",
+                "mini_swe_agent",
+                "terminus_2_agent",
                 "claude_code_agent",
                 "pi_sandboxed_agent",
                 "opencode_sandboxed_agent",
@@ -1918,8 +1920,6 @@ the check."""
                         if profile.get("sandbox_row_option_keys"):
                             environment.sandbox_row_option_keys = profile.sandbox_row_option_keys
                 existing = environment.get("sandbox_config")
-                if existing is not None and not legacy:
-                    continue
                 network = profile.get("network_access", "inherit")
                 block = profile.get("sandbox_config")
                 spec = OmegaConf.to_container(block, resolve=False) if block is not None else {}
@@ -1949,18 +1949,29 @@ the check."""
                         spec["tool_servers"] = list(dict.fromkeys(tools))
                     else:
                         spec["network"] = "model_only"
+                if existing is not None:
+                    if network != "inherit" and (
+                        existing.get("network") != spec["network"]
+                        or existing.get("model_server") != spec.get("model_server")
+                        or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
+                        or set(existing.get("allowed_hosts") or []) != set(spec.get("allowed_hosts", []))
+                    ):
+                        raise ConfigError(f"{agent.name}: the environment must enforce the harness profile's egress")
+                    continue
                 if legacy:
                     spec.setdefault("derive_cpu_env", True)
-                    if existing is not None:
-                        if network != "inherit" and (
-                            existing.get("network") != spec["network"]
-                            or existing.get("model_server") != spec["model_server"]
-                            or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
-                        ):
-                            raise ConfigError(
-                                f"{agent.name}: the environment must enforce the harness profile's egress"
-                            )
-                        continue
+                if agent.agent_type == "mini_swe_agent":
+                    spec.setdefault(
+                        "ttl_s",
+                        profile.get("sandbox_install_timeout_seconds", 900)
+                        + profile.get("sandbox_runner_timeout_seconds", 28800)
+                        + 600,
+                    )
+                elif agent.agent_type == "terminus_2_agent":
+                    spec.setdefault(
+                        "ttl_s",
+                        2 * profile.get("sandbox_install_timeout_seconds", 900) + profile.get("timeout", 10800) + 600,
+                    )
                 # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
                 deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
                 cleanup = environment.get("cleanup_timeout_seconds", 180)

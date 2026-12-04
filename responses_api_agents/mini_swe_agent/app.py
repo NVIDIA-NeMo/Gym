@@ -16,8 +16,7 @@
 
 ``/run`` runs the SWE-Gym pipeline of the NVIDIA mini-swe-agent fork installed in this server's environment, through
 a Ray worker in Docker or Singularity, and grades the result itself. Agent sessions run mini-SWE 2.4.6 in the
-sandbox the Resources Server lends, or in one this agent starts from ``sandbox_provider``; the Environment Server
-seeds, activates, closes and verifies them. The two paths share no runtime: the session runtime is built from
+sandbox the Environment Server creates for the episode. It seeds, activates, closes and verifies the session. The two paths share no runtime: the session runtime is built from
 ``runtime/requirements.txt`` and installed in the sandbox at seed.
 """
 
@@ -29,7 +28,6 @@ from asyncio import Semaphore
 from collections.abc import Mapping
 from os import environ, getenv, makedirs
 from pathlib import Path, PurePosixPath
-from shlex import quote
 from time import time
 from typing import Any, Callable, ClassVar, Literal, Optional
 from uuid import uuid4
@@ -57,7 +55,6 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.config import (
     ModelServerRef,
@@ -81,17 +78,15 @@ from nemo_gym.core import (
     with_saved_failure_report,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    BorrowedSandbox,
     MCPToolAccess,
 )
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
@@ -156,16 +151,12 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: Optional[ResourcesServerRef] = None
     # The model name mini-SWE sends to the Model Server; defaults to the model server's name.
     model: Optional[str] = None
-    # An agent-owned sandbox, for an episode whose Resources Server lends none.
+    # Composed harness profiles supply these workspace defaults to their Environment Server.
     sandbox_provider: Optional[str] = None
     sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox mini-SWE starts: `model_only` allows only the Model Server's host, `model_and_tools` "
-            "also each MCP grant's host. A borrowed task sandbox keeps its owner's network, so a session that borrows "
-            "one refuses any value other than `inherit`."
-        ),
+        description="The egress policy that the Environment Server applies when composing a workspace profile.",
     )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     # The longest a run may take; a task's own agent timeout can only shorten it.
@@ -285,7 +276,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         return state.session if isinstance(state, MiniSWESession) else None
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> MiniSWESession:
-        """Connect to or start the task sandbox, install the runtime, and read the task's own tool declarations."""
+        """Connect to the task workspace, install the runtime, and read the task's own tool declarations."""
         grants = self.effective_tool_accesses(body)
         unsupported = [access.name for access in grants if access.required and not isinstance(access, MCPToolAccess)]
         if unsupported:
@@ -294,24 +285,19 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 + ", ".join(sorted(unsupported))
             )
         mcp_grants = [access for access in grants if isinstance(access, MCPToolAccess)]
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if self.config.sandbox_provider is None:
-                raise AgentSeedRejectedError("mini-SWE requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            access = body.sandbox_access
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("mini-SWE supports only direct sandbox connections")
-            if access.user is not None:
-                raise AgentSeedRejectedError("mini-SWE runs as the sandbox's default user; a task user is unsupported")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "mini-SWE network_access applies only to a sandbox it starts, not a borrowed one"
-                )
-            provider_ref = access.connection.provider_config_ref
-            workdir = access.workdir
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("mini-SWE requires sandbox_access from the Environment Server")
+        access = body.sandbox_access
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("mini-SWE supports only direct sandbox connections")
+        if access.user is not None:
+            raise AgentSeedRejectedError("mini-SWE runs as the sandbox's default user; a task user is unsupported")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError(
+                "The Environment Server controls workspace egress. Configure network on its sandbox_config."
+            )
+        provider_ref = access.connection.provider_config_ref
+        workdir = access.workdir
         if (
             not isinstance(workdir, str)
             or not workdir.startswith("/")
@@ -329,44 +315,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
                 provider_name=next(iter(provider_config), None),
             )
-            spec = None
-            if owns_sandbox:
-                settings = dict(self.config.sandbox_config)
-                metadata = settings.pop("metadata", None) or {}
-                settings["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **metadata,
-                    "agent_session_id": body.agent_session_id[:63],
-                }
-                settings.setdefault("workdir", workdir)
-                # Provider TTLs outlive this server; reserve ten minutes for setup and cleanup.
-                settings.setdefault(
-                    "ttl_s",
-                    self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
-                )
-                spec = SandboxSpec(**settings)
             provider = create_provider(provider_config)
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
-        if spec is not None:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    tool_urls=[str(access.connection.url) for access in mcp_grants],
-                    # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
-                    required_tool_urls=[str(access.connection.url) for access in mcp_grants if access.required],
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
         try:
-            if owns_sandbox:
-                sandbox = AsyncSandbox(provider)
-            else:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(access.connection.descriptor, provider=provider)
         except BaseException:
             try:
                 await provider.aclose()
@@ -394,18 +347,12 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
                 workdir=workdir,
                 harness="mini-SWE",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
             ),
         )
         try:
-            if owns_sandbox:
-                await sandbox.start(spec)
-                state.sandbox_id = sandbox.sandbox_id
-                prepared = await sandbox.exec(f"mkdir -p -- {quote(workdir)}", cwd="/", timeout_s=30)
-                if prepared.return_code != 0 or prepared.error_type is not None:
-                    raise RuntimeError(f"Could not prepare the mini-SWE task workdir {workdir}")
             await state.install(timeout=self.config.sandbox_install_timeout_seconds)
-            state.task_context = {} if owns_sandbox else await state.read_task_context()
+            state.task_context = await state.read_task_context()
             state.mcp_servers, state.required_mcp_servers = self._mcp_servers(mcp_grants, state.task_context)
         except BaseException as error:
             try:

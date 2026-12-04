@@ -3,7 +3,6 @@
 """Agent sessions: seed, one activation, close, and how a mini-SWE run becomes a response."""
 
 import asyncio
-import dataclasses
 import json
 import sys
 import typing
@@ -86,7 +85,6 @@ def agent(monkeypatch) -> MiniSWEAgent:
     )
     monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, global_config: {"docker": {}})
-    monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda ref, global_config: {"team": "gym"})
     return MiniSWEAgent(config=config(), server_client=server_client)
 
 
@@ -101,8 +99,7 @@ def sandbox(monkeypatch) -> SimpleNamespace:
     )
     connect = AsyncMock(return_value=box)
     monkeypatch.setattr(app_module, "create_provider", lambda provider_config: provider)
-    monkeypatch.setattr(app_module.AsyncSandbox, "connect", connect)
-    monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=box, connect=connect))
+    monkeypatch.setattr(app_module.BorrowedSandbox, "connect", connect)
     install = AsyncMock()
     task_context = AsyncMock(return_value={})
     monkeypatch.setattr(MiniSWESession, "install", install)
@@ -182,7 +179,7 @@ def body(**overrides) -> NeMoGymResponseCreateParamsNonStreaming:
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        ({"sandbox_access": None}, "sandbox_access or a configured sandbox_provider"),
+        ({"sandbox_access": None}, "sandbox_access from the Environment Server"),
         ({"sandbox_access": SANDBOX_ACCESS | {"user": "agent"}}, "task user is unsupported"),
         ({"sandbox_access": SANDBOX_ACCESS | {"workdir": "app"}}, "absolute task workdir"),
         ({"sandbox_access": SANDBOX_ACCESS | {"workdir": "/tmp"}}, "disjoint from its session directory"),
@@ -234,33 +231,18 @@ async def test_a_borrowed_seed_connects_installs_and_reads_the_task_tools(agent,
     assert state.task_context["skills_dir"] == "/skills"
 
 
-async def test_an_owned_seed_starts_a_sandbox_with_a_ttl_and_never_reads_task_context(agent, sandbox) -> None:
-    agent.config.sandbox_provider = "sandbox"
-    agent.config.sandbox_config = {"image": "python:3.13-slim", "metadata": {"run": "smoke"}}
-
-    state = await agent._seed_agent_session_state(seed(sandbox_access=None))
-
-    (spec,), _ = sandbox.box.start.await_args
-    assert spec.ttl_s == 900 + 28800 + 600
-    assert spec.workdir == "/app"
-    assert spec.metadata == {"team": "gym", "run": "smoke", "agent_session_id": "session"}
-    assert state.session.owns_sandbox
-    sandbox.task_context.assert_not_awaited()
-
-
-async def test_an_owned_seed_serves_the_episodes_mcp_grants(agent, sandbox) -> None:
-    agent.config.sandbox_provider = "sandbox"
+async def test_an_environment_workspace_serves_the_episodes_mcp_grants(agent, sandbox) -> None:
 
     state = await asyncio.wait_for(
-        agent._seed_agent_session_state(seed(sandbox_access=None, tool_accesses=[mcp_grant(required=True)])), timeout=5
+        agent._seed_agent_session_state(seed(tool_accesses=[mcp_grant(required=True)])), timeout=5
     )
 
-    assert state.session.owns_sandbox
+    assert not state.session.owns_sandbox
     assert [(server["name"], server["headers"]) for server in state.mcp_servers] == [
         ("task_tools", {"Authorization": "Bearer t"})
     ]
     assert state.required_mcp_servers == ["task_tools"]
-    sandbox.task_context.assert_not_awaited()
+    sandbox.task_context.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -1019,18 +1001,13 @@ def test_rollout_stops_reach_the_supervised_session(agent) -> None:
 
 
 @pytest.mark.parametrize("provider_config", [{"unknown_provider": {}}, {"local": 17}])
-@pytest.mark.parametrize("borrowed", [True, False])
-def test_invalid_provider_configuration_is_a_final_seed_refusal(
-    agent, sandbox, monkeypatch, provider_config, borrowed
-):
+def test_invalid_provider_configuration_is_a_final_seed_refusal(agent, sandbox, monkeypatch, provider_config):
     from nemo_gym.sandbox import create_provider
 
     agent.config.sandbox_provider = "sandbox"
     monkeypatch.setattr(app_module, "resolve_provider_config", lambda *args: provider_config)
     monkeypatch.setattr(app_module, "create_provider", create_provider)
-    reason = check_agent_seed_rejected(
-        agent.setup_webserver(), seed(sandbox_access=SANDBOX_ACCESS if borrowed else None)
-    )
+    reason = check_agent_seed_rejected(agent.setup_webserver(), seed())
     assert "provider" in reason.lower()
     sandbox.connect.assert_not_awaited()
     sandbox.box.start.assert_not_awaited()
@@ -1188,43 +1165,9 @@ async def test_an_optional_mcp_server_that_did_not_connect_is_a_gap(agent) -> No
     assert json.loads(gap.detail) == [{"server": "extra", "error": "ConnectError"}]
 
 
-async def test_network_access_restricts_a_sandbox_the_agent_starts(agent, sandbox, monkeypatch) -> None:
-    agent.config.sandbox_provider = "sandbox"
-    agent.config.network_access = "model_and_tools"
-    restricted = []
-
-    def restrict(spec, **policy):
-        restricted.append(policy)
-        return dataclasses.replace(spec, provider_options={"network_policy": "restricted"})
-
-    monkeypatch.setattr(app_module, "restrict_sandbox_network", restrict)
-
-    await agent._seed_agent_session_state(seed(sandbox_access=None, tool_accesses=[mcp_grant(required=True)]))
-
-    [policy] = restricted
-    assert policy["network_access"] == "model_and_tools"
-    assert policy["model_base_url"].startswith("http://10.0.0.5:8000/")
-    assert (policy["tool_urls"], policy["required_tool_urls"]) == (["http://10.0.0.5:9000/mcp"],) * 2
-    (spec,), _ = sandbox.box.start.await_args
-    assert spec.provider_options == {"network_policy": "restricted"}
-
-
 async def test_network_access_cannot_restrict_a_borrowed_sandbox(agent, sandbox) -> None:
     agent.config.network_access = "model_only"
 
-    with pytest.raises(AgentSeedRejectedError, match="only to a sandbox it starts"):
+    with pytest.raises(AgentSeedRejectedError, match="Environment Server controls workspace egress"):
         await agent._seed_agent_session_state(seed())
     sandbox.connect.assert_not_awaited()
-
-
-async def test_a_network_policy_the_provider_cannot_enforce_closes_the_provider(agent, sandbox, monkeypatch) -> None:
-    agent.config.sandbox_provider = "sandbox"
-    agent.config.network_access = "model_only"
-    monkeypatch.setattr(
-        app_module, "restrict_sandbox_network", MagicMock(side_effect=AgentSeedRejectedError("no network policies"))
-    )
-
-    with pytest.raises(AgentSeedRejectedError, match="no network policies"):
-        await agent._seed_agent_session_state(seed(sandbox_access=None))
-    sandbox.provider.aclose.assert_awaited_once()
-    sandbox.box.start.assert_not_awaited()

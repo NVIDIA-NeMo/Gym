@@ -65,7 +65,14 @@ HARNESSES = {
 }
 
 
-ENVIRONMENT_OWNED_HARNESSES = {"opencode_agent", "pi_agent", "codex_agent", "claude_code_agent"}
+ENVIRONMENT_OWNED_HARNESSES = {
+    "opencode_agent",
+    "pi_agent",
+    "codex_agent",
+    "claude_code_agent",
+    "mini_swe_agent",
+    "terminus_2_agent",
+}
 
 
 def profile_settings(agent: str) -> dict[str, Any]:
