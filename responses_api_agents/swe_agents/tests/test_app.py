@@ -3763,6 +3763,19 @@ class TestEvaluatorLaunchFailure:
             if outcome == "failed_tests"
             else RuntimeError("Command failed before producing an evaluation report")
         )
+        # A separately running grader can consume the patch as soon as it sees this directory entry.
+        replace = Path.replace
+        published = []
+
+        def observe_publication(source, target):
+            if target == params.output_for_eval_path:
+                prediction = json.loads(source.read_bytes())
+                assert prediction["model_patch"] == params.model_patch_path.read_text() == "diff --git a/a.py b/a.py\n"
+                published.append(target)
+            return replace(source, target)
+
+        monkeypatch.setattr(Path, "replace", observe_publication)
+
         agent = RunOpenHandsAgent(config=params)
         active_command = MagicMock(watchdog_stats={})
         with (
@@ -3777,6 +3790,7 @@ class TestEvaluatorLaunchFailure:
         ):
             completed_report = await agent.process_single_datapoint()
 
+        assert published == [params.output_for_eval_path]
         metrics = SWEBenchMetrics.model_validate_json(params.metrics_fpath.read_text())
         expected_mask = outcome == "launch_failure"
         assert metrics.eval_launch_failed is expected_mask

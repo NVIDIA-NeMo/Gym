@@ -2687,20 +2687,6 @@ class RunOpenHandsAgent(BaseModel):
         patch = patch + "\n" if patch and not patch.endswith("\n") else patch
         metrics.model_patch = patch
 
-        # Create file in the SWE-bench evaluation format
-        self.config.output_for_eval_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.config.output_for_eval_path.open("w") as f:
-            f.write(
-                orjson.dumps(
-                    {
-                        "model_name_or_path": out_dict["metadata"]["llm_config"]["model"],
-                        "instance_id": out_dict["instance_id"],
-                        "model_patch": patch,
-                        "oh_time_metrics": out_dict["metrics"],
-                    }
-                ).decode()
-            )
-
         # Dump out dot and png files from profiling on OpenHands level
         if self.config.debug:
             try:
@@ -2727,8 +2713,23 @@ class RunOpenHandsAgent(BaseModel):
             update_and_read_metrics(self.config.metrics_fpath, metrics.model_dump())
             return
 
-        with open(self.config.model_patch_path, "w") as f:
-            f.write(patch)
+        # The grader bind-mounts this inode and waits for the prediction file to appear.
+        # Publish the prediction only after both files are complete.
+        self.config.model_patch_path.write_text(patch)
+        prediction = self.config.output_for_eval_path
+        prediction.parent.mkdir(parents=True, exist_ok=True)
+        pending = prediction.with_suffix(".pending")
+        pending.write_bytes(
+            orjson.dumps(
+                {
+                    "model_name_or_path": out_dict["metadata"]["llm_config"]["model"],
+                    "instance_id": out_dict["instance_id"],
+                    "model_patch": patch,
+                    "oh_time_metrics": out_dict["metrics"],
+                }
+            )
+        )
+        pending.replace(prediction)
 
         metrics.final_eval_time = -time.time()
         metrics.evaluation_start_timestamp = datetime.now(timezone.utc).isoformat()
