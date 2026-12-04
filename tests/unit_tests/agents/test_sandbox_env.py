@@ -69,6 +69,14 @@ def test_a_name_with_a_reserved_prefix_is_refused(reserved_prefixes: Sequence[st
     )
 
 
+def test_a_reserved_name_is_refused() -> None:
+    env = {"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid", "OPENAI_BASE_URL_OF_THE_TASK": "task-url"}
+    # Only the name itself is reserved, not a longer name that begins with it.
+    assert refusal(env, reserved_names=("OPENAI_API_KEY", "OPENAI_BASE_URL")).endswith(
+        ": reserved names (OPENAI_API_KEY, OPENAI_BASE_URL): ['OPENAI_BASE_URL']"
+    )
+
+
 @pytest.mark.parametrize("name", ["BAD-NAME", "-i", "A=B", "1ST", "TWO WORDS", "TASK_TOKEN\n", ""])
 def test_a_name_that_is_not_a_shell_variable_name_is_refused(name: str) -> None:
     env = {"HOME": "/task-home", name: "task-value"}

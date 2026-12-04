@@ -14,7 +14,11 @@ _GYM_PREFIX = "NEMO_GYM_"
 
 
 def check_sandbox_access_env(
-    access: SandboxAccess | None, *, harness: str, reserved_prefixes: Sequence[str] = ()
+    access: SandboxAccess | None,
+    *,
+    harness: str,
+    reserved_prefixes: Sequence[str] = (),
+    reserved_names: Sequence[str] = (),
 ) -> None:
     """Refuse a seed whose ``SandboxAccess.env`` holds an entry that ``harness`` cannot take.
 
@@ -25,8 +29,8 @@ def check_sandbox_access_env(
 
     Three kinds of entries are refused:
 
-    - A name that begins with one of ``reserved_prefixes``, the prefixes of the harness's own settings, or with
-      ``NEMO_GYM_``.
+    - A name of the harness's own settings: one that begins with one of ``reserved_prefixes``, or one of
+      ``reserved_names``. A name that begins with ``NEMO_GYM_`` is refused for every harness.
     - A name that is not a shell variable name. A command that sets the entries, such as ``env(1)``, could take it
       for an option or for an assignment to another variable.
     - A value that holds a NUL character, which no environment variable can hold.
@@ -35,11 +39,12 @@ def check_sandbox_access_env(
     retried. It lists names only, because a value can be a credential.
     """
     env = access.env if access else {}
-    reserved = (*reserved_prefixes, _GYM_PREFIX)
+    prefixes = (*reserved_prefixes, _GYM_PREFIX)
     problems = {
-        f"names with a reserved prefix ({', '.join(f'{prefix}*' for prefix in reserved)})": [
-            name for name in env if name.startswith(reserved)
+        f"names with a reserved prefix ({', '.join(f'{prefix}*' for prefix in prefixes)})": [
+            name for name in env if name.startswith(prefixes)
         ],
+        f"reserved names ({', '.join(reserved_names)})": [name for name in env if name in reserved_names],
         "names that are not shell variable names": [name for name in env if not _SHELL_NAME.fullmatch(name)],
         "names whose value holds a NUL character": [name for name, value in env.items() if "\0" in value],
     }

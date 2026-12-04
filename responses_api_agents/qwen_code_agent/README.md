@@ -92,8 +92,12 @@ responses_api_agents/qwen_code_agent/build_runtime.sh /path/to/qwen-runtime-x64.
 Qwen Code runs in `SandboxAccess.workdir` through the shared `harness_runner.sh` under the process supervisor. Its
 settings, agent definitions and session transcripts live in a private session directory, so tool shells keep the
 task's `HOME`. The settings load at Qwen Code's system scope (`QWEN_CODE_SYSTEM_SETTINGS_PATH`), which outranks a task
-repository's `.qwen/settings.json`. The models.dev catalog refresh is off. `SandboxAccess.env` is forwarded, except `QWEN_*`, `OPENAI_*` and the adapter's
-`NEMO_GYM_MODEL_API_KEY`. Close removes only the session directory.
+repository's `.qwen/settings.json`. The models.dev catalog refresh is off. `SandboxAccess.env` is forwarded. A seed
+is rejected with HTTP 422, before the agent connects to the sandbox, when an entry's name begins with `QWEN_`,
+`OPENAI_` or `NEMO_GYM_`, as the adapter's own `NEMO_GYM_MODEL_API_KEY` does, or is not a shell variable name, or
+when its value holds a NUL character: see
+[Check the environment variables of a borrowed sandbox](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#check-the-environment-variables-of-a-borrowed-sandbox).
+Close removes only the session directory.
 
 `network_access: model_only` limits an agent-owned sandbox's egress to the model servers' host (every port). npm cannot
 reach its registry then, so the configuration requires `runtime_archive`. The
