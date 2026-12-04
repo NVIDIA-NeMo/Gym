@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -20,16 +21,17 @@ from nemo_gym.config import (
 )
 from nemo_gym.core import ModelCallSampling
 from nemo_gym.data import TrainDataProcessor
+from nemo_gym.data.dataset_preparation import TrainDataProcessorConfig
 from responses_api_agents.pi_agent.app import PiAgent, PiAgentConfig
 
 
 AGENT = "pdf_analyst_qa_pi_agent"
 ENVIRONMENT = "pdf_analyst_qa_environment_server"
+EXAMPLE_ROWS = "resources_servers/pdf_analyst_qa/data/example/gym_input.jsonl"
 RESOURCES = "pdf_analyst_qa_resources_server"
 
 
-@pytest.fixture
-def config(monkeypatch) -> DictConfig:
+def _parse(monkeypatch, overrides: dict | None = None) -> DictConfig:
     monkeypatch.setenv("PDF_ANALYST_QA_DOCUMENT_IMAGE", "example@sha256:" + "a" * 64)
     monkeypatch.setenv("OPENSANDBOX_DOMAIN", "sandbox.example")
     monkeypatch.setenv("OPENSANDBOX_API_KEY", "fixture-key")
@@ -46,9 +48,15 @@ def config(monkeypatch) -> DictConfig:
                     "policy_api_key": "unused",
                     "policy_model_name": "test-model",
                 }
+                | (overrides or {})
             ),
         )
     )
+
+
+@pytest.fixture
+def config(monkeypatch) -> DictConfig:
+    return _parse(monkeypatch)
 
 
 def _settings(config: DictConfig, name: str) -> dict:
@@ -114,3 +122,24 @@ def test_training_row_reaches_pi_with_sampling_beside_the_task(config, tmp_path)
         with pytest.raises(HTTPException) as refused:
             agent._validate_request(body.model_copy(update={field: value}))
         assert refused.value.status_code == 422
+
+
+def test_preparation_checks_rows_against_the_resources_server_schema(monkeypatch, tmp_path):
+    # The Pi agent names the resources server, as the OpenCode agent does, so preparation checks its rows against
+    # that server's task schema instead of taking them unchecked.
+    [row] = [json.loads(line) for line in Path(EXAMPLE_ROWS).read_text().splitlines()]
+    del row["documents"]
+    rows = tmp_path / "rows.jsonl"
+    rows.write_text(json.dumps(row) + "\n")
+    dataset = {"name": "example", "type": "example", "jsonl_fpath": str(rows)}
+    config = _parse(monkeypatch, {AGENT: {"responses_api_agents": {"pi_agent": {"datasets": [dataset]}}}})
+    processor = TrainDataProcessor()
+    settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="example_validation")
+    in_scope = processor.load_and_validate_server_instance_configs(settings, config)
+    with pytest.raises(ValueError, match="against the `pdf_analyst_qa` schema"):
+        processor._collate_samples_single_type(
+            "example",
+            in_scope,
+            task_data_validation=settings.effective_task_data_validation,
+            output_dir=tmp_path / "prepared",
+        )
