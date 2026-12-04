@@ -832,7 +832,11 @@ and changes nothing else. `codex_agent`, `claude_code_agent`, `droid_agent` and
 
 `report_outcome` and `report_context_limit` write JSON to
 `response.metadata.ng_agent_outcome`; `status_code` is the
-upstream model request's status, not the agent endpoint's HTTP status. The
+upstream model request's status, not the agent endpoint's HTTP status. To read the
+outcome back from a response, call `reported_agent_outcome(response)` from
+`nemo_gym.agents`. It returns the `AgentOutcome`, or `None` when the response states no
+outcome or a malformed one. In an `incomplete` response the outcome names the limit that
+ended the turn, and in a `failed` response it names the cause of the failure. The
 `single_agent_turn` and `harbor` Environment Servers apply this default policy to classified
 failed responses after closing the agent:
 
