@@ -487,7 +487,9 @@ in the sandbox, setup needs Bash and `sha256sum` only.
   is put on uploads in progress.
 - **Settings and failures.** The seed is refused (HTTP 422) together with
   `sandbox_executable_path`, for a sandbox that is not Linux on x86_64 or aarch64, and for
-  a release without a pinned digest for the sandbox's build. A failed host download or
+  a release without a pinned digest for the sandbox's build. That includes a release
+  selected at startup, such as `latest`, that `runtime.py` does not pin: the checksums
+  published with a release serve the sandbox's own download only. A failed host download or
   upload is a setup error to retry. A ripgrep pinned with `sandbox_ripgrep_path` is kept.
   ripgrep 15.1.0 has no aarch64 build for musl: such a sandbox uses its own `rg`, as
   without this setting. OpenCode 1 still installs its plugin dependencies from the npm

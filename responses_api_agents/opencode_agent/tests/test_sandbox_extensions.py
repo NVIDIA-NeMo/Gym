@@ -701,6 +701,22 @@ def test_runtime_upload_refuses_a_platform_without_an_opencode_build(setup, capl
     sandbox.launch.assert_not_awaited()
 
 
+def test_runtime_upload_refuses_a_release_selected_at_startup_that_runtime_py_does_not_pin(setup, caplog, monkeypatch):
+    """The checksums published with a release serve the sandbox's own download; the host's needs a pinned digest."""
+    agent, sandbox = setup
+    agent.config.sandbox_runtime_upload = True
+    agent.config.opencode_version = "2.99.0"
+    monkeypatch.setattr(opencode_app, "published_release_digests", lambda version: {"x64-baseline": PIN})
+
+    async def answered(command, **kwargs):
+        return result(stdout="Linux\nx86_64\nglibc 2.35\n")
+
+    intercept(sandbox, PLATFORM_PROBE, answered)
+    assert "OpenCode 2.99.0 has no pinned SHA-256 for opencode-linux-x64-baseline.tar.gz" in refused(agent, caplog)
+    assert not any("uploaded-" in path for path in sandbox.files)
+    sandbox.disconnect.assert_awaited_once()
+
+
 def test_an_uploaded_ripgrep_that_fails_its_check_is_retried_not_refused(setup, host):
     """The same failed check refuses an owner's pinned rg (INPUT_REFUSALS): here the transfer is at fault."""
     agent, sandbox = setup
