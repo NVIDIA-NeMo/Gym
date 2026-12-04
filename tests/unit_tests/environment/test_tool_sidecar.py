@@ -31,7 +31,7 @@ from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId, TaskId
-from nemo_gym.environment import tool_sidecar
+from nemo_gym.environment import tool_sidecar, tool_sidecar_host
 from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell
 from nemo_gym.environment.tool_sidecar_host import build_app
 from nemo_gym.sandbox.access import SandboxAccess
@@ -239,6 +239,32 @@ async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_
         assert host.post("/prepare_sandbox", json=prepare).status_code == 422
         assert server.export_tool_state(SESSION) == {"ledger": ["opening:hi", "pay:5", "pay:7"]}
         assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
+
+
+async def test_finish_can_retry_and_collect_the_live_tool_hosts_last_payment(local_sidecar: SandboxAccess) -> None:
+    port = _free_port()
+    server = _server(_config(port))
+    with TestClient(server.setup_webserver()) as host:
+        assert host.post("/seed_session", json=_seed()).status_code == 200
+        assert host.post("/prepare_sandbox", json=_prepare().model_dump(mode="json")).status_code == 200
+        root = Path(tool_sidecar._ROOT)
+        spec = str(root / "spec.json")
+        with (
+            patch.object(tool_sidecar_host.os, "pidfd_open", side_effect=ProcessLookupError),
+            pytest.raises(ProcessLookupError),
+        ):
+            tool_sidecar_host.finish(spec, SESSION)
+        assert not (root / "state.json").exists()
+        async with aiohttp.ClientSession(cookies=dict(host.cookies)) as agent:
+            async with agent.post(f"http://127.0.0.1:{port}/pay", json={"value": 12}) as reply:
+                assert (reply.status, await reply.text()) == (200, "pay #1")
+
+        assert tool_sidecar_host.finish(spec, SESSION) == 0
+        assert json.loads((root / "state.json").read_text()) == {
+            "resources_session_id": SESSION,
+            "state": {"ledger": ["opening:hi", "pay:12"]},
+        }
+        assert not (root / "state.partial").exists()
 
 
 async def test_a_tool_host_that_exits_fails_the_prepare_with_its_log(

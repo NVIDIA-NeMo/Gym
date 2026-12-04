@@ -4,11 +4,17 @@
 
 import http.server
 import json
+import os
+import select
+import signal
 import socket
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import uvicorn
@@ -81,6 +87,107 @@ def test_finish_after_host_exit_reuses_the_snapshot_only_for_its_session(tmp_pat
         tool_sidecar_host.main([*args, "two"])
     assert tool_sidecar_host.main([*args, "one"]) == 0
     assert json.loads(snapshot.read_text()) == {"resources_session_id": "one", "state": {"total": 12}}
+
+
+@pytest.fixture
+def recorded_host(tmp_path: Path) -> Iterator[tuple[Path, subprocess.Popen[bytes]]]:
+    if not hasattr(os, "pidfd_open"):
+        pytest.skip("the tool host runs on Linux with pidfds")
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"resources_session_id": "one"}))
+    # A disposable host that exits on SIGTERM without publishing a snapshot.
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(spec)]) as process:
+        (tmp_path / "tool.pid").write_text(str(process.pid))
+        try:
+            yield spec, process
+        finally:
+            process.kill()
+
+
+def test_finish_timeout_never_acknowledges_unpublished_state(
+    recorded_host: tuple[Path, subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, process = recorded_host
+    # Stop the host so the real pidfd cannot become readable before this bounded poll.
+    os.kill(process.pid, signal.SIGSTOP)
+    os.waitpid(process.pid, os.WUNTRACED)
+    real_poll = select.poll()
+    immediate_poll = Mock(wraps=real_poll)
+    immediate_poll.poll.side_effect = lambda _timeout: real_poll.poll(0)
+    with monkeypatch.context() as m:
+        m.setattr(select, "poll", lambda: immediate_poll)
+        with pytest.raises(TimeoutError, match="waiting for the tool host"):
+            tool_sidecar_host.finish(str(spec), "one")
+    assert process.poll() is None
+    assert not (spec.parent / "state.json").exists()
+
+    os.kill(process.pid, signal.SIGCONT)
+    assert process.wait(timeout=10) == -signal.SIGTERM
+    with pytest.raises(ProcessLookupError):
+        tool_sidecar_host.finish(str(spec), "one")
+
+
+def test_finish_refuses_an_exited_host_that_published_no_snapshot(
+    recorded_host: tuple[Path, subprocess.Popen[bytes]],
+) -> None:
+    spec, process = recorded_host
+    with pytest.raises(RuntimeError, match="without publishing its final state"):
+        tool_sidecar_host.finish(str(spec), "one")
+    assert process.wait(timeout=10) == -signal.SIGTERM
+    assert not (spec.parent / "state.json").exists()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_finish_never_signals_a_different_process_at_the_recorded_pid(
+    recorded_host: tuple[Path, subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch, published: bool
+) -> None:
+    spec, process = recorded_host
+    other = spec.with_name("other.json")
+    other.write_bytes(spec.read_bytes())
+    snapshot = spec.parent / "state.json"
+    pidfd_open = os.pidfd_open
+
+    def pin(pid: int) -> int:
+        if published:
+            snapshot.write_text('{"resources_session_id":"one","state":{"total":12}}')
+        return pidfd_open(pid)
+
+    monkeypatch.setattr(os, "pidfd_open", pin)
+    if published:
+        assert tool_sidecar_host.finish(str(other), "one") == 0
+    else:
+        with pytest.raises(RuntimeError, match="process is no longer running"):
+            tool_sidecar_host.finish(str(other), "one")
+    assert process.poll() is None
+    assert not (spec.parent / "finish").exists()
+
+
+@pytest.mark.parametrize(
+    ("operation", "published"),
+    [("os.pidfd_open", True), ("signal.pidfd_send_signal", True), ("signal.pidfd_send_signal", False)],
+)
+def test_finish_that_races_with_host_exit_only_acknowledges_a_published_snapshot(
+    recorded_host: tuple[Path, subprocess.Popen[bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    published: bool,
+) -> None:
+    spec, _ = recorded_host
+    snapshot = spec.parent / "state.json"
+
+    def host_exited(*args: object) -> None:
+        if published:
+            snapshot.write_text('{"resources_session_id":"one","state":{"total":12}}')
+        raise ProcessLookupError
+
+    monkeypatch.setattr(operation, host_exited)
+    if published:
+        assert tool_sidecar_host.finish(str(spec), "one") == 0
+        assert json.loads(snapshot.read_text())["state"] == {"total": 12}
+    else:
+        with pytest.raises(ProcessLookupError):
+            tool_sidecar_host.finish(str(spec), "one")
+        assert not snapshot.exists()
 
 
 def test_serve_runs_the_spec_files_server_on_every_address(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
