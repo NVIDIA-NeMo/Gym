@@ -898,9 +898,13 @@ async def test_sandbox_plain_system_prompt_loads_its_extension_only_when_on(setu
     agent.config.plain_system_prompt = plain
     request, session_id, task = await activate(agent, sandbox)
     assert (await task).status == "completed"
-    extension = f"{sandbox.directory}/plain-prompt.mjs"
-    assert (extension in staged(sandbox)["command"]) is plain
-    assert (extension in sandbox.files) is plain
+    command = staged(sandbox)["command"]
+    extensions = [command[i + 1].rsplit("/", 1)[1] for i, arg in enumerate(command) if arg == "--extension"]
+    # It loads before the runtime guards, which add to the system prompt: Pi 0.80's date line is the one at the end
+    # of the prompt Pi built.
+    edits = ["plain-prompt.mjs", "runtime-guards.mjs"] if plain else ["runtime-guards.mjs"]
+    assert [name for name in extensions if name in ("plain-prompt.mjs", "runtime-guards.mjs")] == edits
+    assert (f"{sandbox.directory}/plain-prompt.mjs" in sandbox.files) is plain
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
 
 
