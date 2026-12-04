@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from http.client import HTTPConnection
@@ -323,15 +324,28 @@ async def start_model_sidecar(
     serving = False
     process_exited = False
 
+    def prompt_exit_checks() -> AbstractContextManager[None]:
+        # A provider that polls command status backs off over a rollout-long command. Without this scope it can see
+        # the supervisor's exit long after it happened, past the shutdown budget.
+        # A stopped sandbox has no commands to wake, and a sandbox double without the scope gets a no-op one.
+        scope = getattr(sandbox, "checkpoint_exec_polling", None)
+        return scope() if scope is not None and getattr(sandbox, "started", False) else nullcontext()
+
     async def quiesce() -> None:
+        started = monotonic()
         try:
             async with asyncio.timeout(config.shutdown_timeout_s):
-                result = await sidecar.exec(
-                    config.python, "-c", _STOP, config.remote_dir, timeout_s=config.shutdown_timeout_s
-                )
-                _check_exec(result, "stop request")
-                if run is not None:
-                    _check_exec(await asyncio.shield(run), "shutdown")
+                with prompt_exit_checks():
+                    result = await sidecar.exec(
+                        config.python, "-c", _STOP, config.remote_dir, timeout_s=config.shutdown_timeout_s
+                    )
+                    _check_exec(result, "stop request")
+                    _LOG.debug(
+                        "Model sidecar of %s got the stop request after %.1f s", rollout_id, monotonic() - started
+                    )
+                    if run is not None:
+                        _check_exec(await asyncio.shield(run), "shutdown")
+                        _LOG.debug("Model sidecar of %s exited after %.1f s", rollout_id, monotonic() - started)
         finally:
             if run is not None:
                 if run.done() and not run.cancelled():
@@ -391,7 +405,16 @@ async def start_model_sidecar(
             elif incomplete or found["incomplete"]:
                 await asyncio.to_thread(host_store.mark_incomplete, rollout_id)
 
+    async def exited_after_stop() -> bool:
+        """Whether the supervisor exited after a stop whose wait gave up, so its records are whole and can be exported."""
+        with prompt_exit_checks():
+            result = await sidecar.exec(
+                config.python, "-c", _WAIT_FOR_EXIT, config.remote_dir, timeout_s=config.shutdown_timeout_s
+            )
+        return result.error_type is None
+
     async def stop() -> None:
+        nonlocal process_exited
         quiesce_error: BaseException | None = None
         try:
             await quiesce()
@@ -399,6 +422,8 @@ async def start_model_sidecar(
             quiesce_error = error
         try:
             if serving and host_store is not None:
+                if not process_exited and isinstance(quiesce_error, Exception):
+                    process_exited = await exited_after_stop()
                 if process_exited:
                     # Export once the supervisor has stopped accepting calls, including a failed process exit.
                     await export_capture(incomplete=quiesce_error is not None)

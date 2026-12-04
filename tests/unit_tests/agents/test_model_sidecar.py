@@ -111,8 +111,9 @@ def test_reject_unresolved_config():
 class LocalSidecarSandbox:
     """Run provider execs as local subprocesses with a separate capture directory."""
 
-    def __init__(self, *, config, hold_readiness=False, lose_observation=False):
+    def __init__(self, *, config, hold_readiness=False, lose_observation=False, late_observation_s=0):
         self.config = config
+        self.late_observation_s = late_observation_s
         self.hold_readiness = hold_readiness
         self.lose_observation = lose_observation
         self.drop_stream = asyncio.Event()
@@ -187,6 +188,9 @@ class LocalSidecarSandbox:
             async with asyncio.timeout(timeout_s):
                 stdout, stderr = await asyncio.gather(read_stdout(), process.stderr.read())
                 await process.wait()
+                if on_stdout:
+                    # A provider that polls command status can see the end of a long-running command late.
+                    await asyncio.sleep(self.late_observation_s)
             result = SandboxExecResult(stdout, stderr.decode(), process.returncode)
             self.results.append(result)
             return result
@@ -509,6 +513,7 @@ def test_the_sidecar_records_policy_calls_only_as_the_host_would(tmp_path, serve
         "marker-failure",
         "lost-observation",
         "host-disk-full",
+        "late-observation",
     ],
 )
 async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
@@ -550,7 +555,10 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
         "model_call_capture_min_free_gib": 0.001,
     }
     lost = shutdown == "lost-observation"
-    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost)
+    late = shutdown == "late-observation"
+    if late:
+        config = config.model_copy(update={"shutdown_timeout_s": 3})
+    sandbox = LocalSidecarSandbox(config=config, lose_observation=lost, late_observation_s=4 if late else 0)
     runtime = None
     try:
         runtime = await start_model_sidecar(sandbox, resolved, config, rollout_id="ep.2")
@@ -631,6 +639,11 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
                     finally:
                         released.set()
                         await asyncio.gather(close, return_exceptions=True)
+                elif late:
+                    # The supervisor exits in time, but its exec's end is seen after the shutdown budget. Its records
+                    # are whole once it has exited, so they still reach the run, marked incomplete.
+                    with pytest.raises(TimeoutError):
+                        await runtime.shutdown()
                 elif shutdown == "failed-fsync":
 
                     def failed_fsync(fd):
@@ -655,7 +668,7 @@ async def test_framework_sampling_and_model_call_capture_survive_the_sidecar(
 
     store = CaptureStore(capture_dir, create=False)
     assert len(store.read("ep.2")) == (0 if shutdown == "host-disk-full" else activations)
-    incomplete = {"forced", "cancel-export", "failed-fsync", "host-disk-full"}
+    incomplete = {"forced", "cancel-export", "failed-fsync", "host-disk-full", "late-observation"}
     assert store.is_incomplete("ep.2") == (shutdown in incomplete)
     assert sandbox.launch.returncode == int(shutdown in {"forced", "marker-failure"}), sandbox.results
 
