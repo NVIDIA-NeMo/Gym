@@ -13,29 +13,29 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import Request
 
-import resources_servers.deepswe_external1.app as module
+import environment_servers.swe_repository.deepswe_external1 as module
 import resources_servers.swebench.sandbox_session_checkpoints as checkpoints
+from environment_servers.swe_repository.deepswe import VerifierResult
+from environment_servers.swe_repository.deepswe_external1 import (
+    DeepsweExternal1SeedSessionRequest,
+    DeepsweExternal1VerifyRequest,
+    DeepsweExternal1WorkspaceConfig,
+    DeepsweExternal1Workspaces,
+    SeededAgentSandbox,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.metrics import select_measured
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.testing import fake_sandbox
 from nemo_gym.server_runtime import ResourcesSeedRejectedError
-from resources_servers.deepswe.app import VerifierResult
 from resources_servers.deepswe.validate_golden import _empty_response
-from resources_servers.deepswe_external1.app import (
-    DeepsweExternal1ResourcesServer,
-    DeepsweExternal1ResourcesServerConfig,
-    DeepsweExternal1SeedSessionRequest,
-    DeepsweExternal1VerifyRequest,
-    SeededAgentSandbox,
-)
 from resources_servers.deepswe_external1.inline_task import InlineTask
 from resources_servers.deepswe_external1.prepare_examples import task_row
 
 
-def make_server(task: InlineTask, *, mode: str = "golden") -> DeepsweExternal1ResourcesServer:
-    config = DeepsweExternal1ResourcesServerConfig(
+def make_server(task: InlineTask, *, mode: str = "golden") -> DeepsweExternal1Workspaces:
+    config = DeepsweExternal1WorkspaceConfig(
         host="127.0.0.1",
         port=8000,
         entrypoint="app.py",
@@ -46,7 +46,7 @@ def make_server(task: InlineTask, *, mode: str = "golden") -> DeepsweExternal1Re
         sandbox_config={},
         logs_dir=Path.cwd() / "logs",
     )
-    return DeepsweExternal1ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return DeepsweExternal1Workspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def body(task: InlineTask) -> DeepsweExternal1VerifyRequest:
@@ -72,7 +72,7 @@ def sandbox(sandbox_id: str, events: list[str]) -> AsyncSandbox:
 
 
 def seed_agent_run(
-    server: DeepsweExternal1ResourcesServer,
+    server: DeepsweExternal1Workspaces,
     task: InlineTask,
     box: AsyncMock,
     *,
@@ -251,7 +251,7 @@ async def test_seed_rejects_preexisting_invalid_head(
     box.start_with_setup = AsyncMock(side_effect=start)
     # A session's agent sandbox is made on the provider every task sandbox shares.
     monkeypatch.setattr(checkpoints, "AsyncSandbox", MagicMock(return_value=box))
-    monkeypatch.setattr(DeepsweExternal1ResourcesServer, "shared_provider", lambda self: MagicMock())
+    monkeypatch.setattr(DeepsweExternal1Workspaces, "shared_provider", lambda self: MagicMock())
     monkeypatch.setattr(module, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(module, "resolve_provider_config", lambda name, config: {})
     monkeypatch.setattr(module, "resolve_provider_metadata", lambda name, config: {})
@@ -512,7 +512,7 @@ def test_network_and_validation_modes(task: InlineTask) -> None:
     assert server._provider_options(phase="verifier")["network_policy"] == {"defaultAction": "deny", "egress": []}
     settings = server.config.model_dump() | {"is_verifying_null_patch": True}
     with pytest.raises(ValueError, match="mutually exclusive"):
-        DeepsweExternal1ResourcesServerConfig(**settings)
+        DeepsweExternal1WorkspaceConfig(**settings)
 
 
 @pytest.mark.asyncio

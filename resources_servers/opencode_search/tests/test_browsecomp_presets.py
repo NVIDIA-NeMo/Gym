@@ -15,13 +15,14 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel
 
+from environment_servers.opencode_search.app import (
+    _EXPORT_COPY_TIMEOUT_S,
+    SearchWorkspaceConfig,
+    SearchWorkspaces,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig, get_first_server_config_dict
-from resources_servers.opencode_search.app import (
-    _EXPORT_COPY_TIMEOUT_S,
-    SearchResourcesServer,
-    SearchResourcesServerConfig,
-)
+from resources_servers.opencode_search.app import SearchResourcesServerConfig
 from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig, _session_opencode_config_error
 from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
 from tests.unit_tests.benchmarks.test_browsecomp_opencode_configs import EXPORT_COPY_S
@@ -33,6 +34,7 @@ SESSIONS = "benchmarks/browsecomp/configs/browsecomp_opencode.yaml"
 RELAY = "benchmarks/browsecomp/configs/browsecomp_opencode_legacy_agent.yaml"
 AGENT = "browsecomp_opencode_agent"
 RESOURCES = "search_browsecomp_resources_server"
+OWNER = f"{RESOURCES}_workspace_environment"
 RELAY_AGENT = "opencode_sandboxed_search_agent"
 # Catalog entries of a server block: listings read them, and pairing checks read allowed_agents.
 CATALOG_KEYS = {"allowed_agents", "description", "value", "verified"}
@@ -99,7 +101,8 @@ def settings(config: DictConfig, name: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("name", "config_class"), [(AGENT, OpenCodeAgentConfig), (RESOURCES, SearchResourcesServerConfig)]
+    ("name", "config_class"),
+    [(AGENT, OpenCodeAgentConfig), (RESOURCES, SearchResourcesServerConfig), (OWNER, SearchWorkspaceConfig)],
 )
 def test_every_setting_is_one_gym_reads(name: str, config_class: type[BaseModel]) -> None:
     """Both config classes ignore keys they do not declare, so a misspelled setting would compose and do nothing.
@@ -122,10 +125,12 @@ def test_with_the_search_cache_the_resources_server_starts_only_where_sandboxes_
     rather than lend sandboxes whose every search fails."""
     monkeypatch.setenv("NEMO_GYM_EXA_CACHE_ROOT", str(tmp_path / "search-cache"))
     _, config = sessions(**address)
-    resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
+    resources = SearchWorkspaceConfig.model_validate(settings(config, OWNER) | {"name": OWNER})
 
     with nullcontext() if starts else pytest.raises(ValueError, match="cannot reach the search cache proxy"):
-        SearchResourcesServer(config=resources, server_client=MagicMock(spec=ServerClient))
+        client = MagicMock(spec=ServerClient)
+        client.global_config_dict = config
+        SearchWorkspaces(config=resources, server_client=client)
 
 
 def test_the_agent_runs_opencode_as_the_relay_agent_does() -> None:
@@ -169,7 +174,7 @@ def test_the_resources_server_copies_the_exports_from_where_the_agent_writes_the
     if export_dir is not None:
         monkeypatch.setenv("BROWSECOMP_OPENCODE_EXPORT_DIR", export_dir)
     _, config = sessions()
-    resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
+    resources = SearchWorkspaceConfig.model_validate(settings(config, OWNER) | {"name": OWNER})
     agent = OpenCodeAgentConfig.model_validate(settings(config, AGENT) | {"name": AGENT})
 
     assert resources.episode_export_dir == agent.export_dir == export_dir
@@ -181,21 +186,21 @@ def test_the_readme_gives_the_judge_retry_limits_this_server_applies() -> None:
     limits, so they are this server's defaults, which the core suite's check of that section cannot read; a change to
     one that leaves the section stale fails here."""
     _, config = sessions()
-    resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
+    resources = SearchWorkspaceConfig.model_validate(settings(config, OWNER) | {"name": OWNER})
     section = README.read_text().split("\n### Time limits\n", 1)[1].split("\n### ", 1)[0]
     documented = {name: float(value) for name, value in re.findall(r"`([\w.]+): (\d+)`", section)}
 
     retry_limits = ("judge_retry_timeout_seconds", "judge_max_attempts", "judge_retry_delay_seconds")
     applied = {name: getattr(resources, name) for name in retry_limits}
     assert {name: documented.get(name) for name in retry_limits} == applied
-    assert applied == {name: SearchResourcesServerConfig.model_fields[name].default for name in retry_limits}
+    assert applied == {name: SearchWorkspaceConfig.model_fields[name].default for name in retry_limits}
 
 
 def test_the_judge_grades_at_temperature_zero_with_its_output_cap() -> None:
     """The judge settings the session preset composes, which the core suite checks are the relay preset's: no request
     setting but temperature 0.0, since verify puts in the prompt and the output cap."""
     _, config = sessions()
-    resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
+    resources = SearchWorkspaceConfig.model_validate(settings(config, OWNER) | {"name": OWNER})
 
     assert resources.judge_responses_create_params.model_dump(exclude_unset=True) == {"input": [], "temperature": 0.0}
     assert resources.judge_max_output_tokens == 10240

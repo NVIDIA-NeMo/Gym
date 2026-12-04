@@ -42,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nemo_gym.artifacts.rollout_rows import is_no_generation_placeholder
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.config.global_config import GlobalConfigDictParser
 from nemo_gym.config.secret_utils import is_credential_name, mask_url_passwords
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
@@ -1288,7 +1289,25 @@ def _configuration_drift(
     if current.config_digest not in _CONFIG_IDENTITIES or _digest(identity) != saved.config_digest:
         return None
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
-    keys = _differing_keys(_credential_safe(identity), _CONFIG_IDENTITIES[current.config_digest])
+    previous = _credential_safe(identity)
+    expected = _CONFIG_IDENTITIES[current.config_digest]
+    # Snapshot indexes still name the original logical Resources participant. Apply the same
+    # deployment migration as startup to its verified configuration; changed task, grading, and agent settings
+    # must still be compared. Saved identities are already resolved: never evaluate a resolver from their text.
+    if (
+        isinstance(previous.get("servers"), dict)
+        and previous["servers"] != expected.get("servers")
+        and "${" not in json.dumps(previous["servers"])
+    ):
+        try:
+            graph = OmegaConf.create(previous["servers"])
+            GlobalConfigDictParser().place_workspace_servers(graph)
+            migrated = _without_runtime_options(OmegaConf.to_container(graph, resolve=False))
+            previous = _without_null_defaults(previous | {"servers": migrated})
+        except (ConfigError, OmegaConfBaseException, KeyError, TypeError, ValueError):
+            # Earlier or custom deployments may not follow this composition protocol. Normal drift checks still apply.
+            pass
+    keys = _differing_keys(previous, expected)
     return [key for key in keys if _is_semantic(key)], [key for key in keys if not _is_semantic(key)]
 
 

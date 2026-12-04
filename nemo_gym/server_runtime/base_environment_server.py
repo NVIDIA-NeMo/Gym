@@ -984,6 +984,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         verifier_group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
         resources_server: str = "the Resources Server",
+        provider_options: Mapping[str, Any] | None = None,
         prepare: Callable[[SandboxAccess], Awaitable[SandboxAccess | None]] | None = None,
     ) -> tuple[AttemptSandbox | None, SandboxAccess | None]:
         """Plan the attempt's sandbox groups at seed (``plan_attempt_sandbox``) and start the agent's.
@@ -1014,7 +1015,9 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             await self.checkpoint_restart(request)
         if verifier_only:
             return attempt, None
-        access = await self.start_attempt_sandbox(request, attempt, stage="seed", prepare=prepare)
+        access = await self.start_attempt_sandbox(
+            request, attempt, stage="seed", prepare=prepare, provider_options=provider_options
+        )
         return attempt, None if group is not None and group.verifier_only else access
 
     async def verifier_sandbox_access(
@@ -1053,6 +1056,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         *,
         stage: FailureStage,
         for_verifier: bool = False,
+        provider_options: Mapping[str, Any] | None = None,
         prepare: Callable[[SandboxAccess], Awaitable[SandboxAccess | None]] | None = None,
         **evidence: Any,
     ) -> SandboxAccess:
@@ -1076,6 +1080,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         assert settings is not None
         config = (settings.verifier_sandbox if for_verifier else None) or settings.sandbox_config
         assert config is not None  # The plan has a configuration for the group being started.
+        if provider_options:
+            config = config.model_copy(update={"provider_options": config.provider_options | dict(provider_options)})
         group = attempt.group or SandboxGroupSpec()
         image, workdir = attempt.image, attempt.workdir
         if for_verifier and attempt.verifier_group is not None:

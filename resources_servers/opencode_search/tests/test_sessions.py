@@ -21,6 +21,19 @@ import anyio
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.opencode_search.app import (
+    _JUDGE_TEMPLATE_ECHO,
+    _PLUGIN_LOG_MAX_BYTES,
+    _PLUGIN_LOG_ROW_CHARS,
+    PLUGIN_LOG_INCOMPLETE,
+    PLUGIN_LOG_MISSING,
+    PLUGIN_LOG_UNSAFE,
+    SearchSeedSessionRequest,
+    SearchVerifyRequest,
+    SearchWorkspaceConfig,
+    SearchWorkspaces,
+    terminal_reason_from_plugin_log,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import PROVIDER_UNAVAILABLE, EpisodeId, FailureHeader, TaskId
@@ -40,19 +53,6 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from nemo_gym.verification import JudgeError
-from resources_servers.opencode_search.app import (
-    _JUDGE_TEMPLATE_ECHO,
-    _PLUGIN_LOG_MAX_BYTES,
-    _PLUGIN_LOG_ROW_CHARS,
-    PLUGIN_LOG_INCOMPLETE,
-    PLUGIN_LOG_MISSING,
-    PLUGIN_LOG_UNSAFE,
-    SearchResourcesServer,
-    SearchResourcesServerConfig,
-    SearchSeedSessionRequest,
-    SearchVerifyRequest,
-    terminal_reason_from_plugin_log,
-)
 
 
 CORRECT = "extracted_final_answer: Paris\nreasoning: same city\ncorrect: yes"
@@ -88,8 +88,8 @@ def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         }
     }
     monkeypatch.setattr("nemo_gym.server_runtime.sandbox_lending.get_global_config_dict", lambda: named_configs)
-    monkeypatch.setattr("resources_servers.opencode_search.app.get_global_config_dict", lambda: named_configs)
-    # The local provider cannot be reattached from another process, so it has no descriptor to hand out.
+    monkeypatch.setattr("environment_servers.opencode_search.app.get_global_config_dict", lambda: named_configs)
+    # Keep these seed-response assertions independent of the per-run local connection token.
     monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
     return tmp_path / "workspace"
 
@@ -136,8 +136,8 @@ def _sandbox_config(**fields: Any) -> dict[str, Any]:
 
 def _server(
     sandbox_workdir: Optional[Path | str], sandbox_config: Optional[dict[str, Any]] = None, **settings: Any
-) -> SearchResourcesServer:
-    config = SearchResourcesServerConfig(
+) -> SearchWorkspaces:
+    config = SearchWorkspaceConfig(
         **{
             "name": "opencode_search",
             "host": "0.0.0.0",
@@ -153,7 +153,7 @@ def _server(
         }
         | settings
     )
-    return SearchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return SearchWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def _response(text: str) -> dict[str, Any]:
@@ -205,7 +205,7 @@ def _close(session_id: str = "session") -> dict[str, Any]:
     ).model_dump(mode="json")
 
 
-def _mock_judge(server: SearchResourcesServer, *texts: str) -> AsyncMock:
+def _mock_judge(server: SearchWorkspaces, *texts: str) -> AsyncMock:
     """Answer the judge calls with the given texts in order, repeating the last."""
     replies = [json.dumps(_response(text)).encode() for text in texts]
     answered: list[bytes] = []
@@ -231,7 +231,7 @@ def _staged(stage: Path) -> dict[str, str]:
     return {str(stage / f"nemo-gym-plugin-{Path(source).name}"): source for source in PLUGINS}
 
 
-def _plugin_log_server(workdir: Path, log: Path, **settings: Any) -> tuple[SearchResourcesServer, TestClient]:
+def _plugin_log_server(workdir: Path, log: Path, **settings: Any) -> tuple[SearchWorkspaces, TestClient]:
     """A server that reads the plugin log at log, and a client whose episode session it seeded."""
     server = _server(workdir, plugin_log_path=str(log), **settings)
     client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
@@ -989,7 +989,7 @@ def test_a_plugin_log_over_the_byte_cap_scores_0_and_one_at_the_cap_is_graded(
     """The read reads at most one byte past _PLUGIN_LOG_MAX_BYTES, lowered here to the length of a log that passes, so
     a longer file is told apart without its size being measured, and one at the cap is read whole."""
     cap = len(SENTINEL + TURN_CAP)
-    monkeypatch.setattr("resources_servers.opencode_search.app._PLUGIN_LOG_MAX_BYTES", cap)
+    monkeypatch.setattr("environment_servers.opencode_search.app._PLUGIN_LOG_MAX_BYTES", cap)
     log = tmp_path / "plugins.log"
     server, client = _plugin_log_server(workdir, log)
     log.write_text(SENTINEL + TURN_CAP + extra)
@@ -1425,9 +1425,7 @@ EXPORTS = {
 EXPORT_BYTES = sum(len(data) for data in EXPORTS.values())
 
 
-def _export_copy_server(
-    workdir: Path, tmp_path: Path, **settings: Any
-) -> tuple[SearchResourcesServer, TestClient, Path]:
+def _export_copy_server(workdir: Path, tmp_path: Path, **settings: Any) -> tuple[SearchWorkspaces, TestClient, Path]:
     """A server that copies the exports in tmp_path/exports to tmp_path/copies, a client whose episode session it
     seeded, with EXPORTS in that directory, and where the copy of that episode's exports goes."""
     exports = tmp_path / "exports"
@@ -1564,7 +1562,7 @@ def test_an_export_copy_that_fails_keeps_no_file_and_changes_no_grade(
     else:
         if failure == "download_hangs":
             # Lowered for this case alone, so the others, which list and copy on the local provider, never race it.
-            monkeypatch.setattr("resources_servers.opencode_search.app._EXPORT_COPY_TIMEOUT_S", 0.5)
+            monkeypatch.setattr("environment_servers.opencode_search.app._EXPORT_COPY_TIMEOUT_S", 0.5)
         real_download = AsyncSandbox.download
         downloads: list[str] = []
 
@@ -1684,7 +1682,7 @@ def test_an_agent_run_seed_replies_with_the_handle_of_the_sandbox_it_started(wor
 
     assert seeded.status_code == 200, seeded.text
     ((sandbox, spec),) = started
-    assert seeded.json() == {"sandbox_handle": sandbox.sandbox_id}
+    assert seeded.json() == {"sandbox_handle": sandbox.sandbox_id, "sandbox_descriptor": {"sandbox_id": "local"}}
     assert sandbox.sandbox_id
     # The spec the seed built before episode sessions, field for field.
     assert spec == SandboxSpec(
@@ -1964,7 +1962,7 @@ def test_the_judge_gets_the_grading_prompt_alone_at_temperature_zero(workdir) ->
     params = judge.await_args.kwargs["json"]
     assert params.model_dump(exclude_unset=True).keys() == {"input", "temperature", "max_output_tokens"}
     assert (params.temperature, params.max_output_tokens) == (0.0, 10240)
-    prompt = SearchResourcesServer.JUDGE_PROMPT_TEMPLATE.format(
+    prompt = SearchWorkspaces.JUDGE_PROMPT_TEMPLATE.format(
         question="Which city?", correct_answer="Paris", response="Exact Answer: Paris"
     )
     assert [(message.role, message.content) for message in params.input] == [("user", prompt)]
@@ -2265,7 +2263,7 @@ def test_a_graded_row_keeps_the_search_fields_and_echoes_its_request(workdir, se
 # ---------------------------------------------------------------------------
 
 
-async def _seed_agent_run(server: SearchResourcesServer) -> AsyncSandbox:
+async def _seed_agent_run(server: SearchWorkspaces) -> AsyncSandbox:
     """Seed an agent's own /run under the cookie session "run", and return the sandbox it started."""
     await asyncio.wait_for(
         server.seed_session(SimpleNamespace(session={SESSION_ID_KEY: "run"}), SearchSeedSessionRequest()), timeout=30
@@ -2273,7 +2271,7 @@ async def _seed_agent_run(server: SearchResourcesServer) -> AsyncSandbox:
     return server._agent_run_sandboxes["run"]
 
 
-async def _seed_episode(server: SearchResourcesServer) -> None:
+async def _seed_episode(server: SearchWorkspaces) -> None:
     """Seed the episode session "session" as an Environment Server does."""
     seed = ResourcesSeedSessionRequest.model_validate(_seed())
     await asyncio.wait_for(server.seed_session(SimpleNamespace(session={}), seed), timeout=30)
@@ -2339,7 +2337,11 @@ def test_a_reused_agent_run_cookie_stops_the_first_sandbox_before_it_starts_anot
     assert first.status_code == second.status_code == 200, second.text
     # The second sandbox started once the first had been stopped.
     assert stops_at_start == [1] and stopped == [started[0][0]] and len(started) == 2
-    assert second.json() == {"sandbox_handle": started[1][0].sandbox_id} != first.json()
+    assert (
+        second.json()
+        == {"sandbox_handle": started[1][0].sandbox_id, "sandbox_descriptor": {"sandbox_id": "local"}}
+        != first.json()
+    )
     assert list(server._agent_run_sandboxes.values()) == [started[1][0]]
 
 
@@ -2558,7 +2560,10 @@ def test_a_sandbox_the_relay_agent_stopped_first_does_not_break_a_reseed_or_the_
 
         assert reseeded.status_code == 200, reseeded.text
         assert len(started) == 2 and stopped == [first]
-        assert reseeded.json() == {"sandbox_handle": started[1][0].sandbox_id}
+        assert reseeded.json() == {
+            "sandbox_handle": started[1][0].sandbox_id,
+            "sandbox_descriptor": {"sandbox_id": "local"},
+        }
     assert stopped == [first, started[1][0]] and server._agent_run_sandboxes == {}
 
 

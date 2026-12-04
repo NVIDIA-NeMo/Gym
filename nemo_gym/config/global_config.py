@@ -1544,6 +1544,15 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def place_workspace_servers(self, global_config_dict: DictConfig) -> None:
+        """Place composed workspace settings on their owners, including when comparing a saved run configuration."""
+        self._place_swe_patch_graders(global_config_dict)
+        self._place_task_sandboxes(global_config_dict)
+        self._place_session_harness_sandboxes(global_config_dict)
+        self._place_terminal_bench_workspaces(global_config_dict)
+        self._place_swe_pro_workspaces(global_config_dict)
+        self._place_benchmark_workspaces(global_config_dict)
+
     def _place_terminal_bench_workspaces(self, config: DictConfig) -> None:
         """Move the pinned task, verifier and log-volume lifecycle to the Environment Server that serves the trial."""
         resources = {
@@ -1608,7 +1617,11 @@ the check."""
                 with open_dict(config):
                     config[owner_name] = {
                         "environment_servers": {
-                            "terminal_bench_4": {"entrypoint": "provider.py", "task_sessions": settings}
+                            "terminal_bench_4": {
+                                "entrypoint": "provider.py",
+                                "host": "127.0.0.1",
+                                "task_sessions": settings,
+                            }
                         }
                     }
             with open_dict(resource):
@@ -1617,9 +1630,12 @@ the check."""
                         resource.pop(key, None)
                 resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
 
-    def _place_repository_workspaces(self, config: DictConfig) -> None:
-        """Move repository task and private grading sessions together, preserving their checkpoint identity."""
+    def _place_benchmark_workspaces(self, config: DictConfig) -> None:
+        """Place benchmark-specific workspace controllers on Environment Servers, preserving public session routes."""
         variants = {
+            "deepswe",
+            "deepswe_external1",
+            "denovo_swe",
             "swe_gym",
             "swe_next",
             "swe_rebench",
@@ -1656,6 +1672,8 @@ the check."""
                     continue
                 if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
+                elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "opencode_search", "app.py"
                 elif kind in variants and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "swe_repository", f"{kind}.py"
                 else:
@@ -1669,11 +1687,17 @@ the check."""
                     for key, value in settings.items()
                     if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
                 }
-                owner.update(entrypoint=entrypoint, resources_name=name)
+                public_keys = public
+                if kind == "opencode_search":
+                    cache_keys = {key for key in settings if key.startswith("exa_")}
+                    public_keys = public | cache_keys
+                    for key in cache_keys - {"exa_cache_root"}:
+                        owner.pop(key, None)
+                owner.update(entrypoint=entrypoint, host="127.0.0.1", resources_name=name)
                 with open_dict(config):
                     config[owner_name] = {"environment_servers": {package: owner}}
                 with open_dict(resource):
-                    for key in settings.keys() - public:
+                    for key in settings.keys() - public_keys:
                         resource.pop(key)
                     resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
 
@@ -1711,6 +1735,7 @@ the check."""
                 owner = {key: declared[key] for key in owner_keys if key in declared}
                 owner.update(
                     entrypoint="v2.py" if kind == "swebench_pro_v2" else "app.py",
+                    host="127.0.0.1",
                     resources_name=name,
                     num_workers=resource.get("num_workers"),
                 )
@@ -1890,6 +1915,8 @@ the check."""
                 if legacy:
                     with open_dict(environment):
                         environment.resources_server = profile.resources_server
+                        if profile.get("sandbox_row_option_keys"):
+                            environment.sandbox_row_option_keys = profile.sandbox_row_option_keys
                 existing = environment.get("sandbox_config")
                 if existing is not None and not legacy:
                     continue
@@ -2396,12 +2423,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
-        self._place_swe_patch_graders(global_config_dict)
-        self._place_task_sandboxes(global_config_dict)
-        self._place_session_harness_sandboxes(global_config_dict)
-        self._place_terminal_bench_workspaces(global_config_dict)
-        self._place_swe_pro_workspaces(global_config_dict)
-        self._place_repository_workspaces(global_config_dict)
+        self.place_workspace_servers(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):

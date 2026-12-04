@@ -78,6 +78,7 @@ class LegacyAgentEnvironmentServerConfig(AttemptSandboxEnvironmentServerConfig):
 
     model_config = ConfigDict(extra="forbid")
 
+    sandbox_row_option_keys: tuple[str, ...] = ()
     agent_server: AgentServerRef | None = None
     resources_server: ResourcesServerRef | None = None
 
@@ -152,6 +153,17 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
             raise HTTPException(422, "Expected a JSON task row") from error
         if not isinstance(row, dict) or NG_SANDBOX_ACCESS_KEY in row:
             raise HTTPException(422, "Expected a task row without a caller-supplied workspace grant")
+        row_options = row.pop("sandbox_provider_options", {})
+        if not isinstance(row_options, dict):
+            raise HTTPException(422, "sandbox_provider_options must be an object")
+        if disallowed := sorted(set(row_options) - set(self.config.sandbox_row_option_keys)):
+            raise HTTPException(
+                422, f"sandbox_provider_options {disallowed} are not listed in sandbox_row_option_keys"
+            )
+        if "network_policy" in row_options and self.config.sandbox_config.network != "inherit":
+            raise HTTPException(
+                422, "sandbox_provider_options.network_policy cannot override restricted network access"
+            )
         key = f"legacy-{uuid4().hex}"
         episode = BaseEpisodeRequest[Any].model_validate(
             {
@@ -205,6 +217,8 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
                         422, "A reference solution requires a private workspace and a grader-only environment"
                     )
                 downstream_cookies.update({k: getattr(v, "value", v) for k, v in reply.cookies.items()})
+            if row_options and (seed.sandbox_group is not None or seed.sandbox_access is not None):
+                raise HTTPException(422, "sandbox_provider_options cannot apply to a seed-supplied sandbox")
             _, grant = await self.seed_attempt_sandbox(
                 episode,
                 key=key,
@@ -212,6 +226,7 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
                 group=seed.sandbox_group,
                 verifier_mode=seed.verifier_mode,
                 prepare=prepare if resource else None,
+                provider_options=row_options,
             )
             if grant is not None:
                 row[NG_SANDBOX_ACCESS_KEY] = grant.model_dump(mode="json")

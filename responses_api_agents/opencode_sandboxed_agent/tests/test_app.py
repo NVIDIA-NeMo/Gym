@@ -57,7 +57,7 @@ from nemo_gym.core import (
     RequestFailureLog,
     SandboxFailureDetails,
 )
-from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxHandle
+from nemo_gym.sandbox import SandboxHandle
 from nemo_gym.sandbox.testing import fake_sandbox
 from nemo_gym.trajectory import (
     NG_AGENT_SANDBOX_OBSERVATION_KEY,
@@ -146,56 +146,26 @@ class TestOpenCodeSandboxedAgent:
         ):
             assert phrase in app_module.DEPRECATION_WARNING
 
-    async def test_start_sandbox_derives_cpu_cap_env_from_cpu_limit(self, monkeypatch: MonkeyPatch) -> None:
-        sandbox = MagicMock()
-        sandbox.start = AsyncMock()
-        sandbox.pty = AsyncMock()
-        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
-        monkeypatch.setattr(app_module, "create_provider", lambda *_: SimpleNamespace(name="opensandbox"))
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: SimpleNamespace(name="opensandbox"))
-        monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
-        monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
+    async def test_a_missing_workspace_grant_does_not_allocate_a_sandbox(self, monkeypatch: MonkeyPatch) -> None:
+        provider = MagicMock()
+        monkeypatch.setattr("nemo_gym.server_runtime.sandbox_borrow.create_provider", provider)
+        server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
+        with raises(ValueError, match="workspace grant"):
+            await server._connect_sandbox(sandbox_id=None, sandbox_descriptor=None, workdir=None)
+        provider.assert_not_called()
 
-        async def created_spec(sandbox_config: Dict[str, Any]) -> Any:
-            config = self._create_config()
-            config.sandbox_config = sandbox_config
-            server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
-            await server._start_sandbox()
-            return sandbox.start.await_args.args[0]
-
-        # Floored to whole cores; every cap gets the same value.
-        spec = await created_spec({"resources": {"cpu": 2.7, "memory_mib": 8192}})
-        assert spec.env == {name: "2" for name in CPU_CAP_ENV_VARS}
-        spec = await created_spec({"resources": {"cpu": 0.5}})
-        assert spec.env["OMP_NUM_THREADS"] == "1"
-
-        # Opt-out and no-cpu-limit paths inject nothing.
-        assert (await created_spec({"resources": {"cpu": 2}, "derive_cpu_env": False})).env == {}
-        assert (await created_spec({"resources": {"memory_mib": 8192}})).env == {}
-
-        # Explicit sandbox_config.env is passed through and wins over the derived caps.
-        spec = await created_spec(
-            {"resources": {"cpu": 2}, "env": {"EXECD_API_GRACE_SHUTDOWN": "50ms", "OMP_NUM_THREADS": "4"}}
-        )
-        assert spec.env["EXECD_API_GRACE_SHUTDOWN"] == "50ms"
-        assert spec.env["OMP_NUM_THREADS"] == "4"
-        assert all(spec.env[name] == "2" for name in CPU_CAP_ENV_VARS if name != "OMP_NUM_THREADS")
-
-    async def test_start_sandbox_connects_in_the_seeded_workdir(self, monkeypatch: MonkeyPatch) -> None:
+    async def test_connect_sandbox_connects_in_the_seeded_workdir(self, monkeypatch: MonkeyPatch) -> None:
         async_sandbox = MagicMock()
-        async_sandbox.connect = AsyncMock(return_value=MagicMock())
+        async_sandbox.from_descriptor = AsyncMock(return_value=MagicMock())
         monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
-        monkeypatch.setattr(app_module, "create_provider", lambda *_: MagicMock())
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: MagicMock())
-        monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
-        monkeypatch.setattr(app_module, "AsyncSandbox", async_sandbox)
+        monkeypatch.setattr(app_module, "BorrowedSandbox", async_sandbox)
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
 
-        await server._start_sandbox(sandbox_id="sb-1", workdir="/workspace/repo")
-        assert async_sandbox.connect.await_args.args[0] == {"sandbox_id": "sb-1", "workdir": "/workspace/repo"}
+        await server._connect_sandbox(sandbox_id="sb-1", sandbox_descriptor=None, workdir="/workspace/repo")
+        assert async_sandbox.from_descriptor.await_args.args[0] == {"sandbox_id": "sb-1", "workdir": "/workspace/repo"}
 
-        await server._start_sandbox(sandbox_id="sb-2")
-        assert async_sandbox.connect.await_args.args[0] == {"sandbox_id": "sb-2", "workdir": None}
+        await server._connect_sandbox(sandbox_id="sb-2", sandbox_descriptor=None, workdir=None)
+        assert async_sandbox.from_descriptor.await_args.args[0] == {"sandbox_id": "sb-2", "workdir": None}
 
     @fixture
     def opencode_export_test_data(self) -> Dict[str, Any]:
@@ -933,8 +903,8 @@ class TestOpenCodeSandboxedAgent:
         client = MagicMock(spec=ServerClient)
         client.post = AsyncMock(return_value=seed)
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=client)
-        sandbox = MagicMock(stop=AsyncMock())
-        monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
+        sandbox = MagicMock(disconnect=AsyncMock(), stop=AsyncMock())
+        monkeypatch.setattr(server, "_connect_sandbox", AsyncMock(return_value=sandbox))
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "seeded-opts"}})
         body = OpenCodeSandboxedAgentRunRequest(
             responses_create_params={"input": [{"role": "user", "content": "Solve"}]},
@@ -944,7 +914,8 @@ class TestOpenCodeSandboxedAgent:
         with raises(ValueError, match="seed-supplied"):
             await server.run(request, body)
 
-        sandbox.stop.assert_awaited_once()
+        server._connect_sandbox.assert_not_awaited()
+        assert [call.kwargs["url_path"] for call in client.post.await_args_list] == ["/seed_session", "/close_session"]
 
     @mark.parametrize(
         "error_type,expected_attempts",
@@ -967,9 +938,10 @@ class TestOpenCodeSandboxedAgent:
             upload=AsyncMock(side_effect=upload_error),
             exec=AsyncMock(return_value=SimpleNamespace(stdout="[]", stderr="", return_code=0, error_type=None)),
             download=AsyncMock(),
+            disconnect=AsyncMock(),
             stop=AsyncMock(),
         )
-        monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(server, "_connect_sandbox", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
         monkeypatch.setattr(app_module, "uniform", lambda *_: 0.0)
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "upload-failure"}})
@@ -994,8 +966,8 @@ class TestOpenCodeSandboxedAgent:
         assert len({upload.args[1] for upload in sandbox.upload.await_args_list}) == expected_attempts
         sandbox.exec.assert_not_awaited()
         sandbox.download.assert_not_awaited()
-        sandbox.stop.assert_awaited_once()
-        assert client.post.await_count == 1  # Seed only; no verification of an unstarted agent.
+        sandbox.disconnect.assert_awaited_once()
+        assert [call.kwargs["url_path"] for call in client.post.await_args_list] == ["/seed_session", "/close_session"]
         assert server._sandbox_id_to_sandbox == server._sandbox_id_to_run_result == {}
         assert not hasattr(request.state, "_ng_observation_invocation_id")
         assert not hasattr(request.state, "_ng_opencode_mcp")
@@ -1353,10 +1325,11 @@ class TestOpenCodeSandboxedAgent:
             upload=AsyncMock(),
             exec=AsyncMock(side_effect=execute),
             download=AsyncMock(side_effect=download),
+            disconnect=AsyncMock(),
             stop=AsyncMock(),
         )
         sandbox._handle = SandboxHandle(sandbox_id="capture-sandbox", provider_name="opensandbox", raw=None)
-        server._start_sandbox = AsyncMock(return_value=sandbox)
+        server._connect_sandbox = AsyncMock(return_value=sandbox)
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "capture-failure"}})
         body = OpenCodeSandboxedAgentRunRequest(
             responses_create_params={"input": [{"role": "user", "content": "Solve"}]}
@@ -1364,8 +1337,11 @@ class TestOpenCodeSandboxedAgent:
         with raises(NgFailureEvent) as caught:
             await server.run(request, body)
         assert caught.value is failure
-        assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == ["/seed_session"]
-        sandbox.stop.assert_awaited_once()
+        assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == [
+            "/seed_session",
+            "/close_session",
+        ]
+        sandbox.disconnect.assert_awaited_once()
         assert server._sandbox_id_to_run_result == server._sandbox_id_to_sandbox == {}
 
     @mark.parametrize(
@@ -1540,7 +1516,7 @@ class TestOpenCodeSandboxedAgent:
 
         sandbox.download = AsyncMock(side_effect=download)
         sandbox.stop = AsyncMock(side_effect=RuntimeError("resource server already stopped the sandbox"))
-        server._start_sandbox = AsyncMock(return_value=sandbox)
+        server._connect_sandbox = AsyncMock(return_value=sandbox)
         monkeypatch.setattr(
             "responses_api_agents.opencode_sandboxed_agent.app.__file__",
             str(tmp_path / "app.py"),
@@ -1612,7 +1588,11 @@ class TestOpenCodeSandboxedAgent:
             report = failure_log.report
             assert report.failure_id is None
             assert report.events[snapshot_timeout.event_id].failure_kind == PROVIDER_IO_TIMEOUT
-            verify_call = server_client.post.await_args_list[-1].kwargs["json"]
+            verify_call = next(
+                call.kwargs["json"]
+                for call in server_client.post.await_args_list
+                if call.kwargs["url_path"] == "/verify"
+            )
             assert snapshot_timeout.event_id in verify_call["failure_report"]["events"]
         parent_usage = NeMoGymResponseUsage.sum_from_list(server._opencode_export_to_usages(opencode_export_test_data))
         usage = result.response.usage
@@ -1682,7 +1662,7 @@ class TestOpenCodeSandboxedAgent:
         assert server._sandbox_id_to_run_result == {}
         assert not (tmp_path / "results" / "session-1" / "opencode.db").exists()
 
-    async def test_a_cancelled_run_stops_its_sandbox(self, monkeypatch: MonkeyPatch) -> None:
+    async def test_a_cancelled_run_asks_the_owner_to_close_its_sandbox(self, monkeypatch: MonkeyPatch) -> None:
         """A caller that disconnects mid-rollout must not leave OpenCode running in its pod.
 
         The server cancels the handler on disconnect, but OpenCode keeps working, and keeps
@@ -1708,8 +1688,14 @@ class TestOpenCodeSandboxedAgent:
             # A close that has to await, so a stop the cancelled handler reaches would never finish.
             await anyio.sleep(0)
 
-        sandbox.provider.on_close.side_effect = slow_close
-        server._start_sandbox = AsyncMock(return_value=sandbox)
+        async def post(**kwargs):
+            if kwargs["url_path"] == "/close_session":
+                await slow_close()
+                await sandbox.stop()
+            return Response()
+
+        server_client.post.side_effect = post
+        server._connect_sandbox = AsyncMock(return_value=sandbox)
         rollout_started = anyio.Event()
 
         async def responses(self, request, params):
@@ -1727,6 +1713,10 @@ class TestOpenCodeSandboxedAgent:
             await rollout_started.wait()
             task_group.cancel_scope.cancel()
 
+        assert [call.kwargs["url_path"] for call in server_client.post.await_args_list] == [
+            "/seed_session",
+            "/close_session",
+        ]
         assert sandbox.provider.closed == ["fake-1"], "the pod was left running"
         assert server._sandbox_id_to_sandbox == {}
         assert server._sandbox_id_to_run_result == {}
@@ -1791,87 +1781,19 @@ class TestBenchmarkLifecycle:
         result = await server._create_opencode_config(request)
         assert result["tools"] == {"websearch": True}
 
-    async def test_image_files_and_network_policy(self, monkeypatch):
-        sandbox = MagicMock(start=AsyncMock())
-        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
-        monkeypatch.setattr(app_module, "create_provider", lambda *_: SimpleNamespace(name="opensandbox"))
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: SimpleNamespace(name="opensandbox"))
-        monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
-        monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
-        monkeypatch.setattr(app_module, "sandbox_server_url", lambda _, **kwargs: "http://10.0.0.2:8000")
-        config = self._create_config()
-        config.network_access = "model_only"
-        config.output_token_policy = "remaining_context"
-        config.sandbox_config = {
-            "image": "registry/image@sha256:abc",
-            "workdir": "/workspace",
-            "files": {"/tmp/test": "contents"},
-        }
-        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
-        await server._start_sandbox()
-        spec = sandbox.start.await_args.args[0]
-        assert spec.image == "registry/image@sha256:abc"
-        assert spec.workdir == "/workspace"
-        assert spec.files["/tmp/test"] == "contents"
-        assert spec.provider_options["network_policy"] == {
-            "defaultAction": "deny",
-            "egress": [{"action": "allow", "target": "10.0.0.2"}],
-        }
-        assert config.sandbox_config.get("provider_options") is None
-        config.network_access = "model_and_tools"
-        with raises(ValueError, match="tool_servers"):
-            await server._start_sandbox()
-
-    async def test_row_provider_options_are_allowlisted_and_cannot_set_a_restricted_network_policy(self, monkeypatch):
-        sandbox = MagicMock(start=AsyncMock())
-        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
-        monkeypatch.setattr(app_module, "create_provider", lambda *_: SimpleNamespace(name="opensandbox"))
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: SimpleNamespace(name="opensandbox"))
-        monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
-        monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
-        monkeypatch.setattr(app_module, "sandbox_server_url", lambda _, **kwargs: "http://10.0.0.2:8000")
-        config = self._create_config()
-        config.network_access = "model_only"
-        config.sandbox_row_option_keys = ["volumes", "network_policy"]
-        config.sandbox_config = {
-            "provider_options": {
-                "a": 1,
-                "volumes": ["shared"],
-                "network_policy": {"egress": [{"action": "allow", "target": "example.org"}]},
-            }
-        }
-        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
-        await server._start_sandbox(provider_options={"volumes": ["v"]})
-        options = sandbox.start.await_args.args[0].provider_options
-        assert options["a"] == 1 and options["volumes"] == ["v"]
-        assert options["network_policy"]["egress"] == [
-            {"action": "allow", "target": "example.org"},
-            {"action": "allow", "target": "10.0.0.2"},
-        ]
-        with raises(ValueError, match="network_access is restricted"):
-            await server._start_sandbox(provider_options={"network_policy": {"defaultAction": "deny"}})
-        with raises(ValueError, match="sandbox_row_option_keys"):
-            await server._start_sandbox(provider_options={"privileged": True})
-        config.sandbox_row_option_keys = []
-        with raises(ValueError, match="sandbox_row_option_keys"):
-            await server._start_sandbox(provider_options={"volumes": ["v"]})
-        config.sandbox_config = {"provider_options": {"network_policy": {"defaultAction": "allow"}}}
-        with raises(ValueError, match="defaultAction: deny"):
-            await server._start_sandbox()
-
-    async def test_run_forwards_row_options_and_uploads_inputs_before_inference(self, tmp_path, monkeypatch):
+    async def test_run_uploads_inputs_to_the_borrowed_workspace_before_inference(self, tmp_path, monkeypatch):
         (tmp_path / "in.txt").write_text("a")
         config = self._create_config()
         config.sandbox_upload_roots = [str(tmp_path)]
-        seed = SimpleNamespace(ok=True, cookies={}, json=AsyncMock(return_value={}))
+        seed = SimpleNamespace(ok=True, cookies={}, json=AsyncMock(return_value={"sandbox_handle": "borrowed"}))
         client = MagicMock(spec=ServerClient)
         client.post = AsyncMock(return_value=seed)
         server = OpenCodeSandboxedAgent(config=config, server_client=client)
         events = []
-        sandbox = MagicMock(stop=AsyncMock())
+        sandbox = MagicMock(disconnect=AsyncMock(), stop=AsyncMock())
         sandbox.upload = AsyncMock(side_effect=lambda *_: events.append("upload"))
         start = AsyncMock(return_value=sandbox)
-        monkeypatch.setattr(server, "_start_sandbox", start)
+        monkeypatch.setattr(server, "_connect_sandbox", start)
 
         async def responses(self, *_):
             events.append("responses")
@@ -1881,21 +1803,20 @@ class TestBenchmarkLifecycle:
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "row-inputs"}})
         body = OpenCodeSandboxedAgentRunRequest(
             responses_create_params={"input": [{"role": "user", "content": "Solve"}]},
-            sandbox_provider_options={"volumes": ["v"]},
             sandbox_uploads={"/work/in.txt": str(tmp_path / "in.txt")},
         )
         with raises(RuntimeError, match="stop here"):
             await server.run(request, body)
-        assert start.await_args.kwargs["provider_options"] == {"volumes": ["v"]}
+        assert start.await_args.kwargs["sandbox_id"] == "borrowed"
         assert events[:2] == ["upload", "responses"]
 
         events.clear()
-        sandbox.stop.reset_mock()
+        sandbox.disconnect.reset_mock()
         sandbox.upload.side_effect = PermissionError("rejected")
         with raises(PermissionError):
             await server.run(request, body)
         assert events == []
-        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
 
     async def test_opencode_config_overrides_must_name_the_configured_ids(self):
         config = self._create_config()
@@ -1944,8 +1865,8 @@ class TestBenchmarkLifecycle:
         client = MagicMock(spec=ServerClient)
         client.post = AsyncMock(return_value=seed)
         server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=client)
-        sandbox = MagicMock(stop=AsyncMock())
-        server._start_sandbox = AsyncMock(return_value=sandbox)
+        sandbox = MagicMock(disconnect=AsyncMock(), stop=AsyncMock())
+        server._connect_sandbox = AsyncMock(return_value=sandbox)
         monkeypatch.setattr(OpenCodeSandboxedAgent, "responses", AsyncMock(side_effect=error))
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = MagicMock(cookies={}, session={SESSION_ID_KEY: "trial"})
@@ -1955,7 +1876,7 @@ class TestBenchmarkLifecycle:
         server._sandbox_id_to_run_result["trial"] = {"partial": "evidence"}
         with raises(type(error)):
             await server.run(request, body)
-        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
         assert not server._sandbox_id_to_sandbox
         assert not server._sandbox_id_to_run_result
 
@@ -2053,8 +1974,8 @@ class TestBenchmarkLifecycle:
 
         client.post = AsyncMock(side_effect=post)
         server = OpenCodeSandboxedAgent(config=config, server_client=client)
-        sandbox = MagicMock(stop=AsyncMock())
-        server._start_sandbox = AsyncMock(return_value=sandbox)
+        sandbox = MagicMock(disconnect=AsyncMock(), stop=AsyncMock())
+        server._connect_sandbox = AsyncMock(return_value=sandbox)
         response = NeMoGymResponse(
             id="failed",
             created_at=0,
@@ -2092,14 +2013,24 @@ class TestBenchmarkLifecycle:
             assert result.opencode_failed
             assert result.opencode_exit_code == -1
             assert result.opencode_export_found
-            assert client.post.await_count == 2
-            assert client.post.await_args.kwargs["json"]["response"]["output"] == []
+            assert client.post.await_count == 3
+            assert (
+                next(
+                    call.kwargs["json"]["response"]
+                    for call in client.post.await_args_list
+                    if call.kwargs["url_path"] == "/verify"
+                )["output"]
+                == []
+            )
             assert result.model_dump()["library_reward"] == 0.0
         else:
             with raises(NgFailureEvent, match="OpenCode export unavailable"):
                 await server.run(request, body)
-            assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == ["/seed_session"]
-        sandbox.stop.assert_awaited_once()
+            assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == [
+                "/seed_session",
+                "/close_session",
+            ]
+        sandbox.disconnect.assert_awaited_once()
 
     @mark.parametrize("verifier_reward", [0.0, 1.0])
     @mark.parametrize("origin_stage", [None, "agent", "seed", "verification"])
@@ -2168,6 +2099,7 @@ class TestBenchmarkLifecycle:
         original.stage = origin_stage
         sandbox = MagicMock(
             upload=AsyncMock(),
+            disconnect=AsyncMock(),
             stop=AsyncMock(),
             exec=AsyncMock(
                 side_effect=[
@@ -2177,7 +2109,7 @@ class TestBenchmarkLifecycle:
             ),
         )
         sandbox._handle = SandboxHandle(sandbox_id="agent-sandbox", provider_name="opensandbox", raw=None)
-        server._start_sandbox = AsyncMock(return_value=sandbox)
+        server._connect_sandbox = AsyncMock(return_value=sandbox)
         server._create_opencode_config = AsyncMock(return_value={})
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "trial"}})
@@ -2194,7 +2126,7 @@ class TestBenchmarkLifecycle:
                     await server.run(request, body)
                 verify.assert_not_awaited()
                 assert original.stage == origin_stage
-                sandbox.stop.assert_awaited_once()
+                sandbox.disconnect.assert_awaited_once()
                 return
             result = await server.run(request, body)
 
@@ -2248,8 +2180,8 @@ class TestBenchmarkLifecycle:
         )
         assert agent_result.returncode == 0, agent_result.stderr
         assert (agent_home / "agent-started").is_file()
-        assert client.post.await_count == 2
-        sandbox.stop.assert_awaited_once()
+        assert client.post.await_count == 3
+        sandbox.disconnect.assert_awaited_once()
 
     @mark.parametrize("failure_phase", ["setup_oom", "agent_transport", "status_timeout", "io_timeout"])
     async def test_unconfirmed_agent_oom_does_not_produce_a_scored_response(
@@ -2324,9 +2256,10 @@ class TestBenchmarkLifecycle:
                 ]
             ),
             download=AsyncMock(),
+            disconnect=AsyncMock(),
             stop=AsyncMock(),
         )
-        monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(server, "_connect_sandbox", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "unknown-outcome"}})
@@ -2347,8 +2280,11 @@ class TestBenchmarkLifecycle:
         assert sandbox.exec.await_count == 2
         assert "opencode run" in sandbox.exec.await_args_list[1].kwargs["command"]
         sandbox.download.assert_not_awaited()
-        sandbox.stop.assert_awaited_once()
-        assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == ["/seed_session"]
+        sandbox.disconnect.assert_awaited_once()
+        assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == [
+            "/seed_session",
+            "/close_session",
+        ]
         assert server._sandbox_id_to_run_result == {}
 
     @mark.parametrize(
@@ -2389,9 +2325,10 @@ class TestBenchmarkLifecycle:
                 ]
             ),
             download=AsyncMock(),
+            disconnect=AsyncMock(),
             stop=AsyncMock(),
         )
-        monkeypatch.setattr(server, "_start_sandbox", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(server, "_connect_sandbox", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(server, "_create_opencode_config", AsyncMock(return_value={}))
         monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
         request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "ambiguous-result"}})
@@ -2407,8 +2344,11 @@ class TestBenchmarkLifecycle:
         assert caught.value.operation == "opencode.capture"
         assert sandbox.exec.await_count == 2
         sandbox.download.assert_not_awaited()
-        sandbox.stop.assert_awaited_once()
-        assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == ["/seed_session"]
+        sandbox.disconnect.assert_awaited_once()
+        assert [entry.kwargs["url_path"] for entry in client.post.await_args_list] == [
+            "/seed_session",
+            "/close_session",
+        ]
         assert server._sandbox_id_to_run_result == {}
 
     async def test_explicit_nonzero_agent_result_with_intact_output_keeps_failure_status(self, tmp_path: Path) -> None:
@@ -2769,7 +2709,7 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
         sandbox.download.assert_not_awaited()
 
 
-async def test_export_failure_prevents_verification_and_stops_sandbox(tmp_path):
+async def test_export_failure_closes_the_owner_session_without_verification(tmp_path):
     config = TestOpenCodeSandboxedAgent()._create_config()
     config.artifacts_dir = str(tmp_path)
     config.execution_failure_reward_zero = True
@@ -2790,16 +2730,16 @@ async def test_export_failure_prevents_verification_and_stops_sandbox(tmp_path):
     sandbox = MagicMock(
         upload=AsyncMock(), exec=AsyncMock(side_effect=execute), download=AsyncMock(side_effect=download)
     )
-    sandbox.stop = AsyncMock()
-    server._start_sandbox = AsyncMock(return_value=sandbox)
+    sandbox.disconnect = AsyncMock()
+    server._connect_sandbox = AsyncMock(return_value=sandbox)
     request = Request({"type": "http", "headers": [], "session": {SESSION_ID_KEY: "trial"}})
     body = OpenCodeSandboxedAgentRunRequest(responses_create_params={"input": [{"role": "user", "content": "Solve"}]})
 
     with raises(NgFailureEvent, match="OpenCode export .* had no assistant messages or was invalid"):
         await server.run(request, body)
 
-    assert [call.kwargs["url_path"] for call in client.post.await_args_list] == ["/seed_session"]
-    sandbox.stop.assert_awaited_once()
+    assert [call.kwargs["url_path"] for call in client.post.await_args_list] == ["/seed_session", "/close_session"]
+    sandbox.disconnect.assert_awaited_once()
     assert server._sandbox_id_to_run_result == {}
     assert server._sandbox_id_to_sandbox == {}
 
@@ -2975,7 +2915,7 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
     client.post = AsyncMock(side_effect=post)
     server = OpenCodeSandboxedAgent(config=config, server_client=client)
     monkeypatch.setattr(server, "_capture_correlation_enabled", lambda: collect_observations)
-    sandbox = MagicMock(stop=AsyncMock(), upload=AsyncMock())
+    sandbox = MagicMock(disconnect=AsyncMock(), stop=AsyncMock(), upload=AsyncMock())
 
     async def execute(command, **kwargs):
         stdout = '[{"id":"session"}]' if "session list" in command else "Shell: bash\nOpenCode run finished"
@@ -2990,7 +2930,7 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
         local.write_text(json.dumps(export))
 
     sandbox.download = AsyncMock(side_effect=download)
-    server._start_sandbox = AsyncMock(return_value=sandbox)
+    server._connect_sandbox = AsyncMock(return_value=sandbox)
     server._create_opencode_config = AsyncMock(return_value={})
     monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
     monkeypatch.setattr(app_module, "_read_opencode_child_messages", lambda *args: [])
@@ -3018,7 +2958,13 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
     assert result.reward == (0 if limited and force_zero else 1)
     assert result.model_dump()["library_reward"] == result.reward
     assert result.response.output
-    assert bool(client.post.await_args.kwargs["json"]["response"]["output"]) is not (limited and force_zero)
+    assert bool(
+        next(
+            call.kwargs["json"]["response"]
+            for call in client.post.await_args_list
+            if call.kwargs["url_path"] == "/verify"
+        )["output"]
+    ) is not (limited and force_zero)
     assert (result.response.status == "incomplete") is limited
     if limited:
         assert result.response.incomplete_details.reason == "max_output_tokens"
@@ -3029,7 +2975,7 @@ async def test_terminal_length_stop_scores_zero_and_preserves_output(
     export_path = tmp_path / "trial" / "export.json"
     assert Path(result.opencode_results_fpath) == export_path
     assert json.loads(export_path.read_text()) == export
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
 
 
 @mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the OpenCode plugin hooks")
@@ -4176,7 +4122,7 @@ async def test_agent_deadline_without_output_is_graded_once_and_scores_zero_when
 
     client.post = AsyncMock(side_effect=post)
     server = OpenCodeSandboxedAgent(config=config, server_client=client)
-    sandbox = MagicMock(stop=AsyncMock(), upload=AsyncMock())
+    sandbox = MagicMock(disconnect=AsyncMock(), stop=AsyncMock(), upload=AsyncMock())
     agent_runs = []
     order = []
     clock = [0.0]
@@ -4206,7 +4152,7 @@ async def test_agent_deadline_without_output_is_graded_once_and_scores_zero_when
         local.write_text(json.dumps(export))
 
     sandbox.download = AsyncMock(side_effect=download)
-    server._start_sandbox = AsyncMock(return_value=sandbox)
+    server._connect_sandbox = AsyncMock(return_value=sandbox)
     server._create_opencode_config = AsyncMock(return_value={})
     server._upload_plugin_verified = AsyncMock()
     monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
@@ -4223,7 +4169,7 @@ async def test_agent_deadline_without_output_is_graded_once_and_scores_zero_when
         with raises(RuntimeError, match="plugins did not load"):
             await server.run(request, body)
         assert "/verify" not in [call.kwargs["url_path"] for call in client.post.await_args_list]
-        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
         return
 
     result = await server.run(request, body)

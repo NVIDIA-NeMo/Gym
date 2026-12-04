@@ -8,6 +8,7 @@ from typing import Any, ClassVar, Literal
 
 from fastapi import FastAPI, Request, Response
 from pydantic import BaseModel
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient, rollout_path_prefix
 from nemo_gym.config import EnvironmentServerRef
@@ -21,6 +22,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
 )
+from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
 
 
 class WorkspaceSessionResourcesServer(SimpleResourcesServer):
@@ -104,3 +106,42 @@ class CheckpointedWorkspaceResourcesServer(WorkspaceSessionResourcesServer):
         return await forward_workspace_session(
             self.server_client, self.config.workspace_environment.name, request, "close_session", body
         )
+
+
+class _WorkspaceCheckpointRoutes:
+    """The public Resources endpoint is the discovery address for this single logical participant."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path.startswith(CHECKPOINT_ROUTE_PREFIX + "/"):
+                await Response(status_code=404)(scope, receive, send)
+                return
+            if path.startswith(WORKSPACE_CHECKPOINT_PREFIX + "/"):
+                scope = scope_with_routed_path(
+                    scope, CHECKPOINT_ROUTE_PREFIX + path[len(WORKSPACE_CHECKPOINT_PREFIX) :]
+                )
+        await self.app(scope, receive, send)
+
+
+class WorkspaceCheckpointIdentity:
+    """Keep the deployed checkpoint participant and its session cookie addressable by the original Resources name."""
+
+    legacy_session_class: ClassVar[str]
+
+    @property
+    def checkpoint_owner_name(self) -> str:
+        return self.config.resources_name or self.config.name
+
+    def get_session_middleware_key(self) -> str:
+        # A checkpointed agent may resume with its pre-migration signed Resources cookie.
+        return f"{self.legacy_session_class}___{self.checkpoint_owner_name}"
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        if self.config.resources_name:
+            app.add_middleware(_WorkspaceCheckpointRoutes)
+        return app
