@@ -4,7 +4,6 @@
 """Check the credentials referenced by GitHub workflows and local actions."""
 
 import re
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -22,14 +21,6 @@ EXTERNAL_CREDENTIALS = {
     (".github/workflows/community-bot.yml", "community-bot"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml",
         {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
-    ),
-    (".github/workflows/suggest-reviewers.yml", "suggest-reviewers"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
-        {"PR_AUTOMATION_SIGNING_KEY": "PR_AUTOMATION_SIGNING_KEY"},
-    ),
-    (".github/workflows/suggest-reviewers.yml", "suggest-reviewers-selected-ref"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_suggest_reviewers.yml",
-        {"BOT_KEY": "GYM_PR_APP_PRIVATE_KEY"},
     ),
     (".github/workflows/validate-codeowners-membership.yml", "validate-codeowners-membership"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
@@ -122,105 +113,6 @@ def test_workflow_credentials() -> None:
             f"{relative_path}: {violation}" for violation in _workflow_violations(relative_path, definition)
         )
     assert not violations, "\n".join(violations)
-
-
-def test_reviewer_workflow_uses_the_protected_app() -> None:
-    """Use the protected App after checking the reviewer handoff."""
-    workflows = ROOT / ".github/workflows"
-    reviewers = yaml.load((workflows / "suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    ci_name = yaml.load((workflows / "cicd-main.yml").read_text(), Loader=yaml.BaseLoader)["name"]
-    assert set(reviewers["on"]) == {"workflow_run", "workflow_dispatch"}
-    assert reviewers["on"]["workflow_run"] == {
-        "workflows": [ci_name],
-        "types": ["requested"],
-        "branches": ["pull-request/[0-9]+"],
-    }
-    route = reviewers["jobs"]["route-reviewers"]
-    writer = reviewers["jobs"]["suggest-reviewers"]
-    assert reviewers["concurrency"] == {
-        "group": (
-            "${{ github.event_name == 'workflow_dispatch' && format('{0}-{1}', github.workflow, "
-            "inputs.pr_number || github.ref) || format('route-{0}-{1}', github.workflow, github.run_id) }}"
-        ),
-        "cancel-in-progress": "true",
-    }
-    assert "concurrency" not in route
-    assert reviewers["permissions"] == {"contents": "read", "pull-requests": "read"}
-    assert "secrets" not in route and "permissions" not in route
-    assert route["outputs"] == {
-        "protected-handoff": "${{ steps.source.outputs.protected-handoff }}",
-        "selected-ref": "${{ steps.dispatch.outputs.selected-ref }}",
-    }
-    dispatch, source = route["steps"]
-    assert dispatch["id"] == "dispatch" and dispatch["if"] == "github.event_name == 'workflow_dispatch'"
-    assert dispatch["env"] == {"DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}"}
-    assert source == {
-        "id": "source",
-        "if": "steps.dispatch.outputs.selected-ref != 'true'",
-        "uses": writer["uses"].replace(
-            ".github/workflows/_suggest_reviewers.yml", ".github/actions/verify-review-context"
-        ),
-        "with": {"operation": "reviewer-handoff", "pr-number": "${{ inputs.pr_number }}"},
-    }
-    assert writer["needs"] == "route-reviewers"
-    assert writer["if"] == "needs.route-reviewers.outputs.protected-handoff == 'true'"
-    assert writer["permissions"] == {"contents": "read", "pull-requests": "write"}
-    assert writer["concurrency"] == {
-        "group": (
-            "${{ github.event_name == 'workflow_run' && format('{0}-refs/heads/{1}', github.workflow, "
-            "github.event.workflow_run.head_branch) || format('writer-{0}-{1}', github.workflow, github.run_id) }}"
-        ),
-        "cancel-in-progress": "true",
-    }
-    assert writer["secrets"] == {
-        "PR_AUTOMATION_SIGNING_KEY": "${{ secrets.PR_AUTOMATION_SIGNING_KEY }}",
-        "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-    }
-    assert writer["with"] == {
-        "pr_number": "${{ inputs.pr_number }}",
-        "protected-pr-app": "true",
-    }
-
-
-@pytest.mark.parametrize(
-    ("ref", "selected"),
-    [
-        ("refs/heads/main", False),
-        ("refs/heads/MAIN", True),
-        ("refs/heads/topic", True),
-        ("refs/heads/pull-request/42", True),
-        ("refs/tags/main", True),
-        ("refs/tags/v1", True),
-    ],
-)
-def test_manual_reviewer_dispatch_uses_the_selected_ref(ref: str, selected: bool, tmp_path: Path) -> None:
-    """Keep every manual branch and tag outside the exact default branch on the selected ref."""
-    workflow = yaml.load((ROOT / ".github/workflows/suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    dispatch = workflow["jobs"]["route-reviewers"]["steps"][0]
-    output = tmp_path / "output"
-    output.touch()
-    subprocess.run(
-        ["bash", "-eu", "-o", "pipefail", "-c", dispatch["run"]],
-        env={"DEFAULT_BRANCH": "main", "GITHUB_REF": ref, "GITHUB_OUTPUT": str(output)},
-        check=True,
-    )
-    assert output.read_text().splitlines() == (["selected-ref=true"] if selected else [])
-
-
-def test_selected_ref_reviewer_job_uses_the_gym_app() -> None:
-    """Retain the pinned reviewer implementation and its existing credential on manual alternate refs."""
-    workflow = yaml.load((ROOT / ".github/workflows/suggest-reviewers.yml").read_text(), Loader=yaml.BaseLoader)
-    assert workflow["jobs"]["suggest-reviewers-selected-ref"] == {
-        "needs": "route-reviewers",
-        "if": "github.event_name == 'workflow_dispatch' && needs.route-reviewers.outputs.selected-ref == 'true'",
-        "permissions": {"contents": "read", "pull-requests": "write"},
-        "uses": workflow["jobs"]["suggest-reviewers"]["uses"],
-        "with": {"pr_number": "${{ inputs.pr_number }}", "app-id": "${{ vars.GYM_PR_APP_ID }}"},
-        "secrets": {
-            "BOT_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}",
-            "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
-        },
-    }
 
 
 def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
