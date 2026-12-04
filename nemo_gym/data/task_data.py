@@ -258,9 +258,16 @@ def legacy_metadata_fields(adapter: TypeAdapter) -> frozenset:
 class TaskDataValidator:
     """Validates dataset rows against a server's ``TaskData`` schema, accumulating a report."""
 
-    def __init__(self, server_name: str, adapter: TypeAdapter, dataset_fpath: str):
+    def __init__(
+        self,
+        server_name: str,
+        adapter: TypeAdapter,
+        dataset_fpath: str,
+        validation_context: dict[str, Any] | None = None,
+    ):
         self._adapter = adapter
         self._legacy_fields = legacy_metadata_fields(adapter)
+        self._validation_context = validation_context
         self.report = TaskDataValidationReport(server_name=server_name, dataset_fpath=dataset_fpath)
 
     def validate_row(self, row_index: int, row: Dict[str, Any]) -> None:
@@ -308,7 +315,7 @@ class TaskDataValidator:
         for key in conflicts:
             self.report.conflicting_keys[key] = self.report.conflicting_keys.get(key, 0) + 1
         try:
-            validated = self._adapter.validate_python(subject)
+            validated = self._adapter.validate_python(subject, context=self._validation_context)
         except Exception as e:
             self.report.error_rows += 1
             if len(self.report.errors) < TaskDataValidationReport.MAX_RECORDED_ERRORS:
