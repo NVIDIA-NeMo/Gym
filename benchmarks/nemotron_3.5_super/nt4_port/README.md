@@ -50,7 +50,9 @@ python -m pytest tests/unit_tests/orchestration/test_nt4_build_contract.py
 ```
 
 Shared-code gates run in a built vLLM/FlashInfer environment with two Blackwell
-GPUs visible. The two repositories' `tests` packages run in separate processes.
+GPUs visible. The two repositories' `tests` packages run in separate processes. FlashInfer is
+preloaded from the chosen runtime before pytest imports its test checkout, so
+a source checkout cannot silently replace the installed wheel.
 Use a Python executable from that runtime, not Gym's Python 3.13 environment:
 
 ```bash
@@ -63,9 +65,13 @@ python benchmarks/nemotron_3.5_super/nt4_port/run_regression_gates.py \
 
 `--list` prints the exact suite inventory. Repeat `--suite NAME` to rerun selected
 gates. A failure, an empty collection, or a skipped selected test fails the gate;
-JUnit XML, logs, commands, and counts are retained. Two deliberate deselections
+JUnit XML, logs, commands, and counts are retained. Four deliberate deselections
 are visible in the inventory: an import-error test requires FlashInfer to be
-absent, and a gated Gemma config is outside this model-family regression scope.
+absent, a gated Gemma config is outside this model-family regression scope, and
+two existing ReLU2 cases use an unsupported intermediate size of 704. The Prims
+persistent-tile gate selects all 12 supported cases explicitly; the other 20
+upstream parameter combinations deliberately skip because their layouts require
+a different tactic or token-scale deferral.
 Some upstream metadata tests fetch public Hugging Face config files on first run.
 
 The suites cover Super 3.5 Mamba state shapes, request migration, padding,
@@ -74,7 +80,9 @@ DWDP storage/refits, and shared NIXL/Mooncake geometry. The local engine gate us
 a small dummy-weight NemotronH model with both MoE backends. It checks 64-token
 continuations and log probabilities across ordinary decoding, five-token MTP,
 ReplaySSM, FULL decode graphs, and prefix reuse. It exercises the serving path;
-it does not measure Super 3.5 checkpoint quality.
+it does not measure Super 3.5 checkpoint quality. The recorded dummy-weight run
+rejected all proposed drafts; positive accepted lengths are exercised by the
+Mamba/ReplaySSM kernel tests, not proven by this engine case.
 
 Full NT4/Super 3.5 trained-checkpoint evaluations, the production four-engine
 DWDP and DP4/EP capacity runs, multi-node RDMA, Rust HTTP serving, and Mooncake

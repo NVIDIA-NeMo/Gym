@@ -40,6 +40,9 @@ SUITES = {
             "tests/kernels/moe/test_trtllm_nvfp4_moe.py",
             "-k",
             "relu2 or nt4",
+            # Existing upstream unsupported 704-wide non-gated ReLU2 cases.
+            "--deselect=tests/kernels/moe/test_trtllm_nvfp4_moe.py::test_trtllm_fp4_moe_no_graph[relu2_no_mul-dtype0-8-128-64-704-4096]",
+            "--deselect=tests/kernels/moe/test_trtllm_nvfp4_moe.py::test_trtllm_fp4_moe_no_graph[relu2_no_mul_per_token-dtype0-8-128-64-704-4096]",
         ],
     ),
     "dwdp": (
@@ -71,9 +74,38 @@ SUITES = {
     "flashinfer_prims": (
         "flashinfer",
         [
-            "tests/prims_ts/test_moe_nvfp4_support.py",
-            "-k",
-            "relu2 or per_token or nt4 or resident_weights",
+            *[
+                f"tests/prims_ts/test_moe_nvfp4_support.py::{name}"
+                for name in (
+                    "test_nvfp4_resident_weights_and_scales_bypass_poisoned_staging",
+                    "test_per_token_nvfp4_requantizes_bf16_fc1_output",
+                    "test_nvfp4_relu2_dequantizes_global_scale_before_squaring",
+                    "test_per_token_nvfp4_excludes_unvalidated_tile256_pairs",
+                    "test_nt4_uses_identity_bf16_fc1_before_activation",
+                    "test_nt4_activation_preserves_rounding_and_off_rank_routes",
+                )
+            ],
+            # All 12 supported persistent-tile cases. The other 20 combinations
+            # deliberately skip upstream: pre-routing requires wide output;
+            # wide output requires deferred token scales and the 128-wide tactic.
+            *[
+                "tests/prims_ts/test_moe_nvfp4_support.py::"
+                f"test_direct_nvfp4_persistent_tiles_preserve_per_token_scales[{case}]"
+                for case in (
+                    "False-False-False-0-tactic0",
+                    "False-False-False-0-tactic1",
+                    "False-False-False-2-tactic0",
+                    "False-False-False-2-tactic1",
+                    "False-False-True-0-tactic0",
+                    "False-False-True-0-tactic1",
+                    "False-False-True-2-tactic0",
+                    "False-False-True-2-tactic1",
+                    "False-True-True-0-tactic1",
+                    "False-True-True-2-tactic1",
+                    "True-True-True-0-tactic1",
+                    "True-True-True-2-tactic1",
+                )
+            ],
         ],
     ),
     "flashinfer_replay": ("flashinfer", ["tests/mamba/test_replayssm_materialize.py"]),
@@ -114,13 +146,29 @@ def main() -> int:
         repository, tests = SUITES[name]
         xml = report_dir / f"{name}.xml"
         xml.unlink(missing_ok=True)
-        command = [args.python, "-m", "pytest", "-q", "-ra", *tests, f"--junitxml={xml}"]
+        source_root = roots[repository].resolve()
+        cwd = source_root
+        pytest_args = ["-q", "-ra", *tests, f"--junitxml={xml}"]
+        if repository == "flashinfer":
+            # Preload the built runtime before pytest adds the test checkout to
+            # sys.path. Otherwise a wheel install gets shadowed by source files,
+            # and native cache entries rebuild whenever include paths change.
+            cwd = report_dir
+            pytest_args = [str(source_root / arg) if arg.startswith("tests/") else arg for arg in pytest_args]
+            bootstrap = (
+                "import flashinfer, pytest, sys; "
+                "print('FlashInfer runtime:', flashinfer.__file__, flush=True); "
+                "raise SystemExit(pytest.main(sys.argv[1:]))"
+            )
+            command = [args.python, "-c", bootstrap, *pytest_args]
+        else:
+            command = [args.python, "-m", "pytest", *pytest_args]
         started = time.monotonic()
         print(f"Running {name}", flush=True)
         with (report_dir / f"{name}.log").open("w") as log:
             result = subprocess.run(
                 command,
-                cwd=roots[repository],
+                cwd=cwd,
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
@@ -141,7 +189,8 @@ def main() -> int:
             "counts": counts,
             "returncode": result.returncode,
             "command": command,
-            "cwd": str(roots[repository].resolve()),
+            "cwd": str(cwd),
+            "source_root": str(source_root),
             "seconds": time.monotonic() - started,
         }
         report_path.write_text(json.dumps(report, indent=2))
