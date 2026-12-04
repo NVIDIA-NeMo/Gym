@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from nemo_gym import CACHE_DIR, RESULTS_DIR, WORKING_DIR, _resolve_under_cwd_or_install, component_search_roots
 from nemo_gym.artifacts.exporters import setup_exporters
 from nemo_gym.config.config_types import (
+    WORKSPACE_TRIAL_PACKAGES,
     AgentCompositionError,
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
@@ -1556,11 +1557,12 @@ the check."""
 
     def _place_sandbox_trials(self, config: DictConfig) -> None:
         """Keep the public agent endpoints and move whole-trial execution to a separate Environment Server."""
-        agent_types = {"anyswe_agent": "anyswe", "anyterminal_agent": "anyterminal"}
         for agent in self._agent_instances(config):
-            package = agent_types.get(agent.agent_type)
+            package = WORKSPACE_TRIAL_PACKAGES.get(agent.agent_type)
             profile = agent.server_config
             if package is None or profile.get("entrypoint") != "app.py" or profile.get("workspace_environment"):
+                continue
+            if agent.agent_type == "mini_swe_agent" and not profile.get("env"):
                 continue
             owner_name = f"{agent.name}_workspace_environment"
             if owner_name in config:
@@ -1589,6 +1591,20 @@ the check."""
                 "token_id_capture",
                 "session_close_timeout_seconds",
             }
+            if agent.agent_type == "mini_swe_agent":
+                # The app entrypoint may also accept native agent sessions.
+                public_keys.update(
+                    {
+                        "concurrency",
+                        "model",
+                        "step_limit",
+                        "step_timeout",
+                        "tool_servers",
+                        "tool_accesses",
+                        "sandbox_install_timeout_seconds",
+                        "sandbox_runner_timeout_seconds",
+                    }
+                )
             with open_dict(config):
                 config[owner_name] = {"environment_servers": {package: placement}}
             with open_dict(profile):

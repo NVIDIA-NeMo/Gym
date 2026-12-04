@@ -17,12 +17,12 @@ from typing import Any
 
 import pytest
 
-from nemo_gym.sandbox import SandboxExecResult, SandboxStatus
-from responses_api_agents.mini_swe_agent_2.sandbox_environment import (
+from environment_servers.mini_swe_2.sandbox_environment import (
     MiniSWESandboxEnvironment,
     MiniSWESandboxEnvironmentConfig,
     Submitted,
 )
+from nemo_gym.sandbox import SandboxExecResult, SandboxStatus
 
 
 def test_check_finished_raises_submitted_for_submit_sentinel() -> None:
@@ -171,3 +171,17 @@ def test_execute_returns_command_exit_code_as_observation(return_code: int) -> N
         "returncode": return_code,
         "exception_info": "",
     }
+
+
+def test_model_templates_and_saved_trajectories_only_receive_task_settings() -> None:
+    env = MiniSWESandboxEnvironment.__new__(MiniSWESandboxEnvironment)
+    env.config = MiniSWESandboxEnvironmentConfig(
+        image="fixture",
+        provider={"fixture": {"connection": {"headers": {"Authorization": "fixture-value"}}}},
+        spec={"env": {"RUNTIME_CREDENTIAL": "fixture-value"}},
+        env={"RUNTIME_CREDENTIAL": "fixture-value"},
+        cwd="/testbed",
+    )
+    assert env.get_template_vars()["cwd"] == "/testbed"
+    assert "fixture-value" not in str(env.get_template_vars())
+    assert "fixture-value" not in str(env.serialize())

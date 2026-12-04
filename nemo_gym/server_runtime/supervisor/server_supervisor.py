@@ -38,7 +38,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.client.server_client import ServerClient, ServerStatus
-from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV, ConfigError
+from nemo_gym.config.config_types import WORKSPACE_TRIAL_PACKAGES, WORKSPACE_TRIAL_TOKEN_ENV, ConfigError
 from nemo_gym.config.global_config import (
     DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS,
     DRY_RUN_KEY_NAME,
@@ -393,11 +393,11 @@ def _workspace_trial_tokens(servers: list[_ConfiguredServer]) -> dict[str, str]:
     owners = {
         server.top_level_path: secrets.token_urlsafe(32)
         for server in servers
-        if server.server_type == "environment_servers" and server.name in {"anyswe", "anyterminal"}
+        if server.server_type == "environment_servers" and server.name in WORKSPACE_TRIAL_PACKAGES.values()
     }
     tokens = dict(owners)
     for server in servers:
-        if server.server_type == "responses_api_agents" and server.name in {"anyswe_agent", "anyterminal_agent"}:
+        if server.server_type == "responses_api_agents" and server.name in WORKSPACE_TRIAL_PACKAGES:
             binding = server.config.get("workspace_environment")
             if binding and binding.get("name") in owners:
                 tokens[server.top_level_path] = owners[binding.name]

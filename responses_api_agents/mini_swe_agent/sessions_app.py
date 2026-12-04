@@ -1,11 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Entrypoint for mini-SWE agent sessions alone, which need no Ray.
-
-Gym starts Ray for a server whose class declares ``ray_enabled = True``, as ``app.py`` does for the SWE-Gym ``/run``
-pipeline. Agent sessions run mini-SWE in the task sandbox, so this entrypoint serves the same agent without Ray and
-refuses ``/run``. ``configs/mini_swe_agent_sandboxed.yaml`` starts it.
-"""
+"""Serve native mini-SWE sessions. The SWE-Gym configuration submits complete trials to its Environment Server."""
 
 from typing import ClassVar
 
@@ -23,7 +18,7 @@ class MiniSWESessionsAgent(MiniSWEAgent):
     calls_model_from_sandbox: ClassVar[bool] = True
 
     async def run(self, body: MiniSWEAgentRunRequest) -> MiniSWEAgentVerifyResponse:
-        raise HTTPException(422, "mini-SWE /run needs Ray; start it from app.py (configs/mini_swe_agent.yaml)")
+        raise HTTPException(422, "mini-SWE /run requires the SWE-Gym Environment Server in configs/mini_swe_agent.yaml")
 
 
 if __name__ == "__main__":
