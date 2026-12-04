@@ -124,16 +124,34 @@ still require reconciliation. After two delivered reviews, unresolved scoring
 stays unscored. Judge endpoint, model and credential presence are checked before
 policy generation.
 
-For a vLLM-backed model requiring maximum reasoning effort, set
-`policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=max` in the
-run configuration. The stock model server sends `chat_template_kwargs.reasoning_effort: max`,
-using the same wire field as Gym's vLLM adapter. This selects the distinct
-`adaptive_first_complete_max_effort_v1` profile. Leaving the setting unset omits that
-field and retains the original request. Temperature 0.7, the delivery schedule,
-wrapper, criteria and judge settings stay unchanged. Use a new run directory;
-resuming across these effort settings is rejected. This parameter requires an
+To run a vLLM-backed model at a reasoning effort, set
+`policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort` to
+`medium`, `high` or `max` in the run configuration. The stock model server sends
+`chat_template_kwargs.reasoning_effort`, using the same wire field as Gym's vLLM adapter.
+Each effort selects its own profile: `adaptive_first_complete_medium_effort_v1`,
+`adaptive_first_complete_high_effort_v1` or `adaptive_first_complete_max_effort_v1`.
+Leaving the setting unset omits that field and retains the original request. Temperature 0.7,
+the delivery schedule, wrapper, criteria and judge settings stay unchanged. Use a new run
+directory; resuming across these effort settings is rejected. This parameter requires an
 endpoint that honors vLLM chat-template kwargs; an endpoint accepting the JSON
-alone does not establish that it applied maximum effort.
+alone does not establish that it applied the effort. Any other effort is refused before any work.
+
+An endpoint that refuses `chat_template_kwargs`, such as a hosted API behind an
+OpenAI-compatible gateway, reads the request's own `reasoning_effort` field. For such an
+endpoint set `policy_model.responses_api_models.vllm_model.extra_body.reasoning_effort`
+instead; the same three efforts and profiles apply. Set the effort in one of the two places,
+not in both. The request still carries temperature 0.7 and the schedule's seed; whether a
+hosted API applies them is its own behavior, so record it with the run.
+
+A model whose own output-token limit is below the schedule's 131072 refuses those attempts.
+Set the Resources Server's `policy_output_token_limit` to that limit: every attempt then asks
+for at most that many tokens, for example `(17,32768), (17,65536), (17,128000), (29,128000),
+(43,128000)` at 128000. The seeds and the number of attempts stay unchanged, so a limit at or
+below 65536 repeats one request in consecutive attempts. The run record keeps the limit and a
+resume across a different limit is rejected. A run at a limit differs from the unlimited
+schedule only for answers longer than the limit. Only the adaptive driver of the `config.yaml`
+profile reads the setting: the driver refuses it with `raw_receipt.yaml`, and `native.yaml`
+does not use it.
 
 Every run fingerprints model settings, source bytes and dependencies. Resume
 requires matching settings and rejects ambiguous in-flight receipts. A resume that
@@ -188,7 +206,8 @@ resolved-only mean reward for complete accuracy.
 `config.yaml` uses Gym's standard `vllm_model` for the frozen seeded adaptive
 schedule. Select it with `--model-type vllm_model`, just like other benchmarks.
 The driver supplies each seed through the client's existing `metadata.extra_body`
-interface. Configure maximum reasoning through `chat_template_kwargs`; reasoning
+interface. Configure a reasoning effort through `chat_template_kwargs`, or through
+`extra_body` for an endpoint that refuses that field; reasoning
 stays in Responses reasoning items, separate from the final answer.
 
 The `single_agent_turn_legacy` Environment Server accepts the existing flat rows

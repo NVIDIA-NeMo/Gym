@@ -23,7 +23,15 @@ DEFAULT_DATA_DIR = Path.home() / ".cache/nemo-gym/agentic_if_realworld/1.0.0"
 BASE_INPUT_STRINGS = judge.input_strings
 TRANSPORT_VERSION = "exact-payload-binding-enum-transport-v2"
 PHASES = ((17, 32768), (17, 65536), (17, 131072), (29, 131072), (43, 131072))
+REASONING_EFFORTS = ("medium", "high", "max")
 UNDELIVERED = "no_complete_model_delivery"
+
+
+def schedule(output_token_limit: int | None = None) -> tuple[tuple[int, int], ...]:
+    """Return the (seed, maximum-output-token) attempts, none above the policy model's own output-token limit."""
+    if output_token_limit is None:
+        return PHASES
+    return tuple((seed, min(cap, output_token_limit)) for seed, cap in PHASES)
 
 
 def read(path: Path) -> dict:

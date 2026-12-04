@@ -12,7 +12,7 @@ from responses_api_models.agentic_if_text import app
 
 
 @pytest.mark.parametrize("reported", [None, {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}])
-@pytest.mark.parametrize("reasoning_effort", [None, "max"])
+@pytest.mark.parametrize("reasoning_effort", [None, "medium", "high", "max"])
 def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, monkeypatch, reported, reasoning_effort):
     create(tmp_path / "data")
     dataset = Dataset(tmp_path / "data", synthetic=True)
@@ -51,7 +51,7 @@ def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, mo
     if reasoning_effort is None:
         assert "chat_template_kwargs" not in requests[0]
     else:
-        assert requests[0]["chat_template_kwargs"] == {"reasoning_effort": "max"}
+        assert requests[0]["chat_template_kwargs"] == {"reasoning_effort": reasoning_effort}
     assert requests[0]["temperature"] == 0.7 and "top_p" not in requests[0]
     if reported is None:
         assert result.usage is None

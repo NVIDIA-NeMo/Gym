@@ -29,7 +29,7 @@ class TextModelConfig(BaseResponsesAPIModelConfig):
     model: str
     receipt_dir: str
     api_key_env: str = "AGENTIC_IF_POLICY_API_KEY"
-    reasoning_effort: Literal["max"] | None = None
+    reasoning_effort: Literal["medium", "high", "max"] | None = None
 
 
 class TextModel(SimpleResponsesAPIModel):
