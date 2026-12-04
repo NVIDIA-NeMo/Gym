@@ -2023,7 +2023,7 @@ COMMANDS = {
                     help="The submission's run directory: when this machine's job index lacks the submission, its "
                     "entry is restored from the run's gym-job.json (checked to be this submission's and this "
                     "directory's) and the restore is journaled in the index. This writes the index, also with "
-                    "--inspect.",
+                    "--inspect. When the index has the submission in another run directory, the command is refused.",
                 ),
             ),
             Flag(

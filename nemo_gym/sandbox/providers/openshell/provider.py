@@ -48,6 +48,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxCreateVerificationError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSpec,
     SandboxStatus,
 )
@@ -356,20 +357,24 @@ class OpenShellProviderOptions:
         if isinstance(providers, str):
             providers = [providers]
         if not isinstance(providers, (list, tuple)):
-            raise TypeError(f"provider_options['providers'] must be a string or list, got {type(providers).__name__}")
+            raise SandboxProviderOptionTypeError(
+                f"provider_options['providers'] must be a string or list, got {type(providers).__name__}"
+            )
         policy = options.get("policy")
         if policy is not None and not isinstance(policy, (str, Mapping)):
-            raise TypeError(
+            raise SandboxProviderOptionTypeError(
                 f"provider_options['policy'] must be a policy YAML path or a mapping, got {type(policy).__name__}"
             )
         template_resources = options.get("template_resources") or {}
         if not isinstance(template_resources, Mapping):
-            raise TypeError(
+            raise SandboxProviderOptionTypeError(
                 f"provider_options['template_resources'] must be a mapping, got {type(template_resources).__name__}"
             )
         driver_config = options.get("driver_config") or {}
         if not isinstance(driver_config, Mapping):
-            raise TypeError(f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}")
+            raise SandboxProviderOptionTypeError(
+                f"provider_options['driver_config'] must be a mapping, got {type(driver_config).__name__}"
+            )
         return cls(
             providers=[str(p) for p in providers],
             policy=policy,

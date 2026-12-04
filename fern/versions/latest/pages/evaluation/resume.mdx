@@ -26,7 +26,7 @@ boundaries. Other headers, custom configuration fields, and task parameters rema
 should not assume arbitrary credential names are automatically excluded. Gym resolves configuration
 for the materialized agents, their selected Environment Servers, and referenced servers; unused server configurations need not resolve in the collector.
 Changing a model, sampling settings, task data paths, prompts, tasks, or Environment Server orchestration does invalidate saved results.
-Memory retention, resident-task limits, dispatch budgets, longest-first scheduling, and explicit retry controls can change on resume without changing task identity.
+Memory retention, resident-task limits, dispatch budgets, longest-first scheduling, explicit retry controls, and `environment_protocol_violation_stop_after` can change on resume without changing task identity.
 
 Keep the manifest, materialized inputs, rollout output, and failure sidecar together.
 Before dispatch, Gym atomically reserves the next execution number in the manifest. It then appends and flushes each
