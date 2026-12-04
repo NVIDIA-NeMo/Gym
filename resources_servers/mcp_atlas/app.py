@@ -27,7 +27,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Optional
+from typing import Annotated, Any, ClassVar, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr, field_validator
@@ -141,6 +141,9 @@ class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
     # Judge calls per claim until one gives a readable verdict; upstream also makes 8.
     judge_max_attempts: PositiveInt = 8
     pass_threshold: float = 0.75
+    # What ``reward`` is: "pass" is 1 when coverage reaches pass_threshold, else 0 (the upstream pass rate);
+    # "coverage" is the claim coverage itself, a graded signal for training. Both report coverage and passed.
+    reward_mode: Literal["pass", "coverage"] = "pass"
     mask_service_errors: bool = True
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
@@ -167,7 +170,10 @@ class MCPAtlasVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
 
     coverage: float
+    # Whether coverage reached pass_threshold, whichever reward_mode produced ``reward``.
+    passed: bool
     passed_at_0_50: bool
+    reward_mode: str
     n_claims: int
     verdicts: list[dict[str, Any]]
     tool_calls: int
@@ -580,6 +586,7 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                 judged = claims and answer.strip() and not answer.startswith("ERROR:") and not sandbox_down
                 verdicts = await self._judge_claims(claims, answer) if judged else []
                 score = coverage(verdicts, len(claims)) if judged else 0.0
+                passed = score >= self.config.pass_threshold
                 masked = bool(kinds & set(HARD_FAILURES)) or (
                     self.config.mask_service_errors and bool(kinds & set(SOFT_FAILURES))
                 )
@@ -589,8 +596,10 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                 fields = body.model_dump(exclude=computed)
                 return MCPAtlasVerifyResponse(
                     **fields,
-                    reward=1.0 if score >= self.config.pass_threshold else 0.0,
+                    reward=score if self.config.reward_mode == "coverage" else float(passed),
                     coverage=score,
+                    passed=passed,
+                    reward_mode=self.config.reward_mode,
                     passed_at_0_50=score >= 0.5,
                     n_claims=len(claims),
                     verdicts=verdicts,

@@ -681,7 +681,7 @@ class JobConfig(_StrictModel):
 
 class OtelConfig(_StrictModel):
     """An OpenTelemetry collector beside every benchmark job: scrapes each model service's
-    Prometheus `/metrics`, receives OTLP from the job's own processes on :4317/:4318, and ships
+    Prometheus `/metrics`, receives OTLP from the job's own processes on ports the job picks, and ships
     both to an OTLP/HTTP backend while keeping a copy under `<job dir>/otel/`. On by default, so
     a run is observable unless it opts out. Remote export needs `endpoint`, `service_name` and
     a token from the submitting shell; without the token, only the local copies are written."""
