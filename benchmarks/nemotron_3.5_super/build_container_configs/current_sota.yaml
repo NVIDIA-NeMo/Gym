@@ -25,6 +25,8 @@ gym:
     --config benchmarks/nemotron_3.5_super/batch_configs/swe_20261118.yaml
     --config benchmarks/nemotron_3.5_super/batch_configs/swe_8n-11.yaml
     --config benchmarks/swebench/verified/opencode.yaml
+    --config benchmarks/swebench/pro/opencode.yaml
+    --config benchmarks/deepswe/opencode.yaml
     ++input_jsonl_fpath=null
 
 vllm:

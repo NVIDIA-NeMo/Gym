@@ -41,6 +41,16 @@ deepswe_opencode_agent:
   responses_api_agents:
     opencode_agent:
       sandbox_executable_path: /mnt/s3-data/data/bxyu/opencode/opencode-linux-x64
+      # DeepSWE stages its own pinned ripgrep in the sandbox; do not also upload the shared host copy.
+      local_ripgrep_binary_path: null
+
+deepswe_opencode_resources_server:
+  resources_servers:
+    deepswe:
+      sandbox_config:
+        metadata:
+          # The agent sandbox has no internet access and needs the mounted OpenCode binary.
+          nemo.nvidia.com/s3-hostpath: "true"
 
 swebench_pro_opencode_agent:
   responses_api_agents:
@@ -48,6 +58,14 @@ swebench_pro_opencode_agent:
       # Pro includes musl images. Use the adapter's verified platform-specific installer instead of a glibc-only pin.
       sandbox_executable_path: null
       sandbox_executable_sha256: null
+
+swebench_pro_opencode_agent_resources_server:
+  resources_servers:
+    swebench_pro:
+      sandbox_config:
+        metadata:
+          # The platform-specific installer does not use the mounted OpenCode binary.
+          nemo.nvidia.com/s3-hostpath: "false"
 
 terminal_bench_2_1_opencode_agent:
   responses_api_agents:
