@@ -30,6 +30,7 @@
 # limitations under the License.
 import logging
 import os
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
 
@@ -531,6 +532,19 @@ class TestServerClient:
         # Outside a run there is nothing to send.
         assert RUN_TOKEN_HEADER not in (without_token.kwargs.get("headers") or {})
 
+    async def test_a_call_whose_path_this_server_did_not_choose_goes_without_the_runs_token(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A tool call a model selected can name any path, /verify among them, so it goes without the run's token."""
+        server_client = ServerClient(
+            head_server_config=BaseServerConfig(host="head", port=11000),
+            global_config_dict=DictConfig({"remote_server": {"a": {"b": {"host": "xyz", "port": 54321}}}}),
+        )
+        monkeypatch.setenv(RUN_TOKEN_ENV, "the-token")
+
+        assert await sent_run_token(server_client, monkeypatch) == "the-token"
+        assert await sent_run_token(server_client, monkeypatch, send_run_token=False) is None
+
     def test_a_process_the_launcher_did_not_start_reads_the_runs_token_from_its_file(
         self, monkeypatch: MonkeyPatch, tmp_path
     ) -> None:
@@ -587,6 +601,19 @@ class TestServerClient:
         ServerClient.load_from_global_config()
 
         assert RUN_TOKEN_ENV not in os.environ
+
+
+async def sent_run_token(
+    client: ServerClient, monkeypatch: MonkeyPatch, *, server_name: str = "remote_server", **kwargs: Any
+) -> str | None:
+    """The run's token that ``client``'s next call to ``server_name`` sends, or None when it sends none."""
+    request_mock = AsyncMock(return_value="ok")
+    monkeypatch.setattr(
+        "nemo_gym.client.http_client.get_global_aiohttp_client",
+        MagicMock(return_value=MagicMock(request=request_mock)),
+    )
+    await client.post(server_name=server_name, url_path="/verify", json={}, **kwargs)
+    return (request_mock.await_args.kwargs.get("headers") or {}).get(RUN_TOKEN_HEADER)
 
 
 class TestPollForStatus:

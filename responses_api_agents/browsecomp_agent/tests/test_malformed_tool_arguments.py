@@ -119,8 +119,10 @@ class _FakeServerClient:
         self._model_responses = list(model_responses)
         self.model_bodies = []
         self.tool_paths = []
+        # Whether each tool call was sent with the run's token (ServerClient's send_run_token).
+        self.tool_run_tokens = []
 
-    async def post(self, server_name=None, url_path=None, json=None, cookies=None):
+    async def post(self, server_name=None, url_path=None, json=None, cookies=None, send_run_token=True):
         http = MagicMock()
         http.ok = True
         http.status = 200
@@ -131,6 +133,7 @@ class _FakeServerClient:
             http.read = AsyncMock(return_value=jsonlib.dumps(payload).encode())
         else:
             self.tool_paths.append(url_path)
+            self.tool_run_tokens.append(send_run_token)
             http.content.read = AsyncMock(return_value=b'{"results_string": "tool result"}')
         return http
 
@@ -259,6 +262,8 @@ class TestWellFormedArgumentsUnaffected:
         )
         result = await _run(agent, [SYSTEM, USER])
         assert fake.tool_paths == ["/search"]
+        # The model named the path, so the call goes without the run's token.
+        assert fake.tool_run_tokens == [False]
         # The results_string envelope is still unwrapped for the model.
         assert _fn_call_outputs(result) == ["tool result"]
 

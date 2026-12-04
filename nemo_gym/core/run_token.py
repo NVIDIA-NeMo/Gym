@@ -18,7 +18,8 @@ Code in a sandbox can often reach a run's servers over the network, and a caller
 the run's servers: a provider's port forwarder makes sandbox traffic arrive from loopback. So the launcher
 (``ServerSupervisor``) makes one token per run, and every server it starts inherits it through the environment
 (``RUN_TOKEN_ENV``). ``ServerClient`` sends it in ``RUN_TOKEN_HEADER`` with every call, and a server that requires it
-answers its orchestration routes only for a caller that sends it (``SimpleServer.run_token_routes``).
+answers its orchestration routes only for a caller that sends it (``SimpleServer.run_token_routes``). A call whose
+path a model chose, such as an agent's call of the tool a model selected, goes without it (``send_run_token=False``).
 
 The token never enters the config, so the head server never serves it. A sandbox provider that passes its own
 environment on to the code it runs drops the variable (``nemo_gym.core.run_session_secrets``). Clients that run as other
