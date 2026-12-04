@@ -622,6 +622,39 @@ gym eval run \
   `fetch_web_page` returns a tool error at 300 s; `mcp_tool_timeout_seconds` (300) can only lower it.
 - Change a harness setting with `++gdpval_openhands_agent.responses_api_agents.openhands_agent.<key>=<value>`.
 
+`benchmarks/gdpval/hermes.yaml` runs [Hermes](../../responses_api_agents/hermes_agent/README.md) the same way. Hermes
+sends no top_p, and no temperature unless the request sets one, so set them on the model server as for Pi:
+
+```bash
+export PERSIST_DELIVERABLES_DIR=$PWD/output/gdpval_hermes/deliverables
+gym eval prepare --benchmark gdpval/hermes
+gym eval run \
+    --model-type vllm_model \
+    --benchmark gdpval/hermes \
+    --split benchmark \
+    --output results/gdpval_hermes.jsonl \
+    --model-url <vllm_base_url> \
+    --model-api-key <vllm_api_key> \
+    --model <served_model_name> \
+    '++policy_model.responses_api_models.vllm_model.sampling_overrides={temperature: 1.0, top_p: 0.95}'
+```
+
+- The rows, the task tools and the deliverables directory work as for Pi, and these are not AA v2 scores either.
+  The model sees the task tools as `mcp__gdpval_resources_server__<tool>`, next to Hermes' `terminal`, `file` and
+  `code_execution` toolsets.
+- As for Codex, `finish` does not end the run: Hermes continues until the model replies without a tool call or
+  reaches `max_turns` (250). A later `finish` or `abandon_task_finish` replaces the recorded call, and the files are
+  collected when the run ends.
+- A run that reaches its timeout (`sandbox_runner_timeout_seconds`) reports `stop_reason: wall_time`, as a Pi run
+  does, so GDPVal treats it as `agent_timeout`, even after a `finish`.
+- The agent server builds the Hermes runtime on its own host at the first seed and uploads it, so the task sandbox
+  needs no egress for the install.
+- Hermes stops each task-tool call after 300 seconds, its default, so a slower `web_search` or `fetch_web_page`
+  returns a tool error.
+- Hermes rejects `top_p` and `max_output_tokens` in the request, so every row fails if `gym eval run` gets `--top-p`
+  or `--max-output-tokens`. Change a harness setting with
+  `++gdpval_hermes_agent.responses_api_agents.hermes_agent.<key>=<value>`.
+
 ## Multi-judge panel
 
 By default every GDPVal deliverable is graded by a **panel** of frontier LLM
