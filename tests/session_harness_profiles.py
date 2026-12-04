@@ -48,6 +48,7 @@ IMAGE = "registry.example.invalid/sandbox:1"
 # Values for the harness settings a restricted profile requires (`???`): a restricted sandbox cannot download the
 # harness, so the image carries its runtime or binary.
 REQUIRED_SETTING_VALUES = {
+    "runtime_archive": "/opt/harness-runtime/runtime.tar.gz",
     "sandbox_runtime_dir": "/opt/harness-runtime",
     "sandbox_executable_path": "/opt/harness/bin/harness",
     "sandbox_executable_sha256": "0" * 64,
@@ -55,6 +56,9 @@ REQUIRED_SETTING_VALUES = {
 
 # Adapter directory name -> (agent class, its config class).
 HARNESSES = {
+    "goose_agent": ("GooseAgent", "GooseAgentConfig"),
+    "kimi_code_agent": ("KimiCodeAgent", "KimiCodeAgentConfig"),
+    "qwen_code_agent": ("QwenCodeAgent", "QwenCodeAgentConfig"),
     "pi_agent": ("PiAgent", "PiAgentConfig"),
     "opencode_agent": ("OpenCodeAgent", "OpenCodeAgentConfig"),
     "codex_agent": ("CodexAgent", "CodexAgentConfig"),
@@ -66,6 +70,9 @@ HARNESSES = {
 
 
 ENVIRONMENT_OWNED_HARNESSES = {
+    "goose_agent",
+    "kimi_code_agent",
+    "qwen_code_agent",
     "opencode_agent",
     "pi_agent",
     "codex_agent",

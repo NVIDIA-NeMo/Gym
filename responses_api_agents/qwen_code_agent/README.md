@@ -66,7 +66,7 @@ gym eval run --no-serve \
 | `timeout` | `3600` | Seconds per activation, children included, enforced by the sandbox's process supervisor. |
 | `exclude_tools` | `[web_fetch, web_search]` | Extra `--exclude-tools`. The web tools are off by default, so tasks are solved without looking answers up online. Set `[]` to turn web access on. A configured list replaces the default. |
 | `settings` | `{}` | Merged under the generated settings (the model routes it sets win). Its `model.generationConfig` (for example `contextWindowSize`, `samplingParams.max_tokens`, `extra_body`) is copied into every model route, because a route's own `generationConfig` wins per field over the top-level block. |
-| `network_access` | `inherit` | Egress of an agent-owned sandbox. `model_only` allows only the model servers' host and requires `runtime_archive`. |
+| `network_access` | `inherit` | Egress of an environment-owned sandbox. `model_only` allows only the model servers' host and requires `runtime_archive`. |
 
 `subagent_model` works by writing a user-level `general-purpose` agent definition with that `model`. Its system
 prompt is the built-in one, copied from Qwen Code 0.25.1 into [general-purpose-agent.md](general-purpose-agent.md).
@@ -95,12 +95,7 @@ task's `HOME`. The settings load at Qwen Code's system scope (`QWEN_CODE_SYSTEM_
 repository's `.qwen/settings.json`. The models.dev catalog refresh is off. `SandboxAccess.env` is forwarded, except `QWEN_*`, `OPENAI_*` and the adapter's
 `NEMO_GYM_MODEL_API_KEY`. Close removes only the session directory.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model servers' host (every port). npm cannot
-reach its registry then, so the configuration requires `runtime_archive`. The
-OpenSandbox policy is set when the sandbox is created, so a session that borrows a task sandbox rejects any value
-other than `inherit`, as does a provider without network policies, an explicit
-`sandbox_config.provider_options.network_policy`, or a `subagent_model_server` on another host. Qwen Code uses no tool
-grants, so `model_and_tools` is rejected. Each refusal fails the seed with HTTP 422.
+The Environment Server applies the profile’s `network_access: model_only` policy when it creates the task sandbox. The sandbox can reach the model host on any port. This harness uses its own tools and does not accept remote tool grants. Package Qwen Code with `build_runtime.sh` and set `runtime_archive` so setup works without npm registry access. A separate `subagent_model_server` must share the policy model’s host.
 
 ## Requests, results and outcomes
 

@@ -1939,6 +1939,9 @@ the check."""
             for agent in self._agent_instances(config)
             if agent.agent_type
             in {
+                "goose_agent",
+                "kimi_code_agent",
+                "qwen_code_agent",
                 "opencode_agent",
                 "pi_agent",
                 "codex_agent",
@@ -1996,6 +1999,18 @@ the check."""
                         spec.update(network="hosts_only", allowed_hosts=[host])
                     else:
                         raise ConfigError(f"{agent.name}: configure a model_server for {network} sandbox egress")
+                if agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
+                    if network == "model_and_tools":
+                        raise ConfigError(f"{agent.name}: this harness does not consume remote tool grants")
+                    if network == "model_only":
+                        if agent.agent_type == "qwen_code_agent" and not profile.get("runtime_archive"):
+                            raise ConfigMissingValuesError(
+                                f"{agent.name}.responses_api_agents.qwen_code_agent.runtime_archive is required "
+                                "when Qwen Code cannot reach the npm registry"
+                            )
+                        if profile.get("subagent_model_server"):
+                            with open_dict(profile):
+                                profile.require_same_subagent_host = True
                 if network == "model_and_tools":
                     if agent.agent_type == "claude_code_agent":
                         raise ConfigError("Claude Code does not consume remote tool grants")
@@ -2025,6 +2040,16 @@ the check."""
                         profile.get("sandbox_install_timeout_seconds", 900)
                         + profile.get("sandbox_runner_timeout_seconds", 28800)
                         + 600,
+                    )
+                elif agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
+                    default_timeout = 7200 if agent.agent_type == "kimi_code_agent" else 3600
+                    spec.setdefault(
+                        "ttl_s",
+                        int(
+                            profile.get("sandbox_install_timeout_seconds", 900)
+                            + profile.get("timeout", default_timeout)
+                            + 600
+                        ),
                     )
                 elif agent.agent_type == "terminus_2_agent":
                     spec.setdefault(
