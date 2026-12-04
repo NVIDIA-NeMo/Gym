@@ -693,9 +693,10 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
         default=False,
         description=(
             "Leave out of Pi's system prompt the part that points at Pi's documentation, whose paths name the "
-            "runtime's folder (a <docs> section in Pi 1.5.2), and the line with the machine's date that Pi 0.80 adds, "
-            "for tasks whose prompt sets their own time. The rest of the prompt stays; a prompt without either, as "
-            "under system_prompt_mode replace on Pi 1.5.2, goes to the model as Pi builds it."
+            "runtime's folder (a <docs> section in Pi 1.5.2), and the line with the machine's date that Pi 0.80 adds "
+            "before the working directory at the end of its prompt, for tasks whose prompt sets their own time. The "
+            "rest of the prompt stays, the task's own instructions and any date line of theirs included; a prompt "
+            "without either part, as under system_prompt_mode replace on Pi 1.5.2, goes to the model as Pi builds it."
         ),
     )
     timeout: int = Field(default=900, gt=0)
@@ -1134,11 +1135,13 @@ class PiAgent(SimpleResponsesAPIAgent):
         extensions = [
             "remaining-context.mjs" if self.config.output_token_policy == "remaining_context" else "output-limit.mjs"
         ]
+        # Before the runtime guards, which add to the system prompt: plain-prompt.mjs finds Pi 0.80's date line by its
+        # place at the end of the prompt Pi built.
+        if self.config.plain_system_prompt:
+            extensions.append("plain-prompt.mjs")
         if self.config.enable_tools and self.config.sandbox_runtime_guards:
             extensions.append("runtime-guards.mjs")
         extensions.append("outcome.mjs")
-        if self.config.plain_system_prompt:
-            extensions.append("plain-prompt.mjs")
         if mcp:
             extensions.append("gym_mcp.mjs")
         if self.config.session_prompt_cache_key:
