@@ -195,8 +195,9 @@ Mismatches fail visibly and never fall back to the network.
 
 ### OpenCode in a lent sandbox
 
-With `sandbox_provider` set, each episode's seed lends the harness a sandbox, and `task_images_in_sandbox` decides
-whether it holds the task images. Two configs run OpenCode this way:
+The Environment Server creates one workspace per episode and closes it after grading. With
+`task_images_in_sandbox` enabled, the Resources Server uploads the task images once. Restored workspaces keep their
+existing files. Both OpenCode configurations use this lifecycle.
 
 - `benchmarks/agentic_mme/opencode.yaml`: the sandbox holds the task images under `images/`, and OpenCode works on
   them with its own shell, Python (OpenCV, NumPy and Pillow) and read tool. Its scores are a separate track.

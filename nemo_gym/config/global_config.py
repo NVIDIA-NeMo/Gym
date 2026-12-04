@@ -1881,7 +1881,12 @@ the check."""
                     nested_terminal[name] = backend.get("name")
             block = entries.get("terminal_bench_2_1")
             visual_package = next(
-                (key for key in ("aga_visual_tasks", "visual_coding_opencode", "chartography") if key in entries), None
+                (
+                    key
+                    for key in ("aga_visual_tasks", "agentic_mme", "visual_coding_opencode", "chartography")
+                    if key in entries
+                ),
+                None,
             )
             visual = entries.get(visual_package) if visual_package else None
             if isinstance(visual, DictConfig):
@@ -1945,19 +1950,23 @@ the check."""
                         spec["image"] = resource.get("sandbox_image") or spec.get("image")
                         spec["network"] = "model_only"
                         spec["model_server"] = resource.get("model_server", "policy_model")
-                    elif spec["network"] == "model_only":
+                    elif spec["network"] in {"model_only", "model_and_tools"}:
                         model = (resource.get("sandbox_model_server") or {}).get("name")
                         if not model:
-                            raise ConfigError(f"{name}: a model_only workspace needs sandbox_model_server")
+                            raise ConfigError(f"{name}: a restricted workspace needs sandbox_model_server")
                         spec["model_server"] = model
+                        if spec["network"] == "model_and_tools":
+                            if visual_profiles[name] != "agentic_mme" or not resource.get("expose_tools_over_mcp"):
+                                raise ConfigError(f"{name}: model_and_tools needs expose_tools_over_mcp")
+                            spec["tool_servers"] = [name]
                     if (
                         existing is not None
-                        and spec["network"] == "model_only"
+                        and spec["network"] != "inherit"
                         and (
-                            existing.get("network") != "model_only"
+                            existing.get("network") != spec["network"]
                             or existing.get("model_server") != spec["model_server"]
                             or existing.get("allowed_hosts")
-                            or existing.get("tool_servers")
+                            or list(existing.get("tool_servers") or []) != spec.get("tool_servers", [])
                         )
                     ):
                         raise ConfigError(f"{name}: the environment must enforce the visual profile's egress")
