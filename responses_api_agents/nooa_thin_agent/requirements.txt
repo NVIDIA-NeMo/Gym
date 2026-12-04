@@ -1,0 +1,14 @@
+-e nemo-gym[dev,sandbox] @ ../../
+jsonschema>=4.25.1,<5
+# NOOA and its Gym harness module (nooa_bench.gym), pinned to one source commit.
+# Spike pin: labs-OO-Agents rewrite f4e0a0d2 (PR #491) + the thin-harness commit (branch
+# spike/gym-thin-harness-f4e0a0d2). The baseline arm uses the same harness on 7f9a09dc
+# (spike/gym-thin-harness-7f9a09dc @ 024d31630f923cfb40a00ba194bc6b89cf6bd74a).
+nooa @ https://github.com/furgalep/labs-OO-Agents/archive/9c6a5bd75bb2d91a09853ca8a8ec69a556a9fdae.tar.gz
+nooa-cli @ https://github.com/furgalep/labs-OO-Agents/archive/9c6a5bd75bb2d91a09853ca8a8ec69a556a9fdae.tar.gz#subdirectory=packages/nooa-cli
+nooa-bench @ https://github.com/furgalep/labs-OO-Agents/archive/9c6a5bd75bb2d91a09853ca8a8ec69a556a9fdae.tar.gz#subdirectory=packages/nooa-bench
+nooa-atom @ https://github.com/furgalep/labs-OO-Agents/archive/9c6a5bd75bb2d91a09853ca8a8ec69a556a9fdae.tar.gz#subdirectory=packages/nooa-atom
+# cryptography is excluded by nemo-gym; overrides.txt re-enables it (uv>=0.11.24 propagates the exclusion).
+cryptography>=43
+# The override in overrides.txt lifts nemo-gym's mcp<2 pin for this venv.
+mcp>=2.2.0,<3

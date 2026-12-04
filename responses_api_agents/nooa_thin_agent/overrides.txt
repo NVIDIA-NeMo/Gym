@@ -1,0 +1,5 @@
+# nemo-gym pins mcp<2 for mcp_auto_exposure; litellm's Responses path (used by NOOA) imports MCP v2 types.
+mcp>=2.2.0,<3
+# nemo-gym's [tool.uv] exclude-dependencies drops cryptography (an mlflow trim), and on uv>=0.11.24
+# the exclusion propagates to server venvs. mcp>=2.2 imports it; only an override can re-enable it.
+cryptography>=43
