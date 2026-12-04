@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -218,6 +220,21 @@ class TestApp:
         assert payload["web_tools"]["exclude_domains"] == ["huggingface.co", "hf.co"]
         assert payload["web_tools"]["blocked_url_substrings"] == ["/leaked/"]
         assert "exclusions_fpath" not in payload["web_tools"]
+
+    def test_the_readme_exclusion_file_path_loads_from_the_agent_directory(self, monkeypatch) -> None:
+        # The agent server starts in its own directory, which the README's relative path starts from.
+        agent_dir = Path(__file__).resolve().parents[1]
+        (documented,) = re.findall(r"exclusions_fpath: (\S+)", (agent_dir / "README.md").read_text())
+        monkeypatch.chdir(agent_dir)
+        web_tools = {"base_url": "http://search.test", "exclusions_fpath": documented}
+
+        agent = StirrupAgentWrapper(
+            config=_make_config(web_tools=web_tools), server_client=MagicMock(spec=ServerClient)
+        )
+
+        notices = json.loads((agent_dir / documented).read_text())["notices"]
+        domains = [rule["value"] for notice in notices for rule in notice["properties"] if rule["type"] == "domain"]
+        assert domains and agent.web_tools_settings["exclude_domains"] == domains
 
     def test_web_tools_take_no_api_key(self) -> None:
         # The runner runs in the sandbox, so a key in its settings would reach the sandbox.

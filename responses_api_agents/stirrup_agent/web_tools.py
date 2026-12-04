@@ -73,6 +73,26 @@ def truncate(text: str, limit: int) -> str:
     )
 
 
+def _text(value: object) -> str:
+    """A reply field as text: a string as it is, anything else as no text."""
+    return value if isinstance(value, str) else ""
+
+
+def _highlights(value: object) -> list[str]:
+    """A result's highlights that are strings; a field that is not a list has none."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _results(data: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The reply's results that are objects, no results when it has none, or None when ``results`` is not a list."""
+    results = data.get("results")
+    if results is None:
+        return []
+    if not isinstance(results, list):
+        return None
+    return [row for row in results if isinstance(row, dict)]
+
+
 class WebGuard:
     """Refuse blocked queries and URLs, and drop the search results that mention them."""
 
@@ -100,10 +120,12 @@ class WebGuard:
         return any(host == domain or host.endswith("." + domain) for domain in self._domains)
 
     def keeps(self, result: dict[str, Any]) -> bool:
-        if self.blocks_url(str(result.get("url") or "")):
+        if self.blocks_url(_text(result.get("url"))):
             return False
-        texts = [result.get("title"), result.get("text"), result.get("summary"), *(result.get("highlights") or [])]
-        return not any(self.blocks(str(text)) for text in texts if text)
+        texts = [_text(result.get(key)) for key in ("title", "text", "summary")] + _highlights(
+            result.get("highlights")
+        )
+        return not any(self.blocks(text) for text in texts if text)
 
 
 class WebTools:
@@ -143,13 +165,16 @@ class WebTools:
         data, failure = await self._post("/search", body)
         if data is None:
             return f"<error>search failed: {failure}</error>"
-        rows = [row for row in data.get("results") or [] if isinstance(row, dict) and self._guard.keeps(row)]
+        rows = _results(data)
+        if rows is None:
+            return "<error>search failed: a reply whose results are not a list</error>"
         results = "\n".join(
-            f"<result>\n<title>{escape(str(row.get('title') or ''))}</title>"
-            f"\n<url>{escape(str(row.get('url') or ''))}</url>"
-            f"\n<content>{escape(' ... '.join(row.get('highlights') or []) or str(row.get('text') or ''))}</content>"
+            f"<result>\n<title>{escape(_text(row.get('title')))}</title>"
+            f"\n<url>{escape(_text(row.get('url')))}</url>"
+            f"\n<content>{escape(' ... '.join(_highlights(row.get('highlights'))) or _text(row.get('text')))}</content>"
             "\n</result>"
             for row in rows
+            if self._guard.keeps(row)
         )
         return truncate(f"<results>\n{results}\n</results>", settings.max_output_chars)
 
@@ -162,11 +187,14 @@ class WebTools:
         )
         if data is None:
             return f"<web_fetch><url>{url}</url><error>page fetch failed: {failure}</error></web_fetch>"
-        pages = [row for row in data.get("results") or [] if isinstance(row, dict) and row.get("text")]
+        rows = _results(data)
+        if rows is None:
+            return f"<web_fetch><url>{url}</url><error>page fetch failed: a reply whose results are not a list</error></web_fetch>"
+        pages = [row for row in rows if _text(row.get("text"))]
         if not pages:
             return f"<web_fetch><url>{url}</url><error>no readable text was returned for this page</error></web_fetch>"
         # A redirect can end on another page, which the guard checks too.
-        if self._guard.blocks_url(str(pages[0].get("url") or "")):
+        if self._guard.blocks_url(_text(pages[0].get("url"))):
             return f"<web_fetch><url>{url}</url><error>{escape(settings.blocked_message)}</error></web_fetch>"
-        body = truncate(str(pages[0]["text"]), settings.max_output_chars)
+        body = truncate(pages[0]["text"], settings.max_output_chars)
         return f"<web_fetch><url>{url}</url><body>{body}</body></web_fetch>"

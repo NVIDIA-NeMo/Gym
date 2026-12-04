@@ -94,7 +94,18 @@ description in the request. Names and parameters stay as the request has them.
 Search sends `numResults` (5), `type` (`auto`), highlights and `exclude_domains`. Page fetch asks for at most
 `max_characters` of text. `exclude_domains`, `blocked_patterns` and `blocked_url_substrings` refuse a query or URL, and
 search drops the results that match. `exclusions_fpath` adds the rules of an exclusion file in the format of
-`benchmarks/hle/search_exclusions.json`, such as `resources_servers/gdpval/search_exclusions.json`.
+`benchmarks/hle/search_exclusions.json`. The agent server reads it at startup from its own directory, so a relative path
+starts at `responses_api_agents/stirrup_agent`:
+
+```yaml
+web_tools:
+  base_url: http://search-proxy:8000
+  exclusions_fpath: ../../resources_servers/gdpval/search_exclusions.json
+```
+
+These rules are a guard in the runner, not the enforcement point. With `code_exec` the model's shell can call
+`base_url` itself and bypass them, so an evaluation that must keep pages out enforces the exclusions at the endpoint,
+outside the sandbox.
 
 ## Dynamic `max_completion_tokens` sizing
 

@@ -92,3 +92,37 @@ async def test_fetch_returns_the_page_text_and_refuses_excluded_sites_and_redire
     assert await web.fetch(moved) == f"<web_fetch><url>{moved}</url>{_BLOCKED}</web_fetch>"
     # The excluded page is refused before any call, the redirect after one.
     assert len(requests) == 2
+
+
+async def test_a_search_reply_whose_results_are_not_a_list_is_a_tool_error():
+    web, _ = _web(lambda request: httpx.Response(200, json={"results": 1}))
+
+    assert await web.search("gdp") == "<error>search failed: a reply whose results are not a list</error>"
+
+
+async def test_search_results_keep_only_the_fields_that_are_text():
+    results = [
+        {"title": "GDP", "url": "https://stats.test/gdp", "highlights": [None, "grew", 3]},
+        {"title": 7, "url": None, "highlights": [None], "text": {"not": "text"}},
+        "not a result",
+    ]
+    web, _ = _web(lambda request: httpx.Response(200, json={"results": results}))
+
+    assert await web.search("gdp") == (
+        "<results>\n<result>\n<title>GDP</title>\n<url>https://stats.test/gdp</url>\n<content>grew</content>"
+        "\n</result>\n<result>\n<title></title>\n<url></url>\n<content></content>\n</result>\n</results>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ({"results": 1}, "page fetch failed: a reply whose results are not a list"),
+        ({"results": [{"url": "https://stats.test/gdp", "text": 5}]}, "no readable text was returned for this page"),
+    ],
+)
+async def test_a_malformed_fetch_reply_is_a_tool_error(reply, error):
+    web, _ = _web(lambda request: httpx.Response(200, json=reply))
+
+    page = "https://stats.test/gdp"
+    assert await web.fetch(page) == f"<web_fetch><url>{page}</url><error>{error}</error></web_fetch>"

@@ -140,6 +140,17 @@ def _exa_app(seen: list[tuple[str, str | None, str | None]]) -> FastAPI:
     return app
 
 
+def _malformed_exa_app() -> FastAPI:
+    """An API whose /search reply has ``results`` that are not a list."""
+    app = FastAPI()
+
+    @app.post("/search")
+    async def search() -> dict:
+        return {"results": 1}
+
+    return app
+
+
 class _Resources:
     def __init__(self, app: FastAPI) -> None:
         with socket.socket() as probe:

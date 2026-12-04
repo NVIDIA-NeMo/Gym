@@ -34,6 +34,7 @@ from responses_api_agents.stirrup_agent.tests.fakes import (
     _TOOLS,
     _call,
     _exa_app,
+    _malformed_exa_app,
     _ModelServer,
     _Resources,
     _resources_app,
@@ -392,6 +393,28 @@ def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_p
     # Only the finish call reaches the resources server, and the API gets neither its cookies nor a key.
     assert [name for name, *_ in calls] == ["finish"]
     assert seen == [("/search", None, None), ("/contents", None, None)]
+
+
+def test_the_model_continues_after_a_malformed_web_reply(tmp_path, calls, resources):
+    exa = _Resources(_malformed_exa_app())
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == "<error>search failed: a reply whose results are not a list</error>"
+    assert len(model.requests) == 2
+    assert [name for name, *_ in calls] == ["finish"]
 
 
 def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, resources):
