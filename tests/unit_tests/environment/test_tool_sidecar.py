@@ -504,6 +504,18 @@ async def test_a_tool_host_whose_process_cannot_be_checked_fails_the_prepare(sim
         await _server(_config()).prepare_sandbox(_prepare())
 
 
+async def test_prepare_cannot_replace_a_host_when_its_launch_record_is_unreadable(simulated: SimpleNamespace) -> None:
+    simulated.sidecar.failing["test -f"] = SandboxExecResult(
+        stdout=None, stderr=None, return_code=None, error_type="timeout"
+    )
+
+    with pytest.raises(RuntimeError, match="previously launched tool host.*timeout"):
+        await _server(_config()).prepare_sandbox(_prepare())
+
+    assert not simulated.runtime.installed
+    assert not simulated.sidecar.files
+
+
 def _import_request() -> SimpleNamespace:
     """The import request as the Environment Server sends it, with the Resources session's cookie."""
     return SimpleNamespace(

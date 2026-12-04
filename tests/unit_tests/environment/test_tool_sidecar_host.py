@@ -70,6 +70,19 @@ def test_the_probe_passes_only_once_the_tool_host_answers_ready(stand_in: _ToolH
     assert tool_sidecar_host.main(args) == 65
 
 
+def test_finish_after_host_exit_reuses_the_snapshot_only_for_its_session(tmp_path: Path) -> None:
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"resources_session_id": "one"}))
+    snapshot = tmp_path / "state.json"
+    snapshot.write_text(json.dumps({"resources_session_id": "one", "state": {"total": 12}}))
+    args = ["tool_sidecar_host.py", "--finish", str(spec)]
+
+    with pytest.raises(ValueError, match="different resources session"):
+        tool_sidecar_host.main([*args, "two"])
+    assert tool_sidecar_host.main([*args, "one"]) == 0
+    assert json.loads(snapshot.read_text()) == {"resources_session_id": "one", "state": {"total": 12}}
+
+
 def test_serve_runs_the_spec_files_server_on_every_address(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     served: dict[str, Any] = {}
 
