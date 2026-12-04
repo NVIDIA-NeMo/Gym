@@ -10,6 +10,8 @@ Other interaction patterns should define their own task input, episode result, a
 
 `/verify` receives the Resources Server's own flat verify body, the same one an Agent's `/run` sends: the task's `task_data` fields, `responses_create_params`, and the agent's `response`. The request carries the Resources session cookie from seeding, which identifies the episode, so an existing Resources Server verifies these episodes without changes. The verify response becomes the episode result, with the agent's session observations added as `ng_agent_observations`.
 
+When the harness stops a run at its own time budget (OpenCode's top-level invocation ends with `error_type: timeout`, or Stirrup reports `stop_reason: wall_time`), the cut cancels the model call in flight and the run is verified like any other answer. The episode result then also lists a `TimeoutEvent` for `agent.timeout_sec` with `model_outcome: true` in `timeouts`, after any events the verifier returned, so [rollout health](../../fern/versions/latest/pages/evaluation/rollout-health.mdx) counts the timeout and does not flag the cancelled call.
+
 Set `forward_agent_evidence: true` when the Resources verifier needs execution evidence, such as tool-use reward shaping. It defaults to `false`. When enabled, `/verify` also receives the available `ng_trajectory` and `ng_agent_observations`. This setting only controls the verifier request; saved episode results retain that evidence with either value.
 
 ```yaml

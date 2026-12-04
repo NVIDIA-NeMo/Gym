@@ -6,6 +6,7 @@
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from time import time
@@ -23,6 +24,7 @@ from nemo_gym.agents import (
     AGENT_EPISODE_STEP_LIMIT_HEADER,
     AGENT_OUTCOME_METADATA_KEY,
     AGENT_OWNED_SANDBOX_ID_HEADER,
+    AGENT_TIMEOUT_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentOutcome,
@@ -116,6 +118,7 @@ from nemo_gym.trajectory import (
     NG_AGENT_OBSERVATIONS_KEY,
     NG_TRAJECTORY_KEY,
     NG_VERIFIER_INVOCATIONS_KEY,
+    AgentInvocation,
     AgentObservationBundle,
     TrajectoryRecord,
     VerifierInvocation,
@@ -759,6 +762,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     self._verify_body(request, agent_response)
                     | {"reward": skipped_reward, "verification_skipped": True}
                 )
+            verification = self._with_agent_budget_timeout(request, agent_response, observations, verification)
             stage = "return"
 
         # Every path ends here, at the return stage.
@@ -1561,6 +1565,39 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # The migrated SimpleAgent /run boundary defaults confirmed timeouts to retry.
         return OutcomeAction((agent.get("outcome_policy") or {}).get("default_action", OutcomeAction.RETRY))
 
+    def _with_agent_budget_timeout(
+        self,
+        request: SingleAgentTurnRequest,
+        response: NeMoGymResponse,
+        observations: AgentObservationBundle | None,
+        verification: SingleAgentTurnResult,
+    ) -> SingleAgentTurnResult:
+        """``verification`` plus a ``TimeoutEvent`` with ``model_outcome: true`` when the harness stopped the run at
+        its own time budget.
+
+        The cut cancels the model call in flight, and the run is scored like any other answer. The event lets rollout
+        health count the timeout and not flag that call. Timeout events the verifier returned are kept.
+        """
+        if not _agent_budget_cut(response, observations):
+            return verification
+        event: dict[str, Any] = {
+            "event_id": f"{request.episode_id.capture_key}:agent-budget",
+            "limit": "agent.timeout_sec",
+            "enforcer": self.config.agent_server.name,
+            "evidence": "internal",
+            "model_outcome": True,
+        }
+        try:
+            configured_s = float((response.metadata or {}).get(AGENT_TIMEOUT_METADATA_KEY))
+        except (TypeError, ValueError):
+            configured_s = None
+        if configured_s is not None and math.isfinite(configured_s) and configured_s >= 0:
+            event["configured_s"] = configured_s
+        existing = (verification.model_extra or {}).get("timeouts")
+        # A malformed value stays one entry, which rollout health counts as an invalid event.
+        timeouts = existing if isinstance(existing, list) else [] if existing is None else [existing]
+        return verification.model_copy(update={"timeouts": [*timeouts, event]})
+
     def _skipped_verification_reward(self) -> float | None:
         """The fixed reward that replaces /verify, or None to verify.
 
@@ -1647,6 +1684,23 @@ def _reply_without_run(params: Any) -> NeMoGymResponse:
         tools=[],
         metadata={"ng_termination_reason": "task_ended_before_run"},
     )
+
+
+def _agent_budget_cut(response: NeMoGymResponse, observations: AgentObservationBundle | None) -> bool:
+    """Whether the harness stopped the run at its own time budget: Stirrup's ``stop_reason: wall_time`` on the
+    response, or OpenCode's top-level invocation with ``error_type: timeout``. A continued session's observations hold
+    every activation; only the last one's invocation counts."""
+    if response.status != "incomplete":
+        return False
+    if (response.metadata or {}).get("stop_reason") == "wall_time":
+        return True
+    roots = [
+        record
+        for record in (observations.records if observations is not None else [])
+        if isinstance(record, AgentInvocation) and record.parent_invocation_id is None
+    ]
+    last = max((root.activation_id or 0 for root in roots), default=0)
+    return any(root.error_type == "timeout" for root in roots if (root.activation_id or 0) == last)
 
 
 def _names_lost_session(content: bytes) -> bool:
