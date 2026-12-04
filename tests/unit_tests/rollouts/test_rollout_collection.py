@@ -17378,6 +17378,33 @@ class TestRunRecordWriter:
         for row in failures:
             assert row["ng_trajectory"] == {"model_calls": [{"request": request_with(REFERENCE)}]}
 
+    def test_a_failure_row_with_referenced_media_restores_them_after_it_is_written(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``row_media: reference`` runs before the write, so a failure row's images are references the write keeps,
+        not inline media it replaces with an ``<omitted ...>`` string."""
+        from nemo_gym.rollouts.rollout_collection import _RunRecordWriter
+        from nemo_gym.trajectory.row_media import capture_media_location, reference_row_media, restore_row_media
+        from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, request_with
+
+        monkeypatch.setenv("NEMO_GYM_MAX_ROLLOUT_ATTEMPTS", "3")
+        writer = _RunRecordWriter(tmp_path, "step_1")
+        trajectory = {"model_calls": [{"request": request_with(DATA_URL)}, {"request": request_with(DATA_URL)}]}
+        failed = {
+            TASK_INDEX_KEY_NAME: 1,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            NG_FAILURE_CLASS_KEY: "agent_run_error",
+            "ng_trajectory": deepcopy(trajectory),
+        }
+        capture_dir = tmp_path / "model-calls"
+        reference_row_media(failed, capture_media_location(capture_dir, "1-0"))
+
+        writer.write(failed)
+
+        [row] = self._lines(writer.failures_fpath)
+        assert DATA_URL not in orjson.dumps(row).decode() and "<omitted" not in orjson.dumps(row).decode()
+        assert restore_row_media(row, capture_dirs=[capture_dir])["ng_trajectory"] == trajectory
+
     def test_the_sink_receives_each_record_as_the_shard_holds_it(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
