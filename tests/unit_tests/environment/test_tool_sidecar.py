@@ -22,6 +22,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
@@ -29,6 +30,7 @@ from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
+from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient, rollout_path_prefix
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId, TaskId
@@ -614,19 +616,43 @@ async def test_a_tool_host_that_fails_the_seed_fails_the_prepare_for_a_retry(sim
         await _server(_config()).prepare_sandbox(_prepare())
 
 
-@pytest.mark.parametrize(("error_type", "expected_status"), [(None, 422), ("provider_error", 500)])
-def test_unpack_failure_is_terminal_only_when_the_command_failed(
-    simulated: SimpleNamespace, error_type: str | None, expected_status: int
+@pytest.mark.skipif(shutil.which("uv") is None, reason="building tool sidecar requirements uses uv")
+@pytest.mark.parametrize(("offline", "expected_status"), [(False, 422), (True, 500)])
+def test_prepare_distinguishes_an_unavailable_pin_from_an_offline_cache_miss(
+    simulated: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline: bool, expected_status: int
 ) -> None:
+    # Exercise runtime.install and the real resolver without downloading Python or contacting a registry.
+    monkeypatch.setattr(LedgerResourcesServer, "tool_host_runtime", ToolSidecarResources.tool_host_runtime)
+    monkeypatch.setattr(tool_sidecar, "TOOL_HOST_REQUIREMENTS", ())
+    monkeypatch.setattr(LedgerResourcesServer, "tool_sidecar_requirements", ("sidecar-test-package==999",))
+    monkeypatch.setattr(sandbox_python, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(sandbox_python, "_python_archive", AsyncMock(return_value=tmp_path / "python.tar.gz"))
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv"))
+    monkeypatch.setenv("UV_OFFLINE", str(offline).lower())
+    monkeypatch.setenv("UV_NO_INDEX", str(not offline).lower())
+    monkeypatch.setenv("UV_FIND_LINKS", tmp_path.as_uri())
     simulated.sidecar.ready = [False]
-    simulated.sidecar.failing["tar -xzf"] = SandboxExecResult(
-        stdout="", stderr="gzip: bad archive", return_code=2, error_type=error_type
+    simulated.sidecar.failing["-I -c"] = SandboxExecResult(stdout="", stderr="", return_code=1)
+    simulated.sidecar.failing["uname -s"] = SandboxExecResult(
+        stdout="Linux\nx86_64\nglibc 2.35", stderr="", return_code=0
     )
     with TestClient(_server(_config()).setup_webserver(), raise_server_exceptions=False) as host:
         reply = host.post("/prepare_sandbox", json=_prepare().model_dump(mode="json"))
     assert reply.status_code == expected_status
     if expected_status == 422:
-        assert "Could not unpack the tool host's sources in the tool sidecar: gzip" in reply.json()["detail"]
+        assert "sidecar-test-package==999" in reply.json()["detail"]
+
+
+@pytest.mark.parametrize("command", ["mkdir -p", "tar -xzf", "setsid nohup"])
+def test_sidecar_setup_io_failure_allows_a_retry(simulated: SimpleNamespace, command: str) -> None:
+    simulated.sidecar.ready = [False]
+    simulated.sidecar.failing[command] = SandboxExecResult(stdout="", stderr="No space left on device", return_code=1)
+    with TestClient(_server(_config()).setup_webserver(), raise_server_exceptions=False) as host:
+        prepare = _prepare().model_dump(mode="json")
+        assert host.post("/prepare_sandbox", json=prepare).status_code == 500
+        simulated.sidecar.failing.clear()
+        simulated.sidecar.ready = [False, True]
+        assert host.post("/prepare_sandbox", json=prepare).status_code == 200
 
 
 async def test_setup_deadline_names_the_phase(simulated: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:

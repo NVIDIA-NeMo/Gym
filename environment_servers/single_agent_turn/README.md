@@ -205,8 +205,9 @@ trusted endpoint through `BaseEnvironmentServerWithTools` and delegate individua
 The pairing needs `sandbox_provider`, `sandbox_config`, `resources_tool_transports: [direct_http]` and a provider
 that runs sidecars; startup refuses anything else. Since the tools run in the group,
 `network: model_only` is enough for the main container. A group without the declared sidecar fails the attempt for
-good. A failed directory, unpack or launch command also fails the attempt for good. Provider errors, setup timeouts,
-a tool host that exits after launch, and failures to reach the host or copy its state allow a retry. No tool call falls back to the Resources Server process.
+good. Invalid Python requirements or missing imports during runtime installation reject preparation with HTTP 422.
+Filesystem errors, provider failures, setup timeouts and a tool host that exits after launch allow a fresh attempt.
+Failures to reach the host or copy its state also allow a retry.
 
 The agent is granted only the tool host's address, and the tool host answers its seed and state routes only from
 inside the sidecar. OpenSandbox requires port-level egress enforcement for a restricted main container, and opens

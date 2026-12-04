@@ -28,7 +28,7 @@ from environment_servers.single_agent_turn.app import (
     SingleAgentTurnEnvironmentServerConfig,
 )
 from nemo_gym.agents.base_responses_api_agent import AgentSeedSessionRequest
-from nemo_gym.config import GlobalConfigDictParser
+from nemo_gym.config.global_config import GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import (

@@ -48,10 +48,11 @@ from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
+from packaging.requirements import InvalidRequirement
 from pydantic import JsonValue, model_validator
 
 import nemo_gym
-from nemo_gym.agents.utils.sandbox_python import SandboxPythonRuntime
+from nemo_gym.agents.utils.sandbox_python import SandboxPythonRequirementsError, SandboxPythonRuntime
 from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.environment.tool_sidecar_host import STATE_PATH
 from nemo_gym.sandbox.api import AsyncSandboxSidecar
@@ -331,7 +332,6 @@ class ToolSidecarResources:
                 _check(
                     await shell.exec(f"mkdir -p {_ROOT}/tool_host {_ROOT}/calls", timeout_s=30),
                     "prepare its directories",
-                    setup=True,
                 )
                 uploads = {
                     "sources.tar.gz": await asyncio.to_thread(_sources_bytes, sources),
@@ -346,7 +346,6 @@ class ToolSidecarResources:
                 _check(
                     await shell.exec(f"tar -xzf {_ROOT}/sources.tar.gz -C {_ROOT}/tool_host", timeout_s=120),
                     "unpack the tool host's sources",
-                    setup=True,
                 )
                 command = shlex.join([runtime.python, "-E", "-s", _HOST, f"{_ROOT}/spec.json"])
                 # Detached, so the tool host outlives this exec; it stops with the group.
@@ -355,7 +354,9 @@ class ToolSidecarResources:
                     cwd="/",
                     timeout_s=30,
                 )
-                _check(started, "start the tool host", setup=True)
+                _check(started, "start the tool host")
+        except (InvalidRequirement, SandboxPythonRequirementsError) as error:
+            raise ResourcesSeedRejectedError(f"Invalid tool sidecar runtime requirements: {error}") from error
         except TimeoutError as error:
             if not install_deadline.expired():
                 raise
@@ -494,15 +495,12 @@ class _SidecarShell:
         await self._sidecar.upload(local_path, remote_path)
 
 
-def _check(result: SandboxExecResult, action: str, *, setup: bool = False) -> None:
+def _check(result: SandboxExecResult, action: str) -> None:
     if result.error_type is not None:
         raise RuntimeError(f"Could not {action} in the tool sidecar: {result.error_type}")
     if result.return_code != 0:
         detail = (result.stderr or result.stdout or "").strip()[-2000:] or f"exit code {result.return_code}"
-        message = f"Could not {action} in the tool sidecar: {detail}"
-        if setup and result.return_code is not None:
-            raise ResourcesSeedRejectedError(message)
-        raise RuntimeError(message)
+        raise RuntimeError(f"Could not {action} in the tool sidecar: {detail}")
 
 
 @functools.cache
