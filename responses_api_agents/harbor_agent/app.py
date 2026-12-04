@@ -20,6 +20,7 @@ from typing import Any
 from fastapi import Request
 
 from nemo_gym.agents.workspace_trial import WorkspaceTrialAgent
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.harbor_agent.models import HarborRunRequest, HarborVerifyResponse
 
@@ -31,6 +32,9 @@ class HarborAgent(WorkspaceTrialAgent):
             "responses_api_agents/harbor_agent is deprecated. Existing configurations use an Environment Server "
             "automatically and no action is needed. New deployments can use environment_servers/harbor."
         )
+
+    async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming) -> NeMoGymResponse:
+        raise NotImplementedError("Harbor executes a complete trial through /run")
 
     async def run(self, request: Request, body: HarborRunRequest) -> HarborVerifyResponse:
         return await self.forward_trial(request, "run", HarborVerifyResponse, capture_tokens=self._run_captures(body))
