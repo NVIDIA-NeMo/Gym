@@ -15,7 +15,6 @@ import httpx
 import pytest
 from aiohttp import ClientConnectionError, ClientResponseError
 from omegaconf import OmegaConf
-from pydantic import ValidationError
 
 from environment_servers.agent_arena.app import AgentArenaEnvironmentServer, AgentArenaEnvironmentServerConfig
 from environment_servers.agent_arena.toolset import TurnToolset
@@ -324,17 +323,6 @@ class TestEpisode:
         own = MODEL_SAMPLING_NULL if training else None
         assert seen == [(AGENT, None), (AGENT, None), ("simulator", own), (AGENT, None), ("judge_0", own)]
 
-    async def test_the_simulator_sees_the_earlier_calls_of_the_episode(self) -> None:
-        server = _server()
-        world = _world(server)
-
-        await server.run_request(_request())
-
-        (simulated,) = [c for c in world.calls if c["server_name"] == "simulator"]
-        prompt = simulated["json"]["messages"][1]["content"]
-        # The read before it, its result and the call to simulate, after the row's history.
-        assert prompt.index("Make the heading blue.") < prompt.rindex("<h1>Hi</h1>") < prompt.rindex("npm run build")
-
     async def test_a_call_to_a_tool_the_row_lacks_is_refused_and_gated(self) -> None:
         server = _server()
         missing = {"call_id": "p3", "name": "browse", "arguments": json.dumps({"url": "https://example.com"})}
@@ -388,19 +376,21 @@ class TestEpisode:
         assert response.failure.failure_kind == ENVIRONMENT_PROTOCOL_VIOLATION
 
     @pytest.mark.parametrize(
-        ("tool", "reason"),
+        ("tool", "reason", "transports"),
         [
             # No grant can carry the name, or the parameters are no object schema (ToolSpec).
-            ({"name": "files/read"}, "cannot be set up as an episode"),
-            ({"parameters": {"type": "array"}}, "cannot be set up as an episode"),
-            # Named like one of this server's routes (serve_tools).
-            ({"name": "run"}, "cannot take the names of the server's routes: run"),
+            ({"name": "files/read"}, "cannot be set up as an episode", ["direct_http"]),
+            ({"parameters": {"type": "array"}}, "cannot be set up as an episode", ["direct_http"]),
+            # Named like one of this server's routes, or a name MCP cannot carry when tools go over MCP too
+            # (serve_tools; scripts/validate_rows.py runs the same check_episode_tool_names).
+            ({"name": "run"}, "cannot take the names of the server's routes: run", ["direct_http"]),
+            ({"name": "file.read"}, "MCP tool names may use only", ["direct_http", "mcp"]),
         ],
     )
     async def test_a_row_tool_no_episode_can_serve_is_a_terminal_seed_failure(
-        self, tool: dict[str, Any], reason: str
+        self, tool: dict[str, Any], reason: str, transports: list[str]
     ) -> None:
-        server = _server()
+        server = _server(config={"tool_transports": transports})
         world = _world(server)
         row = ROW | {"responses_create_params": {"input": HISTORY, "tools": [TOOLS[0] | tool]}}
 
@@ -592,11 +582,6 @@ class TestToolset:
         assert {spec.name for spec in specs} == set(KNOWN_TOOLS)
         assert all(spec.parameters == {"type": "object"} for spec in specs)
 
-    def test_a_tool_name_no_grant_can_carry_fails_the_setup(self) -> None:
-        tool = TOOLS[0] | {"name": "files/read"}
-        with pytest.raises(ValidationError, match="pattern"):
-            self._toolset(ROW | {"responses_create_params": {"input": HISTORY, "tools": [tool]}})
-
     async def test_the_simulator_sees_the_calls_before_this_one_and_their_results(self) -> None:
         toolset = self._toolset(ROW)
         toolset.bind(
@@ -699,8 +684,11 @@ class TestScoringParity:
             output = (await resources.simulate_tool_call(req(), SimulateToolCallRequest(turn=turn, **call))).output
             assert output == world.outputs[call["call_id"]]
             turn.append({"type": "function_call_output", "call_id": call["call_id"], "output": output})
-        # The simulator saw the same call in both, the turn so far rebuilt from the episode's calls here.
+        # The simulator saw the same call in both, the turn so far rebuilt from the episode's calls here: the read
+        # before it, its result and the call to simulate, after the row's history.
         sims = [c for c in world.calls if c["server_name"] == "simulator"]
+        prompt = sims[0]["json"]["messages"][1]["content"]
+        assert prompt.index("Make the heading blue.") < prompt.rindex("<h1>Hi</h1>") < prompt.rindex("npm run build")
         theirs = resources.server_client.post.call_args_list[0].kwargs["json"]["messages"]
         ours = json.loads(json.dumps(sims[0]["json"]["messages"]).replace("ng_current_call", "p2"))
         assert ours == theirs
@@ -770,15 +758,18 @@ class TestFlatRows:
         assert (result["_ng_failure_stage"], result["_ng_failure_terminal"]) == ("agent", False)
         assert result["agent_ref"] == {"name": AGENT} and "reward" not in result
 
-    async def test_a_direct_call_without_collector_indices_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # The shipped example row as a caller posts it to /run, without rollout collection's indices or a rollout id:
-        # each call is an episode of its own, and the row's content names its task.
+    @staticmethod
+    async def _post_example_row(
+        monkeypatch: pytest.MonkeyPatch, *changes: dict[str, Any]
+    ) -> list[SingleAgentTurnRequest]:
+        """Post the shipped example row to /run, once per change, as a caller posts it: without rollout collection's
+        indices. Returns the episode requests the row became."""
         example = Path(__file__).parents[3] / "resources_servers/agentic_turn_simulation/data/example.jsonl"
         row = json.loads(example.read_text().splitlines()[0])
         # The row's agent_ref names the shipped config's agent instance; this test's servers take that name.
         monkeypatch.setitem(globals(), "AGENT", row["agent_ref"]["name"])
         server = _server()
-        world = _world(server, calls=(), judge=[judge_reply(VERDICT), judge_reply(VERDICT)])
+        world = _world(server, calls=(), judge=[judge_reply(VERDICT)] * len(changes))
         requests = []
         run_request = AgentArenaEnvironmentServer.run_request
 
@@ -788,13 +779,20 @@ class TestFlatRows:
 
         monkeypatch.setattr(AgentArenaEnvironmentServer, "run_request", spy)
         async with _client(world.app) as client:
-            replies = [await client.post("/run", json=row) for _ in range(2)]
-        assert [reply.status_code for reply in replies] == [200, 200], replies[0].text
+            replies = [await client.post("/run", json=row | change) for change in changes]
+        assert [reply.status_code for reply in replies] == [200] * len(changes), replies[0].text
         assert all("reward" in reply.json() for reply in replies)
-        first, second = requests
+        return requests
+
+    async def test_a_direct_call_without_collector_indices_runs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Without a rollout id either, each call is an episode of its own, and the row's content names its task.
+        first, second, named = await self._post_example_row(monkeypatch, {}, {}, {"_ng_rollout_id": "smoke-1"})
         assert first.episode_id.rollout_id.startswith("direct-") and first.episode_id.attempt == 0
         assert first.episode_id != second.episode_id
         assert first.task.task_id == second.task.task_id and first.task.task_id.task_id.startswith("direct-")
+        # A rollout id the caller supplies names the episode; the task is the bare row's.
+        assert (named.episode_id.rollout_id, named.episode_id.attempt) == ("smoke-1", 0)
+        assert named.task.task_id == first.task.task_id
 
     async def test_a_row_with_one_collector_index_is_a_terminal_422(self) -> None:
         server = _server()

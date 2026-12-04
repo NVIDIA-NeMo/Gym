@@ -19,11 +19,12 @@ Per row, the steps the env runs before the first policy call: the agent_ref name
 model, the harness the row selects (a row that names a harness must not fall back to generic), the harness's
 conversion of the history into tool items, its tool list, the replay of recorded file edits into the session
 workspace, and what the agent_arena Environment Server checks when it sets the episode up: each tool a call may name as
-a ``ToolSpec`` (a name a tool grant can carry, object parameters), no tool named like one of the server's routes
-(``SERVER_ROUTE_NAMES``, and ``mcp`` with --mcp, for a
-server whose ``tool_transports`` include ``mcp``), and the harness the seed carries within the ``agent_context`` size limit. Then a dry draw of which rows obstacle injection would arm at --obstacle-row-rate (counts only; the draw
-hashes row content, so a content change moves it). The first failing row stops the run with
-its line number. Prints, and with --report writes, counts per file: rows, harness, rows whose tools have obstacle
+a ``ToolSpec`` (a name a tool grant can carry, object parameters), the names ``serve_tools`` refuses
+(``check_episode_tool_names``: a name of one of the server's routes, ``SERVER_ROUTE_NAMES``; with --mcp, for a server
+whose ``tool_transports`` include ``mcp``, also ``mcp`` and a name MCP cannot carry, such as one with a dot), and the
+harness the seed carries within the ``agent_context`` size limit. Then a dry draw of which rows obstacle injection
+would arm at --obstacle-row-rate (counts only; the draw hashes row content, so a content change moves it). The first
+failing row stops the run with its line number. Prints, and with --report writes, counts per file: rows, harness, rows whose tools have obstacle
 texts, obstacle draw (keys are "sandbox:<kind>" for sandbox rows, "other:<kind>" otherwise).
 
     PYTHONPATH=<Gym root> python validate_rows.py train_mix.clean.jsonl --report validation.json
@@ -37,9 +38,7 @@ import os
 from collections import Counter
 from pathlib import Path
 
-from pydantic import ValidationError
-
-from nemo_gym.server_runtime import AgentContext
+from nemo_gym.server_runtime import AgentContext, check_episode_tool_names
 from resources_servers.agentic_turn_simulation.harnesses import select_harness
 from resources_servers.agentic_turn_simulation.obstacles import ObstacleInjectionConfig, arm
 from resources_servers.agentic_turn_simulation.schemas import AgenticTurnSimulationRunRequest
@@ -56,8 +55,9 @@ MCP_ROUTE_NAME = "mcp"
 
 def validate_file(path: Path, *, agent: str = AGENT, row_rate: float = 0.3, mcp: bool = False) -> dict[str, object]:
     """Counts for one file; raises SystemExit naming the first row that does not load. ``mcp``: the server serves
-    tools over MCP too, so ``mcp`` is a route name."""
+    tools over MCP too, so ``mcp`` is a route name and a tool name must be one MCP can carry."""
     route_names = SERVER_ROUTE_NAMES | {MCP_ROUTE_NAME} if mcp else SERVER_ROUTE_NAMES
+    tool_transports = ("direct_http", "mcp") if mcp else ("direct_http",)
     config = ObstacleInjectionConfig(enabled=True, row_rate=row_rate)
     harnesses, armed, obstacle_tools, rows = Counter(), Counter(), Counter(), 0
     with open(path, "rb", buffering=1 << 22) as f:
@@ -79,11 +79,12 @@ def validate_file(path: Path, *, agent: str = AGENT, row_rate: float = 0.3, mcp:
                 workspace.replay(prefix)
             try:
                 specs = tool_specs(harness, tools, prefix, tool_names)
+                check_episode_tool_names(
+                    [spec.name for spec in specs], route_names=route_names, tool_transports=tool_transports
+                )
                 AgentContext(values=harness_context(harness, tool_names).model_dump(mode="json"))
-            except ValidationError as error:
+            except ValueError as error:  # pydantic's ValidationError included
                 raise SystemExit(f"{path}:{n}: the episode cannot be set up: {error}") from None
-            if taken := sorted({spec.name for spec in specs} & route_names):
-                raise SystemExit(f"{path}:{n}: tools named like the agent_arena server's routes: {taken}")
             if any(name in tool_names for name in harness.obstacle_texts):
                 obstacle_tools[harness.name] += 1
             obstacle = arm(
@@ -113,7 +114,9 @@ def main() -> None:
     )
     parser.add_argument("--obstacle-row-rate", type=float, default=0.3)
     parser.add_argument(
-        "--mcp", action="store_true", help="the server's tool_transports include mcp (a tool cannot be named mcp)"
+        "--mcp",
+        action="store_true",
+        help="the server's tool_transports include mcp (no tool named mcp, only MCP tool names)",
     )
     parser.add_argument("--report", type=Path, help="write the counts as JSON")
     args = parser.parse_args()

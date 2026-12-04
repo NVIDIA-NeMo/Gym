@@ -1056,36 +1056,24 @@ class TestAgentSessions:
         assert script.model_calls == []
 
     @pytest.mark.parametrize(
-        ("call", "reason"),
+        ("call", "reason", "error_type"),
         [
-            (_fc("browse", "c1", '{"url": "x"}'), "there is no tool named 'browse'"),
-            (_fc("bash", "c1", "{not json"), "its arguments are not a JSON object"),
-            (_fc("../run", "c1"), "there is no tool named '../run'"),
+            (_fc("browse", "c1", '{"url": "x"}'), "there is no tool named 'browse'", "nonexistent_tool"),
+            (_fc("bash", "c1", "{not json"), "its arguments are not a JSON object", "malformed_arguments"),
+            (_fc("../run", "c1"), "there is no tool named '../run'", "nonexistent_tool"),
             # Names of the server's own routes: sent, they would reach the route (403), not a tool.
-            (_fc("run", "c1"), "there is no tool named 'run'"),
-            (_fc("docs", "c1"), "there is no tool named 'docs'"),
+            (_fc("run", "c1"), "there is no tool named 'run'", "nonexistent_tool"),
+            (_fc("docs", "c1"), "there is no tool named 'docs'", "nonexistent_tool"),
         ],
     )
-    async def test_a_call_no_tool_of_the_row_takes_is_answered_here(self, call, reason) -> None:
+    async def test_a_call_no_tool_of_the_row_takes_is_answered_here(self, call, reason, error_type) -> None:
         # The turn's scoring gates such a call (nonexistent_tool, malformed_arguments), so it is answered, never sent,
-        # retried or masked.
+        # retried or masked. No request was made, so no HTTP status: the trajectory names the gate the scoring applies.
         agent, script = _agent(_model(call), _model(_msg("done")))
         grant = GrantScript()
-        response, *_ = await _granted_episode(agent, grant)
+        response, trajectory, *_ = await _granted_episode(agent, grant, collect_trajectory=True)
         assert grant.calls == [] and len(script.model_calls) == 2
         assert reason in response.output[1].output and not response.output[1].output.startswith("[tool simulator")
-
-    @pytest.mark.parametrize(
-        ("call", "error_type"),
-        [
-            (_fc("browse", "c1", '{"url": "x"}'), "nonexistent_tool"),
-            (_fc("bash", "c1", "{not json"), "malformed_arguments"),
-        ],
-    )
-    async def test_a_call_answered_here_is_recorded_by_its_gate(self, call, error_type) -> None:
-        # No request was made, so no HTTP status: the trajectory names the gate the scoring applies.
-        agent, _ = _agent(_model(call), _model(_msg("done")))
-        _, trajectory, *_ = await _granted_episode(agent, GrantScript(), collect_trajectory=True)
         (tool,) = trajectory.tool_calls
         assert (tool.status, tool.error_type) == ("failed", error_type)
 

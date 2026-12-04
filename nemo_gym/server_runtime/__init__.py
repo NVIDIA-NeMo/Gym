@@ -118,6 +118,7 @@ if TYPE_CHECKING:
         ToolResult,
         ToolSpec,
         TypedToolset,
+        check_episode_tool_names,
         episode_tool,
     )
     from nemo_gym.server_runtime.mcp_auto_exposure import (
@@ -265,6 +266,7 @@ _PUBLIC_API = {
     "ToolResult": "episode_tools",
     "ToolSpec": "episode_tools",
     "TypedToolset": "episode_tools",
+    "check_episode_tool_names": "episode_tools",
     "check_resources_session_contract": "testing.session_conformance",
     "checkpoint_state_dir": "owned_sandboxes",
     "dependency_failure": "base_environment_server",

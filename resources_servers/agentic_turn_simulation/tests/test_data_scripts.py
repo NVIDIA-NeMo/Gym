@@ -369,7 +369,7 @@ def test_validate_rows_passes_a_row_the_environment_can_serve(tmp_path: Path) ->
         # What the agent_arena Environment Server refuses when it sets the episode up.
         ({"name": "files/read"}, "the episode cannot be set up"),
         ({"parameters": {"type": "array"}}, "the episode cannot be set up"),
-        ({"name": "run"}, "tools named like the agent_arena server's routes: ['run']"),
+        ({"name": "run"}, "cannot take the names of the server's routes: run"),
     ],
 )
 def test_validate_rows_refuses_a_row_tool_no_episode_can_serve(
@@ -383,10 +383,20 @@ def test_validate_rows_refuses_a_row_tool_no_episode_can_serve(
         validate_file(path, agent="")
 
 
-def test_validate_rows_reserves_mcp_only_for_a_server_that_mounts_it(tmp_path: Path) -> None:
-    # The shipped config serves tools over direct HTTP only, where a tool can be named mcp.
+@pytest.mark.parametrize(
+    ("name", "message"),
+    [
+        ("mcp", r"cannot take the names of the server's routes: mcp"),
+        # MCP clients refuse a dot; a grant over direct HTTP carries it.
+        ("file.read", r"MCP tool names may use only letters, digits, _ and -: file\.read"),
+    ],
+)
+def test_validate_rows_checks_mcp_names_only_for_a_server_that_serves_mcp(
+    tmp_path: Path, name: str, message: str
+) -> None:
+    # The shipped config serves tools over direct HTTP only.
     path = tmp_path / "rows.jsonl"
-    path.write_bytes(_line(_row("r1", "s1", ("user", "ls"), tools=[TOOL | {"name": "mcp"}])))
+    path.write_bytes(_line(_row("r1", "s1", ("user", "ls"), tools=[TOOL | {"name": name}])))
     assert validate_file(path, agent="")["rows"] == 1
-    with pytest.raises(SystemExit, match=r"rows.jsonl:1: tools named like the agent_arena server's routes: \['mcp'\]"):
+    with pytest.raises(SystemExit, match=rf"rows.jsonl:1: the episode cannot be set up: .*{message}"):
         validate_file(path, agent="", mcp=True)

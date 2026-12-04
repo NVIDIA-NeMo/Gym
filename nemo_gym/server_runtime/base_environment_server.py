@@ -6,7 +6,6 @@
 import asyncio
 import json
 import logging
-import re
 from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
@@ -24,6 +23,7 @@ from pydantic import (
     JsonValue,
     PositiveFloat,
     PositiveInt,
+    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
@@ -32,13 +32,19 @@ from starlette.datastructures import Headers
 from typing_extensions import Self
 
 from nemo_gym.client.http_client import format_exception_with_response_body
-from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest, BaseRunServerInstanceConfig
+from nemo_gym.config.config_types import (
+    ROLLOUT_PATH_PREFIX,
+    TOKEN_CAPTURE_PATH_SEGMENT,
+    AggregateMetrics,
+    AggregateMetricsRequest,
+    BaseRunServerInstanceConfig,
+)
 from nemo_gym.core.episode_context import rollout_context
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId
 from nemo_gym.core.failure_kinds import EPISODE_FAILED, SESSION_RELEASE_FAILED, FailureStage
 from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, FailureReport
 from nemo_gym.core.failure_transport import reply_failure_report, report_for_current_request
-from nemo_gym.core.model_call_sampling import MODEL_SAMPLING_NULL, encode_model_sampling
+from nemo_gym.core.model_call_sampling import MODEL_SAMPLING_NULL, encode_model_sampling, model_sampling_path_segment
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
@@ -56,7 +62,13 @@ from nemo_gym.server_runtime.episode_tokens import (
     EpisodeTokens,
     episode_token_secret,
 )
-from nemo_gym.server_runtime.episode_tools import EpisodeToolset, ToolArgumentsError, ToolCallRecord, ToolSpec
+from nemo_gym.server_runtime.episode_tools import (
+    EpisodeToolset,
+    ToolArgumentsError,
+    ToolCallRecord,
+    ToolSpec,
+    check_episode_tool_names,
+)
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import (
@@ -367,6 +379,58 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         if request.model_sampling is None:
             return None
         return encode_model_sampling(request.model_sampling) if trained else MODEL_SAMPLING_NULL
+
+    def agent_responses_path(self, request: BaseEpisodeRequest[Any], agent_server_name: str) -> str:
+        """The ``/v1/responses`` path that activates the episode's trained agent, ``agent_server_name``.
+
+        It runs under the episode's rollout prefix. It carries the token-capture segment when the run captures tokens
+        (``token_id_capture.enabled``) for all agents or for this one (the agent's ``token_id_capture``), unless the
+        episode skips capture (a validation rollout). The training framework trains this agent, so its model calls
+        carry the episode's sampling values (``model_sampling_segment``).
+        """
+        # Imported here because global_config imports feature modules that import this one.
+        from nemo_gym.config.global_config import TOKEN_CAPTURE_BLOCK, get_first_server_config_dict
+
+        global_config = self.server_client.global_config_dict
+        block = global_config.get(TOKEN_CAPTURE_BLOCK) or {}
+        agent_config = get_first_server_config_dict(global_config, agent_server_name)
+        token_capture = (
+            not request.skip_token_capture
+            and bool(block.get("enabled", False))
+            and (bool(block.get("all_agents", False)) or bool(agent_config.get("token_id_capture", False)))
+        )
+        capture_segment = f"/{TOKEN_CAPTURE_PATH_SEGMENT}" if token_capture else ""
+        sampling_segment = model_sampling_path_segment(self.model_sampling_segment(request, trained=True))
+        return (
+            f"/{ROLLOUT_PATH_PREFIX}/{request.episode_id.capture_key}{capture_segment}{sampling_segment}/v1/responses"
+        )
+
+    def skipped_verification_reward(
+        self, agent_server_name: str, *, skip_verification: bool | None, skip_verification_reward: float | None
+    ) -> float | None:
+        """The fixed reward that replaces verification, or ``None`` to verify.
+
+        The Environment Server's own settings (``skip_verification``, ``skip_verification_reward``) win; unset, the
+        agent's apply, where the global flag is placed. The agent's raw values are parsed as the agent's own config
+        parses them, so a string "false" stays false.
+        """
+        # Imported here because global_config imports feature modules that import this one.
+        from nemo_gym.config.global_config import (
+            SKIP_VERIFICATION_KEY_NAME,
+            SKIP_VERIFICATION_REWARD_KEY_NAME,
+            get_first_server_config_dict,
+        )
+
+        agent_config = get_first_server_config_dict(self.server_client.global_config_dict, agent_server_name)
+        skip = skip_verification
+        if skip is None:
+            skip = TypeAdapter(bool).validate_python(agent_config.get(SKIP_VERIFICATION_KEY_NAME, False))
+        if not skip:
+            return None
+        reward = skip_verification_reward
+        if reward is None:
+            reward = TypeAdapter(float).validate_python(agent_config.get(SKIP_VERIFICATION_REWARD_KEY_NAME, 0.0))
+        return reward
 
     async def run_request(self, request: EpisodeRequestT) -> EpisodeResponseT:
         if request.model_sampling is not None and not self.applies_model_sampling:
@@ -691,8 +755,6 @@ ToolTransport = Literal["direct_http", "mcp"]
 # The path ``nemo_gym.server_runtime.mcp_auto_exposure.mount_mcp_endpoint`` serves. Kept here so that a server without MCP never
 # imports the MCP SDK.
 _MCP_PATH = "/mcp"
-# MCP clients reject tool names outside this alphabet, such as a name with a dot.
-_MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class BaseEnvironmentServerWithToolsConfig(BaseEnvironmentServerConfig):
@@ -972,16 +1034,12 @@ class BaseEnvironmentServerWithTools(BaseEnvironmentServer[EpisodeRequestT, Epis
         if episode_id in self._open_episodes:
             raise ValueError(f"Episode {episode_id.capture_key} already serves its tools")
         listed = list(toolset.specs())
+        check_episode_tool_names(
+            [spec.name for spec in listed],
+            route_names=self._reserved_tool_names,
+            tool_transports=self.config.tool_transports,
+        )
         specs = {spec.name: spec for spec in listed}
-        if len(specs) != len(listed):
-            raise ValueError("Episode tool names must be unique")
-        reserved = sorted(specs.keys() & self._reserved_tool_names)
-        if reserved:
-            raise ValueError(f"Episode tools cannot take the names of the server's routes: {', '.join(reserved)}")
-        if "mcp" in self.config.tool_transports:
-            unnamable = sorted(name for name in specs if not _MCP_TOOL_NAME.fullmatch(name))
-            if unnamable:
-                raise ValueError(f"MCP tool names may use only letters, digits, _ and -: {', '.join(unnamable)}")
 
         session_owners = self._session_owners
         if session_owners is not None and session_owners.acquire(episode_id.capture_key) != session_owners.routing_id:

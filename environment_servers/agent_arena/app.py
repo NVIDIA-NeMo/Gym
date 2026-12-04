@@ -43,7 +43,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from omegaconf import OmegaConf
-from pydantic import ConfigDict, Field, PositiveFloat, PrivateAttr, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, PositiveFloat, PrivateAttr, ValidationError
 
 from environment_servers.agent_arena.toolset import TurnToolset
 from nemo_gym.agents import (
@@ -64,12 +64,8 @@ from nemo_gym.config import (
     AGENT_REF_KEY_NAME,
     ATTEMPT_INDEX_KEY_NAME,
     ROLLOUT_INDEX_KEY_NAME,
-    SKIP_VERIFICATION_KEY_NAME,
-    SKIP_VERIFICATION_REWARD_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
-    TOKEN_CAPTURE_BLOCK,
-    TOKEN_CAPTURE_PATH_SEGMENT,
     AgentServerRef,
     AggregateMetrics,
     AggregateMetricsRequest,
@@ -89,7 +85,6 @@ from nemo_gym.core import (
     model_call_sampling_config,
     model_sampling_context,
     model_sampling_from_run_body,
-    model_sampling_path_segment,
     skips_token_capture,
     verifier_invocation_context,
 )
@@ -325,23 +320,12 @@ class AgentArenaEnvironmentServer(BaseEnvironmentServerWithTools[SingleAgentTurn
         return SingleAgentTurnResult.model_validate(payload)
 
     def _skipped_verification_reward(self) -> float | None:
-        """The fixed reward that replaces scoring, or None to score the turn.
-
-        This server's own setting wins; otherwise the bound agent's applies (the global flag is placed on the agents).
-        The agent's raw values are parsed as the agent's own config parses them, so a string "false" stays false.
-        """
-        agent_config = get_first_server_config_dict(
-            self.server_client.global_config_dict, self.config.agent_server.name
+        """The fixed reward that replaces scoring, or None to score the turn (``skipped_verification_reward``)."""
+        return self.skipped_verification_reward(
+            self.config.agent_server.name,
+            skip_verification=self.config.skip_verification,
+            skip_verification_reward=self.config.skip_verification_reward,
         )
-        skip = self.config.skip_verification
-        if skip is None:
-            skip = TypeAdapter(bool).validate_python(agent_config.get(SKIP_VERIFICATION_KEY_NAME, False))
-        if not skip:
-            return None
-        reward = self.config.skip_verification_reward
-        if reward is None:
-            reward = TypeAdapter(float).validate_python(agent_config.get(SKIP_VERIFICATION_REWARD_KEY_NAME, 0.0))
-        return reward
 
     async def _seed_agent(
         self,
@@ -375,7 +359,7 @@ class AgentArenaEnvironmentServer(BaseEnvironmentServerWithTools[SingleAgentTurn
         try:
             http = await self.server_client.post(
                 server_name=self.config.agent_server.name,
-                url_path=self._agent_responses_path(request),
+                url_path=self.agent_responses_path(request, self.config.agent_server.name),
                 # The row's prompt only: the rest of the row stays here, and its harness went with the seed.
                 json=request.task.task_input.responses_create_params,
                 cookies=agent.cookies,
@@ -409,22 +393,6 @@ class AgentArenaEnvironmentServer(BaseEnvironmentServerWithTools[SingleAgentTurn
         if close.agent_session_id != agent.agent_session_id:
             raise ValueError("Agent close returned a different agent_session_id")
         return close
-
-    def _agent_responses_path(self, request: SingleAgentTurnRequest) -> str:
-        """The agent's /v1/responses under the episode's rollout prefix, with token capture and the training
-        framework's sampling values as single_agent_turn sends them."""
-        block = self.server_client.global_config_dict.get(TOKEN_CAPTURE_BLOCK) or {}
-        agent_config = get_first_server_config_dict(
-            self.server_client.global_config_dict, self.config.agent_server.name
-        )
-        token_capture = (
-            not request.skip_token_capture
-            and bool(block.get("enabled", False))
-            and (bool(block.get("all_agents", False)) or bool(agent_config.get("token_id_capture", False)))
-        )
-        capture_segment = f"/{TOKEN_CAPTURE_PATH_SEGMENT}" if token_capture else ""
-        sampling_segment = model_sampling_path_segment(self.model_sampling_segment(request, trained=True))
-        return f"/ng-rollout/{request.episode_id.capture_key}{capture_segment}{sampling_segment}/v1/responses"
 
     @staticmethod
     def _verify_body(request: SingleAgentTurnRequest, response: NeMoGymResponse) -> dict[str, Any]:
@@ -494,15 +462,17 @@ class AgentArenaEnvironmentServer(BaseEnvironmentServerWithTools[SingleAgentTurn
         if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0:
             raise ValueError(f"Invalid episode attempt: {attempt!r}")
         capture_key = maybe_rollout_id_from_run_body(row)
-        if capture_key is not None:
-            episode_id, task = EpisodeId.from_capture_key(capture_key), materialize_task(row, taskset=task_source)
-        elif TASK_INDEX_KEY_NAME in row or ROLLOUT_INDEX_KEY_NAME in row:
+        if capture_key is None and (TASK_INDEX_KEY_NAME in row or ROLLOUT_INDEX_KEY_NAME in row):
             raise ValueError(f"A row with {TASK_INDEX_KEY_NAME} or {ROLLOUT_INDEX_KEY_NAME} needs both")
-        else:
-            episode_id, task = _direct_call_identity(row, task_source, attempt)
+        episode_id = (
+            EpisodeId.from_capture_key(capture_key)
+            if capture_key is not None
+            # A direct call with no rollout id, as the relay accepted one: each call is an episode of its own.
+            else EpisodeId(rollout_id=f"direct-{uuid4().hex}", attempt=attempt)
+        )
         return SingleAgentTurnRequest(
             episode_id=episode_id,
-            task=task,
+            task=_row_task(row, task_source),
             model_sampling=model_sampling_from_run_body(row),
             skip_token_capture=skips_token_capture(row),
         )
@@ -564,16 +534,17 @@ def _agent_context(request: SingleAgentTurnRequest, session: TurnSession) -> Age
     return AgentContext(values={**task.values, **harness}, artifacts=task.artifacts)
 
 
-def _direct_call_identity(row: dict[str, Any], taskset: str, attempt: int) -> tuple[EpisodeId, dict[str, Any]]:
-    """The identities of a flat row posted straight to ``/run`` with no rollout id and neither collector index, as
-    the relay accepted one: each call is an episode of its own, and a row without a task id field is named by its
-    content, so the same row posted again is the same task."""
-    # The index only satisfies materialize_task; the id it gives is replaced below when the row names no task.
+def _row_task(row: dict[str, Any], taskset: str) -> dict[str, Any]:
+    """The flat row's task. A row with neither a task id field nor the collector's task index, as a caller posts it
+    straight to ``/run`` (with or without a rollout id), is named by its content, so the same row posted again is the
+    same task."""
+    if TASK_INDEX_KEY_NAME in row or any(row.get(key) is not None for key in TASK_ID_FIELDS):
+        return materialize_task(row, taskset=taskset)
+    # The index only satisfies materialize_task; the id it gives is replaced.
     task = materialize_task(row, taskset=taskset, task_index=0)
-    if not any(row.get(key) is not None for key in TASK_ID_FIELDS):
-        content = json.dumps(task["task_input"], sort_keys=True, ensure_ascii=False).encode()
-        task["task_id"]["task_id"] = f"direct-{hashlib.sha256(content).hexdigest()[:16]}"
-    return EpisodeId(rollout_id=f"direct-{uuid4().hex}", attempt=attempt), task
+    content = json.dumps(task["task_input"], sort_keys=True, ensure_ascii=False).encode()
+    task["task_id"]["task_id"] = f"direct-{hashlib.sha256(content).hexdigest()[:16]}"
+    return task
 
 
 def _row_setup_failure(error: ValueError) -> NgFailureEvent:
