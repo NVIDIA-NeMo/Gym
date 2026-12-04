@@ -106,6 +106,9 @@ MODEL_POLICY_RESPONSE_TIMEOUT = "model_policy_response_timeout"
 MODEL_SERVER_QUEUE_TIMEOUT = "model_server_queue_timeout"
 # Explicit evidence that the model's context window was exceeded, not an HTTP status alone.
 MODEL_CONTEXT_LIMIT = "model_context_limit"
+# A model reply stopped at its output-token limit and the harness could not continue from it, for example a reply
+# that spent the whole limit on reasoning.
+MODEL_OUTPUT_LIMIT = "model_output_limit"
 # The model endpoint refused the request because the run's own settings are invalid, such as an output limit above the
 # model's cap or a parameter the model does not accept: the configuration is at fault, so the attempt is not the model's
 # answer. On a task-folder run that sets ``forward_configuration_refusals``, an agent's ``report_outcome`` reports it for
@@ -297,6 +300,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         MODEL_POLICY_RESPONSE_TIMEOUT,
         MODEL_SERVER_QUEUE_TIMEOUT,
         MODEL_CONTEXT_LIMIT,
+        MODEL_OUTPUT_LIMIT,
         MODEL_REQUEST_REJECTED,
         JUDGE_FAILED,
         JUDGE_UNPARSEABLE,
@@ -382,6 +386,7 @@ _DEFAULT_CLASSIFICATION.update(
             MODEL_REQUEST_ERROR,
             MODEL_POLICY_RESPONSE_TIMEOUT,
             MODEL_CONTEXT_LIMIT,
+            MODEL_OUTPUT_LIMIT,
             AGENT_TIMEOUT,
             AGENT_COMMAND_NOT_ALLOWED,
             AGENT_LIMIT,
