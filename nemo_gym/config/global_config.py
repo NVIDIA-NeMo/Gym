@@ -1603,6 +1603,7 @@ the check."""
                     bindings.setdefault(resource_name, []).append((protocol, agent.agent_type if agent else None))
                     environments.append((protocol, environment, reference, resource_name))
         resources = {}
+        workspace_checkpoints = set()
         nested_terminal = {}
         for name, value in config.items_ex(resolve=False):
             if not isinstance(value, DictConfig):
@@ -1625,8 +1626,8 @@ the check."""
                     for protocol, agent in pairings
                 ):
                     block = classic
+                    workspace_checkpoints.add(name)
                     with open_dict(classic):
-                        classic.environment_owned_task = True
                         classic.session_ttl_s = (classic.get("sandbox_config") or {}).get("ttl_s")
             if isinstance(block, DictConfig) and block.get("sandbox_provider"):
                 resources[name] = block
@@ -1641,7 +1642,7 @@ the check."""
             with open_dict(environment):
                 if protocol == "legacy_agent":
                     environment.resources_server = reference
-                elif resource.get("environment_owned_task"):
+                elif name in workspace_checkpoints:
                     environment.checkpoint_workspace = "when_supported"
                     environment.import_resources_workspace_checkpoints = True
                     if resource.get("sandbox_checkpoint"):

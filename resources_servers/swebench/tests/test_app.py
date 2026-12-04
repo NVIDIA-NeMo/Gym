@@ -30,13 +30,12 @@ from swebench.harness.constants import END_TEST_OUTPUT, START_TEST_OUTPUT
 from swebench.harness.run_evaluation import make_test_spec
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxAccess, SandboxExecResult, SandboxHandle
+from nemo_gym.sandbox import SandboxAccess, SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest
 from resources_servers.swebench.app import (
     DockerContainer,
     SwebenchResourcesServer,
     SwebenchResourcesServerConfig,
-    SWEBenchSeedSessionRequest,
     SWEBenchVerifyRequest,
     SWEBenchVerifyResponse,
     patch_extraction_command,
@@ -64,6 +63,7 @@ def make_sandbox(
     sandbox.exec = AsyncMock(return_value=exec_result, side_effect=exec_error)
     sandbox.upload = AsyncMock(side_effect=upload_error)
     sandbox.stop = AsyncMock(side_effect=stop_error)
+    sandbox.disconnect = AsyncMock()
     return sandbox
 
 
@@ -103,10 +103,6 @@ class TestApp:
         client = TestClient(app)
 
         eval_sandbox = make_sandbox()
-        monkeypatch.setattr(
-            "resources_servers.swebench.app.SwebenchResourcesServer._create_sandbox",
-            AsyncMock(return_value=eval_sandbox),
-        )
         monkeypatch.setattr(
             "resources_servers.swebench.app.run_instance",
             AsyncMock(return_value=dict(resolved=True, completed=True)),
@@ -149,7 +145,6 @@ class TestApp:
         assert client.post("/prepare_sandbox", json=prepare).status_code == 200
         res = client.post("/verify", json=row)
         eval_sandbox.stop.assert_not_awaited()
-        server._create_sandbox.assert_not_awaited()
         assert res.status_code == 200
         assert res.json()["reward"] == 1 and res.json()["model_patch"] == row["patch"]
         observation = res.json()["verifier_sandbox_observation"]
@@ -174,48 +169,6 @@ class TestApp:
             "teardown_confirmed": None,
             "cleanup_errors": [],
         }
-
-    async def test_create_sandbox_derives_cpu_cap_env_from_cpu_limit(self, monkeypatch: MonkeyPatch) -> None:
-        sandbox = MagicMock()
-        sandbox.start_with_setup = AsyncMock(side_effect=lambda spec, setup: sandbox)
-        monkeypatch.setattr("resources_servers.swebench.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_metadata", lambda *_: {})
-        monkeypatch.setattr("resources_servers.swebench.app.AsyncSandbox", MagicMock(return_value=sandbox))
-        monkeypatch.setattr("resources_servers.swebench.app.patch_swebench_multilingual_sandbox", AsyncMock())
-        test_spec = SimpleNamespace(
-            instance_image_key="img:key", instance_id="astropy__astropy-12907", repo="astropy/astropy"
-        )
-
-        async def created_spec(sandbox_config: dict[str, Any]) -> Any:
-            config = SwebenchResourcesServerConfig(
-                host="0.0.0.0",
-                port=8080,
-                entrypoint="",
-                name="",
-                sandbox_provider="test",
-                sandbox_config=sandbox_config,
-                is_verifying_golden_patch=True,
-            )
-            server = SwebenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
-            monkeypatch.setattr(SwebenchResourcesServer, "new_task_sandbox", MagicMock(return_value=sandbox))
-            await server._create_sandbox(test_spec, task_session_id="task")
-            return sandbox.start_with_setup.await_args.args[0]
-
-        # Floored to whole cores; explicit sandbox_config.env keys win over the derived caps.
-        spec = await created_spec({"resources": {"cpu": 2.7}, "env": {"OMP_NUM_THREADS": "16"}})
-        assert spec.env["OMP_NUM_THREADS"] == "16"
-        derived = [name for name in CPU_CAP_ENV_VARS if name != "OMP_NUM_THREADS"]
-        assert {name: spec.env[name] for name in derived} == {name: "2" for name in derived}
-
-        # Opt-out and no-cpu-limit paths omit only the derived caps; the
-        # SWE-bench Verified Python environment is applied independently.
-        for sandbox_config in (
-            {"resources": {"cpu": 2}, "derive_cpu_env": False},
-            {"resources": {"memory_mib": 1024}},
-        ):
-            spec = await created_spec(sandbox_config)
-            assert not set(CPU_CAP_ENV_VARS) & spec.env.keys()
-            assert spec.env["CONDA_DEFAULT_ENV"] == "testbed"
 
     def test_unobserved_response_omits_optional_field(self) -> None:
         response = SWEBenchVerifyResponse.model_construct(verifier_sandbox_observation=None)
@@ -414,12 +367,6 @@ class TestVerdictMasking:
             ),
             server_client=MagicMock(spec=ServerClient),
         )
-        monkeypatch.setattr(
-            "resources_servers.swebench.app.SwebenchResourcesServer._create_sandbox",
-            AsyncMock(
-                return_value=make_sandbox(exec_result=SandboxExecResult(return_code=0, stdout="/testbed\n", stderr=""))
-            ),
-        )
 
         async def fake_run_instance(*, client, **kwargs):
             client._sandbox_error_type = sandbox_error
@@ -594,26 +541,6 @@ class TestImageAssets:
         with pytest.raises(ValidationError):
             schema.model_validate(CHART_ROW | {"image_assets": {"test_patch": not_base64}})
 
-    async def test_only_the_verifier_sandbox_receives_the_test_assets(self, monkeypatch: MonkeyPatch) -> None:
-        server = make_server(golden=False)
-        create = AsyncMock(
-            return_value=make_sandbox(exec_result=SandboxExecResult(return_code=0, stdout="/testbed\n", stderr=""))
-        )
-        monkeypatch.setattr("resources_servers.swebench.app.SwebenchResourcesServer._create_sandbox", create)
-        monkeypatch.setattr(
-            "resources_servers.swebench.app.run_instance",
-            AsyncMock(return_value={"completed": True, "resolved": True}),
-        )
-        request = SimpleNamespace(session={SESSION_ID_KEY: "sid"})
-
-        connect_patch_grader(server, make_sandbox)
-        await server.seed_session(request, SWEBenchSeedSessionRequest.model_validate(CHART_ROW))
-        await server.verify(request, SWEBenchVerifyRequest.model_validate(CHART_ROW))
-
-        assert "test_assets" not in create.await_args.kwargs
-        grading_input = SWEBenchVerifyRequest.model_validate(server.server_client.post.await_args.kwargs["json"])
-        assert [asset.content for asset in grading_input.test_assets()] == [PNG_A, PNG_B]
-
     async def test_the_verifier_sandbox_setup_uploads_each_test_asset(self, monkeypatch: MonkeyPatch) -> None:
         sandbox = MagicMock()
         uploaded: dict[str, bytes] = {}
@@ -627,8 +554,6 @@ class TestImageAssets:
 
         sandbox.start_with_setup = AsyncMock(side_effect=start_with_setup)
         sandbox.upload = AsyncMock(side_effect=upload)
-        monkeypatch.setattr("resources_servers.swebench.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_metadata", lambda *_: {})
         monkeypatch.setattr("resources_servers.swebench.app.AsyncSandbox", MagicMock(return_value=sandbox))
         monkeypatch.setattr("resources_servers.swebench.app.patch_swebench_multilingual_sandbox", AsyncMock())
         test_spec = SimpleNamespace(

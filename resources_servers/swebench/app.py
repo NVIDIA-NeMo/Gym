@@ -28,13 +28,13 @@ from uuid import uuid4
 
 import anyio
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, Field, JsonValue, field_validator
+from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validator
 from swebench.harness.run_evaluation import make_test_spec
 from swebench.harness.test_spec.test_spec import LATEST, TestSpec
 
 from docker.models.containers import ExecResult
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
-from nemo_gym.config import EnvironmentServerRef, get_global_config_dict
+from nemo_gym.config import EnvironmentServerRef
 from nemo_gym.core import (
     SESSION_LOST,
     VERIFIER_ERROR,
@@ -46,15 +46,9 @@ from nemo_gym.core import (
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxAccess,
-    SandboxResources,
-    SandboxSpec,
-    cpu_cap_env,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
-    BaseSeedSessionRequest,
-    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
     CheckpointMode,
@@ -74,6 +68,7 @@ from resources_servers.swebench.sandbox_session_checkpoints import (
     CheckpointedSandboxSessionResourcesServer,
     SandboxCheckpointFields,
 )
+from resources_servers.swebench.sandbox_sessions import DEFAULT_SESSION_LIFETIME_S
 from resources_servers.swebench.swebench_patches import (
     patch_swebench_chartjs_chrome_flag,
     patch_swebench_multilingual_golden_patch_pass,
@@ -115,7 +110,6 @@ def restore_test_assets_from_staging(test_spec: TestSpec, assets: Sequence[SWEBe
 class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServerConfig):
     is_verifying_golden_patch: bool = False
     submitted_patch_grader: bool = False
-    environment_owned_task: bool = False
     session_ttl_s: float | None = None
     grading_environment_server: EnvironmentServerRef | None = None
 
@@ -133,10 +127,6 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
     # harness has no specs for its repositories.
     evaluation_spec_source: Literal["swebench_harness", "row"] = "swebench_harness"
 
-    # Sandbox config
-    sandbox_provider: str | None = None
-    sandbox_config: Dict[str, Any] = Field(default_factory=dict)
-
     clear_swebench_debug_logs: bool = True
 
     @property
@@ -144,8 +134,6 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
         return self.is_verifying_golden_patch or self.submitted_patch_grader
 
     def model_post_init(self, context: Any, /) -> None:
-        if not self.private_patch_grader and not self.environment_owned_task and not self.sandbox_provider:
-            raise ValueError("A checkpointed SWE-bench task deployment requires sandbox_provider")
         if self.is_verifying_golden_patch and self.clear_swebench_debug_logs:
             print("Turning off logs clear since `is_verifying_golden_patch=true`")
             self.clear_swebench_debug_logs = False
@@ -368,16 +356,6 @@ class DockerContainer(BaseModel):
         )
 
 
-# TODO @bxyu-nvidia: Eventually once the sandbox server infra is ready, these seed_session types need to upgrade to pass a sandbox spec.
-# They can possibly even omitted once this graduates to core infra.
-class SWEBenchSeedSessionRequest(SWEBenchInstanceRequest, BaseSeedSessionRequest):
-    sandbox_spec: Optional[Dict[str, Any]] = None
-
-
-class SWEBenchSeedSessionResponse(BaseSeedSessionResponse):
-    sandbox_handle: str  # @bxyu-nvidia: Just a plain string URI for now for OpenSandbox backend.
-
-
 # The agent's working tree is graded by the diff it leaves behind. A plain
 # `git diff` shows only unstaged changes to tracked files, so a fix the agent
 # staged (`git add`) or committed scored 0 with an empty patch: 14% of Claude
@@ -409,8 +387,12 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
     # The patch is captured once per session, so a verify repeated after a restore grades the same patch.
     checkpoint_verify: ClassVar[StepType] = "replay"
 
+    @property
+    def _environment_owns_task(self) -> bool:
+        return True
+
     def _session_lifetime_s(self) -> float:
-        return self.config.session_ttl_s or super()._session_lifetime_s()
+        return self.config.session_ttl_s or DEFAULT_SESSION_LIFETIME_S
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         # Its caller can replay a grading episode from the captured or reference patch.
@@ -430,50 +412,6 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
 
     def compute_repeat_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
         return resolved_without_openlayers_rendering_only(tasks)
-
-    async def _create_sandbox(
-        self,
-        test_spec: TestSpec | RowTestSpec,
-        *,
-        task_session_id: str,
-    ) -> AsyncSandbox:
-        """Start a checkpointed task sandbox without the verifier's hidden test assets."""
-        # TODO @bxyu-nvidia: Refactor this after Hemil's swap from Python dataclass to Pydantic BaseModel
-        global_config_dict = get_global_config_dict()
-        provider_default_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
-        resources = dict(self.config.sandbox_config.get("resources", {}))
-
-        # Derive from the final resources map (after the multilingual bump);
-        # explicit sandbox_config.env keys win over the derived caps.
-        sandbox_resources = SandboxResources.from_mapping(resources)
-        env = dict(self.config.sandbox_config.get("env", {}))
-        if self.config.sandbox_config.get("derive_cpu_env", True):
-            env = cpu_cap_env(sandbox_resources.cpu) | env
-
-        patch_swebench_verified_env_vars(test_spec.repo, env)
-
-        eval_sandbox_spec = SandboxSpec(
-            image=test_spec.instance_image_key,
-            ttl_s=self.config.sandbox_config.get("ttl_s", None),
-            ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
-            workdir=None,  # Default to container's WORKDIR
-            env=env,
-            files=dict(),
-            metadata=provider_default_metadata
-            | self.config.sandbox_config.get("metadata", {})
-            | {
-                "nemo_gym_agent": self.config.name,
-                "instance_id": test_spec.instance_id[:63],
-            },
-            resources=sandbox_resources,
-            entrypoint=None,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
-        )
-        eval_sandbox = self.new_task_sandbox(task_session_id, eval_sandbox_spec)
-        await eval_sandbox.start_with_setup(
-            eval_sandbox_spec, lambda sandbox: self._prepare_image(sandbox, test_spec, ())
-        )
-        return eval_sandbox
 
     async def _prepare_image(
         self, sandbox: AsyncSandbox, test_spec: TestSpec | RowTestSpec, test_assets: Sequence[SWEBenchTestAsset]
@@ -529,37 +467,8 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         patch_swebench_chartjs_chrome_flag(test_spec)
         return test_spec
 
-    async def seed_session(
-        self, request: Request, body: SWEBenchSeedSessionRequest | ResourcesSeedSessionRequest
-    ) -> SWEBenchSeedSessionResponse | ResourcesSeedSessionResponse:
-        """Create the task sandbox for an agent-run seed's instance body or an Environment Server's episode seed.
-
-        An episode seed returns ``sandbox_access`` with the serialized task sandbox and the image's working
-        directory; an agent-run seed returns the sandbox handle.
-        """
-        if self.config.private_patch_grader or self.config.environment_owned_task:
-            if not isinstance(body, ResourcesSeedSessionRequest):
-                raise HTTPException(422, "SWE-bench requires an Environment Server episode")
-            return await self._declare_workspace(request, body)
-        if isinstance(body, ResourcesSeedSessionRequest):
-            return await self.seed_task_sandbox_session(request, body, SWEBenchInstanceRequest)
-        session_id = request.session[SESSION_ID_KEY]
-        async with self._locked_task_session(session_id) as record:
-            if record.seed is not None or session_id in self._task_session_fences:
-                raise ResourcesSessionConflictError("An agent-run seed cannot replace an episode session")
-            await self._stop_task_sandbox(session_id)
-            try:
-                record.workdir = await self._start_task_sandbox(session_id, body)
-            except BaseException:
-                await self._stop_failed_seed_sandbox(session_id)
-                raise
-            return SWEBenchSeedSessionResponse(
-                sandbox_handle=self._session_id_to_sandbox[session_id]._handle.sandbox_id
-            )
-
-    async def _declare_workspace(
-        self, request: Request, body: ResourcesSeedSessionRequest
-    ) -> ResourcesSeedSessionResponse:
+    async def seed_session(self, request: Request, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
+        """Declare the image and grading placement for this episode."""
         session_id = body.resources_session_id
         async with self._locked_task_session(session_id) as record:
             self._task_session_fences.raise_if_fenced(session_id)
@@ -567,8 +476,13 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                 raise ResourcesSessionConflictError("The SWE-bench session is bound to another task")
             if record.expired:
                 raise ResourcesSessionConflictError("The SWE-bench session expired")
+            if record.verify_request is not None:
+                raise ResourcesSessionConflictError("Cannot seed a SWE-bench session after verification started")
             if record.response is None or (record.restored and record.response.sandbox_group is None):
-                task = SWEBenchInstanceRequest.model_validate(body.task_data)
+                try:
+                    task = SWEBenchInstanceRequest.model_validate(body.task_data)
+                except ValidationError as error:
+                    raise HTTPException(422, f"Invalid SWE-bench task: {error}") from error
                 spec = self._make_test_spec(task)
                 env = {}
                 patch_swebench_verified_env_vars(spec.repo, env)
@@ -583,7 +497,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                         verifier_only=self.config.private_patch_grader,
                         use_image_workdir=True,
                         prepare=True,
-                        rebind_on_restore=self.config.environment_owned_task,
+                        rebind_on_restore=not self.config.private_patch_grader,
                     ),
                 )
                 now = monotonic()
@@ -610,7 +524,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                 if previous != body.sandbox_access:
                     raise ResourcesSessionConflictError("The SWE-bench session already has another workspace")
                 return
-            if self.config.environment_owned_task:
+            if not self.config.private_patch_grader:
                 if body.restored != record.restored:
                     raise ResourcesSessionConflictError("Workspace preparation must match the session's restore state")
                 if body.restored and record.capture_ready:
@@ -626,30 +540,15 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                         await sandbox.disconnect()
                     raise
                 self._session_id_to_sandbox[key] = sandbox
-            elif not self.config.private_patch_grader:
-                raise ResourcesSessionConflictError("This SWE-bench deployment takes its task sandbox from the seed")
             self._workspace_grants[key] = body.sandbox_access
 
     async def _stop_unclaimed_task_sandbox(self, session_id: str) -> None:
-        if not self.config.environment_owned_task:
-            await super()._stop_unclaimed_task_sandbox(session_id)
-            return
         sandbox = self._session_id_to_sandbox.get(session_id)
         if sandbox is not None:
-            await sandbox.disconnect()
+            with anyio.CancelScope(shield=True):
+                await sandbox.disconnect()
             self._session_id_to_sandbox.pop(session_id, None)
         self._forget_task_sandbox_state(session_id)
-
-    async def _start_task_sandbox(self, session_id: str, body: SWEBenchInstanceRequest) -> str:
-        """Create the task sandbox for ``session_id``, apply the anti-cheating setup, and return its WORKDIR.
-
-        The agent works where verify later extracts the patch: the image's WORKDIR.
-        """
-        test_spec = self._make_test_spec(body)
-        eval_sandbox = await self._create_sandbox(test_spec, task_session_id=session_id)
-        self._session_id_to_sandbox[session_id] = eval_sandbox
-
-        return await self._prepare_checkout(session_id, eval_sandbox, test_spec)
 
     async def _prepare_checkout(
         self,
@@ -700,7 +599,7 @@ Stderr:
             self._session_id_to_seed_head[session_id] = str(state["seed_head"])
 
     async def verify(self, request: Request, body: SWEBenchVerifyRequest) -> SWEBenchVerifyResponse:
-        """Grade the resources-owned sandbox, reusing the patch and verdict on an episode session's retries."""
+        """Capture the task patch and replay its verdict on retries of the same episode session."""
 
         async def grade() -> SWEBenchVerifyResponse:
             if not self.config.private_patch_grader:

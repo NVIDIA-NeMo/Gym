@@ -32,7 +32,6 @@ The server runtime routes episode session requests to the worker that owns the s
 
 import asyncio
 import logging
-from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -119,7 +118,6 @@ class SandboxSessionResourcesServer(SimpleResourcesServer):
         self._open_task_sessions: dict[str, float] = {}
         self._busy_task_sessions: set[str] = set()
 
-    @abstractmethod
     async def _start_task_sandbox(self, session_id: str, task: BaseModel) -> str:
         """Start and prepare the task sandbox for ``session_id`` and return the agent's working directory.
 
@@ -127,6 +125,8 @@ class SandboxSessionResourcesServer(SimpleResourcesServer):
         still stop it. A ``CheckpointedSandboxSessionResourcesServer`` creates it with ``new_task_sandbox`` instead,
         which registers it there and for checkpoints.
         """
+
+        raise NotImplementedError(f"{type(self).__name__} expects an Environment Server workspace")
 
     def _forget_task_sandbox_state(self, session_id: str) -> None:
         """Drop the per-session state, other than the sandbox, that seeding recorded."""

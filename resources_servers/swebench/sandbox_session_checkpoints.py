@@ -114,7 +114,8 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
 
     @property
     def _environment_owns_task(self) -> bool:
-        return getattr(self.config, "environment_owned_task", False)
+        """Whether the Environment participant records the workspace and this participant records task state."""
+        return False
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         """``exported`` on a provider that can snapshot; ``restart_only`` otherwise, with one warning."""
