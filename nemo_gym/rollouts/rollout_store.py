@@ -35,6 +35,7 @@ import orjson
 from omegaconf import OmegaConf
 from pydantic import TypeAdapter, ValidationError
 
+from nemo_gym.artifacts.rollout_rows import _without_inline_media
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import ROLLOUT_ALLOCATION_ENDED
@@ -525,6 +526,9 @@ class RolloutStore:
             _settle_row_media(settled, replaced=set(result) - {"ng_trajectory"}, kept_calls=kept_calls)
         elif NG_ROW_MEDIA_KEY in settled:
             _settle_row_media(settled, replaced=set(result), kept_calls=None)
+        if settled.get("_ng_failure_class") is not None:
+            # As record_outcome saves it, so a settlement already saved compares equal below.
+            settled = _without_inline_media(settled)
         saved = current.record.read()
         if saved == settled:
             return None  # already saved: no new write, judge call or attempt
@@ -646,8 +650,13 @@ class RolloutStore:
         self.allocate_attempts([row for row in rows if self._state._key(row) not in self._allocated])
 
     def record_outcome(self, result: dict, *, sync: bool = False) -> None:
-        """Append the outcome once; a complete JSONL row is the recovery record."""
+        """Append the outcome once; a complete JSONL row is the recovery record.
+
+        A failure row is saved without its inline media (``_without_inline_media``), and the state indexes it as saved.
+        """
         self._require_open()
+        if result.get("_ng_failure_class") is not None:
+            result = _without_inline_media(result)
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
         raw = orjson.dumps(result) + b"\n"
@@ -688,7 +697,7 @@ class RolloutStore:
         It is not an outcome: the history skips it on load, and resume still runs the rollout.
         """
         self._require_open()
-        raw = orjson.dumps(row) + b"\n"
+        raw = orjson.dumps(_without_inline_media(row)) + b"\n"
         write_started = perf_counter()
         self._failures_file.write(raw)
         self._failures_file.flush()

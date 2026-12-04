@@ -2972,6 +2972,26 @@ class TestRolloutReverificationRunFromConfig:
         assert returned[0][TASK_INDEX_KEY_NAME] == 0
         assert returned[0]["reward"] == 1.0
 
+    async def test_a_failure_row_is_written_without_inline_media_and_a_success_keeps_it(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
+
+        # A verify response echoes the task's request, image included.
+        echoed = {"responses_create_params": request_with(DATA_URL)}
+        pairs = [
+            (self._make_row("agent_a", task=0), {"reward": 1.0, **echoed}),
+            (self._make_row("agent_a", task=1), {"reward": 0.0, NG_FAILURE_CLASS_KEY: "timeout", **echoed}),
+        ]
+        self._patch_common(monkeypatch, pairs)
+
+        await RolloutReverificationHelper().run_from_config(self._make_config(tmp_path, disable_aggregation=True))
+
+        [scored] = self._read_jsonl(tmp_path / "output.jsonl")
+        [failed] = self._read_jsonl(tmp_path / "output_failures.jsonl")
+        assert scored["responses_create_params"] == request_with(DATA_URL)
+        assert failed["responses_create_params"] == request_with(REFERENCE)
+
     async def test_a_kill_shaped_result_is_announced_though_it_is_written_nowhere(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture
     ) -> None:
