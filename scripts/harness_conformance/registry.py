@@ -372,6 +372,13 @@ HARNESSES = {
             "session": {"harness_overrides": None, "sandbox_backend": "conformance_local"},
         },
     ),
+    "nooa_thin": HarnessDefinition(
+        agent="NOOAThinAgent",
+        runtime_metadata={"execution_mode": "embedded"},
+        base_settings=lambda directory, timeout: {
+            "harness_overrides": {"timeout": timeout, "execution_mode": "embedded"},
+        },
+    ),
     "miniswe_sandboxed": HarnessDefinition(
         agent="MiniSWESandboxedAgent",
         base_settings=lambda directory, timeout: {
