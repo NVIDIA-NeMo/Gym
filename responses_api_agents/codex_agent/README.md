@@ -171,9 +171,9 @@ supplied order before all prompt text, uses `detail: high` regardless of the req
 over 2048 px on a side or 2,500 tiles of 32 px. For example, a 2400x2400 PNG becomes 1600x1600. GIF is re-encoded
 as PNG. These native processing limits cannot be disabled. Image-only prompts are supported in sessions;
 local execution rejects images with HTTP 422. Exported conversations retain images as data URIs. When the native
-transcript shows fewer images than supplied, completed and output-limit runs fail with HTTP 502 instead of
-scoring an answer made without all prompt images. Wall-time limits and reported model failures keep their
-existing outcomes.
+transcript shows fewer images than supplied, completed, output-limit and context-limit runs fail with HTTP 502
+instead of scoring an answer made without all prompt images. Wall-time limits and other reported model failures
+keep their existing outcomes.
 
 Request `max_output_tokens`, `temperature`, `top_p`, reasoning controls, and unsupported tool
 policies are rejected rather than ignored. Codex cannot enforce these request-level controls
@@ -279,6 +279,28 @@ Responses and close observations preserve text, reasoning, tool events, partial 
 CLI aggregate usage, and sandbox hostname/PID/version. Wall-time and the pinned CLI's explicit
 model-output-limit event yield incomplete, potentially gradable work. Reported provider failures retain partial output and classified cause; the Environment Server decides grading and episode retries. Worker and cleanup failures remain execution errors. Only Resources determines reward.
 
+A turn that ended on a model request above the model's context window is returned `incomplete`,
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`. The
+Environment Server verifies an `incomplete` response under every outcome policy. The invocation in
+the close observations is `incomplete` with the error type `context_limit`. The agent reads this
+ending from Codex's final error. Codex 0.144.4 and 0.172.0 have their own message for the error
+code `context_length_exceeded`: `Codex ran out of room in the model's context window. Start a new
+thread or clear earlier history before retrying.` Both report it when the code arrives in a
+`response.failed` event. Codex 0.172.0 also reports it when the code arrives with the HTTP status
+400. Codex 0.144.4 reports the body of that answer instead, and the agent reads the code from the
+body. The response keeps the usage of the turn's answered requests. When Codex reports its own
+message for this ending, the last token total in its session file is the size of the context window
+that Codex assumes. The agent does not read that total as usage. `vllm_model` sends the code when
+`propagate_context_overflow_errors` is true and the engine's refusal names the context window. It
+sends the code in a `response.failed` event when `stream_keepalive_s` had already opened the
+stream. Without `propagate_context_overflow_errors` it answers such a request with an empty
+response at the output limit, and the turn ends as at the output cap. A request that was refused
+with the status 400 without that code stays `failed` with `model_request_error`. The agent does not
+read the engine's message. `vllm_model` also sends the code when the engine names the context
+window because the request's own output budget exceeds it. `refit_output_budget_to_window`, on by
+default, first sends such a request once more with a lower budget. A turn that still ends on that
+refusal is returned `incomplete` too.
+
 `verify_after_agent_error: true` grades a failed run the way Harbor grades after any agent
 exit: a nonzero or signalled Codex exit, a failed turn, or a missing `turn.completed` returns a
 `failed` response (`incomplete` if the run also hit its time limit; the error is in
@@ -307,6 +329,14 @@ that completed or hit its time limit is not a failed run, so the check never app
 when the sandbox starts it below zero), so a memory-cgroup OOM kill picks agent work rather
 than the sandbox's exec daemon or the supervisor. Docker's equivalent daemon runs outside the
 container's memory cgroup. The runner records the change in the supervisor's `output.log`.
+
+`report_agent_sandbox_oom: true` returns a `failed` response of the failure kind
+`provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory
+limit while Codex ran. The Environment Server's `agent_outcome_policy` then decides the episode.
+`SimpleResponsesAPIAgent` builds that response for every adapter whose sandbox session it finds:
+see [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
+With the default `false`, the provider's failure is raised as the run's error. The episode is
+then not verified.
 
 Native session transcripts supply tool-call IDs and outcomes. Codex disables its native HTTP 429 retries, so `sandbox_launcher.mjs` runs it behind a loopback forwarder on the runtime's Node that retries a 429 twice, honoring `Retry-After` up to 30 seconds. The forwarder retains request statuses and invocation correlation across retries; the cumulative totals in Codex's session files supplement CLI totals when a failed turn omits them. A turn stopped at its output or wall-time limit reports unknown usage, because neither total covers every call: Codex records no usage for an output-limited response and writes a call's token count only after the call's tools finish. A run stopped before any model call reports zero. Missing/default-zero cache and reasoning details remain unknown, with observation gaps.
 Compare CLI totals with captured model calls; do not interpret unavailable usage as zero.

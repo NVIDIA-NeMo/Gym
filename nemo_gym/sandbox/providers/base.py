@@ -345,6 +345,10 @@ def sandbox_credentials_rejected(
     return rejected
 
 
+class SandboxProviderOptionTypeError(TypeError):
+    """A provider rejected the type of an option in a sandbox spec."""
+
+
 class SandboxCreateError(RuntimeError):
     """Raised when a provider cannot create a sandbox."""
 
