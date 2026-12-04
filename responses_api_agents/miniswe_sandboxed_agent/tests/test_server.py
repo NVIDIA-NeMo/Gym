@@ -10,14 +10,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
+from environment_servers.terminal_bench_4 import lifecycle
+from environment_servers.terminal_bench_4.sessions import (
+    TerminalBench4RunRequest,
+    TerminalBench4SessionConfig,
+    TerminalBench4Sessions,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _trajectory_identity
-from resources_servers.terminal_bench_4 import lifecycle
-from resources_servers.terminal_bench_4.app import (
-    TerminalBench4Config,
-    TerminalBench4ResourcesServer,
-    TerminalBench4RunRequest,
-)
 from resources_servers.terminal_bench_4.models import SandboxedVerifyRequest
 from resources_servers.terminal_bench_4.task import TaskSettings
 from resources_servers.terminal_bench_4.tests.test_environment import environment_config
@@ -28,8 +28,8 @@ from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessOutcome
 @pytest.fixture
 async def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "get_server_url", lambda name: "http://gym-model:8000")
-    server = TerminalBench4ResourcesServer(
-        config=TerminalBench4Config(
+    server = TerminalBench4Sessions(
+        config=TerminalBench4SessionConfig(
             host="localhost",
             port=1,
             name="tb4",
@@ -1070,7 +1070,7 @@ async def test_run_verify_reaches_registered_route_with_rollout_identity(fixture
         f.grade.side_effect = RuntimeError("verifier container exited")
     f.server.server_client.global_config_dict = {"observability_enabled": True}
     routes = FastAPI()
-    f.server.register_protocol_routes(routes)
+    f.server.install(routes, prefix="")
     verify_route = next(r.endpoint for r in routes.routes if getattr(r, "path", None) == "/verify")
     client = ServerClient(
         head_server_config=BaseServerConfig(host="localhost", port=3),
@@ -1302,7 +1302,7 @@ async def test_real_harness_cleanup_failure_reaches_verify_and_recovery(
     monkeypatch.setattr(module, "MiniSWEHarness", harness)
     f.server.server_client.global_config_dict = {"observability_enabled": True}
     routes = FastAPI()
-    f.server.register_protocol_routes(routes)
+    f.server.install(routes, prefix="")
     verify_route = next(r.endpoint for r in routes.routes if getattr(r, "path", None) == "/verify")
     client = ServerClient(
         head_server_config=BaseServerConfig(host="localhost", port=3),

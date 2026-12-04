@@ -16,9 +16,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from environment_servers.gdpval.app import GDPValResourcesServerConfig, GDPValWorkspaces
 from nemo_gym.client import ServerClient
 from resources_servers.gdpval import file_reader, preconvert, setup_libreoffice
-from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig
 
 
 _SCRIPT = """#!/bin/sh
@@ -154,7 +154,7 @@ def test_ensure_probes_every_directory_the_command_must_see(tmp_path, template_p
     assert list(unbound.iterdir()) == []
 
 
-def _gdpval_server(persist: Path, script: Path, **extra) -> GDPValResourcesServer:
+def _gdpval_server(persist: Path, script: Path, **extra) -> GDPValWorkspaces:
     config = GDPValResourcesServerConfig(
         host="127.0.0.1",
         port=8000,
@@ -168,7 +168,7 @@ def _gdpval_server(persist: Path, script: Path, **extra) -> GDPValResourcesServe
         libreoffice_command=[str(script)],
         **extra,
     )
-    return GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return GDPValWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 @pytest.mark.parametrize("sees_persist_dir", [True, False])

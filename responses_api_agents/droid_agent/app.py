@@ -66,10 +66,8 @@ from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
     SandboxExecResult,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import bounded_text
@@ -127,9 +125,6 @@ class DroidAgentConfig(BaseResponsesAPIAgentConfig):
     context_window: Optional[int] = Field(default=None, gt=0)
     system_prompt: Optional[str] = None
 
-    # Used only when an episode does not supply a borrowed SandboxAccess.
-    sandbox_provider: Optional[str] = None
-    sandbox_config: dict[str, Any] = Field(default_factory=dict)
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
 
@@ -178,18 +173,11 @@ class DroidAgent(SimpleResponsesAPIAgent):
         if any(access.required for access in self.effective_tool_accesses(body)):
             raise AgentSeedRejectedError("Droid runs its own tools; required Resources tool grants are unsupported")
         access = body.sandbox_access
-        owns_sandbox = access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError("Droid requires sandbox_access or a configured sandbox_provider")
-            settings = {"workdir": "/app", **self.config.sandbox_config}
-            workdir, provider_ref = settings["workdir"], self.config.sandbox_provider
-        else:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Droid supports only direct sandbox connections")
-            workdir, provider_ref = access.workdir, access.connection.provider_config_ref
-        if not isinstance(workdir, str):
-            raise AgentSeedRejectedError("Droid sandbox workdir must be an absolute path string")
+        if access is None:
+            raise AgentSeedRejectedError("Droid requires sandbox_access from the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Droid supports only direct sandbox connections")
+        workdir, provider_ref = access.workdir, access.connection.provider_config_ref
         path = PurePosixPath(workdir)
         if (
             not path.is_absolute()
@@ -209,57 +197,38 @@ class DroidAgent(SimpleResponsesAPIAgent):
                 self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
                 provider_name=next(iter(provider_config), None),
             )
-            if owns_sandbox:
-                settings["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **(settings.get("metadata") or {}),
-                    "gym-agent": "droid",
-                    "gym-session": body.agent_session_id[:63],
-                    "gym-rollout": body.episode_id.capture_key[:63],
-                }
-                # Provider TTLs outlive this server: cover setup, one activation and cleanup.
-                settings.setdefault("ttl_s", self.config.sandbox_install_timeout_seconds + self.config.timeout + 600)
-                spec = SandboxSpec(**settings)
             # An unknown provider or invalid provider settings fail every retry the same way.
             provider = create_provider(provider_config)
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
-        if owns_sandbox:
-            sandbox = AsyncSandbox(provider)
-        else:
+        try:
+            sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+        except BaseException:
             try:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            except BaseException:
-                try:
-                    await provider.aclose()
-                except BaseException as cleanup_error:
-                    LOG.exception("Droid provider cleanup failed after connect failed")
-                    if isinstance(cleanup_error, NgFailureEvent):
-                        observe_failure(cleanup_error)
-                    else:
-                        cleanup_failure = NgFailureEvent(
-                            boundary="sandbox",
-                            failure_kind="session_release_failed",
-                            failure_reason=f"Droid provider cleanup failed: {type(cleanup_error).__name__}",
-                            operation="aclose",
-                            stage="cleanup",
-                        )
-                        cleanup_failure.__cause__ = cleanup_error
-                        observe_failure(cleanup_failure)
-                raise
+                await provider.aclose()
+            except BaseException as cleanup_error:
+                LOG.exception("Droid provider cleanup failed after connect failed")
+                if isinstance(cleanup_error, NgFailureEvent):
+                    observe_failure(cleanup_error)
+                else:
+                    cleanup_failure = NgFailureEvent(
+                        boundary="sandbox",
+                        failure_kind="session_release_failed",
+                        failure_reason=f"Droid provider cleanup failed: {type(cleanup_error).__name__}",
+                        operation="aclose",
+                        stage="cleanup",
+                    )
+                    cleanup_failure.__cause__ = cleanup_error
+                    observe_failure(cleanup_failure)
+            raise
         directory = f"{SESSION_ROOT}/{uuid4().hex}"
         state = DroidSandboxSession(
             request=body,
             runtime=RUNTIME_PREFIX + self.config.droid_version,
-            session=SandboxSession(
-                sandbox=sandbox, session_dir=directory, workdir=workdir, harness="Droid", owns_sandbox=owns_sandbox
-            ),
+            session=SandboxSession(sandbox=sandbox, session_dir=directory, workdir=workdir, harness="Droid"),
         )
         try:
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                if owns_sandbox:
-                    await sandbox.start(spec)
-                    self._check_setup(await sandbox.exec(f"mkdir -p -- {quote(workdir)}", cwd="/", timeout_s=30))
                 prepared = await sandbox.exec(
                     _BASH_BOOTSTRAP + f"test -d {quote(workdir)} && umask 077 && mkdir -p {quote(directory)}/home",
                     cwd="/",
@@ -502,7 +471,7 @@ class DroidAgent(SimpleResponsesAPIAgent):
             records.append(
                 SandboxObservation(
                     role="agent",
-                    provider=access.connection.provider_config_ref if access else self.config.sandbox_provider,
+                    provider=access.connection.provider_config_ref if access else None,
                     sandbox_id=sandbox_id,
                     outcome={"timeout": "timeout", "cancelled": "cancelled", None: "completed"}.get(reason, "failed"),
                     exit_code=return_code,

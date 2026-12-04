@@ -22,6 +22,8 @@ def recipe():
     _, configs = parser.load_extra_config_paths([str(RECIPE)])
     config = OmegaConf.merge(*configs, {"policy_model_name": "served-policy-model"})
     parser._recursively_swap_keys(config)
+    parser._place_swe_patch_graders(config)
+    parser._place_task_sandboxes(config)
     return config
 
 
@@ -38,11 +40,12 @@ def test_the_task_sandbox_outlives_the_episode_and_the_time_it_may_spend_paused(
     resources = SwebenchResourcesServerConfig(
         name=environment.resources_server.name, host="localhost", port=8002, **block
     )
+    assert resources.session_ttl_s == environment.sandbox_config.ttl_s
     assert block["allowed_agents"] == ["opencode_agent"]
-    assert resources.sandbox_config["ready_timeout_s"] == 1200, "the override keeps the inherited sandbox settings"
+    assert environment.sandbox_config.ready_timeout_s == 1200, "the override keeps the inherited sandbox settings"
 
     pause_allowance = OpenCodeAgentConfig.model_fields["checkpoint_pause_allowance_seconds"].default
     agent = recipe[environment.agent_server.name].responses_api_agents.opencode_agent
     assert agent.get("checkpoint_pause_allowance_seconds", pause_allowance) == pause_allowance
     # The session lives as long as the sandbox: it must outlive the episode and the time it may spend paused.
-    assert environment.default_episode_timeout_seconds + pause_allowance < resources.sandbox_config["ttl_s"]
+    assert environment.default_episode_timeout_seconds + pause_allowance < environment.sandbox_config.ttl_s

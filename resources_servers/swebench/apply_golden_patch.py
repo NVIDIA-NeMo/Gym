@@ -25,8 +25,8 @@ async def main(examples: list) -> None:
     tasks = []
     for example in examples:
         task = server_client.post(
-            server_name="swebench_resources_server",
-            url_path="/verify",
+            server_name="swebench_reference_environment",
+            url_path="/reverify",
             json=example,
         )
         tasks.append(task)

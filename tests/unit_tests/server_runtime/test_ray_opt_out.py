@@ -34,17 +34,17 @@ DIRECT_RAY_COMPONENTS = {
         "swerl_gen",
         "wmt_translation",
     },
-    "responses_api_agents": {
-        "anyterminal_agent",
-        "harbor_agent",
-        "harbor_agent_general",
-        "mini_swe_agent",
-        "mini_swe_agent_2",
-        "osworld_agent",
+    "responses_api_agents": set(),
+    "responses_api_models": {"local_vllm_model"},
+    "environment_servers": {
+        "anyterminal",
+        "harbor_general",
+        "harbor_trial",
+        "mini_swe",
+        "mini_swe_2",
+        "osworld_trial",
         "swe_agents",
     },
-    "responses_api_models": {"local_vllm_model"},
-    "environment_servers": set(),
 }
 
 INHERITED_RAY_DECLARATIONS = {
@@ -56,7 +56,7 @@ INHERITED_RAY_DECLARATIONS = {
     ("responses_api_models/genrm_model/external_app.py", "GenRMExternalModel"): False,
     # Serves an external vLLM endpoint; app.py keeps Ray to launch vLLM locally.
     ("responses_api_models/local_vllm_model/external_app.py", "LocalVLLMExternalModel"): False,
-    # Serves agent sessions only and refuses /run; app.py keeps Ray for the SWE-Gym /run path.
+    # The sessions-only entrypoint shares the public agent implementation.
     ("responses_api_agents/mini_swe_agent/sessions_app.py", "MiniSWESessionsAgent"): False,
 }
 

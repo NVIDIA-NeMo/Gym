@@ -8,14 +8,14 @@ from unittest.mock import patch
 
 import pytest
 
-from responses_api_agents.anyswe_agent import app as anyswe_app
-from responses_api_agents.anyswe_agent.app import GymAgentHarnessProcessor, _pack_runtime
+from environment_servers.anyswe import app as anyswe_app
+from environment_servers.anyswe.app import GymAgentHarnessProcessor, _pack_runtime
 from responses_api_agents.anyswe_agent.tests.test_app import _config
 
 
 class TestRuntimeBundle:
     def test_selected_pi_release_gets_its_own_reusable_install(self, tmp_path: Path, monkeypatch) -> None:
-        monkeypatch.setattr(anyswe_app, "__file__", str(tmp_path / "app.py"))
+        monkeypatch.setattr(anyswe_app, "HARNESS_DIR", tmp_path)
         monkeypatch.setattr(anyswe_app, "PARENT_DIR", tmp_path)
         scripts = tmp_path / "setup_scripts"
         scripts.mkdir()

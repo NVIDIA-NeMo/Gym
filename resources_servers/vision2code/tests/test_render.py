@@ -12,7 +12,7 @@ from PIL import Image
 from nemo_gym.sandbox import SandboxExecResult
 
 
-module = importlib.import_module("resources_servers.vision2code.render")
+module = importlib.import_module("environment_servers.vision2code.render")
 
 
 @pytest.fixture

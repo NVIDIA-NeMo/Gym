@@ -1,5 +1,7 @@
 # CAD reconstruction
 
+The Environment Server owns the isolated geometry grader. File-based OpenCode, Pi, Codex, Claude Code and OpenClaw deployments also use it for the agent workspace. The public Resources Server preserves the original verification and session routes.
+
 Reconstruct a CAD solid from target images by writing Python with CadQuery.
 The verifier executes the generated program in a separate disposable sandbox,
 then scores its exported STEP geometry against a reference available only to

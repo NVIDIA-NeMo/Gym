@@ -6,12 +6,19 @@ import hashlib
 import sqlite3
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.enterpriseops_gym import app as app_module
+from environment_servers.enterpriseops_gym.app import (
+    EnterpriseOpsGymResourcesServerConfig,
+    EnterpriseOpsGymWorkspaces,
+    ensure_seed_archive,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxEndpoint
@@ -19,12 +26,6 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
-)
-from resources_servers.enterpriseops_gym import app as app_module
-from resources_servers.enterpriseops_gym.app import (
-    EnterpriseOpsGymResourcesServer,
-    EnterpriseOpsGymResourcesServerConfig,
-    ensure_seed_archive,
 )
 from resources_servers.enterpriseops_gym.gym_client import GymRequestError, GymUnavailableError, ToolCallResult
 
@@ -138,7 +139,7 @@ def archive(tmp_path) -> Path:
     return path
 
 
-def _server(archive: Path, **overrides) -> EnterpriseOpsGymResourcesServer:
+def _server(archive: Path, **overrides) -> EnterpriseOpsGymWorkspaces:
     config = EnterpriseOpsGymResourcesServerConfig(
         **{
             "host": "0.0.0.0",
@@ -154,13 +155,37 @@ def _server(archive: Path, **overrides) -> EnterpriseOpsGymResourcesServer:
         }
         | overrides
     )
-    return EnterpriseOpsGymResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return EnterpriseOpsGymWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 @pytest.fixture
 def client(archive, gyms, sandboxes):
-    with TestClient(_server(archive).setup_webserver()) as client:
-        yield client
+    from nemo_gym.server_runtime.workspace_sessions import CheckpointedWorkspaceResourcesConfig
+    from resources_servers.enterpriseops_gym.app import EnterpriseOpsGymResourcesServer
+
+    with TestClient(_server(archive, resources_name="published").setup_webserver()) as owner:
+
+        async def post(*, server_name, url_path, cookies, headers, json):
+            assert server_name == "owner"
+            owner.cookies.clear()
+            response = owner.post(url_path, json=json, headers=headers, cookies=cookies)
+            return SimpleNamespace(
+                status=response.status_code, headers=response.headers, read=AsyncMock(return_value=response.content)
+            )
+
+        client = MagicMock(spec=ServerClient)
+        client.post = post
+        config = CheckpointedWorkspaceResourcesConfig(
+            name="published",
+            host="127.0.0.1",
+            port=1,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        )
+        with TestClient(
+            EnterpriseOpsGymResourcesServer(config=config, server_client=client).setup_webserver()
+        ) as frontend:
+            yield frontend
 
 
 def _task(**overrides) -> dict[str, Any]:
@@ -454,7 +479,10 @@ def test_close_stops_the_sandboxes_and_the_session_follows_the_contract(archive,
 
         assert client.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
         assert sorted(sandboxes["stopped"]) == ["gym-a", "gym-b"]
-        assert client.post("/insert_notes", json={"text": "hello"}).status_code == 404
+        assert (
+            client.post("/call_tool", json={"tool_name": "insert_notes", "arguments": {"text": "hello"}}).status_code
+            == 404
+        )
         assert _post_seed(client, seed).status_code == 409
 
     check_resources_session_contract(
@@ -486,8 +514,18 @@ def test_the_seed_archive_is_downloaded_once_and_checked(archive, tmp_path, monk
     assert list((tmp_path / "other").iterdir()) == []
 
 
-def test_metrics_report_success_and_verifier_pass_rate_overall_and_per_domain(archive):
-    server = _server(archive)
+def test_metrics_report_success_and_verifier_pass_rate_overall_and_per_domain():
+    from nemo_gym.server_runtime.workspace_sessions import CheckpointedWorkspaceResourcesConfig
+    from resources_servers.enterpriseops_gym.app import EnterpriseOpsGymResourcesServer
+
+    cfg = CheckpointedWorkspaceResourcesConfig(
+        name="public",
+        host="127.0.0.1",
+        port=1,
+        entrypoint="app.py",
+        workspace_environment={"type": "environment_servers", "name": "owner"},
+    )
+    server = EnterpriseOpsGymResourcesServer.model_construct(config=cfg, server_client=MagicMock(spec=ServerClient))
     tasks = [
         [
             {"reward": 1.0, "verifier_pass_rate": 1.0, "domain": "email"},

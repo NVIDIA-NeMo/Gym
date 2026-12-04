@@ -48,11 +48,9 @@ Restrict tools with `permission` rules, not a `tools` map: OpenCode 1.17.11 and 
 a `tools` map names before the permission map's `"*"` rule and applies the last matching rule,
 so `"*": allow` then overrides every rule for those keys (naming `bash` voids every command filter).
 
-Other flat-row benchmarks keep the `opencode_sandboxed_agent` entrypoint and configuration for their
-Resources-owned lifecycle. HLE and APEX Shortlist run this agent from their plain-named OpenCode presets, with
+Other flat-row benchmarks keep the `opencode_sandboxed_agent` entrypoint and borrow their task workspace from the Environment Server. HLE and APEX Shortlist run this agent from their plain-named OpenCode presets, with
 `configs/profiles/offline_science.yaml`; their `*_legacy_agent` presets keep the deprecated agent.
-BrowseComp's `benchmarks/browsecomp/configs/browsecomp_opencode.yaml` runs this agent in the sandbox that
-`opencode_search` lends, with owner-staged plugins, `compaction.reserved` and `exclude_compaction_summaries`. The
+BrowseComp's `benchmarks/browsecomp/configs/browsecomp_opencode.yaml` runs this agent in the workspace its Environment Server lends, with owner-staged plugins, `compaction.reserved` and `exclude_compaction_summaries`. The
 other BrowseComp OpenCode preset, `browsecomp_opencode_legacy_agent.yaml`, keeps the deprecated agent; the
 BrowseComp README lists how the two differ.
 
@@ -123,14 +121,12 @@ No additional benchmark preset or taskset materialization is required.
 
 EnvironmentServer seeds Resources, opens the agent session, calls the rollout-scoped
 `/v1/responses`, closes the agent, verifies, and closes Resources. The supplied
-sandbox is borrowed: the agent disconnects, while Resources owns destruction.
-Without access, configure `sandbox_provider` and `sandbox_config` on the agent to
-create an agent-owned sandbox; it is destroyed on close. Verifiers that inspect
-task files must use a Resources-owned sandbox. Missing access and provider is an
-error, never a fallback to local execution.
+workspace belongs to the Environment Server. OpenCode requires a grant on every session seed and disconnects when
+the harness closes. Configure the image and provider on the Environment Server. The benchmark profile supplies
+defaults for those settings when composed onto a benchmark.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model
-server's host; `model_and_tools` also allows the host of each MCP grant. Each
+The workspace's `model_only` rule allows the model server's host. The `model_and_tools` rule also allows the
+configured tool servers. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
 is created, so a session that borrows a task sandbox rejects any value other than
 `inherit` (the default, the provider's network), and it cannot be combined with
@@ -310,7 +306,7 @@ moves to this agent by changing its preset, as HLE and APEX Shortlist do.
 
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
-agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
+agent instance, and the Environment Server lends each session a workspace through the `sandbox` provider. That sandbox must reach the
 model server by address, so the profile sets `use_absolute_ip: true` and keeps the head server and the agent itself
 on `127.0.0.1`: the head server's config endpoint is unauthenticated, and an unseeded request to the agent runs the
 harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), which OpenSandbox otherwise ends after
@@ -397,7 +393,7 @@ local/session score parity or migrate existing benchmark defaults.
 
 ## Multi-turn continuation
 
-Seed an owned or borrowed sandbox session with `continuation: {mode: resume_harness_session}`.
+Seed a session in the borrowed workspace with `continuation: {mode: resume_harness_session}`.
 Call the existing `/v1/responses` endpoint with an ordinary Responses request and
 `x-ng-agent-activation: 1`, then increment the header for each new user message.
 Use the session cookie returned by seed. Checkpointed calls require the

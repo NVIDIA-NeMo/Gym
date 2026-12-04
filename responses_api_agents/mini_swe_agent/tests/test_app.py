@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 from unittest.mock import MagicMock, patch
@@ -20,6 +21,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from environment_servers.mini_swe.app import MiniSWETrialConfig, MiniSWEWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -221,11 +223,14 @@ def assert_run_swegym_called(
 class TestApp:
     def test_sanity(self) -> None:
         config = create_test_config(model_name="", cache_dir_template="/")
-        MiniSWEAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        MiniSWEWorkspaces(
+            config=MiniSWETrialConfig(**config.model_dump(), results_dir=Path.cwd() / "results"),
+            server_client=MagicMock(spec=ServerClient),
+        )
 
-    @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe.app.get_config_path")
+    @patch("environment_servers.mini_swe.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_successful_execution(
         self,
@@ -238,7 +243,10 @@ class TestApp:
 
         config = create_test_config()
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(
+            config=MiniSWETrialConfig(**config.model_dump(), results_dir=Path.cwd() / "results"),
+            server_client=mock_server_client,
+        )
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -262,9 +270,9 @@ class TestApp:
         assert_run_swegym_called(mock_to_thread)
 
     @pytest.mark.parametrize("sampled", [False, True])
-    @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe.app.get_config_path")
+    @patch("environment_servers.mini_swe.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_puts_the_rollouts_sampling_values_in_the_model_url(
         self,
@@ -275,7 +283,10 @@ class TestApp:
         sampled,
     ) -> None:
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=create_test_config(), server_client=mock_server_client)
+        server = MiniSWEWorkspaces(
+            config=MiniSWETrialConfig(**create_test_config().model_dump(), results_dir=Path.cwd() / "results"),
+            server_client=mock_server_client,
+        )
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
         setup_run_swegym_mock(mock_to_thread, mock_runner_ray_remote)
@@ -315,9 +326,9 @@ class TestApp:
 
         assert output[1]["routed_experts"] == routed_experts
 
-    @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe.app.get_config_path")
+    @patch("environment_servers.mini_swe.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_failed_execution(
         self,
@@ -330,7 +341,10 @@ class TestApp:
 
         config = create_test_config(env="docker")
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(
+            config=MiniSWETrialConfig(**config.model_dump(), results_dir=Path.cwd() / "results"),
+            server_client=mock_server_client,
+        )
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -366,9 +380,9 @@ class TestApp:
 
         assert_run_swegym_called(mock_to_thread, instance_id="test_instance_456")
 
-    @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe.app.get_config_path")
+    @patch("environment_servers.mini_swe.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_a_cached_crash_is_recorded_again(
         self,
@@ -382,7 +396,10 @@ class TestApp:
         monkeypatch.chdir(tmp_path)
         config = create_test_config(env="docker").model_copy(update={"skip_if_exists": True})
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(
+            config=MiniSWETrialConfig(**config.model_dump(), results_dir=Path.cwd() / "results"),
+            server_client=mock_server_client,
+        )
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
         mock_to_thread.side_effect = Exception("run_swegym failed")
@@ -403,9 +420,9 @@ class TestApp:
         assert len(cached) == 1 and cached == original
         assert replay.report.failure_id is None
 
-    @patch("responses_api_agents.mini_swe_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe.app.get_config_path")
+    @patch("environment_servers.mini_swe.app.runner_ray_remote")
     @patch("asyncio.to_thread")
     async def test_run_swegym_not_found(
         self,
@@ -416,7 +433,10 @@ class TestApp:
     ) -> None:
         config = create_test_config(env="docker")
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(
+            config=MiniSWETrialConfig(**config.model_dump(), results_dir=Path.cwd() / "results"),
+            server_client=mock_server_client,
+        )
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -457,9 +477,9 @@ class TestApp:
         config = create_test_config(env=None)
         server = MiniSWEAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
-        with patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote") as mock_runner_ray_remote:
+        with patch("environment_servers.mini_swe.app.runner_ray_remote") as mock_runner_ray_remote:
             with pytest.raises(HTTPException, match="requires env") as error:
-                await server.run(create_run_request())
+                await server.run(SimpleNamespace(), create_run_request())
         assert error.value.status_code == 422
         mock_runner_ray_remote.remote.assert_not_called()
 

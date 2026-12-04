@@ -1,5 +1,7 @@
 # JobBench resources server
 
+The Environment Server creates and closes the task workspace. The public Resources Server routes seed, grading and recovery to that owner. Dataset files, grader credentials and saved artifacts must be available on the Environment Server host.
+
 Creates a sandbox per task, collects `/workspace/output` after the agent runs, and grades it with the vendored upstream
 Job-Bench judge (`vendor/judge.py`). Task reward is earned rubric weight divided by total rubric weight.
 

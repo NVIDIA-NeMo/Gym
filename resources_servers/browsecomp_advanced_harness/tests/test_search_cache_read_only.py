@@ -36,12 +36,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pytest import fixture
 
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     TavilySearchRequest,
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from resources_servers.browsecomp_advanced_harness.search_cache import SearchCache
 
 

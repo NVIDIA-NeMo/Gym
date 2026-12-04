@@ -125,8 +125,7 @@ def stdout(events):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("borrowed", [True, False])
-async def test_seed_installs_the_pinned_runtime_inside_the_sandbox(monkeypatch, borrowed):
+async def test_seed_installs_the_pinned_runtime_inside_the_sandbox(monkeypatch):
     remote = SimpleNamespace(exec=AsyncMock(return_value=result()), upload=AsyncMock(), start=AsyncMock())
     constructor = MagicMock(return_value=remote)
     constructor.connect = AsyncMock(return_value=remote)
@@ -135,8 +134,8 @@ async def test_seed_installs_the_pinned_runtime_inside_the_sandbox(monkeypatch, 
     monkeypatch.setattr(app, "create_provider", lambda config: provider)
     install = AsyncMock()
     monkeypatch.setattr(app, "install_sandbox_runtime", install)
-    instance = agent(monkeypatch, sandbox_provider="sandbox", sandbox_config={"workdir": "/app"})
-    session = await instance._seed_agent_session_state(seed(borrowed=borrowed))
+    instance = agent(monkeypatch)
+    session = await instance._seed_agent_session_state(seed())
     assert install.await_args.kwargs["version"] == "1.1.0"
     assert install.await_args.kwargs["runtime"] == session.runtime == "/tmp/nemo-gym-droid-runtime-1.1.0"
     directory = session.session.session_dir
@@ -145,10 +144,9 @@ async def test_seed_installs_the_pinned_runtime_inside_the_sandbox(monkeypatch, 
         f"{directory}/harness_runner.sh",
         f"{directory}/install_droid_runtime.sh",
     ]
-    assert session.session.owns_sandbox is not borrowed
-    assert remote.start.await_count == (0 if borrowed else 1)
-    if borrowed:
-        constructor.connect.assert_awaited_once_with({"id": "borrowed"}, provider=provider)
+    assert not session.session.owns_sandbox
+    remote.start.assert_not_awaited()
+    constructor.connect.assert_awaited_once_with({"id": "borrowed"}, provider=provider)
 
 
 @pytest.mark.parametrize(
@@ -162,7 +160,7 @@ async def test_seed_installs_the_pinned_runtime_inside_the_sandbox(monkeypatch, 
             },
             "required Resources tool grants",
         ),
-        ({"sandbox_access": None}, "sandbox_access or a configured sandbox_provider"),
+        ({"sandbox_access": None}, "sandbox_access from the Environment Server"),
         (
             {"sandbox_access": {"connection": {"provider_config_ref": "sandbox", "descriptor": {}}, "workdir": "/"}},
             "workdir",
@@ -181,13 +179,12 @@ def test_loopback_model_server_is_refused_for_a_remote_sandbox(monkeypatch):
     assert "loopback" in check_agent_seed_rejected(instance.setup_webserver(), seed())
 
 
-@pytest.mark.parametrize("borrowed", [True, False])
 @pytest.mark.parametrize("constructor_fails", [False, True])
-def test_provider_configuration_errors_are_refused_as_final(monkeypatch, borrowed, constructor_fails):
+def test_provider_configuration_errors_are_refused_as_final(monkeypatch, constructor_fails):
     constructor = MagicMock()
     constructor.connect = AsyncMock()
     monkeypatch.setattr(app, "AsyncSandbox", constructor)
-    instance = agent(monkeypatch, sandbox_provider="sandbox")
+    instance = agent(monkeypatch)
     if constructor_fails:
 
         def create_provider(config):
@@ -198,7 +195,7 @@ def test_provider_configuration_errors_are_refused_as_final(monkeypatch, borrowe
     else:
         instance.server_client.global_config_dict = {"sandbox": {"unknown_provider": {}}}
         reason = "unknown_provider"
-    assert reason in check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=borrowed))
+    assert reason in check_agent_seed_rejected(instance.setup_webserver(), seed())
     constructor.assert_not_called()
     constructor.connect.assert_not_awaited()
     assert not instance._session_records
@@ -909,27 +906,6 @@ def test_tool_process_left_holding_stdout_does_not_hold_the_run(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured,ttl", [({}, 3000), ({"ttl_s": None}, None)])
-async def test_owned_sandbox_has_a_lifetime_and_provider_labels(monkeypatch, configured, ttl):
-    remote = SimpleNamespace(exec=AsyncMock(return_value=result()), upload=AsyncMock(), start=AsyncMock())
-    monkeypatch.setattr(app, "AsyncSandbox", MagicMock(return_value=remote))
-    monkeypatch.setattr(app, "create_provider", lambda config: SimpleNamespace(aclose=AsyncMock()))
-    monkeypatch.setattr(app, "install_sandbox_runtime", AsyncMock())
-    instance = agent(monkeypatch, sandbox_provider="sandbox", sandbox_config={"metadata": {"team": "x"}} | configured)
-    instance.server_client.global_config_dict = {"sandbox": {"opensandbox": {}, "default_metadata": {"owner": "gym"}}}
-    await instance._seed_agent_session_state(seed(borrowed=False))
-    spec = remote.start.await_args.args[0]
-    assert spec.ttl_s == ttl and spec.workdir == "/app"
-    assert spec.metadata == {
-        "owner": "gym",
-        "team": "x",
-        "gym-agent": "droid",
-        "gym-session": "session",
-        "gym-rollout": seed().episode_id.capture_key,
-    }
-
-
-@pytest.mark.asyncio
 async def test_failed_run_without_an_error_event_keeps_droid_stderr(monkeypatch, caplog):
     marker = "FATAL: custom model rejected settings"
     monkeypatch.setattr(
@@ -974,23 +950,13 @@ async def test_failed_connect_keeps_original_failure_when_provider_cleanup_also_
     provider.aclose.assert_awaited_once()
 
 
-@pytest.mark.parametrize("workdir", [123, ["/app"], None])
-def test_owned_workdir_type_is_a_final_refusal(monkeypatch, workdir):
-    provider = MagicMock()
-    monkeypatch.setattr(app, "create_provider", provider)
-    instance = agent(monkeypatch, sandbox_provider="sandbox", sandbox_config={"workdir": workdir})
-    assert "workdir" in check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=False))
-    provider.assert_not_called()
-
-
-@pytest.mark.parametrize("borrowed", [False, True])
 @pytest.mark.parametrize("block", [{"unknown_provider": {}}, {"local": 17}])
-def test_invalid_provider_blocks_are_final_refusals_before_connect(monkeypatch, borrowed, block):
+def test_invalid_provider_blocks_are_final_refusals_before_connect(monkeypatch, block):
     constructor = MagicMock()
     constructor.connect = AsyncMock()
     monkeypatch.setattr(app, "AsyncSandbox", constructor)
-    instance = agent(monkeypatch, sandbox_provider="sandbox")
+    instance = agent(monkeypatch)
     instance.server_client.global_config_dict = {"sandbox": block}
-    check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=borrowed))
+    check_agent_seed_rejected(instance.setup_webserver(), seed())
     constructor.assert_not_called()
     constructor.connect.assert_not_awaited()

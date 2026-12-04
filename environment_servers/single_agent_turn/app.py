@@ -13,7 +13,7 @@ from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
-from fastapi import Body
+from fastapi import Body, FastAPI, HTTPException
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
 
@@ -22,7 +22,6 @@ from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_EPISODE_STEP_LIMIT_HEADER,
     AGENT_OUTCOME_METADATA_KEY,
-    AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentOutcome,
@@ -67,6 +66,7 @@ from nemo_gym.core import (
     ModelFailureDetails,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     RequestFailureLog,
     accumulate_response_usage,
@@ -79,6 +79,7 @@ from nemo_gym.core import (
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
 from nemo_gym.sandbox import SandboxAccess
+from nemo_gym.sandbox.providers.registry import builtin_provider_name
 from nemo_gym.server_runtime import (
     ATTEMPT_SANDBOX_BLOCKS,
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
@@ -97,9 +98,11 @@ from nemo_gym.server_runtime import (
     MCPToolAccess,
     ResourcesCloseSessionRequest,
     ResourcesPrepareSandboxRequest,
+    ResourcesPrepareSandboxResponse,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesTaskState,
+    SandboxCheckpointConfig,
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
     SingleAgentTurnResult,
@@ -188,6 +191,16 @@ class ToolSession(BaseModel):
     cookies: dict[str, str] = Field(default_factory=dict)
 
 
+class _SavedGradeRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    responses_create_params: NeMoGymResponseCreateParamsNonStreaming
+    response: NeMoGymResponse
+
+
+class _ReverificationEpisode(SingleAgentTurnRequest):
+    saved_response: NeMoGymResponse
+
+
 class SessionHandles(BaseModel):
     """The sessions an episode owns: enough to reuse them after a restore and to close them."""
 
@@ -224,8 +237,14 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     model_config = ConfigDict(extra="forbid")
 
+    sandbox_checkpoint: SandboxCheckpointConfig = Field(default_factory=SandboxCheckpointConfig)
+    import_resources_workspace_checkpoints: bool = Field(
+        default=False,
+        description="Restore workspaces previously checkpointed by the bound Resources Server and continue using its snapshot index.",
+    )
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
+    # Compatibility check for deployments that previously required an isolated agent behind an offline grader.
     require_agent_owned_sandbox: bool = False
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
@@ -266,8 +285,10 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     @model_validator(mode="after")
     def _agent_owns_its_group(self) -> "SingleAgentTurnEnvironmentServerConfig":
-        if self.require_agent_owned_sandbox and self.verifier_sandbox is None:
-            raise ValueError("require_agent_owned_sandbox needs a separate verifier_sandbox")
+        if self.import_resources_workspace_checkpoints and not self.checkpoint_workspace:
+            raise ValueError("Importing Resources workspace checkpoints requires checkpoint_workspace")
+        if self.require_agent_owned_sandbox and (self.verifier_sandbox is None or self.sandbox_config is None):
+            raise ValueError("require_agent_owned_sandbox needs environment-owned agent and verifier groups")
         return self
 
 
@@ -280,7 +301,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     applies_model_sampling = True
     response_model = SingleAgentTurnResponse
     # With sandbox_provider set, it lends the attempt's sandbox to the agent and to the Resources Server, so startup
-    # refuses a provider no other process can connect to, such as the local provider that runs commands on this host.
+    # checks that another process can connect to the provider. Local borrowers must run on the same host and account.
     lends_sandboxes: ClassVar[bool] = True
     # The base class starts the attempt sandbox from sandbox_config through self.sandboxes, so startup checks that
     # block's network rule against sandbox_provider.
@@ -323,6 +344,62 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         # The step loop records no boundary between steps, so an episode it drives starts over after a crash.
         return "restart_only" if self.config.max_episode_steps is not None else self.checkpoint_mode
+
+    def setup_webserver(self) -> FastAPI:
+        app = super().setup_webserver()
+        self.register_reverification(app)
+        return app
+
+    def register_reverification(self, app: FastAPI) -> None:
+        """Register saved-response grading when the deployment provides a dedicated offline verifier."""
+        if self.config.verifier_sandbox is not None:
+            app.post("/reverify")(self.reverify)
+
+    async def reverify(self, body: _SavedGradeRequest) -> SingleAgentTurnResult:
+        """Grade a saved response in a fresh verifier sandbox under normal episode admission and cleanup."""
+        identity = f"reverify-{uuid4().hex}"
+        task_data = body.model_dump(mode="json", exclude={"responses_create_params", "response"})
+        task_data.pop(NG_SANDBOX_ACCESS_KEY, None)
+        episode = _ReverificationEpisode.model_validate(
+            {
+                "episode_id": {"rollout_id": identity},
+                "task": {
+                    "task_id": {
+                        "taskset": self.config.resources_server.name,
+                        "task_id": str(task_data.get("task_id") or identity),
+                    },
+                    "task_input": {"responses_create_params": body.responses_create_params, "task_data": task_data},
+                },
+                "saved_response": body.response,
+            }
+        )
+        completed = await self.run_request(episode)
+        if completed.failure is not None:
+            raise HTTPException(503 if not completed.failure.terminal else 422, completed.failure.failure_reason)
+        assert completed.result is not None
+        return completed.result
+
+    async def _grade_saved_response(
+        self, request: _ReverificationEpisode, cleanup: CleanupContext
+    ) -> SingleAgentTurnResponse:
+        await self.checkpoint_restart(request)
+        handles = SessionHandles.new([])
+        key = self._attempt_sandbox_key(handles)
+        cleanup.register_cleanup("resources session", lambda: self._close_resources(request, handles))
+        cleanup.register_cleanup("verifier sandbox", lambda: self.stop_attempt_sandbox(key))
+        seed = await self._seed_resources(request, handles)
+        handles.attempt_sandbox = self.plan_attempt_sandbox(
+            key=key,
+            lent=seed.sandbox_access,
+            group=seed.sandbox_group,
+            verifier_group=seed.verifier_group,
+            verifier_mode=seed.verifier_mode,
+            resources_server=self.config.resources_server.name,
+        )
+        if handles.attempt_sandbox is None or handles.attempt_sandbox.verifier_mode != "separate":
+            raise self._attempt_sandbox_refusal("Saved-response grading requires a separate offline verifier")
+        result = await self._verify(request, handles, request.saved_response, None)
+        return SingleAgentTurnResponse(episode_id=request.episode_id, task_id=request.task.task_id, result=result)
 
     def _check_step_driven_agent(self) -> None:
         """Refuse to drive an agent one step per activation that cannot take its steps so: its type must take one step
@@ -370,6 +447,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 f"run in flight (ROLLOUT_STOP_AGENT_TYPES: {', '.join(sorted(ROLLOUT_STOP_AGENT_TYPES))})"
             )
 
+    def _sandbox_checkpoint_name(self, provider_field: str) -> str | None:
+        if provider_field == "sandbox_provider" and self.config.import_resources_workspace_checkpoints:
+            return self.config.resources_server.name
+        return super()._sandbox_checkpoint_name(provider_field)
+
     def _bound_agent_type(self) -> str | None:
         """The type of the agent server this server binds, as its config names it (None if it names no one type)."""
         instance = self.server_client.global_config_dict.get(self.config.agent_server.name)
@@ -385,20 +467,20 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         entrypoint = config.get("entrypoint")
         reviewed = (
             {"opencode_agent": {"app.py"}, "pi_agent": {"app.py"}}
-            if self.config.require_agent_owned_sandbox
+            if self.config.sandbox_config is not None
             else _MODEL_ONLY_ENTRYPOINTS
         )
-        role = "sandbox-owning" if self.config.require_agent_owned_sandbox else "model-only"
+        role = "sandboxed" if self.config.sandbox_config is not None else "model-only"
         if not _reviewed_agent_entrypoint(agent_type, entrypoint, reviewed):
             raise self._attempt_sandbox_refusal(
                 f"verifier_sandbox requires a reviewed built-in {role} agent entrypoint"
             )
-        if self.config.require_agent_owned_sandbox:
-            if not config.get("sandbox_provider"):
+        if self.config.sandbox_config is not None:
+            if builtin_provider_name(self.sandboxes.provider) in (None, "local"):
                 raise self._attempt_sandbox_refusal(
-                    "require_agent_owned_sandbox needs a configured agent sandbox_provider"
+                    "A separate verifier needs an isolated agent sandbox on a built-in provider"
                 )
-            return  # _seed_agent checks the live sandbox ID before allowing an activation.
+            return
 
         task = request.task.task_input
         params = task.responses_create_params
@@ -531,6 +613,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         request: SingleAgentTurnRequest,
         cleanup: CleanupContext,
     ) -> SingleAgentTurnResponse:
+        if isinstance(request, _ReverificationEpisode):
+            return await self._grade_saved_response(request, cleanup)
         # Steps: seed → invoke the agent → close the agent → verify → return.
         # A boundary before each step names the next step, the sessions to reuse, and what that step needs,
         # so a replacement attempt that continues a checkpoint resumes at that step.
@@ -597,7 +681,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         if stage == "seed":
             await self.checkpoint_boundary(request, {"next": "seed", "handles": handles.model_dump()})
             # Seeds are idempotent for a caller-assigned session ID, so a checkpoint need not wait for them.
-            async with self.checkpoint_step(request, "replay"):
+            async with self.checkpoint_step(request, "wait" if self.checkpoints_attempt_workspace else "replay"):
                 agent_cleanup = await self.seed_episode_sessions(
                     request,
                     handles,
@@ -609,6 +693,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             # Re-seeding is idempotent, so a checkpoint need not wait for it, and a crash during it re-seeds again.
             async with self.checkpoint_step(request, "replay"):
                 await self.reseed_after_restore(request, handles)
+
+        elif continuation and stage == "verify" and handles.attempt_sandbox is not None:
+            attempt = handles.attempt_sandbox
+            if attempt.group is not None and attempt.group.rebind_on_restore:
+                async with self.checkpoint_step(request, "replay"):
+                    access = await self.attempt_sandbox_access(attempt, stage="verification")
+                    await self._prepare_resources_sandbox(request, handles, access, restored=True)
 
         if stage == "invoke_agent":
             await self.checkpoint_boundary(request, {"next": "invoke_agent", "handles": handles.model_dump()})
@@ -746,7 +837,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             )
             skipped_reward = self._skipped_verification_reward()
             if skipped_reward is None:
-                async with self.checkpoint_step(request, handles.resources_verify_step_type):
+                async with self.checkpoint_step(
+                    request, "wait" if self.checkpoints_attempt_workspace else handles.resources_verify_step_type
+                ):
                     try:
                         verification = await self._verify(request, handles, agent_response, observations, trajectory)
                     finally:
@@ -828,7 +921,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
             []
-            if self.config.verifier_sandbox is not None and not self.config.require_agent_owned_sandbox
+            if self.config.verifier_sandbox is not None and self.config.sandbox_config is None
             else await self._seed_tool_servers(request, handles)
         )
         handles.attempt_sandbox, sandbox_access = await self.seed_attempt_sandbox(
@@ -852,8 +945,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         return registered
 
     async def _prepare_resources_sandbox(
-        self, request: SingleAgentTurnRequest, handles: "SessionHandles", access: SandboxAccess
-    ) -> None:
+        self,
+        request: SingleAgentTurnRequest,
+        handles: "SessionHandles",
+        access: SandboxAccess,
+        *,
+        restored: bool = False,
+    ) -> SandboxAccess | None:
         """Ask the Resources Server to prepare the task in the attempt's started group, as its seed declared."""
         response = await self.server_client.post(
             server_name=self.config.resources_server.name,
@@ -864,15 +962,32 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 task_id=request.task.task_id,
                 task_data=request.task.task_input.task_data,
                 sandbox_access=access,
+                restored=restored,
             ).model_dump(mode="json"),
             cookies=handles.resources_cookies,
         )
         await raise_boundary_failure(response)
+        payload = await get_response_json(response)
+        if not payload or "agent_access" not in payload:
+            return None
+        prepared = ResourcesPrepareSandboxResponse.model_validate(payload)
+        if prepared.resources_session_id != handles.resources_session_id:
+            raise ValueError("Task preparation replied for another resources session")
+        return prepared.agent_access
 
     @staticmethod
     def _attempt_sandbox_key(handles: "SessionHandles") -> str:
         # The agent session is unique to the attempt and assigned before seeding, as the sandbox's key must be.
         return f"attempt/{handles.agent_session_id}"
+
+    def restored_workspace_key(self, boundary: object) -> str:
+        if not self.checkpoints_attempt_workspace or not isinstance(boundary, dict):
+            raise ValueError("The saved workspace requires its checkpoint-enabled Environment Server")
+        handles = SessionHandles.model_validate(boundary.get("handles"))
+        key = self._attempt_sandbox_key(handles)
+        if handles.attempt_sandbox is None or handles.attempt_sandbox.key != key:
+            raise ValueError("The saved workspace is bound to another agent session")
+        return key
 
     async def reseed_after_restore(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> None:
         """Seed both sessions again for a replacement attempt that continues a checkpoint before the agent closed.
@@ -881,6 +996,25 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         the agent re-binds its restored session to that sandbox and to this attempt's tool grants.
         Without a borrowed sandbox nothing changed hands, and nothing is seeded.
         """
+        if handles.attempt_sandbox is not None and self.checkpoints_attempt_workspace:
+            seed = await self._seed_resources(request, handles)
+            if seed.sandbox_access is not None:
+                raise self._attempt_sandbox_refusal(
+                    "The restored workspace already belongs to this Environment Server"
+                )
+            group = handles.attempt_sandbox.group
+            access = (
+                None
+                if group is not None and group.verifier_only
+                else handles.attempt_sandbox.agent_access(
+                    await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
+                )
+            )
+            if access is not None and group is not None and group.rebind_on_restore:
+                await self._prepare_resources_sandbox(request, handles, access, restored=True)
+            tool_accesses = await self._seed_tool_servers(request, handles)
+            await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=access)
+            return
         if not handles.borrowed_sandbox:
             return
         LOGGER.info(
@@ -1064,14 +1198,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 error,
                 stage="agent",
             ) from error
-
-        if self.config.require_agent_owned_sandbox and not agent_create_http_response.headers.get(
-            AGENT_OWNED_SANDBOX_ID_HEADER
-        ):
-            raise self._attempt_sandbox_refusal(
-                "Executing tools requires a sandbox. The agent's seed did not identify an isolated sandbox "
-                "it started for this session's harness. This check accepts only Gym's built-in non-local providers."
-            )
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params

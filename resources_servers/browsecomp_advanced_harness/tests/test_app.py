@@ -20,13 +20,20 @@ import orjson
 from fastapi.testclient import TestClient
 from pytest import approx, fixture
 
+from environment_servers.browsecomp_advanced_harness import app as browsecomp_advanced_harness_app
 from nemo_gym.client import SESSION_ID_KEY
-from resources_servers.browsecomp_advanced_harness import app as browsecomp_advanced_harness_app
 
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 _DUMMY_EXCLUDE_DOMAINS_FILE = os.path.join(os.path.dirname(_TEST_DIR), "tests", "dummy_exclude_domains_file.json")
 
+from environment_servers.browsecomp_advanced_harness.app import (
+    BrowseRequest,
+    TavilySearchRequest,
+    TavilySearchResourcesServer,
+    TavilySearchResourcesServerConfig,
+    TavilySearchVerifyRequest,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -34,13 +41,6 @@ from nemo_gym.core import (
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
-)
-from resources_servers.browsecomp_advanced_harness.app import (
-    BrowseRequest,
-    TavilySearchRequest,
-    TavilySearchResourcesServer,
-    TavilySearchResourcesServerConfig,
-    TavilySearchVerifyRequest,
 )
 
 
@@ -315,7 +315,7 @@ class TestApp:
         self, config: TavilySearchResourcesServerConfig, tmp_path, monkeypatch
     ) -> None:
         """With several workers, each holds only its own sessions, so a shared file would keep only the last dump."""
-        monkeypatch.setattr(browsecomp_advanced_harness_app, "__file__", str(tmp_path / "app.py"))
+        monkeypatch.setattr(browsecomp_advanced_harness_app, "RESOURCE_ROOT", tmp_path)
         monkeypatch.setattr(browsecomp_advanced_harness_app, "is_nemo_gym_fastapi_worker", lambda: True)
         config.dump_session_id_to_metrics_on_exit = True
         server = TavilySearchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))

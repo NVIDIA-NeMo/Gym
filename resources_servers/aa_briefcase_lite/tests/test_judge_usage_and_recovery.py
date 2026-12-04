@@ -7,7 +7,7 @@ import httpx
 import pytest
 from openai import APIStatusError, APITimeoutError, OpenAI
 
-from resources_servers.aa_briefcase_lite import app
+from environment_servers.aa_briefcase_lite import app
 from resources_servers.gdpval.comparison import run_trials
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 
@@ -42,7 +42,7 @@ def test_pairwise_sdk_retries_are_bounded_and_preserve_input(monkeypatch, caplog
         app, "_PairwiseJudgeHttpClient", lambda **kwargs: client_class(**kwargs, transport=httpx.MockTransport(handle))
     )
     monkeypatch.setattr(OpenAI, "_calculate_retry_timeout", lambda *args: 0)
-    judges = app.AABriefcaseLiteResourcesServer._pairwise_judges(
+    judges = app.AABriefcaseLiteWorkspaces._pairwise_judges(
         [ResolvedJudge(name="judge", model="test-model", base_url="http://test.invalid/v1", api_key="test-secret")]
     )
     kwargs = dict(

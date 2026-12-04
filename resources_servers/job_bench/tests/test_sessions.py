@@ -11,12 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.job_bench import app
 from nemo_gym.client import ServerClient
 from nemo_gym.core import SESSION_LOST, EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, check_resources_session_contract
 from nemo_gym.verification import JudgeError
-from resources_servers.job_bench import app
 
 
 _ROW = {"task_id": "jobs/task1", "task_dir": "dataset/jobs/task1", "rubrics_file": "dataset/jobs/task1/RUBRICS.json"}
@@ -44,7 +44,7 @@ def _output_archive() -> bytes:
     return stream.getvalue()
 
 
-def _server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[app.JobBenchResourcesServer, list[MagicMock]]:
+def _server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[app.JobBenchWorkspaces, list[MagicMock]]:
     """A server whose sandboxes are fakes and whose judge passes any output that holds report.txt."""
     task_dir = tmp_path / "dataset" / "jobs" / "task1"
     (task_dir / "task_folder").mkdir(parents=True)
@@ -91,7 +91,7 @@ def _server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[app.JobBen
         }
         return scorecard, []
 
-    monkeypatch.setattr(app.JobBenchResourcesServer, "_judge", judge)
+    monkeypatch.setattr(app.JobBenchWorkspaces, "_judge", judge)
     config = app.JobBenchConfig(
         host="0.0.0.0",
         port=8080,
@@ -103,7 +103,7 @@ def _server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[app.JobBen
         sandbox_provider="sandbox",
         sandbox_config={"image": "python:3.13-bookworm", "ttl_s": 600},
     )
-    return app.JobBenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient)), sandboxes
+    return app.JobBenchWorkspaces(config=config, server_client=MagicMock(spec=ServerClient)), sandboxes
 
 
 def _seed(session_id: str = "resources-session", **task: str) -> ResourcesSeedSessionRequest:
@@ -201,7 +201,7 @@ def test_judge_failure_is_masked_and_a_retry_regrades_the_saved_output(
     server, sandboxes = _server(monkeypatch, tmp_path)
     server.config.artifact_root = tmp_path / "artifacts"
     judge_calls = 0
-    passing_judge = app.JobBenchResourcesServer._judge
+    passing_judge = app.JobBenchWorkspaces._judge
 
     def judge_fails_once(self, output_dir: Path, rubrics_file: Path) -> tuple[dict, list]:
         nonlocal judge_calls
@@ -210,7 +210,7 @@ def test_judge_failure_is_masked_and_a_retry_regrades_the_saved_output(
             raise JudgeError("judge rate-limited")
         return passing_judge(self, output_dir, rubrics_file)
 
-    monkeypatch.setattr(app.JobBenchResourcesServer, "_judge", judge_fails_once)
+    monkeypatch.setattr(app.JobBenchWorkspaces, "_judge", judge_fails_once)
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
         failed = client.post("/verify", json=_VERIFY)

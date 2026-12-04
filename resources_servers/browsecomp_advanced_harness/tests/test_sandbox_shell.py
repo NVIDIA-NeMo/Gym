@@ -17,13 +17,13 @@ from fastapi.testclient import TestClient
 from pocketshell import run
 from pydantic import ValidationError
 
+from environment_servers.browsecomp_advanced_harness import app as harness
+from environment_servers.browsecomp_advanced_harness.app import BashCommandRequest, JudgeEvaluation
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.sandbox import create_provider
 from nemo_gym.server_runtime import ResourcesCloseSessionRequest, ResourcesSeedSessionRequest
 from nemo_gym.verification import JudgeError
-from resources_servers.browsecomp_advanced_harness import app as harness
 from resources_servers.browsecomp_advanced_harness import sandbox as shell_module
-from resources_servers.browsecomp_advanced_harness.app import BashCommandRequest, JudgeEvaluation
 from resources_servers.browsecomp_advanced_harness.shell_output import format_shell_output
 from resources_servers.browsecomp_advanced_harness.tests.test_resources_sessions import (
     _close,

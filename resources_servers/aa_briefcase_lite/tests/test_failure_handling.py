@@ -86,7 +86,7 @@ async def test_an_unusable_pairwise_answer_drops_its_reference_like_a_failed_cal
         invalid = 1 if "ref_b report" in str(kwargs["submission_b"]) else 0
         return pairwise_result(wins=2 - invalid, losses=0, invalid=invalid)
 
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.run_trials", run_trials)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.run_trials", run_trials)
 
     row = await _verify(server, tmp_path, {"report.md": "x"})
 
@@ -101,7 +101,7 @@ async def test_a_task_whose_every_reference_gave_unusable_answers_is_a_judge_fai
 ) -> None:
     server = make_server(reward_mode="pairwise")
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app.run_trials",
+        "environment_servers.aa_briefcase_lite.app.run_trials",
         lambda **kwargs: pairwise_result(wins=1, losses=0, invalid=1),
     )
 
@@ -118,7 +118,7 @@ async def test_a_task_with_no_reference_to_judge_masks_the_row_as_a_verifier_err
     server = make_server(reward_mode="pairwise")
     for name in ("ref_a", "ref_b"):
         shutil.rmtree(tmp_path / name / "task_w1_t1")
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.run_trials", pytest.fail)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.run_trials", pytest.fail)
 
     row = await _verify(server, tmp_path, {"report.md": "x"})
 
@@ -135,7 +135,7 @@ async def test_one_failed_reference_does_not_fail_the_task(make_server, tmp_path
             raise ConnectionError("judge unreachable")
         return pairwise_result(wins=2, losses=0)
 
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.run_trials", run_trials)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.run_trials", run_trials)
 
     row = await _verify(server, tmp_path, {"report.md": "x"})
 
@@ -154,7 +154,7 @@ async def test_a_task_whose_every_reference_failed_is_a_judge_failure(
     def run_trials(**kwargs):
         raise ConnectionError("judge unreachable")
 
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.run_trials", run_trials)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.run_trials", run_trials)
 
     row = await _verify(server, tmp_path, {"report.md": "x"})
 
@@ -171,7 +171,7 @@ async def test_binary_results_survive_a_failed_reference_in_all_mode(make_server
             raise ConnectionError("judge unreachable")
         return pairwise_result(wins=0, losses=2)
 
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.run_trials", run_trials)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.run_trials", run_trials)
 
     row = await _verify(server, tmp_path, {"report.md": "x"})
 
@@ -186,7 +186,7 @@ async def test_a_conversion_failure_masks_the_row_as_a_verifier_error(
     server = make_server(reward_mode="binary")
     server.config = server.config.model_copy(update={"preconvert_office_to_pdf": True})
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app.preconvert_dir_async",
+        "environment_servers.aa_briefcase_lite.app.preconvert_dir_async",
         AsyncMock(return_value=(0, 1, ["report.docx: soffice exited 1"])),
     )
     server._aa_checks = [{**c, "taskdoer_output_file": "report.docx"} for c in server._aa_checks]
@@ -234,7 +234,7 @@ async def test_a_missing_deliverable_is_a_model_zero_and_is_not_judged(
     monkeypatch.setattr(server, "_binary_call", binary)
     pairwise = []
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app.run_trials", lambda **kwargs: pairwise.append(kwargs) or {}
+        "environment_servers.aa_briefcase_lite.app.run_trials", lambda **kwargs: pairwise.append(kwargs) or {}
     )
 
     # The agent abandoned the task: only the finish record is in the directory.
@@ -276,7 +276,7 @@ async def test_a_skipped_reference_is_logged_and_counted(make_server, tmp_path: 
     (tmp_path / "ref_b" / "task_w1_t1" / "repeat_0" / "report.md").unlink()
     (tmp_path / "ref_b" / "task_w1_t1" / "repeat_0").rmdir()
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app.run_trials", lambda **kwargs: pairwise_result(wins=1, losses=1)
+        "environment_servers.aa_briefcase_lite.app.run_trials", lambda **kwargs: pairwise_result(wins=1, losses=1)
     )
 
     with caplog.at_level(logging.WARNING):
@@ -299,7 +299,7 @@ async def test_conversion_uses_the_configured_libreoffice_command(make_server, t
     server = make_server(reward_mode="binary", libreoffice_command=["wrapper", "soffice"])
     server.config = server.config.model_copy(update={"preconvert_office_to_pdf": True})
     convert = AsyncMock(return_value=(1, 0, []))
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.preconvert_dir_async", convert)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.preconvert_dir_async", convert)
     monkeypatch.setattr(server, "_binary_call", AsyncMock(return_value=PASSED))
 
     server._require_office_rendering()

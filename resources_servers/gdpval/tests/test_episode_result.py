@@ -3,8 +3,8 @@
 
 import pytest
 
+from environment_servers.gdpval.app import GDPValVerifyRequest, GDPValVerifyResponse
 from nemo_gym.rollouts.rollout_collection import _episode_record
-from resources_servers.gdpval.app import GDPValVerifyRequest, GDPValVerifyResponse
 
 
 def _response(**indices):

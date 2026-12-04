@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
-from resources_servers.gdpval.app import GDPValResourcesServerConfig, JudgePanelMember
+from environment_servers.gdpval.app import GDPValResourcesServerConfig, JudgePanelMember
 from responses_api_models.openai_model.app import SimpleModelServerConfig
 
 
@@ -129,7 +129,7 @@ def test_multistage_overlay_switches_to_comparison_against_the_anchored_referenc
 
 @pytest.mark.parametrize("legacy", [True, False])
 def test_removed_handles_audio_video_flag_is_migrated(legacy, caplog):
-    with caplog.at_level(logging.WARNING, logger="resources_servers.gdpval.app"):
+    with caplog.at_level(logging.WARNING, logger="environment_servers.gdpval.app"):
         member = JudgePanelMember(name="gemini", handles_audio_video=legacy)
 
     assert (member.handles_audio, member.handles_video) == (legacy, legacy)

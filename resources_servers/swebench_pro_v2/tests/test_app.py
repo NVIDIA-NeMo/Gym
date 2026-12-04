@@ -24,16 +24,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from environment_servers.swebench_pro.app import SWEBenchProEnvironmentConfig
+from environment_servers.swebench_pro.v2 import (
+    SWEBenchProV2EnvironmentServer,
+    SWEBenchProV2InstanceRequest,
+    SWEBenchProV2SeedSessionRequest,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec, SandboxStatus
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest
-from resources_servers.swebench_pro.app import SWEBenchProResourcesServerConfig
-from resources_servers.swebench_pro_v2.app import (
-    SWEBenchProV2InstanceRequest,
-    SWEBenchProV2ResourcesServer,
-    SWEBenchProV2SeedSessionRequest,
-)
 from resources_servers.swebench_pro_v2.task_data import TaskData
 from resources_servers.swebench_pro_v2.verification import TEST_FILES, VerificationInputsV2, assemble_workspace_files
 
@@ -65,9 +65,10 @@ def instance_request() -> SWEBenchProV2InstanceRequest:
     )
 
 
-def make_server(**overrides: object) -> SWEBenchProV2ResourcesServer:
-    config = SWEBenchProResourcesServerConfig.model_validate(
+def make_server(**overrides: object) -> SWEBenchProV2EnvironmentServer:
+    config = SWEBenchProEnvironmentConfig.model_validate(
         {
+            "resources_name": "swebench_pro_resources_server",
             "host": "127.0.0.1",
             "port": 8080,
             "entrypoint": "",
@@ -79,7 +80,7 @@ def make_server(**overrides: object) -> SWEBenchProV2ResourcesServer:
         }
         | overrides
     )
-    return SWEBenchProV2ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return SWEBenchProV2EnvironmentServer(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def test_uvicorn_worker_can_import_the_v2_application() -> None:
@@ -89,7 +90,7 @@ from fastapi import FastAPI
 from uvicorn.importer import import_from_string
 
 from nemo_gym.utils.server_process import set_is_nemo_gym_fastapi_entrypoint, set_is_nemo_gym_fastapi_worker
-from resources_servers.swebench_pro.app import SWEBenchProResourcesServer
+from environment_servers.swebench_pro.app import SWEBenchProEnvironmentServer
 
 application = FastAPI()
 constructed = []
@@ -98,11 +99,11 @@ def build_application(cls):
     constructed.append(cls.__name__)
     return application
 
-SWEBenchProResourcesServer.run_webserver = classmethod(build_application)
+SWEBenchProEnvironmentServer.run_webserver = classmethod(build_application)
 set_is_nemo_gym_fastapi_worker()
-set_is_nemo_gym_fastapi_entrypoint("resources_servers/swebench_pro_v2/app.py")
-assert import_from_string("resources_servers.swebench_pro_v2.app:app") is application
-assert constructed == ["SWEBenchProV2ResourcesServer"]
+set_is_nemo_gym_fastapi_entrypoint("environment_servers/swebench_pro/v2.py")
+assert import_from_string("environment_servers.swebench_pro.v2:app") is application
+assert constructed == ["SWEBenchProV2EnvironmentServer"]
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
 
@@ -125,11 +126,11 @@ async def test_only_the_agent_sandbox_is_network_locked_and_both_use_the_pinned_
     monkeypatch: pytest.MonkeyPatch, task: bool
 ) -> None:
     config = {"test": {"opensandbox": {}}, "head_server": {"host": "127.0.0.1"}}
-    monkeypatch.setattr("resources_servers.swebench_pro.app.get_global_config_dict", lambda: config)
-    monkeypatch.setattr("resources_servers.swebench_pro_v2.app.get_global_config_dict", lambda: config)
+    monkeypatch.setattr("environment_servers.swebench_pro.app.get_global_config_dict", lambda: config)
+    monkeypatch.setattr("environment_servers.swebench_pro.v2.get_global_config_dict", lambda: config)
     monkeypatch.setattr("nemo_gym.agents.agent_tools.get_server_url", lambda name: "http://model.example:8000")
     sandbox = SimpleNamespace(start=AsyncMock())
-    monkeypatch.setattr("resources_servers.swebench_pro.app.AsyncSandbox", lambda provider: sandbox)
+    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", lambda provider: sandbox)
     server = make_server(task_network_policy=MODEL_POLICY)
 
     await server._create_sandbox(instance_request(), task=task)
@@ -152,10 +153,10 @@ async def test_network_lock_refuses_a_head_that_the_agent_could_reach(
     monkeypatch: pytest.MonkeyPatch, host: str
 ) -> None:
     monkeypatch.setattr(
-        "resources_servers.swebench_pro_v2.app.get_global_config_dict", lambda: {"head_server": {"host": host}}
+        "environment_servers.swebench_pro.v2.get_global_config_dict", lambda: {"head_server": {"host": host}}
     )
     create = MagicMock()
-    monkeypatch.setattr("resources_servers.swebench_pro.app.AsyncSandbox", create)
+    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", create)
 
     with pytest.raises(ValueError, match="head server on loopback"):
         await make_server(task_network_policy=MODEL_POLICY)._create_sandbox(instance_request(), task=True)
@@ -257,9 +258,9 @@ async def test_agent_handoff_snapshot_and_patch_capture_use_the_task_repository(
     provider = LocalGitProvider(tmp_path)
     server = make_server(environment_repairs=["stale_database_state"])
     monkeypatch.setattr(
-        "resources_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
+        "environment_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
     )
-    monkeypatch.setattr("resources_servers.swebench_pro.app.AsyncSandbox", lambda config: AsyncSandbox(provider))
+    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", lambda config: AsyncSandbox(provider))
     row = instance_request().model_dump()
     if typed:
         seed = ResourcesSeedSessionRequest(
@@ -304,9 +305,14 @@ def test_verifier_attempt_can_cover_allocation_full_tests_and_artifact_collectio
 
     root = Path(__file__).parents[3]
     document = yaml.safe_load((root / "resources_servers/swebench_pro_v2/configs/swebench_pro_v2.yaml").read_text())
-    config = SWEBenchProResourcesServerConfig.model_validate(
+    config = SWEBenchProEnvironmentConfig.model_validate(
         document["swebench_pro_v2_resources_server"]["resources_servers"]["swebench_pro_v2"]
-        | {"host": "127.0.0.1", "port": 8080, "name": "swebench_pro_v2_resources_server"}
+        | {
+            "host": "127.0.0.1",
+            "port": 8080,
+            "name": "workspaces",
+            "resources_name": "swebench_pro_v2_resources_server",
+        }
     )
 
     assert config.verification_attempt_timeout > (

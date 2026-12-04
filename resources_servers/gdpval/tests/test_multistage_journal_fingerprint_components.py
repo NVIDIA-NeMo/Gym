@@ -508,3 +508,33 @@ def test_a_missing_path_under_a_symlinked_mount_is_named_by_its_real_location(tm
     real, linked = _two_names(tmp_path)
 
     assert _digests(_persist_dir(str(real / "not-yet"))) == _digests(_persist_dir(str(linked / "not-yet")))
+
+
+def test_moving_grading_to_its_owner_preserves_journal_identity_and_reference_assignment():
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser
+    from resources_servers.gdpval.multistage_orchestrator import find_gdpval_reference_elos
+    from resources_servers.gdpval.transport_assignment import _find_gdpval_config
+
+    cfg, anchors, distribution, inputs = _fixture()
+    global_config = OmegaConf.create(inputs["resolved_global_config"])
+    resource = global_config.gdpval_resources_server.resources_servers.gdpval
+    resource.update(
+        {"entrypoint": "app.py", "sandbox_provider": "test", "reference_models": {"opponent": {"elo": 1234}}}
+    )
+
+    def fingerprint():
+        return compute_fingerprint_with_components(
+            cfg, anchors, distribution, **{**inputs, "resolved_global_config": global_config}
+        )
+
+    previous = fingerprint()
+    GlobalConfigDictParser().place_workspace_servers(global_config)
+    assert find_gdpval_reference_elos(global_config) == {"opponent": 1234}
+    name, grading = _find_gdpval_config(global_config)
+    assert name == "gdpval_resources_server" and grading["num_comparison_trials"] == 2
+    assert fingerprint() == previous
+    owner = global_config[resource.workspace_environment.name].environment_servers.gdpval
+    owner.num_comparison_trials = 5
+    assert fingerprint() != previous

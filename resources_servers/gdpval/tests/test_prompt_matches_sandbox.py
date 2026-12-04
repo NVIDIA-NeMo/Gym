@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from resources_servers.gdpval.task_sandbox import WORKDIR
+from environment_servers.gdpval.task_sandbox import WORKDIR
 
 
 _REPO = Path(__file__).resolve().parents[3]

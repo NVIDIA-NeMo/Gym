@@ -16,15 +16,12 @@ from resources_servers.pdf_analyst_qa.task_data import PdfAnalystQaTask
 
 
 if TYPE_CHECKING:
-    from resources_servers.pdf_analyst_qa.app import (
-        PdfAnalystQaResourcesServer,
-        PdfAnalystQaVerifyRequest,
-        PdfAnalystQaVerifyResponse,
-    )
+    from environment_servers.pdf_analyst_qa.app import PdfAnalystQaWorkspaces
+    from resources_servers.pdf_analyst_qa.models import PdfAnalystQaVerifyRequest, PdfAnalystQaVerifyResponse
 
 
-def create_fixture_server() -> PdfAnalystQaResourcesServer:
-    from resources_servers.pdf_analyst_qa.app import PdfAnalystQaResourcesServer, PdfAnalystQaResourcesServerConfig
+def create_fixture_server() -> PdfAnalystQaWorkspaces:
+    from environment_servers.pdf_analyst_qa.app import PdfAnalystQaResourcesServerConfig, PdfAnalystQaWorkspaces
     from resources_servers.pdf_analyst_qa.documents import MountedDocumentsConfig
 
     config = PdfAnalystQaResourcesServerConfig(
@@ -36,11 +33,11 @@ def create_fixture_server() -> PdfAnalystQaResourcesServer:
         model_server={"type": "responses_api_models", "name": "policy_model"},
         mounted_documents=MountedDocumentsConfig(prefix="example"),
     )
-    return PdfAnalystQaResourcesServer.model_construct(config=config)
+    return PdfAnalystQaWorkspaces.model_construct(config=config)
 
 
-async def invoke_fixture(server: PdfAnalystQaResourcesServer, body: Any) -> PdfAnalystQaVerifyResponse:
-    from resources_servers.pdf_analyst_qa.app import _SessionState
+async def invoke_fixture(server: PdfAnalystQaWorkspaces, body: Any) -> PdfAnalystQaVerifyResponse:
+    from environment_servers.pdf_analyst_qa.app import _SessionState
 
     session_id = "fixture-session"
     if not body.missing_reference:
@@ -58,7 +55,7 @@ async def invoke_fixture(server: PdfAnalystQaResourcesServer, body: Any) -> PdfA
 
 
 def fixture_request_model() -> type[PdfAnalystQaVerifyRequest]:
-    from resources_servers.pdf_analyst_qa.app import PdfAnalystQaVerifyRequest
+    from resources_servers.pdf_analyst_qa.models import PdfAnalystQaVerifyRequest
     from resources_servers.pdf_analyst_qa.verifiers.answer_formats import AnswerFormat
 
     class PdfAnalystQaFixtureRequest(PdfAnalystQaVerifyRequest):

@@ -13,8 +13,9 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
+from environment_servers.gdpval import app
 from nemo_gym.client import ServerClient
-from resources_servers.gdpval import app, comparison
+from resources_servers.gdpval import comparison
 from resources_servers.gdpval.media_conversion import audio_video_block
 
 
@@ -55,7 +56,7 @@ async def test_benchmark_panel_prepares_pdf_comparison_before_dispatch(tmp_path,
         reference_models={"ref": {"deliverables_dir": str(tmp_path / "reference"), "elo": 1000}},
         preconvert_office_to_pdf=False,
     )
-    server = app.GDPValResourcesServer(
+    server = app.GDPValWorkspaces(
         config=app.GDPValResourcesServerConfig(name="resources", host="127.0.0.1", port=8080, **fields),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -305,7 +306,7 @@ async def test_actual_selected_judge_receives_caps_and_nested_inputs(tmp_path, m
         sandbox_config={},
         persist_deliverables_dir="unused",
     )
-    server = app.GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = app.GDPValWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     body = app.GDPValVerifyRequest(
         task_id="task",
         prompt="Use the supplied image",

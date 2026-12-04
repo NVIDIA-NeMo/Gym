@@ -5,7 +5,7 @@
 
 Two settings decide what a harness gets, and each can be on or off:
 
-- With ``sandbox_provider`` set, each episode's seed lends the harness a sandbox. ``task_images_in_sandbox`` decides
+- In sandboxed recipes the Environment Server creates and closes the harness workspace. ``task_images_in_sandbox`` decides
   whether it holds the task images, for a harness that inspects them with its own tools, or nothing.
 - With ``serve_image_tools`` set, the server serves the 14 image tools: each episode's seed loads the task images
   into a workspace on this server, and each tool route returns its new image under ``tool_output_images``.
@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Annotated, Any, ClassVar, Literal, Optional
+from typing import Annotated, Any, ClassVar, Optional
 
 import anyio
 import cv2
@@ -40,16 +40,15 @@ from nemo_gym.core import (
     NeMoGymResponse,
     TaskId,
 )
-from nemo_gym.sandbox import SandboxConfig
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
     BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    LentSandboxes,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
@@ -58,7 +57,9 @@ from nemo_gym.server_runtime import (
     ResourcesSessionLocks,
     ResourcesSessionLostError,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    WorkspaceInputs,
     lost_session_verification,
     observe_llm_judge_grading,
     reject_partial_typed_seed,
@@ -71,7 +72,6 @@ from resources_servers.agentic_mme.verifier_fixture import create_server
 
 
 # Where a lent sandbox holds the task images; the OpenCode prompt names files relative to it.
-WORKDIR = "/workspace"
 
 
 def judge_tolerance(metadata: dict[str, Any], golden: GoldenAnswer) -> float:
@@ -229,24 +229,12 @@ def question_text(params: Any) -> str:
     return ""
 
 
-class AgenticMMESandboxConfig(SandboxConfig):
-    # An OCI image built from sandbox_image/Dockerfile: Python 3 with OpenCV, NumPy and Pillow.
-    image: Optional[str] = None
-
-
 _IMAGE_FILES = TypeAdapter(list[ImageFile])
 
 
 class AgenticMMEConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
-    # With sandbox_provider set, each episode gets a sandbox that is lent to the harness. Unset keeps the server
-    # stateless, as the agent's own image tools need.
-    sandbox_provider: Optional[str] = None
-    sandbox_config: AgenticMMESandboxConfig = Field(default_factory=AgenticMMESandboxConfig)
-    # Egress of the lent sandbox. model_only reaches only sandbox_model_server's host; model_and_tools also reaches this
-    # server, for a harness that calls the image tools over MCP. inherit keeps the provider's network.
-    sandbox_network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
-    sandbox_model_server: Optional[ModelServerRef] = None
+    workspace_enabled: bool = False
     # Whether the lent sandbox holds the task images. Turn it off with serve_image_tools to lend an empty sandbox, so
     # that the harness reaches the images only through this server's tools.
     task_images_in_sandbox: bool = True
@@ -337,6 +325,7 @@ class _Episode:
     episode_id: EpisodeId
     task_id: TaskId
     workspace: ImageWorkspace | None
+    inputs: WorkspaceInputs
 
 
 class AgenticMMEServer(SimpleResourcesServer):
@@ -345,33 +334,13 @@ class AgenticMMEServer(SimpleResourcesServer):
     _sessions: dict[str, _Episode] = PrivateAttr(default_factory=dict)
     _locks: ResourcesSessionLocks = PrivateAttr()
     _fences: ResourcesSessionFences[EpisodeId] = PrivateAttr()
-    _lent_sandboxes: LentSandboxes | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._locks = ResourcesSessionLocks()
         self._fences = ResourcesSessionFences(self.config.session_close_retry_window_seconds)
-        if self.config.sandbox_provider is not None:
-            if not self.config.sandbox_config.image:
-                raise ValueError(
-                    "Set sandbox_config.image to an image built from resources_servers/agentic_mme/sandbox_image"
-                )
-            if self.config.sandbox_network_access == "model_and_tools" and not self.config.expose_tools_over_mcp:
-                raise ValueError("sandbox_network_access model_and_tools needs expose_tools_over_mcp: true")
-            model_server = self.config.sandbox_model_server
-            self._lent_sandboxes = LentSandboxes(
-                self.config.sandbox_provider,
-                self.config.sandbox_config,
-                image=self.config.sandbox_config.image,
-                workdir=WORKDIR,
-                network_access=self.config.sandbox_network_access,
-                model_server=model_server.name if model_server is not None else None,
-                tool_servers=[self.config.name] if self.config.sandbox_network_access == "model_and_tools" else (),
-            )
-        elif self.config.sandbox_network_access != "inherit":
-            raise ValueError("sandbox_network_access applies to a lent sandbox; set sandbox_provider")
-        elif not self.config.task_images_in_sandbox:
-            raise ValueError("task_images_in_sandbox: false needs sandbox_provider, which lends the sandbox")
+        if not self.config.workspace_enabled and not self.config.task_images_in_sandbox:
+            raise ValueError("task_images_in_sandbox: false needs an environment workspace")
         if self._loads_task_images and self.config.image_root is None:
             raise ValueError("Set image_root to the folder that benchmarks/agentic_mme/prepare.py wrote")
         if self.config.serve_image_tools:
@@ -382,7 +351,7 @@ class AgenticMMEServer(SimpleResourcesServer):
     @property
     def _loads_task_images(self) -> bool:
         """Whether a seed reads the task images: into the lent sandbox, the tool workspace, or both."""
-        sandbox_images = self.config.sandbox_provider is not None and self.config.task_images_in_sandbox
+        sandbox_images = self.config.workspace_enabled and self.config.task_images_in_sandbox
         return sandbox_images or self.config.serve_image_tools
 
     def setup_webserver(self) -> FastAPI:
@@ -415,7 +384,7 @@ class AgenticMMEServer(SimpleResourcesServer):
         per-episode state (a lent sandbox or the image tools' workspace) refuses a cookie seed too: it would get
         neither, and an agent's own /run, which seeds that way, would run its harness on its own host.
         """
-        if self.config.sandbox_provider is None and not self.config.serve_image_tools:
+        if not self.config.workspace_enabled and not self.config.serve_image_tools:
             return await super().seed_session(body)
         if not isinstance(body, ResourcesSeedSessionRequest):
             raise ResourcesSeedRejectedError(
@@ -431,21 +400,16 @@ class AgenticMMEServer(SimpleResourcesServer):
                         "resources_session_id is already bound to another episode or task"
                     )
                 request.session[SESSION_ID_KEY] = session_id
-                return await self._seed_response(session_id, body.task_id)
+                return ResourcesSeedSessionResponse(resources_session_id=session_id, **self.sandbox_declaration(body))
             images = await asyncio.to_thread(self._task_images, body.task_data) if self._loads_task_images else []
             workspace = await asyncio.to_thread(self._workspace, images) if self.config.serve_image_tools else None
-            files = (
-                {str(PurePosixPath(WORKDIR) / target): data for target, data in images}
-                if self.config.task_images_in_sandbox
-                else {}
-            )
-            response = await self._seed_response(session_id, body.task_id, files=files)
-            self._sessions[session_id] = _Episode(body.episode_id, body.task_id, workspace)
+            files = {str(target): data for target, data in images} if self.config.task_images_in_sandbox else {}
+            self._sessions[session_id] = _Episode(body.episode_id, body.task_id, workspace, WorkspaceInputs(files))
             request.session[SESSION_ID_KEY] = session_id
-            return response
+            return ResourcesSeedSessionResponse(resources_session_id=session_id, **self.sandbox_declaration(body))
 
     async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
-        """Stop the episode's sandbox and drop its workspace. Safe to repeat, and for a session never seeded."""
+        """Release the session's image tools and pending input files."""
         session_id = body.resources_session_id
         async with self._locks.locked(session_id):
             closed_episode = self._fences.get(session_id)
@@ -454,23 +418,13 @@ class AgenticMMEServer(SimpleResourcesServer):
             session = self._sessions.get(session_id)
             if session is not None and session.episode_id != body.episode_id:
                 raise ResourcesSessionConflictError("episode_id does not match the seeded resources session")
-            # Release by resources_session_id, which keys the lent sandboxes, not by the episode record. A failed stop
-            # raises before the fence, so the caller can close again.
-            if self._lent_sandboxes is not None:
-                await self._lent_sandboxes.release(session_id)
             self._sessions.pop(session_id, None)
             self._fences.fence(session_id, body.episode_id)
         return ResourcesCloseSessionResponse(resources_session_id=session_id)
 
     async def retire_session_state(self, session_id: str) -> None:
-        """Stop a retired attempt's sandbox and drop its workspace, as close does, but without close's fence.
-
-        The checkpoint participant refuses the retired attempt's requests itself. A failed stop raises before the
-        session is dropped, so a later retire or close can release it again.
-        """
+        """Release the old image session without fencing a resumed attempt."""
         async with self._locks.locked(session_id):
-            if self._lent_sandboxes is not None:
-                await self._lent_sandboxes.release(session_id)
             self._sessions.pop(session_id, None)
 
     def _task_images(self, task_data: Mapping[str, Any]) -> list[tuple[PurePosixPath, bytes]]:
@@ -546,18 +500,19 @@ class AgenticMMEServer(SimpleResourcesServer):
         """Expose only the image tools over MCP."""
         return [tool for tool in harvested if tool.name in IMAGE_TOOLS]
 
-    async def _seed_response(
-        self, session_id: str, task_id: TaskId, *, files: dict[str, bytes] | None = None
-    ) -> ResourcesSeedSessionResponse:
-        """Lend the session's sandbox, started with ``files`` on the first seed, when the server lends one."""
-        if self._lent_sandboxes is None:
-            return ResourcesSeedSessionResponse(resources_session_id=session_id)
-        sandbox_access = await self._lent_sandboxes.lend(session_id, task_id, files=files)
-        return ResourcesSeedSessionResponse(resources_session_id=session_id, sandbox_access=sandbox_access)
+    def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
+        if not self.config.workspace_enabled:
+            return {}
+        return {"sandbox_group": SandboxGroupSpec(prepare=True, rebind_on_restore=True)}
+
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        async with self._locks.locked(body.resources_session_id):
+            session = self._sessions.get(body.resources_session_id)
+            if session is None or (session.episode_id, session.task_id) != (body.episode_id, body.task_id):
+                raise ResourcesSessionConflictError("No matching Agentic-MME image session")
+            await session.inputs.prepare(body.sandbox_access, restored=body.restored)
 
     async def shutdown(self) -> None:
-        if self._lent_sandboxes is not None:
-            await self._lent_sandboxes.release_all()
         self._sessions.clear()
 
     async def judge(

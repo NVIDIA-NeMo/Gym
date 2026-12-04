@@ -269,7 +269,8 @@ def test_default_binding_accepts_prepared_task_without_sampling_overrides(artifa
     assert agent.config.sandbox_executable_sha256 == "b" * 64
     row = json.loads(preparation.prepare(**artifacts).read_text())
     body = NeMoGymResponseCreateParamsNonStreaming.model_validate(row["responses_create_params"])
-    prompt, system = agent._session_input(body)
+    prompt, system, media = agent._session_input(body)
+    assert media == []
     assert prompt == body.input[0].content
     assert system == ""
     resource_settings = get_first_server_config_dict(config, "officeqa_pro_resources_server")
@@ -282,9 +283,14 @@ def test_default_binding_accepts_prepared_task_without_sampling_overrides(artifa
     assert settings.get("sampling_overrides") is None
 
     settings = get_first_server_config_dict(config, "officeqa_pro_environment_server")
-    SingleAgentTurnEnvironmentServerConfig.model_validate(
+    environment = SingleAgentTurnEnvironmentServerConfig.model_validate(
         OmegaConf.to_container(settings, resolve=True) | {"name": "officeqa_pro_environment_server"}
     )
+    assert "sandbox_provider" not in resource_settings
+    assert environment.sandbox_provider == "sandbox"
+    assert environment.sandbox_config.workdir == "/workspace/task"
+    assert environment.sandbox_config.network == (network_access or "model_only")
+    assert environment.sandbox_config.entrypoint == ["/bin/bash", "-c", "exec sleep infinity"]
 
 
 def test_prepared_source_collates_through_stock_gym_with_stable_task_identity(artifacts, monkeypatch):

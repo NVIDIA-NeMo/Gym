@@ -1,5 +1,7 @@
 # EnterpriseOps-Gym resources server
 
+The Environment Server starts each task’s gym containers, seeds their databases and closes them after grading. Tool calls and scores remain available through the public Resources Server.
+
 Runs the tasks of ServiceNow's [EnterpriseOps-Gym](https://github.com/ServiceNow/EnterpriseOps-Gym) against live
 enterprise systems in sandboxes. A task names one or two *gym servers* (Calendar, CSM, Drive, Email, HR, ITSM, Teams):
 each is an MCP server over a SQLite database seeded for the task. The agent works through the task's tools, and the

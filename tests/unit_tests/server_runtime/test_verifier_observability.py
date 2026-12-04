@@ -777,7 +777,7 @@ def _class_attribute(source: Path, class_name: str, attribute: str) -> object:
 @pytest.mark.parametrize(
     "app,name",
     [
-        ("resources_servers/gdpval/app.py", "GDPValResourcesServer"),
+        ("environment_servers/gdpval/app.py", "GDPValWorkspaces"),
         ("resources_servers/job_bench/app.py", "JobBenchResourcesServer"),
         ("resources_servers/proof_judge/app.py", "ProofWithJudgeResourcesServer"),
         ("resources_servers/proof_verification/app.py", "ProofVerificationResourcesServer"),

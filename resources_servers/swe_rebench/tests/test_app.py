@@ -465,7 +465,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swe_rebench.app import SWERebenchVerifyResponse
+        from environment_servers.swe_repository.swe_rebench import SWERebenchVerifyResponse
 
         response = SWERebenchVerifyResponse.model_validate(
             self._body()
@@ -487,7 +487,7 @@ class TestVerifyResponseShape:
         """Pins the actual failure: without the echoed request fields, validation fails."""
         import pydantic
 
-        from resources_servers.swe_rebench.app import SWERebenchVerifyResponse
+        from environment_servers.swe_repository.swe_rebench import SWERebenchVerifyResponse
 
         with pytest.raises(pydantic.ValidationError, match="responses_create_params|response"):
             SWERebenchVerifyResponse.model_validate(
@@ -536,7 +536,9 @@ class TestSandboxCpuCap:
         tasks still pass, just far slower, which reads as 'these languages are slow'."""
         from pathlib import Path
 
-        source = (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        source = (
+            Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swe_rebench.py"
+        ).read_text()
         assert "cpu_cap_env(sandbox_resources.cpu)" in source
         assert "env=env," in source, "the derived env must reach SandboxSpec"
 
@@ -588,7 +590,7 @@ class TestAntiCheating:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swe_rebench.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -596,9 +598,9 @@ class TestAntiCheating:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_it_by_default(self) -> None:
-        from resources_servers.swe_rebench.app import SWERebenchResourcesServerConfig
+        from environment_servers.swe_repository.swe_rebench import SWERebenchWorkspaceConfig
 
-        assert SWERebenchResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert SWERebenchWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_agent_facing_config_turns_it_on(self) -> None:
         from pathlib import Path
@@ -625,12 +627,12 @@ class TestMultiWorkerEntrypoint:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swe_rebench.py").read_text()
 
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SWERebenchResourcesServer.run_webserver()" in source
+        assert "app = SWERebenchWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_still_sets_num_workers(self) -> None:
         """Pins the pair: if num_workers is configured, the entrypoint branch must exist."""
@@ -720,7 +722,7 @@ class TestMavenMirror:
     def test_gradle_home_is_set_or_the_init_script_is_never_read(self) -> None:
         """Shipping init.gradle is useless on its own: Gradle only scans init.d under
         GRADLE_USER_HOME, so without this the file sits there unread."""
-        from resources_servers.swe_rebench.app import JVM_MIRROR_ENV
+        from environment_servers.swe_repository.swe_rebench import JVM_MIRROR_ENV
         from resources_servers.swe_rebench.verification import GRADLE_INIT_PATH
 
         assert JVM_MIRROR_ENV["GRADLE_USER_HOME"] == "/root/.gradle"
@@ -736,7 +738,7 @@ class TestMavenMirror:
         assert "<mirrorOf>*</mirrorOf>" not in settings
 
     def test_explicit_config_env_still_wins(self) -> None:
-        from resources_servers.swe_rebench.app import JVM_MIRROR_ENV
+        from environment_servers.swe_repository.swe_rebench import JVM_MIRROR_ENV
 
         merged = JVM_MIRROR_ENV | {"GRADLE_USER_HOME": "/custom"}
         assert merged["GRADLE_USER_HOME"] == "/custom"
@@ -767,14 +769,14 @@ class TestSweAgentsContainerSetup:
         *,
         overwrite_maven_settings: bool = True,
     ):
-        import resources_servers.swe_rebench.app as app
+        import environment_servers.swe_repository.swe_rebench as app
 
         monkeypatch.setattr(app, "AsyncSandbox", _RecordingAsyncSandbox)
         monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
         monkeypatch.setattr(app, "resolve_provider_config", lambda *_: {})
         monkeypatch.setattr(app, "resolve_provider_metadata", lambda *_: {})
         server = SimpleNamespace(
-            config=app.SWERebenchResourcesServerConfig(
+            config=app.SWERebenchWorkspaceConfig(
                 host="127.0.0.1",
                 port=8000,
                 entrypoint="resources_servers/swe_rebench",
@@ -785,7 +787,7 @@ class TestSweAgentsContainerSetup:
             )
         )
         body = app.SWERebenchInstanceRequest(instance_id="o__r-1", repo="o/r", base_commit="abc", image_name="img")
-        return await app.SWERebenchResourcesServer._create_sandbox(server, body, files=files)
+        return await app.SWERebenchWorkspaces._create_sandbox(server, body, files=files)
 
     async def test_off_by_default(self, monkeypatch) -> None:
         from resources_servers.swebench.swe_agents_container_setup import CHROME_WRAPPER_PATH
@@ -964,7 +966,7 @@ def test_the_shipped_configs_require_the_anti_cheat_scrub() -> None:
 
     import yaml
 
-    from resources_servers.swe_rebench.app import SWERebenchResourcesServerConfig
+    from environment_servers.swe_repository.swe_rebench import SWERebenchWorkspaceConfig
 
     configs = Path(__file__).resolve().parent.parent / "configs"
     resources = yaml.safe_load((configs / "swe_rebench_legacy_agent.yaml").read_text())
@@ -973,4 +975,4 @@ def test_the_shipped_configs_require_the_anti_cheat_scrub() -> None:
     episode = yaml.safe_load((configs / "swe_rebench.yaml").read_text())
     assert "resources_servers/swe_rebench/configs/swe_rebench_legacy_agent.yaml" in episode["config_paths"]
     # Off unless a config asks for it: the other servers keep the scrub best effort.
-    assert SWERebenchResourcesServerConfig.model_fields["anti_cheat_required"].default is False
+    assert SWERebenchWorkspaceConfig.model_fields["anti_cheat_required"].default is False

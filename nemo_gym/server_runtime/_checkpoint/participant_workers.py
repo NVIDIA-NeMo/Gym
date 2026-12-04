@@ -168,6 +168,7 @@ class CoordinatedServerParticipant(CoordinatedParticipant[PrepareReport]):
         self.worker_label = participant.kind
         self.claim_key = participant.claim_key
         # The workers' participant kind, which also shapes the commit reply the controller reads.
+        self.read_restore_records = participant.read_restore_records
         self._participant = participant
         # Restored records a replacement has not claimed yet, by claim key.
         self.restored: dict[str, CheckpointRecord] = {}
@@ -433,6 +434,7 @@ class CoordinatedServerParticipant(CoordinatedParticipant[PrepareReport]):
             for record in self.restored.values()
             if scope is None or next_attempt(record.episode_id) in scope
         ]
+        await self._participant.retain_unclaimed(unclaimed, checkpoint_id=checkpoint_id)
         return records + unclaimed
 
     async def _one_copy_per_session(

@@ -208,9 +208,7 @@ therefore omit `--pure`, which would skip that plugin; codebase indexing stays o
 `kilo.json` names no indexing plugin. Kilo only logs a plugin that fails to load, so the plugin writes
 a receipt after it initializes, and a run without that receipt fails instead of being verified.
 
-Kilo borrows the sandbox when Resources passes `sandbox_access`, and never destroys it. Otherwise
-set `sandbox_provider` / `sandbox_config` for an agent-owned sandbox (default workdir `/app`); it
-is destroyed at close, so verifiers that inspect the repository need a Resources-owned sandbox.
+The Environment Server supplies Kilo with a workspace grant. Set the image, workdir, provider and lifetime on the Environment Server. Kilo disconnects after its session so the verifier can inspect the built repository before the Environment Server releases it.
 
 ### Requests and results
 

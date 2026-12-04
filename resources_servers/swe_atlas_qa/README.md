@@ -1,5 +1,7 @@
 # SWE Atlas Q&A resources server
 
+The Environment Server owns both the repository workspace and the separate private rubric grader. Each public seed returns the connection and a session ID for cleanup. The harness receives an operate-only grant.
+
 Serves SWE Atlas Codebase Q&A for `harness_agent`. See the [benchmark README](../../benchmarks/swe_atlas_qa/README.md)
 to prepare data and run evaluations.
 

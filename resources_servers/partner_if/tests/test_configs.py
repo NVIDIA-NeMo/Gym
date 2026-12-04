@@ -74,7 +74,7 @@ def test_gym_task_data_tooling_validates_the_same_contract(dataset, native_field
 def test_the_swe_row_carries_every_task_field_of_its_wire():
     # So the swe case above fails when the SWE wire gains a field that the schema does not declare.
     from nemo_gym.server_runtime import BaseVerifyRequest
-    from resources_servers.partner_if.swe_app import SWEIFVerifyRequest
+    from resources_servers.partner_if.swe_models import SWEIFVerifyRequest
 
     wire = SWEIFVerifyRequest.model_fields.keys() - BaseVerifyRequest.model_fields.keys() - {"verifier_metadata"}
     assert wire == SWE_FIELDS.keys()
@@ -110,11 +110,13 @@ def test_the_mock_tool_example_starts_with_its_backend_and_rows():
 
 
 def test_the_swe_config_hands_its_sandbox_to_opencode_without_web_subagent_or_skill_tools():
+    from environment_servers.partner_if_swe.app import SWEIFConfig
     from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServerConfig
-    from resources_servers.partner_if.swe_app import SWEIFConfig
+    from resources_servers.partner_if.swe_app import SWEIFResourcesConfig
     from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig
 
-    scorer = SWEIFConfig.model_validate(server_config("swe.yaml", "partner_if_swe"))
+    front = SWEIFResourcesConfig.model_validate(server_config("swe.yaml", "partner_if_swe"))
+    scorer = SWEIFConfig.model_validate(server_config("swe.yaml", front.workspace_environment.name))
     agent = OpenCodeAgentConfig.model_validate(server_config("swe.yaml", "partner_if_swe_agent"))
     env = SingleAgentTurnEnvironmentServerConfig.model_validate(
         server_config("swe.yaml", "partner_if_swe_environment_server") | {"host": "127.0.0.1", "port": 8080}

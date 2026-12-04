@@ -12,17 +12,17 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from environment_servers.swe_repository.deepswe import VerifierResult
+from environment_servers.swe_repository.deepswe_external1 import (
+    DeepsweExternal1VerifyRequest,
+    DeepsweExternal1WorkspaceConfig,
+    DeepsweExternal1Workspaces,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox.testing import fake_sandbox
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, check_resources_session_contract
-from resources_servers.deepswe.app import VerifierResult
 from resources_servers.deepswe.validate_golden import _empty_response
-from resources_servers.deepswe_external1.app import (
-    DeepsweExternal1ResourcesServer,
-    DeepsweExternal1ResourcesServerConfig,
-    DeepsweExternal1VerifyRequest,
-)
 from resources_servers.deepswe_external1.inline_task import InlineTask
 from resources_servers.deepswe_external1.prepare_examples import task_row
 
@@ -30,9 +30,9 @@ from resources_servers.deepswe_external1.prepare_examples import task_row
 CLOSE = {"resources_session_id": "resources-session", "episode_id": {"rollout_id": "rollout"}}
 
 
-def make_server(*, mode: str = "agent") -> tuple[DeepsweExternal1ResourcesServer, list[AsyncMock], list[str]]:
+def make_server(*, mode: str = "agent") -> tuple[DeepsweExternal1Workspaces, list[AsyncMock], list[str]]:
     """A server whose sandboxes are fakes, with patch collection and grading stubbed."""
-    config = DeepsweExternal1ResourcesServerConfig(
+    config = DeepsweExternal1WorkspaceConfig(
         host="127.0.0.1",
         port=8000,
         entrypoint="app.py",
@@ -43,7 +43,7 @@ def make_server(*, mode: str = "agent") -> tuple[DeepsweExternal1ResourcesServer
         sandbox_config={},
         logs_dir=Path.cwd() / "logs",
     )
-    server = DeepsweExternal1ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepsweExternal1Workspaces(config=config, server_client=MagicMock(spec=ServerClient))
     sandboxes: list[AsyncMock] = []
     phases: list[str] = []
 
@@ -172,7 +172,7 @@ def test_failed_agent_cleanup_masks_the_sample_and_close_retries_the_stop(task: 
     assert sandboxes[0].provider.on_close.await_count == 3 and not server._session_id_to_sandbox
 
 
-def _fail_verifier_stops(server: DeepsweExternal1ResourcesServer, outcomes: list) -> None:
+def _fail_verifier_stops(server: DeepsweExternal1Workspaces, outcomes: list) -> None:
     create = server._create_sandbox.side_effect
 
     async def create_with_failing_verifier_stop(*args, **kwargs) -> AsyncMock:
@@ -408,7 +408,7 @@ async def test_setup_failure_keeps_real_sandbox_owned_until_cleanup(
     """Exercise real startup ownership when setup or its first teardown cannot complete."""
     from types import SimpleNamespace
 
-    import resources_servers.deepswe_external1.app as module
+    import environment_servers.swe_repository.deepswe_external1 as module
     from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
     from nemo_gym.sandbox.providers import SandboxHandle
     from nemo_gym.server_runtime import ResourcesCloseSessionRequest
@@ -418,7 +418,7 @@ async def test_setup_failure_keeps_real_sandbox_owned_until_cleanup(
     if phase == "verifier":
         await server.seed_session(request, seed(task))
     # Restore the production allocator: only the provider transport is a fake.
-    server._create_sandbox = DeepsweExternal1ResourcesServer._create_sandbox.__get__(server)
+    server._create_sandbox = DeepsweExternal1Workspaces._create_sandbox.__get__(server)
     entered_setup = asyncio.Event()
     closed: list[str] = []
     fail_close = failure == "error"
@@ -448,7 +448,7 @@ async def test_setup_failure_keeps_real_sandbox_owned_until_cleanup(
     monkeypatch.setattr(module, "resolve_provider_config", lambda *_args: provider)
     monkeypatch.setattr(module, "resolve_provider_metadata", lambda *_args: {})
     # The agent sandbox is made on the provider every task sandbox shares.
-    monkeypatch.setattr(DeepsweExternal1ResourcesServer, "shared_provider", lambda self: provider)
+    monkeypatch.setattr(DeepsweExternal1Workspaces, "shared_provider", lambda self: provider)
 
     async def run() -> None:
         if phase == "agent":

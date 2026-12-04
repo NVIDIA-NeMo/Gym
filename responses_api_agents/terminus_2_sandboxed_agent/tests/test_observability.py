@@ -46,7 +46,6 @@ def execution(monkeypatch):
         model_output_limit=4_000,
         interleaved_thinking=False,
         llm_request_timeout=60,
-        sandbox_provider="opensandbox",
         sandbox_timeout=10,
         remote_tmux_binary_path=None,
     )
@@ -58,7 +57,7 @@ def execution(monkeypatch):
         stop=AsyncMock(),
         disconnect=AsyncMock(),
     )
-    monkeypatch.setattr(Terminus2Agent, "_connect_sandbox", AsyncMock(return_value=sandbox))
+    monkeypatch.setattr(app_module, "borrow", AsyncMock(return_value=sandbox))
     monkeypatch.setattr(app_module, "get_server_url", lambda _: "http://model")
     calls, agents, commands = [], [], []
     mode = SimpleNamespace(value="success")
@@ -187,6 +186,10 @@ def execution(monkeypatch):
     async def run(rollout_id="test-rollout", indexed=True, **identity):
         body = Terminus2AgentRunRequest(
             responses_create_params={"input": "solve this"},
+            ng_sandbox_access={
+                "connection": {"provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "sb"}},
+                "workdir": "/app",
+            },
             _ng_rollout_id=rollout_id,
             **({"_ng_task_index": 0, "_ng_rollout_index": 0} if indexed else {}),
             **identity,
@@ -198,10 +201,7 @@ def execution(monkeypatch):
         )
 
         async def post(**kwargs):
-            if kwargs["url_path"] == "/seed_session":
-                return SimpleNamespace(
-                    status=200, ok=True, cookies={}, json=AsyncMock(return_value={"sandbox_handle": "sandbox"})
-                )
+            assert kwargs["url_path"] == "/verify"
             result = kwargs["json"] | {"reward": 1.0}
             return SimpleNamespace(status=200, ok=True, read=AsyncMock(return_value=json.dumps(result).encode()))
 
@@ -218,10 +218,7 @@ def execution(monkeypatch):
         """seed -> responses -> close over HTTP, the way the environment server drives the harness."""
         from fastapi.testclient import TestClient
 
-        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}})
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, cfg: {"opensandbox": {}})
-        monkeypatch.setattr(app_module, "create_provider", lambda config: MagicMock())
-        monkeypatch.setattr(app_module.AsyncSandbox, "connect", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(app_module, "borrow", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(Terminus2Agent, "resolve_model_base_url", lambda *_args, **_kwargs: "http://model/v1")
         http = TestClient(server.setup_webserver(), raise_server_exceptions=False)
         seed = {

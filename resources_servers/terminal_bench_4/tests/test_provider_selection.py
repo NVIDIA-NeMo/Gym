@@ -8,14 +8,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
-from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.sandbox import SupportsSandboxNetwork
-from resources_servers.terminal_bench_4 import environment as module
-from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer
-from resources_servers.terminal_bench_4.environment import (
+from environment_servers.terminal_bench_4 import environment as module
+from environment_servers.terminal_bench_4.environment import (
     ProviderCapabilityError,
     resolve_environment_provider,
 )
+from environment_servers.terminal_bench_4.sessions import TerminalBench4Sessions
+from nemo_gym.client import SESSION_ID_KEY
+from nemo_gym.sandbox import SupportsSandboxNetwork
 from resources_servers.terminal_bench_4.models import SandboxedVerifyRequest
 from resources_servers.terminal_bench_4.task import TaskSettings
 from resources_servers.terminal_bench_4.tests.test_environment import environment_config, make_environment
@@ -106,9 +106,9 @@ def test_a_capability_error_is_a_value_error():
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
-    original = TerminalBench4ResourcesServer._prepare_session
+    original = TerminalBench4Sessions._prepare_session
     harness = Harness(tmp_path, monkeypatch, sandbox_provider_ref="task_sandbox")
-    monkeypatch.setattr(TerminalBench4ResourcesServer, "_prepare_session", original)
+    monkeypatch.setattr(TerminalBench4Sessions, "_prepare_session", original)
     task = SimpleNamespace(
         name=harness.row["task_name"],
         config=TaskSettings.model_validate({"environment": {"docker_image": "a"}, "verifier": {"environment": {}}}),
@@ -122,7 +122,7 @@ def server(tmp_path, monkeypatch):
     [(ProviderCapabilityError("task cannot run here"), 422), (RuntimeError("image pull failed"), 503)],
 )
 async def test_setup_errors_map_to_a_deterministic_422_only_for_capability_errors(server, monkeypatch, error, status):
-    from resources_servers.terminal_bench_4 import lifecycle
+    from environment_servers.terminal_bench_4 import lifecycle
 
     build = MagicMock(side_effect=error)
     monkeypatch.setattr(lifecycle, "Environment", build)
@@ -137,9 +137,9 @@ async def test_setup_errors_map_to_a_deterministic_422_only_for_capability_error
 
 
 async def test_a_capability_error_is_a_terminal_infrastructure_failure_in_the_verified_response(server, monkeypatch):
+    from environment_servers.terminal_bench_4 import lifecycle
     from nemo_gym.core import NeMoGymResponse
     from nemo_gym.rollouts import NG_TERMINAL_KEY
-    from resources_servers.terminal_bench_4 import lifecycle
     from resources_servers.terminal_bench_4.models import TerminalBench4RunRequest
 
     build = MagicMock(side_effect=ProviderCapabilityError("not here"))

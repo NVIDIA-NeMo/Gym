@@ -15,6 +15,7 @@ from fastapi import Request
 import resources_servers.terminal_bench_2_1.app as terminal_bench_app
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import FailureHeader, NeMoGymResponse, NgFailureEvent, RequestFailureLog, SandboxFailureDetails
+from nemo_gym.sandbox import SandboxAccess
 from resources_servers.terminal_bench_2_1.app import (
     _BULLSEYE_SECURITY_SNAPSHOT_SETUP,
     GOLDEN_PATCH_SOLVE_SH_PATCHES,
@@ -48,12 +49,48 @@ def _verify_request(task_folder: Path) -> TerminalBench21VerifyRequest:
     )
 
 
+_BORROWED_WORKSPACES = {}
+
+
+@pytest.fixture(autouse=True)
+def borrowed_workspaces(monkeypatch):
+    async def connect(access):
+        return _BORROWED_WORKSPACES[access.connection.descriptor["id"]]
+
+    monkeypatch.setattr(terminal_bench_app, "borrow", connect)
+    yield
+    _BORROWED_WORKSPACES.clear()
+
+
+def _bind(server, session_id, sandbox, task_folder, body=None):
+    from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ResourcesSeedSessionResponse
+
+    body = body or _verify_request(task_folder)
+    task = TerminalBench21SeedSessionRequest.model_validate(body.model_dump())
+    seed = ResourcesSeedSessionRequest(
+        resources_session_id=session_id,
+        episode_id={"rollout_id": session_id},
+        task_id={"taskset": "terminal", "task_id": session_id},
+        task_data=task.model_dump(),
+    )
+    access = SandboxAccess.model_validate(
+        {"workdir": "/app", "connection": {"provider_config_ref": "sandbox", "descriptor": {"id": session_id}}}
+    )
+    sandbox.disconnect = AsyncMock()
+    _BORROWED_WORKSPACES[session_id] = sandbox
+    server._session_id_to_state[session_id] = terminal_bench_app._ResourcesSessionState(
+        request=seed,
+        episode_id=seed.episode_id,
+        prepared_access=access,
+        response=ResourcesSeedSessionResponse(resources_session_id=session_id),
+    )
+    return SimpleNamespace(session={SESSION_ID_KEY: session_id})
+
+
 class TestApp:
     @pytest.fixture
     def server(self) -> TerminalBench21ResourcesServer:
         config = TerminalBench21ResourcesServerConfig(
-            sandbox_provider="",
-            sandbox_config=dict(),
             host="",
             port=0,
             entrypoint="",
@@ -100,7 +137,7 @@ class TestApp:
         sandbox.download = AsyncMock(side_effect=download_reward)
         sandbox.stop = AsyncMock()
         server._upload_folder = AsyncMock()
-        server._session_id_to_sandbox["test-session"] = sandbox
+        _bind(server, "test-session", sandbox, tmp_path)
         request = MagicMock()
         request.session = {SESSION_ID_KEY: "test-session"}
 
@@ -110,8 +147,8 @@ class TestApp:
         assert result.evaluation_completed is evaluation_completed
         assert result.test_output == "verifier output"
         sandbox.download.assert_awaited_once()
-        sandbox.stop.assert_awaited_once()
-        assert "test-session" not in server._session_id_to_sandbox
+        sandbox.stop.assert_not_awaited()
+        sandbox.disconnect.assert_awaited_once()
 
     @pytest.mark.parametrize("timeout", [1800, None])
     async def test_golden_patch_preserves_services_and_runs_verifier_separately(
@@ -123,98 +160,16 @@ class TestApp:
         sandbox.exec = AsyncMock(return_value=SimpleNamespace(stdout="/app\n", stderr=None, return_code=0))
         sandbox.download = AsyncMock(side_effect=lambda remote_path, local_path: Path(local_path).write_text("1"))
         sandbox.stop = AsyncMock()
-        server._create_sandbox = AsyncMock(return_value=sandbox)
+        request = _bind(server, "golden", sandbox, tmp_path)
         server._upload_folder = AsyncMock()
 
-        await server.verify(MagicMock(), _verify_request(tmp_path))
+        await server.verify(request, _verify_request(tmp_path))
 
         assert sandbox.exec.await_args_list == [
-            call("pwd"),
             call("bash /app/solve.sh", timeout_s=timeout, preserve_background_services=True),
             call("mkdir -p /logs/verifier", timeout_s=timeout),
             call("bash /tests/test.sh", timeout_s=timeout),
         ]
-
-    @pytest.mark.parametrize(
-        ("config", "expected_image"),
-        [
-            ({}, "terminal-bench/test-task:latest"),
-            ({"image_rewrites": [{"from": "terminal-bench/", "to": "mirror/tb/"}]}, "mirror/tb/test-task:latest"),
-        ],
-    )
-    async def test_create_sandbox_uses_start_with_setup(
-        self, monkeypatch, tmp_path: Path, config, expected_image
-    ) -> None:
-        sandbox = AsyncMock()
-        sandbox.start_with_setup = AsyncMock(return_value=sandbox)
-        monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
-        monkeypatch.setattr(terminal_bench_app, "get_global_config_dict", lambda: {})
-        monkeypatch.setattr(terminal_bench_app, "resolve_provider_config", lambda *_: MagicMock())
-        monkeypatch.setattr(terminal_bench_app, "resolve_provider_metadata", lambda *_: {})
-        server = TerminalBench21ResourcesServer(
-            config=TerminalBench21ResourcesServerConfig(
-                sandbox_provider="test",
-                sandbox_config=config,
-                evaluation_timeout=30,
-                host="",
-                port=0,
-                entrypoint="",
-                name="terminal_bench_2_1_resources_server",
-            ),
-            server_client=MagicMock(spec=ServerClient),
-        )
-
-        result = await server._create_sandbox(
-            TerminalBench21SeedSessionRequest(
-                task_name="terminal-bench/test-task",
-                docker_image="terminal-bench/test-task:latest",
-                task_folder=str(tmp_path),
-            )
-        )
-
-        assert result is sandbox
-        sandbox.start_with_setup.assert_awaited_once()
-        spec, setup = sandbox.start_with_setup.call_args.args
-        assert spec.image == expected_image
-        sandbox.exec.return_value = MagicMock(return_code=0)
-        await setup(sandbox)
-        assert sandbox.exec.await_count == 2
-        assert "/etc/apt/sources.list" in sandbox.exec.await_args_list[0].args[0]
-        assert sandbox.exec.await_args_list[1].args[0] == "apt-get update"
-        sandbox.exec.reset_mock()
-        sandbox.exec.return_value = MagicMock(return_code=1)
-        with pytest.raises(RuntimeError, match="Failed to prepare TerminalBench package sources"):
-            await setup(sandbox)
-        sandbox.exec.assert_awaited_once()
-
-    async def test_create_sandbox_setup_failure_propagates(self, monkeypatch, tmp_path: Path) -> None:
-        sandbox = AsyncMock()
-        sandbox.start_with_setup = AsyncMock(side_effect=RuntimeError("setup command failed"))
-        monkeypatch.setattr(terminal_bench_app, "AsyncSandbox", lambda _provider: sandbox)
-        monkeypatch.setattr(terminal_bench_app, "get_global_config_dict", lambda: {})
-        monkeypatch.setattr(terminal_bench_app, "resolve_provider_config", lambda *_: MagicMock())
-        monkeypatch.setattr(terminal_bench_app, "resolve_provider_metadata", lambda *_: {})
-        server = TerminalBench21ResourcesServer(
-            config=TerminalBench21ResourcesServerConfig(
-                sandbox_provider="test",
-                sandbox_config={},
-                evaluation_timeout=30,
-                host="",
-                port=0,
-                entrypoint="",
-                name="terminal_bench_2_1_resources_server",
-            ),
-            server_client=MagicMock(spec=ServerClient),
-        )
-
-        with pytest.raises(RuntimeError, match="setup command failed"):
-            await server._create_sandbox(
-                TerminalBench21SeedSessionRequest(
-                    task_name="terminal-bench/test-task",
-                    docker_image="terminal-bench/test-task:latest",
-                    task_folder=str(tmp_path),
-                )
-            )
 
     @pytest.mark.parametrize("test_exit_code", [0, 1, 127])
     @pytest.mark.parametrize("logs_state", ["missing", "directory", "file"])
@@ -252,8 +207,6 @@ class TestApp:
         sandbox.download.side_effect = download
         server = TerminalBench21ResourcesServer(
             config=TerminalBench21ResourcesServerConfig(
-                sandbox_provider="test",
-                sandbox_config={},
                 evaluation_timeout=30,
                 host="",
                 port=0,
@@ -262,7 +215,6 @@ class TestApp:
             ),
             server_client=MagicMock(spec=ServerClient),
         )
-        server._session_id_to_sandbox["test-session"] = sandbox
         monkeypatch.setattr(TerminalBench21ResourcesServer, "_upload_folder", AsyncMock())
         body = TerminalBench21VerifyRequest(
             task_name="terminal-bench/test-task",
@@ -281,7 +233,8 @@ class TestApp:
             ),
         )
 
-        result = await server.verify(Request({"type": "http", "session": {SESSION_ID_KEY: "test-session"}}), body)
+        request = _bind(server, "test-session", sandbox, tmp_path, body)
+        result = await server.verify(request, body)
 
         assert result.evaluation_completed == (logs_state != "file")
         assert result.reward == (1.0 if test_exit_code == 0 and logs_state != "file" else 0.0)
@@ -289,8 +242,8 @@ class TestApp:
             sandbox.download.assert_not_awaited()
             assert not any("test.sh" in call.args[0] for call in sandbox.exec.await_args_list)
         assert result.test_output == ""
-        sandbox.stop.assert_awaited_once()
-        assert "test-session" not in server._session_id_to_sandbox
+        sandbox.stop.assert_not_awaited()
+        sandbox.disconnect.assert_awaited_once()
 
 
 @pytest.mark.parametrize("distro", ["debian:bullseye", "debian:bookworm", "ubuntu:noble"])
@@ -323,8 +276,6 @@ PATCHES = {TASK: [("apt-get update", "apt-get update && echo patched")]}
 def _server() -> TerminalBench21ResourcesServer:
     return TerminalBench21ResourcesServer(
         config=TerminalBench21ResourcesServerConfig(
-            sandbox_provider="test",
-            sandbox_config={},
             host="",
             port=0,
             entrypoint="",
@@ -455,8 +406,6 @@ async def test_set_e_exit_after_failing_pytest_is_graded_zero(
     sandbox.download.side_effect = download
     server = TerminalBench21ResourcesServer(
         config=TerminalBench21ResourcesServerConfig(
-            sandbox_provider="test",
-            sandbox_config={},
             evaluation_timeout=30,
             score_pytest_failures_without_reward=score_switch,
             host="",
@@ -466,7 +415,7 @@ async def test_set_e_exit_after_failing_pytest_is_graded_zero(
         ),
         server_client=MagicMock(spec=ServerClient),
     )
-    server._session_id_to_sandbox["test-session"] = sandbox
+    _bind(server, "test-session", sandbox, tmp_path)
     monkeypatch.setattr(TerminalBench21ResourcesServer, "_upload_folder", AsyncMock())
 
     result = await server.verify(
@@ -510,9 +459,7 @@ def test_pytest_reported_failure(output: str, expected: bool) -> None:
 
 def _infra_server(tmp_path: Path, exec_side_effect, download_side_effect=None):
     server = TerminalBench21ResourcesServer(
-        config=TerminalBench21ResourcesServerConfig(
-            sandbox_provider="test", sandbox_config={}, evaluation_timeout=30, host="", port=0, entrypoint="", name=""
-        ),
+        config=TerminalBench21ResourcesServerConfig(evaluation_timeout=30, host="", port=0, entrypoint="", name=""),
         server_client=MagicMock(spec=ServerClient),
     )
     sandbox = MagicMock()
@@ -520,7 +467,7 @@ def _infra_server(tmp_path: Path, exec_side_effect, download_side_effect=None):
     sandbox.download = AsyncMock(side_effect=download_side_effect)
     sandbox.stop = AsyncMock()
     server._upload_folder = AsyncMock()
-    server._session_id_to_sandbox["s"] = sandbox
+    _bind(server, "s", sandbox, tmp_path)
     request = MagicMock()
     request.session = {SESSION_ID_KEY: "s"}
     return server, request
@@ -670,7 +617,7 @@ async def test_upload_directory_failure_is_scored_only_when_the_task_caused_it(
 
     server, request = _infra_server(tmp_path, execute, FileNotFoundError("reward.txt"))
     del server._upload_folder  # use the real helper
-    server._session_id_to_sandbox["s"].upload = AsyncMock()
+    _BORROWED_WORKSPACES["s"].upload = AsyncMock()
     result = await server.verify(request, _verify_request(tmp_path))
     masked = mkdir_result != "task_failure"
     assert result.mask_sample is masked
@@ -714,7 +661,7 @@ async def test_provider_event_at_verify_is_retained_as_the_cause_of_the_verifier
     if failing == "upload":
         server._upload_folder.side_effect = provider_event
 
-    sandbox = server._session_id_to_sandbox["s"]
+    sandbox = _BORROWED_WORKSPACES["s"]
     result, report = await _verify_with_failure_log(server, request, tmp_path)
 
     assert result.mask_sample is True and result.failure_kind == "provider_unavailable"

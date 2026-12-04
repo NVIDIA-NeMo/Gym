@@ -131,9 +131,6 @@ class Terminus2SandboxSession(AgentSessionState):
         sandbox = self.session.sandbox
         runtime = terminus_runtime()
         directories = [self.harness_dir, f"{self.session.session_dir}/logs"]
-        if self.session.owns_sandbox:
-            # Providers need not create the workdir; a borrowed sandbox's task directory belongs to Resources.
-            directories.append(self.session.workdir)
         prepared = await sandbox.exec(f"mkdir -p {' '.join(map(quote, directories))}", cwd="/", timeout_s=30)
         if prepared.return_code != 0 or prepared.error_type is not None:
             raise RuntimeError(prepared.stderr or prepared.stdout or "Failed to prepare Terminus 2 sandbox paths")

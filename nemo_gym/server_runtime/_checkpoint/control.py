@@ -359,6 +359,19 @@ class CheckpointParticipant(ABC):
     keeps_external_state: bool = False
     record_model: ClassVar[type[CheckpointRecord]]
 
+    def read_restore_records(
+        self, directory: Path, *, instance: str, scope: set[str]
+    ) -> tuple[dict[str, Any], list[CheckpointRecord], int]:
+        """Read and validate only the in-scope records, checking the complete participant file's digest."""
+        return read_participant_state(
+            directory,
+            kind=self.kind,
+            instance=instance,
+            select=lambda record: _validate_record(self.record_model, record)
+            if _record_key(record) in scope
+            else None,
+        )
+
     def __init__(self) -> None:
         self.retired = RetiredAttempts()
         # Episodes that earlier prepare stages of the open checkpoint reported as restarts, by capture key.
@@ -499,6 +512,9 @@ class CheckpointParticipant(ABC):
         so a later ``release`` can find it; the default is synchronous.
         """
         return self.export_records(episode_ids)
+
+    async def retain_unclaimed(self, records: list[CheckpointRecord], *, checkpoint_id: str) -> None:
+        """Keep external state referenced by restored records carried into another checkpoint."""
 
     async def install(self, records: list[CheckpointRecord], scope: list[EpisodeId]) -> None:
         """Install for a restore.
@@ -1089,18 +1105,14 @@ class ParticipantControlPlane:
             # One streaming pass in a thread keeps and validates only the records in scope:
             # the scope can be much smaller than the checkpoint.
             scope = {episode_id.capture_key for episode_id in request.episode_ids}
-            model = self.participant.record_model
             with checkpoint_span("gym.checkpoint.read") as span:
                 manifest, records, size = await _within(
                     request,
                     lambda: asyncio.to_thread(
-                        read_participant_state,
+                        self.participant.read_restore_records,
                         Path(request.checkpoint_dir),
-                        kind=self.participant.kind,
                         instance=self.instance_name,
-                        select=lambda record: (
-                            _validate_record(model, record) if _record_key(record) in scope else None
-                        ),
+                        scope=scope,
                     ),
                 )
                 span.set(records=len(records), bytes=size)

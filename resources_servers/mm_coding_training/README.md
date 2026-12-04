@@ -1,5 +1,7 @@
 # Multimodal coding training
 
+The Environment Server owns the episode workspace and rendering or build processes. The public Resources Server forwards session and verification requests.
+
 This resources server grades one complete answer for Chart2Code, MMSVG Img2SVG,
 MMSVG Text2SVG, Image2Struct LaTeX and Design2Code. The single-answer catalog entry is
 `environments/mm_coding_single/`, using `simple_agent`. The

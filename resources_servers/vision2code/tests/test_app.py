@@ -14,14 +14,16 @@ import pytest
 from PIL import Image, ImageDraw
 from pydantic import ValidationError
 
+from environment_servers.vision2code import app
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime import SimpleServer
 from nemo_gym.verification import JudgeError
-from resources_servers.vision2code import app
+from resources_servers.vision2code import app as public_app
 from resources_servers.vision2code.evaluation import RubricName, system_prompt
 from resources_servers.vision2code.generic_rubric import GENERIC_RUBRIC, GENERIC_RUBRIC_VERSION
-from resources_servers.vision2code.render import RenderResult
+from resources_servers.vision2code.models import RenderResult
+from resources_servers.vision2code.prepare import Reference
 from resources_servers.vision2code.rubrics import DATASET_RUBRICS
 
 
@@ -40,7 +42,7 @@ def test_worker_entrypoint(monkeypatch, worker: bool, module_name: str, expected
         return application
 
     monkeypatch.setattr(SimpleServer, "run_webserver", classmethod(build))
-    namespace = runpy.run_path(app.__file__, run_name=module_name)
+    namespace = runpy.run_path(public_app.__file__, run_name=module_name)
     assert (namespace.get("app") is application) == expected
     assert built == (["Vision2CodeServer"] if expected else [])
 
@@ -84,7 +86,7 @@ def setup(tmp_path, monkeypatch):
         judge_repair_attempts=1,
         artifact_dir=str(tmp_path / "artifacts"),
     )
-    server = app.Vision2CodeServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = app.Vision2CodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     body = app.Vision2CodeVerifyRequest(
         id="x",
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
@@ -364,8 +366,8 @@ async def test_reference_changed(setup):
 @pytest.mark.asyncio
 async def test_committed_reference_is_independent_of_server_working_directory(setup, tmp_path, monkeypatch):
     server, body, _, judge = setup
-    example = Path(app.__file__).parent / "data" / "example.jsonl"
-    body.verifier_metadata = app.Reference.model_validate(
+    example = Path(public_app.__file__).parent / "data" / "example.jsonl"
+    body.verifier_metadata = Reference.model_validate(
         json.loads(example.read_text().splitlines()[0])["verifier_metadata"]
     )
     monkeypatch.chdir(tmp_path)

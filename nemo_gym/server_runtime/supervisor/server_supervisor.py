@@ -18,6 +18,7 @@ import asyncio
 import errno
 import os
 import re
+import secrets
 import shlex
 import socket
 import sys
@@ -37,7 +38,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.client.server_client import ServerClient, ServerStatus
-from nemo_gym.config.config_types import ConfigError
+from nemo_gym.config.config_types import WORKSPACE_TRIAL_PACKAGES, WORKSPACE_TRIAL_TOKEN_ENV, ConfigError
 from nemo_gym.config.global_config import (
     DEFAULT_SERVER_SPINUP_TIMEOUT_SECONDS,
     DRY_RUN_KEY_NAME,
@@ -385,6 +386,27 @@ class _ConfiguredServer(NamedTuple):
     config: DictConfig
     entrypoint_fpath: Path
     dir_path: Path
+
+
+def _workspace_trial_tokens(servers: list[_ConfiguredServer]) -> dict[str, str]:
+    """Share a deployment credential between each workspace owner and its configured front end."""
+    packages = {("responses_api_agents", name): package for name, package in WORKSPACE_TRIAL_PACKAGES.items()}
+    packages["resources_servers", "wildclawbench"] = "wildclawbench"
+    packages["responses_api_agents", "wildclawbench_agent"] = "wildclawbench"
+    packages["resources_servers", "misalignment_monitor"] = "monitor_evidence"
+    packages["resources_servers", "officeenv_sandbox"] = "officeenv_sandbox"
+    owners = {
+        server.top_level_path: server.name
+        for server in servers
+        if server.server_type == "environment_servers" and server.name in packages.values()
+    }
+    tokens = {path: secrets.token_urlsafe(32) for path in owners}
+    for server in servers:
+        package = packages.get((server.server_type, server.name))
+        binding = server.config.get("workspace_environment") if package is not None else None
+        if binding and owners.get(binding.get("name")) == package:
+            tokens[server.top_level_path] = tokens[binding["name"]]
+    return tokens
 
 
 def _configured_servers(global_config_dict: DictConfig) -> Iterator[_ConfiguredServer]:
@@ -762,6 +784,7 @@ class ServerSupervisor:  # pragma: no cover
         self._startup.mark("init_telemetry")
 
         configured_servers = list(_configured_servers(global_config_dict))
+        trial_tokens = _workspace_trial_tokens(configured_servers)
         harness_sources = {
             server.top_level_path: resolve_harness_version(server.name, server.config)
             for server in configured_servers
@@ -812,6 +835,8 @@ class ServerSupervisor:  # pragma: no cover
             command = _server_launch_command(dir_path, global_config_dict, top_level_path, entrypoint_fpath)
 
             extra_env = config_dict_env | {NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME: top_level_path}
+            if top_level_path in trial_tokens:
+                extra_env[WORKSPACE_TRIAL_TOKEN_ENV] = trial_tokens[top_level_path]
             if hermes_source := harness_sources.get(top_level_path):
                 extra_env["HERMES_SPEC"] = hermes_source
             if top_level_path not in ray_server_names:

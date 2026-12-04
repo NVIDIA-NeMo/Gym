@@ -11,15 +11,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import yaml
 
-from nemo_gym.sandbox import PLACEMENT_GROUP_KEY
-from resources_servers.terminal_bench_4 import environment as module
-from resources_servers.terminal_bench_4.compose_config import merge_patch, resolve_compose
-from resources_servers.terminal_bench_4.environment import (
+from environment_servers.terminal_bench_4 import environment as module
+from environment_servers.terminal_bench_4.environment import (
     Environment,
     EnvironmentConfig,
     HealthcheckError,
     TaskImages,
 )
+from nemo_gym.sandbox import PLACEMENT_GROUP_KEY
+from resources_servers.terminal_bench_4.compose_config import merge_patch, resolve_compose
 from resources_servers.terminal_bench_4.task import TaskSettings
 
 
@@ -27,7 +27,7 @@ REPOSITORY = Path(__file__).resolve().parents[3]
 
 
 async def test_preparation_shares_placement_with_verifier_and_logs_helper(tmp_path, monkeypatch):
-    from resources_servers.terminal_bench_4 import lifecycle, shared_logs
+    from environment_servers.terminal_bench_4 import lifecycle, shared_logs
 
     env, *_ = make_environment(tmp_path, monkeypatch, config={"efs_logs_host_path": "/mnt/efs/data/shared"})
     monkeypatch.setattr(module.Environment, "start", AsyncMock())

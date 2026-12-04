@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # mini-SWE 2.4.6 in the task sandbox, through agent sessions. The Environment Server binds the benchmark: its
-# Resources Server lends the sandbox (sandbox_access), or this agent starts one from sandbox_provider. The step
+# environment-owned sandbox is granted to the agent at seed. The step
 # limit and command timeout follow the Terminal Bench 4 profile (Artificial Analysis settings).
 # sessions_app.py serves agent sessions without Ray; for the SWE-Gym /run path, use mini_swe_agent.yaml.
 mini_swe_agent:
@@ -22,6 +22,6 @@ mini_swe_agent:
       # The longest run; a task's own agent timeout can only shorten it.
       sandbox_runner_timeout_seconds: 28800
       session_close_timeout_seconds: 60
-      # Only for an agent-owned sandbox, when the Resources Server supplies no sandbox_access.
+      # Workspace defaults for the bound Environment Server when set by a composed profile.
       sandbox_provider: null
       sandbox_config: {}

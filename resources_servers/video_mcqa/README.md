@@ -1,5 +1,7 @@
 # Shared video MCQA preparation
 
+Agentic configurations place video staging, workspace creation and cleanup on the Environment Server. Public Resources routes keep their session and grading contracts.
+
 This package is the shared base for video multiple-choice questions: the task
 contract (each row keeps its question and options for the verifier), answer
 parsing by rule or by a judge model, local annotation adapters, and the

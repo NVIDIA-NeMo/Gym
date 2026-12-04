@@ -26,6 +26,11 @@ import pytest
 import yaml
 from fastapi.responses import JSONResponse
 
+from environment_servers.cvdp.app import (
+    CVDPResourcesServerConfig,
+    CVDPWorkspaces,
+    _parse_model_response,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import PROVIDER_OOM_KILLED, PROVIDER_UNAVAILABLE, VERIFIER_ERROR, NgFailureEvent, RequestFailureLog
@@ -33,11 +38,6 @@ from nemo_gym.eval.rollout_reverification import _is_judge_failure
 from nemo_gym.rollouts.rollout_recovery import has_saved_generation
 from nemo_gym.sandbox import SandboxCreateError, SandboxExecResult
 from nemo_gym.verification import SandboxVerificationError, judge_failsafe
-from resources_servers.cvdp.app import (
-    CVDPResourcesServer,
-    CVDPResourcesServerConfig,
-    _parse_model_response,
-)
 from resources_servers.cvdp.cvdp_lib.subjective import calculate_BLEU, calculate_ROUGE
 from resources_servers.cvdp.testbench_runner import (
     CVDPInfrastructureError,
@@ -80,7 +80,7 @@ MINIMAL_HARNESS_FILES = {
 SAMPLE_RTL = "module foo(input clk);\nendmodule"
 
 
-def _make_server() -> CVDPResourcesServer:
+def _make_server() -> CVDPWorkspaces:
     config = CVDPResourcesServerConfig(
         host="0.0.0.0",
         port=8080,
@@ -89,7 +89,7 @@ def _make_server() -> CVDPResourcesServer:
         num_processes=1,
         container_timeout=30,
     )
-    return CVDPResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return CVDPWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def _make_body(
@@ -681,7 +681,7 @@ class TestHarnessConfigDefects:
 
 def _make_request(body_dict: dict):
     """Build a CVDPVerifyRequest from a raw dict."""
-    from resources_servers.cvdp.app import CVDPVerifyRequest
+    from resources_servers.cvdp.models import CVDPVerifyRequest
 
     return CVDPVerifyRequest.model_validate(body_dict)
 
@@ -1558,7 +1558,7 @@ async def test_successful_services_transfer_updated_workspace(tmp_path):
 
 
 def test_task_owner_and_verifier_metadata_schemas_match():
-    from resources_servers.cvdp.app import CVDPVerifierMetadata
+    from resources_servers.cvdp.models import CVDPVerifierMetadata
     from resources_servers.cvdp.task_data import TaskData
 
     assert TaskData.model_fields.keys() == CVDPVerifierMetadata.model_fields.keys()

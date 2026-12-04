@@ -1,6 +1,6 @@
 # Terminal-Bench-Science v0.1 with the Codex CLI running inside each task sandbox.
 #
-# The TB4 resources server owns the task and verifier sandboxes and lends the task sandbox
+# The TB4 Environment Server owns the task and verifier sandboxes and lends the task sandbox
 # through SandboxAccess, as Terminal-Bench 2.1's server does for codex_agent. codex_agent installs
 # its pinned CLI there and runs it, and single_agent_turn_legacy seeds both, closes Codex before
 # grading, then closes Resources. Grading, partial credit, artifacts, and EFS logs are unchanged
@@ -12,7 +12,7 @@ config_paths:
   - environment_servers/single_agent_turn_legacy/configs/single_agent_turn_legacy.yaml
 
 # The provider block Codex reconnects through to borrow the task sandbox. It must reach the same
-# OpenSandbox deployment as the resources server's environment.sandbox_provider.
+# OpenSandbox deployment as the benchmark's environment.sandbox_provider.
 terminal_bench_science_sandbox:
   opensandbox:
     connection:
@@ -77,7 +77,7 @@ terminal_bench_science_codex_agent:
       verify_after_agent_error: ${oc.select:tbsci_verify_after_agent_error,true}
       raise_oom_score_adj: ${oc.select:tbsci_raise_oom_score_adj,true}
       # Codex's session rollouts (per-call token counts and timestamps, also for a run stopped at its time limit):
-      # copied to /logs/agent/sessions, which the resources server copies into the trial directory
+      # copied to /logs/agent/sessions, which the Environment Server copies into the trial directory
       # (agent/sessions/), as Harbor keeps them under /logs/agent.
       sandbox_logs_dir: ${oc.select:tbsci_codex_sandbox_logs_dir,/logs/agent}
 

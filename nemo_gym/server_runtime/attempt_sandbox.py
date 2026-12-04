@@ -8,7 +8,7 @@ declares the group's contents (``SandboxGroupSpec``) and where verification runs
 """
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -38,10 +38,19 @@ class AttemptSandboxConfig(SandboxConfig):
 
     image: str | None = None
     workdir: str | None = None
+    entrypoint: list[str] | None = None
+    files: dict[str, str] = Field(default_factory=dict)
+    user: str | int | None = None
+    require_image: bool = False
+    only_declared_groups: bool = False
+    derive_cpu_env: bool = False
+    ports: list[Annotated[int, Field(ge=1, le=65535)]] = Field(default_factory=list)
     ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _explicit_network(self) -> "AttemptSandboxConfig":
+        if self.require_image and not self.image:
+            raise ValueError("This workspace requires sandbox_config.image")
         if self.network is None:
             raise ValueError("an attempt sandbox needs a network rule, such as network: model_only")
         return self
@@ -130,9 +139,14 @@ class SandboxGroupSpec(BaseModel):
     image: str | None = None
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    verifier_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    use_image_workdir: bool = Field(default=False, exclude_if=lambda value: not value)
+    request_full_resources: bool = Field(default=False, exclude_if=lambda value: not value)
+    minimum_memory_mib: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
     files: dict[str, str] = Field(default_factory=dict)
     sidecars: list[SandboxGroupSidecar] = Field(default_factory=list)
     prepare: bool = False
+    rebind_on_restore: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("sidecars")
     @classmethod
@@ -146,8 +160,7 @@ class SandboxGroupSpec(BaseModel):
 class AttemptSandbox(BaseModel):
     """One attempt's sandbox groups as their Environment Server tracks them.
 
-    An episode that holds one is a restart (see ``BaseEnvironmentServer.seed_attempt_sandbox``), so no checkpoint
-    exports it, nor the declared files and environment variables in ``group``.
+    The local provider can allocate a host directory for the attempt without an image or an explicit workdir.
 
     Attributes:
         key: The agent's group's key in the server's ``OwnedSandboxes``, unique to the attempt; a separate verifier's
@@ -164,8 +177,21 @@ class AttemptSandbox(BaseModel):
     verifier_mode: VerifierMode = "none"
     group: SandboxGroupSpec | None = None
     verifier_group: SandboxGroupSpec | None = None
-    image: str
-    workdir: str
+    image: str | None
+    workdir: str | None
+
+    # Prepared command settings survive a fork without persisting its connection descriptor.
+    agent_workdir: str | None = None
+    agent_user: str | int | None = None
+    agent_env: dict[str, str] = Field(default_factory=dict)
+
+    def agent_access(self, access: SandboxAccess) -> SandboxAccess:
+        """Use the command settings the task prepared in this attempt's own workspace."""
+        if self.agent_workdir is None:
+            return access
+        return access.model_copy(
+            update={"workdir": self.agent_workdir, "user": self.agent_user, "env": self.agent_env}
+        )
 
     @property
     def verifier_key(self) -> str:
@@ -192,6 +218,7 @@ class ResourcesPrepareSandboxRequest(BaseModel):
     task_id: TaskId
     task_data: dict[str, Any]
     sandbox_access: SandboxAccess
+    restored: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ResourcesPrepareSandboxResponse(BaseModel):
@@ -200,3 +227,4 @@ class ResourcesPrepareSandboxResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     resources_session_id: str
+    agent_access: SandboxAccess | None = Field(default=None, exclude_if=lambda value: value is None)

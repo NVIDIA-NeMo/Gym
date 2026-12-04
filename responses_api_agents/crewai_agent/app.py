@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CrewAI harness adapter: one crew turn per agent session, run inside the episode's task sandbox.
 
-The sandbox is the one the Resources Server lends the session, or, when it lends none and ``sandbox_provider`` is set,
-one the agent starts and stops itself. A lent sandbox is never stopped. At seed the Agent Server installs a private
-Python runtime with CrewAI in the sandbox; the activation stages ``sandbox_runner.py`` and runs it under Gym's process
+The Environment Server lends the session its workspace and releases it after the episode. At seed the agent installs
+a private Python runtime with CrewAI. The activation stages ``sandbox_runner.py`` and runs it under Gym's process
 supervisor. The crew's shell tool runs bash in the task's working directory, its grant tools call the episode's MCP
 grants, and its model calls go from the sandbox to the Gym Model Server at the rollout's Chat Completions route. The
 Agent Server turns the runner's report into the response and the close bundle.
@@ -13,7 +12,7 @@ Agent Server turns the runner's report into the response and the close bundle.
 import asyncio
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 from time import time
 from typing import Any, ClassVar
@@ -38,7 +37,6 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -62,10 +60,8 @@ from nemo_gym.core import (
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import MCPToolAccess
 from nemo_gym.trajectory import (
@@ -139,30 +135,12 @@ class CrewAIAgentConfig(BaseResponsesAPIAgentConfig):
         default=30000, gt=0, description="Output of one command shown to the model; its head and tail are kept."
     )
     mcp_timeout_seconds: float = Field(default=300, gt=0, description="Deadline for one MCP listing or tool call.")
-    sandbox_provider: str | None = Field(
-        default=None,
-        description=(
-            "Top-level sandbox provider block for a sandbox the agent starts itself, used only when the Environment "
-            "Server lends none. Without it, such a session is refused."
-        ),
-    )
-    sandbox_config: dict[str, Any] = Field(
-        default_factory=dict,
-        description=(
-            "SandboxSpec fields for the agent's own sandbox. workdir defaults to /app, and ttl_s to the install and "
-            "run timeouts plus ten minutes, so the provider reclaims a sandbox the agent never stopped."
-        ),
-    )
     sandbox_install_timeout_seconds: float = Field(
         default=900, gt=0, allow_inf_nan=False, description="Time limit for installing CrewAI's runtime at seed."
     )
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox the agent starts: `model_only` allows only the model server's host, "
-            "`model_and_tools` also each MCP grant's host. A lent sandbox keeps its owner's network, so a session "
-            "that borrows one refuses any other value than `inherit`."
-        ),
+        description="Set egress on the Environment Server. Borrowed workspaces require inherit here.",
     )
 
 
@@ -283,35 +261,19 @@ class CrewAIAgent(SimpleResponsesAPIAgent):
                 f"CrewAI consumes only MCP tool grants; required grants it cannot use: {', '.join(unusable)}"
             )
         access = body.sandbox_access
-        spec = None
-        if access is not None:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("CrewAI supports only direct sandbox connections")
-            if not PurePosixPath(access.workdir).is_absolute():
-                raise AgentSeedRejectedError("CrewAI needs an absolute sandbox workdir")
-            if access.user is not None:
-                # The runtime and the session's files are written as the sandbox's default user.
-                raise AgentSeedRejectedError("CrewAI does not support a SandboxAccess user override")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "CrewAI network_access applies only to a sandbox it starts, not a lent one"
-                )
-            provider_ref, workdir = access.connection.provider_config_ref, access.workdir
-        elif self.config.sandbox_provider is not None:
-            try:
-                spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config})
-            except (TypeError, ValueError) as error:
-                raise AgentSeedRejectedError(str(error)) from error
-            if not isinstance(spec.workdir, str) or not PurePosixPath(spec.workdir).is_absolute():
-                raise AgentSeedRejectedError("CrewAI needs an absolute sandbox_config.workdir")
-            provider_ref, workdir = self.config.sandbox_provider, spec.workdir
-        else:
-            raise AgentSeedRejectedError(
-                "CrewAI runs in a task sandbox: the session lends none and the agent has no sandbox_provider"
-            )
+        if access is None:
+            raise AgentSeedRejectedError("CrewAI requires sandbox_access from the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("CrewAI supports only direct sandbox connections")
+        if not PurePosixPath(access.workdir).is_absolute():
+            raise AgentSeedRejectedError("CrewAI needs an absolute sandbox workdir")
+        if access.user is not None:
+            raise AgentSeedRejectedError("CrewAI does not support a SandboxAccess user override")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("Configure CrewAI sandbox network access on the Environment Server")
         global_config = get_global_config_dict()
         try:
-            provider_config = resolve_provider_config(provider_ref, global_config)
+            provider_config = resolve_provider_config(access.connection.provider_config_ref, global_config)
             # The runner calls the Model Server from inside the sandbox, which cannot reach a loopback address.
             assert_model_url_reachable_from_sandbox(
                 self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
@@ -332,28 +294,7 @@ class CrewAIAgent(SimpleResponsesAPIAgent):
         ]
 
         try:
-            if spec is None:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            else:
-                spec = restrict_sandbox_network(
-                    replace(
-                        spec,
-                        # The provider reclaims a sandbox this process never stopped.
-                        ttl_s=self.config.sandbox_config.get(
-                            "ttl_s", self.config.sandbox_install_timeout_seconds + self.config.timeout + 600
-                        ),
-                        metadata=resolve_provider_metadata(provider_ref, global_config)
-                        | dict(spec.metadata)
-                        | {"nemo_gym_agent": self.config.name, "agent_session": body.agent_session_id[:63]},
-                    ),
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    tool_urls=[grant["url"] for grant in grants],
-                    required_tool_urls=[grant["url"] for grant in grants if grant["required"]],
-                )
-                sandbox = AsyncSandbox(provider)
-                await sandbox.start(spec)
+            sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
         except BaseException:
             # Cleanup must not replace the original connection/start failure.
             try:
@@ -377,9 +318,9 @@ class CrewAIAgent(SimpleResponsesAPIAgent):
             request=body,
             session=SandboxSession(
                 sandbox=sandbox,
-                workdir=workdir,
+                workdir=access.workdir,
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
-                owns_sandbox=spec is not None,
+                owns_sandbox=False,
                 harness="CrewAI",
             ),
             grants=grants,

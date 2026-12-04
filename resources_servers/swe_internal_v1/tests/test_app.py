@@ -260,7 +260,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swe_internal_v1.app import SweInternalV1VerifyResponse
+        from environment_servers.swe_repository.swe_internal_v1 import SweInternalV1VerifyResponse
 
         response = SweInternalV1VerifyResponse.model_validate(
             self._body()
@@ -281,13 +281,13 @@ class TestVerifyResponseShape:
         assert response.patch_source == "none" and response.model_patch is None
 
     def test_building_from_scratch_without_the_request_fields_fails(self) -> None:
-        from resources_servers.swe_internal_v1.app import SweInternalV1VerifyResponse
+        from environment_servers.swe_repository.swe_internal_v1 import SweInternalV1VerifyResponse
 
         with pytest.raises(Exception):
             SweInternalV1VerifyResponse.model_validate({"reward": 1.0, "evaluation_completed": True, "resolved": True})
 
     def test_instance_request_requires_the_scripts(self) -> None:
-        from resources_servers.swe_internal_v1.app import SweInternalV1InstanceRequest
+        from environment_servers.swe_repository.swe_internal_v1 import SweInternalV1InstanceRequest
 
         body = self._body()
         for key in ("run_script", "parsing_script", "image_ref"):
@@ -316,7 +316,7 @@ class TestVerifyResponseShape:
 class TestServerWiring:
     @staticmethod
     def _source() -> str:
-        return (SERVER_DIR / "app.py").read_text()
+        return (SERVER_DIR.parents[1] / "environment_servers/swe_repository/swe_internal_v1.py").read_text()
 
     def test_seed_session_restores_blobs_scrubs_then_seeds_a_committer_identity(self) -> None:
         source = self._source()
@@ -325,9 +325,9 @@ class TestServerWiring:
         assert source.index("apply_anti_cheat_setup(sandbox") < source.index("await prepare_git_for_commits(")
 
     def test_config_defaults(self) -> None:
-        from resources_servers.swe_internal_v1.app import SweInternalV1ResourcesServerConfig
+        from environment_servers.swe_repository.swe_internal_v1 import SweInternalV1WorkspaceConfig
 
-        fields = SweInternalV1ResourcesServerConfig.model_fields
+        fields = SweInternalV1WorkspaceConfig.model_fields
         assert fields["apply_anti_cheating"].default is True
         assert fields["patch_capture_mode"].default == "worktree"
         assert fields["evaluation_timeout"].default == 1800
@@ -343,7 +343,7 @@ class TestServerWiring:
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SweInternalV1ResourcesServer.run_webserver()" in source
+        assert "app = SweInternalV1Workspaces.run_webserver()" in source
 
 
 class _RecordingAsyncSandbox:
@@ -365,14 +365,14 @@ class TestSweAgentsContainerSetup:
 
     @staticmethod
     async def _create(monkeypatch, sandbox_config: dict, files: dict[str, str] | None = None):
-        import resources_servers.swe_internal_v1.app as app
+        import environment_servers.swe_repository.swe_internal_v1 as app
 
         monkeypatch.setattr(app, "AsyncSandbox", _RecordingAsyncSandbox)
         monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
         monkeypatch.setattr(app, "resolve_provider_config", lambda *_: {})
         monkeypatch.setattr(app, "resolve_provider_metadata", lambda *_: {})
         server = SimpleNamespace(
-            config=app.SweInternalV1ResourcesServerConfig(
+            config=app.SweInternalV1WorkspaceConfig(
                 host="127.0.0.1",
                 port=8000,
                 entrypoint="resources_servers/swe_internal_v1",
@@ -384,7 +384,7 @@ class TestSweAgentsContainerSetup:
         body = app.SweInternalV1InstanceRequest(
             instance_id="task-1", image_ref="img", run_script="run", parsing_script="parse"
         )
-        return await app.SweInternalV1ResourcesServer._create_sandbox(server, body, files=files)
+        return await app.SweInternalV1Workspaces._create_sandbox(server, body, files=files)
 
     async def test_off_by_default(self, monkeypatch) -> None:
         sandbox = await self._create(monkeypatch, {})

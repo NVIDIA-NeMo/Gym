@@ -40,6 +40,7 @@ from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
 from uuid import uuid4
 
+import anyio
 from fastapi import Request
 from openai.types.responses import ResponseInputTextParam
 from pydantic import BaseModel, ConfigDict, Field, FilePath, model_validator
@@ -49,7 +50,6 @@ from nemo_gym.agents import (
     Body,
     SimpleResponsesAPIAgent,
     observe_sandbox_oom,
-    restricted_network_policy,
     sandbox_server_url,
     seed_mcp_servers,
     verify_agent_response,
@@ -85,17 +85,13 @@ from nemo_gym.core import (
 from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
+    STOP_TIMEOUT_S,
     AsyncSandbox,
+    SandboxAccess,
     SandboxExecResult,
-    SandboxResources,
-    SandboxSpec,
-    cpu_cap_env,
-    create_provider,
-    resolve_provider_config,
-    resolve_provider_metadata,
     sandbox_failure,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse, BorrowedSandbox, borrow
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -127,9 +123,8 @@ DEPRECATION_WARNING = (
     "after the environment-server migration. Where the resources server returns sandbox_access, switch to a session "
     "harness in its allowed_agents under an environment server: opencode_agent where listed (Terminal Bench 2.1), "
     "otherwise another such as pi_agent or codex_agent (SWE-bench Pro); for vibench_agent, that is "
-    "resources_servers/vibench/configs/vibench.yaml. Setups with no session path yet keep working here: SWE "
-    "resources servers that return only a sandbox_handle (swebench, swe_gym, r2e_gym and others) and the HLE search "
-    "presets (tool_servers). "
+    "resources_servers/vibench/configs/vibench.yaml. The legacy /run requires an Environment Server workspace "
+    "or a sandbox_handle with its connection from the task session. "
     "See responses_api_agents/opencode_agent/README.md#environmentserver-sessions."
 )
 
@@ -667,8 +662,8 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     opencode_plugins: List[str] = Field(default_factory=list)
 
     # Sandbox config
-    sandbox_provider: str
-    sandbox_config: Dict[str, Any]
+    sandbox_provider: str | None = None
+    sandbox_config: Dict[str, Any] = Field(default_factory=dict)
     sandbox_timeout: float
 
     debug: bool = False
@@ -692,6 +687,7 @@ class OpenCodeSandboxedAgentRunRequest(BaseRunRequest):
     model_config = ConfigDict(extra="allow")
     sandbox_provider_options: Dict[str, Any] = Field(default_factory=dict)
     sandbox_uploads: Dict[str, str] = Field(default_factory=dict)
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 def _build_remote_opencode_install_command(
@@ -971,77 +967,38 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         self._sandbox_id_to_sandbox: Dict[str, AsyncSandbox] = dict()
         self._sandbox_id_to_run_result: Dict[str, Dict[str, Any]] = dict()
 
-    async def _start_sandbox(
+    async def _connect_sandbox(
         self,
-        sandbox_id: Optional[str] = None,
-        workdir: Optional[str] = None,
-        provider_options: Optional[Dict[str, Any]] = None,
-    ) -> AsyncSandbox:
-        global_config_dict = get_global_config_dict()
-        resolved_sandbox_provider = create_provider(
-            resolve_provider_config(self.config.sandbox_provider, global_config_dict)
-        )
-        provider_default_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
-
-        if sandbox_id:
-            if self.config.network_access != "inherit":
-                raise ValueError("Cannot verify network policy on an externally supplied sandbox")
-            sandbox = await AsyncSandbox.connect(
-                {"sandbox_id": sandbox_id, "workdir": workdir}, provider=resolved_sandbox_provider
-            )
-            return sandbox
-
-        if self.config.debug:
-            print("Creating new sandbox since one wasn't provided", file=sys.stderr)
-
-        row_options = provider_options or {}
-        if disallowed := sorted(set(row_options) - set(self.config.sandbox_row_option_keys)):
-            raise ValueError(f"sandbox_provider_options {disallowed} are not listed in sandbox_row_option_keys")
-        if "network_policy" in row_options and self.config.network_access != "inherit":
-            raise ValueError("sandbox_provider_options.network_policy cannot be set when network_access is restricted")
-
-        resources = SandboxResources.from_mapping(self.config.sandbox_config.get("resources", {}))
-        # TODO @bxyu-nvidia: Refactor this after swapping to PTY as this should be set on the SWE Bench resources server side
-        env = cpu_cap_env(resources.cpu) if self.config.sandbox_config.get("derive_cpu_env", True) else {}
-        env |= dict(self.config.sandbox_config.get("env", {}))  # explicit keys win over the derived caps
-
-        # TODO @bxyu-nvidia: Refactor this after Hemil's swap from Python dataclass to Pydantic BaseModel
-        sandbox_spec = SandboxSpec(
-            image=self.config.sandbox_config.get("image", "swebench/sweb.eval.x86_64.astropy_1776_astropy-12907"),
-            ttl_s=self.config.sandbox_config.get("ttl_s", None),
-            ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
-            workdir=self.config.sandbox_config.get("workdir"),
-            env=env,
-            files=dict(self.config.sandbox_config.get("files", {})),
-            metadata=provider_default_metadata
-            | self.config.sandbox_config.get("metadata", {})
-            | {
-                "nemo_gym_agent": self.config.name,
-            },
-            resources=resources,
-            entrypoint=self.config.sandbox_config.get("entrypoint"),
-            provider_options=deepcopy(self.config.sandbox_config.get("provider_options", {})) | deepcopy(row_options),
-        )
-
+        *,
+        sandbox_id: str | None,
+        sandbox_descriptor: dict[str, Any] | None,
+        workdir: str | None,
+    ) -> BorrowedSandbox:
+        """Attach to the task session and keep the sandbox owner's lifecycle authority."""
+        if not self.config.sandbox_provider or not (sandbox_descriptor or sandbox_id):
+            raise ValueError("OpenCode requires a workspace grant from its Environment Server")
         if self.config.network_access != "inherit":
-            urls = [sandbox_server_url(self.config.model_server.name, require_reachable=True)]
-            if self.config.network_access == "model_and_tools":
-                if not self.config.tool_servers:
-                    raise ValueError("model_and_tools requires tool_servers")
-                urls.extend(
-                    sandbox_server_url(server.name, require_reachable=True) for server in self.config.tool_servers
-                )
-            policy = restricted_network_policy(resolved_sandbox_provider.name, urls)
-            configured = sandbox_spec.provider_options.get("network_policy") or {}
-            if configured:
-                if configured.get("defaultAction", "deny") != "deny":
-                    raise ValueError("network_access with a network_policy needs defaultAction: deny")
-                policy["egress"] = list(configured.get("egress") or []) + policy["egress"]
-            sandbox_spec.provider_options["network_policy"] = policy
-        sandbox = AsyncSandbox(resolved_sandbox_provider)
-        await sandbox.start(sandbox_spec)
+            raise ValueError("Cannot verify network policy on an externally supplied sandbox")
+        descriptor = dict(sandbox_descriptor or {"sandbox_id": sandbox_id})
+        descriptor.setdefault("workdir", workdir)
+        return await BorrowedSandbox.from_descriptor(
+            descriptor, provider_config_ref=self.config.sandbox_provider, named_configs=get_global_config_dict()
+        )
 
-        return sandbox
+    async def _close_seed_session(self, cookies: dict[str, Any]) -> None:
+        """The public session endpoint routes this close to the Environment Server that allocated the workspace."""
+        with anyio.CancelScope(shield=True):
+            try:
+                with anyio.fail_after(STOP_TIMEOUT_S):
+                    reply = await self.server_client.post(
+                        server_name=self.config.resources_server.name,
+                        url_path="/close_session",
+                        cookies=cookies,
+                        json={},
+                    )
+                    await raise_for_status(reply)
+            except Exception:
+                LOGGER.exception("Failed to close the OpenCode task session")
 
     async def _upload_inputs(self, sandbox: AsyncSandbox, uploads: Dict[str, str]) -> None:
         roots = [Path(root).resolve() for root in self.config.sandbox_upload_roots]
@@ -2383,25 +2340,33 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         session_key = request.session[SESSION_ID_KEY]
         rollout_id = self.rollout_id_from_run(body)
 
-        seed_session_response = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/seed_session",
-            json=body.model_dump(),
-            cookies=cookies,
-        )
-        await raise_for_status(seed_session_response)
-        cookies = cookies | seed_session_response.cookies
+        if body.ng_sandbox_access is not None:
+            if body.sandbox_provider_options:
+                raise ValueError("sandbox_provider_options cannot apply to an environment workspace")
+            sandbox = await borrow(body.ng_sandbox_access)
+        else:
+            seed_session_response = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path="/seed_session",
+                json=body.model_dump(),
+                cookies=cookies,
+            )
+            await raise_for_status(seed_session_response)
+            cookies = cookies | seed_session_response.cookies
 
-        request.state._ng_opencode_mcp = await self._seed_tool_servers(request, body)
-
-        # @bxyu-nvidia: "sandbox_handle" comes from resources_servers/swebench/app.py
-        # Once we graduate to use the sandbox server, this will be in a generic seed_session type that can be model validated.
-        seed_session_result = await seed_session_response.json()
-        sandbox = await self._start_sandbox(
-            sandbox_id=seed_session_result.get("sandbox_handle"),
-            workdir=seed_session_result.get("workdir"),
-            provider_options=body.sandbox_provider_options,
-        )
+            try:
+                seed = await seed_session_response.json()
+                if body.sandbox_provider_options:
+                    raise ValueError("sandbox_provider_options cannot apply to a seed-supplied sandbox")
+                sandbox = await self._connect_sandbox(
+                    sandbox_id=seed.get("sandbox_handle"),
+                    sandbox_descriptor=seed.get("sandbox_descriptor"),
+                    workdir=seed.get("workdir"),
+                )
+            except BaseException:
+                await self._close_seed_session(cookies)
+                raise
+        request.state._ng_opencode_mcp = {}
         self._sandbox_id_to_sandbox[request.session[SESSION_ID_KEY]] = sandbox
 
         # Propagating the sandbox handle
@@ -2411,8 +2376,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         request.state._ng_observation_invocation_id = rollout_id
         observations = None
         try:
-            if seed_session_result.get("sandbox_handle") and body.sandbox_provider_options:
-                raise ValueError("sandbox_provider_options cannot apply to a seed-supplied sandbox")
+            request.state._ng_opencode_mcp = await self._seed_tool_servers(request, body)
             await self._upload_inputs(sandbox, body.sandbox_uploads)
             response = await self.responses(request, body.responses_create_params)
             run_result = self._sandbox_id_to_run_result.get(session_key, {}).copy()
@@ -2463,13 +2427,15 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         finally:
             del request.state._ng_observation_invocation_id
             del request.state._ng_opencode_mcp
-            # A server cancels its handler when the caller disconnects, and OpenCode keeps running
-            # in its pod regardless: only stopping the sandbox ends it. AsyncSandbox.stop is shielded
-            # from that cancellation and bounded in time, so the pod does not generate until its TTL.
             try:
-                await sandbox.stop()
+                with anyio.CancelScope(shield=True):
+                    try:
+                        if body.ng_sandbox_access is None:
+                            await self._close_seed_session(cookies)
+                    finally:
+                        await sandbox.disconnect()
             except Exception:
-                print("Failed to stop sandbox", format_exc(), file=sys.stderr)
+                LOGGER.exception("Failed to disconnect OpenCode from its workspace")
             finally:
                 self._sandbox_id_to_sandbox.pop(session_key, None)
                 self._sandbox_id_to_run_result.pop(session_key, None)

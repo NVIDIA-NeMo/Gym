@@ -12,11 +12,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from PIL import Image
 
+from environment_servers.vision2code.app import Vision2CodeConfig, Vision2CodeWorkspaces
+from environment_servers.vision2code.render import render
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from resources_servers.vision2code.app import Vision2CodeConfig, Vision2CodeServer, Vision2CodeVerifyRequest
 from resources_servers.vision2code.generic_rubric import GENERIC_RUBRIC
-from resources_servers.vision2code.render import render
+from resources_servers.vision2code.models import Vision2CodeVerifyRequest
 
 
 IMAGE = os.environ.get("VISION2CODE_TEST_SQSH")
@@ -90,7 +91,7 @@ async def test_real_execution(tmp_path, code, status):
 async def test_real_program_outcomes_are_not_masked(tmp_path: Path, monkeypatch, code: str, status: str) -> None:
     reference = tmp_path / "reference.png"
     Image.new("RGB", (80, 60), "white").save(reference)
-    server = Vision2CodeServer(
+    server = Vision2CodeWorkspaces(
         config=Vision2CodeConfig(
             name="vision2code",
             host="127.0.0.1",
@@ -137,7 +138,7 @@ async def test_real_program_outcomes_are_not_masked(tmp_path: Path, monkeypatch,
         {"category_scores": {category["id"]: 4 for category in GENERIC_RUBRIC["categories"]}, "rationales": {}}
     )
     judge = AsyncMock(return_value=judgment)
-    monkeypatch.setattr("resources_servers.vision2code.app.request_judgment", judge)
+    monkeypatch.setattr("environment_servers.vision2code.app.request_judgment", judge)
     result = await server.verify(body)
     assert not result.mask_sample
     if status != "ok":

@@ -30,12 +30,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 from pytest import fixture
 
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     TavilySearchRequest,
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
 
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))

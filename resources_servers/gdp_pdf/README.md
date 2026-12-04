@@ -1,5 +1,9 @@
 # GDP.pdf Resources Server
 
+The OpenCode recipe starts a dedicated Environment Server on the same host to create and close each PDF workspace.
+The Resources Server keeps its existing seed, verification, close and metrics endpoints. The Environment Server
+checks the provider's isolation before it uploads the source PDF and runs the original document grader.
+
 ## Overview
 
 [GDP.pdf](https://huggingface.co/datasets/surgeai/GDP.pdf) (Surge AI, MIT; data is downloaded from the

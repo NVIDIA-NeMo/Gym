@@ -25,8 +25,8 @@ async def main(examples: list) -> None:
     tasks = []
     for example in examples:
         task = server_client.post(
-            server_name="terminal_bench_2_1_resources_server",
-            url_path="/verify",
+            server_name="terminal_bench_2_1_reference_environment",
+            url_path="/reverify",
             json=example,
         )
         tasks.append(task)

@@ -15,9 +15,6 @@ kilocode_agent:
       num_workers: 1
       concurrency: 8
       kilo_version: 7.4.15
-      # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
-      sandbox_provider: null
-      sandbox_config: {}
       setup_timeout: 900
       # Per-episode budget in seconds; also Kilo's model-stream watchdog. Raise it for
       # long-horizon benchmarks (the SWE-bench Pro run used 21600).

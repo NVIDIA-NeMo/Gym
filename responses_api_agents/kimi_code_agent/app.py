@@ -12,7 +12,6 @@ import tempfile
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
-from shlex import quote
 from time import time
 from typing import Any, ClassVar
 from urllib.parse import urlsplit
@@ -37,7 +36,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -47,14 +45,11 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, BorrowedSandbox
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.kimi_code_agent.conversion import (
@@ -117,17 +112,13 @@ class KimiCodeAgentConfig(BaseResponsesAPIAgentConfig):
     timeout: float = Field(default=7200, gt=0, allow_inf_nan=False)
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
-    # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
+    # The config compiler places the sandbox profile on the bound Environment Server.
     sandbox_provider: str | None = None
     sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
-        default="inherit",
-        description=(
-            "Egress of a sandbox Kimi Code creates: `model_only` allows only the model servers' host. Kimi Code uses no "
-            "tool grants, so `model_and_tools` is rejected. A borrowed task sandbox keeps its owner's network, so a "
-            "session that borrows one rejects any other value than `inherit`."
-        ),
+        default="inherit", description="Workspace egress placed on the Environment Server during configuration."
     )
+    require_same_subagent_host: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="after")
     def require_subagent_server(self) -> "KimiCodeAgentConfig":
@@ -150,7 +141,7 @@ def _text(content: Any) -> str:
 
 
 class KimiCodeAgent(SimpleResponsesAPIAgent):
-    """Run one Kimi Code print-mode session per agent session, inside the borrowed (or agent-owned) task sandbox."""
+    """Run one Kimi Code print-mode session per agent session, inside the environment-owned task sandbox."""
 
     config: KimiCodeAgentConfig
     calls_model_from_sandbox: ClassVar[bool] = True
@@ -168,7 +159,7 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
         return state.session if isinstance(state, KimiSession) else None
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> KimiSession:
-        """Connect to (or start) the task sandbox and install Kimi Code before the activation."""
+        """Connect to the task sandbox and install Kimi Code before the activation."""
         if any(access.required for access in self.effective_tool_accesses(body)):
             raise AgentSeedRejectedError(
                 "Kimi Code sessions use Kimi's own tools; required tool grants are unsupported"
@@ -178,25 +169,24 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
         if self.config.subagent_model_server and self._token_id_capture_enabled():
             raise AgentSeedRejectedError("Kimi Code token capture would record subagent_model_server calls as policy")
         access = body.sandbox_access
-        owns_sandbox = access is None
-        if self.config.network_access == "model_and_tools":
-            raise AgentSeedRejectedError("Kimi Code uses no tool grants; set network_access to model_only or inherit")
-        if not owns_sandbox and self.config.network_access != "inherit":
-            raise AgentSeedRejectedError(
-                "Kimi Code network_access applies only to a sandbox it creates, not a borrowed one"
-            )
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError("Kimi Code requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Kimi Code requires direct SandboxAccess")
-            if access.user is not None:
-                raise AgentSeedRejectedError("Kimi Code does not support a SandboxAccess user override")
-            provider_ref = access.connection.provider_config_ref
-            workdir = access.workdir
+        if access is None:
+            raise AgentSeedRejectedError("Kimi Code requires sandbox_access from the Environment Server")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Kimi Code requires direct SandboxAccess")
+        if access.user is not None:
+            raise AgentSeedRejectedError("Kimi Code does not support a SandboxAccess user override")
+        subagent = self.config.subagent_model_server
+        if self.config.require_same_subagent_host and subagent:
+            primary_url = self.resolve_model_base_url(self.config.model_server.name, trace_context=False)
+            secondary_url = self.resolve_model_base_url(subagent.name, trace_context=False)
+            if urlsplit(primary_url).hostname != urlsplit(secondary_url).hostname:
+                raise AgentSeedRejectedError(
+                    "network_access allows one model host; subagent_model_server is on another"
+                )
+        provider_ref = access.connection.provider_config_ref
+        workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
         if (
             path is None
@@ -211,45 +201,13 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
 
         global_config = get_global_config_dict()
         provider = create_provider(resolve_provider_config(provider_ref, global_config))
-        if owns_sandbox:
-            settings = dict(self.config.sandbox_config)
-            metadata = settings.pop("metadata", None) or {}
-            settings["metadata"] = {
-                **resolve_provider_metadata(provider_ref, global_config),
-                **metadata,
-                "agent_session_id": body.agent_session_id[:63],
-            }
-            settings["workdir"] = str(path)
-            settings.setdefault("ttl_s", int(self.config.sandbox_install_timeout_seconds + self.config.timeout + 600))
-            try:
-                model_url = self.resolve_model_base_url(self.config.model_server.name, trace_context=False)
-                subagent = self.config.subagent_model_server
-                # The policy allows one model host, so a subagent server elsewhere would fail only mid-run.
-                if (
-                    self.config.network_access != "inherit"
-                    and subagent
-                    and urlsplit(self.resolve_model_base_url(subagent.name, trace_context=False)).hostname
-                    != urlsplit(model_url).hostname
-                ):
-                    raise AgentSeedRejectedError(
-                        "network_access allows one model host; subagent_model_server is on another"
-                    )
-                spec = restrict_sandbox_network(
-                    SandboxSpec(**settings),
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=model_url,
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await BorrowedSandbox.connect(
+                access.connection.descriptor, provider=provider, owns_provider=True
+            )
+        except BaseException:
+            await provider.aclose()
+            raise
         state = KimiSession(
             request=body,
             provider_name=provider.name,
@@ -259,17 +217,11 @@ class KimiCodeAgent(SimpleResponsesAPIAgent):
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
                 workdir=str(path),
                 harness="Kimi Code",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
             ),
         )
         try:
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                if owns_sandbox:
-                    await sandbox.start(spec)
-                    state.sandbox_id = sandbox.sandbox_id
-                    made = await sandbox.exec(f"mkdir -p -- {quote(str(path))}", cwd="/", timeout_s=30)
-                    if made.return_code != 0 or made.error_type:
-                        raise RuntimeError(f"Cannot create the Kimi Code task workdir {path}")
                 await state.install(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:

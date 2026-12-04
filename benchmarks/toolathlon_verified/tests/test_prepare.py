@@ -9,8 +9,8 @@ from pydantic import ValidationError
 
 from benchmarks.toolathlon_verified import prepare as prepare_module
 from benchmarks.toolathlon_verified.prepare import AGENT_WORKSPACE, PINNED_COMMIT, account_lock, prepare
-from resources_servers.toolathlon_verified.app import ToolathlonSeedRequest, ToolathlonVerifyRequest
 from resources_servers.toolathlon_verified.checkout import head_commit
+from resources_servers.toolathlon_verified.models import ToolathlonSeedRequest, ToolathlonVerifyRequest
 from resources_servers.toolathlon_verified.sandbox import AGENT_WORKSPACE as SERVER_AGENT_WORKSPACE
 from resources_servers.toolathlon_verified.task_data import TaskData
 

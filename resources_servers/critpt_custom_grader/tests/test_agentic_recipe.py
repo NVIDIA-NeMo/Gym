@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
+from environment_servers.critpt_custom_grader import app as adapter
 from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServerConfig
 from nemo_gym.config import BenchmarkDatasetConfig, GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.data import TrainDataProcessor, apply_prompt_to_row, load_prompt_config, normalize_task_fields
 from nemo_gym.environment import BenchmarkConfig
-from resources_servers.critpt_custom_grader import app as adapter
 from resources_servers.critpt_custom_grader.task_data import TaskData
 
 
@@ -48,20 +48,21 @@ def resolved_recipe(monkeypatch, *, with_model_settings=True):
 
 def test_agentic_recipe_routes_remote_tools_and_stateless_verification(monkeypatch):
     resolved = resolved_recipe(monkeypatch)
-    block = OmegaConf.to_container(
-        resolved["critpt_custom_grader"]["resources_servers"]["critpt_custom_grader"], resolve=True
-    )
-    config = adapter.CritPtCustomGraderConfig.model_validate({**block, "name": "critpt_custom_grader"})
+    published = resolved["critpt_custom_grader"]["resources_servers"]["critpt_custom_grader"]
+    owner = published.workspace_environment.name
+    block = OmegaConf.to_container(resolved[owner]["environment_servers"]["critpt_custom_grader"], resolve=True)
+    config = adapter.CritPtCustomGraderConfig.model_validate({**block, "name": owner})
     assert config.answer_source == "finish_tool"
     assert config.REVERIFY_MODE.value == "stateless"
     assert config.agentic_execution.command_timeout_s == 300
     agent = resolved[AGENT]["responses_api_agents"]["stirrup_agent"]
+    assert "sandbox_provider" not in agent and "sandbox_config" not in agent
     assert agent["code_exec"] is False
     assert agent["finish_tool_names"] == ["finish"]
     assert agent["context_overflow_recovery"] is True
     assert agent["agent_max_turns"] == 50
     assert agent["concurrency"] <= config.agentic_execution.max_sessions
-    dataset = BenchmarkDatasetConfig.model_validate(block["datasets"][0])
+    dataset = BenchmarkDatasetConfig.model_validate(published["datasets"][0])
     assert dataset.num_repeats == 5
     assert dataset.prompt_config is not None
     assert (ROOT.parents[1] / dataset.prompt_config).resolve() == ROOT / "prompts" / "agentic.yaml"
@@ -69,13 +70,17 @@ def test_agentic_recipe_routes_remote_tools_and_stateless_verification(monkeypat
     environment = resolved["critpt_custom_grader_agentic_environment"]["environment_servers"][
         "single_agent_turn_legacy"
     ]
+    assert environment["sandbox_provider"] == "orchestration_sandbox"
+    assert environment["sandbox_config"]["workdir"] == "/sandbox"
+    assert environment["sandbox_config"]["image"] == "example/orchestration@sha256:" + "3" * 64
     assert environment["agent_server"]["name"] == AGENT
     assert environment["resources_server"]["name"] == "critpt_custom_grader"
     assert environment["resources_tool_transports"] == ["direct_http"]
     deny = {"defaultAction": "deny", "egress": []}
     assert config.agentic_execution.sandbox_spec.provider_options["network_policy"] == deny
     assert config.sandbox_spec.provider_options["network_policy"] == deny
-    assert "network_policy" not in agent["sandbox_config"].get("provider_options", {})
+    assert environment["sandbox_config"]["network"] == "inherit"
+    assert "network_policy" not in environment["sandbox_config"].get("provider_options", {})
 
 
 def test_agentic_dataset_uses_resources_schema_and_environment_route(monkeypatch, tmp_path):

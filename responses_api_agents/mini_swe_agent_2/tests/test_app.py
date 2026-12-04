@@ -45,14 +45,14 @@ except ModuleNotFoundError as exc:
     sys.modules["minisweagent"] = minisweagent_module
     sys.modules["minisweagent.config"] = minisweagent_config_module
 
-from responses_api_agents.mini_swe_agent_2 import app as mini_swe_app_module
-from responses_api_agents.mini_swe_agent_2.app import (
+from environment_servers.mini_swe_2 import app as mini_swe_app_module
+from environment_servers.mini_swe_2.app import (
     E2B_API_KEY_ENV,
     OPENSANDBOX_API_KEY_ENV,
-    MiniSWEAgent,
-    MiniSWEAgentConfig,
     MiniSWEAgentRunRequest,
     MiniSWEAgentVerifyResponse,
+    MiniSWETrialConfig,
+    MiniSWEWorkspaces,
     _is_resolved,
     _json_dict_from_metadata,
     _message_content_to_text,
@@ -67,6 +67,9 @@ from responses_api_agents.mini_swe_agent_2.app import (
     _swebench_image_name,
     run_mini_swe_with_sandbox,
 )
+from nemo_gym.agents.workspace_trial import WorkspaceTrialAgentConfig
+from nemo_gym.core import rollout_context
+from responses_api_agents.mini_swe_agent_2.app import MiniSWEAgent
 
 
 DEFAULT_RUN_MINI_SWE_RESULT = {
@@ -135,8 +138,9 @@ def create_test_config(
     host: str = "0.0.0.0",
     port: int = 8080,
     model_name: str = "test_model",
-) -> MiniSWEAgentConfig:
-    return MiniSWEAgentConfig(
+) -> MiniSWETrialConfig:
+    return MiniSWETrialConfig(
+        results_dir=Path.cwd() / "results",
         name="mini_swe_agent_2",
         host=host,
         port=port,
@@ -274,7 +278,7 @@ def assert_run_mini_swe_called(
 class TestApp:
     def test_sanity(self) -> None:
         config = create_test_config(model_name="")
-        MiniSWEAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        MiniSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
     def test_committed_smoke_data_has_valid_rows(self) -> None:
         data_path = Path(__file__).resolve().parents[1] / "data" / "example.jsonl"
@@ -790,9 +794,9 @@ class TestApp:
             if path.is_file():
                 assert policy_api_key not in path.read_text(), path
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_run_successful_execution(
         self,
         mock_runner_ray_remote,
@@ -803,7 +807,7 @@ class TestApp:
 
         config = create_test_config()
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         # The rollout prefix is only applied when model-call capture is enabled.
@@ -815,16 +819,17 @@ class TestApp:
             create_run_request().model_dump() | {TASK_INDEX_KEY_NAME: 2, ROLLOUT_INDEX_KEY_NAME: 1}
         )
 
-        response = await server.run(run_request)
+        with rollout_context("2-1"):
+            response = await server.run(run_request)
 
         assert_run_response(response)
 
         assert_run_mini_swe_called(mock_runner_ray_remote)
         assert mock_runner_ray_remote.remote.call_args.args[1]["base_url"] == ("http://0.0.0.0:8080/ng-rollout/2-1/v1")
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_run_writes_generation_params_to_config(
         self,
         mock_runner_ray_remote,
@@ -845,7 +850,7 @@ class TestApp:
             }
         }
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -883,9 +888,9 @@ class TestApp:
             "chat_template_kwargs": {"enable_thinking": True},
         }
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_run_keeps_e2b_api_key_out_of_worker_config(
         self,
         mock_runner_ray_remote,
@@ -906,7 +911,7 @@ class TestApp:
             }
         }
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -921,9 +926,9 @@ class TestApp:
         assert generated_provider["e2b"]["connection"] == {"api_url": "https://gateway.example"}
         assert generated_provider["e2b"]["create"] == {"template": "base"}
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_run_resolves_named_sandbox_provider_reference(
         self,
         mock_runner_ray_remote,
@@ -936,7 +941,7 @@ class TestApp:
         config = create_test_config()
         config.sandbox_provider = "sandbox"
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         mock_server_client.global_config_dict = {
             "policy_model_name": "test_model",
@@ -967,9 +972,9 @@ class TestApp:
         # Provider default_metadata flows into the sandbox spec metadata.
         assert generated_config["environment"]["spec"]["metadata"]["sandbox-api"] == "opensandbox-sdk"
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_run_failed_execution(
         self,
         mock_runner_ray_remote,
@@ -980,7 +985,7 @@ class TestApp:
 
         config = create_test_config()
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -1012,9 +1017,9 @@ class TestApp:
 
         assert_run_mini_swe_called(mock_runner_ray_remote, instance_id="test_instance_456")
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_a_cached_crash_is_recorded_again(
         self,
         mock_runner_ray_remote,
@@ -1026,7 +1031,7 @@ class TestApp:
         monkeypatch.chdir(tmp_path)
         config = create_test_config().model_copy(update={"skip_if_exists": True})
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
         mock_runner_ray_remote.remote.return_value = FakeObjectRef(error=Exception("run_mini_swe failed"))
@@ -1047,9 +1052,9 @@ class TestApp:
         assert len(cached) == 1 and cached == original
         assert replay.report.failure_id is None
 
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_first_server_config_dict")
-    @patch("responses_api_agents.mini_swe_agent_2.app.get_config_path")
-    @patch("responses_api_agents.mini_swe_agent_2.app.runner_ray_remote")
+    @patch("environment_servers.mini_swe_2.app.get_first_server_config_dict")
+    @patch("environment_servers.mini_swe_2.app.get_config_path")
+    @patch("environment_servers.mini_swe_2.app.runner_ray_remote")
     async def test_run_mini_swe_not_found(
         self,
         mock_runner_ray_remote,
@@ -1058,7 +1063,7 @@ class TestApp:
     ) -> None:
         config = create_test_config()
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         setup_server_client_mocks(mock_server_client, mock_get_first_server_config_dict)
         setup_config_path_mock(mock_get_config_path)
@@ -1082,7 +1087,7 @@ class TestApp:
     async def test_responses_not_implemented(self) -> None:
         config = create_test_config()
         mock_server_client = MagicMock(spec=ServerClient)
-        server = MiniSWEAgent(config=config, server_client=mock_server_client)
+        server = MiniSWEWorkspaces(config=config, server_client=mock_server_client)
 
         request_body = NeMoGymResponseCreateParamsNonStreaming(temperature=0.7, top_p=0.9, input=[])
 
@@ -1090,7 +1095,13 @@ class TestApp:
             await server.responses(request_body)
 
     async def test_aggregate_metrics_includes_eval_results(self) -> None:
-        config = create_test_config()
+        config = WorkspaceTrialAgentConfig(
+            name="agent",
+            host="localhost",
+            port=1,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        )
         mock_server_client = MagicMock(spec=ServerClient)
         server = MiniSWEAgent(config=config, server_client=mock_server_client)
 
@@ -1165,7 +1176,13 @@ class TestApp:
         assert groups[1]["eval_error_rollout_count"] == 2
 
     def test_endpoints_registration(self) -> None:
-        config = create_test_config()
+        config = WorkspaceTrialAgentConfig(
+            name="agent",
+            host="localhost",
+            port=1,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        )
         mock_server_client = MagicMock(spec=ServerClient)
         server = MiniSWEAgent(config=config, server_client=mock_server_client)
 

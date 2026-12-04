@@ -1069,12 +1069,12 @@ class TestAbortedAttemptIsMasked:
             uncommit_worktree=False,
             offline=False,
         )
-        sandbox = SimpleNamespace(stop=None, commands=[])
+        sandbox = SimpleNamespace(commands=[])
 
-        async def stop():
-            sandbox.commands.append("stop")
+        async def disconnect():
+            sandbox.commands.append("disconnect")
 
-        sandbox.stop = stop
+        sandbox.disconnect = disconnect
 
         async def connect(seed):
             return sandbox
@@ -1135,7 +1135,7 @@ class TestAbortedAttemptIsMasked:
         result, sandbox = self._run(monkeypatch, lambda req: req | {"reward": 0.0})
         assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, "transport_peer_drop")
         assert result.exec_errors == 1
-        assert sandbox.commands == ["stop"]
+        assert sandbox.commands == ["disconnect"]
 
     def test_a_lucky_pass_is_masked_too(self, monkeypatch):
         result, _ = self._run(monkeypatch, lambda req: req | {"reward": 1.0})
@@ -1151,7 +1151,7 @@ class TestAbortedAttemptIsMasked:
         assert (result.exec_errors, result.forwards, result.reward, result.mask_sample) == (1, 0, 0.0, True)
         assert result.failure_kind == "agent_run_error"
         assert "execd failed to launch" in result.failure_reason
-        assert sandbox.commands == ["stop"]
+        assert sandbox.commands == ["disconnect"]
 
     def test_a_verifier_that_fails_on_the_broken_sandbox_still_yields_a_masked_sample(self, monkeypatch):
         def fails(req):
@@ -1159,11 +1159,11 @@ class TestAbortedAttemptIsMasked:
 
         result, sandbox = self._run(monkeypatch, fails)
         assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, "transport_peer_drop")
-        assert sandbox.commands == ["stop"]
+        assert sandbox.commands == ["disconnect"]
 
 
 class TestSandboxIsReleasedOnEveryExit:
-    """Fault injection: whatever ends an attempt, its sandbox is stopped and the session forgotten."""
+    """Fault injection: the client disconnects and the owner closes the seeded session on every exit."""
 
     def _agent(self, monkeypatch, responses, verify):
         agent = _bare_agent(
@@ -1176,8 +1176,8 @@ class TestSandboxIsReleasedOnEveryExit:
         stops = []
 
         class Sandbox:
-            async def stop(self):
-                stops.append("stop")
+            async def disconnect(self):
+                stops.append("disconnect")
 
         sandbox = Sandbox()
 
@@ -1197,6 +1197,9 @@ class TestSandboxIsReleasedOnEveryExit:
                 return {"sandbox_handle": "sb"}
 
         async def post(server_name, url_path, json, cookies):
+            if url_path == "/close_session":
+                assert json == {}
+                stops.append("owner close")
             return verify(json) if url_path == "/verify" else Reply()
 
         async def ok(response):
@@ -1232,8 +1235,59 @@ class TestSandboxIsReleasedOnEveryExit:
         )
 
     def _assert_released(self, agent, stops):
-        assert stops == ["stop"]
+        assert stops == ["disconnect", "owner close"]
         assert agent._session_id_to_sandbox == {} and agent._session_id_to_stats == {}
+
+    def test_an_environment_workspace_is_reused_and_excluded_from_the_grade(self, monkeypatch):
+        calls = []
+
+        async def responses(request, params):
+            return self._response()
+
+        def verify(row):
+            assert "ng_sandbox_access" not in row
+            return row | {"reward": 1.0}
+
+        agent, stops, request, body = self._agent(monkeypatch, responses, verify)
+        grant = AGENT.SandboxAccess.model_validate(
+            {
+                "connection": {"provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "lent"}},
+                "workdir": "/testbed",
+            }
+        )
+
+        async def disconnect():
+            calls.append("disconnect")
+
+        async def borrow(access):
+            assert access == grant
+            calls.append("borrow")
+            return SimpleNamespace(disconnect=disconnect)
+
+        post = agent.server_client.post
+
+        async def grade_only(server_name, url_path, **kwargs):
+            assert url_path == "/verify"
+            assert kwargs["cookies"] == {"session": "prepared"}
+            return await post(server_name, url_path, **kwargs)
+
+        request.cookies = {"session": "prepared"}
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=grade_only))
+        monkeypatch.setattr(AGENT, "borrow", borrow)
+        result = asyncio.run(agent.run(request, body.model_copy(update={"ng_sandbox_access": grant})))
+        assert result.reward == 1.0 and "ng_sandbox_access" not in result.model_dump()
+        assert calls == ["borrow", "disconnect"] and not stops
+
+    def test_failed_connect_still_closes_the_seeded_session(self, monkeypatch):
+        agent, events, request, body = self._agent(monkeypatch, None, None)
+
+        async def failed_connect(seed):
+            raise ConnectionError("could not attach")
+
+        object.__setattr__(agent, "_connect_sandbox", failed_connect)
+        with pytest.raises(ConnectionError, match="could not attach"):
+            asyncio.run(agent.run(request, body))
+        assert events == ["owner close"]
 
     def test_a_model_error(self, monkeypatch):
         async def responses(request, params):

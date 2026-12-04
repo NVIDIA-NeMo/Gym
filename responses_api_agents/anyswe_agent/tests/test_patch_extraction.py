@@ -9,8 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from environment_servers.anyswe.app import AnySweInstanceConfig, AnySweWorkspaces
 from responses_api_agents.anyswe_agent.agent_runner import _extract_patch, _snapshot_repo
-from responses_api_agents.anyswe_agent.app import AnySweAgent, AnySweInstanceConfig
 from responses_api_agents.anyswe_agent.tests.test_app import _config
 
 
@@ -95,8 +95,8 @@ class TestPatchExtraction:
         )
         diff = b"--- a/crlf.py\n+++ b/crlf.py\n@@ -1 +1 @@\n-y = 2\r\n+y = 3 # caf\xe9\r\n"
 
-        with patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox):
-            resolved = asyncio.run(AnySweAgent.__new__(AnySweAgent)._grade_r2e_patch(params, diff))
+        with patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox):
+            resolved = asyncio.run(AnySweWorkspaces.__new__(AnySweWorkspaces)._grade_r2e_patch(params, diff))
 
         assert resolved == (True, None)
         assert uploads == {"/root/patch.diff": diff}

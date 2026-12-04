@@ -38,6 +38,7 @@ RELAY = "benchmarks/browsecomp/configs/browsecomp_opencode_legacy_agent.yaml"
 AGENT = "browsecomp_opencode_agent"
 ENVIRONMENT = "browsecomp_opencode_environment_server"
 RESOURCES = "search_browsecomp_resources_server"
+OWNER = f"{RESOURCES}_workspace_environment"
 JUDGE = "search_judge_model"
 RELAY_AGENT = "opencode_sandboxed_search_agent"
 RELAY_ENVIRONMENT = "opencode_sandboxed_search_environment_server"
@@ -134,10 +135,10 @@ def test_each_episode_runs_opencode_agent_in_the_sandbox_the_resources_server_le
     parser, config = sessions()
 
     started = {instance.name for instance in parser.filter_for_server_instance_configs(config)}
-    assert started == {"policy_model", JUDGE, RESOURCES, AGENT, ENVIRONMENT}
+    assert started == {"policy_model", JUDGE, RESOURCES, OWNER, AGENT, ENVIRONMENT}
     assert OmegaConf.missing_keys(config) == set()
-    # One Environment Server, and no relay generated for any agent.
-    assert environment_servers(config) == {ENVIRONMENT: ["single_agent_turn_legacy"]}
+    # The rollout environment and the workspace Environment Server serve distinct routes.
+    assert environment_servers(config) == {ENVIRONMENT: ["single_agent_turn_legacy"], OWNER: ["opencode_search"]}
     pairing = settings(config, ENVIRONMENT)
     SingleAgentTurnLegacyEnvironmentServerConfig.model_validate(pairing | {"name": ENVIRONMENT})
     assert (pairing["resources_server"]["name"], pairing["agent_server"]["name"]) == (RESOURCES, AGENT)
@@ -171,6 +172,7 @@ def test_only_the_agent_environment_server_and_judge_are_pinned_to_loopback() ->
     assert hosts == {
         "policy_model": "192.0.2.20",
         RESOURCES: "192.0.2.20",
+        OWNER: LOOPBACK,
         AGENT: LOOPBACK,
         ENVIRONMENT: LOOPBACK,
         JUDGE: LOOPBACK,
@@ -194,7 +196,7 @@ def test_the_lent_sandbox_gets_the_relay_agents_opencode_env(
         monkeypatch.setenv(name, value)
     _, config = sessions()
     _, relay = resolve(RELAY)
-    resources = settings(config, RESOURCES)
+    resources = settings(config, OWNER)
 
     env = resources["episode_sandbox_env"]
     # The receipts plugin writes the log that verify reads.
@@ -246,7 +248,7 @@ def test_a_run_that_leaves_a_pin_or_the_judge_unset_does_not_compose(
 def test_the_agent_loads_the_staged_plugins_receipts_first_then_the_relay_agents_in_its_order() -> None:
     _, config = sessions()
     _, relay = resolve(RELAY)
-    files = settings(config, RESOURCES)["episode_sandbox_files"]
+    files = settings(config, OWNER)["episode_sandbox_files"]
     plugins = settings(config, AGENT)["plugins"]
     relay_plugins = settings(relay, RELAY_AGENT)["opencode_plugins"]
 
@@ -306,7 +308,7 @@ def test_the_staged_plugins_print_every_line_verify_requires(
     for name, value in arm.items():
         monkeypatch.setenv(name, value)
     _, config = sessions()
-    resources = settings(config, RESOURCES)
+    resources = settings(config, OWNER)
     log = tmp_path / "plugins.log"
     # The lent sandbox's environment, with the log moved off this host's /tmp.
     env = {name: value for name, value in resources["episode_sandbox_env"].items() if value}
@@ -339,7 +341,7 @@ def test_verify_requires_a_line_from_the_search_guard_and_from_the_turn_budget()
     them, verify would not check that the search guard and the turn budget loaded."""
     _, config = sessions()
 
-    assert settings(config, RESOURCES)["required_plugin_markers"] == [
+    assert settings(config, OWNER)["required_plugin_markers"] == [
         "[nemo-gym-plugin] web_guard version=2 contamination=on",
         "[nemo-gym-plugin] tool_surface task=off",
     ]
@@ -358,7 +360,7 @@ def test_an_episode_ends_before_its_lent_sandbox_expires() -> None:
     _, config = sessions()
     pairing = settings(config, ENVIRONMENT)
     agent = settings(config, AGENT)
-    sandbox = settings(config, RESOURCES)["sandbox_config"]
+    sandbox = settings(config, OWNER)["sandbox_config"]
     deadline = pairing["default_episode_timeout_seconds"]
 
     # Each admitted episode holds a sandbox; any one worker can run every admitted episode, so none waits for OpenCode.
@@ -395,7 +397,7 @@ def test_the_readme_gives_each_time_limit_the_presets_value() -> None:
     them."""
     _, config = sessions()
     _, relay = resolve(RELAY)
-    pairing, agent, resources = settings(config, ENVIRONMENT), settings(config, AGENT), settings(config, RESOURCES)
+    pairing, agent, resources = settings(config, ENVIRONMENT), settings(config, AGENT), settings(config, OWNER)
     section = README.read_text().split("\n### Time limits\n", 1)[1].split("\n### ", 1)[0]
     documented = {name: float(value) for name, value in re.findall(r"`([\w.]+): (\d+)`", section)}
 
@@ -430,7 +432,7 @@ def test_the_readme_gives_the_judge_the_time_the_deadline_leaves() -> None:
     _, config = sessions()
     pairing, agent = settings(config, ENVIRONMENT), settings(config, AGENT)
     nominal = pairing["default_episode_timeout_seconds"] - (
-        settings(config, RESOURCES)["sandbox_config"]["ready_timeout_s"]
+        settings(config, OWNER)["sandbox_config"]["ready_timeout_s"]
         + WORKDIR_CREATE_S
         + agent["sandbox_install_timeout_seconds"]
         + agent["timeout"]
@@ -451,11 +453,11 @@ def test_the_readme_gives_the_judge_the_time_the_deadline_leaves() -> None:
 def test_the_resources_server_is_the_relay_presets_but_for_its_episode_settings() -> None:
     _, config = sessions()
     _, relay = resolve(RELAY)
-    ours, theirs = settings(config, RESOURCES), settings(relay, RESOURCES)
+    ours, theirs = settings(config, OWNER), settings(relay, OWNER)
 
     differing = {key for key in (ours.keys() | theirs.keys()) - {"host", "port"} if ours.get(key) != theirs.get(key)}
+    assert settings(config, RESOURCES)["allowed_agents"] != settings(relay, RESOURCES)["allowed_agents"]
     assert differing == {
-        "allowed_agents",
         "sandbox_workdir",
         "sandbox_config",
         "episode_sandbox_files",
@@ -503,7 +505,7 @@ def test_the_relay_preset_keeps_its_explicit_legacy_agent_relay() -> None:
     _, relay = resolve(RELAY)
 
     assert OmegaConf.missing_keys(relay) == set()
-    assert environment_servers(relay) == {RELAY_ENVIRONMENT: ["legacy_agent"]}
+    assert environment_servers(relay) == {RELAY_ENVIRONMENT: ["legacy_agent"], OWNER: ["opencode_search"]}
     assert settings(relay, RELAY_ENVIRONMENT)["agent_server"]["name"] == RELAY_AGENT
     assert list(relay[RELAY_AGENT].responses_api_agents) == ["opencode_sandboxed_agent"]
     assert settings(relay, RELAY_AGENT)["resources_server"]["name"] == RESOURCES
@@ -526,4 +528,4 @@ def test_the_relay_preset_resolves_no_episode_setting() -> None:
         "episode_export_dir",
         "episode_export_copy_dir",
         "episode_export_max_bytes",
-    }.isdisjoint(settings(relay, RESOURCES))
+    }.isdisjoint(settings(relay, OWNER))

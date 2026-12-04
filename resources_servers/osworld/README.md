@@ -1,5 +1,7 @@
 # OSWorld Resources Server
 
+The Resources Server forwards authenticated desktop sessions to its Environment Server. The Environment Server starts the remote workers, retains the original session cookies, and closes each desktop after verification.
+
 This Gym resources server owns stateful OSWorld `DesktopEnv` sessions and
 places them on a pool of remote Docker/QEMU workers. The agent and resources
 server may run in one deployment today, but their process and HTTP contracts

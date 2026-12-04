@@ -50,11 +50,7 @@ class HarnessDefinition:
                 "requires_tmux": False,
                 "session": {
                     # Replace provider settings inherited from adapter YAML.
-                    "pop_fields": ["resources_server", "sandbox_config"],
-                    "harness_overrides": {
-                        "sandbox_provider": "probe_sandbox",
-                        "sandbox_config": {"workdir": str(directory / "workspace")},
-                    },
+                    "pop_fields": ["resources_server", "sandbox_provider", "sandbox_config"],
                     "tool_transports": [],
                     "sandbox_backend": "local",
                 },

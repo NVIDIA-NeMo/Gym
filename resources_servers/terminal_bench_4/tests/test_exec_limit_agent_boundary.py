@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import Request
 
+from environment_servers.terminal_bench_4 import lifecycle
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.rollouts import NG_TERMINAL_KEY, is_terminal_failure
-from resources_servers.terminal_bench_4 import lifecycle
 from resources_servers.terminal_bench_4.models import SandboxedVerifyRequest, TerminalBench4RunRequest
 from resources_servers.terminal_bench_4.task import TaskSettings
 from resources_servers.terminal_bench_4.tests.test_terminal_bench_science import (

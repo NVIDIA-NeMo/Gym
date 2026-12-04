@@ -9,27 +9,26 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from environment_servers.aa_briefcase_lite.app import (
+    AABriefcaseLiteResourcesServerConfig,
+    AABriefcaseLiteWorkspaces,
+)
+from environment_servers.gdpval import task_sandbox
+from environment_servers.gdpval.app import FinishRequest
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, TaskId
-from nemo_gym.sandbox import AsyncSandbox
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest
 from nemo_gym.verification import JudgeError, judge_failsafe
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
-    AABriefcaseLiteResourcesServerConfig,
-)
 from resources_servers.aa_briefcase_lite.tests.conftest import verify_body
-from resources_servers.gdpval import persisted_layout, task_sandbox
-from resources_servers.gdpval.app import FinishRequest
+from resources_servers.gdpval import persisted_layout
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch) -> Path:
     """The sandbox working directory on the host; the local provider runs commands there."""
     home = tmp_path / "home" / "user"
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "_sandbox_workdir", str(home))
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "_sandbox_workdir", str(home))
     monkeypatch.setattr(task_sandbox, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
-    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
     return home
 
 
@@ -44,8 +43,8 @@ def dataset(tmp_path) -> Path:
 
 
 @pytest.fixture
-def server(tmp_path, dataset, monkeypatch) -> AABriefcaseLiteResourcesServer:
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
+def server(tmp_path, dataset, monkeypatch) -> AABriefcaseLiteWorkspaces:
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
     config = AABriefcaseLiteResourcesServerConfig(
         host="0.0.0.0",
         port=8080,
@@ -57,12 +56,12 @@ def server(tmp_path, dataset, monkeypatch) -> AABriefcaseLiteResourcesServer:
         sandbox_config={"image": "unused-by-the-local-provider"},
         persist_deliverables_dir=str(tmp_path / "persist"),
     )
-    server = AABriefcaseLiteResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = AABriefcaseLiteWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     server._aa_dataset_root = dataset
     # The skipped model_post_init also skips GDPVal's session bookkeeping.
-    from resources_servers.gdpval.app import GDPValResourcesServer
+    from environment_servers.gdpval.app import GDPValWorkspaces
 
-    GDPValResourcesServer.model_post_init(server, None)
+    GDPValWorkspaces.model_post_init(server, None)
     return server
 
 

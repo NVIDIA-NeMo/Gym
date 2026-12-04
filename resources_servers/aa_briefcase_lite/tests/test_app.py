@@ -12,17 +12,17 @@ import httpx
 import pytest
 from openai import APIStatusError, APITimeoutError
 
-from nemo_gym.verification import JudgeError
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
     AABriefcaseLiteVerifyRequest,
+    AABriefcaseLiteWorkspaces,
     _BinaryJudgeHttpClient,
     _pairwise_task_prompt,
     _parse_binary_judgement,
     _requested_filenames,
     _stage_submission,
 )
+from nemo_gym.verification import JudgeError
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 from resources_servers.gdpval.preconvert import find_convertible_files
 
@@ -30,8 +30,8 @@ from resources_servers.gdpval.preconvert import find_convertible_files
 @pytest.mark.parametrize("passed", [True, False])
 @pytest.mark.parametrize("formatting_retry", [False, True])
 async def test_binary_call_requests_json_without_changing_grading_input(monkeypatch, passed, formatting_retry) -> None:
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    server = AABriefcaseLiteResourcesServer.model_construct(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    server = AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(dataset_dir="unused")
     )
     server._aa_binary_system = "Original AA system prompt."
@@ -57,7 +57,7 @@ async def test_binary_call_requests_json_without_changing_grading_input(monkeypa
 
     client = MagicMock()
     client.chat.completions.create = AsyncMock(side_effect=create)
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.AsyncOpenAI", lambda **kwargs: client)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.AsyncOpenAI", lambda **kwargs: client)
     assert await server._binary_call(judge, "Make a report.", check, artifacts) == (verdict, raw)
     instruction = 'Return only one JSON object with boolean key "passed" and string key "reasoning".'
     expected_messages = [
@@ -136,8 +136,8 @@ def test_pairwise_prompt_is_criterion_specific_and_source_blind() -> None:
 @pytest.mark.parametrize("recover", [True, False])
 @pytest.mark.parametrize("transport_timeout", [False, True])
 async def test_binary_transport_timeout_retries_are_bounded(monkeypatch, caplog, recover, transport_timeout):
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    server = AABriefcaseLiteResourcesServer.model_construct(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    server = AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(dataset_dir="unused")
     )
     server._aa_binary_system = "Judge the artifact."
@@ -170,7 +170,7 @@ async def test_binary_transport_timeout_retries_are_bounded(monkeypatch, caplog,
         )
 
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
+        "environment_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
         lambda **kwargs: _BinaryJudgeHttpClient(transport=httpx.MockTransport(respond), **kwargs),
     )
     call = server._binary_call(
@@ -218,8 +218,8 @@ async def test_binary_transport_timeout_retries_are_bounded(monkeypatch, caplog,
 
 @pytest.mark.parametrize("empty_answers", [0, 2, 3])
 async def test_binary_empty_answers_retry_only_the_affected_check(monkeypatch, tmp_path, caplog, empty_answers):
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    server = AABriefcaseLiteResourcesServer.model_construct(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    server = AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(
             dataset_dir=str(tmp_path), preconvert_office_to_pdf=False
         )
@@ -272,7 +272,7 @@ async def test_binary_empty_answers_retry_only_the_affected_check(monkeypatch, t
         )
 
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
+        "environment_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
         lambda **kwargs: _BinaryJudgeHttpClient(transport=httpx.MockTransport(respond), **kwargs),
     )
     verify = server._verify_binary(

@@ -1,5 +1,6 @@
 # Runs commands as host subprocesses. No container and no filesystem boundary. The agent's
 # shell has your full user access, so use a container provider for untrusted tasks.
+# The Environment Server can lend the workspace to another process on the same host and Unix account.
 # Binds the name `sandbox` like every provider config, so switching is a config path swap.
 sandbox:
   default_metadata:

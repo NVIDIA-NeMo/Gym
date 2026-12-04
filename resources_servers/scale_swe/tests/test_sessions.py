@@ -13,11 +13,17 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+import environment_servers.swe_repository.scale_swe as scale_swe_app
 import nemo_gym.client.http_client as http_client
 import nemo_gym.server_runtime.base_resources_server as base_resources_server
-import resources_servers.scale_swe.app as scale_swe_app
 import resources_servers.scale_swe.verification as verification
 import resources_servers.swebench.patch_capture as patch_capture
+from environment_servers.swe_repository.scale_swe import (
+    ScaleSWESeedSessionRequest,
+    ScaleSWEVerifyRequest,
+    ScaleSWEWorkspaceConfig,
+    ScaleSWEWorkspaces,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox.providers.base import SandboxExecResult
@@ -25,12 +31,6 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
-)
-from resources_servers.scale_swe.app import (
-    ScaleSWEResourcesServer,
-    ScaleSWEResourcesServerConfig,
-    ScaleSWESeedSessionRequest,
-    ScaleSWEVerifyRequest,
 )
 from resources_servers.scale_swe.verification import TEST_OUTPUT_BEGIN, VerificationResult
 from resources_servers.swebench.patch_capture import CaptureCommandError, PatchCapture
@@ -77,13 +77,14 @@ class FakeSandbox:
         )
         self.serialize = AsyncMock(return_value={"sandbox_id": "sb"})
         self.stop = AsyncMock()
-        self._handle = SimpleNamespace(sandbox_id="sb")
+        self.sandbox_id = "sb"
+        self._handle = SimpleNamespace(sandbox_id=self.sandbox_id)
         for name, value in overrides.items():
             setattr(self, name, value)
 
 
-def config(**overrides) -> ScaleSWEResourcesServerConfig:
-    return ScaleSWEResourcesServerConfig(
+def config(**overrides) -> ScaleSWEWorkspaceConfig:
+    return ScaleSWEWorkspaceConfig(
         host="",
         port=0,
         name="",
@@ -101,7 +102,7 @@ def sandboxes() -> list[FakeSandbox]:
     return []
 
 
-def registered(server: ScaleSWEResourcesServer, sandbox: FakeSandbox, session_id: str | None) -> FakeSandbox:
+def registered(server: ScaleSWEWorkspaces, sandbox: FakeSandbox, session_id: str | None) -> FakeSandbox:
     """What ``_create_sandbox`` does with a task sandbox (``new_task_sandbox``): register it for its session."""
     if session_id is not None:
         server._session_id_to_sandbox[session_id] = sandbox
@@ -109,8 +110,8 @@ def registered(server: ScaleSWEResourcesServer, sandbox: FakeSandbox, session_id
 
 
 @pytest.fixture
-def server(monkeypatch, sandboxes) -> ScaleSWEResourcesServer:
-    server = ScaleSWEResourcesServer(config=config(), server_client=MagicMock(spec=ServerClient))
+def server(monkeypatch, sandboxes) -> ScaleSWEWorkspaces:
+    server = ScaleSWEWorkspaces(config=config(), server_client=MagicMock(spec=ServerClient))
 
     async def create(body, files=None, *, for_agent=False, session_id=None):
         sandboxes.append(FakeSandbox(for_agent=for_agent))
@@ -120,7 +121,7 @@ def server(monkeypatch, sandboxes) -> ScaleSWEResourcesServer:
     return server
 
 
-def starts(server: ScaleSWEResourcesServer, sandbox: FakeSandbox) -> None:
+def starts(server: ScaleSWEWorkspaces, sandbox: FakeSandbox) -> None:
     """Make ``sandbox`` the sandbox the server starts from now on."""
 
     async def create(body, files=None, *, for_agent=False, session_id=None):
@@ -189,9 +190,7 @@ def test_stop_timeout_must_be_positive_and_finite(timeout):
 
 def test_the_deprecated_stop_timeout_still_loads_and_is_ignored(caplog):
     with caplog.at_level(logging.WARNING, logger=scale_swe_app.__name__):
-        ScaleSWEResourcesServer(
-            config=config(sandbox_stop_timeout_seconds=5), server_client=MagicMock(spec=ServerClient)
-        )
+        ScaleSWEWorkspaces(config=config(sandbox_stop_timeout_seconds=5), server_client=MagicMock(spec=ServerClient))
     assert any("sandbox_stop_timeout_seconds is deprecated" in record.getMessage() for record in caplog.records)
 
 

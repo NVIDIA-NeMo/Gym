@@ -11,11 +11,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.workspace_bench import app
 from nemo_gym.client import ServerClient
 from nemo_gym.core import SESSION_LOST, EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, check_resources_session_contract
-from resources_servers.workspace_bench import app
 
 
 _ROW = {"task_id": "3", "task_dir": "task_lite_clean_en/3"}
@@ -50,7 +50,7 @@ _WORKSPACE_ARCHIVE = _workspace_archive()
 
 def _server(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> tuple[app.WorkspaceBenchResourcesServer, list[MagicMock], list[Path]]:
+) -> tuple[app.WorkspaceBenchWorkspaces, list[MagicMock], list[Path]]:
     """A server whose sandboxes are fakes and whose judge passes output graded against the original input."""
     task_dir = tmp_path / "task_lite_clean_en" / "3"
     (task_dir / "source").mkdir(parents=True)
@@ -96,7 +96,7 @@ def _server(
         ).read_text() == "original input"
         return [{"passed": passed}], {}
 
-    monkeypatch.setattr(app.WorkspaceBenchResourcesServer, "_judge", judge)
+    monkeypatch.setattr(app.WorkspaceBenchWorkspaces, "_judge", judge)
     config = app.WorkspaceBenchConfig(
         host="0.0.0.0",
         port=8080,
@@ -108,7 +108,7 @@ def _server(
         sandbox_provider="sandbox",
         sandbox_config={"image": "workspace-bench", "ttl_s": 600},
     )
-    server = app.WorkspaceBenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = app.WorkspaceBenchWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     return server, sandboxes, judged
 
 
@@ -163,7 +163,7 @@ def test_retried_verify_grades_the_capture_against_the_inputs_frozen_at_seed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     server, sandboxes, judged = _server(monkeypatch, tmp_path)
-    original_judge = app.WorkspaceBenchResourcesServer._judge
+    original_judge = app.WorkspaceBenchWorkspaces._judge
     calls = 0
 
     async def judge_sandbox_fails_once(self, directory: Path, session_id: str) -> tuple[list, dict]:
@@ -173,7 +173,7 @@ def test_retried_verify_grades_the_capture_against_the_inputs_frozen_at_seed(
             raise RuntimeError("Workspace-Bench judge failed: judge sandbox lost")
         return await original_judge(self, directory, session_id)
 
-    monkeypatch.setattr(app.WorkspaceBenchResourcesServer, "_judge", judge_sandbox_fails_once)
+    monkeypatch.setattr(app.WorkspaceBenchWorkspaces, "_judge", judge_sandbox_fails_once)
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
         (tmp_path / "task_lite_clean_en" / "3" / "source" / "original.txt").write_text("changed after seed")
@@ -190,7 +190,7 @@ def test_retried_verify_grades_the_capture_against_the_inputs_frozen_at_seed(
 def test_artifact_retention_survives_a_retried_verify(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     server, sandboxes, _ = _server(monkeypatch, tmp_path)
     server.config.artifact_root = tmp_path / "artifacts"
-    original_judge = app.WorkspaceBenchResourcesServer._judge
+    original_judge = app.WorkspaceBenchWorkspaces._judge
     calls = 0
 
     async def judge_sandbox_fails_once(self, directory: Path, session_id: str) -> tuple[list, dict]:
@@ -200,7 +200,7 @@ def test_artifact_retention_survives_a_retried_verify(monkeypatch: pytest.Monkey
             raise RuntimeError("Workspace-Bench judge failed: judge sandbox lost")
         return await original_judge(self, directory, session_id)
 
-    monkeypatch.setattr(app.WorkspaceBenchResourcesServer, "_judge", judge_sandbox_fails_once)
+    monkeypatch.setattr(app.WorkspaceBenchWorkspaces, "_judge", judge_sandbox_fails_once)
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 200
         assert client.post("/verify", json=_VERIFY).status_code == 500
@@ -368,7 +368,8 @@ def test_session_conformance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         server.setup_webserver(),
         _seed("conformance-session"),
         keeps_state=True,
-        holds_state=lambda session_id: session_id in server._session_id_to_sandbox
-        or session_id in server._reference_dirs,
+        holds_state=lambda session_id: (
+            session_id in server._session_id_to_sandbox or session_id in server._reference_dirs
+        ),
         verify_body=_VERIFY,
     )

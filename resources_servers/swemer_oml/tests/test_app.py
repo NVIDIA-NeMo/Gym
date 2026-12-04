@@ -255,7 +255,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swemer_oml.app import SwemerOmlVerifyResponse
+        from environment_servers.swe_repository.swemer_oml import SwemerOmlVerifyResponse
 
         response = SwemerOmlVerifyResponse.model_validate(
             self._body()
@@ -275,13 +275,13 @@ class TestVerifyResponseShape:
         assert response.patch_source == "none" and response.model_patch is None
 
     def test_building_from_scratch_without_the_request_fields_fails(self) -> None:
-        from resources_servers.swemer_oml.app import SwemerOmlVerifyResponse
+        from environment_servers.swe_repository.swemer_oml import SwemerOmlVerifyResponse
 
         with pytest.raises(Exception):
             SwemerOmlVerifyResponse.model_validate({"reward": 1.0, "evaluation_completed": True, "resolved": True})
 
     def test_instance_request_requires_the_grader_files(self) -> None:
-        from resources_servers.swemer_oml.app import SwemerOmlInstanceRequest
+        from environment_servers.swe_repository.swemer_oml import SwemerOmlInstanceRequest
 
         body = self._body()
         for key in ("test_sh", "config_json", "grade_py"):
@@ -292,7 +292,7 @@ class TestVerifyResponseShape:
 class TestServerWiring:
     @staticmethod
     def _source() -> str:
-        return (SERVER_DIR / "app.py").read_text()
+        return (SERVER_DIR.parents[1] / "environment_servers/swe_repository/swemer_oml.py").read_text()
 
     def test_seed_session_scrubs_then_seeds_a_committer_identity(self) -> None:
         source = self._source()
@@ -302,9 +302,9 @@ class TestServerWiring:
         assert source.index("apply_anti_cheat_setup(sandbox") < source.index("await prepare_git_for_commits(")
 
     def test_config_defaults(self) -> None:
-        from resources_servers.swemer_oml.app import SwemerOmlResourcesServerConfig
+        from environment_servers.swe_repository.swemer_oml import SwemerOmlWorkspaceConfig
 
-        fields = SwemerOmlResourcesServerConfig.model_fields
+        fields = SwemerOmlWorkspaceConfig.model_fields
         assert fields["apply_anti_cheating"].default is True
         assert fields["patch_capture_mode"].default == "worktree"
         assert fields["evaluation_timeout"].default == 3000
@@ -320,7 +320,7 @@ class TestServerWiring:
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SwemerOmlResourcesServer.run_webserver()" in source
+        assert "app = SwemerOmlWorkspaces.run_webserver()" in source
 
 
 class TestRestoreMissingBlobs:
@@ -336,18 +336,18 @@ class TestRestoreMissingBlobs:
 
     @pytest.mark.asyncio
     async def test_intact_repo_is_left_alone(self) -> None:
-        from resources_servers.swemer_oml.app import SwemerOmlResourcesServer
+        from environment_servers.swe_repository.swemer_oml import SwemerOmlWorkspaces
 
         sb = self._Sandbox(probe_rc=0)
-        await SwemerOmlResourcesServer._restore_missing_blobs(None, sb, "/workspace/repo")
+        await SwemerOmlWorkspaces._restore_missing_blobs(None, sb, "/workspace/repo")
         assert len(sb.commands) == 1 and "cat-file -e" in sb.commands[0]
 
     @pytest.mark.asyncio
     async def test_blob_stripped_repo_is_re_added_and_committed(self) -> None:
-        from resources_servers.swemer_oml.app import SwemerOmlResourcesServer
+        from environment_servers.swe_repository.swemer_oml import SwemerOmlWorkspaces
 
         sb = self._Sandbox(probe_rc=3)
-        await SwemerOmlResourcesServer._restore_missing_blobs(None, sb, "/workspace/repo")
+        await SwemerOmlWorkspaces._restore_missing_blobs(None, sb, "/workspace/repo")
         assert len(sb.commands) == 2
         cmd = sb.commands[1]
         assert "git ls-files -z --stage" in cmd and "git hash-object -w --" in cmd

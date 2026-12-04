@@ -21,15 +21,11 @@ as run_6312596 did, so it cannot gate this change.
 """
 
 import asyncio
-import sys
 import types
-from pathlib import Path
 
 import pytest
 
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import app as harness  # noqa: E402
+from environment_servers.browsecomp_advanced_harness import app as harness
 
 
 class _Stub:

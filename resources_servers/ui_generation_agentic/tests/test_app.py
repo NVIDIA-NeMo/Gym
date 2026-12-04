@@ -29,7 +29,13 @@ from fastapi.testclient import TestClient
 from openai.types.responses.response import IncompleteDetails
 from pytest import approx
 
-import resources_servers.ui_generation_agentic.app as app_module
+import environment_servers.ui_generation_agentic.app as app_module
+from environment_servers.ui_generation_agentic.app import (
+    StackConfig,
+    UiGenerationAgenticConfig,
+    UiGenerationWorkspaces,
+    agent_stop_reason,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
 from nemo_gym.core import (
@@ -44,12 +50,6 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
-)
-from resources_servers.ui_generation_agentic.app import (
-    StackConfig,
-    UiGenerationAgenticConfig,
-    UiGenerationAgenticResourcesServer,
-    agent_stop_reason,
 )
 from resources_servers.ui_generation_agentic.judge import SCHEMA_VERSION
 
@@ -186,7 +186,7 @@ class FakeLender:
             await self.release(session_id)
 
 
-def _server(stack_fields: Optional[dict[str, Any]] = None, **fields: Any) -> UiGenerationAgenticResourcesServer:
+def _server(stack_fields: Optional[dict[str, Any]] = None, **fields: Any) -> UiGenerationWorkspaces:
     config = UiGenerationAgenticConfig(
         host="0.0.0.0",
         port=8080,
@@ -219,10 +219,10 @@ def _server(stack_fields: Optional[dict[str, Any]] = None, **fields: Any) -> UiG
         judge_chat_completions_create_params=NeMoGymChatCompletionCreateParamsNonStreaming(messages=[]),
         **{"agent_network_mode": "open", **fields},
     )
-    return UiGenerationAgenticResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return UiGenerationWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
-def _with_lender(server: UiGenerationAgenticResourcesServer, **script: Any) -> FakeLender:
+def _with_lender(server: UiGenerationWorkspaces, **script: Any) -> FakeLender:
     lender = FakeLender(**script)
     server._lenders = {"ui-vite": lender, "ui-static": lender}
     return lender
@@ -258,13 +258,42 @@ def judge(monkeypatch) -> AsyncMock:
 
 
 def _seed_and_verify(server, lender, *, body: Optional[dict[str, Any]] = None, seed=None) -> dict[str, Any]:
-    client = TestClient(server.setup_webserver())
-    seed = seed or _seed()
-    response = client.post("/seed_session", json=seed.model_dump(mode="json"))
-    assert response.status_code == 200, response.text
-    response = client.post("/verify", json=body or _verify_body(seed.task_data["stack"]))
-    assert response.status_code == 200, response.text
-    return response.json()
+    from types import SimpleNamespace
+
+    from resources_servers.ui_generation_agentic.app import (
+        UiGenerationAgenticResourcesServer,
+        UiGenerationInterfaceConfig,
+    )
+
+    server.config.resources_name = "public_ui"
+    with TestClient(server.setup_webserver()) as owner:
+
+        async def post(*, server_name, url_path, cookies, headers, json):
+            assert server_name == "ui_workspaces"
+            owner.cookies.clear()
+            reply = owner.post(url_path, cookies=cookies, headers=headers, json=json)
+            return SimpleNamespace(
+                status=reply.status_code, headers=reply.headers, read=AsyncMock(return_value=reply.content)
+            )
+
+        relay = MagicMock(spec=ServerClient)
+        relay.post = post
+        config = UiGenerationInterfaceConfig(
+            name="public_ui",
+            host="127.0.0.1",
+            port=1,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "ui_workspaces"},
+        )
+        with TestClient(
+            UiGenerationAgenticResourcesServer(config=config, server_client=relay).setup_webserver()
+        ) as client:
+            seed = seed or _seed()
+            response = client.post("/seed_session", json=seed.model_dump(mode="json"))
+            assert response.status_code == 200, response.text
+            response = client.post("/verify", json=body or _verify_body(seed.task_data["stack"]))
+            assert response.status_code == 200, response.text
+            return response.json()
 
 
 # ---------------------------------------------------------------------------------------------- verify
@@ -654,7 +683,22 @@ def test_aggregate_metrics_counts_masked_rollouts_per_stack_and_scores_only_the_
         },
     ]
 
-    metrics = asyncio.run(_server().aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))).agent_metrics
+    from resources_servers.ui_generation_agentic.app import (
+        UiGenerationAgenticResourcesServer,
+        UiGenerationInterfaceConfig,
+    )
+
+    public = UiGenerationAgenticResourcesServer(
+        config=UiGenerationInterfaceConfig(
+            host="127.0.0.1",
+            port=1,
+            entrypoint="app.py",
+            name="ui",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        ),
+        server_client=_server().server_client,
+    )
+    metrics = asyncio.run(public.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))).agent_metrics
 
     assert metrics["ui-vite/mean/masked"] == approx(0.5)
     assert metrics["ui-static/mean/masked"] == approx(1.0)

@@ -663,7 +663,7 @@ but Gym does not ship in packages or containers:
 ```bash
 gym env prefetch
 bash ../../responses_api_agents/osworld_agent/install_optional_runtime_deps.sh \
-  /absolute/run/root/server-venvs/responses_api_agents/osworld_agent/.venv
+  /absolute/run/root/server-venvs/environment_servers/osworld_trial/.venv
 ```
 
 The script synchronizes the separate `runtime/uv.lock` with

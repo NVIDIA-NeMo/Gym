@@ -11,7 +11,6 @@ import tarfile
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from shlex import quote
 from time import time
 from typing import Any, ClassVar
 from uuid import uuid4
@@ -36,18 +35,15 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import NeMoGymEasyInputMessage, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
+from nemo_gym.server_runtime import BorrowedSandbox
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.goose_agent.conversion import (
@@ -92,16 +88,11 @@ class GooseAgentConfig(BaseResponsesAPIAgentConfig):
     system_prompt: str | None = None
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
-    # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
+    # The config compiler places the sandbox profile on the bound Environment Server.
     sandbox_provider: str | None = None
     sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
-        default="inherit",
-        description=(
-            "Egress of a sandbox Goose creates: `model_only` allows only the model server's host. Goose uses no tool "
-            "grants, so `model_and_tools` is rejected. A borrowed task sandbox keeps its owner's network, so a "
-            "session that borrows one rejects any other value than `inherit`."
-        ),
+        default="inherit", description="Workspace egress placed on the Environment Server during configuration."
     )
 
 
@@ -118,7 +109,7 @@ def _text(content: Any) -> str:
 
 
 class GooseAgent(SimpleResponsesAPIAgent):
-    """Run one Goose activation per agent session, inside the borrowed (or agent-owned) task sandbox."""
+    """Run one Goose activation per agent session, inside the environment-owned task sandbox."""
 
     config: GooseAgentConfig
     calls_model_from_sandbox: ClassVar[bool] = True
@@ -137,31 +128,22 @@ class GooseAgent(SimpleResponsesAPIAgent):
         return state.session if isinstance(state, GooseSession) else None
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> GooseSession:
-        """Connect to (or start) the task sandbox and install Goose before the activation."""
+        """Connect to the task sandbox and install Goose before the activation."""
         if any(access.required for access in self.effective_tool_accesses(body)):
             raise AgentSeedRejectedError("Goose sessions use Goose's own tools; required tool grants are unsupported")
         if self.config.goose_version != GOOSE_VERSION:
             raise AgentSeedRejectedError(f"Goose sessions pin release checksums for goose_version {GOOSE_VERSION}")
         access = body.sandbox_access
-        owns_sandbox = access is None
-        if self.config.network_access == "model_and_tools":
-            raise AgentSeedRejectedError("Goose uses no tool grants; set network_access to model_only or inherit")
-        if not owns_sandbox and self.config.network_access != "inherit":
-            raise AgentSeedRejectedError(
-                "Goose network_access applies only to a sandbox it creates, not a borrowed one"
-            )
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError("Goose requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Goose requires direct SandboxAccess")
-            if access.user is not None:
-                raise AgentSeedRejectedError("Goose does not support a SandboxAccess user override")
-            provider_ref = access.connection.provider_config_ref
-            workdir = access.workdir
+        if access is None:
+            raise AgentSeedRejectedError("Goose requires sandbox_access from the Environment Server")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Goose requires direct SandboxAccess")
+        if access.user is not None:
+            raise AgentSeedRejectedError("Goose does not support a SandboxAccess user override")
+        provider_ref = access.connection.provider_config_ref
+        workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
         if (
             path is None
@@ -174,33 +156,13 @@ class GooseAgent(SimpleResponsesAPIAgent):
 
         global_config = get_global_config_dict()
         provider = create_provider(resolve_provider_config(provider_ref, global_config))
-        if owns_sandbox:
-            settings = dict(self.config.sandbox_config)
-            metadata = settings.pop("metadata", None) or {}
-            settings["metadata"] = {
-                **resolve_provider_metadata(provider_ref, global_config),
-                **metadata,
-                "agent_session_id": body.agent_session_id[:63],
-            }
-            settings["workdir"] = str(path)
-            settings.setdefault("ttl_s", int(self.config.sandbox_install_timeout_seconds + self.config.timeout + 600))
-            try:
-                spec = restrict_sandbox_network(
-                    SandboxSpec(**settings),
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await BorrowedSandbox.connect(
+                access.connection.descriptor, provider=provider, owns_provider=True
+            )
+        except BaseException:
+            await provider.aclose()
+            raise
         state = GooseSession(
             request=body,
             provider_name=provider.name,
@@ -210,17 +172,11 @@ class GooseAgent(SimpleResponsesAPIAgent):
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
                 workdir=str(path),
                 harness="Goose",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
             ),
         )
         try:
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                if owns_sandbox:
-                    await sandbox.start(spec)
-                    state.sandbox_id = sandbox.sandbox_id
-                    made = await sandbox.exec(f"mkdir -p -- {quote(str(path))}", cwd="/", timeout_s=30)
-                    if made.return_code != 0 or made.error_type:
-                        raise RuntimeError(f"Cannot create the Goose task workdir {path}")
                 await state.install(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:

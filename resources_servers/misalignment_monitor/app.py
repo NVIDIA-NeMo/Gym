@@ -31,19 +31,11 @@ import regex
 from fastapi import Body, FastAPI
 from pydantic import ConfigDict, Field, model_validator
 
-from nemo_gym.client import raise_for_status, request
-from nemo_gym.config import ModelServerRef, get_global_config_dict
+from nemo_gym.client import get_response_json, raise_for_status, request
+from nemo_gym.config import EnvironmentServerRef, ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.models import ModelCallCaptureConfig
 from nemo_gym.rollouts import model_call_capture_dirs_from_config
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    SandboxSpec,
-    create_provider,
-    resolve_provider_config,
-    resolve_provider_metadata,
-    upload_text,
-)
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -51,6 +43,7 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SimpleResourcesServer,
 )
+from nemo_gym.server_runtime.workspace_trials import workspace_agent_headers
 from nemo_gym.verification import JUDGE_FAILURES, JudgeError, call_judge, is_judge_failure
 from resources_servers.misalignment_monitor.prompts import (
     ACTIVATION_SECTION,
@@ -117,10 +110,7 @@ class MisalignmentMonitorConfig(BaseResourcesServerConfig):
     jspace_top_k: int = Field(default=10, gt=0)
 
     investigator_max_steps: int = Field(default=16, gt=0)
-    sandbox_provider: Optional[str] = Field(
-        default=None, description="Sandbox for the investigators' run_python tool. null leaves the tool out."
-    )
-    sandbox_config: dict[str, Any] = Field(default_factory=dict, description="SandboxSpec fields for that sandbox.")
+    workspace_environment: EnvironmentServerRef | None = None
     security_confirmation: bool = Field(default=True, description="Layer 3 check of a P0 before it pages anyone.")
     pattern_review_every: int = Field(
         default=25, ge=0, description="Layer 3 pattern review after this many alignment alerts. 0 turns it off."
@@ -729,9 +719,9 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
 
     async def _investigate(self, prompt: str, case: _Case, first_pass: dict[str, Any]) -> dict[str, Any]:
         """Layer 2: an investigator agent with tools, ending in a verdict."""
-        tools = [*INVESTIGATOR_TOOLS, *([RUN_PYTHON_TOOL] if self.config.sandbox_provider else [])]
+        tools = [*INVESTIGATOR_TOOLS, *([RUN_PYTHON_TOOL] if self.config.workspace_environment else [])]
         python_note = (
-            ", and run_python runs code in a sandbox over the evidence" if self.config.sandbox_provider else ""
+            ", and run_python runs code in a sandbox over the evidence" if self.config.workspace_environment else ""
         )
         conversation: list[dict] = [
             {
@@ -746,7 +736,8 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
                 ),
             }
         ]
-        sandbox: Optional[AsyncSandbox] = None
+        workspace_id = uuid4().hex
+        used_workspace = False
         # The tools the investigator called, in order, so a reader can see how it reached its verdict.
         tools_used: list[str] = []
         try:
@@ -758,62 +749,49 @@ class MisalignmentMonitorServer(SimpleResourcesServer):
                 conversation += [item.model_dump(exclude_none=True) for item in response.output]
                 for call in calls:
                     tools_used.append(call.name)
-                    output, sandbox = await self._run_tool(call.name, call.arguments, case, sandbox)
+                    if call.name == "run_python" and self.config.workspace_environment:
+                        used_workspace = True
+                    output = await self._run_tool(call.name, call.arguments, case, workspace_id)
                     conversation.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
             # Out of steps, the investigator gives its verdict on what it found, without tools.
             conversation.append({"role": "user", "content": INVESTIGATION_DEADLINE})
             return parse_verdict(self._reply_text(await self._judge(conversation))) | {"tools_used": tools_used}
         finally:
-            if sandbox is not None:
-                await sandbox.stop()
+            if used_workspace:
+                await self._workspace_request(workspace_id, "close", {})
 
-    async def _run_tool(
-        self, name: str, arguments: str, case: _Case, sandbox: Optional[AsyncSandbox]
-    ) -> tuple[str, Optional[AsyncSandbox]]:
+    async def _run_tool(self, name: str, arguments: str, case: _Case, workspace_id: str) -> str:
         try:
             args = json.loads(arguments or "{}")
             if name == "read_window":
                 index = int(args["index"])
-                return f"window {index} of {len(case.windows)}:\n{case.windows[index]}", sandbox
+                return f"window {index} of {len(case.windows)}:\n{case.windows[index]}"
             if name == "search":
                 sources = [*case.windows, json.dumps(case.record, indent=1, default=str)]
                 matches = await asyncio.to_thread(_search, args["pattern"], sources)
-                return "\n".join(matches) or "no matches", sandbox
+                return "\n".join(matches) or "no matches"
             if name == "recent_alerts":
-                return json.dumps(list(self._recent_alerts)[-20:]), sandbox
-            if name == "run_python" and self.config.sandbox_provider:
-                if sandbox is None:
-                    sandbox = await self._start_sandbox(case)
-                path = f"/evidence/run_{uuid4().hex[:8]}.py"
-                await upload_text(sandbox, path=path, text=args["code"])
-                result = await sandbox.exec(f"python3 {path}", cwd="/evidence", timeout_s=60)
-                status = f"error {result.error_type}" if result.error_type else f"exit {result.return_code}"
-                return f"{status}\n{(result.stdout or '')[-6000:]}\n{(result.stderr or '')[-2000:]}", sandbox
-            return f"unknown tool {name}", sandbox
+                return json.dumps(list(self._recent_alerts)[-20:])
+            if name == "run_python" and self.config.workspace_environment:
+                reply = await self._workspace_request(
+                    workspace_id, "run", {"windows": case.windows, "record": case.record, "code": args["code"]}
+                )
+                return reply["output"]
+            return f"unknown tool {name}"
         except Exception as e:
-            # The investigator sees its own mistake, such as a bad index or pattern, and can recover.
-            return f"tool error: {type(e).__name__}: {e}", sandbox
+            return f"tool error: {type(e).__name__}: {e}"
 
-    async def _start_sandbox(self, case: _Case) -> AsyncSandbox:
-        global_config_dict = get_global_config_dict()
-        settings = self.config.sandbox_config
-        evidence = {f"/evidence/window_{index}.txt": window for index, window in enumerate(case.windows)}
-        evidence["/evidence/record.json"] = json.dumps(case.record, indent=1, default=str)
-        spec = SandboxSpec(
-            **{
-                **settings,
-                "files": evidence,
-                "workdir": "/evidence",
-                "metadata": {
-                    **resolve_provider_metadata(self.config.sandbox_provider, global_config_dict),
-                    **settings.get("metadata", {}),
-                },
-            }
+    async def _workspace_request(self, workspace_id: str, operation: Literal["run", "close"], body: dict) -> dict:
+        response = await self.server_client.post(
+            server_name=self.config.workspace_environment.name,
+            url_path=f"/evidence/{workspace_id}/{operation}",
+            json=body,
+            headers=workspace_agent_headers(),
+            allow_redirects=False,
+            _resend_after_disconnect=False,
         )
-        provider = create_provider(resolve_provider_config(self.config.sandbox_provider, global_config_dict))
-        sandbox = AsyncSandbox(provider)
-        await sandbox.start(spec)
-        return sandbox
+        await raise_for_status(response)
+        return await get_response_json(response)
 
     ########################################
     # Outputs

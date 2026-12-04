@@ -22,10 +22,10 @@ def test_managed_agent_venv_matches_gym_layout(tmp_path: Path) -> None:
     gym_root = tmp_path / "Gym"
 
     assert runtime_dependencies.managed_agent_venv_path(gym_root) == (
-        gym_root / "responses_api_agents/osworld_agent/.venv"
+        gym_root / "environment_servers/osworld_trial/.venv"
     )
     assert runtime_dependencies.managed_agent_venv_path(gym_root, tmp_path / "server-venvs") == (
-        tmp_path / "server-venvs/responses_api_agents/osworld_agent/.venv"
+        tmp_path / "server-venvs/environment_servers/osworld_trial/.venv"
     )
 
 
@@ -36,7 +36,7 @@ def test_managed_agent_venv_reads_relative_env_root(tmp_path: Path) -> None:
     env_file.write_text("uv_venv_dir: server-venvs\n", encoding="utf-8")
 
     assert runtime_dependencies.managed_agent_venv_from_env(gym_root, env_file) == (
-        env_file.parent / "server-venvs/responses_api_agents/osworld_agent/.venv"
+        env_file.parent / "server-venvs/environment_servers/osworld_trial/.venv"
     )
 
 

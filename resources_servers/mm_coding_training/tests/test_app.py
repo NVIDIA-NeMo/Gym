@@ -16,6 +16,12 @@ from fastapi import FastAPI, Request
 from PIL import Image
 from pydantic import ValidationError
 
+from environment_servers.mm_coding_training.app import (
+    CodingConfig,
+    CodingRequest,
+    CodingSeedRequest,
+    CodingWorkspaces,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -30,12 +36,6 @@ from nemo_gym.core import (
 )
 from nemo_gym.server_runtime import ResourcesSeedRejectedError
 from nemo_gym.verification import JudgeError, judge_failsafe
-from resources_servers.mm_coding_training.app import (
-    CodingConfig,
-    CodingRequest,
-    CodingSeedRequest,
-    CodingTrainingServer,
-)
 from resources_servers.mm_coding_training.extraction import extract_answer
 from resources_servers.mm_coding_training.quality import Quality, ScoringInput, final_reward
 from resources_servers.mm_coding_training.task_data import CodingTask
@@ -88,7 +88,7 @@ def http_request(session_id="single-session"):
 
 
 @pytest.fixture
-def server(tmp_path: Path) -> CodingTrainingServer:
+def server(tmp_path: Path) -> CodingWorkspaces:
     (tmp_path / "target.png").write_bytes(png())
     config = CodingConfig(
         host="127.0.0.1",
@@ -103,11 +103,11 @@ def server(tmp_path: Path) -> CodingTrainingServer:
     )
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
-    return CodingTrainingServer(config=config, server_client=client)
+    return CodingWorkspaces(config=config, server_client=client)
 
 
 @pytest.mark.asyncio
-async def test_legacy_agent_metadata_survives_the_http_verifier_boundary(server: CodingTrainingServer) -> None:
+async def test_legacy_agent_metadata_survives_the_http_verifier_boundary(server: CodingWorkspaces) -> None:
     body = request("")
     run_payload = body.model_dump(exclude={"response"}) | {
         "agent_ref": {"type": "responses_api_agents", "name": "mm_coding_training_simple_agent"},
@@ -137,13 +137,13 @@ async def test_legacy_agent_metadata_survives_the_http_verifier_boundary(server:
 @pytest.mark.parametrize(
     "benchmark", ["chart2code", "mmsvg_img2svg", "mmsvg_text2svg", "image2struct_latex", "design2code_full"]
 )
-async def test_success_preserves_reward_and_binds_evidence(server: CodingTrainingServer, benchmark: str) -> None:
+async def test_success_preserves_reward_and_binds_evidence(server: CodingWorkspaces, benchmark: str) -> None:
     renderer = MagicMock(render=AsyncMock(return_value=png()))
     verdict = Quality(quality=0.7, task_fidelity=0.8, visual_fidelity=0.6, reason="One detail differs")
     body = request(benchmark=benchmark)
     with (
-        patch.object(CodingTrainingServer, "_renderer", return_value=renderer),
-        patch.object(CodingTrainingServer, "_judge", AsyncMock(return_value=verdict)) as judge,
+        patch.object(CodingWorkspaces, "_renderer", return_value=renderer),
+        patch.object(CodingWorkspaces, "_judge", AsyncMock(return_value=verdict)) as judge,
     ):
         result = await server.verify(http_request(), body)
     assert result.reward == pytest.approx(0.76)
@@ -156,10 +156,10 @@ async def test_success_preserves_reward_and_binds_evidence(server: CodingTrainin
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["", "<think>unfinished", "```html\n<svg/>\n```", "<svg/>\n```", "<think>x</think>"])
-async def test_invalid_artifact_is_model_zero_without_execution(server: CodingTrainingServer, text: str) -> None:
+async def test_invalid_artifact_is_model_zero_without_execution(server: CodingWorkspaces, text: str) -> None:
     with (
-        patch.object(CodingTrainingServer, "_renderer") as renderer,
-        patch.object(CodingTrainingServer, "_judge") as judge,
+        patch.object(CodingWorkspaces, "_renderer") as renderer,
+        patch.object(CodingWorkspaces, "_judge") as judge,
     ):
         result = await server.verify(http_request(), request(text))
     assert result.reward == 0 and not result.mask_sample
@@ -169,11 +169,11 @@ async def test_invalid_artifact_is_model_zero_without_execution(server: CodingTr
 
 
 @pytest.mark.asyncio
-async def test_execution_failure_skips_judge(server: CodingTrainingServer) -> None:
+async def test_execution_failure_skips_judge(server: CodingWorkspaces) -> None:
     renderer = MagicMock(render=AsyncMock(return_value=None))
     with (
-        patch.object(CodingTrainingServer, "_renderer", return_value=renderer),
-        patch.object(CodingTrainingServer, "_judge") as judge,
+        patch.object(CodingWorkspaces, "_renderer", return_value=renderer),
+        patch.object(CodingWorkspaces, "_judge") as judge,
     ):
         result = await server.verify(http_request(), request())
     assert result.reward == 0 and not result.mask_sample
@@ -182,11 +182,11 @@ async def test_execution_failure_skips_judge(server: CodingTrainingServer) -> No
 
 
 @pytest.mark.asyncio
-async def test_provider_error_is_masked_without_judge(server: CodingTrainingServer) -> None:
+async def test_provider_error_is_masked_without_judge(server: CodingWorkspaces) -> None:
     renderer = MagicMock(render=AsyncMock(side_effect=RuntimeError("unavailable")))
     with (
-        patch.object(CodingTrainingServer, "_renderer", return_value=renderer),
-        patch.object(CodingTrainingServer, "_judge") as judge,
+        patch.object(CodingWorkspaces, "_renderer", return_value=renderer),
+        patch.object(CodingWorkspaces, "_judge") as judge,
     ):
         result = await server.verify(http_request(), request())
     assert result.reward == 0 and result.mask_sample
@@ -207,13 +207,13 @@ async def test_provider_error_is_masked_without_judge(server: CodingTrainingServ
     ],
 )
 async def test_judge_fault_retains_the_response_for_reverification(
-    server: CodingTrainingServer, judge_error: Exception
+    server: CodingWorkspaces, judge_error: Exception
 ) -> None:
     renderer = MagicMock(render=AsyncMock(return_value=png()))
     body = request()
     with (
-        patch.object(CodingTrainingServer, "_renderer", return_value=renderer),
-        patch.object(CodingTrainingServer, "_judge", AsyncMock(side_effect=judge_error)),
+        patch.object(CodingWorkspaces, "_renderer", return_value=renderer),
+        patch.object(CodingWorkspaces, "_judge", AsyncMock(side_effect=judge_error)),
     ):
         response = await judge_failsafe(server.verify)(http_request(), body)
     result = json.loads(response.body)
@@ -225,19 +225,17 @@ async def test_judge_fault_retains_the_response_for_reverification(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,masked", [("incomplete", False), ("failed", True), ("cancelled", True)])
-async def test_interruption_and_model_budget_are_distinct(
-    server: CodingTrainingServer, status: str, masked: bool
-) -> None:
-    with patch.object(CodingTrainingServer, "_renderer") as renderer:
+async def test_interruption_and_model_budget_are_distinct(server: CodingWorkspaces, status: str, masked: bool) -> None:
+    with patch.object(CodingWorkspaces, "_renderer") as renderer:
         result = await server.verify(http_request(), request(status=status))
     assert result.mask_sample is masked and result.reward == 0
     renderer.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_reference_drift_is_infrastructure_and_never_executes(server: CodingTrainingServer) -> None:
+async def test_reference_drift_is_infrastructure_and_never_executes(server: CodingWorkspaces) -> None:
     (server.config.reference_root / "target.png").write_bytes(b"changed")
-    with patch.object(CodingTrainingServer, "_renderer") as renderer:
+    with patch.object(CodingWorkspaces, "_renderer") as renderer:
         result = await server.verify(http_request(), request(benchmark="chart2code"))
     assert result.mask_sample and result.failure_kind == VERIFIER_ERROR
     renderer.assert_not_called()
@@ -245,7 +243,7 @@ async def test_reference_drift_is_infrastructure_and_never_executes(server: Codi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reference", [b"changed", None], ids=["changed", "missing"])
-async def test_single_answer_seed_refuses_an_unusable_reference(server: CodingTrainingServer, reference) -> None:
+async def test_single_answer_seed_refuses_an_unusable_reference(server: CodingWorkspaces, reference) -> None:
     # A wrong reference root fails at seed with a 422, as on the OpenCode route, instead of masking every image task.
     target = server.config.reference_root / "target.png"
     if reference is None:
@@ -260,7 +258,7 @@ async def test_single_answer_seed_refuses_an_unusable_reference(server: CodingTr
 
 
 @pytest.mark.asyncio
-async def test_single_answer_seed_keeps_a_task_with_a_matching_reference(server: CodingTrainingServer) -> None:
+async def test_single_answer_seed_keeps_a_task_with_a_matching_reference(server: CodingWorkspaces) -> None:
     await server.initialize_session_state(
         "single-session", CodingSeedRequest(task=request(benchmark="chart2code").task)
     )
@@ -268,7 +266,7 @@ async def test_single_answer_seed_keeps_a_task_with_a_matching_reference(server:
 
 
 @pytest.mark.asyncio
-async def test_reference_symlink_escape_is_refused(server: CodingTrainingServer, tmp_path: Path) -> None:
+async def test_reference_symlink_escape_is_refused(server: CodingWorkspaces, tmp_path: Path) -> None:
     outside = tmp_path.parent / (tmp_path.name + "-outside.png")
     outside.write_bytes(png())
     (tmp_path / "target.png").unlink()
@@ -280,7 +278,7 @@ async def test_reference_symlink_escape_is_refused(server: CodingTrainingServer,
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_reference", [False, True])
 async def test_judge_contract_is_preserved_and_task_text_is_untrusted(
-    server: CodingTrainingServer, with_reference: bool
+    server: CodingWorkspaces, with_reference: bool
 ) -> None:
     body = request(benchmark="chart2code" if with_reference else "mmsvg_text2svg")
     body.task.ground_truth = "EXPECTED_PRIVATE_SOURCE"
@@ -288,7 +286,7 @@ async def test_judge_contract_is_preserved_and_task_text_is_untrusted(
     candidate_png, reference_png = png("blue"), png("green")
     verdict = {"quality": 0.7, "task_fidelity": 0.8, "visual_fidelity": 0.6, "reason": "Missing detail"}
     completion = NeMoGymResponse.model_validate(response(json.dumps(verdict)))
-    with patch("resources_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)) as call:
+    with patch("environment_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)) as call:
         result = await server._judge(
             body.task, candidate_source, candidate_png, reference_png if with_reference else None
         )
@@ -300,7 +298,7 @@ async def test_judge_contract_is_preserved_and_task_text_is_untrusted(
         assert "There is no target screenshot" in payload["instructions"]
     images = [x for x in payload["input"][0]["content"] if x["type"] == "input_image"]
     assert len(images) == 1 + with_reference
-    from resources_servers.mm_coding_training.remote_renderer import image_uri
+    from environment_servers.mm_coding_training.remote_renderer import image_uri
 
     evidence = payload["input"][0]["content"]
     sources = json.loads(evidence[0]["text"])
@@ -335,10 +333,10 @@ async def test_chat_judge_preserves_the_rubric_images_and_structured_grade(serve
     )
     task = request(benchmark="chart2code" if with_reference else "mmsvg_text2svg").task
     task.ground_truth = "PRIVATE_REFERENCE_SOURCE"
-    from resources_servers.mm_coding_training.remote_renderer import image_uri
+    from environment_servers.mm_coding_training.remote_renderer import image_uri
 
     candidate, reference = png("blue"), png("green")
-    with patch("resources_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)) as call:
+    with patch("environment_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)) as call:
         result = await server._judge(task, "CANDIDATE_SOURCE", candidate, reference if with_reference else None)
     assert result.model_dump() == verdict
     assert call.call_args.kwargs["url_path"] == "/v1/chat/completions"
@@ -371,7 +369,7 @@ async def test_incomplete_chat_grade_is_a_judge_failure(server, choices):
             "choices": choices,
         }
     )
-    with patch("resources_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)):
+    with patch("environment_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)):
         with pytest.raises(JudgeError):
             await server._judge(request().task, "candidate", png(), None)
 
@@ -380,9 +378,9 @@ async def test_incomplete_chat_grade_is_a_judge_failure(server, choices):
 @pytest.mark.parametrize(
     "verdict", ["not JSON", '{"quality": 1}', '{"quality":1,"task_fidelity":0,"visual_fidelity":0,"reason":"bad"}']
 )
-async def test_invalid_judge_verdict_is_not_a_model_zero(server: CodingTrainingServer, verdict: str) -> None:
+async def test_invalid_judge_verdict_is_not_a_model_zero(server: CodingWorkspaces, verdict: str) -> None:
     completion = NeMoGymResponse.model_validate(response(verdict))
-    with patch("resources_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)):
+    with patch("environment_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)):
         with pytest.raises(JudgeError):
             await server._judge(request().task, "<svg/>", png(), None)
 
@@ -433,9 +431,9 @@ def test_unclosed_fence_with_many_blank_lines_is_refused_in_linear_time() -> Non
     assert time.perf_counter() - started < 1
 
 
-def test_renderer_resolves_provider_and_only_carries_resource_metadata(server: CodingTrainingServer) -> None:
+def test_renderer_resolves_provider_and_only_carries_resource_metadata(server: CodingWorkspaces) -> None:
     with patch(
-        "resources_servers.mm_coding_training.app.get_global_config_dict",
+        "environment_servers.mm_coding_training.app.get_global_config_dict",
         return_value={
             "sandbox": {"opensandbox": {"connection": {"api_key": "test-only"}}},
         },
@@ -447,18 +445,18 @@ def test_renderer_resolves_provider_and_only_carries_resource_metadata(server: C
     assert renderer.spec.resources.memory_mib == 16384
 
 
-def test_host_execution_provider_is_rejected(server: CodingTrainingServer) -> None:
+def test_host_execution_provider_is_rejected(server: CodingWorkspaces) -> None:
     with patch(
-        "resources_servers.mm_coding_training.app.get_global_config_dict", return_value={"sandbox": {"local": {}}}
+        "environment_servers.mm_coding_training.app.get_global_config_dict", return_value={"sandbox": {"local": {}}}
     ):
         with pytest.raises(ValueError, match="host execution"):
             server._renderer()
 
 
 @pytest.mark.asyncio
-async def test_overlarge_answer_is_model_zero(server: CodingTrainingServer) -> None:
+async def test_overlarge_answer_is_model_zero(server: CodingWorkspaces) -> None:
     server.config.max_source_bytes = 3
-    with patch.object(CodingTrainingServer, "_renderer") as renderer:
+    with patch.object(CodingWorkspaces, "_renderer") as renderer:
         result = await server.verify(http_request(), request("<svg/>"))
     assert not result.mask_sample and result.reward == 0
     renderer.assert_not_called()
@@ -501,8 +499,8 @@ async def test_answer_carrying_image_bytes_is_model_zero(server, benchmark, temp
         pixels=pixels,
     )
     with (
-        patch.object(CodingTrainingServer, "_renderer") as renderer,
-        patch.object(CodingTrainingServer, "_judge") as judge,
+        patch.object(CodingWorkspaces, "_renderer") as renderer,
+        patch.object(CodingWorkspaces, "_judge") as judge,
     ):
         result = await server.verify(http_request(), request(text, benchmark=benchmark))
     assert result.reward == 0 and not result.mask_sample and result.evaluation_completed
@@ -519,8 +517,8 @@ async def test_compact_svg_path_is_graded_like_spaced_drawing_code(server, separ
     renderer.render.return_value = png()
     verdict = Quality(quality=0.8, task_fidelity=0.8, visual_fidelity=0.8, reason="Valid drawing")
     with (
-        patch.object(CodingTrainingServer, "_renderer", return_value=renderer),
-        patch.object(CodingTrainingServer, "_judge", AsyncMock(return_value=verdict)),
+        patch.object(CodingWorkspaces, "_renderer", return_value=renderer),
+        patch.object(CodingWorkspaces, "_judge", AsyncMock(return_value=verdict)),
     ):
         result = await server.verify(http_request(), request(source))
     assert result.execution == 1 and result.reward == pytest.approx(0.84)
@@ -528,9 +526,9 @@ async def test_compact_svg_path_is_graded_like_spaced_drawing_code(server, separ
 
 
 @pytest.mark.asyncio
-async def test_incomplete_judge_reply_is_a_judge_failure(server: CodingTrainingServer) -> None:
+async def test_incomplete_judge_reply_is_a_judge_failure(server: CodingWorkspaces) -> None:
     completion = NeMoGymResponse.model_validate(response("{}", status="incomplete"))
-    with patch("resources_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)):
+    with patch("environment_servers.mm_coding_training.app.call_judge", AsyncMock(return_value=completion)):
         with pytest.raises(JudgeError):
             await server._judge(request().task, "<svg/>", png(), None)
 

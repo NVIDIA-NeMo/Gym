@@ -1,5 +1,9 @@
 # Vision2Code
 
+The public verifier forwards each submitted answer to a dedicated Environment Server on the same host. That
+server starts the isolated Enroot renderer, retries failed renders, saves artifacts and releases the workspace.
+The reference images, Enroot image and artifact storage must be accessible there.
+
 Vision2Code is a NeMo Gym environment for training models to understand images through
 reconstruction. A policy studies a reference image and writes Python to recreate it.
 The environment executes the code in an isolated renderer, compares the result with the

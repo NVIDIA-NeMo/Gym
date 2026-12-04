@@ -23,7 +23,6 @@ import shutil
 import signal
 from asyncio import Semaphore
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from time import time
 from typing import Any, ClassVar, Literal, Optional
@@ -48,7 +47,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restricted_network_policy,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
@@ -71,14 +69,11 @@ from nemo_gym.core import (
     sdk_error_details,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, BorrowedSandbox
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.cline_agent.observability import build_cline_observations
@@ -601,18 +596,18 @@ class ClineAgentConfig(BaseResponsesAPIAgentConfig):
     # against the pinned version, so treat a bump as a deliberate, retested change). None installs
     # @latest on the host path; agent sessions require an exact version with pinned checksums.
     cline_version: Optional[str] = None
-    # Agent sessions only: the provider block for an agent-owned sandbox, used when the Resources
-    # Server supplies no sandbox_access, and the SandboxSpec fields for it.
+    # The deployment compiler places these workspace settings on the Environment Server.
     sandbox_provider: Optional[str] = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: Literal["inherit", "model_only"] = Field(
         default="inherit",
         description=(
-            "Egress of an agent-owned sandbox: inherit keeps the provider policy; model_only permits only the "
-            "Model Server's host. Borrowed sandboxes require inherit. Restricted setup uploads the pinned runtime "
+            "Environment workspace egress. inherit keeps the provider policy. model_only permits only the "
+            "Model Server's host. Restricted setup uploads the pinned runtime "
             "from the Agent Server and needs Bash and coreutils in the image."
         ),
     )
+    upload_pinned_runtime: bool = Field(default=False, exclude=True)
     # Seconds for preparing the session and installing (or reusing) Cline inside the task sandbox.
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
 
@@ -915,31 +910,14 @@ class ClineAgent(SimpleResponsesAPIAgent):
                 "Cline sandbox sessions do not support these host settings: " + ", ".join(host_only)
             )
         access = body.sandbox_access
-        owns_sandbox = access is None
+        if access is None:
+            raise AgentSeedRejectedError("Cline requires sandbox_access from the Environment Server")
         try:
-            if owns_sandbox:
-                if not self.config.sandbox_provider:
-                    raise AgentSeedRejectedError("Cline requires sandbox_access or a configured sandbox_provider")
-                settings = {"workdir": "/app", **self.config.sandbox_config}
-                settings["metadata"] = {
-                    **resolve_provider_metadata(self.config.sandbox_provider, self.server_client.global_config_dict),
-                    **(settings.get("metadata") or {}),
-                    "gym-agent": "cline",
-                    "gym-session": body.agent_session_id[:63],
-                    "gym-rollout": body.episode_id.capture_key[:63],
-                }
-                # Provider TTLs outlive this server: cover installation and the run, plus ten minutes for close.
-                settings.setdefault("ttl_s", self.config.sandbox_install_timeout_seconds + self.config.timeout + 600)
-                spec = SandboxSpec(**settings)
-                workdir, provider_ref = spec.workdir, self.config.sandbox_provider
-            else:
-                if not isinstance(access.connection, DirectSandboxConnection):
-                    raise AgentSeedRejectedError("Cline supports only direct SandboxAccess")
-                if self.config.network_access != "inherit":
-                    raise AgentSeedRejectedError(
-                        "Cline network_access applies only to a sandbox it starts, not a borrowed one"
-                    )
-                workdir, provider_ref = access.workdir, access.connection.provider_config_ref
+            if not isinstance(access.connection, DirectSandboxConnection):
+                raise AgentSeedRejectedError("Cline supports only direct SandboxAccess")
+            if self.config.network_access != "inherit":
+                raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+            workdir, provider_ref = access.workdir, access.connection.provider_config_ref
             if not isinstance(workdir, str):
                 raise AgentSeedRejectedError("Cline sandbox workdir must be an absolute path string")
             path = PurePosixPath(workdir)
@@ -959,26 +937,9 @@ class ClineAgent(SimpleResponsesAPIAgent):
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
         try:
-            if owns_sandbox:
-                if self.config.network_access == "model_only":
-                    options = spec.provider_options or {}
-                    if not isinstance(options, Mapping):
-                        raise AgentSeedRejectedError("Cline sandbox_config.provider_options must be a mapping")
-                    if "network_policy" in options:
-                        raise AgentSeedRejectedError(
-                            "Set network_access or sandbox_config.provider_options.network_policy, not both"
-                        )
-                    try:
-                        policy = restricted_network_policy(
-                            provider.name,
-                            [self.resolve_model_base_url(self.config.model_server.name, trace_context=False)],
-                        )
-                    except ValueError as error:
-                        raise AgentSeedRejectedError(str(error)) from error
-                    spec = replace(spec, provider_options={**options, "network_policy": policy})
-                sandbox = AsyncSandbox(provider)
-            else:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(
+                access.connection.descriptor, provider=provider, owns_provider=True
+            )
         except BaseException:
             try:
                 await provider.aclose()
@@ -1003,25 +964,17 @@ class ClineAgent(SimpleResponsesAPIAgent):
                 sandbox=sandbox,
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
                 workdir=str(path),
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
                 harness="Cline",
             ),
             runtime=f"{RUNTIME_PREFIX}{version}",
         )
         try:
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                restricted = self.config.network_access != "inherit"
-                if owns_sandbox:
-                    await sandbox.start(spec)
-                    if not restricted:
-                        # Restricted setup checks its image prerequisites before creating the workdir.
-                        created = await sandbox.exec(f"mkdir -p -- {shlex.quote(str(path))}", cwd="/", timeout_s=30)
-                        if created.return_code != 0 or created.error_type:
-                            raise RuntimeError(f"Cannot create the Cline sandbox workdir {path}: {created.stderr}")
+                restricted = self.config.upload_pinned_runtime
                 await state.prepare(
                     timeout=self.config.sandbox_install_timeout_seconds,
                     allow_package_install=not restricted,
-                    create_workdir=owns_sandbox and restricted,
                 )
                 await state.install_runtime(
                     version=version,
@@ -1038,7 +991,7 @@ class ClineAgent(SimpleResponsesAPIAgent):
         return state
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
-        """Stop Cline before verification; a borrowed sandbox stays with its Resources Server."""
+        """Stop Cline before verification; a borrowed sandbox stays with its Environment Server."""
         assert isinstance(state, ClineSandboxSession)
         if state.provider_wait_failure is not None:
             observe_failure(state.provider_wait_failure)

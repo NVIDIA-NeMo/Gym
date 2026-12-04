@@ -299,7 +299,7 @@ async def test_an_unjudged_row_records_no_judge_grading(server, judge_replies, t
 def test_several_workers_are_refused_before_launch(server) -> None:
     # Lent sandboxes and session fences live in one worker's memory.
     server.config.num_workers = 2
-    with pytest.raises(ValueError, match="needs num_workers=1: lent sandboxes live in one worker's memory"):
+    with pytest.raises(ValueError, match="needs num_workers=1: pending image uploads live in one worker's memory"):
         refuse_unsupported_num_workers(server)
     server.config.num_workers = 1
     refuse_unsupported_num_workers(server)

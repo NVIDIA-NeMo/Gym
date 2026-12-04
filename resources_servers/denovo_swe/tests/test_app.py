@@ -270,7 +270,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.denovo_swe.app import DeNovoSWEVerifyResponse
+        from environment_servers.swe_repository.denovo_swe import DeNovoSWEVerifyResponse
 
         response = DeNovoSWEVerifyResponse.model_validate(
             self._body()
@@ -289,7 +289,7 @@ class TestVerifyResponseShape:
         assert response.instance_id == "langchain-ai_langgraph-supervisor-py_pr184"
 
     def test_building_from_scratch_without_the_request_fields_fails(self) -> None:
-        from resources_servers.denovo_swe.app import DeNovoSWEVerifyResponse
+        from environment_servers.swe_repository.denovo_swe import DeNovoSWEVerifyResponse
 
         with pytest.raises(Exception):
             DeNovoSWEVerifyResponse.model_validate(
@@ -317,7 +317,7 @@ class TestAntiCheating:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/denovo_swe.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -325,9 +325,9 @@ class TestAntiCheating:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_it_by_default(self) -> None:
-        from resources_servers.denovo_swe.app import DeNovoSWEResourcesServerConfig
+        from environment_servers.swe_repository.denovo_swe import DeNovoSWEWorkspaceConfig
 
-        assert DeNovoSWEResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert DeNovoSWEWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_seed_session_ensures_a_git_repo_before_scrubbing(self) -> None:
         source = self._source()
@@ -355,12 +355,12 @@ class TestMultiWorkerEntrypoint:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/denovo_swe.py").read_text()
 
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = DeNovoSWEResourcesServer.run_webserver()" in source
+        assert "app = DeNovoSWEWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_still_sets_num_workers(self) -> None:
         """Pins the pair: if num_workers is configured, the entrypoint branch must exist."""

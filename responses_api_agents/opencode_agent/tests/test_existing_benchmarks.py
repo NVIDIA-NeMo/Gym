@@ -142,7 +142,7 @@ def _deepswe_agent_config(config: DictConfig) -> OpenCodeAgentConfig:
     )
 
 
-def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deepswe_runs_opencode_sessions_in_the_environment_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _resolve_config("benchmarks/deepswe/opencode.yaml", monkeypatch)
     assert "deepswe_opencode_sandboxed_agent" not in config
     assert list(config.deepswe_opencode_agent.responses_api_agents) == ["opencode_agent"]
@@ -152,7 +152,7 @@ def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: py
     assert agent_config.report_agent_sandbox_oom is True
     # The previous recipe let OpenCode read the repository's AGENTS.md or CLAUDE.md.
     assert agent_config.session_project_config is True
-    # Resources lends its no-network task sandbox; the agent never creates one.
+    # The task Environment Server lends its network-restricted workspace.
     assert agent_config.sandbox_provider is None
     assert agent_config.opencode_config["permission"]["bash"]["*git fetch*"] == "deny"
     resources = get_first_server_config_dict(config, "deepswe_opencode_resources_server")
@@ -161,15 +161,18 @@ def test_deepswe_runs_opencode_sessions_in_the_resources_sandbox(monkeypatch: py
     assert agent_config.resources_server is None
     assert config.environment_server_routes == {"deepswe": "deepswe_environment_server"}
     assert list(resources.allowed_agents) == ["opencode_agent"]
-    assert resources.enforce_agent_no_network is True
-    assert resources.sandbox_model_server.name == agent_config.model_server.name
+    assert "sandbox_provider" not in resources
+    owner = config[resources.workspace_environment.name].environment_servers.swe_repository
+    assert owner.entrypoint == "deepswe.py"
+    assert owner.enforce_agent_no_network is True
+    assert owner.sandbox_model_server.name == agent_config.model_server.name
     environment = config.deepswe_environment_server.environment_servers
     assert list(environment) == ["single_agent_turn"]
     episode = environment.single_agent_turn
     assert episode.agent_server.name == "deepswe_opencode_agent"
     assert episode.resources_server.name == "deepswe_opencode_resources_server"
     # An episode ends before the provider reclaims its agent sandbox.
-    assert agent_config.timeout < episode.default_episode_timeout_seconds <= resources.sandbox_config.ttl_s
+    assert agent_config.timeout < episode.default_episode_timeout_seconds <= owner.sandbox_config.ttl_s
 
 
 @pytest.mark.parametrize("staged", [False, True])

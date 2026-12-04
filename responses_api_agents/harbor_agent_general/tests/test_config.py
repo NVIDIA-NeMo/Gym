@@ -22,7 +22,8 @@ from harbor.models.job.config import JobConfig
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
-from responses_api_agents.harbor_agent_general.app import GYM_ROOT, HarborAgentConfig, temporary_worker_env
+from environment_servers.harbor_general.app import temporary_worker_env
+from responses_api_agents.harbor_agent_general.config import GYM_ROOT, HarborAgentConfig
 
 
 def _config_dict(tmp_path: Path, **job_overrides: object) -> dict:

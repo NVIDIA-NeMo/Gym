@@ -18,8 +18,8 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+import environment_servers.swe_repository.swemer_oml as app
 import resources_servers.swebench.agent_network as agent_network
-import resources_servers.swemer_oml.app as app
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 
@@ -60,7 +60,7 @@ def make_server(monkeypatch):
         monkeypatch.setattr(app, "AsyncSandbox", _RecordingAsyncSandbox)
         # A session's sandbox is made on the provider the server's task sandboxes share; record its spec too.
         monkeypatch.setattr(
-            app.SwemerOmlResourcesServer,
+            app.SwemerOmlWorkspaces,
             "new_task_sandbox",
             lambda self, session_id, spec: _RecordingAsyncSandbox(None),
         )
@@ -69,7 +69,7 @@ def make_server(monkeypatch):
         monkeypatch.setattr(app, "resolve_provider_metadata", lambda *_: {})
         monkeypatch.setattr(agent_network, "resolve_provider_config", lambda *_: {provider: {}})
         monkeypatch.setattr(agent_network, "get_server_url", lambda name: model_url)
-        config = app.SwemerOmlResourcesServerConfig(
+        config = app.SwemerOmlWorkspaceConfig(
             host="",
             port=0,
             name="swemer_oml",
@@ -79,7 +79,7 @@ def make_server(monkeypatch):
             enforce_agent_no_network=enforce,
             sandbox_model_server=MODEL_SERVER if enforce else None,
         )
-        return app.SwemerOmlResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        return app.SwemerOmlWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
     return make
 
@@ -137,9 +137,9 @@ def test_startup_refuses_a_provider_without_network_policies(make_server) -> Non
 def test_config_refuses_the_flag_without_a_model_server_or_with_a_set_policy() -> None:
     base = dict(host="", port=0, name="swemer_oml", entrypoint="", sandbox_provider="sandbox")
     with pytest.raises(ValidationError, match="needs sandbox_model_server"):
-        app.SwemerOmlResourcesServerConfig(**base, sandbox_config={}, enforce_agent_no_network=True)
+        app.SwemerOmlWorkspaceConfig(**base, sandbox_config={}, enforce_agent_no_network=True)
     with pytest.raises(ValidationError, match="not both"):
-        app.SwemerOmlResourcesServerConfig(
+        app.SwemerOmlWorkspaceConfig(
             **base,
             sandbox_config={"provider_options": {"network_policy": {"defaultAction": "deny"}}},
             enforce_agent_no_network=True,
@@ -148,6 +148,6 @@ def test_config_refuses_the_flag_without_a_model_server_or_with_a_set_policy() -
 
 
 def test_config_fields_default_to_open_egress() -> None:
-    fields = app.SwemerOmlResourcesServerConfig.model_fields
+    fields = app.SwemerOmlWorkspaceConfig.model_fields
     assert fields["enforce_agent_no_network"].default is False
     assert fields["sandbox_model_server"].default is None

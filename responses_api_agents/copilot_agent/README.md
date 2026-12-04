@@ -106,7 +106,7 @@ are loaded as Copilot normally does.
 
 ## Lifecycle and ownership
 
-1. The Environment Server asks Resources to seed a task. Resources creates the sandbox.
+1. The Environment Server creates the workspace and grants Resources access to prepare the task.
 2. The Environment Server passes `SandboxAccess` to `/v1/agent_sessions`.
 3. Copilot connects as a borrower and installs or reuses its runtime.
 4. The Environment Server calls the rollout-prefixed `/v1/responses` with the agent-session cookie.
@@ -114,12 +114,11 @@ are loaded as Copilot normally does.
    `process_supervisor.sh`, and records each JSON event line with the time it was seen. Both run with bash.
    Every model call goes to the rollout-prefixed Gym Model Server.
 6. Agent close confirms harness termination, returns observations, removes session files, and disconnects.
-7. The Environment Server asks Resources to verify and close the task session.
+7. The Environment Server asks Resources to verify the task, then closes its workspace.
 
 Harness execution uses `nemo_gym.agents.utils.sandbox_session.SandboxSession`. Each session supports one
 activation; identical retries join it and changed requests are rejected. A disconnected caller does not
-cancel Copilot; session close owns cancellation. Without `SandboxAccess`, configure `sandbox_provider`
-and `sandbox_config` for an agent-owned sandbox (default workdir `/app`). Session setup, including the start of an owned sandbox, must finish within `sandbox_install_timeout_seconds`. Owned sandboxes default to a TTL of the install budget plus the run budget plus 600 seconds; an explicit `ttl_s`, including `null`, is preserved. Check that your provider enforces TTLs. Calls without an agent session and
+cancel Copilot; session close owns cancellation. Copilot requires a grant. Set `sandbox_provider` and `sandbox_config` on the environment or its composed profile. Runtime setup uses `sandbox_install_timeout_seconds`. Calls without an agent session and
 the compatibility `/run` are rejected: Copilot never runs on the Agent Server host.
 
 ## Results and limits
@@ -163,10 +162,5 @@ other unavailable evidence, such as complete tool timing, remains an explicit ga
 
 Response metadata includes `harness_execution: sandbox`, hostname, runner PID, and `copilot_version`.
 
-Owned sandboxes support `network_access: inherit` (default), `model_only`, or `model_and_tools`.
-Restricted values require the preinstalled runtime and OpenSandbox, and allow only the Model Server host
-(Copilot keeps no external tool grants). Policies open every port and path on that host, including co-hosted
-services. Restricted policies on borrowed sandboxes, conflicting explicit provider policies, unsupported
-providers, and unreachable model endpoints are refused before sandbox creation. Borrowed sandboxes retain
-the Resources Server's policy. This setting limits egress; denying built-in web fetch alone does not restrict
+The Environment Server applies the profile's network policy before seed. Restricted Copilot profiles require OpenSandbox and a checksum-pinned preinstalled binary. Copilot consumes only the Model Server's host. This setting limits egress; denying built-in web fetch alone does not restrict
 shell networking. Restricted OpenSandbox enforcement has not been exercised by the unit tests.

@@ -107,14 +107,9 @@ def test_direct_http_is_still_unsupported_but_optional_access_does_not_hide_mcp(
         assert set(agent._sandbox_config(session, rollout_id="rollout-1-a2")["mcp"]) == {grant.name}
 
 
-@pytest.mark.parametrize("borrowed", [True, False])
-async def test_seed_preflights_required_mcp_in_borrowed_or_owned_sandbox(borrowed: bool) -> None:
-    agent = _make_model_server_agent(
-        kilo_version="7.4.15",
-        sandbox_provider="sandbox",
-        sandbox_config={"image": "test", "metadata": {"team": "benchmark", "gym-agent": "wrong"}},
-    )
-    body = seed(borrowed=borrowed)
+async def test_seed_preflights_required_mcp_in_the_borrowed_workspace() -> None:
+    agent = _make_model_server_agent(kilo_version="7.4.15")
+    body = seed(borrowed=True)
     body.tool_accesses = [mcp(), mcp("optional", required=False)]
     sandbox, provider = AsyncMock(), AsyncMock()
     sandbox.sandbox_id = "sbx-1"
@@ -129,7 +124,6 @@ async def test_seed_preflights_required_mcp_in_borrowed_or_owned_sandbox(borrowe
 
     with (
         patch(f"{APP}.resolve_provider_config", return_value={}),
-        patch(f"{APP}.resolve_provider_metadata", return_value={"owner": "provider", "team": "default"}),
         patch(f"{APP}.get_global_config_dict", return_value={}),
         patch(f"{APP}.create_provider", return_value=provider),
         patch(f"{APP}.AsyncSandbox", return_value=sandbox) as api,
@@ -142,42 +136,25 @@ async def test_seed_preflights_required_mcp_in_borrowed_or_owned_sandbox(borrowe
     assert events == ["installed", "preflight"]
     assert session.required_mcp_servers == ("task.tools",)
     assert "Bearer task-token" in session.mcp_header_values
-    assert session.session.owns_sandbox is not borrowed
+    assert not session.session.owns_sandbox
     config = json.loads(prepare.await_args.kwargs["config"])
     assert set(config["mcp"]) == {"task.tools", "optional"}
     assert config["mcp"]["task.tools"]["headers"]["Authorization"] == "Bearer task-token"
-    if borrowed:
-        api.connect.assert_awaited_once_with({"id": "task"}, provider=provider)
-        sandbox.start.assert_not_awaited()
-    else:
-        api.connect.assert_not_awaited()
-        spec = sandbox.start.await_args.args[0]
-        assert spec.workdir == "/app"
-        assert spec.ttl_s == 2 * agent.config.setup_timeout + agent.config.timeout + 600
-        assert spec.metadata == {
-            "owner": "provider",
-            "team": "benchmark",
-            "gym-agent": "kilocode",
-            "gym-session": "session-1",
-            "gym-rollout": "rollout-1-a2",
-        }
-        assert agent.config.sandbox_config["metadata"]["gym-agent"] == "wrong"
+    api.connect.assert_awaited_once_with({"id": "task"}, provider=provider)
+    sandbox.start.assert_not_awaited()
 
 
-async def test_optional_mcp_grants_skip_preflight_in_owned_sandbox_with_null_metadata() -> None:
-    agent = _make_model_server_agent(
-        kilo_version="7.4.15", sandbox_provider="sandbox", sandbox_config={"image": "test", "metadata": None}
-    )
-    body = seed(borrowed=False)
+async def test_optional_mcp_grants_skip_preflight_in_the_borrowed_workspace() -> None:
+    agent = _make_model_server_agent(kilo_version="7.4.15")
+    body = seed(borrowed=True)
     body.tool_accesses = [mcp("optional", required=False)]
     sandbox = AsyncMock()
     sandbox.exec.return_value = SandboxExecResult(return_code=0, stdout="", stderr="")
     with (
         patch(f"{APP}.resolve_provider_config", return_value={}),
-        patch(f"{APP}.resolve_provider_metadata", return_value={}),
         patch(f"{APP}.get_global_config_dict", return_value={}),
         patch(f"{APP}.create_provider", return_value=AsyncMock()),
-        patch(f"{APP}.AsyncSandbox", return_value=sandbox),
+        patch(f"{APP}.AsyncSandbox.connect", new_callable=AsyncMock, return_value=sandbox),
         patch.object(KiloSandboxSession, "install_runtime", new_callable=AsyncMock),
         patch.object(KiloSandboxSession, "prepare_mcp", new_callable=AsyncMock) as prepare,
     ):
@@ -185,25 +162,19 @@ async def test_optional_mcp_grants_skip_preflight_in_owned_sandbox_with_null_met
     # An unreachable optional server must not fail seed, so no readiness preflight runs.
     prepare.assert_not_awaited()
     assert session.required_mcp_servers == ()
-    spec = sandbox.start.await_args.args[0]
-    assert spec.ttl_s == agent.config.setup_timeout + agent.config.timeout + 600
-    assert spec.metadata == {"gym-agent": "kilocode", "gym-session": "session-1", "gym-rollout": "rollout-1-a2"}
+    sandbox.start.assert_not_awaited()
 
 
-@pytest.mark.parametrize("borrowed", [True, False])
 @pytest.mark.parametrize("cleanup_fails", [True, False])
-async def test_failed_required_mcp_seed_cleans_up_and_retains_state_when_cleanup_fails(
-    borrowed: bool, cleanup_fails: bool
-) -> None:
-    agent = _make_model_server_agent(kilo_version="7.4.15", sandbox_provider="sandbox")
-    body = seed(borrowed=borrowed)
+async def test_failed_required_mcp_seed_cleans_up_and_retains_state_when_cleanup_fails(cleanup_fails: bool) -> None:
+    agent = _make_model_server_agent(kilo_version="7.4.15")
+    body = seed(borrowed=True)
     body.tool_accesses = [mcp()]
     sandbox = AsyncMock()
     sandbox.exec.return_value = SandboxExecResult(return_code=0, stdout="", stderr="")
     preflight_error = RuntimeError("required MCP server unavailable")
     with (
         patch(f"{APP}.resolve_provider_config", return_value={}),
-        patch(f"{APP}.resolve_provider_metadata", return_value={}),
         patch(f"{APP}.get_global_config_dict", return_value={}),
         patch(f"{APP}.create_provider", return_value=AsyncMock()),
         patch(f"{APP}.AsyncSandbox", return_value=sandbox) as api,
@@ -221,7 +192,7 @@ async def test_failed_required_mcp_seed_cleans_up_and_retains_state_when_cleanup
     close.assert_awaited_once_with(timeout=agent.config.session_close_timeout_seconds)
     if cleanup_fails:
         assert error.value.error is preflight_error
-        assert error.value.state.session.owns_sandbox is not borrowed
+        assert not error.value.state.session.owns_sandbox
         assert error.value.state.required_mcp_servers == ("task.tools",)
     else:
         assert error.value is preflight_error

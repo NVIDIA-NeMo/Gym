@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from environment_servers.terminal_bench_4 import lifecycle
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import NeMoGymResponse
-from resources_servers.terminal_bench_4 import lifecycle
 from resources_servers.terminal_bench_4.models import (
     AgentTermination,
     SandboxedVerifyRequest,

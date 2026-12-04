@@ -13,7 +13,18 @@ import yaml
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
-import resources_servers.deepswe.app as app_module
+import environment_servers.swe_repository.deepswe as app_module
+from environment_servers.swe_repository.deepswe import (
+    TEST_DEADLINE,
+    DeepSWESeedSessionRequest,
+    DeepSWEVerifyRequest,
+    DeepSWEVerifyResponse,
+    DeepSWEWorkspaceConfig,
+    DeepSWEWorkspaces,
+    VerifierResult,
+    _resolve_task,
+    _resolve_task_id,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -43,17 +54,6 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
-from resources_servers.deepswe.app import (
-    TEST_DEADLINE,
-    DeepSWEResourcesServer,
-    DeepSWEResourcesServerConfig,
-    DeepSWESeedSessionRequest,
-    DeepSWEVerifyRequest,
-    DeepSWEVerifyResponse,
-    VerifierResult,
-    _resolve_task,
-    _resolve_task_id,
-)
 from resources_servers.deepswe.prepare import DEFAULT_RIPGREP_PATH, RIPGREP_SHA256
 from resources_servers.deepswe.task_store import task_collect_hook, task_id, task_image
 
@@ -73,8 +73,8 @@ def _config(
     agent_policy: dict | None = None,
     verification_policy: dict | None = None,
     classification: dict | None = None,
-) -> DeepSWEResourcesServerConfig:
-    return DeepSWEResourcesServerConfig(
+) -> DeepSWEWorkspaceConfig:
+    return DeepSWEWorkspaceConfig(
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -137,7 +137,7 @@ def test_stage_policy_rejects_unsupported_class_actions(task_assets: Path, stage
     policy = {"by_failure_class": {"evaluation": action}}
     override = {"default_policy": policy} if stage is None else {"by_stage": {stage: policy}}
     with pytest.raises(ValueError, match="policy supports only"):
-        DeepSWEResourcesServerConfig.model_validate(_config(task_assets).model_dump() | {"outcome_policy": override})
+        DeepSWEWorkspaceConfig.model_validate(_config(task_assets).model_dump() | {"outcome_policy": override})
 
 
 def test_agent_failure_policy_rejects_unregistered_failure_kind(task_assets: Path) -> None:
@@ -171,7 +171,7 @@ def test_model_endpoint_is_the_only_added_egress_target(
     config.sandbox_model_server = ModelServerRef(type="responses_api_models", name="policy_model")
 
     monkeypatch.setattr(
-        "resources_servers.deepswe.app.get_global_config_dict",
+        "environment_servers.swe_repository.deepswe.get_global_config_dict",
         lambda: {"policy_model": {"responses_api_agents": {"model": {"host": "model.internal", "port": 8000}}}},
     )
     config.sandbox_config = {
@@ -182,7 +182,7 @@ def test_model_endpoint_is_the_only_added_egress_target(
             }
         }
     }
-    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
     assert server._provider_options(phase="agent")["network_policy"] == {
         "defaultAction": "deny",
@@ -198,10 +198,10 @@ def test_loopback_model_endpoint_is_rejected(monkeypatch: MonkeyPatch, task_asse
     config.sandbox_model_server = ModelServerRef(type="responses_api_models", name="policy_model")
 
     monkeypatch.setattr(
-        "resources_servers.deepswe.app.get_global_config_dict",
+        "environment_servers.swe_repository.deepswe.get_global_config_dict",
         lambda: {"policy_model": {"responses_api_agents": {"model": {"host": "127.0.0.1", "port": 8000}}}},
     )
-    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
     with pytest.raises(ValueError, match="loopback model host"):
         server._provider_options(phase="agent")
@@ -210,7 +210,7 @@ def test_loopback_model_endpoint_is_rejected(monkeypatch: MonkeyPatch, task_asse
 def test_network_policy_is_scoped_to_agent_sandbox(task_assets: Path, tmp_path: Path) -> None:
     config = _config(task_assets)
     config.sandbox_config = {"provider_options": {"network_policy": {"defaultAction": "allow", "egress": []}}}
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=config,
         server_client=MagicMock(spec=ServerClient),
     )
@@ -235,7 +235,7 @@ async def test_create_sandbox_scales_phase_limits_from_task_toml(
     phase: str,
     expected_resources: SandboxResources,
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -261,7 +261,7 @@ async def test_create_sandbox_allows_resource_multiplier_and_explicit_overrides(
     config.task_cpu_multiplier = 1.5
     config.task_memory_multiplier = 1.25
     config.sandbox_config = {"resources": {"memory_mib": 20000}}
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=config,
         server_client=MagicMock(spec=ServerClient),
     )
@@ -280,7 +280,7 @@ async def test_create_sandbox_allows_resource_multiplier_and_explicit_overrides(
 async def test_golden_verify_passes_structured_result(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -325,7 +325,7 @@ async def test_golden_verify_passes_structured_result(
 async def test_rollout_collects_committed_patch_and_verifies_in_fresh_sandbox(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -364,7 +364,7 @@ async def test_rollout_collects_committed_patch_and_verifies_in_fresh_sandbox(
 
 
 async def test_collect_model_patch_executes_upstream_hook(task_assets: Path) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -392,7 +392,7 @@ async def test_collect_model_patch_executes_upstream_hook(task_assets: Path) -> 
 async def test_rollout_collect_failure_is_structured_and_cleans_up(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -422,7 +422,7 @@ async def test_rollout_collect_failure_is_structured_and_cleans_up(
 async def test_rollout_without_seed_returns_incomplete_result(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -445,7 +445,7 @@ async def test_rollout_without_seed_returns_incomplete_result(
 async def test_incomplete_verification_is_a_typed_masked_failure_that_keeps_the_patch(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=AsyncMock()))
     monkeypatch.setattr(
         server,
@@ -485,7 +485,7 @@ async def test_long_verifier_diagnostic_is_bounded_and_keeps_the_patch(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
     """A diagnostic longer than the failure event allows is truncated there; the result and patch survive."""
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=AsyncMock()))
     long_error = "provider said: " + "x" * 5000
     monkeypatch.setattr(server, "_run_verifier", AsyncMock(side_effect=RuntimeError(long_error)))
@@ -535,9 +535,7 @@ async def test_verifier_reward_json_must_hold_a_binary_reward(
     expected_error: str | None,
 ) -> None:
     """Only an object with a real 0 or 1 reward is a verdict; anything else leaves the evaluation incomplete."""
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
     sandbox = AsyncMock()
     artifacts = {"ctrf.json": "{}", "run.log": "log"}
@@ -577,7 +575,7 @@ def test_conflicting_task_ids_fail() -> None:
 
 
 def test_request_image_matches_pinned_task_image(task_assets: Path) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -589,7 +587,7 @@ def test_request_image_matches_pinned_task_image(task_assets: Path) -> None:
 
 
 def test_request_image_must_match_pinned_task_image(task_assets: Path) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -609,7 +607,7 @@ def _rollout_server(task_assets: Path, monkeypatch: MonkeyPatch, *, verifier_res
     """A server past its agent phase: the committed patch is collected, and each verifier attempt gets a fresh sandbox
     from ``sandboxes`` (or a new mock) and the next of ``verifier_results`` (a result or an exception)."""
     config = _config(task_assets, golden=False).model_copy(update=overrides)
-    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     agent_sandbox = AsyncMock()
     agent_sandbox.serialize.return_value = {"sandbox_id": "agent-sandbox", "workdir": "/app"}
     created = [agent_sandbox, *(sandboxes if sandboxes is not None else [AsyncMock() for _ in verifier_results])]
@@ -766,7 +764,7 @@ async def test_a_saved_patch_is_reverified_on_a_fresh_sandbox_without_its_agent_
 ) -> None:
     import hashlib
 
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -802,7 +800,7 @@ async def test_a_saved_patch_is_reverified_on_a_fresh_sandbox_without_its_agent_
 async def test_without_a_saved_patch_a_missing_agent_session_is_still_lost(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -835,9 +833,7 @@ def _agent_oom_request(*, sandbox_id: str = "agent-sandbox") -> dict:
 async def test_empty_agent_response_can_still_receive_a_completed_verifier_zero(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     agent_sandbox = AsyncMock()
     agent_sandbox.serialize.return_value = {"sandbox_id": "agent-sandbox"}
     verifier_sandbox = AsyncMock()
@@ -892,7 +888,7 @@ async def test_confirmed_agent_sandbox_oom_applies_policy_without_collecting_or_
     expected_action: OutcomeAction,
     failure_class: FailureClass,
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=False,
@@ -971,7 +967,7 @@ async def test_confirmed_agent_sandbox_oom_applies_policy_without_collecting_or_
 
 @pytest.mark.parametrize("saved_patch", [False, True])
 async def test_agent_sandbox_oom_zero_requires_a_seeded_session(task_assets: Path, saved_patch: bool) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=False,
@@ -998,7 +994,7 @@ async def test_agent_sandbox_oom_zero_requires_a_seeded_session(task_assets: Pat
 
 
 async def test_agent_sandbox_oom_zero_cannot_grade_a_golden_patch(task_assets: Path) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=True,
@@ -1017,7 +1013,7 @@ async def test_agent_sandbox_oom_zero_cannot_grade_a_golden_patch(task_assets: P
 
 
 async def test_agent_sandbox_oom_zero_requires_matching_sandbox(task_assets: Path, monkeypatch: MonkeyPatch) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=False,
@@ -1052,7 +1048,7 @@ async def test_agent_sandbox_oom_zero_requires_matching_sandbox(task_assets: Pat
 async def test_sandbox_loss_without_agent_execution_proof_fails_instead_of_scoring(
     task_assets: Path, monkeypatch: MonkeyPatch, failure_phase: str, failure_kind: str
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=False,
@@ -1094,9 +1090,7 @@ async def test_sandbox_loss_without_agent_execution_proof_fails_instead_of_scori
 async def test_verifier_status_timeout_propagates_without_scoring(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     stage_verifier = AsyncMock()
     monkeypatch.setattr(server, "_stage_verifier", stage_verifier)
     task = server._task_store.get("example-task")
@@ -1118,9 +1112,7 @@ async def test_verifier_status_timeout_propagates_without_scoring(
 async def test_unclassified_verifier_timeout_preserves_its_exception(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
     task = server._task_store.get("example-task")
     sandbox = AsyncMock()
@@ -1141,9 +1133,7 @@ async def test_unclassified_verifier_timeout_preserves_its_exception(
 async def test_non_oom_verifier_failure_never_returns_an_unmasked_main_row(
     task_assets: Path, monkeypatch: MonkeyPatch, failure: str
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     agent_sandbox = AsyncMock()
     agent_sandbox.serialize.return_value = {"sandbox_id": "agent-sandbox"}
     verifier_sandbox = AsyncMock()
@@ -1202,9 +1192,7 @@ async def test_verifier_requires_completed_command_and_valid_artifacts(
     ctrf_json: str,
     expected_error: str | None,
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
     sandbox = AsyncMock()
 
@@ -1259,9 +1247,7 @@ def _test_run(return_code: int, *, error_type: str | None = None, notice: bool =
 async def test_tests_stopped_at_their_limit_score_the_model_patch_zero_and_leave_a_golden_patch_ungraded(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, golden: bool, return_code: int
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
     sandbox = AsyncMock()
     sandbox.exec.side_effect = _test_run(return_code)
@@ -1347,7 +1333,7 @@ async def test_a_lost_exec_stream_is_graded_from_the_exit_status_the_command_sav
 
 
 def _verify_server(task_assets: Path, monkeypatch: MonkeyPatch, **policy: dict) -> tuple:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False, **policy), server_client=MagicMock(spec=ServerClient)
     )
     agent_sandbox = AsyncMock()
@@ -1359,7 +1345,7 @@ def _verify_server(task_assets: Path, monkeypatch: MonkeyPatch, **policy: dict) 
     return server, verifier_sandbox
 
 
-def _assert_deadline_observed(response: DeepSWEVerifyResponse, log, server: DeepSWEResourcesServer) -> None:
+def _assert_deadline_observed(response: DeepSWEVerifyResponse, log, server: DeepSWEWorkspaces) -> None:
     """The same deadline evidence is recorded whichever action the policy selects."""
     limit = server._task_store.get("example-task").config.verifier.timeout_sec
     assert response.reward == 0.0
@@ -1445,7 +1431,7 @@ async def test_the_deadlines_own_rule_and_an_explicit_fail_decide_over_the_bound
 def test_the_deadline_default_is_a_counted_zero_without_any_policy_configured(task_assets: Path) -> None:
     config = _config(task_assets).model_dump()
     config.pop("outcome_policy")
-    built = DeepSWEResourcesServerConfig(**config)
+    built = DeepSWEWorkspaceConfig(**config)
 
     decision = choose_stage_outcome(
         failure_kind=TEST_DEADLINE, http_status=None, stage="verification", config=built.outcome_policy
@@ -1488,7 +1474,7 @@ def test_the_deadline_is_classified_as_the_models_and_a_classification_override_
 async def test_verifier_artifact_probe_distinguishes_missing_file_from_failure(
     task_assets: Path, tmp_path: Path, status: tuple[int, str | None]
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=status[0], error_type=status[1])
     artifact = tmp_path / "reward.json"
@@ -1543,7 +1529,7 @@ def _sandbox_failure(kind: str, reason: str) -> NgFailureEvent:
 async def test_agent_oom_scoring_requires_matching_canonical_execution_evidence(
     task_assets: Path, monkeypatch: MonkeyPatch, invalid: str, action: str
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False, agent_policy={"by_failure_kind": {PROVIDER_OOM_KILLED: action}}),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -1623,9 +1609,7 @@ async def test_agent_oom_scoring_requires_matching_canonical_execution_evidence(
 async def test_failed_agent_git_setup_cannot_start_a_session(
     task_assets: Path, monkeypatch: MonkeyPatch, return_code: int, error_type: str | None
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=return_code, error_type=error_type, stderr="setup failed")
     monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
@@ -1658,7 +1642,7 @@ async def test_ripgrep_is_staged_readable_into_the_agent_sandbox(
     ripgrep.write_bytes(b"rg")
     config = _config(task_assets, golden=False)
     config.agent_ripgrep_path = ripgrep
-    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
     monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
@@ -1684,7 +1668,7 @@ async def test_ripgrep_is_staged_readable_into_the_agent_sandbox(
 
 
 async def test_ripgrep_uploads_are_limited_to_two_per_server(task_assets: Path, tmp_path: Path) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     entered = asyncio.Queue()
     release = asyncio.Event()
     active = 0
@@ -1722,7 +1706,7 @@ async def test_ripgrep_uploads_are_limited_to_two_per_server(task_assets: Path, 
 async def test_ripgrep_upload_timeout_retries_once_at_a_fresh_path_before_publication(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, typed: bool
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
     error = _sandbox_failure(PROVIDER_IO_TIMEOUT, "upload timed out") if typed else TimeoutError("upload timed out")
@@ -1748,7 +1732,7 @@ async def test_ripgrep_upload_timeout_retries_once_at_a_fresh_path_before_public
 async def test_two_ripgrep_upload_timeouts_propagate_without_publication(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, typed: bool
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
     errors = [
@@ -1773,7 +1757,7 @@ async def test_two_ripgrep_upload_timeouts_propagate_without_publication(
 async def test_ripgrep_non_timeout_failure_is_not_retried_or_published(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch, failure: str
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=0, error_type=None, stderr="")
     error = {
@@ -1802,7 +1786,7 @@ async def test_ripgrep_non_timeout_failure_is_not_retried_or_published(
 async def test_ripgrep_setup_reports_exec_status_and_does_not_retry_failed_commands(
     task_assets: Path, tmp_path: Path, stage: str, return_code: int, error_type: str | None
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     failed = SimpleNamespace(return_code=return_code, error_type=error_type, stderr="setup failed")
     ok = SimpleNamespace(return_code=0, error_type=None, stderr="")
@@ -1827,7 +1811,7 @@ async def test_the_verifier_sandbox_gets_no_ripgrep(
     ripgrep.write_bytes(b"rg")
     config = _config(task_assets, golden=False)
     config.agent_ripgrep_path = ripgrep
-    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: MagicMock())
@@ -1845,7 +1829,7 @@ async def test_a_failed_ripgrep_staging_cannot_start_a_session(
     ripgrep.write_bytes(b"rg")
     config = _config(task_assets, golden=False)
     config.agent_ripgrep_path = ripgrep
-    server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     ok = SimpleNamespace(return_code=0, error_type=None, stderr="")
     sandbox.exec.side_effect = [ok, ok, SimpleNamespace(return_code=1, error_type=None, stderr="read-only")]
@@ -1867,16 +1851,14 @@ def test_a_missing_ripgrep_refuses_to_start_the_server(task_assets: Path, tmp_pa
     config = _config(task_assets, golden=False)
     config.agent_ripgrep_path = tmp_path / "rg"
     with pytest.raises(ValueError, match=re.escape("run `gym eval prepare --benchmark deepswe/opencode`")):
-        DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        DeepSWEWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 @pytest.mark.parametrize("return_code,error_type", [(1, None), (0, "timeout")])
 async def test_failed_patch_capture_is_never_downloaded(
     task_assets: Path, return_code: int, error_type: str | None
 ) -> None:
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(
         return_code=return_code, error_type=error_type, stdout="", stderr="failed"
@@ -1889,7 +1871,7 @@ async def test_failed_patch_capture_is_never_downloaded(
 async def test_verifier_timeout_cause_survives_the_masked_failure_report(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     error = TimeoutError("verifier request timed out")
     sandbox.exec.side_effect = error
@@ -1920,7 +1902,7 @@ async def test_verifier_timeout_cause_survives_the_masked_failure_report(
 async def test_diagnostic_oom_event_without_execution_observation_does_not_choose_a_score(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=False,
@@ -2005,7 +1987,7 @@ async def test_registered_verifier_command_deadline_is_not_retried(
 async def test_nonzero_verifier_without_a_verdict_remains_retryable(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEWorkspaces(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
     monkeypatch.setattr(server, "_stage_verifier", AsyncMock())
     sandbox = AsyncMock()
     sandbox.exec.return_value = SimpleNamespace(return_code=1, error_type=None, stdout="", stderr="no verdict")
@@ -2023,9 +2005,7 @@ async def test_saved_patch_recovery_keeps_diagnostic_failure_without_grading_fro
 ) -> None:
     import hashlib
 
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=False), server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=sandbox))
     collect = AsyncMock()
@@ -2059,7 +2039,7 @@ async def test_saved_patch_recovery_keeps_diagnostic_failure_without_grading_fro
 async def test_rejected_oom_evidence_stops_only_its_owned_seeded_session(
     task_assets: Path, monkeypatch: MonkeyPatch, invalid: str, action: str
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(task_assets, golden=False, agent_policy={"by_failure_kind": {PROVIDER_OOM_KILLED: action}}),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -2093,7 +2073,7 @@ async def test_rejected_oom_evidence_stops_only_its_owned_seeded_session(
 async def test_rejected_oom_evidence_keeps_its_original_error_when_owned_cleanup_fails(
     task_assets: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    server = DeepSWEResourcesServer(
+    server = DeepSWEWorkspaces(
         config=_config(
             task_assets,
             golden=False,
@@ -2122,6 +2102,11 @@ async def test_rejected_oom_evidence_keeps_its_original_error_when_owned_cleanup
     assert caught.value is original and caught.value.__cause__ is cause
     owned.stop.assert_awaited_once()
     assert "owned" not in server._agent_sessions
+    assert server._session_id_to_sandbox["owned"] is owned
+    owned.stop.side_effect = None
+    await server.shutdown()
+    assert owned.stop.await_count == 2
+    assert "owned" not in server._session_id_to_sandbox
 
 
 @pytest.mark.parametrize("action,attempts", [("retry", 3), ("fail", 1)])
@@ -2164,7 +2149,7 @@ async def test_verifier_uses_shared_class_override_for_actions_and_saved_result(
 ) -> None:
     errors = [_sandbox_failure("provider_unavailable", f"verifier unavailable {i}") for i in range(3)]
     server, _ = _rollout_server(task_assets, monkeypatch, verifier_results=errors)
-    server.config = DeepSWEResourcesServerConfig.model_validate(
+    server.config = DeepSWEWorkspaceConfig.model_validate(
         server.config.model_dump()
         | {
             "outcome_policy": {
@@ -2211,11 +2196,9 @@ def _close_body(seed: ResourcesSeedSessionRequest) -> dict:
 
 def _session_server(
     task_assets: Path, monkeypatch: MonkeyPatch, *, golden: bool = False
-) -> tuple[DeepSWEResourcesServer, list[AsyncMock], AsyncMock]:
+) -> tuple[DeepSWEWorkspaces, list[AsyncMock], AsyncMock]:
     """A server whose sandboxes are fakes, registered with their session as the real start does."""
-    server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient)
-    )
+    server = DeepSWEWorkspaces(config=_config(task_assets, golden=golden), server_client=MagicMock(spec=ServerClient))
     sandboxes: list[AsyncMock] = []
 
     async def create_sandbox(task, *, phase: str, session_id: str | None = None) -> AsyncMock:

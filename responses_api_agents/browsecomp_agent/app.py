@@ -71,17 +71,15 @@ from nemo_gym.core import (
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    BorrowedSandbox,
     DirectHTTPToolAccess,
     MCPToolAccess,
 )
@@ -434,26 +432,19 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
                 "set resources_tool_transports: [direct_http] for a tool-using benchmark"
             )
         tool_access = next(iter(direct_accesses), None)
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir")
-            if provider_ref is None:
-                raise AgentSeedRejectedError("BrowseComp requires sandbox_access or sandbox_provider")
-        else:
-            connection = body.sandbox_access.connection
-            if not isinstance(connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("BrowseComp supports only direct sandbox connections")
-            if body.sandbox_access.user is not None or body.sandbox_access.env:
-                raise AgentSeedRejectedError("BrowseComp does not support task-specific sandbox users or environment")
-            provider_ref = connection.provider_config_ref
-            workdir = body.sandbox_access.workdir
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("BrowseComp requires sandbox_access from the Environment Server")
+        connection = body.sandbox_access.connection
+        if not isinstance(connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("BrowseComp supports only direct sandbox connections")
+        if body.sandbox_access.user is not None or body.sandbox_access.env:
+            raise AgentSeedRejectedError("BrowseComp does not support task-specific sandbox users or environment")
+        provider_ref = connection.provider_config_ref
+        workdir = body.sandbox_access.workdir
         if not isinstance(workdir, str) or not workdir.startswith("/"):
             raise AgentSeedRejectedError("BrowseComp requires an absolute sandbox workdir")
         try:
             provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
-            if owns_sandbox:
-                SandboxSpec(**self.config.sandbox_config)
         except (TypeError, ValueError) as error:
             # Every seed would fail the same way, so a retryable 500 would only repeat it for each episode.
             raise AgentSeedRejectedError(f"BrowseComp sandbox provider is not usable: {error}") from error
@@ -477,49 +468,24 @@ class BrowsecompAgent(SimpleResponsesAPIAgent):
             provider = create_provider(provider_config)
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(f"BrowseComp sandbox provider is not usable: {error}") from error
-        if owns_sandbox:
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await BorrowedSandbox.connect(connection.descriptor, provider=provider, owns_provider=True)
+        except BaseException:
+            await provider.aclose()
+            raise
         state = BrowsecompSandboxSession(
             request=body,
             session=SandboxSession(
                 sandbox=sandbox,
                 workdir=workdir,
                 session_dir=f"/tmp/nemo-gym-browsecomp-sessions/{uuid4().hex}",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
                 harness="BrowseComp",
             ),
             tool_access=tool_access,
             resources_cookies=dict(tool_access.cookies) if tool_access else {},
         )
         try:
-            if owns_sandbox:
-                spec = dict(self.config.sandbox_config)
-                spec["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, get_global_config_dict()),
-                    **(spec.get("metadata") or {}),
-                    "agent_session_id": body.agent_session_id[:63],
-                }
-                spec.setdefault(
-                    "ttl_s",
-                    self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
-                )
-                # Retain ownership before start: failed file delivery can also fail its automatic stop.
-                started = time.monotonic()
-                await sandbox.start(SandboxSpec(**spec))
-                state.started_at = time.monotonic()
-                LOG.info(
-                    "[browsecomp][sandbox_start] role=agent session=%s provider=%s id=%s start_s=%.3f",
-                    body.agent_session_id,
-                    sandbox.provider_name,
-                    sandbox.sandbox_id,
-                    state.started_at - started,
-                )
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:

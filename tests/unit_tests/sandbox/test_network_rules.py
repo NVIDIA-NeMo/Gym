@@ -215,7 +215,7 @@ TABLE = [
     ("apptainer", {"inherit"}, "same_host"),
     ("bwrap", {"inherit"}, "same_host"),
     ("enroot", {"inherit"}, "same_host"),
-    ("local", {"inherit"}, "never"),
+    ("local", {"inherit"}, "same_host"),
     ("ecs_fargate", {"inherit"}, "same_host"),
 ]
 BUILT_IN_PROVIDERS = sorted(registry._BUILTIN_PROVIDER_LOADERS)

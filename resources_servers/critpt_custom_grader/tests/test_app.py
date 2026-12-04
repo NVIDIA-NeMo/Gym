@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
+from environment_servers.critpt_custom_grader import app as adapter
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.client import ServerClient
 from nemo_gym.config import (
@@ -34,7 +35,6 @@ from nemo_gym.server_runtime import (
     base_server,
     check_resources_session_contract,
 )
-from resources_servers.critpt_custom_grader import app as adapter
 from resources_servers.critpt_custom_grader import task_data as task_schema
 from resources_servers.critpt_custom_grader.execution import (
     FAILED_CATEGORIES,
@@ -204,7 +204,7 @@ def make_server():
             startup_probe=False,
             **overrides,
         )
-        server = adapter.CritPtCustomGraderServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server = adapter.CritPtWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
         fake = MagicMock()
         fake.grade = AsyncMock(return_value=grade if grade is not None else verdict())
         fake.shutdown = AsyncMock(return_value=None)
@@ -731,7 +731,7 @@ def probing_server(provider, *, startup_probe=True, **spec_fields):
         execution={"exec_user": "grader"},
         startup_probe=startup_probe,
     )
-    return adapter.CritPtCustomGraderServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return adapter.CritPtWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 # --- review regressions ------------------------------------------------------------------------- #
@@ -1109,7 +1109,7 @@ async def test_startup_builds_the_grader_from_the_execution_policy_and_compariso
         comparison={"default_rtol": "1e-6", "default_atol": "1e-9"},
         startup_probe=False,
     )
-    server = adapter.CritPtCustomGraderServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = adapter.CritPtWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     await server.startup()
     (provider,) = ScriptedProvider.instances
     grader_class.assert_called_once()
@@ -2074,7 +2074,7 @@ def test_contributed_yaml_loads_actual_server_schemas(operator_yaml, monkeypatch
     monkeypatch.setattr(base_server, "get_global_config_dict", reader)
     loaded = {}
     for name, server_class, config_class in (
-        (GRADER_NAME, adapter.CritPtCustomGraderServer, adapter.CritPtCustomGraderConfig),
+        (GRADER_NAME, adapter.CritPtWorkspaces, adapter.CritPtCustomGraderConfig),
         (AGENT_NAME, SimpleAgent, SimpleAgentConfig),
     ):
         selector = MagicMock(return_value=name)
@@ -2399,3 +2399,39 @@ def test_unbounded_envelope_bytes_still_enforce_json_structure_and_types():
         nested = [nested]
     with pytest.raises(ValueError, match="structure"):
         task_schema.bounded_json(nested, max_bytes=None)
+
+
+async def test_public_verifier_keeps_input_private_and_calls_the_workspace_owner(make_server, caplog):
+    from types import SimpleNamespace
+
+    from resources_servers.critpt_custom_grader.app import CritPtCustomGraderServer, CritPtInterfaceConfig
+
+    _, service, grader = make_server()
+
+    async def forward(*, server_name, url_path, data, headers, cookies, _resend_after_disconnect):
+        assert server_name == "owner" and not _resend_after_disconnect
+        status, result = await post(service, url_path, raw=data)
+        return SimpleNamespace(
+            status=status,
+            headers={"Content-Type": "application/json"},
+            read=AsyncMock(return_value=json.dumps(result).encode()),
+        )
+
+    relay = MagicMock(spec=ServerClient)
+    relay.post = forward
+    public = CritPtCustomGraderServer(
+        config=CritPtInterfaceConfig(
+            host="127.0.0.1",
+            port=8001,
+            entrypoint="app.py",
+            name="scorer",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        ),
+        server_client=relay,
+    ).setup_webserver()
+    status, result = await post(public, "/verify", payload())
+    assert status == 200 and result["scored"] and result["reward"] == 1.0
+    grader.grade.assert_awaited_once()
+    status, error = await post(public, "/verify", raw=b'{"private_canary":')
+    assert status == 422 and "private_canary" not in str(error) and "private_canary" not in caplog.text
+    grader.grade.assert_awaited_once()

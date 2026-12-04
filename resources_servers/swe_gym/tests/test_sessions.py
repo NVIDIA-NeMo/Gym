@@ -19,12 +19,12 @@ from unittest.mock import AsyncMock, MagicMock
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
+from environment_servers.swe_repository import swe_gym as swe_gym_app
+from environment_servers.swe_repository.swe_gym import SWEGymWorkspaceConfig, SWEGymWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, check_resources_session_contract
-from resources_servers.swe_gym import app as swe_gym_app
-from resources_servers.swe_gym.app import SWEGymResourcesServer, SWEGymResourcesServerConfig
 from resources_servers.swe_gym.verification import VerificationResult
 from resources_servers.swebench.patch_capture import PatchCapture
 
@@ -51,7 +51,7 @@ _RESPONSE = {
 _VERIFY = _ROW | {"responses_create_params": {"input": "Fix it"}, "response": _RESPONSE}
 
 
-def _server(monkeypatch: MonkeyPatch) -> tuple[SWEGymResourcesServer, list[MagicMock]]:
+def _server(monkeypatch: MonkeyPatch) -> tuple[SWEGymWorkspaces, list[MagicMock]]:
     """A server whose sandboxes are fakes, with the agent's patch capture and the grading run stubbed."""
     sandboxes: list[MagicMock] = []
 
@@ -59,6 +59,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[SWEGymResourcesServer, list[Magic
         sandbox = MagicMock()
         sandbox._handle = SandboxHandle(sandbox_id=f"sb-{len(sandboxes) + 1}", provider_name="test", raw=None)
         sandbox.exec = AsyncMock(return_value=SandboxExecResult(return_code=0, stdout="", stderr=""))
+        sandbox.sandbox_id = sandbox._handle.sandbox_id
         sandbox.serialize = AsyncMock(return_value={"sandbox_id": sandbox._handle.sandbox_id})
         sandbox.stop = AsyncMock()
         sandbox.initial_files = files or {}
@@ -69,7 +70,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[SWEGymResourcesServer, list[Magic
             self._verifier_sandboxes[verifier_session_id] = sandbox
         return sandbox
 
-    monkeypatch.setattr(SWEGymResourcesServer, "_create_sandbox", create_sandbox)
+    monkeypatch.setattr(SWEGymWorkspaces, "_create_sandbox", create_sandbox)
     monkeypatch.setattr(swe_gym_app, "prepare_git_for_commits", AsyncMock())
     monkeypatch.setattr(
         swe_gym_app,
@@ -79,7 +80,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[SWEGymResourcesServer, list[Magic
     monkeypatch.setattr(
         swe_gym_app, "run_verification", AsyncMock(return_value=VerificationResult(True, True, True, {}, "ok"))
     )
-    config = SWEGymResourcesServerConfig(
+    config = SWEGymWorkspaceConfig(
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -88,7 +89,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[SWEGymResourcesServer, list[Magic
         sandbox_config={},
         apply_anti_cheating=False,
     )
-    return SWEGymResourcesServer(config=config, server_client=MagicMock(spec=ServerClient)), sandboxes
+    return SWEGymWorkspaces(config=config, server_client=MagicMock(spec=ServerClient)), sandboxes
 
 
 def _seed(session_id: str = "resources-session") -> ResourcesSeedSessionRequest:
@@ -134,7 +135,11 @@ def test_agent_run_seed_still_returns_the_sandbox_handle(monkeypatch: MonkeyPatc
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         seeded = client.post("/seed_session", json=_ROW)
         assert seeded.status_code == 200, seeded.text
-        assert seeded.json() == {"sandbox_handle": "sb-1", "workdir": "/testbed"}
+        assert seeded.json() == {
+            "sandbox_handle": "sb-1",
+            "workdir": "/testbed",
+            "sandbox_descriptor": {"sandbox_id": "sb-1"},
+        }
         verified = client.post("/verify", json=_VERIFY)
         assert verified.status_code == 200, verified.text
         assert verified.json()["reward"] == 1.0

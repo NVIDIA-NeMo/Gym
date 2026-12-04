@@ -85,11 +85,12 @@ def test_preset_runs_opencode_agent_sessions_through_single_agent_turn_legacy(
         OmegaConf.to_container(settings, resolve=True) | {"name": agent_name}
     )
     assert agent_config.resources_server.name == resources
-    assert agent_config.network_access == network_access
-    assert agent_config.sandbox_config["image"] == IMAGE
+    env = get_first_server_config_dict(config, environment)
+    assert env.sandbox_config.network == network_access
+    assert env.sandbox_config["image"] == IMAGE
     # The seed creates the sandbox and waits up to ready_timeout_s for it; the run budget starts after that.
-    ttl_s = agent_config.sandbox_config["ttl_s"]
-    assert ttl_s >= agent_config.timeout + agent_config.sandbox_config["ready_timeout_s"]
+    ttl_s = env.sandbox_config["ttl_s"]
+    assert ttl_s >= agent_config.timeout + env.sandbox_config["ready_timeout_s"]
     # No subagents; OpenCode applies the last matching rule, so the denial must follow "*".
     permissions = settings.opencode_config.permission
     assert permissions.task == "deny"

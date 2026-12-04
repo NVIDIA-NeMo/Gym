@@ -98,9 +98,11 @@ class LegacySignal(NamedTuple):
 LEGACY_TIMEOUT_SIGNALS = (
     # GDPVal no longer masks an agent wall-time stop as a `_ng_failure_class` failure: the row is a scored loss
     # that keeps `failure_kind`.
-    LegacySignal("failure_kind", "agent_timeout", "resources_servers/gdpval/app.py", '"failure_kind": AGENT_TIMEOUT'),
     LegacySignal(
-        "_ng_failure_class", "timeout_exceeded", "responses_api_agents/pinchbench/app.py", 'return "timeout_exceeded"'
+        "failure_kind", "agent_timeout", "environment_servers/gdpval/app.py", '"failure_kind": AGENT_TIMEOUT'
+    ),
+    LegacySignal(
+        "_ng_failure_class", "timeout_exceeded", "environment_servers/pinchbench/app.py", 'return "timeout_exceeded"'
     ),
     LegacySignal(
         "_ng_failure_message",
@@ -109,7 +111,7 @@ LEGACY_TIMEOUT_SIGNALS = (
         'failure_reason="Episode timed out"',
     ),
     LegacySignal("agent_timed_out", None, "responses_api_agents/codex_agent/app.py", '"agent_timed_out": timed_out}'),
-    LegacySignal("agent_timeout_error", None, "responses_api_agents/harbor_agent/app.py", "agent_timeout_error=int("),
+    LegacySignal("agent_timeout_error", None, "environment_servers/harbor_trial/app.py", "agent_timeout_error=int("),
     LegacySignal(
         "opencode_error_type",
         "timeout",
@@ -117,7 +119,7 @@ LEGACY_TIMEOUT_SIGNALS = (
         '"opencode_error_type": run_error_type or getattr(result, "error_type", None)',
     ),
     LegacySignal(
-        "eval_timed_out", None, "resources_servers/swebench_pro/app.py", '"eval_timed_out": result.timed_out'
+        "eval_timed_out", None, "environment_servers/swebench_pro/app.py", '"eval_timed_out": result.timed_out'
     ),
     # BrowseComp's per-rollout `rollout_timeout_s`.
     LegacySignal("timed_out", None, "responses_api_agents/browsecomp_agent/app.py", 'update={"timed_out": int(bool('),
@@ -132,7 +134,7 @@ LEGACY_TIMEOUT_SIGNALS = (
     LegacySignal(
         "termination.reason",
         "timeout",
-        "resources_servers/terminal_bench_4/app.py",
+        "environment_servers/terminal_bench_4/sessions.py",
         'session.termination = AgentTermination(reason="timeout"',
     ),
 )

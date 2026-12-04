@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import anyio
 import httpx
+import orjson
 import pytest
 import yaml
 from fastapi import HTTPException
@@ -47,8 +48,11 @@ from officeenv import __version__ as officeenv_version
 from officeenv.emit import gym_row
 from officeenv.files import FileApp, FileCallError, FileContent, ReadPlan
 from officeenv.service import Reply
+from omegaconf import OmegaConf
 
+from environment_servers.officeenv_sandbox import app as workspace_app
 from nemo_gym.client import ServerClient
+from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox.api import STOP_TIMEOUT_S
 from nemo_gym.server_runtime import (
@@ -69,29 +73,33 @@ from resources_servers.officeenv.app import (
 )
 from resources_servers.officeenv_sandbox import app as sandbox_app
 from resources_servers.officeenv_sandbox.app import (
+    DOCS_TOOLS,
+    SANDBOX_EXPOSURES,
+    SEARCH_TOOLS,
+    STAT_SCRIPT,
+    UPLOAD_HINT,
+    OfficeEnvSandboxResourcesServer,
+    OfficeEnvSandboxResourcesServerConfig,
+    is_trusted_caller,
+    with_http_calls,
+    workspace_guide,
+)
+from resources_servers.officeenv_sandbox.workspace import (
     APP_COMMAND_PATH,
     APP_COMMAND_SOURCE,
     CLI_USER_AGENT,
     CREDENTIALS_PATH,
-    DOCS_TOOLS,
     RELAY_PATH,
     RELAY_SOURCE,
-    SANDBOX_EXPOSURES,
-    SEARCH_TOOLS,
-    STAT_SCRIPT,
     TOOL_SETS,
     UNLIMITED_INLINE_FILE_BYTES,
-    UPLOAD_HINT,
     OfficeEnvSandboxConfig,
-    OfficeEnvSandboxResourcesServer,
-    OfficeEnvSandboxResourcesServerConfig,
     ToolSet,
+    WorkspaceClaim,
+    WorkspaceStart,
     api_credentials,
     egress_urls,
-    is_trusted_caller,
     relay_ports,
-    with_http_calls,
-    workspace_guide,
 )
 
 
@@ -283,13 +291,16 @@ class FakeSandbox:
         self.scopes.append(scope)
         if FakeSandbox.fail_on == "serialize":
             raise RuntimeError("the provider cannot describe the sandbox")
-        return {"container": "c-1"}
+        return {"container": self.sandbox_id}
 
     async def stop(self, *, timeout_s: float | None = STOP_TIMEOUT_S) -> None:
         """As AsyncSandbox.stop: shielded from cancellation and bounded by ``timeout_s``; the provider's part is
         ``_stop``, which tests slow down, refuse or hang."""
         with anyio.CancelScope(shield=True), anyio.fail_after(timeout_s):
             await self._stop()
+
+    async def disconnect(self) -> None:
+        pass
 
     async def _stop(self) -> None:
         if FakeSandbox.fail_on == "stop":
@@ -304,11 +315,16 @@ def sandboxes(monkeypatch) -> type[FakeSandbox]:
     FakeSandbox.started, FakeSandbox.stopped, FakeSandbox.fail_on, FakeSandbox.on_stop = [], [], None, None
     FakeSandbox.refusing, FakeSandbox.on_download, FakeSandbox.links, FakeSandbox.folders = (), None, {}, set()
     FakeSandbox.kinds, FakeSandbox.partial = {}, {}
-    monkeypatch.setattr(sandbox_app, "AsyncSandbox", FakeSandbox)
+
+    async def connect(access):
+        return next(box for box in FakeSandbox.started if box.sandbox_id == access.connection.descriptor["container"])
+
+    monkeypatch.setattr(sandbox_app, "borrow", connect)
+    monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "office-fixture")
     monkeypatch.setattr(sandbox_lending, "AsyncSandbox", FakeSandbox)  # Gym's LentSandboxes starts the sandboxes
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
     # LentSandboxes reads the config this server does, as a test sets it
-    monkeypatch.setattr(sandbox_lending, "get_global_config_dict", lambda: sandbox_app.get_global_config_dict())
+    monkeypatch.setattr(sandbox_lending, "get_global_config_dict", lambda: workspace_app.get_global_config_dict())
     return FakeSandbox
 
 
@@ -318,12 +334,52 @@ SERVER_NAME = "officeenv_sandbox_resources_server"
 SETTINGS = {"host": "10.0.0.1", "port": 8080, "entrypoint": "", "name": SERVER_NAME, "expose_tools_over_mcp": True}
 
 
-def make_server(**config: object) -> OfficeEnvSandboxResourcesServer:
-    """The sandboxed server, on the fixture's provider with the pilot image unless ``config`` says otherwise."""
-    settings = {**SETTINGS, "sandbox_provider": "sandbox", "sandbox_config": IMAGE, **config}
-    return OfficeEnvSandboxResourcesServer(
-        config=OfficeEnvSandboxResourcesServerConfig(**settings), server_client=MagicMock(spec=ServerClient)
+def make_server_pair(**config: object) -> tuple[OfficeEnvSandboxResourcesServer, workspace_app.OfficeWorkspaces]:
+    """Build the configured Resources and Environment Servers for one deployment."""
+    settings = {**SETTINGS, "sandbox_config": IMAGE, **config}
+    name = settings["name"] + "_workspace_environment"
+    binding = {"type": "environment_servers", "name": name}
+    owner_client = MagicMock(spec=ServerClient)
+    owner_client.global_config_dict = OmegaConf.create(
+        {settings["name"]: {"resources_servers": {"officeenv_sandbox": settings}}}
     )
+    owner = workspace_app.OfficeWorkspaces(
+        config=workspace_app.OfficeWorkspaceConfig(
+            name=name,
+            entrypoint="app.py",
+            host="127.0.0.1",
+            port=8081,
+            resources_name=settings["name"],
+            sandbox_provider="sandbox",
+            sandbox_config=settings["sandbox_config"],
+            files_api_url=settings.get("files_api_url"),
+        ),
+        server_client=owner_client,
+    )
+
+    async def post(*, server_name, url_path, json, **options):
+        assert server_name == name
+        _, generation, operation = url_path.strip("/").split("/")
+        if operation == "shutdown":
+            result = await owner.shutdown(generation)
+        elif operation == "release":
+            result = await owner.release(generation, WorkspaceClaim.model_validate(json))
+        elif operation == "abort":
+            result = await owner.abort(generation, WorkspaceStart.model_validate(json))
+        else:
+            assert operation == "lend"
+            result = (await owner.lend(generation, WorkspaceStart.model_validate(json))).model_dump(mode="json")
+        return SimpleNamespace(status=200, read=AsyncMock(return_value=orjson.dumps(result)))
+
+    client = MagicMock(spec=ServerClient)
+    client.post = post
+    return OfficeEnvSandboxResourcesServer(
+        config=OfficeEnvSandboxResourcesServerConfig(workspace_environment=binding, **settings), server_client=client
+    ), owner
+
+
+def make_server(**config: object) -> OfficeEnvSandboxResourcesServer:
+    return make_server_pair(**config)[0]
 
 
 def make_base_server(**config: object) -> OfficeEnvResourcesServer:
@@ -379,6 +435,53 @@ def file_auth(server: OfficeEnvResourcesServer, session_id: str = "rs-1") -> dic
     return {"Authorization": f"Bearer {server._episodes[session_id].token}"}
 
 
+def test_owner_routes_authenticate_retry_close_and_replacement(sandboxes) -> None:
+    public, owner = make_server_pair()
+    request = seed_request()
+    start = WorkspaceStart(
+        resources_session_id=request.resources_session_id,
+        claim_id="first",
+        episode_id=request.episode_id,
+        task_id=request.task_id,
+        image=IMAGE["image"],
+        guide="office guide",
+        cli_apps=None,
+    )
+    prefix = "/office_workspaces/" + public._workspace_generation
+    headers = {"Authorization": "Bearer office-fixture"}
+    with TestClient(owner.setup_webserver()) as private:
+
+        def call(operation, body):
+            return private.post(f"{prefix}/{operation}", headers=headers, json=body.model_dump(mode="json"))
+
+        assert private.post(prefix + "/lend", json=start.model_dump(mode="json")).status_code == 403
+        assert private.post(prefix + "/shutdown", headers={"Authorization": "Bearer wrong"}).status_code == 403
+        assert call("lend", start.model_copy(update={"image": "unconfigured"})).status_code == 422
+        assert call("abort", start).is_success
+        assert call("lend", start).status_code == 409
+        assert not sandboxes.started
+
+        async def post(*, url_path, headers, json, **options):
+            assert options["_resend_after_disconnect"] is False
+            reply = private.post(url_path, json=json, headers=headers)
+            return SimpleNamespace(status=reply.status_code, read=AsyncMock(return_value=reply.content))
+
+        public.server_client.post = post
+        with mcp_client(public) as client:
+            assert client.post("/seed_session", json=seed_body()).is_success
+            auth = file_auth(public)
+            assert client.get("/v1/files/gdrive/F_LEDGER", headers=auth).text == LEDGER
+            assert client.post("/seed_session", json=seed_body()).is_success
+            assert len(sandboxes.started) == 1 and not sandboxes.stopped
+            assert call("abort", start).is_success
+            assert not sandboxes.stopped
+            assert client.post("/close_session", json=close_body()).is_success
+            assert client.post("/close_session", json=close_body()).is_success
+            assert client.get("/v1/files/gdrive/F_LEDGER", headers=auth).status_code == 401
+            assert call("lend", start.model_copy(update={"claim_id": "late"})).status_code == 409
+            assert len(sandboxes.stopped) == 1
+
+
 def configured_mcp_settings() -> dict:
     """The MCP settings the sandbox configs give the server (configs/officeenv_sandbox_episodes.yaml)."""
     episodes = SANDBOX_CONFIG.with_name("officeenv_sandbox_episodes.yaml")
@@ -422,7 +525,7 @@ def test_a_seed_lends_a_sandbox_with_the_episode_file_api_and_close_stops_it(san
         assert seeded.status_code == 200, seeded.text
         access = seeded.json()["sandbox_access"]
         assert access["workdir"] == "/workspace" and access["connection"]["provider_config_ref"] == "sandbox"
-        assert access["connection"]["descriptor"] == {"container": "c-1"}
+        assert access["connection"]["descriptor"] == {"container": "sbx-1"}
         (sandbox,) = sandboxes.started
         assert sandbox.provider_config == {"docker": {}}
         assert sandbox.spec.image == "officeenv-sandbox:pilot" and sandbox.spec.workdir == "/workspace"
@@ -844,7 +947,7 @@ def test_shutdown_stops_the_sandbox_a_seed_failing_meanwhile_could_not_stop(sand
 def test_shutdown_stops_every_lent_sandbox_at_once_within_its_grace(sandboxes, monkeypatch) -> None:
     """A job's end gives the servers server_shutdown_timeout_seconds before they are killed; stopped one after another,
     a collection's worth of sandboxes (64 in a training smoke) would outlast it and stay on the cell until their TTL."""
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a stop budget of 1 s
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a stop budget of 1 s
     server = make_server()
     stop = FakeSandbox._stop
 
@@ -868,7 +971,7 @@ def test_shutdown_stops_every_lent_sandbox_at_once_within_its_grace(sandboxes, m
 
 
 def test_shutdown_ends_at_its_deadline_and_logs_the_sandboxes_left(sandboxes, monkeypatch, caplog) -> None:
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a stop budget of 1 s
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a stop budget of 1 s
     server = make_server()
     stop = FakeSandbox._stop
 
@@ -894,7 +997,7 @@ def test_shutdown_ends_at_its_deadline_and_logs_the_sandboxes_left(sandboxes, mo
 def test_shutdown_names_the_creates_still_in_flight_at_its_deadline_apart(sandboxes, monkeypatch, caplog) -> None:
     """A sandbox whose create is still in flight at the deadline is counted and named apart from the lent ones, so a
     reaper's count can be checked against the line."""
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a stop budget of 1 s
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a stop budget of 1 s
     server = make_server()
     start, stop = FakeSandbox.start, FakeSandbox._stop
 
@@ -955,7 +1058,7 @@ def test_a_seed_cancelled_as_its_sandbox_starts_stops_that_sandbox(
     the provider's create and the cleanup's unshielded stop alike, and neither the seed nor shutdown knew the sandbox
     any more: a two-step training smoke ended with 8 sandboxes still running, as many as the requests uvicorn
     cancelled, and no line naming them."""
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a shutdown budget of 1 s
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: GRACE_OF_3_S)  # a shutdown budget of 1 s
     server = make_server()
     start, stop = FakeSandbox.start, FakeSandbox._stop
 
@@ -1210,7 +1313,7 @@ def test_a_host_relay_starts_in_the_sandbox_before_it_is_lent(sandboxes, monkeyp
         "sandbox": {"docker": {}},
         "policy_model": {"responses_api_models": {"inference_provider": {"port": 18173}}},
     }
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: named)
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: named)
     server = make_server(host="127.0.0.1", sandbox_config={**IMAGE, **RELAY})
     with mcp_client(server) as client:
         assert client.post("/seed_session", json=seed_body()).status_code == 200
@@ -1245,7 +1348,7 @@ OPENSANDBOX_NAMED = {
 
 
 def test_a_sandbox_without_the_internet_reaches_only_this_server_and_the_model_servers(sandboxes, monkeypatch) -> None:
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: OPENSANDBOX_NAMED)
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: OPENSANDBOX_NAMED)
     with mcp_client(make_server(sandbox_config={**IMAGE, "block_internet": True})) as client:
         assert client.post("/seed_session", json=seed_body()).status_code == 200
     guide = sandboxes.started[0].spec.files["/workspace/README.md"]
@@ -1275,7 +1378,7 @@ def test_blocking_the_internet_needs_opensandbox_a_reachable_server_and_one_poli
     with mcp_client(make_server(sandbox_config=blocked)) as client:  # the fixture's provider is Docker
         with pytest.raises(ValueError, match="OpenSandbox"):
             client.post("/seed_session", json=seed_body())
-    monkeypatch.setattr(sandbox_app, "get_global_config_dict", lambda: OPENSANDBOX_NAMED)
+    monkeypatch.setattr(workspace_app, "get_global_config_dict", lambda: OPENSANDBOX_NAMED)
     with mcp_client(make_server(host="127.0.0.1", sandbox_config=blocked)) as client:
         with pytest.raises(ValueError, match="sandbox-reachable"):
             client.post("/seed_session", json=seed_body())

@@ -4,9 +4,36 @@
       "opencv-python-headless==5.0.0.93"
     ]
   },
+  "environment_servers/critpt_custom_grader": {
+    "override-dependencies": [
+      "pillow==12.3.0"
+    ]
+  },
+  "environment_servers/harbor_general": {
+    "override-dependencies": [
+      "pathspec",
+      "litellm<1.106",
+      "cryptography>=45,<51"
+    ]
+  },
+  "environment_servers/harbor_trial": {
+    "override-dependencies": [
+      "pathspec"
+    ]
+  },
   "environment_servers/nemo_user_sim": {
     "override-dependencies": [
       "pyarrow>=25.0.1,<26"
+    ]
+  },
+  "environment_servers/swe_agents": {
+    "override-dependencies": [
+      "gprof2dot"
+    ]
+  },
+  "environment_servers/terminal_bench_4": {
+    "override-dependencies": [
+      "pathspec"
     ]
   },
   "resources_servers/agentic_mme": {

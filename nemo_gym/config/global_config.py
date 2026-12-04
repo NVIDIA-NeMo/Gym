@@ -34,6 +34,7 @@ from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
 from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -45,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from nemo_gym import CACHE_DIR, RESULTS_DIR, WORKING_DIR, _resolve_under_cwd_or_install, component_search_roots
 from nemo_gym.artifacts.exporters import setup_exporters
 from nemo_gym.config.config_types import (
+    WORKSPACE_TRIAL_PACKAGES,
     AgentCompositionError,
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
@@ -267,6 +269,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "droid_agent",
         "goose_agent",
         "harbor_oracle_agent",
+        "harness_exa_search",
         "hermes_agent",
         "langgraph_agent",
         "legal_agent_bench_native",
@@ -1542,6 +1545,831 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def place_workspace_servers(self, global_config_dict: DictConfig) -> None:
+        """Place composed workspace settings on their owners, including when comparing a saved run configuration."""
+        self._place_swe_patch_graders(global_config_dict)
+        self._place_task_sandboxes(global_config_dict)
+        self._place_session_harness_sandboxes(global_config_dict)
+        self._place_terminal_bench_workspaces(global_config_dict)
+        self._place_swe_pro_workspaces(global_config_dict)
+        self._place_benchmark_workspaces(global_config_dict)
+        self._place_sandbox_trials(global_config_dict)
+        self._bind_wildclaw_agents(global_config_dict)
+
+    def _bind_wildclaw_agents(self, config: DictConfig) -> None:
+        """Give the native agent access to the owner of its paired Resources lease."""
+        for agent in self._agent_instances(config):
+            if agent.agent_type != "wildclawbench_agent" or agent.server_config.get("workspace_environment"):
+                continue
+            names = set()
+            if resource := agent.server_config.get("resources_server"):
+                names.add(resource.name)
+            for _, instance in config.items_ex(resolve=False):
+                if not isinstance(instance, DictConfig):
+                    continue
+                for environment in (instance.get("environment_servers") or {}).values():
+                    if (environment.get("agent_server") or {}).get("name") == agent.name:
+                        if resource := environment.get("resources_server"):
+                            names.add(resource.name)
+            if not names:
+                names.update(
+                    name
+                    for name, instance in config.items_ex(resolve=False)
+                    if isinstance(instance, DictConfig)
+                    and "wildclawbench" in (instance.get("resources_servers") or {})
+                )
+            owners = set()
+            for name in names:
+                resource = config.get(name, {}).get("resources_servers", {}).get("wildclawbench")
+                if resource and resource.get("workspace_environment"):
+                    owners.add(resource.workspace_environment.name)
+            if len(owners) > 1:
+                raise ConfigError(f"{agent.name}: the same native agent cannot execute leases from different owners")
+            if owners:
+                with open_dict(agent.server_config):
+                    agent.server_config.workspace_environment = {"type": "environment_servers", "name": owners.pop()}
+
+    def _place_sandbox_trials(self, config: DictConfig) -> None:
+        """Keep the public agent endpoints and move whole-trial execution to a separate Environment Server."""
+        for agent in self._agent_instances(config):
+            package = WORKSPACE_TRIAL_PACKAGES.get(agent.agent_type)
+            profile = agent.server_config
+            entrypoints = (
+                {"app.py", "skillsbench_app.py"} if agent.agent_type == "harbor_agent_general" else {"app.py"}
+            )
+            if package is None or profile.get("entrypoint") not in entrypoints or profile.get("workspace_environment"):
+                continue
+            if agent.agent_type == "cvdp_agent" and profile.get("simple_agent", False):
+                continue
+            if agent.agent_type == "mini_swe_agent" and not profile.get("env"):
+                continue
+            owner_name = f"{agent.name}_workspace_environment"
+            if owner_name in config:
+                raise ConfigError(f"{agent.name}: workspace Environment Server name {owner_name!r} is already in use")
+            settings = OmegaConf.to_container(profile, resolve=False)
+            placement = {
+                key: val
+                for key, val in settings.items()
+                if key not in {"host", "port", "datasets", "allowed_agents", "verified", "description", "name"}
+            }
+            placement.update(host="127.0.0.1", agent_name=agent.name)
+            public_keys = {
+                "host",
+                "port",
+                "entrypoint",
+                "name",
+                "num_workers",
+                "uvicorn_reuse_port",
+                "domain",
+                "description",
+                "value",
+                "datasets",
+                "verified",
+                "model_server",
+                "resources_server",
+                "token_id_capture",
+                "session_close_timeout_seconds",
+                "skip_verification",
+                "skip_verification_reward",
+            }
+            if agent.agent_type == "agentvista_agent":
+                public_keys.update({"model_name", "session_close_retry_window_seconds"})
+            if agent.agent_type == "mini_swe_agent":
+                # The app entrypoint may also accept native agent sessions.
+                public_keys.update(
+                    {
+                        "concurrency",
+                        "model",
+                        "step_limit",
+                        "step_timeout",
+                        "tool_servers",
+                        "tool_accesses",
+                        "sandbox_install_timeout_seconds",
+                        "sandbox_runner_timeout_seconds",
+                    }
+                )
+            with open_dict(config):
+                config[owner_name] = {"environment_servers": {package: placement}}
+            with open_dict(profile):
+                for key in settings.keys() - public_keys:
+                    profile.pop(key)
+                profile.workspace_environment = {"type": "environment_servers", "name": owner_name}
+
+    def _place_terminal_bench_workspaces(self, config: DictConfig) -> None:
+        """Move the pinned task, verifier and log-volume lifecycle to the Environment Server that serves the trial."""
+        resources = {
+            name: instance.resources_servers.terminal_bench_4
+            for name, instance in config.items_ex(resolve=False)
+            if isinstance(instance, DictConfig)
+            and isinstance((instance.get("resources_servers") or {}).get("terminal_bench_4"), DictConfig)
+            and instance.resources_servers.terminal_bench_4.get("environment")
+        }
+        if not resources:
+            return
+        agents = {agent.name: agent.server_config for agent in self._agent_instances(config)}
+        entrypoints = {
+            "legacy_agent": "app.py",
+            "single_agent_turn_legacy": "agent_session.py",
+            "single_agent_turn": "native.py",
+        }
+        owners = {}
+        for name, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            for protocol, environment in (value.get("environment_servers") or {}).items():
+                if protocol not in entrypoints or environment.get("entrypoint") != "app.py":
+                    continue
+                agent = agents.get((environment.get("agent_server") or {}).get("name"))
+                reference = environment.get("resources_server") or (agent.get("resources_server") if agent else None)
+                resource = (reference or {}).get("name")
+                if resource in resources and environment.get("num_workers") in {None, 1}:
+                    owners.setdefault(resource, (name, protocol, environment))
+        for name, resource in resources.items():
+            # Preserve interpolation until the final configuration is resolved; endpoint/placement overrides
+            # remain relative to the same global deployment.
+            owner_keys = (
+                "environment",
+                "manifest_path",
+                "artifacts_dir",
+                "max_concurrent_sessions",
+                "shutdown_timeout_sec",
+                "seeded_session_timeout_sec",
+                "task_download_dir",
+                "sandbox_provider_ref",
+                "session_close_retry_window_seconds",
+            )
+            declared = OmegaConf.to_container(resource, resolve=False)
+            settings = {key: declared[key] for key in owner_keys if key in declared}
+            settings.update(name=name, host="localhost", port=0, entrypoint="app.py")
+            if name in owners:
+                owner_name, protocol, environment = owners[name]
+                placement = deepcopy(environment)
+                with open_dict(placement):
+                    placement.entrypoint = entrypoints[protocol]
+                    placement.task_sessions = settings
+                    placement.num_workers = 1
+                with open_dict(config[owner_name]):
+                    config[owner_name].environment_servers = {"terminal_bench_4": placement}
+            else:
+                # An externally driven or multi-worker deployment still needs one session authority
+                # for concurrent seeds, close fences and persisted trial replay.
+                owner_name = f"{name}_workspace_environment"
+                if owner_name in config:
+                    raise ConfigError(f"{name}: workspace Environment Server name {owner_name!r} is already in use")
+                with open_dict(config):
+                    config[owner_name] = {
+                        "environment_servers": {
+                            "terminal_bench_4": {
+                                "entrypoint": "provider.py",
+                                "host": "127.0.0.1",
+                                "task_sessions": settings,
+                            }
+                        }
+                    }
+            with open_dict(resource):
+                for key in owner_keys:
+                    if key != "session_close_retry_window_seconds":
+                        resource.pop(key, None)
+                resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+
+    def _place_benchmark_workspaces(self, config: DictConfig) -> None:
+        """Place benchmark-specific workspace controllers on Environment Servers, preserving public session routes."""
+        variants = {
+            "deepswe",
+            "deepswe_external1",
+            "denovo_swe",
+            "swe_gym",
+            "swe_next",
+            "swe_rebench",
+            "swe_internal_v1",
+            "scale_swe",
+            "r2e_gym",
+            "swemer_v1",
+            "swemer_v2",
+            "swemer_oml",
+            "swemer_ultra",
+        }
+        public = {
+            "host",
+            "port",
+            "entrypoint",
+            "name",
+            "domain",
+            "num_workers",
+            "uvicorn_reuse_port",
+            "datasets",
+            "allowed_agents",
+            "verified",
+            "description",
+            "session_close_retry_window_seconds",
+            "expose_tools_over_mcp",
+            "mcp_server_name",
+            "mcp_bearer_token",
+        }
+        video_resources = {
+            "video_mcqa": "VideoMCQAResourcesServer",
+            "videomme_v1": "VideoMMEV1ResourcesServer",
+            "videomme_v2": "VideoMMEV2ResourcesServer",
+            "lvbench": "LVBenchResourcesServer",
+            "video_qa_rubric": "VideoQARubricResourcesServer",
+        }
+        video_settings = {
+            "sandbox_provider",
+            "sandbox_config",
+            "sandbox_workdir",
+            "sandbox_media_root",
+            "sandbox_network_access",
+            "sandbox_model_server",
+            "video_roots",
+            "sandbox_preloaded_images",
+            "video_tools",
+            "video_upload_timeout_seconds",
+            "seed_check_timeout_seconds",
+        }
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            for kind, resource in (instance.get("resources_servers") or {}).items():
+                if resource.get("workspace_environment"):
+                    continue
+                if not resource.get("sandbox_provider") and kind not in {
+                    "browsecomp_advanced_harness",
+                    "critpt_custom_grader",
+                    "cvdp",
+                    "deepcad",
+                    "mcp_atlas",
+                    "osworld",
+                    "pdf_analyst_qa",
+                    "scicode",
+                    "toolathlon_verified",
+                    "vision2code",
+                    "wildclawbench",
+                }:
+                    continue
+                if kind == "wildclawbench" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = kind, "app.py"
+                elif kind == "osworld" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "osworld_desktops", "app.py"
+                elif kind == "misalignment_monitor" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "monitor_evidence", "app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
+                    package, entrypoint = "partner_if_swe", "app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "prime_app.py":
+                    package, entrypoint = "partner_if_swe", "prime_app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "mock_tools_app.py":
+                    package, entrypoint = "partner_if_swe", "mock_tools_app.py"
+                elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
+                    package, entrypoint = "gdp_pdf", "app.py"
+                elif kind in video_resources and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "video_workspace", "app.py"
+                elif kind == "swe_atlas_qa" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = kind, "app.py"
+                elif kind == "mm_coding_training" and resource.get("entrypoint") in {"app.py", "session_app.py"}:
+                    package, entrypoint = kind, resource.entrypoint
+                elif kind == "deepcad" and resource.get("entrypoint") in {"app.py", "opencode_app.py"}:
+                    package, entrypoint = kind, resource.entrypoint
+                elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "opencode_search", "app.py"
+                elif (
+                    kind
+                    in {
+                        "browsecomp_advanced_harness",
+                        "critpt_custom_grader",
+                        "cvdp",
+                        "enterpriseops_gym",
+                        "gdpval",
+                        "litmus_agent",
+                        "aa_briefcase_lite",
+                        "job_bench",
+                        "mcp_atlas",
+                        "officeenv_sandbox",
+                        "pdf_analyst_qa",
+                        "scicode",
+                        "ui_generation_agentic",
+                        "toolathlon_verified",
+                        "workspace_bench",
+                        "vision2code",
+                    }
+                    and resource.get("entrypoint") == "app.py"
+                ):
+                    package, entrypoint = kind, "app.py"
+                elif kind in variants and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "swe_repository", f"{kind}.py"
+                else:
+                    continue
+                owner_name = f"{name}_workspace_environment"
+                if owner_name in config:
+                    raise ConfigError(f"{name}: workspace Environment Server name {owner_name!r} is already in use")
+                settings = OmegaConf.to_container(resource, resolve=False)
+                owner = {
+                    key: value
+                    for key, value in settings.items()
+                    if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
+                }
+                public_keys = public | {"preparation"} if kind == "vision2code" else public
+                if kind in video_resources:
+                    public_keys = settings.keys() - video_settings
+                    owner = {
+                        key: settings[key]
+                        for key in settings.keys()
+                        & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
+                    }
+                    owner["legacy_resources_class"] = video_resources[kind]
+                if kind == "wildclawbench":
+                    owner = {"execution": settings["execution"]}
+                    public_keys = settings.keys()
+                if kind == "osworld":
+                    public_keys = public | {"require_auth", "auth_token_env"}
+                if kind == "misalignment_monitor":
+                    owner = {key: settings[key] for key in ("sandbox_provider", "sandbox_config") if key in settings}
+                    public_keys = settings.keys() - {"sandbox_provider", "sandbox_config"}
+                if kind == "officeenv_sandbox":
+                    # OfficeEnv owns the world, file API and MCP grants; its private owner receives only execution settings.
+                    owner = {
+                        key: value
+                        for key, value in settings.items()
+                        if key
+                        in {
+                            "sandbox_provider",
+                            "sandbox_config",
+                            "files_api_url",
+                            "num_workers",
+                            "session_close_retry_window_seconds",
+                        }
+                    }
+                    public_keys = settings.keys() - {"sandbox_provider"}
+                if kind == "partner_if" and entrypoint == "mock_tools_app.py":
+                    public_keys = public | {"tasks_path"}
+                if kind == "litmus_agent":
+                    public_keys = public | {"code_exec_tool_name"}
+                if kind == "critpt_custom_grader":
+                    public_keys = public | {"answer_source"}
+                if kind == "swe_atlas_qa":
+                    public_keys = public | {"sandbox_model_base_url"}
+                if kind == "opencode_search":
+                    cache_keys = {key for key in settings if key.startswith("exa_")}
+                    public_keys = public | cache_keys
+                    for key in cache_keys - {"exa_cache_root"}:
+                        owner.pop(key, None)
+                owner.update(entrypoint=entrypoint, host="127.0.0.1", resources_name=name)
+                with open_dict(config):
+                    config[owner_name] = {"environment_servers": {package: owner}}
+                with open_dict(resource):
+                    for key in settings.keys() - public_keys:
+                        resource.pop(key)
+                    resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+                    if kind == "partner_if" and entrypoint == "mock_tools_app.py":
+                        resource.entrypoint = "mock_workspace_app.py"
+                    if kind == "litmus_agent":
+                        resource.entrypoint = "workspace_app.py"
+                    if kind == "critpt_custom_grader":
+                        resource.workspace_code_exec = settings.get("agentic_execution") is not None
+
+    def _place_swe_pro_workspaces(self, config: DictConfig) -> None:
+        """Host each Pro deployment's task allocation, patch capture and verifier retries on one Environment Server."""
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            for kind, resource in (instance.get("resources_servers") or {}).items():
+                if kind not in {"swebench_pro", "swebench_pro_v2"} or not resource.get("sandbox_provider"):
+                    continue
+                owner_name = f"{name}_workspace_environment"
+                if owner_name in config:
+                    raise ConfigError(f"{name}: workspace Environment Server name {owner_name!r} is already in use")
+                # Dataset routing, the published URL and agent compatibility belong to the public interface.
+                # The owner must serialize concurrent operations on a trial, including retries after a lost seed.
+                owner_keys = (
+                    "sandbox_provider",
+                    "sandbox_config",
+                    "task_network_policy",
+                    "image_template",
+                    "image_repository",
+                    "is_verifying_golden_patch",
+                    "apply_anti_cheating",
+                    "prefetch_go_modules",
+                    "evaluation_timeout",
+                    "inconclusive_verification_retries",
+                    "verification_attempt_timeout",
+                    "verification_total_timeout",
+                    "verification_stop_timeout",
+                    "environment_repairs",
+                    "session_close_retry_window_seconds",
+                )
+                declared = OmegaConf.to_container(resource, resolve=False)
+                owner = {key: declared[key] for key in owner_keys if key in declared}
+                owner.update(
+                    entrypoint="v2.py" if kind == "swebench_pro_v2" else "app.py",
+                    host="127.0.0.1",
+                    resources_name=name,
+                    num_workers=resource.get("num_workers"),
+                )
+                with open_dict(config):
+                    config[owner_name] = {"environment_servers": {"swebench_pro": owner}}
+                with open_dict(resource):
+                    for key in owner_keys:
+                        if key != "session_close_retry_window_seconds":
+                            resource.pop(key, None)
+                    resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+
+    def _place_swe_patch_graders(self, config: DictConfig) -> None:
+        """Give each SWE deployment an independent workspace and session for grading captured patches."""
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            resource = (instance.get("resources_servers") or {}).get("swebench")
+            if not isinstance(resource, DictConfig) or not resource.get("entrypoint"):
+                continue
+            if (
+                resource.get("is_verifying_golden_patch")
+                or resource.get("submitted_patch_grader")
+                or resource.get("grading_environment_server")
+            ):
+                continue
+            if not resource.get("sandbox_provider"):
+                continue
+            grading_resources = f"{name}_patch_grader"
+            grading_environment = f"{name}_patch_environment"
+            if grading_resources in config or grading_environment in config:
+                raise ConfigError(f"{name}: configure grading_environment_server to use an existing patch grader")
+            # The grader inherits the resolved evaluation recipe. Dataset and runtime bindings belong to
+            # the task service. The two independently deployed servers must never share a worker port.
+            grader = deepcopy(resource)
+            with open_dict(grader):
+                for key in ("datasets", "allowed_agents", "host", "port", "sandbox_checkpoint"):
+                    grader.pop(key, None)
+                grader.submitted_patch_grader = True
+                grader.num_workers = 1  # The prepare and verify calls use one cookie-bound session.
+            with open_dict(config):
+                config[grading_resources] = {"resources_servers": {"swebench": grader}}
+                config[grading_environment] = {
+                    "environment_servers": {
+                        "legacy_agent": {
+                            "entrypoint": "app.py",
+                            "resources_server": {"type": "resources_servers", "name": grading_resources},
+                        }
+                    }
+                }
+            with open_dict(resource):
+                resource.grading_environment_server = {"type": "environment_servers", "name": grading_environment}
+
+    def _place_task_sandboxes(self, config: DictConfig) -> None:
+        """Bind each task image recipe to its Environment Server after composition and CLI overrides."""
+        agents = {agent.name: agent for agent in self._agent_instances(config)}
+        bindings: dict[str, list[tuple[str, str | None]]] = {}
+        environments = []
+        for _, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            for protocol, environment in (value.get("environment_servers") or {}).items():
+                agent = agents.get((environment.get("agent_server") or {}).get("name"))
+                reference = environment.get("resources_server") or (
+                    agent.server_config.get("resources_server") if agent else None
+                )
+                if reference and reference.get("name"):
+                    resource_name = reference.name
+                    bindings.setdefault(resource_name, []).append((protocol, agent.agent_type if agent else None))
+                    environments.append((protocol, environment, reference, resource_name))
+        resources = {}
+        workspace_checkpoints = set()
+        nested_terminal = {}
+        visual_profiles = {}
+        for name, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            entries = value.get("resources_servers") or {}
+            wrapper = entries.get("agentic_if")
+            if wrapper is not None:
+                backend = (wrapper.get("task_resources") or {}).get("tb21")
+                if backend:
+                    nested_terminal[name] = backend.get("name")
+            block = entries.get("terminal_bench_2_1")
+            visual_package = next(
+                (
+                    key
+                    for key in ("aga_visual_tasks", "agentic_mme", "visual_coding_opencode", "chartography")
+                    if key in entries
+                ),
+                None,
+            )
+            visual = entries.get(visual_package) if visual_package else None
+            if isinstance(visual, DictConfig):
+                if visual.get("sandbox_provider"):
+                    resources[name] = visual
+                    visual_profiles[name] = visual_package
+                else:
+                    if visual.get("sandbox_network_access", "inherit") != "inherit":
+                        raise ConfigError(f"{name}: restricted workspace egress requires sandbox_provider")
+                    with open_dict(visual):
+                        for key in (
+                            "sandbox_provider",
+                            "sandbox_config",
+                            "sandbox_workdir",
+                            "sandbox_network_access",
+                            "sandbox_model_server",
+                        ):
+                            visual.pop(key, None)
+            classic = entries.get("swebench")
+            if block is None and isinstance(classic, DictConfig) and classic.get("sandbox_provider"):
+                pairings = bindings.get(name, [])
+                if classic.get("is_verifying_golden_patch") or classic.get("submitted_patch_grader"):
+                    block = classic
+                elif pairings and all(
+                    (protocol == "legacy_agent" and agent in {"opencode_sandboxed_agent", "prefix_pass_k_agent"})
+                    or protocol in {"single_agent_turn", "single_agent_turn_legacy"}
+                    for protocol, agent in pairings
+                ):
+                    block = classic
+                    workspace_checkpoints.add(name)
+                    with open_dict(classic):
+                        classic.session_ttl_s = (classic.get("sandbox_config") or {}).get("ttl_s")
+            if isinstance(block, DictConfig) and block.get("sandbox_provider"):
+                resources[name] = block
+        if not resources:
+            return
+        for protocol, environment, reference, name in environments:
+            if protocol not in {"single_agent_turn", "single_agent_turn_legacy", "legacy_agent"}:
+                continue
+            resource = resources.get(nested_terminal.get(name, name))
+            if resource is None:
+                continue
+            with open_dict(environment):
+                if protocol == "legacy_agent":
+                    environment.resources_server = reference
+                elif name in workspace_checkpoints:
+                    environment.checkpoint_workspace = "when_supported"
+                    environment.import_resources_workspace_checkpoints = True
+                    if resource.get("sandbox_checkpoint"):
+                        environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
+                if name in visual_profiles:
+                    spec = dict(resource.get("sandbox_config") or {})
+                    existing = environment.get("sandbox_config")
+                    spec["require_image"] = True
+                    if existing is not None:
+                        with open_dict(existing):
+                            existing.require_image = True
+                    spec["workdir"] = resource.get("sandbox_workdir", "/workspace")
+                    spec["network"] = resource.get("sandbox_network_access", "inherit")
+                    if visual_profiles[name] == "aga_visual_tasks":
+                        spec["image"] = resource.get("sandbox_image") or spec.get("image")
+                        spec["network"] = "model_only"
+                        spec["model_server"] = resource.get("model_server", "policy_model")
+                    elif spec["network"] in {"model_only", "model_and_tools"}:
+                        model = (resource.get("sandbox_model_server") or {}).get("name")
+                        if not model:
+                            raise ConfigError(f"{name}: a restricted workspace needs sandbox_model_server")
+                        spec["model_server"] = model
+                        if spec["network"] == "model_and_tools":
+                            if visual_profiles[name] != "agentic_mme" or not resource.get("expose_tools_over_mcp"):
+                                raise ConfigError(f"{name}: model_and_tools needs expose_tools_over_mcp")
+                            spec["tool_servers"] = [name]
+                    if (
+                        existing is not None
+                        and spec["network"] != "inherit"
+                        and (
+                            existing.get("network") != spec["network"]
+                            or existing.get("model_server") != spec["model_server"]
+                            or existing.get("allowed_hosts")
+                            or list(existing.get("tool_servers") or []) != spec.get("tool_servers", [])
+                        )
+                    ):
+                        raise ConfigError(f"{name}: the environment must enforce the visual profile's egress")
+                    if existing is None:
+                        deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                        cleanup = environment.get("cleanup_timeout_seconds", 180)
+                        spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                        environment.sandbox_config = spec
+                        environment.sandbox_provider = resource.sandbox_provider
+                    continue
+                if environment.get("sandbox_config") is None:
+                    spec = dict(resource.get("sandbox_config") or {})
+                    spec.pop("image_rewrites", None)
+                    if name in nested_terminal:
+                        spec["only_declared_groups"] = True
+                    spec.setdefault("derive_cpu_env", True)
+                    spec.setdefault("network", "inherit")
+                    deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                    cleanup = environment.get("cleanup_timeout_seconds", 180)
+                    spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                    environment.sandbox_provider = resource.sandbox_provider
+                    environment.sandbox_config = spec
+        for resource_name, resource in resources.items():
+            with open_dict(resource):
+                if resource_name in visual_profiles:
+                    if visual_profiles[resource_name] == "aga_visual_tasks":
+                        resource.pop("sandbox_image", None)
+                        resource.pop("model_server", None)
+                    else:
+                        resource.workspace_enabled = True
+                    for key in ("sandbox_workdir", "sandbox_model_server", "sandbox_network_access"):
+                        resource.pop(key, None)
+                spec = resource.pop("sandbox_config", {})
+                if spec.get("image_rewrites"):
+                    resource.image_rewrites = spec.image_rewrites
+                resource.pop("sandbox_provider")
+
+    def _place_session_harness_sandboxes(self, config: DictConfig) -> None:
+        """Apply a swappable harness profile to every environment that runs that harness.
+
+        CLI overrides and benchmark-specific settings have already been composed. The profile supplies
+        defaults for its environment. A benchmark that declares its own group controls the whole group.
+        """
+        harnesses = {
+            agent.name: agent
+            for agent in self._agent_instances(config)
+            if agent.agent_type
+            in {
+                "langchain_deepagents_agent",
+                "pool_agent",
+                "openclaw_agent",
+                "hermes_agent",
+                "openhands_agent",
+                "copilot_agent",
+                "cline_agent",
+                "browsecomp_agent",
+                "goose_agent",
+                "kimi_code_agent",
+                "qwen_code_agent",
+                "opencode_agent",
+                "pi_agent",
+                "codex_agent",
+                "mini_swe_agent",
+                "terminus_2_agent",
+                "claude_code_agent",
+                "pi_sandboxed_agent",
+                "opencode_sandboxed_agent",
+            }
+            and agent.server_config.get("sandbox_provider")
+        }
+        if not harnesses:
+            return
+        bound = set()
+        for _, instance in config.items_ex(resolve=False):
+            if not isinstance(instance, DictConfig):
+                continue
+            for protocol, environment in (instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) or {}).items():
+                agent = harnesses.get((environment.get("agent_server") or {}).get("name"))
+                if agent is None:
+                    continue
+                legacy = agent.agent_type in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}
+                profile = agent.server_config
+                if agent.agent_type == "langchain_deepagents_agent" and profile.get("tool_profile") != "builtin":
+                    raise ConfigError(f"{agent.name}: sandbox_provider requires tool_profile=builtin")
+                if agent.agent_type == "opencode_sandboxed_agent":
+                    # These host judges can seed a legacy relay without allocating their own sandbox.
+                    reference = (profile.get("resources_server") or {}).get("name")
+                    resource_types = (config.get(reference) or {}).get("resources_servers") if reference else None
+                    if not resource_types or not {"equivalence_llm_judge", "math_with_judge"}.intersection(
+                        resource_types
+                    ):
+                        continue
+                if protocol not in ({"legacy_agent"} if legacy else {"single_agent_turn", "single_agent_turn_legacy"}):
+                    continue
+                bound.add(agent.name)
+                if legacy:
+                    with open_dict(environment):
+                        environment.resources_server = profile.resources_server
+                        if profile.get("sandbox_row_option_keys"):
+                            environment.sandbox_row_option_keys = profile.sandbox_row_option_keys
+                existing = environment.get("sandbox_config")
+                network = profile.get("network_access", "inherit")
+                block = profile.get("sandbox_config")
+                spec = OmegaConf.to_container(block, resolve=False) if block is not None else {}
+                spec.setdefault("workdir", "/app")
+                spec["network"] = network
+                if network in {"model_only", "model_and_tools"}:
+                    model = (profile.get("model_server") or {}).get("name")
+                    if model is not None:
+                        spec["model_server"] = model
+                    elif agent.agent_type == "claude_code_agent" and network == "model_only":
+                        endpoint = profile.get("anthropic_base_url") or "https://api.anthropic.com"
+                        host = urlsplit(endpoint).hostname
+                        if not host:
+                            raise ConfigError(f"{agent.name}: anthropic_base_url must include a host")
+                        spec.update(network="hosts_only", allowed_hosts=[host])
+                    else:
+                        raise ConfigError(f"{agent.name}: configure a model_server for {network} sandbox egress")
+                if agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
+                    if network == "model_and_tools":
+                        raise ConfigError(f"{agent.name}: this harness does not consume remote tool grants")
+                    if network == "model_only":
+                        if agent.agent_type == "qwen_code_agent" and not profile.get("runtime_archive"):
+                            raise ConfigMissingValuesError(
+                                f"{agent.name}.responses_api_agents.qwen_code_agent.runtime_archive is required "
+                                "when Qwen Code cannot reach the npm registry"
+                            )
+                        if profile.get("subagent_model_server"):
+                            with open_dict(profile):
+                                profile.require_same_subagent_host = True
+                if agent.agent_type == "copilot_agent" and network != "inherit" and not profile.get("copilot_binary"):
+                    raise ConfigError(
+                        f"{agent.name}: restricted Copilot setup requires a checksum-pinned copilot_binary"
+                    )
+                if agent.agent_type == "cline_agent" and network != "inherit":
+                    if network != "model_only":
+                        raise ConfigError(f"{agent.name}: Cline supports only model_only or inherit")
+                    with open_dict(profile):
+                        profile.upload_pinned_runtime = True
+                if network == "model_and_tools":
+                    if agent.agent_type == "claude_code_agent":
+                        raise ConfigError("Claude Code does not consume remote tool grants")
+                    refs = environment.get("tool_servers")
+                    refs = profile.get("tool_servers", []) if refs is None else refs
+                    tools = [ref["name"] for ref in refs]
+                    transports = environment.get("resources_tool_transports", [])
+                    if agent.agent_type in {"openhands_agent", "hermes_agent", "openclaw_agent"}:
+                        if "mcp" in transports:
+                            tools.append(environment.resources_server.name)
+                    elif transports:
+                        tools.append(environment.resources_server.name)
+                    if agent.agent_type == "copilot_agent":
+                        tools = []
+                    if tools:
+                        spec["tool_servers"] = list(dict.fromkeys(tools))
+                    else:
+                        spec["network"] = "model_only"
+                if existing is not None:
+                    if network != "inherit" and (
+                        existing.get("network") != spec["network"]
+                        or existing.get("model_server") != spec.get("model_server")
+                        or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
+                        or set(existing.get("allowed_hosts") or []) != set(spec.get("allowed_hosts", []))
+                    ):
+                        raise ConfigError(f"{agent.name}: the environment must enforce the harness profile's egress")
+                    continue
+                if legacy:
+                    spec.setdefault("derive_cpu_env", True)
+                if agent.agent_type == "mini_swe_agent":
+                    spec.setdefault(
+                        "ttl_s",
+                        profile.get("sandbox_install_timeout_seconds", 900)
+                        + profile.get("sandbox_runner_timeout_seconds", 28800)
+                        + 600,
+                    )
+                elif agent.agent_type in {
+                    "langchain_deepagents_agent",
+                    "pool_agent",
+                    "cline_agent",
+                    "copilot_agent",
+                    "openhands_agent",
+                    "hermes_agent",
+                    "browsecomp_agent",
+                }:
+                    setup_key, setup_default, run_key, run_default = {
+                        "langchain_deepagents_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            12600,
+                        ),
+                        "pool_agent": ("setup_timeout", 900, "timeout", 900),
+                        "cline_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
+                        "copilot_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
+                        "openhands_agent": ("sandbox_install_timeout_seconds", 1200, "timeout", 1800),
+                        "hermes_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            21600,
+                        ),
+                        "browsecomp_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            3600,
+                        ),
+                    }[agent.agent_type]
+                    spec.setdefault(
+                        "ttl_s", int(profile.get(setup_key, setup_default) + profile.get(run_key, run_default) + 600)
+                    )
+                elif agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
+                    default_timeout = 7200 if agent.agent_type == "kimi_code_agent" else 3600
+                    spec.setdefault(
+                        "ttl_s",
+                        int(
+                            profile.get("sandbox_install_timeout_seconds", 900)
+                            + profile.get("timeout", default_timeout)
+                            + 600
+                        ),
+                    )
+                elif agent.agent_type == "terminus_2_agent":
+                    spec.setdefault(
+                        "ttl_s",
+                        2 * profile.get("sandbox_install_timeout_seconds", 900) + profile.get("timeout", 10800) + 600,
+                    )
+                # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
+                deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                cleanup = environment.get("cleanup_timeout_seconds", 180)
+                spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                with open_dict(environment):
+                    environment.sandbox_provider = profile.sandbox_provider
+                    environment.sandbox_config = spec
+        for name in bound:
+            with open_dict(harnesses[name].server_config):
+                harnesses[name].server_config.pop("sandbox_provider", None)
+                harnesses[name].server_config.pop("sandbox_config", None)
+                if harnesses[name].agent_type not in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}:
+                    harnesses[name].server_config.pop("network_access", None)
+
     def _front_agents_without_environment_server(self, global_config_dict: DictConfig) -> None:
         """Give every agent an environment server, since rollout collection reaches agents only through one.
 
@@ -1990,6 +2818,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
+        self.place_workspace_servers(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):

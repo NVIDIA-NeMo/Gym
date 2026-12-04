@@ -224,7 +224,7 @@ class TestSeedSessionMavenSettings:
     async def test_seed_sandbox_follows_config(self, overwrite: bool) -> None:
         from unittest.mock import AsyncMock
 
-        from resources_servers.swemer_ultra.app import SwemerUltraResourcesServer
+        from environment_servers.swe_repository.swemer_ultra import SwemerUltraWorkspaces
 
         create_sandbox = AsyncMock(side_effect=self._Stop)
         server = SimpleNamespace(
@@ -236,7 +236,7 @@ class TestSeedSessionMavenSettings:
             _session_id_to_base_commit={},
         )
         with pytest.raises(self._Stop):
-            await SwemerUltraResourcesServer._start_task_sandbox(server, "s", SimpleNamespace())
+            await SwemerUltraWorkspaces._start_task_sandbox(server, "s", SimpleNamespace())
 
         files = create_sandbox.await_args.kwargs["files"]
         assert (MAVEN_SETTINGS_PATH in files) is overwrite
@@ -475,7 +475,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swemer_ultra.app import SwemerUltraVerifyResponse
+        from environment_servers.swe_repository.swemer_ultra import SwemerUltraVerifyResponse
 
         response = SwemerUltraVerifyResponse.model_validate(
             self._body()
@@ -495,7 +495,7 @@ class TestVerifyResponseShape:
         assert response.test_framework == "pytest"
 
     def test_building_from_scratch_without_the_request_fields_fails(self) -> None:
-        from resources_servers.swemer_ultra.app import SwemerUltraVerifyResponse
+        from environment_servers.swe_repository.swemer_ultra import SwemerUltraVerifyResponse
 
         with pytest.raises(Exception):
             SwemerUltraVerifyResponse.model_validate(
@@ -524,7 +524,7 @@ class TestAntiCheating:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swemer_ultra.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -532,9 +532,9 @@ class TestAntiCheating:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_it_by_default(self) -> None:
-        from resources_servers.swemer_ultra.app import SwemerUltraResourcesServerConfig
+        from environment_servers.swe_repository.swemer_ultra import SwemerUltraWorkspaceConfig
 
-        assert SwemerUltraResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert SwemerUltraWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_seed_session_ensures_a_git_repo_before_scrubbing(self) -> None:
         source = self._source()
@@ -566,12 +566,12 @@ class TestMultiWorkerEntrypoint:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swemer_ultra.py").read_text()
 
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SwemerUltraResourcesServer.run_webserver()" in source
+        assert "app = SwemerUltraWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_still_sets_num_workers(self) -> None:
         """Pins the pair: if num_workers is configured, the entrypoint branch must exist."""

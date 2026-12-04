@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Sequence, Tuple
 
 from resources_servers.gdpval import persisted_layout
+from resources_servers.gdpval.deployment import logical_resources_config
 
 
 _BINARY_EXTENSIONS = {
@@ -148,7 +149,10 @@ def _find_gdpval_config(global_config: Mapping[str, Any]) -> tuple[str, Mapping[
         if not isinstance(resources, Mapping):
             continue
         gdpval = resources.get("gdpval")
-        if isinstance(gdpval, Mapping) and gdpval.get("reference_models"):
+        if not isinstance(gdpval, Mapping):
+            continue
+        gdpval = logical_resources_config(global_config, gdpval)
+        if gdpval.get("reference_models"):
             matches.append((str(name), gdpval))
     if len(matches) != 1:
         raise ValueError(f"expected one GDPVal reference config, found {len(matches)}")

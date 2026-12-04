@@ -5,17 +5,19 @@ import asyncio
 import json
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from fastapi import Request
+from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
+from environment_servers.swe_atlas_qa import app as module
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import JUDGE_FAILED, SESSION_LOST, VERIFIER_ERROR
 from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime import ResourcesCloseSessionRequest, ResourcesSessionConflictError
-from resources_servers.swe_atlas_qa import app as module
 
 
 TASK = "task-" + "a" * 24
@@ -46,7 +48,7 @@ def body() -> module.SWEAtlasQAVerifyRequest:
 
 
 @pytest.fixture
-def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> module.SWEAtlasQAResourcesServer:
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> module.SWEAtlasQAWorkspaces:
     for task_id in (TASK, OTHER_TASK):
         task_dir = tmp_path / task_id
         (task_dir / "tests").mkdir(parents=True)
@@ -59,7 +61,7 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> module.SWEAtlasQA
     provider = MagicMock()
     ids = count()
     provider.create = AsyncMock(side_effect=lambda spec: SandboxHandle(f"box-{next(ids)}", "test", None))
-    provider.serialize_handle = AsyncMock(side_effect=lambda h: {"sandbox_id": h.sandbox_id})
+    provider.serialize_handle = AsyncMock(side_effect=lambda h, *, scope: {"sandbox_id": h.sandbox_id})
     provider.connect = AsyncMock()
     provider.exec = AsyncMock(return_value=SandboxExecResult("", "", 0))
     provider.upload_file = AsyncMock()
@@ -108,7 +110,50 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> module.SWEAtlasQA
         judge_model="judge-placeholder",
         judge_api_key="dummy-judge-secret",
     )
-    return module.SWEAtlasQAResourcesServer(config=config, server_client=client)
+    return module.SWEAtlasQAWorkspaces(config=config, server_client=client)
+
+
+def test_public_seed_retry_verify_and_close_address_the_same_owner_session(server, body):
+    from resources_servers.swe_atlas_qa.app import SWEAtlasQAResourcesServer, SWEAtlasQAResourcesServerConfig
+
+    server.config.resources_name = "published"
+    provider = server._provider
+    with TestClient(server.setup_webserver()) as owner:
+
+        async def post(*, server_name, url_path, cookies, headers, json):
+            assert server_name == "owner"
+            owner.cookies.clear()
+            upstream = owner.post(url_path, json=json, headers=headers, cookies=cookies)
+            return SimpleNamespace(
+                status=upstream.status_code, headers=upstream.headers, read=AsyncMock(return_value=upstream.content)
+            )
+
+        proxy = MagicMock(spec=ServerClient)
+        proxy.post = post
+        config = SWEAtlasQAResourcesServerConfig(
+            name="published",
+            host="127.0.0.1",
+            port=1,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        )
+        with TestClient(SWEAtlasQAResourcesServer(config=config, server_client=proxy).setup_webserver()) as public:
+            seed = {"task_id": body.task_id, "responses_create_params": {"input": []}}
+            first = public.post("/seed_session", json=seed)
+            assert first.status_code == 200, first.text
+            second = public.post("/seed_session", json=seed)
+            assert second.status_code == 200 and second.json() == first.json()
+            provider.create.assert_awaited_once()
+            session_id = first.json()["resources_session_id"]
+            assert session_id in server._sessions
+            result = public.post("/verify", json=body.model_dump(mode="json"))
+            assert result.status_code == 200, result.text
+            assert result.json()["reward"] == provider.results["reward"]
+            assert session_id not in server._sessions
+            assert provider.close.await_count == 2
+            closed = public.post("/close_session", json=_close_request(session_id).model_dump(mode="json"))
+            assert closed.status_code == 200, closed.text
+            assert provider.close.await_count == 2
 
 
 def test_startup_validates_source_checkout(server) -> None:
@@ -555,7 +600,8 @@ async def test_close_rejects_conflicting_active_cookie(server, body) -> None:
 async def test_seed_lock_serializes_close_and_concurrent_seeds(server, body, follower) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def serialize(handle):
+    async def serialize(handle, *, scope):
+        assert scope == "operate"
         entered.set()
         await release.wait()
         return {"sandbox_id": handle.sandbox_id}

@@ -10,15 +10,15 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_gym.client import ServerClient
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
     AABriefcaseLiteVerifyRequest,
+    AABriefcaseLiteWorkspaces,
     AABriefcaseReference,
 )
-from resources_servers.gdpval.app import GDPValResourcesServer
+from environment_servers.gdpval.app import GDPValWorkspaces
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 
 
@@ -62,11 +62,9 @@ def references(tmp_path: Path) -> dict[str, AABriefcaseReference]:
 
 
 @pytest.fixture
-def make_server(
-    tmp_path: Path, dataset: Path, references, monkeypatch
-) -> Callable[..., AABriefcaseLiteResourcesServer]:
-    def make(**overrides: Any) -> AABriefcaseLiteResourcesServer:
-        monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
+def make_server(tmp_path: Path, dataset: Path, references, monkeypatch) -> Callable[..., AABriefcaseLiteWorkspaces]:
+    def make(**overrides: Any) -> AABriefcaseLiteWorkspaces:
+        monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
         config = AABriefcaseLiteResourcesServerConfig(
             host="0.0.0.0",
             port=8080,
@@ -82,9 +80,9 @@ def make_server(
             pairwise_num_trials=2,
             **overrides,
         )
-        server = AABriefcaseLiteResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server = AABriefcaseLiteWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
         # The skipped model_post_init also skips GDPVal's session bookkeeping and the dataset loading.
-        GDPValResourcesServer.model_post_init(server, None)
+        GDPValWorkspaces.model_post_init(server, None)
         server._aa_dataset_root = dataset
         server._aa_checks = [json.loads(line) for line in (dataset / "checks.jsonl").read_text().splitlines()]
         server._aa_binary_system = "system"

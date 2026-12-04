@@ -2,29 +2,28 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lend the original AGA task its image workspace and grade the final answer with the original graders."""
 
+import asyncio
 import hashlib
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
-from fastapi import FastAPI, Request
+from fastapi import Request
 from pydantic import ConfigDict, Field, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
-from nemo_gym.core import TaskId
-from nemo_gym.sandbox import SandboxAccess, SandboxConfig
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    LentSandboxes,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesSessionConflictError,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    WorkspaceInputs,
     lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -33,11 +32,7 @@ from resources_servers.aga_visual_tasks.final_answer import final_answer
 
 class Config(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
-    sandbox_provider: str
-    sandbox_image: str | None
-    sandbox_config: SandboxConfig = Field(default_factory=lambda: SandboxConfig(ttl_s=3600))
     image_root: str
-    model_server: str = "policy_model"
     resources_server_by_agent: dict[str, str]
 
 
@@ -82,28 +77,18 @@ def scoring_body_for(body: Verify) -> dict[str, Any]:
 class ResourcesServer(SimpleResourcesServer):
     config: Config
     seed_request_model = Seed
-    _sandboxes: LentSandboxes = PrivateAttr()
-    _access: dict[str, SandboxAccess] = PrivateAttr(default_factory=dict)
-
-    def model_post_init(self, context: Any) -> None:
-        super().model_post_init(context)
-        self._sandboxes = LentSandboxes(
-            self.config.sandbox_provider,
-            self.config.sandbox_config,
-            image=self.config.sandbox_image,
-            workdir="/workspace",
-            network_access="model_only",
-            model_server=self.config.model_server,
-        )
+    _inputs: dict[str, WorkspaceInputs] = PrivateAttr(default_factory=dict)
 
     def has_session_state(self, session_id: str) -> bool:
-        return session_id in self._access
+        return session_id in self._inputs
 
-    async def initialize_session_state(self, session_id: str, body: Seed) -> None:
+    def _read_images(self, body: Seed) -> dict[str, bytes]:
         root = Path(self.config.image_root).resolve()
         files = {}
         for destination, digest in body.source_images.items():
             relative = PurePosixPath(destination).relative_to("/images")
+            if not relative.parts or ".." in relative.parts:
+                raise ValueError("Image path escapes the original image root")
             source = (root / str(relative)).resolve()
             if not source.is_relative_to(root):
                 raise ValueError("Image path escapes the original image root")
@@ -111,39 +96,26 @@ class ResourcesServer(SimpleResourcesServer):
             if hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError("Original AGA image identity mismatch")
             files[destination] = data
-        self._access[session_id] = await self._sandboxes.lend(
-            session_id,
-            TaskId(taskset="aga_visual_tasks", task_id=session_id),
-            files=files,
-        )
+        return files
+
+    async def initialize_session_state(self, session_id: str, body: Seed) -> None:
+        self._inputs[session_id] = WorkspaceInputs(await asyncio.to_thread(self._read_images, body))
 
     async def release_session_state(self, session_id: str) -> None:
-        await self._sandboxes.release(session_id)
-        self._access.pop(session_id, None)
+        self._inputs.pop(session_id, None)
+
+    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+        return SandboxGroupSpec(rebind_on_restore=True)
 
     async def seed_session(self, request: Request, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
-        reply = await super().seed_session(body, request=request)
-        async with self.session_lock(body.resources_session_id):
-            if self.session_is_closed(body.resources_session_id) or self.session_is_verified(
-                body.resources_session_id
-            ):
-                raise ResourcesSessionConflictError("AGA resources session is closed or verified")
-            return reply.model_copy(update={"sandbox_access": self._access[body.resources_session_id]})
+        return await super().seed_session(body, request=request)
 
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        parent = app.router.lifespan_context
-
-        @asynccontextmanager
-        async def lifespan(app: FastAPI) -> AsyncIterator[Any]:
-            try:
-                async with parent(app) as state:
-                    yield state
-            finally:
-                await self._sandboxes.release_all()
-
-        app.router.lifespan_context = lifespan
-        return app
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        session_id = body.resources_session_id
+        async with self.session_lock(session_id):
+            if session_id not in self._inputs or self.session_identity(session_id) != (body.episode_id, body.task_id):
+                raise ResourcesSessionConflictError("No matching AGA image session")
+            await self._inputs[session_id].prepare(body.sandbox_access, restored=body.restored)
 
     async def verify(self, request: Request, body: Verify) -> Result:
         async with self.verifying(request.session[SESSION_ID_KEY], allow_missing=True) as verification:
