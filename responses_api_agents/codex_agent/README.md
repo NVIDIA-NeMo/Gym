@@ -333,7 +333,7 @@ container's memory cgroup. The runner records the change in the supervisor's `ou
 `report_agent_sandbox_oom: true` returns a `failed` response of the failure kind
 `provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory
 limit while Codex ran. The Environment Server's `agent_outcome_policy` then decides the episode.
-`SimpleResponsesAPIAgent` builds that response for every adapter that returns its sandbox session:
+`SimpleResponsesAPIAgent` builds that response for every adapter whose sandbox session it finds:
 see [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
 With the default `false`, the provider's failure is raised as the run's error. The episode is
 then not verified.

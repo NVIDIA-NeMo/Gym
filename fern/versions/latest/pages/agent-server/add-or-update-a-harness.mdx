@@ -401,7 +401,7 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `sandbox_runtime_dir` | A harness runtime baked into the sandbox image, for a sandbox that cannot download one. Setup checks that it runs the pinned version instead of installing. |
 | Timeouts | Installation, execution, and per-phase close budgets, such as `sandbox_install_timeout_seconds` and `session_close_timeout_seconds`. Names differ by adapter; check its configuration class. |
 | `session_close_retry_window_seconds` | The close retry window: how long a closed session stays fenced and a retried close gets the saved reply. Cover the caller's retry horizon. |
-| `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. It acts for an adapter that returns its sandbox session to the base class (`_sandbox_session`) or that reports the kill itself; any other adapter raises the failure. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
+| `report_agent_sandbox_oom` | Answer an activation whose sandbox was killed at its memory limit with a `failed` response, which the Environment Server's `agent_outcome_policy` decides. The default is `false`. It acts for an adapter whose sandbox session the base class finds (`_find_sandbox_session`) or that reports the kill itself; any other adapter raises the failure. See [Report a sandbox killed at its memory limit](#report-a-sandbox-killed-at-its-memory-limit). |
 | `tool_accesses` | Static tool grants that are merged with each episode's grants. |
 | `tool_servers` | Resources servers whose MCP tools each episode grants, such as a search server. The Environment Server seeds them unless it sets its own list. |
 | `token_id_capture` | Enable for opaque external harnesses whose output has no token IDs, when collecting training data. |
@@ -894,8 +894,8 @@ Server does not verify the episode.
 
 `report_agent_sandbox_oom: true` makes the base class answer that activation with a response. The
 setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it with the default
-`false`. It acts for an adapter that returns its sandbox session to the base class
-(`_sandbox_session`) or that reports the kill itself; any other adapter raises the failure.
+`false`. It acts for an adapter whose sandbox session the base class finds
+(`_find_sandbox_session`) or that reports the kill itself; any other adapter raises the failure.
 
 - The response is `failed` with no output and no usage, because the harness's events were lost
   with the sandbox. Its `tools`, `tool_choice` and `parallel_tool_calls` are the request's. So is
@@ -914,23 +914,35 @@ setting is a field of `BaseResponsesAPIAgentConfig`, so every adapter has it wit
 A kill outside the launch, such as during staging or artifact capture, is still raised. So are a
 sandbox failure of another kind and every failure without the setting.
 
-The base class reads `execution_oom` from the `SandboxSession` that `_sandbox_session(state)`
-returns. Its default returns what `_rollout_sandbox_session(state)` returns, so an adapter that
-supports rollout stops needs no code for the setting. An adapter that does not support them, such
-as `claude_code_agent`, overrides `_sandbox_session`.
+The base class reads `execution_oom` from the `SandboxSession` that
+`_find_sandbox_session(state)` returns. That method returns the session that the adapter returns
+from `_rollout_sandbox_session(state)`, so an adapter that supports rollout stops needs no code for
+the setting. When that method returns no session, `_find_sandbox_session` returns the
+`SandboxSession` that the session state keeps as `state.session`, if the adapter's class declares
+`calls_model_from_sandbox`. The seed reads the same method to name the sandbox that the adapter
+started for its harness in the `x-ng-agent-owned-sandbox-id` header of its response. Rollout stops
+read `_rollout_sandbox_session` alone.
 
-Nine adapters run their harness in a `SandboxSession` and return it through neither method, so the
-setting does nothing for them: `browsecomp_agent`, `copilot_agent`, `hermes_agent`,
-`kilocode_agent`, `legal_agent_bench_native`, `nooa_agent`, `openclaw_agent`, `pool_agent` and
-`simple_agent`. Such an adapter needs two things. The first is a `_sandbox_session` that returns
-the session, which takes two lines. The second is a test of its own failure path, because the base
-class answers only when `responses()` raises the recorded failure itself and not another failure
-raised from it.
+Seven adapters without rollout stops keep their session as `state.session`, declare
+`calls_model_from_sandbox` and raise the recorded failure from `responses()` unchanged, so the
+setting acts for them without code of their own: `browsecomp_agent`, `claude_code_agent`,
+`copilot_agent`, `hermes_agent`, `kilocode_agent`, `openclaw_agent` and `pool_agent`.
+
+The method finds no session for three adapters that hold a `SandboxSession`, so the setting does
+nothing for them. `legal_agent_bench_native` calls the model from the Agent Server, runs only its
+tool commands in the session, and does not declare `calls_model_from_sandbox`. `nooa_agent` keeps
+its session on its runner, as `state.runner.session`. `simple_agent` keeps its session on its
+sandbox loop, as `state.sandbox_loop.session`. Such an adapter needs two things. The first is a
+`_find_sandbox_session` of its own that returns the session, which the seed then reads too. The
+second is a test of its own failure path, because the base class answers only when `responses()`
+raises the recorded failure itself and not another failure raised from it.
 
 An adapter that builds its own response for such a run calls `observe_sandbox_oom(failure)` and
 then `report_sandbox_oom(response, observation)`, which add the fields above to its response.
 `opencode_agent` does so to keep its own metadata and, in a continuation session, the activation's
-observations. `opencode_sandboxed_agent` does so on its `/run` path, which has no `SandboxSession`.
+observations. `_find_sandbox_session` also finds `opencode_agent`'s session, and nothing changes for
+that adapter, which returns its own response. `opencode_sandboxed_agent` does so on its `/run`
+path, which has no `SandboxSession`.
 
 ## Make retries and close safe
 
