@@ -136,7 +136,8 @@ OpenCode saved, as for a timeout, with `metadata.ng_rollout_stop` recording the 
 a stop that says the task has ended (`"completed": true`) answers `status: completed`.
 As at the time limit, a step the stop cut short (at a task's end, the step whose tool
 call ended it) has no stored usage, so the reply has none (see `model_call_usage_unavailable`
-below). A stop before OpenCode saved anything, or before its launch, answers with no output.
+below). A stop before OpenCode saved anything, or before its launch, answers with no output;
+a saved conversation that cannot be copied out of the sandbox fails the capture instead.
 With [partial-rollout checkpoints](#partial-rollout-checkpoints), a launch that a
 checkpoint stopped is not relaunched after a rollout stop: its output is the reply.
 

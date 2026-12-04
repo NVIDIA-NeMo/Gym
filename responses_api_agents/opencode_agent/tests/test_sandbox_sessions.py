@@ -57,6 +57,7 @@ from responses_api_agents.opencode_agent.runtime import (
     UNRESTRICTED_IMAGE_ATTACHMENT,
 )
 from responses_api_agents.opencode_agent.sandbox import OpenCodeSandboxSession
+from responses_api_agents.opencode_agent.snapshot import NoRootSessionError
 from tests.helpers.event_loop_clock import run_on_clock_ahead_loop
 
 
@@ -1157,30 +1158,104 @@ async def test_a_rollout_stop_that_cuts_a_step_short_leaves_its_usage_unknown(se
     ]
 
 
-async def test_a_rollout_stop_before_the_launch_never_starts_opencode(setup, monkeypatch):
+def list_store(sandbox, *names):
+    """Make the sandbox list ``names`` as the files of OpenCode's session store."""
+    run_exec = sandbox.run_exec
+    listed = "".join(f"{name}\n" for name in names)
+
+    async def listing(command, **kwargs):
+        if "opencode.db-wal" in command:
+            return SimpleNamespace(return_code=0, stdout=listed, stderr="", error_type=None)
+        return await run_exec(command, **kwargs)
+
+    sandbox.exec.side_effect = listing
+
+
+@pytest.mark.parametrize(
+    "stop,status,marker",
+    [
+        (
+            RolloutStopRequest(reason="task_ended", completed=True),
+            "completed",
+            {"reason": "task_ended", "completed": True},
+        ),
+        (None, "incomplete", {"reason": None}),
+    ],
+    ids=["task-ended", "plain"],
+)
+async def test_a_rollout_stop_before_the_launch_never_starts_opencode(setup, stop, status, marker):
     agent, sandbox = setup
     expire_on_marker(sandbox)
-    # The launch never started, so OpenCode left no session store.
-    monkeypatch.setattr(OpenCodeSandboxSession, "_download_database", AsyncMock(return_value=False))
+    # The launch never started, so the store's listing names no session database.
+    list_store(sandbox)
     request = Request(
         {"type": "http", "headers": [], "session": {}, "path_params": {"rollout_id": "opencode-smoke-a2"}}
     )
     session_id = (await agent.seed_agent_session(request, seed())).agent_session_id
-    stop = RolloutStopRequest(reason="task_ended", completed=True)
 
     assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
     response = await agent.responses(request, NeMoGymResponseCreateParamsNonStreaming(input="task"))
 
-    assert (response.status, response.output, response.error) == ("completed", [], None)
-    assert json.loads(response.metadata["ng_rollout_stop"]) == {"reason": "task_ended", "completed": True}
+    assert (response.status, response.output, response.error) == (status, [], None)
+    assert json.loads(response.metadata["ng_rollout_stop"]) == marker
     assert agent._session_records[session_id].state.session.expired_before_launch
     closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     [invocation] = [record for record in closed.agent_observations.records if record.kind == "agent_invocation"]
-    assert invocation.status == "completed"
+    assert invocation.status == status
     # Nothing was there to capture, which is no capture failure.
     assert {gap.code for gap in closed.agent_observations.gaps}.isdisjoint(
         {"observation_capture_failed", "runtime_info_unavailable", "worker_exit_code_unavailable"}
     )
+
+
+async def test_a_rollout_stop_before_opencode_saved_a_conversation_answers_with_no_output(setup):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    expire_on_marker(sandbox)
+    request, session_id, task = await activate(agent, sandbox)
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+
+    # OpenCode had made its session database, with no conversation in it yet.
+    with patch(
+        "responses_api_agents.opencode_agent.sandbox.snapshot",
+        side_effect=NoRootSessionError("Expected one OpenCode root session, found 0"),
+    ):
+        assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+        response = await asyncio.wait_for(task, 10)
+
+    assert (response.status, response.output, response.error) == ("completed", [], None)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert "observation_capture_failed" not in {gap.code for gap in closed.agent_observations.gaps}
+
+
+@pytest.mark.parametrize("failing", ["opencode.db", "opencode.db-wal"], ids=["database", "write-ahead-log"])
+async def test_a_rollout_stop_fails_a_run_whose_saved_conversation_cannot_be_copied(setup, tmp_path, failing):
+    agent, sandbox = setup
+    sandbox.blocked = True
+    capture_observations(sandbox, tmp_path)
+    expire_on_marker(sandbox)
+    # OpenCode saved its conversation, its latest messages still in the write-ahead log.
+    list_store(sandbox, "opencode.db", "opencode.db-wal")
+    download = sandbox.download
+
+    async def copy(source, destination):
+        if source.endswith(f"/{failing}"):
+            raise ConnectionError("502 Bad Gateway")
+        if source.endswith("/opencode.db-wal"):
+            Path(destination).write_bytes(b"")
+        else:
+            await download(source, destination)
+
+    sandbox.download = copy
+    request, session_id, task = await activate(agent, sandbox)
+    stop = RolloutStopRequest(reason="task_ended", completed=True)
+
+    assert (await agent.stop_rollout(seed().episode_id.capture_key, stop)).stopped is True
+    # A capture failure, not an empty run answered as completed: the store it could not copy holds the conversation.
+    with pytest.raises(RuntimeError, match=r"could not copy opencode\.db, opencode\.db-wal: ConnectionError"):
+        await asyncio.wait_for(task, 10)
+    closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
+    assert "observation_capture_failed" in {gap.code for gap in closed.agent_observations.gaps}
 
 
 async def test_close_reports_the_cancel_on_the_sandbox_and_running_tools(setup, tmp_path):
