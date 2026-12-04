@@ -1544,6 +1544,79 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def _place_terminal_bench_workspaces(self, config: DictConfig) -> None:
+        """Move the pinned task, verifier and log-volume lifecycle to the Environment Server that serves the trial."""
+        resources = {
+            name: instance.resources_servers.terminal_bench_4
+            for name, instance in config.items_ex(resolve=False)
+            if isinstance(instance, DictConfig)
+            and isinstance((instance.get("resources_servers") or {}).get("terminal_bench_4"), DictConfig)
+            and instance.resources_servers.terminal_bench_4.get("environment")
+        }
+        if not resources:
+            return
+        agents = {agent.name: agent.server_config for agent in self._agent_instances(config)}
+        entrypoints = {
+            "legacy_agent": "app.py",
+            "single_agent_turn_legacy": "agent_session.py",
+            "single_agent_turn": "native.py",
+        }
+        owners = {}
+        for name, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            for protocol, environment in (value.get("environment_servers") or {}).items():
+                if protocol not in entrypoints or environment.get("entrypoint") != "app.py":
+                    continue
+                agent = agents.get((environment.get("agent_server") or {}).get("name"))
+                reference = environment.get("resources_server") or (agent.get("resources_server") if agent else None)
+                resource = (reference or {}).get("name")
+                if resource in resources and environment.get("num_workers") in {None, 1}:
+                    owners.setdefault(resource, (name, protocol, environment))
+        for name, resource in resources.items():
+            # Preserve interpolation until the final configuration is resolved; endpoint/placement overrides
+            # remain relative to the same global deployment.
+            owner_keys = (
+                "environment",
+                "manifest_path",
+                "artifacts_dir",
+                "max_concurrent_sessions",
+                "shutdown_timeout_sec",
+                "seeded_session_timeout_sec",
+                "task_download_dir",
+                "sandbox_provider_ref",
+                "session_close_retry_window_seconds",
+            )
+            declared = OmegaConf.to_container(resource, resolve=False)
+            settings = {key: declared[key] for key in owner_keys if key in declared}
+            settings.update(name=name, host="localhost", port=0, entrypoint="app.py")
+            if name in owners:
+                owner_name, protocol, environment = owners[name]
+                placement = deepcopy(environment)
+                with open_dict(placement):
+                    placement.entrypoint = entrypoints[protocol]
+                    placement.task_sessions = settings
+                    placement.num_workers = 1
+                with open_dict(config[owner_name]):
+                    config[owner_name].environment_servers = {"terminal_bench_4": placement}
+            else:
+                # An externally driven or multi-worker deployment still needs one session authority
+                # for concurrent seeds, close fences and persisted trial replay.
+                owner_name = f"{name}_workspace_environment"
+                if owner_name in config:
+                    raise ConfigError(f"{name}: workspace Environment Server name {owner_name!r} is already in use")
+                with open_dict(config):
+                    config[owner_name] = {
+                        "environment_servers": {
+                            "terminal_bench_4": {"entrypoint": "provider.py", "task_sessions": settings}
+                        }
+                    }
+            with open_dict(resource):
+                for key in owner_keys:
+                    if key != "session_close_retry_window_seconds":
+                        resource.pop(key, None)
+                resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+
     def _place_swe_patch_graders(self, config: DictConfig) -> None:
         """Give each SWE deployment an independent workspace and session for grading captured patches."""
         for name, instance in list(config.items_ex(resolve=False)):
@@ -2221,6 +2294,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._place_swe_patch_graders(global_config_dict)
         self._place_task_sandboxes(global_config_dict)
         self._place_session_harness_sandboxes(global_config_dict)
+        self._place_terminal_bench_workspaces(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):

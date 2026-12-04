@@ -1,4 +1,6 @@
-# TB4 resources server
+# Terminal-Bench resources and workspace sessions
+
+The Resources Server exposes the dataset, seed, verify and close endpoints. It forwards workspace requests to the Terminal-Bench Environment Server, which owns each trial and its cleanup.
 
 Each episode automatically uses one `nemo.nvidia.com/placement-group` value for its
 agent, verifier, EFS logs helper, and Compose services, seeds, and volume helpers.
@@ -30,18 +32,18 @@ Seed requests include `task_name`, `task_ref`, `dataset_ref`, and `rollout_id`.
 The task must match the configured manifest. The agent supplies a stable
 `client_session_id`, so identical seed retries share provisioning before the first
 cookie response. Verification retries share one finalizer and replay its result;
-conflicting requests fail. Run one resources worker per artifact directory.
+conflicting requests fail. Run one workspace Environment Server worker per artifact directory.
 
-A seeded session has a resource-owned 10-hour deadline covering agent setup and
+A seeded session has an Environment Server 10-hour deadline covering agent setup and
 execution. Configure it with `seeded_session_timeout_sec` or the benchmark override
 `tb4_seeded_session_timeout_sec`. The clock starts when the sandbox is ready;
 retries do not extend it. If `/verify` has not claimed the session by the deadline,
-resources quiesces the agent, destroys the owned resources, and releases its
+the Environment Server quiesces the agent, destroys the owned resources, and releases its
 concurrency slot. Late seed/verify requests receive HTTP 410, including after
 restart. Expiry does not grade an abandoned rollout. Once `/verify` starts, its
 normal verifier timeout and cleanup lifecycle take over.
 
-The resources server retains the Compose creator, TTL renewal, and shared-volume
+The Environment Server retains the Compose creator, TTL renewal, and shared-volume
 ownership throughout the episode. The agent closes its attached transport after
 joining its harness worker, then submits its response, termination, execution
 status, timings, and harness metadata to `/verify`. Failed setup skips grading;

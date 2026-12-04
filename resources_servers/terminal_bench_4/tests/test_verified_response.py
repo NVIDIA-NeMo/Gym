@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from environment_servers.terminal_bench_4 import lifecycle
+from environment_servers.terminal_bench_4.sessions import TerminalBench4Sessions
 from nemo_gym.core import (
     HARNESS_TERMINATION_UNCONFIRMED,
     FailureBoundary,
@@ -15,8 +17,6 @@ from nemo_gym.core import (
     NgFailureEvent,
     report_for_current_request,
 )
-from resources_servers.terminal_bench_4 import lifecycle
-from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer
 from resources_servers.terminal_bench_4.models import AgentTermination, SandboxedVerifyRequest, SandboxedVerifyResponse
 from resources_servers.terminal_bench_4.tests.test_resource_limits import (
     CONTAINER_EXIT_CLEANUP,
@@ -49,7 +49,7 @@ def _verified(tmp_path, result, termination, diagnostics=(), *, legacy=True, har
     )
     if not legacy:
         session.resources_request = SimpleNamespace(resources_session_id="resource-1")
-    return TerminalBench4ResourcesServer._verified_response(None, session, harness_metadata or {}).model_dump()
+    return TerminalBench4Sessions._verified_response(None, session, harness_metadata or {}).model_dump()
 
 
 def test_a_missing_reward_carries_the_exception_type(tmp_path):
@@ -404,7 +404,7 @@ async def test_rejected_sandbox_credentials_at_setup_are_typed_and_reported_as_t
         session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
     )
 
-    await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
+    await TerminalBench4Sessions._prepare_session(SimpleNamespace(_loader=None), session)
 
     assert session.termination.reason == "infrastructure_error"
     assert session.termination.failure_kind == "provider_credentials_rejected"
@@ -431,7 +431,7 @@ async def test_other_sandbox_setup_failures_keep_no_kind(monkeypatch, status):
         session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
     )
 
-    await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
+    await TerminalBench4Sessions._prepare_session(SimpleNamespace(_loader=None), session)
 
     assert session.termination.reason == "infrastructure_error"
     assert session.termination.failure_kind is None

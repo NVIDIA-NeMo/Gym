@@ -193,8 +193,7 @@ Set `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY` for one deployment. For the
 established split deployment, set `OPENSANDBOX_DOMAIN_CPU`,
 `OPENSANDBOX_API_KEY_CPU`, `OPENSANDBOX_DOMAIN_GPU`, and
 `OPENSANDBOX_API_KEY_GPU`, then use `++tb4_split_sandbox_endpoints=true`.
-The resources server resolves credentials and returns the sandbox descriptor and
-connection configuration to the agent server, which reconnects for execution.
+The Environment Server resolves credentials and lends the task workspace through the resources seed endpoint. The agent reconnects for execution.
 Keep resolved configs and internal seed responses private.
 
 Agent and verifier select the endpoint independently from their official GPU
@@ -243,9 +242,8 @@ successful model run.
 Infrastructure failures carry `infrastructure_error` and `_ng_failure_class` and
 must be excluded from model-negative aggregates.
 
-The standalone smoke runner starts real Gym HTTP agent, resources, and model
-servers on loopback. The agent runs mini-SWE and calls the Gym model server;
-resources owns task provisioning, grading, and cleanup.
+The standalone smoke runner starts the Environment, Agent, Resources and Model Servers on loopback. The agent runs mini-SWE and calls the Gym model server;
+the Environment Server provisions the task, runs the separate verifier, and cleans up both.
 It requires the existing sandbox endpoint credentials and `OPENAI_API_KEY`.
 
 ```sh

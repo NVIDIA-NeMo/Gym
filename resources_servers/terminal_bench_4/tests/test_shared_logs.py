@@ -12,10 +12,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from environment_servers.terminal_bench_4 import shared_logs as module
+from environment_servers.terminal_bench_4.shared_logs import SharedLogs
 from nemo_gym.sandbox import PLACEMENT_GROUP_KEY, SandboxSpec
-from resources_servers.terminal_bench_4 import shared_logs as module
 from resources_servers.terminal_bench_4.collection import collect
-from resources_servers.terminal_bench_4.shared_logs import SharedLogs
 from resources_servers.terminal_bench_4.task import TaskSettings
 from resources_servers.terminal_bench_4.tests.test_collection_verifier import environment
 from resources_servers.terminal_bench_4.tests.test_environment import environment_config, make_environment
