@@ -1862,15 +1862,17 @@ def test_task_repository_project_config_follows_the_session_setting(setup, proje
     assert "OPENCODE_CONFIG_CONTENT" in payload["env"]
 
 
-@pytest.mark.parametrize("kind", ["error", "timeout", "length"])
+@pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length"])
 def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     if kind == "error":
         export["messages"][-1]["info"]["error"] = {"message": "model rejected request"}
-    elif kind == "timeout":
+    elif kind.startswith("timeout"):
         sandbox.result["timed_out"] = True
         sandbox.result["return_code"] = -9
+        if kind == "timeout_after_length":
+            export["messages"][-1]["info"]["finish"] = "length"
     else:
         export["messages"][-1]["info"]["finish"] = "length"
     sandbox.events = json.dumps(export)
@@ -1884,7 +1886,8 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             assert "model rejected request" in result.json()["detail"]
         else:
             assert result.json()["status"] == "incomplete"
-            # The Responses API has a reason for the output-token limit and none for a time limit.
+            # The Responses API has a reason for the output-token limit and none for a time limit, and a time limit
+            # takes precedence over a last reply that ended at the output-token limit.
             assert result.json()["incomplete_details"] == (
                 {"reason": "max_output_tokens"} if kind == "length" else None
             )
@@ -1895,7 +1898,7 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
         )
         assert invocation["status"] == ("failed" if kind == "error" else "incomplete")
-        assert invocation.get("error_type") == {"error": "server_error", "timeout": "timeout"}.get(kind)
+        assert invocation.get("error_type") == {"error": "server_error", "length": None}.get(kind, "timeout")
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
         retry = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert retry.json() == closed.json()
