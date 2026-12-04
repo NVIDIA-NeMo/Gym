@@ -2113,6 +2113,8 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
             assert result.status_code == 200
             assert result.json()["status"] == expected
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # Only the reply that stopped at its output-token limit names a harness limit.
+            assert result.json()["metadata"].get("harness_limit") == ("output_limit" if finish == "length" else None)
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
         invocation = next(
@@ -2144,6 +2146,7 @@ def test_timeout_preserves_completed_children_and_marks_unfinished_children(setu
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
         assert result.json()["status"] == "incomplete"
+        assert result.json()["metadata"]["harness_limit"] == "time_limit"
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         invocations = {
             record["invocation_id"]: record["status"]

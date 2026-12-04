@@ -42,6 +42,7 @@ from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_COMMAND_NOT_STARTED,
+    HARNESS_LIMIT_METADATA_KEY,
     HARNESS_RUNNER_FAILED,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -57,6 +58,7 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     Body,
     CleanupReceipt,
+    HarnessLimit,
     LaunchFinished,
     LaunchStopped,
     NotResumable,
@@ -3706,6 +3708,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error_message=reported_message,
             graded_error=graded_error,
         )
+        # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+        limit = (
+            HarnessLimit.TIME
+            if timed_out
+            else HarnessLimit.OUTPUT
+            if outcome.incomplete_reason == "max_output_tokens"
+            else None
+        )
+        if limit is not None:
+            response = response.model_copy(
+                update={"metadata": {**(response.metadata or {}), HARNESS_LIMIT_METADATA_KEY: limit}}
+            )
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

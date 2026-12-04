@@ -39,6 +39,7 @@ from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, model_vali
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
+    HARNESS_LIMIT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     OUTPUT_LOG_FILE,
@@ -51,6 +52,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    HarnessLimit,
     SandboxCommand,
     SandboxNetworkAccess,
     SandboxSession,
@@ -1629,6 +1631,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             if output is fallback:
                 output = []
         incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
+        # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+        limit = (
+            HarnessLimit.TIME
+            if result and result["timed_out"]
+            else HarnessLimit.OUTPUT
+            if last.get("stopReason") == "length"
+            else None
+        )
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
@@ -1654,6 +1664,7 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "harness_execution": "sandbox",
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 "openclaw_version": self.config.openclaw_version,
+                **({HARNESS_LIMIT_METADATA_KEY: limit} if limit is not None else {}),
             },
         )
         input_items = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []

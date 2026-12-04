@@ -3,6 +3,7 @@
 
 """Agent-reported causes, independent of environment grading and retry policy."""
 
+from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
 from aiohttp import ClientResponseError
@@ -53,6 +54,21 @@ AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
 # still offers the tools), so the mark says the limit was reached, not how the model answered. The environment decides
 # whether a marked answer is scored.
 HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
+# Response metadata a harness adapter sets when one of the harness's own limits ended the run. The value is a
+# ``HarnessLimit``. Harnesses differ in whether such a run is ``incomplete`` or ``failed``, and ``agent_limit`` does not
+# say which limit it was, so the key is set whatever the response status is. It changes no score and no retry decision.
+HARNESS_LIMIT_METADATA_KEY = "harness_limit"
+
+
+class HarnessLimit(StrEnum):
+    """The harness limit that ended a run: the value of ``HARNESS_LIMIT_METADATA_KEY``."""
+
+    # The run's time limit passed while the harness was still working.
+    TIME = "time_limit"
+    # The harness made as many model calls or turns as it allows.
+    STEPS = "step_limit"
+    # A model reply stopped at its output-token limit and the harness could not continue from it.
+    OUTPUT = "output_limit"
 
 
 class AgentOutcome(BaseModel):

@@ -1021,6 +1021,42 @@ class TestResultClassification:
             assert response.error is None
             assert response.metadata["stop_reason"] == "max_iterations"
 
+    @pytest.mark.parametrize(
+        ("outcome", "limit"),
+        [
+            ({"completed": False, "interrupted": True, "stop_reason": "wall_time"}, "time_limit"),
+            ({"completed": False, "stop_reason": "max_iterations"}, "step_limit"),
+            (
+                {
+                    "failed": True,
+                    "failure_reason": "truncated",
+                    "error": "The model's reply was cut off before it finished (it hit its output length limit)",
+                },
+                "output_limit",
+            ),
+            (
+                {
+                    "partial": True,
+                    "error": "Model used all output tokens on reasoning with none left for the response. "
+                    "Try lowering reasoning effort or increasing max_tokens.",
+                },
+                "output_limit",
+            ),
+            # A limit result that is none of the named limits, an invalid reply and a finished run name no limit.
+            ({"partial": True, "error": "Request payload too large for the endpoint"}, None),
+            ({"partial": True, "error": "Model generated invalid tool call: invalid"}, None),
+            ({"completed": True}, None),
+        ],
+    )
+    def test_a_run_ended_by_a_harness_limit_names_the_limit(self, outcome, limit) -> None:
+        hermes = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        response = hermes._response_from_result(
+            body=NeMoGymResponseCreateParamsNonStreaming(input="hi"),
+            result=outcome | {"messages": [{"role": "assistant", "content": "Applied a partial patch"}]},
+            model_name="model",
+        )
+        assert response.metadata.get("harness_limit") == limit
+
     @pytest.mark.parametrize("totals", [None, (0, 0), (20, 10)])
     async def test_host_path_retains_provider_failure_for_masked_verification(self, monkeypatch, totals) -> None:
         hermes = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient, global_config_dict={}))

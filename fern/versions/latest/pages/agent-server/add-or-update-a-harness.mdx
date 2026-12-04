@@ -774,12 +774,18 @@ Preserve the model's HTTP status and error bodies, so that context-limit handlin
 
 | Outcome | Handling |
 | --- | --- |
-| Model or configured execution limit reached | Keep partial work and mark it incomplete. It may still be gradable. |
+| Model or configured execution limit reached | Keep partial work and mark it incomplete. It may still be gradable. Name the limit in `response.metadata.harness_limit` (see below). |
 | Provider or runtime failure | Keep failure evidence. The Environment Server decides whether to verify or make the episode retryable from the reported cause. |
 | Harness termination not confirmed | Fail the activation and skip verification. The sandbox owner tears the sandbox down. |
 | Verification completed | Report the score, including valid zeros. |
 | Verification missing or inconclusive | Report the missing measurement separately from scored attempts. |
 | Verification infrastructure failure | Follow the [repository masking rule](https://github.com/NVIDIA-NeMo/Gym/blob/main/AGENTS.md#sandbox). Keep an inconclusive result out of the session's verification cache so verification can recover. |
+
+When one of the harness's own limits ends a run, set `response.metadata.harness_limit`
+(`HARNESS_LIMIT_METADATA_KEY`) to the `HarnessLimit` that ended it: `time_limit`, `step_limit` or
+`output_limit`. Set it whatever the response status is. Harnesses differ in whether such a run is
+`incomplete` or `failed`, and the failure kind `agent_limit` does not say which limit it was, so this
+key is where a reader of the results finds it. It changes no score and no retry decision.
 
 Local compatibility paths can have a different evidence contract. For example, [Hermes's local `/run`](https://github.com/NVIDIA-NeMo/Gym/blob/77509af61efe53e6bb01244209e2a6e9c9e8a403/responses_api_agents/hermes_agent/README.md#local-compatibility) keeps terminal provider failures through verification. It then returns `mask_sample: true` and `failure_kind: agent_request_failed`, even if the verifier awards a positive reward. These failed rollouts are excluded from scores. Hermes agent sessions use the Environment Server policy below.
 

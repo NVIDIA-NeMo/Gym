@@ -183,3 +183,36 @@ def test_retry_classification_checks_all_cleanup_errors_with_cycles(
     wrapper = RuntimeError("wrapper")
     wrapper.__cause__ = primary
     assert is_transient_infrastructure_error(wrapper) is (first_transient or second_transient)
+
+
+@pytest.mark.parametrize(
+    ("reason", "limit"),
+    [
+        (None, None),
+        (NOOATerminationReason.TIMEOUT_EXCEEDED, "time_limit"),
+        (NOOATerminationReason.POLICY_BUDGET_EXCEEDED, "step_limit"),
+        (NOOATerminationReason.MAX_ITERATIONS_EXCEEDED, "step_limit"),
+        (NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED, "output_limit"),
+        (NOOATerminationReason.LOOP_DETECTED, None),
+        (NOOATerminationReason.MODEL_REJECTED, None),
+        (NOOATerminationReason.INFRASTRUCTURE_ERROR, None),
+    ],
+)
+def test_a_run_ended_by_a_harness_limit_names_the_limit(
+    reason: NOOATerminationReason | None, limit: str | None
+) -> None:
+    response = NeMoGymResponse.model_validate(model_response()).model_copy(update={"metadata": {"kept": "yes"}})
+    result = NOOARunResult(
+        episode=AgentEpisode(
+            response=response, observations=AgentObservationBundle(source="nooa", records=[], gaps=[])
+        ),
+        return_value=None,
+        model_cookies={},
+        resource_cookies={},
+        termination_reason=reason,
+    )
+
+    finalized, _ = finalize_run_result(result)
+
+    assert finalized.metadata.get("harness_limit") == limit
+    assert finalized.metadata["kept"] == "yes"

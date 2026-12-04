@@ -33,6 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
+    HARNESS_LIMIT_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -42,6 +43,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    HarnessLimit,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -166,6 +168,25 @@ def _is_limit_result(result: Mapping[str, Any]) -> bool:
             and (error in _OUTPUT_LIMIT_ERRORS or error.startswith("Request payload too large"))
         )
     )
+
+
+def _harness_limit(result: Mapping[str, Any]) -> HarnessLimit | None:
+    """The Hermes limit that ended the run, or ``None`` when no named limit did.
+
+    A request the endpoint refused as too large is a limit result (``_is_limit_result``) but none of the named limits.
+    """
+    if result.get("stop_reason") == "wall_time":
+        return HarnessLimit.TIME
+    if result.get("stop_reason") == "max_iterations":
+        return HarnessLimit.STEPS
+    error = str(result.get("error") or "")
+    if (
+        result.get("failure_reason") == _OUTPUT_TRUNCATED_REASON
+        or error == _TRUNCATION_ERROR
+        or (bool(result.get("partial")) and error in _OUTPUT_LIMIT_ERRORS)
+    ):
+        return HarnessLimit.OUTPUT
+    return None
 
 
 def _model_rejection_status(error: object) -> int | None:
@@ -1043,6 +1064,8 @@ class HermesAgent(SimpleResponsesAPIAgent):
             metadata["turns"] = str(result["api_calls"])
         if result.get("stop_reason"):
             metadata["stop_reason"] = str(result["stop_reason"])
+        if (limit := _harness_limit(result)) is not None:
+            metadata[HARNESS_LIMIT_METADATA_KEY] = limit
         if harness_error:
             metadata["hermes_error"] = str(harness_error)[:2000]
 
