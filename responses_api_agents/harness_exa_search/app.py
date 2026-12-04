@@ -32,7 +32,7 @@ from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreami
 from nemo_gym.sandbox import AsyncSandbox, SandboxEndpoint, SupportsSandboxEndpoint
 from nemo_gym.server_runtime import borrow
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.harness_agent.app import _FABRIC_ADAPTERS, resolve_agent
+from responses_api_agents.harness_agent.registry import _FABRIC_ADAPTERS, resolve_agent
 
 
 LOG = logging.getLogger(__name__)

@@ -36,7 +36,7 @@ async def forward_workspace_session(
     client: ServerClient,
     owner_name: str,
     request: Request,
-    operation: Literal["seed_session", "verify", "close_session"],
+    operation: Literal["seed_session", "verify", "close_session", "call_tool"],
     body: BaseModel | dict[str, Any] | None,
     *,
     prefix: str = "",

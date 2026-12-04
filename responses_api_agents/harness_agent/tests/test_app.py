@@ -24,6 +24,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from environment_servers.harness_trial import app
+from environment_servers.harness_trial.app import (
+    _RUN_CONTEXT,
+    HarnessAgentConfig,
+    HarnessAgentRunRequest,
+    HarnessTrialServer,
+    resolve_agent,
+    sandbox_infra_failure_kind,
+    stage_and_run_eval,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
@@ -35,16 +45,6 @@ from nemo_gym.sandbox import (
     SandboxSpec,
 )
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
-from responses_api_agents.harness_agent import app
-from responses_api_agents.harness_agent.app import (
-    _RUN_CONTEXT,
-    HarnessAgent,
-    HarnessAgentConfig,
-    HarnessAgentRunRequest,
-    resolve_agent,
-    sandbox_infra_failure_kind,
-    stage_and_run_eval,
-)
 
 
 def _response() -> dict:
@@ -101,15 +101,15 @@ def _config(**kwargs) -> HarnessAgentConfig:
     return HarnessAgentConfig(**base)
 
 
-def _make_agent(**cfg_kwargs) -> HarnessAgent:
+def _make_agent(**cfg_kwargs) -> HarnessTrialServer:
     server_client = MagicMock(spec=ServerClient)
     server_client.global_config_dict = {}
     provider = MagicMock(spec=ConnectableProvider)
     with (
-        patch("responses_api_agents.harness_agent.app.create_provider", return_value=provider),
-        patch.object(HarnessAgent, "_build_gym_tar", return_value=None),
+        patch("environment_servers.harness_trial.app.create_provider", return_value=provider),
+        patch.object(HarnessTrialServer, "_build_gym_tar", return_value=None),
     ):
-        return HarnessAgent(config=_config(**cfg_kwargs), server_client=server_client)
+        return HarnessTrialServer(config=_config(**cfg_kwargs), server_client=server_client)
 
 
 @pytest.mark.parametrize("worker", [False, True])
@@ -169,10 +169,10 @@ def test_named_sandbox_provider_is_resolved_with_metadata():
     server_client = MagicMock(spec=ServerClient)
     server_client.global_config_dict = global_config
     with (
-        patch("responses_api_agents.harness_agent.app.create_provider", return_value=provider) as create,
-        patch.object(HarnessAgent, "_build_gym_tar", return_value=None),
+        patch("environment_servers.harness_trial.app.create_provider", return_value=provider) as create,
+        patch.object(HarnessTrialServer, "_build_gym_tar", return_value=None),
     ):
-        agent = HarnessAgent(config=_config(sandbox_provider="sandbox"), server_client=server_client)
+        agent = HarnessTrialServer(config=_config(sandbox_provider="sandbox"), server_client=server_client)
     create.assert_called_once_with({"opensandbox": {"connection": {"domain": "sandbox.example"}}})
     assert agent._sandbox_metadata == {"cluster": "cell3"}
 
@@ -181,7 +181,7 @@ def test_sandbox_model_url_preserves_remote_hostname_and_port():
     agent = _make_agent(model_server={"type": "responses_api_models", "name": "policy_model"})
     agent.server_client._build_server_base_url = MagicMock(return_value="http://model-host:8000")
     agent.server_client.global_config_dict = MagicMock()
-    with patch("responses_api_agents.harness_agent.app.get_first_server_config_dict", return_value={}):
+    with patch("environment_servers.harness_trial.app.get_first_server_config_dict", return_value={}):
         url = agent._sandbox_model_url(MagicMock())
     assert url == "http://model-host:8000"
 
@@ -191,7 +191,7 @@ def test_sandbox_model_url_defaults_to_model_server_not_backend():
     agent.server_client.global_config_dict = MagicMock()
     agent.server_client._build_server_base_url = MagicMock(return_value="http://model-host:6990")
     backends = {"base_url": ["http://vllm-a:8000/v1", "http://vllm-b:8000/v1"]}
-    with patch("responses_api_agents.harness_agent.app.get_first_server_config_dict", return_value=backends):
+    with patch("environment_servers.harness_trial.app.get_first_server_config_dict", return_value=backends):
         url = agent._sandbox_model_url(MagicMock())
     assert url == "http://model-host:6990"
     agent.server_client._build_server_base_url.assert_called_once_with(backends)
@@ -203,8 +203,8 @@ def test_sandbox_model_url_uses_explicit_override(hostname):
     token = _RUN_CONTEXT.set({"url_prefix": "/ng-rollout/rollout-1"})
     try:
         with (
-            patch("responses_api_agents.harness_agent.app.get_first_server_config_dict") as get_config,
-            patch("responses_api_agents.harness_agent.app.socket.gethostbyname") as resolve,
+            patch("environment_servers.harness_trial.app.get_first_server_config_dict") as get_config,
+            patch("environment_servers.harness_trial.app.socket.gethostbyname") as resolve,
         ):
             url = agent._sandbox_model_url(MagicMock())
     finally:
@@ -222,7 +222,7 @@ def test_sandbox_model_url_preserves_training_rollout_prefix():
     agent.server_client._build_server_base_url = MagicMock(return_value="http://model:6990")
     try:
         with patch(
-            "responses_api_agents.harness_agent.app.get_first_server_config_dict",
+            "environment_servers.harness_trial.app.get_first_server_config_dict",
             return_value={"base_url": "http://vllm:8000/v1"},
         ):
             url = agent._sandbox_model_url(request)
@@ -247,15 +247,15 @@ async def test_run_preserves_rollout_path_and_verifier_fields():
         return NeMoGymResponse.model_validate(response)
 
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
+        patch.object(HarnessTrialServer, "responses", new=responses),
         patch.object(
-            HarnessAgent,
+            HarnessTrialServer,
             "url_path_for_run",
             return_value="/ng-rollout/rollout-1/training-token-capture",
         ) as path,
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
+            "environment_servers.harness_trial.app.get_response_json",
             new=AsyncMock(side_effect=[{"sandbox_handle": "box-1"}, verify]),
         ),
     ):
@@ -268,9 +268,9 @@ async def test_run_preserves_rollout_path_and_verifier_fields():
     assert result.custom_metric == 7
 
 
-async def test_verify_failure_closes_resource_sandbox():
+async def test_verify_failure_requests_owner_cleanup():
     agent = _make_agent()
-    agent.server_client.post = AsyncMock(side_effect=[MagicMock(cookies={}), MagicMock(cookies={})])
+    agent.server_client.post = AsyncMock(return_value=MagicMock(cookies={}))
     agent._provider.close = AsyncMock()
     body = HarnessAgentRunRequest(
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"),
@@ -283,19 +283,22 @@ async def test_verify_failure_closes_resource_sandbox():
         return NeMoGymResponse.model_validate(response)
 
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
+        patch.object(HarnessTrialServer, "responses", new=responses),
         patch(
-            "responses_api_agents.harness_agent.app.raise_for_status",
-            new=AsyncMock(side_effect=[None, RuntimeError("verify failed")]),
+            "environment_servers.harness_trial.app.raise_for_status",
+            new=AsyncMock(side_effect=[None, RuntimeError("verify failed"), None]),
         ),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
-            new=AsyncMock(return_value={"sandbox_handle": "box-1"}),
+            "environment_servers.harness_trial.app.get_response_json",
+            new=AsyncMock(return_value={"sandbox_handle": "box-1", "resources_session_id": "sess-1"}),
         ),
     ):
         with pytest.raises(RuntimeError, match="verify failed"):
             await agent.run(MagicMock(cookies={}), body)
-    agent._provider.close.assert_awaited_once_with(handle)
+    agent._provider.close.assert_not_awaited()
+    close = agent.server_client.post.await_args.kwargs
+    assert close["url_path"] == "/close_session"
+    assert close["json"]["resources_session_id"] == "sess-1"
 
 
 @pytest.mark.parametrize(
@@ -325,10 +328,10 @@ async def test_require_tool_call_zeroes_runs_without_tool_calls(output, reward):
     )
     response = NeMoGymResponse.model_validate(_response() | {"output": output})
     with (
-        patch.object(HarnessAgent, "responses", new=AsyncMock(return_value=response)),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch.object(HarnessTrialServer, "responses", new=AsyncMock(return_value=response)),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
+            "environment_servers.harness_trial.app.get_response_json",
             new=AsyncMock(side_effect=[{}, body.model_dump() | {"response": response.model_dump(), "reward": 1.0}]),
         ),
     ):
@@ -338,7 +341,7 @@ async def test_require_tool_call_zeroes_runs_without_tool_calls(output, reward):
 
 
 @pytest.mark.parametrize("exception_type", [RuntimeError, asyncio.CancelledError])
-async def test_pre_provision_failure_closes_resource_sandbox(exception_type):
+async def test_pre_provision_failure_requests_owner_cleanup(exception_type):
     agent = _make_agent()
     agent.server_client.post = AsyncMock(return_value=MagicMock(cookies={}))
     handle = MagicMock(provider_name="opensandbox")
@@ -349,17 +352,20 @@ async def test_pre_provision_failure_closes_resource_sandbox(exception_type):
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"),
     )
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch.object(HarnessTrialServer, "responses", new=responses),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
-            new=AsyncMock(return_value={"sandbox_handle": "box-1"}),
+            "environment_servers.harness_trial.app.get_response_json",
+            new=AsyncMock(return_value={"sandbox_handle": "box-1", "resources_session_id": "sess-1"}),
         ),
         pytest.raises(exception_type),
     ):
         await agent.run(MagicMock(cookies={}), body)
-    agent._provider.connect.assert_awaited_once_with({"sandbox_id": "box-1"})
-    agent._provider.close.assert_awaited_once_with(handle)
+    agent._provider.connect.assert_not_awaited()
+    agent._provider.close.assert_not_awaited()
+    close = agent.server_client.post.await_args.kwargs
+    assert close["url_path"] == "/close_session"
+    assert close["json"]["resources_session_id"] == "sess-1"
 
 
 @pytest.mark.parametrize("named", [True, False])
@@ -373,9 +379,9 @@ async def test_failed_run_closes_the_session_the_seed_names(named):
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"),
     )
     with (
-        patch.object(HarnessAgent, "responses", new=AsyncMock(side_effect=RuntimeError("agent failed"))),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
-        patch("responses_api_agents.harness_agent.app.get_response_json", new=AsyncMock(return_value=seed)),
+        patch.object(HarnessTrialServer, "responses", new=AsyncMock(side_effect=RuntimeError("agent failed"))),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
+        patch("environment_servers.harness_trial.app.get_response_json", new=AsyncMock(return_value=seed)),
         pytest.raises(RuntimeError, match="agent failed"),
     ):
         await agent.run(MagicMock(cookies={}), body)
@@ -403,16 +409,16 @@ async def test_a_close_that_never_answers_does_not_hide_the_run_error():
     seed = {"sandbox_handle": "box-1", "resources_session_id": "sess-1"}
     body = HarnessAgentRunRequest(responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"))
     with (
-        patch("responses_api_agents.harness_agent.app.CLOSE_SESSION_TIMEOUT_S", 0.05),
-        patch.object(HarnessAgent, "responses", new=AsyncMock(side_effect=RuntimeError("agent failed"))),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
-        patch("responses_api_agents.harness_agent.app.get_response_json", new=AsyncMock(return_value=seed)),
+        patch("environment_servers.harness_trial.app.CLOSE_SESSION_TIMEOUT_S", 0.05),
+        patch.object(HarnessTrialServer, "responses", new=AsyncMock(side_effect=RuntimeError("agent failed"))),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
+        patch("environment_servers.harness_trial.app.get_response_json", new=AsyncMock(return_value=seed)),
         pytest.raises(RuntimeError, match="agent failed"),
     ):
         await asyncio.wait_for(agent.run(MagicMock(cookies={}), body), timeout=5)
 
 
-async def test_response_serialization_failure_closes_resource_sandbox():
+async def test_response_serialization_failure_requests_owner_cleanup():
     agent = _make_agent()
     agent.server_client.post = AsyncMock(return_value=MagicMock(cookies={}))
     handle = MagicMock(provider_name="opensandbox")
@@ -425,17 +431,20 @@ async def test_response_serialization_failure_closes_resource_sandbox():
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="hello"),
     )
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch.object(HarnessTrialServer, "responses", new=responses),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
-            new=AsyncMock(return_value={"sandbox_handle": "box-1"}),
+            "environment_servers.harness_trial.app.get_response_json",
+            new=AsyncMock(return_value={"sandbox_handle": "box-1", "resources_session_id": "sess-1"}),
         ),
         pytest.raises(RuntimeError, match="serialize failed"),
     ):
         await agent.run(MagicMock(cookies={}), body)
-    agent._provider.connect.assert_awaited_once_with({"sandbox_id": "box-1"})
-    agent._provider.close.assert_awaited_once_with(handle)
+    agent._provider.connect.assert_not_awaited()
+    agent._provider.close.assert_not_awaited()
+    close = agent.server_client.post.await_args.kwargs
+    assert close["url_path"] == "/close_session"
+    assert close["json"]["resources_session_id"] == "sess-1"
 
 
 async def test_resource_sandbox_survives_until_verification():
@@ -490,7 +499,7 @@ async def test_mcp_tools_of_the_seed_reach_the_in_box_claude_code():
     agent._provider.close = AsyncMock()
     agent._provider.download_file = AsyncMock(side_effect=lambda _, __, path: path.write_text(json.dumps(_response())))
     seed = {"mcp": {"url_path": "/mcp", "transport": "http", "headers": {"X-NeMo-Gym-Session-Token": "tok-1"}}}
-    with patch("responses_api_agents.harness_agent.app.sandbox_server_url", return_value="http://10.0.0.5:9000"):
+    with patch("environment_servers.harness_trial.app.sandbox_server_url", return_value="http://10.0.0.5:9000"):
         token = _RUN_CONTEXT.set({"mcp": agent._mcp_server_entry(seed)})
     try:
         with patch.object(agent, "_sandbox_model_url", return_value="http://10.0.0.5:8000"):
@@ -514,7 +523,7 @@ async def test_forwarding_mcp_tools_does_not_silently_drop_a_users_mcp_config():
     agent._gym_tar = None
     agent._provider.create = AsyncMock(return_value=MagicMock(provider_name="opensandbox"))
     seed = {"mcp": {"url_path": "/mcp", "transport": "http", "headers": {"X-NeMo-Gym-Session-Token": "tok-1"}}}
-    with patch("responses_api_agents.harness_agent.app.sandbox_server_url", return_value="http://10.0.0.5:9000"):
+    with patch("environment_servers.harness_trial.app.sandbox_server_url", return_value="http://10.0.0.5:9000"):
         token = _RUN_CONTEXT.set({"mcp": agent._mcp_server_entry(seed)})
     try:
         with (
@@ -565,15 +574,34 @@ async def test_task_workdir_does_not_override_explicit_agent_kwargs(agent_kwargs
     assert json.loads(uploaded["/work/agent_config.json"])["cwd"] == expected
 
 
-async def test_resource_sandbox_requires_connectable_provider(tmp_path):
+async def test_local_connection_rejects_a_bare_sandbox_id(tmp_path):
     agent = _make_agent()
     agent._provider = LocalProvider(workspace_root=str(tmp_path))
     token = _RUN_CONTEXT.set({"sandbox_descriptor": {"sandbox_id": "box-1"}})
     try:
-        with pytest.raises(TypeError, match="cannot connect"):
+        with pytest.raises(ValueError, match="same host"):
             await agent._provision_box("image", {}, "https://model.example")
     finally:
         _RUN_CONTEXT.reset(token)
+
+
+async def test_borrowed_local_workspace_survives_harness_setup(tmp_path):
+    owner = LocalProvider(workspace_root=str(tmp_path))
+    handle = await owner.create(SandboxSpec(image=""))
+    agent = _make_agent()
+    agent._provider = LocalProvider(workspace_root=str(tmp_path))
+    agent._gym_tar = None
+    grant = await owner.serialize_handle(handle, scope="operate")
+    token = _RUN_CONTEXT.set({"sandbox_descriptor": grant})
+    try:
+        borrowed = await agent._provision_box("", {"/work/request.json": "payload"}, "https://model.example")
+        assert borrowed.sandbox_id == handle.sandbox_id
+        assert (handle.raw["workspace"] / "work" / "request.json").read_text() == "payload"
+    finally:
+        _RUN_CONTEXT.reset(token)
+        await owner.close(handle)
+    with pytest.raises(ValueError, match="expired"):
+        await agent._provider.connect(grant)
 
 
 async def test_cancelled_setup_closes_owned_sandbox():
@@ -679,10 +707,10 @@ def test_gym_tar_built_on_init():
     server_client = MagicMock(spec=ServerClient)
     server_client.global_config_dict = {}
     with (
-        patch("responses_api_agents.harness_agent.app.create_provider", return_value=MagicMock()),
-        patch.object(HarnessAgent, "_build_gym_tar", return_value="/tmp/fake.tar.gz"),
+        patch("environment_servers.harness_trial.app.create_provider", return_value=MagicMock()),
+        patch.object(HarnessTrialServer, "_build_gym_tar", return_value="/tmp/fake.tar.gz"),
     ):
-        agent = HarnessAgent(config=_config(), server_client=server_client)
+        agent = HarnessTrialServer(config=_config(), server_client=server_client)
         assert agent._gym_tar == "/tmp/fake.tar.gz"
 
 
@@ -755,8 +783,8 @@ def test_sandbox_model_url_keeps_loopback_on_dns_failure():
     agent.server_client._build_server_base_url = MagicMock(return_value="http://localhost:8000")
     agent.server_client.global_config_dict = MagicMock()
     with (
-        patch("responses_api_agents.harness_agent.app.get_first_server_config_dict", return_value={}),
-        patch("responses_api_agents.harness_agent.app.socket.gethostbyname", side_effect=OSError),
+        patch("environment_servers.harness_trial.app.get_first_server_config_dict", return_value={}),
+        patch("environment_servers.harness_trial.app.socket.gethostbyname", side_effect=OSError),
     ):
         url = agent._sandbox_model_url(MagicMock())
     assert url == "http://localhost:8000"
@@ -786,13 +814,15 @@ def test_gym_source_prebuilt_path_and_url():
     server_client = MagicMock(spec=ServerClient)
     server_client.global_config_dict = {}
     with (
-        patch("responses_api_agents.harness_agent.app.create_provider", return_value=MagicMock()),
-        patch.object(HarnessAgent, "_build_gym_tar") as build,
+        patch("environment_servers.harness_trial.app.create_provider", return_value=MagicMock()),
+        patch.object(HarnessTrialServer, "_build_gym_tar") as build,
     ):
-        prebuilt = HarnessAgent(config=_config(gym_source="/tmp/prebuilt.tar.gz"), server_client=server_client)
+        prebuilt = HarnessTrialServer(config=_config(gym_source="/tmp/prebuilt.tar.gz"), server_client=server_client)
         assert str(prebuilt._gym_tar) == "/tmp/prebuilt.tar.gz"
         assert prebuilt._gym_source_url is None
-        remote = HarnessAgent(config=_config(gym_source="https://example.com/gym.tar.gz"), server_client=server_client)
+        remote = HarnessTrialServer(
+            config=_config(gym_source="https://example.com/gym.tar.gz"), server_client=server_client
+        )
         assert remote._gym_tar is None
         assert remote._gym_source_url == "https://example.com/gym.tar.gz"
         build.assert_not_called()
@@ -852,10 +882,10 @@ async def test_sandbox_ending_mid_episode_masks_the_rollout_instead_of_failing_r
         )
 
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch.object(HarnessTrialServer, "responses", new=responses),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
+            "environment_servers.harness_trial.app.get_response_json",
             new=AsyncMock(return_value={"sandbox_handle": "box-1"}),
         ),
     ):
@@ -880,10 +910,10 @@ async def test_non_infra_errors_still_fail_the_run():
         raise RuntimeError("runner failed (1): agent crashed")
 
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch.object(HarnessTrialServer, "responses", new=responses),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
+            "environment_servers.harness_trial.app.get_response_json",
             new=AsyncMock(return_value={"sandbox_handle": "box-1"}),
         ),
         pytest.raises(RuntimeError, match="runner failed"),
@@ -903,10 +933,10 @@ async def test_backend_loss_masks_the_rollout():
         )
 
     with (
-        patch.object(HarnessAgent, "responses", new=responses),
-        patch("responses_api_agents.harness_agent.app.raise_for_status", new=AsyncMock()),
+        patch.object(HarnessTrialServer, "responses", new=responses),
+        patch("environment_servers.harness_trial.app.raise_for_status", new=AsyncMock()),
         patch(
-            "responses_api_agents.harness_agent.app.get_response_json",
+            "environment_servers.harness_trial.app.get_response_json",
             new=AsyncMock(return_value={"sandbox_handle": "box-1"}),
         ),
     ):
@@ -934,11 +964,11 @@ _SEGMENT = "/ng-trace/00-" + "a" * 32 + "-" + "b" * 16 + "-01"
 
 
 def test_sandbox_model_url_names_the_current_span_after_the_prefix(monkeypatch):
-    monkeypatch.setattr("responses_api_agents.harness_agent.app.trace_context_path_segment", lambda: _SEGMENT)
+    monkeypatch.setattr("environment_servers.harness_trial.app.trace_context_path_segment", lambda: _SEGMENT)
     agent = _make_agent(model_server={"type": "responses_api_models", "name": "policy_model"})
     agent.server_client._build_server_base_url = MagicMock(return_value="http://model-host:8000")
     agent.server_client.global_config_dict = MagicMock()
-    with patch("responses_api_agents.harness_agent.app.get_first_server_config_dict", return_value={}):
+    with patch("environment_servers.harness_trial.app.get_first_server_config_dict", return_value={}):
         bare = agent._sandbox_model_url(MagicMock())
         token = _RUN_CONTEXT.set({"url_prefix": "/ng-rollout/rollout-1"})
         try:
@@ -950,7 +980,7 @@ def test_sandbox_model_url_names_the_current_span_after_the_prefix(monkeypatch):
 
 
 def test_sandbox_model_url_override_keeps_the_span(monkeypatch):
-    monkeypatch.setattr("responses_api_agents.harness_agent.app.trace_context_path_segment", lambda: _SEGMENT)
+    monkeypatch.setattr("environment_servers.harness_trial.app.trace_context_path_segment", lambda: _SEGMENT)
     agent = _make_agent(sandbox_model_base_url="http://sandbox-gateway:8000/v1")
     token = _RUN_CONTEXT.set({"url_prefix": "/ng-rollout/rollout-1"})
     try:
@@ -963,13 +993,13 @@ def test_sandbox_model_url_override_keeps_the_span(monkeypatch):
 def test_gym_tar_ships_the_data_package_but_not_the_agents_datasets(monkeypatch: pytest.MonkeyPatch) -> None:
     import tarfile
 
-    import responses_api_agents.harness_agent.app as harness_app
+    import environment_servers.harness_trial.app as harness_app
 
     monkeypatch.setattr(
         harness_app, "resolve_agent", lambda name: ("responses_api_agents.anyswe_agent.agent", "Agent", "Config")
     )
     agent = SimpleNamespace(config=SimpleNamespace(agent="anyswe"))
-    tar_path = harness_app.HarnessAgent._build_gym_tar(agent)
+    tar_path = harness_app.HarnessTrialServer._build_gym_tar(agent)
     try:
         with tarfile.open(tar_path) as archive:
             names = archive.getnames()
@@ -982,8 +1012,8 @@ def test_gym_tar_ships_the_data_package_but_not_the_agents_datasets(monkeypatch:
 
 @pytest.mark.parametrize("kind", ["provider_create_pending", "provider_setup_failed", "provider_pty_busy"])
 def test_typed_sandbox_failure_keeps_its_kind_without_message_inference(kind):
+    from environment_servers.harness_trial.app import sandbox_infra_failure_kind
     from nemo_gym.core import NgFailureEvent
-    from responses_api_agents.harness_agent.app import sandbox_infra_failure_kind
 
     assert (
         sandbox_infra_failure_kind(

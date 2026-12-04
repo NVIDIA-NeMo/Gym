@@ -1732,16 +1732,34 @@ the check."""
             for kind, resource in (instance.get("resources_servers") or {}).items():
                 if resource.get("workspace_environment"):
                     continue
-                if not resource.get("sandbox_provider") and kind != "vision2code":
+                if not resource.get("sandbox_provider") and kind not in {
+                    "deepcad",
+                    "pdf_analyst_qa",
+                    "scicode",
+                    "vision2code",
+                }:
                     continue
                 if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
                 elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
                     package, entrypoint = "gdp_pdf", "app.py"
+                elif kind == "swe_atlas_qa" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = kind, "app.py"
+                elif kind == "deepcad" and resource.get("entrypoint") in {"app.py", "opencode_app.py"}:
+                    package, entrypoint = kind, resource.entrypoint
                 elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "opencode_search", "app.py"
                 elif (
-                    kind in {"job_bench", "workspace_bench", "vision2code"} and resource.get("entrypoint") == "app.py"
+                    kind
+                    in {
+                        "enterpriseops_gym",
+                        "job_bench",
+                        "pdf_analyst_qa",
+                        "scicode",
+                        "workspace_bench",
+                        "vision2code",
+                    }
+                    and resource.get("entrypoint") == "app.py"
                 ):
                     package, entrypoint = kind, "app.py"
                 elif kind in variants and resource.get("entrypoint") == "app.py":
@@ -1758,6 +1776,8 @@ the check."""
                     if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
                 }
                 public_keys = public | {"preparation"} if kind == "vision2code" else public
+                if kind == "swe_atlas_qa":
+                    public_keys = public | {"sandbox_model_base_url"}
                 if kind == "opencode_search":
                     cache_keys = {key for key in settings if key.startswith("exa_")}
                     public_keys = public | cache_keys

@@ -5,10 +5,10 @@
 import asyncio
 import json
 import shlex
-from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from nemo_gym import PARENT_DIR
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import PROVIDER_OOM_KILLED, NgFailureEvent, observe_failure
 from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, resolve_provider_config, resolve_provider_metadata
@@ -78,7 +78,7 @@ async def run_sandbox_substep(
         ttl_s=timeout_secs + config.ready_timeout_secs + 300,
         metadata=resolve_provider_metadata(config.provider, global_config),
         files={
-            "/tmp/runner.py": Path(__file__).with_name("runner.py").read_text(),
+            "/tmp/runner.py": (PARENT_DIR / "resources_servers/scicode/scicode_integration/runner.py").read_text(),
             "/tmp/scicode-driver.py": _DRIVER,
             "/tmp/scicode-preflight.py": _PREFLIGHT,
             "/tmp/scicode-program.py": program,

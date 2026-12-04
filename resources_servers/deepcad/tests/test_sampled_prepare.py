@@ -243,9 +243,9 @@ def test_prepare_default_propagates_first_unconfirmed_failure(tmp_path, cached_d
 async def test_prepared_reference_uses_real_verifier_root_confinement(tmp_path, cached_draws):
     from unittest.mock import AsyncMock, MagicMock, patch
 
+    from environment_servers.deepcad.app import DeepCADResourcesServerConfig, DeepCADWorkspaces
     from nemo_gym.client import ServerClient
     from nemo_gym.sandbox import SandboxExecResult
-    from resources_servers.deepcad.app import DeepCADResourcesServer, DeepCADResourcesServerConfig
 
     output, _, _ = cached_draws
     destination = tmp_path / "prepared"
@@ -253,7 +253,7 @@ async def test_prepared_reference_uses_real_verifier_root_confinement(tmp_path, 
     row = json.loads((destination / "rows.jsonl").read_text())
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
-    server = DeepCADResourcesServer(
+    server = DeepCADWorkspaces(
         config=DeepCADResourcesServerConfig(
             host="127.0.0.1",
             port=8080,
@@ -280,8 +280,8 @@ async def test_prepared_reference_uses_real_verifier_root_confinement(tmp_path, 
         assert sampled_lazy.sha256(reference) == sampled_lazy.sha256(tmp_path / "references/near.step")
         return {"reward": 0.82}
 
-    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
-        with patch.object(DeepCADResourcesServer, "_score", AsyncMock(side_effect=score)) as scorer:
+    with patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
+        with patch.object(DeepCADWorkspaces, "_score", AsyncMock(side_effect=score)) as scorer:
             result = await server._evaluate_once("result=1", row["verifier_metadata"]["reference_step"])
             assert result == {"reward": 0.82}
             factory.assert_called_once()

@@ -3,9 +3,9 @@
 """Task-data schema for the scicode server.
 
 Task fields ride at the row top level; there is no verifier_metadata. Mirrors
-``ScicodeRunRequest`` (app.py) minus ``solutions``: that field is populated by the agent at
+``ScicodeRunRequest`` (models.py) minus ``solutions``: that field is populated by the agent at
 runtime ({"<problem_id>.<step>": accumulated_code}) and flows run -> verify — it is a verify-time
-injected field, not a dataset column, so it stays declared on the request model in app.py only.
+injected field, not a dataset column, so it stays declared on the request model in models.py only.
 Likewise the gold test data (test_data.h5) comes from server config, not the row.
 
 Wire required-ness here covers the whole rollout path, not just the resources server:
