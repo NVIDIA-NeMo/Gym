@@ -234,10 +234,7 @@ forwarding; they do not establish isolation.
 The provider shares host networking, so separate filesystems/ports are not a scoring boundary. Apptainer
 does not enforce provider `ttl_s`; an exited host process can leave instances requiring operator cleanup.
 
-For development, `sandbox_base_url` points at one running agent-environment
-(`docker run -p 1984:1984 --env-file .env ghcr.io/scaleapi/mcp-atlas:1.2.7`). Every rollout then shares it, so
-stateful servers leak between tasks. This also requires `sandbox_development_mode: true`. Neither
-development transport may be used for benchmark scores.
+For same-host development, configure the Environment Server with the local Apptainer SIF described above. It starts and closes a separate workspace for each rollout.
 
 ## Differences from upstream
 

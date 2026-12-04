@@ -143,7 +143,7 @@ def _is_service_error(status: int, text: str, tool_name: str) -> bool:
 
 
 class ScaleLiveBackend(MCPAtlasBackend):
-    """Per-rollout sandboxes of the upstream image, or one shared agent-environment URL for development."""
+    """Run the upstream image in a separate sandbox for each rollout."""
 
     name: ClassVar[str] = "scale_live"
 
@@ -152,15 +152,9 @@ class ScaleLiveBackend(MCPAtlasBackend):
             raise BackendConfigurationError(
                 "the scale_live backend reads its settings from the sandbox_* fields; backend_options must be empty"
             )
-        if bool(config.sandbox_image) == bool(config.sandbox_base_url):
-            raise ValueError("set exactly one of sandbox_image or sandbox_base_url")
-        if config.sandbox_base_url and not config.sandbox_development_mode:
-            raise ValueError("sandbox_base_url requires sandbox_development_mode=true; do not use it for scores")
-        self.config = config
-        self.pool: SandboxPool | None = None
-        self.provider_name = "shared_base_url"
         if not config.sandbox_image:
-            return
+            raise ValueError("MCP-Atlas requires sandbox_image, an OCI reference or a local Apptainer SIF")
+        self.config = config
         provider = resolve_provider_config(config.sandbox_provider, global_config_dict)
         self.provider_name = next(iter(provider))
         if self.provider_name == "apptainer":
@@ -208,7 +202,9 @@ class ScaleLiveBackend(MCPAtlasBackend):
         services = {name: os.environ[name] for name in config.service_env_names if os.environ.get(name)}
         environment = {**services, **config.sandbox_env}
         required = configured_dataset_servers(
-            global_config_dict, resources_server=config.name, root=Path(__file__).resolve().parents[3]
+            global_config_dict,
+            resources_server=config.resources_name or config.name,
+            root=Path(__file__).resolve().parents[3],
         )
         validate_workload_environment(environment)
         if required.servers:
@@ -231,10 +227,6 @@ class ScaleLiveBackend(MCPAtlasBackend):
 
     async def start(self, session_id: str, task: BackendTask) -> AtlasSandbox:
         servers = enabled_servers(list(task.servers))
-        if self.pool is None:
-            # The shared development environment serves every task; nothing to start or scope.
-            names = {name: name for name in task.tools}
-            return AtlasSandbox(base_url=self.config.sandbox_base_url, tool_names=names, missing_tools=[])
         try:
             return await self.pool.start(session_id, servers=servers, tools=sorted(task.tools))
         except SandboxError as exc:
@@ -315,15 +307,10 @@ class ScaleLiveBackend(MCPAtlasBackend):
         return record
 
     async def stop(self, session_id: str) -> bool:
-        if self.pool is None:
-            return False
         return await self.pool.stop(session_id)
 
     async def reap_expired(self) -> int:
-        if self.pool is None:
-            return 0
         return await self.pool.reap_expired()
 
     async def close(self) -> None:
-        if self.pool is not None:
-            await self.pool.close()
+        await self.pool.close()

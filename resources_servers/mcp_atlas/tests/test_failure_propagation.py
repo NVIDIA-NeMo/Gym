@@ -17,11 +17,12 @@ from pydantic import BaseModel
 from yarl import URL
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import EnvironmentServerRef, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId
 from nemo_gym.server_runtime import ResourcesCloseSessionRequest
-from resources_servers.mcp_atlas.app import MCPAtlasResourcesServer, MCPAtlasResourcesServerConfig
+from resources_servers.mcp_atlas.app import MCPAtlasInterfaceConfig, MCPAtlasResourcesServer
 from resources_servers.mcp_atlas.backends import scale_live
+from resources_servers.mcp_atlas.tests.test_app import make_server
 from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
 
 
@@ -34,7 +35,7 @@ class _AiohttpReply:
     def __init__(self, response: httpx.Response) -> None:
         self.status = response.status_code
         self.ok = self.status < 400
-        self.headers = CIMultiDict(response.headers)
+        self.headers = CIMultiDict(response.headers.multi_items())
         self.cookies = dict(response.cookies.items())
         url = URL(str(response.request.url))
         self.request_info = RequestInfo(
@@ -77,18 +78,7 @@ def test_authentication_rejection_reaches_policy_and_keeps_run_ungraded(monkeypa
     judge = MagicMock(spec=ServerClient)
     judge.global_config_dict = {}
     judge.post = AsyncMock(side_effect=AssertionError("auth-rejected rollout must never call the judge"))
-    resources = MCPAtlasResourcesServer(
-        config=MCPAtlasResourcesServerConfig(
-            host="127.0.0.1",
-            port=0,
-            entrypoint="app.py",
-            name="mcp_atlas",
-            sandbox_base_url="http://synthetic-tool-transport.invalid",
-            sandbox_development_mode=True,
-            judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
-        ),
-        server_client=judge,
-    )
+    resources = make_server("http://synthetic-tool-transport.invalid", judge)
     transport = AsyncMock(return_value=(401, {"detail": "synthetic credential rejection"}))
     monkeypatch.setattr(scale_live, "call_sandbox_tool", transport)
     client = MagicMock(spec=ServerClient)
@@ -104,8 +94,23 @@ def test_authentication_rejection_reaches_policy_and_keeps_run_ungraded(monkeypa
         ),
         server_client=client,
     )
-    resources_app = resources.setup_webserver()
-    resources.setup_exception_middleware(resources_app)
+    resources.config.resources_name = "mcp_atlas"
+    owner_app = resources.setup_webserver()
+    resources.setup_exception_middleware(owner_app)
+    relay = MagicMock(spec=ServerClient)
+    relay.global_config_dict = {}
+    interface = MCPAtlasResourcesServer(
+        config=MCPAtlasInterfaceConfig(
+            host="127.0.0.1",
+            port=0,
+            entrypoint="app.py",
+            name="mcp_atlas",
+            workspace_environment=EnvironmentServerRef(type="environment_servers", name="atlas_owner"),
+        ),
+        server_client=relay,
+    )
+    resources_app = interface.setup_webserver()
+    interface.setup_exception_middleware(resources_app)
     agent_app = agent.setup_webserver()
     agent.setup_exception_middleware(agent_app)
     outputs = iter(
@@ -141,9 +146,25 @@ def test_authentication_rejection_reaches_policy_and_keeps_run_ungraded(monkeypa
     model_inputs: list[dict] = []
     latest_cookies: dict[str, str] = {}
     with (
+        TestClient(owner_app, raise_server_exceptions=False) as owner_http,
         TestClient(resources_app, raise_server_exceptions=False) as resource_http,
         TestClient(agent_app, raise_server_exceptions=False) as agent_http,
     ):
+
+        async def workspace_post(*, server_name, url_path, **kwargs):
+            assert server_name == "atlas_owner"
+            owner_http.cookies.clear()
+            result = await asyncio.to_thread(
+                owner_http.post,
+                url_path,
+                json=kwargs["json"],
+                params=kwargs.get("params"),
+                headers=kwargs["headers"],
+                cookies=kwargs["cookies"],
+            )
+            return _AiohttpReply(result)
+
+        relay.post = workspace_post
 
         async def post(*, server_name: str, url_path: str, **kwargs) -> _AiohttpReply:
             body = _json_body(kwargs.get("json"))
