@@ -22,7 +22,6 @@ from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
     AGENT_EPISODE_STEP_LIMIT_HEADER,
     AGENT_OUTCOME_METADATA_KEY,
-    AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentOutcome,
@@ -80,6 +79,7 @@ from nemo_gym.core import (
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
 from nemo_gym.sandbox import SandboxAccess
+from nemo_gym.sandbox.providers.registry import builtin_provider_name
 from nemo_gym.server_runtime import (
     ATTEMPT_SANDBOX_BLOCKS,
     CHECKPOINT_CLOSE_FOLLOWS_HEADER,
@@ -237,6 +237,7 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
+    # Compatibility check for deployments that previously required an isolated agent behind an offline grader.
     require_agent_owned_sandbox: bool = False
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
@@ -277,8 +278,8 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     @model_validator(mode="after")
     def _agent_owns_its_group(self) -> "SingleAgentTurnEnvironmentServerConfig":
-        if self.require_agent_owned_sandbox and self.verifier_sandbox is None:
-            raise ValueError("require_agent_owned_sandbox needs a separate verifier_sandbox")
+        if self.require_agent_owned_sandbox and (self.verifier_sandbox is None or self.sandbox_config is None):
+            raise ValueError("require_agent_owned_sandbox needs environment-owned agent and verifier groups")
         return self
 
 
@@ -452,20 +453,20 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         entrypoint = config.get("entrypoint")
         reviewed = (
             {"opencode_agent": {"app.py"}, "pi_agent": {"app.py"}}
-            if self.config.require_agent_owned_sandbox
+            if self.config.sandbox_config is not None
             else _MODEL_ONLY_ENTRYPOINTS
         )
-        role = "sandbox-owning" if self.config.require_agent_owned_sandbox else "model-only"
+        role = "sandboxed" if self.config.sandbox_config is not None else "model-only"
         if not _reviewed_agent_entrypoint(agent_type, entrypoint, reviewed):
             raise self._attempt_sandbox_refusal(
                 f"verifier_sandbox requires a reviewed built-in {role} agent entrypoint"
             )
-        if self.config.require_agent_owned_sandbox:
-            if not config.get("sandbox_provider"):
+        if self.config.sandbox_config is not None:
+            if builtin_provider_name(self.sandboxes.provider) in (None, "local"):
                 raise self._attempt_sandbox_refusal(
-                    "require_agent_owned_sandbox needs a configured agent sandbox_provider"
+                    "A separate verifier needs an isolated agent sandbox on a built-in provider"
                 )
-            return  # _seed_agent checks the live sandbox ID before allowing an activation.
+            return
 
         task = request.task.task_input
         params = task.responses_create_params
@@ -899,7 +900,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         # A model-only verifier pairing opens no tool sessions. Sandboxed agents can receive grants.
         tool_accesses = (
             []
-            if self.config.verifier_sandbox is not None and not self.config.require_agent_owned_sandbox
+            if self.config.verifier_sandbox is not None and self.config.sandbox_config is None
             else await self._seed_tool_servers(request, handles)
         )
         handles.attempt_sandbox, sandbox_access = await self.seed_attempt_sandbox(
@@ -967,7 +968,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 raise self._attempt_sandbox_refusal(
                     "The restored workspace already belongs to this Environment Server"
                 )
-            access = await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
+            group = handles.attempt_sandbox.group
+            access = (
+                None
+                if group is not None and group.verifier_only
+                else await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
+            )
             tool_accesses = await self._seed_tool_servers(request, handles)
             await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=access)
             return
@@ -1154,14 +1160,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 error,
                 stage="agent",
             ) from error
-
-        if self.config.require_agent_owned_sandbox and not agent_create_http_response.headers.get(
-            AGENT_OWNED_SANDBOX_ID_HEADER
-        ):
-            raise self._attempt_sandbox_refusal(
-                "Executing tools requires a sandbox. The agent's seed did not identify an isolated sandbox "
-                "it started for this session's harness. This check accepts only Gym's built-in non-local providers."
-            )
 
     async def _invoke_agent(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> NeMoGymResponse:
         params = request.task.task_input.responses_create_params

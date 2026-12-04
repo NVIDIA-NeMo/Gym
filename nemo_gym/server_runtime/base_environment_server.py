@@ -58,6 +58,7 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxSnapshot,
 )
 from nemo_gym.sandbox.providers.local.provider import LocalProvider
+from nemo_gym.sandbox.utils import cpu_cap_env
 from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
 from nemo_gym.server_runtime._checkpoint.errors import ControlError
@@ -80,7 +81,7 @@ from nemo_gym.server_runtime.episode_tokens import (
     episode_token_secret,
 )
 from nemo_gym.server_runtime.episode_tools import EpisodeToolset, ToolArgumentsError, ToolCallRecord, ToolSpec
-from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
+from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes, check_network_rule
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.request_handling.session_routing import SessionKind, SessionOwners
 from nemo_gym.server_runtime.tool_access import (
@@ -160,15 +161,11 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
             raise ValueError("checkpoint_workspace requires an agent sandbox_config")
         if (self.sandbox_provider is None) != (self.sandbox_config is None):
             raise ValueError("set sandbox_provider and sandbox_config together, or neither")
-        if self.verifier_sandbox is not None and self.sandbox_config is not None:
-            raise ValueError("choose either the agent's sandbox_config or a verifier_sandbox")
-        config = self.sandbox_config or self.verifier_sandbox
-        if config is not None and self.default_episode_timeout_seconds is not None:
-            # The configured timeouts give a lower bound. A checkpoint pauses the episode deadline while a
-            # provider that enforces the lifetime keeps counting.
+        for block, config in (("sandbox_config", self.sandbox_config), ("verifier_sandbox", self.verifier_sandbox)):
+            if config is None or self.default_episode_timeout_seconds is None:
+                continue
             lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
             if config.ttl_s <= lifetime:
-                block = "sandbox_config" if self.sandbox_config is not None else "verifier_sandbox"
                 raise ValueError(
                     f"{block}.ttl_s ({config.ttl_s}) must exceed default_episode_timeout_seconds "
                     f"plus cleanup_timeout_seconds ({lifetime}), with additional time for checkpoint pauses"
@@ -785,9 +782,16 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     @property
     def _primary_sandbox_provider_field(self) -> str:
         settings = self._attempt_sandbox_settings()
-        if settings is not None and settings.verifier_sandbox is not None:
+        if settings is not None and settings.sandbox_config is None and settings.verifier_sandbox is not None:
             return "verifier_sandbox.provider"
         return super()._primary_sandbox_provider_field
+
+    @property
+    def _verifier_sandboxes(self) -> OwnedSandboxes:
+        settings = self._attempt_sandbox_settings()
+        if settings is not None and settings.verifier_sandbox is not None:
+            return self._sandboxes_on("verifier_sandbox.provider")
+        return self.sandboxes
 
     def check_verifier_only_agent(self, request: EpisodeRequestT) -> None:
         """Refuse verifier-only placement unless this protocol verifies the agent is model-only."""
@@ -861,7 +865,9 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 "verifier_group requires verifier_mode 'separate', an image and workdir, and no sidecars or prepare"
             )
         if settings.verifier_sandbox is not None and (
-            verifier_mode != "separate" or lent is not None or (group and (group.sidecars or group.prepare))
+            verifier_mode != "separate"
+            or lent is not None
+            or (settings.sandbox_config is None and group and (group.sidecars or group.prepare))
         ):
             raise self._attempt_sandbox_refusal(
                 "verifier_sandbox requires verifier_mode 'separate' and a seed with no agent sandbox, "
@@ -885,17 +891,26 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     "sandbox_provider and sandbox_config to start a group; nothing falls back to a host"
                 )
             return None
-        declared = (verifier_group if settings.verifier_sandbox is not None else None) or group or SandboxGroupSpec()
+        declared = (verifier_group if settings.sandbox_config is None else None) or group or SandboxGroupSpec()
         image, workdir = declared.image or config.image, declared.workdir or config.workdir
-        if (image is None or workdir is None) and not isinstance(self.sandboxes.provider, LocalProvider):
+        if (image is None or (workdir is None and not declared.use_image_workdir)) and not isinstance(
+            self.sandboxes.provider, LocalProvider
+        ):
             missing = " or ".join(name for name, value in (("image", image), ("workdir", workdir)) if value is None)
             raise self._attempt_sandbox_refusal(
                 f"the attempt's sandbox group has no {missing}: set it in sandbox_config or declare it in the seed's "
                 "sandbox_group"
             )
+        if settings.verifier_sandbox is not None and settings.sandbox_config is not None and verifier_group is None:
+            grader = settings.verifier_sandbox
+            if not grader.image or not grader.workdir:
+                raise self._attempt_sandbox_refusal("A separate verifier needs its own image and workdir")
+            verifier_group = SandboxGroupSpec(image=grader.image, workdir=grader.workdir)
+        if declared.verifier_only and verifier_mode != "shared":
+            raise self._attempt_sandbox_refusal("A private task workspace requires shared verifier placement")
         if verifier_mode == "separate":
             try:
-                check_network_rule(self.sandboxes.provider, "no_network")
+                check_network_rule(self._verifier_sandboxes.provider, "no_network")
             except ValueError as error:
                 raise self._attempt_sandbox_refusal(
                     f"{resources_server} declares verifier_mode 'separate', whose group starts with no_network, but "
@@ -961,8 +976,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         if attempt is None:
             return None, None
         settings = self._attempt_sandbox_settings()
-        verifier_only = settings is not None and settings.verifier_sandbox is not None
-        if verifier_only:
+        verifier_only = settings is not None and settings.sandbox_config is None
+        if settings is not None and settings.verifier_sandbox is not None:
             self.check_verifier_only_agent(request)
         if self.checkpoints_attempt_workspace:
             if self._checkpoint is not None:
@@ -971,7 +986,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             await self.checkpoint_restart(request)
         if verifier_only:
             return attempt, None
-        return attempt, await self.start_attempt_sandbox(request, attempt, stage="seed", prepare=prepare)
+        access = await self.start_attempt_sandbox(request, attempt, stage="seed", prepare=prepare)
+        return attempt, None if group is not None and group.verifier_only else access
 
     async def verifier_sandbox_access(
         self,
@@ -1038,10 +1054,12 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             group = attempt.verifier_group
             assert group.image and group.workdir  # Checked at seed.
             image, workdir = group.image, group.workdir
-            if settings.sandbox_config is not None:
+            if settings.verifier_sandbox is None:
                 # A separately declared grader receives only its own environment and files. Agent provider options
                 # can include mounts or runtime settings specific to the harness.
-                config = config.model_copy(update={"env": {}, "provider_options": {}, "entrypoint": None})
+                config = config.model_copy(
+                    update={"env": {}, "files": {}, "user": None, "provider_options": {}, "entrypoint": None}
+                )
         key = attempt.verifier_key if for_verifier else attempt.key
         if for_verifier:
             # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
@@ -1049,13 +1067,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 config.model_dump()
                 | {"network": "no_network", "model_server": None, "tool_servers": [], "allowed_hosts": []}
             )
+        owner = self._verifier_sandboxes if for_verifier else self.sandboxes
         try:
-            provider = self.sandboxes.provider
+            provider = owner.provider
             sidecars = tuple(
                 sidecar.spec(provider_options=provider.network_options(sidecar.network, sidecar.egress_hosts, {}))
                 for sidecar in ([] if for_verifier else group.sidecars)
             )
-            spec = self.sandboxes.spec(
+            spec = owner.spec(
                 config,
                 image=image,
                 workdir=workdir,
@@ -1063,23 +1082,41 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     "task_id": request.task.task_id.task_id[:_LABEL_LIMIT],
                     "rollout_id": request.episode_id.capture_key[:_LABEL_LIMIT],
                 },
-                files=group.files,
+                files=config.files | group.files,
             )
             if group.minimum_memory_mib is not None and (spec.resources.memory_mib or 0) < group.minimum_memory_mib:
                 spec = dataclasses.replace(
                     spec, resources=dataclasses.replace(spec.resources, memory_mib=group.minimum_memory_mib)
                 )
+            if group.request_full_resources:
+                limits = {
+                    key: value
+                    for key in ("cpu", "memory_mib", "disk_gib")
+                    if (value := getattr(spec.resources, key)) is not None
+                }
+                spec = dataclasses.replace(
+                    spec, provider_options={**spec.provider_options, "resource_requests": limits}
+                )
+            cpu_env = cpu_cap_env(spec.resources.cpu) if config.derive_cpu_env else {}
             spec = dataclasses.replace(
                 spec,
-                env=spec.env | group.env,
+                env=cpu_env | spec.env | group.env,
                 entrypoint=config.entrypoint,
+                user=config.user,
                 ports=() if for_verifier else tuple(config.ports),
                 sidecars=sidecars,
             )
-            sandbox = await self.sandboxes.create(key, spec)
+            sandbox = await owner.create(key, spec)
             # Every borrower runs its commands in the working directory, and a provider need not create the one it
             # starts a sandbox with; where it does, this is a no-op.
-            if not isinstance(provider, LocalProvider):
+            if workdir is None and group.use_image_workdir and not isinstance(provider, LocalProvider):
+                result = await sandbox.exec("pwd -P", timeout_s=30)
+                workdir = (result.stdout or "").strip()
+                if result.error_type or result.return_code != 0 or not workdir.startswith("/") or "\n" in workdir:
+                    raise RuntimeError("Cannot determine the task image's absolute working directory")
+                if not for_verifier:
+                    attempt.workdir = workdir
+            elif not isinstance(provider, LocalProvider):
                 assert workdir is not None
                 made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
                 if made.error_type is not None or made.return_code != 0:
@@ -1088,7 +1125,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                         f"the working directory {workdir!r} could not be created "
                         f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
                     )
-            access = await self.sandboxes.access(key, workdir=workdir)
+            access = await owner.access(key, workdir=workdir)
         except Exception as error:
             raise dependency_failure(
                 error,
@@ -1125,10 +1162,12 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         It never builds the provider, so an episode whose Resources Server lent the sandbox builds none here.
         """
         owned = self._owned_sandboxes.get(self._primary_sandbox_provider_field)
-        if owned is not None:
-            try:
-                await owned.stop(verifier_group_key(key))
-            finally:
+        verifier = self._owned_sandboxes.get("verifier_sandbox.provider", owned)
+        try:
+            if verifier is not None:
+                await verifier.stop(verifier_group_key(key))
+        finally:
+            if owned is not None:
                 await owned.stop(key)
 
     async def release_attempt_sandbox(self, key: str) -> None:

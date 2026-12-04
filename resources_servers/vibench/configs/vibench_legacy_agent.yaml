@@ -41,7 +41,7 @@ vibench_resources_server:
       # after the fact, since the work dir is otherwise removed.
       keep_evaluation_artifacts: ${oc.env:VIBENCH_KEEP_ARTIFACTS,false}
 
-# Agent: owns the build sandbox, runs OpenCode in it, harvests the app.
+# OpenCode builds and harvests the app in the workspace lent by the environment.
 vibench_opencode_agent:
   responses_api_agents:
     vibench_agent:
@@ -55,12 +55,6 @@ vibench_opencode_agent:
         type: responses_api_models
         name: policy_model
 
-      # Same base image ViBench's own pipeline builds and reuses (see
-      # build_base_image_if_needed in _harness/runner/scripts/common.py), so the build box
-      # and the grading stack share one image:
-      #   docker build -f _harness/runner/docker/Dockerfile.base -t app-bench-base:latest .
-      # Its WORKDIR is /app, which is where the harness lands.
-      build_image: ${oc.env:VIBENCH_BUILD_IMAGE,app-bench-base:latest}
       app_workdir: /app
       artifact_dir: ${oc.env:VIBENCH_ARTIFACT_DIR,/tmp/vibench-artifacts}
       harvest_timeout_s: 900
@@ -82,17 +76,6 @@ vibench_opencode_agent:
             "*rm -rf /": deny
             "*rm -rf /*": deny
 
-      sandbox_provider: sandbox
-      sandbox_config:
-        ttl_s: 14400
-        ready_timeout_s: 600
-        resources:
-          cpu: 4
-          memory_mib: 8192
-          disk_gib: 20
-        metadata:
-          benchmark: vibench
-          harness: opencode
       sandbox_timeout: 5400.0
 
       datasets:
@@ -107,3 +90,17 @@ vibench_opencode_environment_server:
       agent_server:
         type: responses_api_agents
         name: vibench_opencode_agent
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: ${oc.env:VIBENCH_BUILD_IMAGE,app-bench-base:latest}
+        workdir: /app
+        network: inherit
+        ttl_s: 25200
+        ready_timeout_s: 600
+        resources:
+          cpu: 4
+          memory_mib: 8192
+          disk_gib: 20
+        metadata:
+          benchmark: vibench
+          harness: opencode

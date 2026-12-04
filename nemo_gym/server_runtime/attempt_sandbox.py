@@ -39,6 +39,9 @@ class AttemptSandboxConfig(SandboxConfig):
     image: str | None = None
     workdir: str | None = None
     entrypoint: list[str] | None = None
+    files: dict[str, str] = Field(default_factory=dict)
+    user: str | int | None = None
+    derive_cpu_env: bool = False
     ports: list[Annotated[int, Field(ge=1, le=65535)]] = Field(default_factory=list)
     ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
 
@@ -132,6 +135,9 @@ class SandboxGroupSpec(BaseModel):
     image: str | None = None
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    verifier_only: bool = Field(default=False, exclude_if=lambda value: not value)
+    use_image_workdir: bool = Field(default=False, exclude_if=lambda value: not value)
+    request_full_resources: bool = Field(default=False, exclude_if=lambda value: not value)
     minimum_memory_mib: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
     files: dict[str, str] = Field(default_factory=dict)
     sidecars: list[SandboxGroupSidecar] = Field(default_factory=list)

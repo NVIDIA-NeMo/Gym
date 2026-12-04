@@ -34,6 +34,7 @@ from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
 from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -1543,6 +1544,75 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def _place_session_harness_sandboxes(self, config: DictConfig) -> None:
+        """Apply a swappable harness profile to every environment that runs that harness.
+
+        CLI overrides and benchmark-specific settings have already been composed. The profile supplies
+        defaults for its environment. A benchmark that declares its own group controls the whole group.
+        """
+        harnesses = {
+            agent.name: agent
+            for agent in self._agent_instances(config)
+            if agent.agent_type in {"opencode_agent", "pi_agent", "codex_agent", "claude_code_agent"}
+            and agent.server_config.get("sandbox_provider")
+        }
+        if not harnesses:
+            return
+        bound = set()
+        for _, instance in config.items_ex(resolve=False):
+            if not isinstance(instance, DictConfig):
+                continue
+            for protocol, environment in (instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) or {}).items():
+                if protocol not in {"single_agent_turn", "single_agent_turn_legacy"}:
+                    continue
+                agent = harnesses.get((environment.get("agent_server") or {}).get("name"))
+                if agent is None:
+                    continue
+                bound.add(agent.name)
+                if environment.get("sandbox_config") is not None:
+                    continue
+                profile = agent.server_config
+                network = profile.get("network_access", "inherit")
+                block = profile.get("sandbox_config")
+                spec = OmegaConf.to_container(block, resolve=False) if block is not None else {}
+                spec.setdefault("workdir", "/app")
+                spec["network"] = network
+                if network in {"model_only", "model_and_tools"}:
+                    model = (profile.get("model_server") or {}).get("name")
+                    if model is not None:
+                        spec["model_server"] = model
+                    elif agent.agent_type == "claude_code_agent" and network == "model_only":
+                        endpoint = profile.get("anthropic_base_url") or "https://api.anthropic.com"
+                        host = urlsplit(endpoint).hostname
+                        if not host:
+                            raise ConfigError(f"{agent.name}: anthropic_base_url must include a host")
+                        spec.update(network="hosts_only", allowed_hosts=[host])
+                    else:
+                        raise ConfigError(f"{agent.name}: configure a model_server for {network} sandbox egress")
+                if network == "model_and_tools":
+                    if agent.agent_type == "claude_code_agent":
+                        raise ConfigError("Claude Code does not consume remote tool grants")
+                    refs = environment.get("tool_servers")
+                    refs = profile.get("tool_servers", []) if refs is None else refs
+                    tools = [ref["name"] for ref in refs]
+                    if environment.get("resources_tool_transports"):
+                        tools.append(environment.resources_server.name)
+                    if tools:
+                        spec["tool_servers"] = list(dict.fromkeys(tools))
+                    else:
+                        spec["network"] = "model_only"
+                # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
+                deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                cleanup = environment.get("cleanup_timeout_seconds", 180)
+                spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                with open_dict(environment):
+                    environment.sandbox_provider = profile.sandbox_provider
+                    environment.sandbox_config = spec
+        for name in bound:
+            with open_dict(harnesses[name].server_config):
+                for key in ("sandbox_provider", "sandbox_config", "network_access"):
+                    harnesses[name].server_config.pop(key, None)
+
     def _front_agents_without_environment_server(self, global_config_dict: DictConfig) -> None:
         """Give every agent an environment server, since rollout collection reaches agents only through one.
 
@@ -1991,6 +2061,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
+        self._place_session_harness_sandboxes(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):

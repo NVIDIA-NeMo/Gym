@@ -1,6 +1,6 @@
-# ViBench through an EnvironmentServer: the resources server starts the build sandbox with the PRD
+# ViBench through an EnvironmentServer: the Environment Server starts the build sandbox with the PRD
 # staged and lends it, OpenCode builds the app there through an agent session, then the resources
-# server copies the app out, stops the sandbox and grades the copy in fresh compose stacks.
+# server copies the app out and grades the copy in fresh compose stacks.
 # configs/vibench_legacy_agent.yaml keeps the deprecated legacy relay path through vibench_agent; the two paths are
 # configured differently, so do not compare their scores as the same measurement.
 # With Docker, pair this config with resources_servers/vibench/configs/docker.yaml, not
@@ -30,24 +30,6 @@ vibench_resources_server:
       # with a config interpolation error. Set VIBENCH_REPO_ROOT to a real checkout to run.
       vibench_repo_root: ${oc.env:VIBENCH_REPO_ROOT,/nonexistent/set-VIBENCH_REPO_ROOT}
 
-      # Names a top-level provider block, e.g. nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
-      # or resources_servers/vibench/configs/docker.yaml. The agent borrows the build sandbox through it too.
-      sandbox_provider: sandbox
-      sandbox_config:
-        # The same base image ViBench's own pipeline builds and reuses (see
-        # build_base_image_if_needed in _harness/runner/scripts/common.py):
-        #   docker build -f _harness/runner/docker/Dockerfile.base -t app-bench-base:latest .
-        # Its WORKDIR is /app, which is where the builder lands.
-        image: ${oc.env:VIBENCH_BUILD_IMAGE,app-bench-base:latest}
-        # Without a TTL the OpenSandbox SDK expires a sandbox 10 minutes after creation.
-        ttl_s: 14400
-        ready_timeout_s: 600
-        resources:
-          cpu: 4
-          memory_mib: 8192
-          disk_gib: 20
-        metadata:
-          harness: opencode
       app_workdir: /app
       harvest_timeout_s: 900
 
@@ -118,3 +100,21 @@ vibench_environment_server:
       # The build (up to 5400 s), then up to max_concurrent_test_plans grading stacks at a
       # time, each bounded by evaluation_timeout_s.
       default_episode_timeout_seconds: 21600
+      sandbox_provider: sandbox
+      sandbox_config:
+        network: inherit
+        # The same base image ViBench's own pipeline builds and reuses (see
+        # build_base_image_if_needed in _harness/runner/scripts/common.py):
+        #   docker build -f _harness/runner/docker/Dockerfile.base -t app-bench-base:latest .
+        # Its WORKDIR is /app, which is where the builder lands.
+        image: ${oc.env:VIBENCH_BUILD_IMAGE,app-bench-base:latest}
+        # Without a TTL the OpenSandbox SDK expires a sandbox 10 minutes after creation.
+        ttl_s: 25200
+        ready_timeout_s: 600
+        resources:
+          cpu: 4
+          memory_mib: 8192
+          disk_gib: 20
+        metadata:
+          harness: opencode
+          benchmark: vibench

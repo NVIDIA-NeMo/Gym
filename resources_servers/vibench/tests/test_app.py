@@ -25,11 +25,13 @@ import pytest
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, TaskId
+from nemo_gym.server_runtime import SandboxGroupSpec
 from resources_servers.vibench.app import (
     PlanResult,
     VibenchResourcesServer,
     VibenchResourcesServerConfig,
     VibenchSeedSessionRequest,
+    VibenchTaskRequest,
     VibenchVerifyRequest,
     _BuildSession,
     add_evaluation_tags,
@@ -43,7 +45,7 @@ def make_server(tmp_path: Path, **overrides) -> VibenchResourcesServer:
         entrypoint="",
         name="vibench_resources_server",
         vibench_repo_root=str(tmp_path),
-        **({"sandbox_provider": "sandbox"} | overrides),
+        **overrides,
     )
     return VibenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
 
@@ -701,15 +703,11 @@ class TestLegacyRelay:
 
     @pytest.mark.asyncio
     async def test_seed_returns_the_brief_and_starts_no_sandbox(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path, sandbox_provider=None, artifact_dir=str(tmp_path / "artifacts"))
+        server = make_server(tmp_path, artifact_dir=str(tmp_path / "artifacts"))
         (tmp_path / "prds/notes/prd").mkdir(parents=True)
         (tmp_path / "prds/notes/prd/mvp.txt").write_text("Build a notes app.")
         (tmp_path / "prds/notes/assets").mkdir()
 
-        async def no_sandbox(*args, **kwargs):
-            raise AssertionError("the legacy relay seed must not start a sandbox")
-
-        monkeypatch.setattr(server, "_start_build_sandbox", no_sandbox)
         body = VibenchSeedSessionRequest(
             app="notes",
             prd_files=["prds/notes/prd/mvp.txt"],
@@ -725,7 +723,7 @@ class TestLegacyRelay:
 
     @pytest.mark.asyncio
     async def test_grades_the_tarball_and_removes_it(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path, sandbox_provider=None, artifact_dir=str(tmp_path / "artifacts"))
+        server = make_server(tmp_path, artifact_dir=str(tmp_path / "artifacts"))
         archive = TestArtifactUnpacking()._tar_with(tmp_path, "package.json")
 
         def fake_unpack(artifact: Path, dest: Path):
@@ -759,7 +757,7 @@ class TestLegacyRelay:
 
     @pytest.mark.asyncio
     async def test_no_tarball_is_a_build_failure_not_a_lost_session(self, tmp_path):
-        server = make_server(tmp_path, sandbox_provider=None, artifact_dir=str(tmp_path / "artifacts"))
+        server = make_server(tmp_path, artifact_dir=str(tmp_path / "artifacts"))
 
         response = await server.verify(_FakeRequest(), make_verify_request(artifact_path=None))
 
@@ -877,7 +875,11 @@ def _register_session(server: VibenchResourcesServer, tmp_path: Path, archive: P
     server._sessions["session-1"] = _BuildSession(
         episode_id=EpisodeId(rollout_id="0-0"),
         task_id=TaskId(taskset="vibench:example", task_id="notes-mvp"),
-        sandbox=None,
+        task=VibenchTaskRequest.model_validate(
+            {"app": "notes", "artifact": "mvp", "prd_files": ["prd"], "test_plans": ["plan"]}
+        ),
+        group=SandboxGroupSpec(workdir="/app"),
+        asset_dirs=[],
         scratch_dir=tmp_path / "scratch",
         ready=True,
         harvested=True,

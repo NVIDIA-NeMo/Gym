@@ -267,16 +267,16 @@ seeds `/v1/agent_sessions`, sends one text activation to the rollout-scoped
 Retries of the same activation reuse its result; a different activation requires a
 new session. Unseeded requests retain the existing local behavior.
 
-For an agent-owned sandbox, add these fields to the agent config:
+Set the harness version and its install and close timeouts on the Agent Server. Set the workspace on its Environment Server:
 
 ```yaml
-claude_code_version: "2.1.108"
-sandbox_provider: sandbox  # top-level provider config, shared with other harnesses
+sandbox_provider: sandbox
 sandbox_config:
   image: ubuntu:24.04
   workdir: /app
-sandbox_install_timeout_seconds: 600
-session_close_timeout_seconds: 60
+  ttl_s: 25200
+  network: model_only
+  model_server: policy_model
 ```
 
 The image must include coreutils, `gzip`, `tar`, and the libraries the Claude binary
@@ -306,7 +306,7 @@ alternatively, `sandbox_executable_path` names a binary already **inside the
 sandbox**. These two options are mutually exclusive and require
 `sandbox_executable_sha256`.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model
+`network_access: model_only` limits the deployed workspace's egress to the model
 endpoint's host. The CLI is uploaded from the Agent Server, so setup needs no other
 host. The OpenSandbox policy is set when the sandbox is created, so a session that
 borrows a task sandbox rejects any value other than `inherit` (the default, the
@@ -382,7 +382,7 @@ when the runner reported them, `harness_hostname` and `harness_pid`.
 The shared `SandboxSession` supervisor stops the harness before reading its
 dedicated stdout stream and native transcripts. The runner keeps `events.jsonl`,
 `stderr.log`, and `runtime.json` separate from supervisor diagnostics. Close returns the observation bundle, disconnects
-borrowed sandboxes, and stops agent-owned sandboxes. The task directory remains
+from the environment workspace. The task directory remains
 available to the borrowed sandbox's owner for verification. `timeout` bounds
 harness execution; setup and close use the limits above. The close response's
 `cleanup_confirmed` reports whether harness termination was witnessed or an owned
@@ -435,7 +435,7 @@ reaches Claude Code as that endpoint sends it.
 
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
-agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
+agent instance, and the Environment Server lends each session a workspace through the `sandbox` provider. That sandbox must reach the
 model server by address, so the profile sets `use_absolute_ip: true` and keeps the head server and the agent itself
 on `127.0.0.1`: the head server's config endpoint is unauthenticated, and an unseeded request to the agent runs the
 harness on the Gym host. It also points the CLI at the `policy_model` Gym model server, which serves the Anthropic

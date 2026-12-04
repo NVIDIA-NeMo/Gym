@@ -33,6 +33,7 @@ everything about installing and driving OpenCode is inherited.
 """
 
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 from shlex import quote
@@ -42,17 +43,16 @@ from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
 from fastapi import Body, Request
+from pydantic import Field
 
 from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest, get_global_config_dict
 from nemo_gym.sandbox import (
     AsyncSandbox,
-    SandboxResources,
-    SandboxSpec,
-    create_provider,
+    SandboxAccess,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
+from nemo_gym.server_runtime import borrow
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -139,7 +139,8 @@ def rewrite_loopback_url_for_docker(url: str, gateway_host: str = DOCKER_HOST_GA
 
 class VibenchAgentConfig(OpenCodeSandboxedAgentConfig):
     # ViBench's base image. Its WORKDIR is /app, which is where the harness lands.
-    build_image: str
+    sandbox_provider: str | None = None
+    sandbox_config: dict[str, Any] = Field(default_factory=dict)
     app_workdir: str = "/app"
 
     # Shared with the resources server; built-app tarballs are written here.
@@ -154,12 +155,16 @@ class VibenchAgentConfig(OpenCodeSandboxedAgentConfig):
     sandbox_model_base_url: Optional[str] = None
 
 
+class VibenchRunRequest(OpenCodeSandboxedAgentRunRequest):
+    ng_sandbox_access: SandboxAccess = Field(exclude=True)
+
+
 class VibenchAgent(OpenCodeSandboxedAgent):
     config: VibenchAgentConfig
 
-    def _uses_docker_provider(self) -> bool:
+    def _uses_docker_provider(self, request: Request) -> bool:
         try:
-            provider_cfg = resolve_provider_config(self.config.sandbox_provider, get_global_config_dict())
+            provider_cfg = resolve_provider_config(request.state.vibench_provider, get_global_config_dict())
         except Exception:
             return False
         return "docker" in provider_cfg
@@ -184,53 +189,29 @@ class VibenchAgent(OpenCodeSandboxedAgent):
             # An explicit address (OpenSandbox and friends) replaces the origin outright,
             # but the run's path suffix still has to survive.
             options["baseURL"] = _origin(override) + _path_suffix(options["baseURL"])
-        elif self._uses_docker_provider():
+        elif self._uses_docker_provider(request):
             options["baseURL"] = rewrite_loopback_url_for_docker(options["baseURL"]) + "/v1"
         return config
 
-    async def _create_build_sandbox(self, prd_text: str, asset_paths: list[str]) -> AsyncSandbox:
-        """Start a fresh build box with the PRD already staged.
-
-        ``SandboxSpec.files`` writes the PRD before anything runs, so the harness sees it on
-        its first `ls` and there is no upload race.
-        """
-        global_config_dict = get_global_config_dict()
-        provider = create_provider(resolve_provider_config(self.config.sandbox_provider, global_config_dict))
-        provider_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
-
-        spec = SandboxSpec(
-            image=self.config.build_image,
-            ttl_s=self.config.sandbox_config.get("ttl_s", None),
-            ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
-            workdir=self.config.app_workdir,
-            env=self.config.sandbox_config.get("env", {}),
-            files={f"{self.config.app_workdir}/{PRD_FILENAME}": prd_text},
-            metadata=provider_metadata
-            | self.config.sandbox_config.get("metadata", {})
-            | {"nemo_gym_agent": self.config.name},
-            resources=SandboxResources.from_mapping(dict(self.config.sandbox_config.get("resources", {}))),
-            entrypoint=None,
-            provider_options=self.config.sandbox_config.get("provider_options", {}),
-        )
-        sandbox = AsyncSandbox(provider, spec)
-        await sandbox.start()
-
-        # Past start(), a container exists. Anything that raises here would otherwise leave
-        # it running until its TTL, since the caller only registers cleanup once this returns.
+    async def _prepare_build_sandbox(
+        self, access: SandboxAccess, prd_text: str, asset_paths: list[str]
+    ) -> AsyncSandbox:
+        """Upload the public task brief and its assets to the workspace lent for this run."""
+        sandbox = await borrow(access)
         try:
+            with tempfile.TemporaryDirectory() as temp_dir:
+                brief = Path(temp_dir) / PRD_FILENAME
+                brief.write_text(prd_text, encoding="utf-8")
+                await sandbox.upload(brief, f"{access.workdir}/{PRD_FILENAME}")
             for asset_dir in asset_paths:
                 src = Path(asset_dir)
-                if not src.is_dir():
-                    continue
-                for item in sorted(src.rglob("*")):
-                    if item.is_file():
-                        remote = f"{self.config.app_workdir}/assets/{item.relative_to(src).as_posix()}"
-                        await sandbox.upload(item, remote)
-        except Exception:
-            with suppress(Exception):
-                await sandbox.stop()
+                if src.is_dir():
+                    for item in sorted(src.rglob("*")):
+                        if item.is_file():
+                            await sandbox.upload(item, f"{access.workdir}/assets/{item.relative_to(src).as_posix()}")
+        except BaseException:
+            await sandbox.disconnect()
             raise
-
         return sandbox
 
     async def _harvest_app(self, sandbox: AsyncSandbox, session_id: str) -> Optional[str]:
@@ -268,9 +249,7 @@ class VibenchAgent(OpenCodeSandboxedAgent):
 
         return str(local)
 
-    async def run(
-        self, request: Request, body: OpenCodeSandboxedAgentRunRequest
-    ) -> OpenCodeSandboxedAgentVerifyResponse:
+    async def run(self, request: Request, body: VibenchRunRequest) -> OpenCodeSandboxedAgentVerifyResponse:
         # OpenCodeSandboxedAgentRunRequest is extra="allow"; BaseRunRequest is not, and
         # typing body as the latter silently drops the ViBench task fields (app, artifact,
         # prd_files, test_plans) so /seed_session rejects the request as missing 'app'.
@@ -293,7 +272,9 @@ class VibenchAgent(OpenCodeSandboxedAgent):
         # OpenCode observations when this is present, and without it every ViBench rollout
         # reports no ng_agent_observations at all.
         rollout_id = self.rollout_id_from_run(body)
-        sandbox = await self._create_build_sandbox(
+        request.state.vibench_provider = body.ng_sandbox_access.connection.provider_config_ref
+        sandbox = await self._prepare_build_sandbox(
+            access=body.ng_sandbox_access,
             prd_text=seed_session_result["prd_text"],
             asset_paths=seed_session_result.get("asset_paths", []),
         )
@@ -313,9 +294,9 @@ class VibenchAgent(OpenCodeSandboxedAgent):
             # Harvest first, then release the box: the tarball is the only thing that
             # survives, and grading happens in a fresh stack.
             try:
-                await sandbox.stop()
+                await sandbox.disconnect()
             except Exception:
-                print("Failed to stop build sandbox", format_exc(), file=sys.stderr)
+                print("Failed to disconnect from build sandbox", format_exc(), file=sys.stderr)
             self._sandbox_id_to_sandbox.pop(session_id, None)
 
         # OpenCodeSandboxedAgentVerifyRequest is extra="allow", so artifact_path rides along

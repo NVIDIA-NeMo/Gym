@@ -63,15 +63,8 @@ from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import PROVIDER_REQUEST_FAILED, VERIFIER_ERROR, EpisodeId, NgFailureEvent, TaskId
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    DirectSandboxConnection,
-    SandboxAccess,
-    SandboxConfig,
-    resolve_provider_config,
-)
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     BaseMultiRewardVerifyResponse,
     BaseResourcesServerConfig,
@@ -80,6 +73,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyRequest,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
@@ -87,7 +81,9 @@ from nemo_gym.server_runtime import (
     ResourcesSessionFences,
     ResourcesSessionLocks,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    borrow,
     lost_session_verification,
 )
 
@@ -180,22 +176,10 @@ def _harvest_unavailable(operation: str, error: BaseException) -> _HarvestUnavai
     )
 
 
-class VibenchSandboxConfig(SandboxConfig):
-    # ViBench's base image (its own pipeline builds and reuses it), so the build box and the
-    # grading stack share one image. Its WORKDIR is /app.
-    image: Optional[str] = None
-
-
 class VibenchResourcesServerConfig(BaseResourcesServerConfig):
     # Absolute path to a ViBench checkout on this host. Grading shells into it.
     vibench_repo_root: str
 
-    # Names a top-level provider block, such as the one
-    # nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml defines. The provider must
-    # support reattaching (serialize/connect), since the agent borrows the sandbox. Only sessions
-    # need it; the legacy relay path's agent starts its own sandbox.
-    sandbox_provider: Optional[str] = None
-    sandbox_config: VibenchSandboxConfig = Field(default_factory=VibenchSandboxConfig)
     # Where the builder works and the PRD is staged; the image's WORKDIR.
     app_workdir: str = "/app"
     # Ceiling on taring the finished app inside the sandbox.
@@ -258,6 +242,7 @@ class VibenchVerifyRequest(VibenchTaskRequest, BaseVerifyRequest):
     # Legacy relay path only: the tarball vibench_agent wrote into artifact_dir, or None when it
     # harvested nothing. Sessions harvest the lent sandbox instead and never send it.
     artifact_path: Optional[str] = None
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 class PlanResult(BaseModel):
@@ -297,10 +282,12 @@ class VibenchVerifyResponse(BaseMultiRewardVerifyResponse):
 class _BuildSession:
     episode_id: EpisodeId
     task_id: TaskId
-    # Released (stopped and set to None) by the first verify that harvests, or by close.
-    sandbox: Optional[AsyncSandbox]
+    task: VibenchTaskRequest
+    group: SandboxGroupSpec
+    asset_dirs: list[Path]
     # Holds the harvested tarball; removed at close.
     scratch_dir: Path
+    access: SandboxAccess | None = None
     # Only fully staged sessions can be lent or verified. Failed setup remains owned for cleanup.
     ready: bool = False
     # Set once a verify has harvested: the tarball, or None when the model left nothing to archive. A provider
@@ -705,12 +692,12 @@ class VibenchResourcesServer(SimpleResourcesServer):
                     raise ResourcesSessionConflictError(
                         "resources_session_id is already bound to another episode or task"
                     )
-                if not session.ready or session.harvested or session.sandbox is None:
+                if session.harvested or session.task != VibenchTaskRequest.model_validate(body.task_data):
                     raise ResourcesSessionConflictError(
                         "The build sandbox is not available for seeding (setup incomplete or already harvested)"
                     )
                 request.session[SESSION_ID_KEY] = session_id
-                return await self._seed_response(session_id, session)
+                return self._seed_response(session_id, session)
             try:
                 task = VibenchTaskRequest.model_validate(body.task_data)
                 prd_text = "\n\n".join(self._resolve(prd).read_text() for prd in task.prd_files)
@@ -723,66 +710,55 @@ class VibenchResourcesServer(SimpleResourcesServer):
                     f"task_data is not a ViBench task in this checkout: {error}"
                 ) from error
 
-            # Made before the sandbox starts, so that nothing can fail between the start and the session holding it.
-            scratch_dir = Path(tempfile.mkdtemp(prefix=f"vibench-build-{_label(task.app)}-"))
+            group = SandboxGroupSpec(
+                workdir=self.config.app_workdir,
+                files={f"{self.config.app_workdir}/{PRD_FILENAME}": prd_text},
+                prepare=True,
+            )
             session = _BuildSession(
                 episode_id=body.episode_id,
                 task_id=body.task_id,
-                sandbox=None,
-                scratch_dir=scratch_dir,
+                task=task,
+                group=group,
+                asset_dirs=[d for d in asset_dirs if d.is_dir()],
+                scratch_dir=Path(tempfile.mkdtemp(prefix=f"vibench-build-{_label(task.app)}-")),
             )
             self._sessions[session_id] = session
-            try:
-                await self._start_build_sandbox(session, prd_text, [d for d in asset_dirs if d.is_dir()])
-                response = await self._seed_response(session_id, session)
-                session.ready = True
-            except BaseException:
-                # Keep ownership if teardown fails; close/retire can retry, but seed cannot lend partial setup.
-                await self._release(session)
-                del self._sessions[session_id]
-                raise
             request.session[SESSION_ID_KEY] = session_id
-            return response
+            return self._seed_response(session_id, session)
 
-    async def _start_build_sandbox(self, session: _BuildSession, prd_text: str, asset_dirs: List[Path]) -> None:
-        """Start a build box with the PRD staged before anything runs, then upload the PRD assets."""
-        if not self.config.sandbox_provider:
-            raise ValueError("Set sandbox_provider to run ViBench sessions; see resources_servers/vibench/README.md")
-        if not self.config.sandbox_config.image:
-            raise ValueError(
-                "Set sandbox_config.image (or VIBENCH_BUILD_IMAGE) to ViBench's base image; see "
-                "resources_servers/vibench/README.md"
-            )
-        global_config_dict = get_global_config_dict()
-        workdir = self.config.app_workdir
-        spec = self.config.sandbox_config.spec(
-            self.config.sandbox_provider,
-            image=self.config.sandbox_config.image,
-            workdir=workdir,
-            metadata={"benchmark": "vibench"},
-            files={f"{workdir}/{PRD_FILENAME}": prd_text},
-            named_configs=global_config_dict,
-        )
-        sandbox = AsyncSandbox(resolve_provider_config(self.config.sandbox_provider, global_config_dict))
-        # Own the handle before start: initial file delivery can fail after provider creation.
-        session.sandbox = sandbox
-        await sandbox.start(spec)
-        for asset_dir in asset_dirs:
-            for item in sorted(asset_dir.rglob("*")):
-                if item.is_file():
-                    await sandbox.upload(item, f"{workdir}/assets/{item.relative_to(asset_dir).as_posix()}")
-
-    async def _seed_response(self, session_id: str, session: _BuildSession) -> ResourcesSeedSessionResponse:
+    @staticmethod
+    def _seed_response(session_id: str, session: _BuildSession) -> ResourcesSeedSessionResponse:
         return ResourcesSeedSessionResponse(
-            resources_session_id=session_id,
-            sandbox_access=SandboxAccess(
-                connection=DirectSandboxConnection(
-                    provider_config_ref=self.config.sandbox_provider,
-                    descriptor=await session.sandbox.serialize(),
-                ),
-                workdir=self.config.app_workdir,
-            ),
+            resources_session_id=session_id, sandbox_group=session.group, verifier_mode="shared"
         )
+
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        """Stage only the builder's assets in the environment's workspace before the agent receives it."""
+        session_id = body.resources_session_id
+        async with self._locks.locked(session_id):
+            self._fences.raise_if_fenced(session_id)
+            session = self._sessions.get(session_id)
+            if session is None or (session.episode_id, session.task_id) != (body.episode_id, body.task_id):
+                raise ResourcesSessionConflictError("No matching ViBench build session")
+            if session.harvested or body.sandbox_access.workdir != session.group.workdir:
+                raise ResourcesSessionConflictError("ViBench build workspace does not match the seed")
+            if session.access is not None and session.access != body.sandbox_access:
+                raise ResourcesSessionConflictError("ViBench session is already bound to a different workspace")
+            if session.ready:
+                return
+            session.access = body.sandbox_access
+            sandbox = await borrow(body.sandbox_access)
+            try:
+                for asset_dir in session.asset_dirs:
+                    for item in sorted(asset_dir.rglob("*")):
+                        if item.is_file():
+                            await sandbox.upload(
+                                item, f"{session.group.workdir}/assets/{item.relative_to(asset_dir).as_posix()}"
+                            )
+                session.ready = True
+            finally:
+                await sandbox.disconnect()
 
     async def close_resources_session(
         self, request: Request, body: ResourcesCloseSessionRequest
@@ -813,15 +789,8 @@ class VibenchResourcesServer(SimpleResourcesServer):
                 del self._sessions[session_id]
                 self._fences.fence(session_id, session.episode_id)
 
-    async def _release_sandbox(self, session: _BuildSession) -> None:
-        if session.sandbox is not None:
-            await session.sandbox.stop()
-            session.sandbox = None
-
     async def _release(self, session: _BuildSession) -> None:
-        await self._release_sandbox(session)
-        # Shielded like the stop, so a close that a disconnect cancels still removes the scratch files and then,
-        # with no await left, its record and fence.
+        """Remove the local archive. The Environment Server releases the workspace."""
         with anyio.CancelScope(shield=True):
             await asyncio.to_thread(shutil.rmtree, session.scratch_dir, ignore_errors=True)
 
@@ -852,10 +821,15 @@ class VibenchResourcesServer(SimpleResourcesServer):
         failure. Raises ``_HarvestUnavailable`` when the provider fails to run the command or transfer the archive;
         the sandbox is then kept, so a resent verify can try again and close still stops it.
         """
-        if not session.harvested:
+        if session.harvested:
+            return session.archive
+        if session.access is None:
+            raise ResourcesSessionConflictError("The Environment Server has not prepared this build workspace")
+        sandbox = await borrow(session.access)
+        try:
             workdir = quote(self.config.app_workdir)
             try:
-                result = await session.sandbox.exec(
+                result = await sandbox.exec(
                     f"[ -d {workdir} ] || exit {_NO_APP_DIR_EXIT}; cd {workdir} && tar "
                     f"{HARVEST_EXCLUDES} --exclude={PRD_FILENAME} -cf {quote(REMOTE_ARCHIVE)} .",
                     cwd="/",
@@ -875,7 +849,7 @@ class VibenchResourcesServer(SimpleResourcesServer):
                     print(f"tar reported files that changed while it read them: {output}", file=sys.stderr)
                 local = session.scratch_dir / "app.tar"
                 try:
-                    await session.sandbox.download(REMOTE_ARCHIVE, local)
+                    await sandbox.download(REMOTE_ARCHIVE, local)
                 except Exception as error:
                     raise _harvest_unavailable("transfer the app archive", error) from error
                 session.archive = local
@@ -889,13 +863,8 @@ class VibenchResourcesServer(SimpleResourcesServer):
                     VERIFIER_ERROR, f"The harvest command exited {result.return_code}: {output[:2000]}"
                 )
             session.harvested = True
-            # The tarball is the only thing that survives; grading happens in a fresh stack.
-            try:
-                await self._release_sandbox(session)
-            except Exception:
-                # The app is already out, so a failed stop must not cost its grade. The sandbox stays on the
-                # session, and close stops it, raising if that fails too so the caller can retry.
-                print("Failed to stop the build sandbox after the harvest", format_exc(), file=sys.stderr)
+        finally:
+            await sandbox.disconnect()
         return session.archive
 
     @staticmethod

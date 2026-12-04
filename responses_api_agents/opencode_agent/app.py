@@ -70,7 +70,6 @@ from nemo_gym.agents import (
     exec_idempotent,
     is_harness_termination_failure,
     resolve_agent_timeout,
-    restrict_sandbox_network,
     run_with_checkpoint_pauses,
     stop_and_confirm_cleanup,
     verification_failure_fields,
@@ -104,7 +103,6 @@ from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
     SandboxExecResult,
-    SandboxSpec,
     SandboxStatus,
     create_provider,
     provider_capabilities,
@@ -871,12 +869,7 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox OpenCode creates: `model_only` allows only the model server's host, "
-            "`model_and_tools` also each MCP grant's host. A restricted sandbox cannot download OpenCode, so set "
-            "`sandbox_executable_path` (or use an image with the runtime already at the cache path). A borrowed task "
-            "sandbox keeps its owner's network, so a session that borrows one rejects any other value than `inherit`."
-        ),
+        description="Harness profile egress, applied by the Environment Server when the deployment is composed.",
     )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     report_agent_sandbox_oom: bool = False
@@ -1567,8 +1560,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     # -- partial-rollout checkpoints ----------------------------------------------------------------------------
 
     def _seed_restarts(self, body: AgentSeedSessionRequest) -> bool:
-        # A sandbox the agent owns is in no checkpoint, and a multi-turn continuation session keeps its turns'
-        # evidence outside one: their episodes start over after a crash. So does a session that continues an
+        # Sessions without a workspace grant and multi-turn continuation sessions cannot resume their saved turn. So does a session that continues an
         # imported conversation: a relaunch could not tell it from one that is not this task's. And so do OpenCode 2
         # sessions: the relaunch that resumes a saved conversation speaks OpenCode 1's server API and reads its store.
         return (
@@ -1929,22 +1921,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         """Prepare only the harness runtime; Resources owns borrowed task setup."""
         if self.config.model_server is None:
             raise HTTPException(422, "OpenCode sandbox execution requires model_server")
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise HTTPException(422, "OpenCode requires sandbox_access or a configured sandbox_provider")
-            spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config})
-            workdir = spec.workdir
-            provider_ref = self.config.sandbox_provider
-        else:
-            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                raise HTTPException(422, "OpenCode requires direct SandboxAccess")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "OpenCode network_access applies only to a sandbox it creates, not a borrowed one"
-                )
-            workdir = body.sandbox_access.workdir
-            provider_ref = body.sandbox_access.connection.provider_config_ref
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("OpenCode requires sandbox_access from the Environment Server")
+        if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+            raise HTTPException(422, "OpenCode requires direct SandboxAccess")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError(
+                "The Environment Server controls workspace egress. Configure network on its sandbox_config."
+            )
+        workdir = body.sandbox_access.workdir
+        provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str):
             raise HTTPException(422, "OpenCode sandbox workdir must be absolute")
         normalized_workdir = PurePosixPath(workdir)
@@ -2059,35 +2045,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         ripgrep = self._pinned_file("ripgrep")
         plugin_dependencies = self._pinned_file("plugin_dependencies")
         provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
-        if owns_sandbox:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    tool_urls=[
-                        str(access.connection.url)
-                        for access in self.effective_tool_accesses(body)
-                        if isinstance(access, MCPToolAccess)
-                    ],
-                    # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
-                    required_tool_urls=[
-                        str(access.connection.url)
-                        for access in self.effective_tool_accesses(body)
-                        if isinstance(access, MCPToolAccess) and access.required
-                    ],
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         # Caller-assigned IDs are wire identifiers, never filesystem paths.
         directory = f"{self.config.sandbox_session_root.rstrip('/')}/{uuid4().hex}"
         runtime = f"{SANDBOX_RUNTIME_PREFIX}{self.config.opencode_version}"
@@ -2102,7 +2064,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 session_dir=directory,
                 workdir=workdir,
                 harness="OpenCode",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
                 pausable=checkpointed,
                 pause_mode="hold" if keeps_processes else "stop",
             ),
@@ -2125,24 +2087,6 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         prepared_directory = False
         try:
-            if owns_sandbox:
-                await sandbox.start(spec)
-                # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
-                workspace = await exec_idempotent(
-                    sandbox,
-                    f"mkdir -p -- {shlex.quote(workdir)}",
-                    what="OpenCode workdir creation",
-                    cwd="/",
-                    timeout_s=30,
-                )
-                if workspace.return_code != 0 or workspace.error_type:
-                    raise NgFailureEvent(
-                        boundary="harness",
-                        failure_kind=AGENT_ROUTE_FAILED,
-                        operation="opencode.setup",
-                        stage="seed",
-                        failure_reason=f"Cannot create OpenCode sandbox workdir {workdir}: {workspace.stderr or workspace.stdout}",
-                    )
             state.sandbox_id = sandbox.sandbox_id
             if state.sandbox_id is None:
                 raise NgFailureEvent(
@@ -2180,7 +2124,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 await self._import_session(state)
         except BaseException as error:
             try:
-                if prepared_directory or owns_sandbox:
+                if prepared_directory:
                     await state.close(self.config.session_close_timeout_seconds)
                 else:
                     await sandbox.disconnect()
@@ -3653,11 +3597,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 SandboxObservation(
                     role="agent",
                     stage="agent",
-                    provider=(
-                        self.config.sandbox_provider
-                        if state.session.owns_sandbox
-                        else state.request.sandbox_access.connection.provider_config_ref
-                    ),
+                    provider=state.request.sandbox_access.connection.provider_config_ref,
                     sandbox_id=state.sandbox_id,
                     outcome=sandbox_outcome,
                     exit_code=result["return_code"] if not timed_out else None,

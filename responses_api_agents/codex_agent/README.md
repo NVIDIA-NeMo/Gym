@@ -73,7 +73,7 @@ A new pairing does not need another combined preset.
 
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
-agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
+agent instance, and the Environment Server lends each session a workspace through the `sandbox` provider. That sandbox must reach the
 model server by address, so the profile sets `use_absolute_ip: true` and keeps the head server and the agent itself
 on `127.0.0.1`: the head server's config endpoint is unauthenticated, and an unseeded request to the agent runs the
 harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), which OpenSandbox otherwise ends after
@@ -520,13 +520,9 @@ Each rollout result is stamped with a `skills_ref` for provenance and grouping d
 - Codex has no `--max-turns` equivalent; runaway rollouts are bounded by `timeout`.
 - Multi-turn dataset inputs are collapsed to a single prompt: only the first `system` message (as `developer_instructions`) and the last `user` message are passed to `codex exec`; any earlier user/assistant/tool turns in `responses_create_params.input` are dropped. This matches the Claude Code agent and is fine for single-turn datasets like reasoning_gym, but datasets that encode prior conversation turns in `input` will not see that history.
 
-Without `sandbox_access`, configure `sandbox_provider` and `sandbox_config`
-(`SandboxSpec` fields such as `image`, `workdir`, and `ttl_s`) on the agent.
-It creates a sandbox, runs there, and destroys it on close; the default workdir is
-`/app`. A supplied access always wins, including its workdir; connection failure
-never triggers a replacement or host execution. With neither access nor a usable
-provider, setup fails. Verifiers that inspect task files must keep using a
-Resources-owned sandbox, since agent-owned sandboxes are gone before verification.
+A session requires a workspace grant from its Environment Server. The server creates and closes the workspace, and
+can lend the same workspace to a verifier after the harness closes. The swappable benchmark profile supplies
+provider and image defaults to the Environment Server at config resolution.
 
 `network_access: model_only` limits an agent-owned sandbox's egress to the model server's host;
 `model_and_tools` also allows the host of each MCP grant. Each allowed host is open on every port. The

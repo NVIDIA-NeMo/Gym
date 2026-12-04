@@ -88,6 +88,55 @@ def test_run_relays_body_headers_and_cookies_to_the_agent() -> None:
     assert relayed.isdisjoint({"cookie", "host", "content-length"})
 
 
+class _WorkspaceClient(_Client):
+    workspace: Path | None = None
+    abort: bool = False
+
+    async def post(self, server_name: str, url_path: str, **kwargs) -> _Upstream:
+        self.calls.append((server_name, url_path, kwargs))
+        if url_path == "/seed_session":
+            session_id = kwargs["json"]["resources_session_id"]
+            reply = _Upstream(orjson.dumps({"resources_session_id": session_id}))
+            reply.cookies = {"session": "resource-cookie"}
+            return reply
+        if url_path == "/run":
+            grant = orjson.loads(kwargs["data"])["ng_sandbox_access"]
+            self.workspace = Path(grant["workdir"])
+            assert self.workspace.is_dir()
+            (self.workspace / "artifact").write_text("created during the episode")
+            if self.abort:
+                raise TimeoutError("agent disconnected")
+        return _Upstream(b"{}")
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_run_lends_and_releases_local_directory_and_resource_session(abort: bool) -> None:
+    client = _WorkspaceClient(
+        head_server_config=BaseServerConfig(host="head", port=1),
+        global_config_dict=OmegaConf.create({"workspaces": {"local": {}}}),
+        calls=[],
+        responses=[],
+        abort=abort,
+    )
+    config = _config(
+        sandbox_provider="workspaces",
+        sandbox_config={"network": "inherit", "ttl_s": 22000},
+        resources_server={"type": "resources_servers", "name": "resources"},
+    )
+    server = LegacyAgentEnvironmentServer(config=config, server_client=client)
+    with TestClient(server.setup_webserver()) as app:
+        assert app.post("/run", json={"ng_sandbox_access": {}}).status_code == 422
+        assert not client.calls
+        if abort:
+            with pytest.raises(TimeoutError, match="agent disconnected"):
+                app.post("/run", json={"task_id": "test"})
+        else:
+            assert app.post("/run", json={"task_id": "test"}).status_code == 200
+    assert [path for _, path, _ in client.calls] == ["/seed_session", "/run", "/close_session"]
+    assert all(kwargs["cookies"]["session"] == "resource-cookie" for _, _, kwargs in client.calls[1:])
+    assert client.workspace is not None and not client.workspace.exists()
+
+
 def test_run_returns_upstream_status_and_repeated_set_cookie_headers() -> None:
     headers = CIMultiDict([("set-cookie", "a=1"), ("set-cookie", "b=2"), ("transfer-encoding", "chunked")])
     app, _ = _app(_Upstream(b'{"detail": "boom"}', status=500, headers=headers))

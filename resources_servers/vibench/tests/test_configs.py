@@ -55,7 +55,9 @@ def test_the_legacy_agent_config_still_runs_vibench_agent_against_this_server():
     resources = _server_config("vibench_resources_server", config_path)
     environment = _server_config("vibench_opencode_environment_server", config_path)
 
-    assert agent["entrypoint"] == "app.py" and "build_image" in agent
+    assert agent["entrypoint"] == "app.py"
+    assert "sandbox_provider" not in agent
+    assert environment["sandbox_config"]["image"] == "app-bench-base:latest"
     assert agent["resources_server"]["name"] == "vibench_resources_server"
     # The agent writes tarballs where this server reads them.
     assert resources["artifact_dir"] == agent["artifact_dir"]

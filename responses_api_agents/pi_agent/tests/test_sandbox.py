@@ -605,18 +605,13 @@ async def test_install_failure_preserves_stdout_and_stderr(setup):
 
 @pytest.mark.parametrize("stage", ["prepare", "install"])
 @pytest.mark.parametrize("error_type", ["timeout", "sandbox"])
-@pytest.mark.parametrize("owned", [False, True])
-async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage, error_type, owned):
+async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage, error_type):
     agent, sandbox = setup
     request = Request({"type": "http", "session": {}})
     body = seed()
-    if owned:
-        agent.config.sandbox_provider = "sandbox"
-        body = body.model_copy(update={"sandbox_access": None})
-        sandbox.start = AsyncMock()
     ok = SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
     error = SimpleNamespace(return_code=0, error_type=error_type, stdout="bootstrap output", stderr="provider failed")
-    sandbox.exec.side_effect = ([ok] if owned else []) + ([error, ok] if stage == "prepare" else [ok, error, ok])
+    sandbox.exec.side_effect = [error, ok] if stage == "prepare" else [ok, error, ok]
     with patch("responses_api_agents.pi_agent.app.AsyncSandbox", return_value=sandbox) as sandbox_class:
         sandbox_class.connect = AsyncMock(return_value=sandbox)
         with pytest.raises(RuntimeError, match=f"error_type={error_type}") as failed:
@@ -625,12 +620,8 @@ async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage
     assert "provider failed" in str(failed.value)
     assert not request.session
     sandbox.launch.assert_not_awaited()
-    if owned:
-        sandbox.start.assert_awaited_once()
-        sandbox.stop.assert_awaited_once()
-    else:
-        sandbox.disconnect.assert_awaited_once()
-        sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.stop.assert_not_awaited()
     assert not any(record.state is not None for record in agent._session_records.values())
 
 
@@ -2832,15 +2823,12 @@ async def test_model_rejection_does_not_hide_cleanup_failure(setup: tuple[PiAgen
     await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
 
 
-@pytest.mark.parametrize("owned", [False, True])
-def test_sandbox_source_controls_ownership_and_session_routing(setup, owned):
+def test_borrowed_workspace_preserves_session_routing(setup):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"
     agent.config.sandbox_config = {"image": "test-image", "workdir": "/agent-workspace"}
-    sandbox.expected_workdir = "/agent-workspace" if owned else "/app"
+    sandbox.expected_workdir = "/app"
     body = seed()
-    if owned:
-        body.sandbox_access = None
     sandbox.start = AsyncMock()
     module = "responses_api_agents.pi_agent.app"
     with (
@@ -2852,22 +2840,13 @@ def test_sandbox_source_controls_ownership_and_session_routing(setup, owned):
         created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
         assert created.status_code == 200, created.text
         state = agent._session_records[body.agent_session_id].state
-        assert state.session.owns_sandbox is owned
+        assert state.session.owns_sandbox is False
         assert state.session.workdir == sandbox.expected_workdir
-        resolve.assert_called_once_with("agent-provider" if owned else "sandbox", {})
+        resolve.assert_called_once_with("sandbox", {})
         workspace_calls = [call for call in sandbox.exec.await_args_list if call.args[0].startswith("mkdir -p --")]
-        assert len(workspace_calls) == int(owned)
-        if owned:
-            assert workspace_calls[0].args[0] == "mkdir -p -- /agent-workspace"
-            assert workspace_calls[0].kwargs["cwd"] == "/"
-        if owned:
-            factory.connect.assert_not_awaited()
-            spec = sandbox.start.await_args.args[0]
-            assert spec.image == "test-image"
-            assert spec.workdir == "/agent-workspace"
-        else:
-            factory.assert_not_called()
-            factory.connect.assert_awaited_once()
+        assert len(workspace_calls) == 0
+        factory.assert_not_called()
+        factory.connect.assert_awaited_once()
         response = client.post(
             f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "Fix the code"}
         )
@@ -2876,12 +2855,8 @@ def test_sandbox_source_controls_ownership_and_session_routing(setup, owned):
         closed = client.post("/v1/agent_sessions/close", json=close_request)
         assert closed.status_code == 200, closed.text
         assert client.post("/v1/agent_sessions/close", json=close_request).json() == closed.json()
-        if owned:
-            sandbox.stop.assert_awaited_once()
-            sandbox.disconnect.assert_not_awaited()
-        else:
-            sandbox.stop.assert_not_awaited()
-            sandbox.disconnect.assert_awaited_once()
+        sandbox.stop.assert_not_awaited()
+        sandbox.disconnect.assert_awaited_once()
         assert (
             client.post(f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "task"}).status_code
             == 409
@@ -2894,33 +2869,6 @@ def owned_seed_with_search_grant() -> AgentSeedSessionRequest:
     return body
 
 
-@pytest.mark.parametrize(
-    ("network_access", "allowed"),
-    [
-        ("inherit", None),
-        ("model_only", ["model.example"]),
-        ("model_and_tools", ["model.example", "resources.example"]),
-    ],
-)
-async def test_owned_sandbox_egress_allows_only_model_and_granted_tool_hosts(setup, network_access, allowed):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image"}
-    agent.config.network_access = network_access
-    sandbox.start = AsyncMock()
-    module = "responses_api_agents.pi_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox", return_value=sandbox),
-        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
-    ):
-        await agent.seed_agent_session(Request({"type": "http", "session": {}}), owned_seed_with_search_grant())
-    policy = sandbox.start.await_args.args[0].provider_options.get("network_policy")
-    if allowed is None:
-        assert policy is None
-    else:
-        assert policy == {"defaultAction": "deny", "egress": [{"action": "allow", "target": host} for host in allowed]}
-
-
 @pytest.mark.parametrize("network_access", ["model_only", "model_and_tools"])
 async def test_network_access_with_borrowed_sandbox_is_rejected(setup, network_access):
     agent, sandbox = setup
@@ -2929,59 +2877,6 @@ async def test_network_access_with_borrowed_sandbox_is_rejected(setup, network_a
         await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
     assert rejected.value.status_code == 422
     sandbox.exec.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("provider_name", "provider_options", "reason"),
-    [
-        ("opensandbox", {"network_policy": {}}, "not both"),
-        ("docker", {}, "requires the OpenSandbox network-policy provider"),
-    ],
-)
-def test_unenforceable_network_access_is_a_terminal_seed_refusal(setup, provider_name, provider_options, reason):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "provider_options": provider_options}
-    agent.config.network_access = "model_only"
-    provider = SimpleNamespace(name=provider_name, aclose=AsyncMock())
-    body = owned_seed_with_search_grant()
-    module = "responses_api_agents.pi_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox") as factory,
-        patch(f"{module}.create_provider", return_value=provider),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        refused = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-    # A configuration another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500.
-    assert refused.status_code == 422, refused.text
-    assert reason in refused.json()["detail"]
-    factory.assert_not_called()
-    provider.aclose.assert_awaited_once()
-    assert body.agent_session_id not in agent._session_records
-
-
-async def test_tool_egress_leaves_out_the_mcp_grants_pi_skips(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image"}
-    agent.config.network_access = "model_and_tools"
-    sandbox.start = AsyncMock()
-    skipped = mcp_grant("resources.mcp", required=False)
-    skipped["connection"]["url"] = "http://127.0.0.1:7000/mcp"
-    body = seed_with_tools(mcp_grant("resources"), skipped)
-    body.sandbox_access = None
-    module = "responses_api_agents.pi_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox", return_value=sandbox),
-        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
-    ):
-        await agent.seed_agent_session(Request({"type": "http", "session": {}}), body)
-    # The optional grant Pi leaves out at activation neither blocks the seed nor opens its loopback host.
-    policy = sandbox.start.await_args.args[0].provider_options["network_policy"]
-    assert policy == {
-        "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": host} for host in ["model.example", "resources.example"]],
-    }
 
 
 @pytest.mark.parametrize(
@@ -3015,46 +2910,14 @@ async def test_preinstalled_runtime_is_checked_instead_of_installed(setup, repor
     assert "NODE_DISABLE_COMPILE_CACHE=1 /opt/node/bin/node /opt/pi/node_modules/.bin/pi --version" in commands
 
 
-def test_required_tool_grant_under_model_only_is_a_terminal_seed_refusal(setup):
+async def test_missing_grant_is_rejected_before_reading_provider_or_model_config(setup):
     agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image"}
-    agent.config.network_access = "model_only"
-    provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
-    body = seed_with_tools(mcp_grant("search", required=True))
-    body.sandbox_access = None
-    module = "responses_api_agents.pi_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox") as factory,
-        patch(f"{module}.create_provider", return_value=provider),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        refused = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-    # model_only blocks the grant's host, so the session would fail only after the sandbox and runtime exist.
-    assert refused.status_code == 422, refused.text
-    assert "model_and_tools" in refused.json()["detail"]
-    factory.assert_not_called()
-    provider.aclose.assert_awaited_once()
-    assert body.agent_session_id not in agent._session_records
-
-
-async def test_failure_to_resolve_the_model_url_closes_the_provider(setup):
-    agent, _ = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image"}
-    agent.config.network_access = "model_only"
-    provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
-    body = owned_seed_with_search_grant()
-    module = "responses_api_agents.pi_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox") as factory,
-        patch(f"{module}.create_provider", return_value=provider),
-        patch.object(PiAgent, "resolve_model_base_url", side_effect=RuntimeError("model server unknown")),
-        pytest.raises(RuntimeError, match="model server unknown"),
-    ):
-        await agent.seed_agent_session(Request({"type": "http", "session": {}}), body)
-    factory.assert_not_called()
-    provider.aclose.assert_awaited_once()
+    body = seed().model_copy(update={"sandbox_access": None})
+    with patch("responses_api_agents.pi_agent.app.create_provider") as provider:
+        with pytest.raises(ValueError, match="requires sandbox_access"):
+            await agent._seed_agent_session_state(body)
+    provider.assert_not_called()
+    sandbox.exec.assert_not_awaited()
 
 
 async def test_preinstalled_runtime_check_that_cannot_run_stays_retryable(setup):
@@ -3074,104 +2937,9 @@ async def test_preinstalled_runtime_check_that_cannot_run_stays_retryable(setup)
     assert not isinstance(failed.value, AgentSeedRejectedError)
 
 
-async def test_tool_egress_ignores_optional_grants_that_are_not_mcp(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image"}
-    agent.config.network_access = "model_and_tools"
-    sandbox.start = AsyncMock()
-    direct = {"kind": "direct_http", "name": "unused", "base_url": "http://direct.example", "required": False}
-    body = seed_with_tools(mcp_grant("resources"), direct)
-    body.sandbox_access = None
-    module = "responses_api_agents.pi_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox", return_value=sandbox),
-        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
-    ):
-        await agent.seed_agent_session(Request({"type": "http", "session": {}}), body)
-    # Pi uses only MCP grants, so an optional direct HTTP grant opens no host.
-    policy = sandbox.start.await_args.args[0].provider_options["network_policy"]
-    assert policy == {
-        "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": host} for host in ["model.example", "resources.example"]],
-    }
-
-
 def test_runtime_dir_must_be_absolute():
     with pytest.raises(ValidationError):
         PiAgentConfig(name="pi", host="localhost", port=8001, entrypoint="app.py", sandbox_runtime_dir="opt")
-
-
-def test_owned_stop_failure_blocks_close_until_retry(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
-    sandbox.start = AsyncMock()
-    body = seed()
-    body.sandbox_access = None
-    with (
-        patch("responses_api_agents.pi_agent.app.AsyncSandbox", return_value=sandbox),
-        TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client,
-    ):
-        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        state = agent._session_records[body.agent_session_id].state
-        assert state.session.workdir == "/workspace"
-        # An owned sandbox can be destroyed even when no runner receipt was returned.
-        state.session.launch_started = True
-        sandbox.stop.side_effect = [RuntimeError("provider stop failed"), None]
-        close_request = {"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()}
-        assert client.post("/v1/agent_sessions/close", json=close_request).status_code == 500
-        assert not state.session.closed
-        assert (
-            client.post(f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "task"}).status_code
-            == 409
-        )
-        assert client.post("/v1/agent_sessions/close", json=close_request).status_code == 200
-        assert sandbox.stop.await_count == 2
-        sandbox.disconnect.assert_not_awaited()
-
-
-@pytest.mark.parametrize("stage", ["start", "workdir", "install"])
-def test_owned_setup_failure_preserves_error_and_retryable_cleanup(setup, stage):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-    sandbox.start = AsyncMock()
-    body = seed()
-    body.sandbox_access = None
-    original = RuntimeError(f"{stage} failed")
-    if stage == "start":
-        sandbox.start.side_effect = original
-    else:
-        execute = sandbox.exec.side_effect
-
-        async def fail_at_stage(command, **kwargs):
-            if (stage == "workdir" and command.startswith("mkdir -p --")) or (
-                stage == "install" and command.startswith("bash ") and "install_pi_runtime.sh" in command
-            ):
-                raise original
-            return await execute(command, **kwargs)
-
-        sandbox.exec.side_effect = fail_at_stage
-    sandbox.stop.side_effect = [RuntimeError("stop failed"), None]
-    with (
-        patch("responses_api_agents.pi_agent.app.AsyncSandbox", return_value=sandbox),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        with raises_agent_failure(RuntimeError) as error:
-            client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert error.value is original
-        assert client.post("/v1/agent_sessions", json=body.model_dump(mode="json")).status_code == 409
-        state = agent._session_records[body.agent_session_id].state
-        assert state.session.closing and not state.session.closed
-        response = client.post(
-            "/v1/agent_sessions/close",
-            json={"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()},
-        )
-        assert response.status_code == 200, response.text
-        assert sandbox.stop.await_count == 2
-        sandbox.disconnect.assert_not_awaited()
 
 
 def test_borrow_connection_failure_never_creates_replacement(setup):
@@ -3191,7 +2959,7 @@ def test_borrow_connection_failure_never_creates_replacement(setup):
 
 
 @pytest.mark.parametrize("workdir", [None, "relative"])
-def test_owned_workdir_is_validated_before_creation(setup, workdir):
+def test_missing_grant_cannot_fall_back_to_configured_workspace(setup, workdir):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"
     agent.config.sandbox_config = {"workdir": workdir}
@@ -3206,8 +2974,7 @@ def test_owned_workdir_is_validated_before_creation(setup, workdir):
         sandbox.exec.assert_not_awaited()
 
 
-@pytest.mark.parametrize("owned", [False, True])
-async def test_close_keeps_captured_events_after_sandbox_release(setup, owned):
+async def test_close_keeps_captured_events_after_sandbox_release(setup):
     agent, sandbox = setup
     sandbox.events += "\n{"  # A terminated writer can leave a partial final record.
     request = Request(
@@ -3215,7 +2982,7 @@ async def test_close_keeps_captured_events_after_sandbox_release(setup, owned):
     )
     seeded = await agent.seed_agent_session(request, seed())
     state = agent._session_records[seeded.agent_session_id].state
-    state.session.owns_sandbox = owned
+    state.session.owns_sandbox = False
     captured = asyncio.Event()
     execute = state.execute
 
@@ -3240,8 +3007,8 @@ async def test_close_keeps_captured_events_after_sandbox_release(setup, owned):
     assert any(record.get("kind") == "tool_call" for record in observations["records"])
     assert "Fixed" in json.dumps(observations["records"])
     assert any(gap["code"] == "agent_activation_interrupted" for gap in observations["gaps"])
-    assert sandbox.stop.await_count == int(owned)
-    assert sandbox.disconnect.await_count == int(not owned)
+    assert sandbox.stop.await_count == 0
+    assert sandbox.disconnect.await_count == int(not False)
 
 
 @pytest.mark.parametrize("owned", [False, True])

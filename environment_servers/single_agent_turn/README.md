@@ -156,9 +156,9 @@ context. Verifier-only placement accepts these built-in entrypoints under `respo
 - `langgraph_agent/reflection_agent.py`
 - `langgraph_agent/rewoo_agent.py`
 
-For a native OpenCode or Pi harness with its own sandbox profile, set `require_agent_owned_sandbox: true` alongside
-`verifier_sandbox`. The Environment Server requires a configured agent provider and the live sandbox ID from the
-agent seed before it dispatches the first activation. This lets an offline science harness use its own image.
+For native OpenCode and Pi profiles, set the agent workspace's `sandbox_provider` and `sandbox_config` on the
+Environment Server alongside `verifier_sandbox`. The Environment Server checks that the agent's provider supplies
+isolation, lends the workspace, and closes it before it starts the offline grader.
 
 A Resources Server can declare `verifier_group` for a separate grader with its own image and workdir. The grader
 receives that group's declared files and environment. With an Environment Server–owned agent group, the agent

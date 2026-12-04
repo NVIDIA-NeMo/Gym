@@ -7,7 +7,6 @@ import dataclasses
 import shutil
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -17,11 +16,17 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import PROVIDER_IO_TIMEOUT, PROVIDER_REQUEST_FAILED, SESSION_LOST, VERIFIER_ERROR, EpisodeId, TaskId
-from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, sandbox_failure
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    LocalProvider,
+    SandboxAccess,
+    SandboxExecResult,
+    SandboxSpec,
+    sandbox_failure,
+)
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
-    ResourcesSessionConflictError,
     check_resources_session_contract,
 )
 from resources_servers.vibench import app as app_module
@@ -66,11 +71,11 @@ def temp_root(tmp_path, monkeypatch) -> Path:
 @pytest.fixture
 def root(tmp_path, monkeypatch) -> Path:
     """The sandbox working directory on the host; the local provider runs commands there."""
-    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
+    monkeypatch.setattr(
+        "nemo_gym.server_runtime.sandbox_borrow.get_global_config_dict", lambda: {"sandbox": {"local": {}}}
+    )
     monkeypatch.setattr(app_module, "REMOTE_ARCHIVE", str(tmp_path / "remote" / "app.tar"))
     (tmp_path / "remote").mkdir()
-    # The local provider cannot be reattached from another process, so it has no descriptor to hand out.
-    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
     return tmp_path / "app"
 
 
@@ -119,8 +124,6 @@ def _server(checkout: Path, root: Path, **extra) -> VibenchResourcesServer:
         entrypoint="",
         name="vibench_resources_server",
         vibench_repo_root=str(checkout),
-        sandbox_provider="sandbox",
-        sandbox_config={"image": "unused-by-the-local-provider"},
         app_workdir=str(root),
         **extra,
     )
@@ -128,8 +131,39 @@ def _server(checkout: Path, root: Path, **extra) -> VibenchResourcesServer:
 
 
 @pytest.fixture
-def server(checkout, root) -> VibenchResourcesServer:
-    return _server(checkout, root)
+def server(checkout, root, monkeypatch):
+    instance = _server(checkout, root)
+    boxes = {}
+    with anyio.from_thread.start_blocking_portal() as portal:
+
+        async def grant(session_id, group):
+            if session_id not in boxes:
+                box = AsyncSandbox(LocalProvider())
+                boxes[session_id] = box
+                await box.start(SandboxSpec(workdir=group["workdir"], files=group["files"]))
+            return SandboxAccess.model_validate(
+                {
+                    "workdir": group["workdir"],
+                    "connection": {
+                        "provider_config_ref": "sandbox",
+                        "descriptor": await boxes[session_id].serialize(),
+                    },
+                }
+            )
+
+        setup = VibenchResourcesServer.setup_webserver
+
+        def app_with_owner(server):
+            app = setup(server)
+            app.state.workspace_grant = lambda session_id, group: portal.call(grant, session_id, group)
+            return app
+
+        monkeypatch.setattr(VibenchResourcesServer, "setup_webserver", app_with_owner)
+        try:
+            yield instance
+        finally:
+            for box in boxes.values():
+                portal.call(box.stop)
 
 
 def _task_data(**update) -> dict:
@@ -153,7 +187,30 @@ def _seed(*, session_id: str = "session", rollout_id: str = "0-0", **update) -> 
 
 
 def _post_seed(client: TestClient, seed: ResourcesSeedSessionRequest):
-    return client.post("/seed_session", json=seed.model_dump(mode="json"))
+    response = client.post("/seed_session", json=seed.model_dump(mode="json"))
+    if response.is_success:
+        payload = _prepare_request(client.app, seed, response.json())
+        prepared = client.post("/prepare_sandbox", json=payload)
+        prepared.raise_for_status()
+    return response
+
+
+def _prepare_request(app, seed, reply):
+    group = reply["sandbox_group"]
+    assert group["prepare"] and reply["sandbox_access"] is None
+    grant = app.state.workspace_grant(seed.resources_session_id, group)
+    return seed.model_dump(mode="json", include={"resources_session_id", "episode_id", "task_id", "task_data"}) | {
+        "sandbox_access": grant.model_dump(mode="json")
+    }
+
+
+async def _async_seed(client, server, seed):
+    response = await client.post("/seed_session", json=seed.model_dump(mode="json"))
+    response.raise_for_status()
+    prepared = await client.post(
+        "/prepare_sandbox", json=_prepare_request(server.setup_webserver(), seed, response.json())
+    )
+    prepared.raise_for_status()
 
 
 def _verify_body() -> dict:
@@ -197,22 +254,21 @@ def _build(root: Path) -> None:
     (root / ".git" / "HEAD").write_text("ref")
 
 
-def test_seed_lends_a_sandbox_with_the_brief_and_only_the_prd_assets(server, root):
+def test_environment_stages_a_sandbox_with_the_brief_and_only_the_prd_assets(server, root):
     client = TestClient(server.setup_webserver())
 
     seeded = _post_seed(client, _seed())
 
     assert seeded.status_code == 200, seeded.text
-    access = seeded.json()["sandbox_access"]
-    assert access["workdir"] == str(root)
-    assert access["connection"]["provider_config_ref"] == "sandbox"
+    assert seeded.json()["sandbox_group"]["workdir"] == str(root)
+    assert seeded.json()["sandbox_access"] is None
     assert (root / "prd.txt").read_text() == "Build a notes app."
     assert (root / "assets" / "icons" / "logo.svg").read_text() == "<svg/>"
     assert not list(root.rglob("upload.png")), "grader-only fixtures never reach the build sandbox"
     assert not list(root.rglob("test*.txt")), "test plans never reach the build sandbox"
 
 
-def test_verify_harvests_the_app_stops_the_sandbox_and_grades_the_copy(server, root, stopped, graded):
+def test_verify_harvests_the_app_and_grades_the_copy(server, root, stopped, graded):
     client = TestClient(server.setup_webserver())
     _post_seed(client, _seed())
     _build(root)
@@ -221,7 +277,7 @@ def test_verify_harvests_the_app_stops_the_sandbox_and_grades_the_copy(server, r
 
     assert (verified["reward"], verified["build_failed"], verified["test_plans_graded"]) == (1.0, False, 2)
     assert verified["reward_components"] == {"test1": 1.0, "test2": 1.0}
-    assert len(stopped) == 1, "verify stops the sandbox once the app is out"
+    assert stopped == [], "only the environment stops the sandbox"
     assert graded[0] == {
         # The app may read the PRD's assets at runtime, so they travel with it.
         "assets/icons/logo.svg": "<svg/>",
@@ -240,7 +296,7 @@ def test_a_repeated_verify_regrades_the_harvested_copy(server, root, stopped, gr
     again = _verify(client)
 
     assert again["reward"] == 1.0
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
     assert graded[0] == graded[-1]
 
 
@@ -253,7 +309,7 @@ def test_an_app_without_the_grader_scripts_is_a_build_failure(server, root, stop
 
     assert (verified["reward"], verified["build_failed"], verified["test_plans_graded"]) == (0.0, True, 0)
     assert graded == [], "nothing is graded"
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def _exec_result(monkeypatch, return_code: int, stderr: str = "", *, run: bool = True, error_type=None) -> None:
@@ -286,7 +342,7 @@ def test_a_failed_download_is_masked_and_a_resent_verify_harvests_again(server, 
     again = _verify(client)
 
     assert (again["reward"], again["mask_sample"], again["test_plans_graded"]) == (1.0, False, 2)
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def test_a_typed_provider_failure_keeps_its_failure_kind(server, root, stopped, monkeypatch):
@@ -336,7 +392,7 @@ def test_files_that_changed_while_tar_read_them_still_grade(server, root, stoppe
     verified = _verify(client)
 
     assert (verified["reward"], verified["build_failed"], verified["mask_sample"]) == (1.0, False, False)
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def test_a_fatal_tar_error_is_a_build_failure(server, root, stopped, graded, monkeypatch):
@@ -349,7 +405,7 @@ def test_a_fatal_tar_error_is_a_build_failure(server, root, stopped, graded, mon
 
     assert (verified["reward"], verified["build_failed"], verified["mask_sample"]) == (0.0, True, False)
     assert graded == []
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def test_a_missing_app_directory_is_a_build_failure(server, root, stopped, graded, monkeypatch):
@@ -360,7 +416,7 @@ def test_a_missing_app_directory_is_a_build_failure(server, root, stopped, grade
     verified = _verify(client)
 
     assert (verified["reward"], verified["build_failed"], verified["mask_sample"]) == (0.0, True, False)
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def test_a_grader_config_error_fails_verify_and_removes_its_work_dir(server, root, stopped, temp_root, monkeypatch):
@@ -377,7 +433,7 @@ def test_a_grader_config_error_fails_verify_and_removes_its_work_dir(server, roo
     assert not list(temp_root.glob("vibench-notes-mvp-*")), "the grading work dir is removed"
 
 
-def test_close_stops_an_unverified_sandbox_and_fences_late_seeds(server, root, stopped):
+def test_close_releases_session_files_and_fences_late_seeds(server, root, stopped):
     app = server.setup_webserver()
     client = TestClient(app)
     seed = _seed()
@@ -385,7 +441,7 @@ def test_close_stops_an_unverified_sandbox_and_fences_late_seeds(server, root, s
 
     assert _close(client, seed).status_code == 200
 
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
     assert server._sessions == {}
     late = _post_seed(client, seed)
     assert late.status_code == 409
@@ -417,7 +473,7 @@ def test_close_after_verify_does_not_stop_the_sandbox_twice(server, root, stoppe
 
     assert _close(client, seed).status_code == 200
 
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 class _Gate:
@@ -461,7 +517,7 @@ def test_a_close_during_verify_waits_for_the_harvest_and_leaves_the_copy_being_g
             resources_session_id=seed.resources_session_id, episode_id=seed.episode_id
         )
         async with _async_client(server) as client:
-            await client.post("/seed_session", json=seed.model_dump(mode="json"))
+            await _async_seed(client, server, seed)
             _build(root)
             verifying = asyncio.create_task(client.post("/verify", json=_verify_body()))
             await harvesting.reached.wait()
@@ -482,7 +538,7 @@ def test_a_close_during_verify_waits_for_the_harvest_and_leaves_the_copy_being_g
     verified = asyncio.run(scenario())
 
     assert (verified["reward"], verified["build_failed"], verified["mask_sample"]) == (1.0, False, False)
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def test_two_verifies_at_once_harvest_once_and_both_grade(server, root, stopped, graded, monkeypatch):
@@ -498,7 +554,7 @@ def test_two_verifies_at_once_harvest_once_and_both_grade(server, root, stopped,
             return await real_exec(self, command, **kwargs)
 
         async with _async_client(server) as client:
-            await client.post("/seed_session", json=_seed().model_dump(mode="json"))
+            await _async_seed(client, server, _seed())
             _build(root)
             monkeypatch.setattr(AsyncSandbox, "exec", exec_)
             first = asyncio.create_task(client.post("/verify", json=_verify_body()))
@@ -515,37 +571,8 @@ def test_two_verifies_at_once_harvest_once_and_both_grade(server, root, stopped,
     verified = asyncio.run(scenario())
 
     assert [(v["reward"], v["build_failed"]) for v in verified] == [(1.0, False), (1.0, False)]
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
     assert len(graded) == 4 and all(tree == graded[0] for tree in graded), "both graded the same app"
-
-
-def test_a_close_whose_stop_fails_is_an_error_and_can_be_retried(server, root, monkeypatch):
-    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
-    seed = _seed()
-    _post_seed(client, seed)
-    monkeypatch.setattr(AsyncSandbox, "stop", AsyncMock(side_effect=[OSError("stop failed"), None]))
-
-    assert _close(client, seed).status_code == 500
-    assert _close(client, seed).status_code == 200
-    assert server._sessions == {}
-
-
-def test_a_stop_that_fails_after_the_harvest_still_grades_and_close_stops_the_sandbox(
-    server, root, graded, monkeypatch
-):
-    client = TestClient(server.setup_webserver())
-    seed = _seed()
-    _post_seed(client, seed)
-    _build(root)
-    stop = AsyncMock(side_effect=[OSError("stop failed"), None])
-    monkeypatch.setattr(AsyncSandbox, "stop", stop)
-
-    verified = _verify(client)
-
-    assert (verified["reward"], verified["build_failed"], verified["mask_sample"]) == (1.0, False, False)
-    assert _close(client, seed).status_code == 200
-    assert stop.await_count == 2, "close stops the sandbox the verify could not"
-    assert server._sessions == {}
 
 
 def test_seeding_again_is_idempotent_for_its_episode_and_refused_for_another(server, root, stopped):
@@ -593,24 +620,16 @@ def _fail_asset_uploads(monkeypatch, error: Exception) -> None:
     monkeypatch.setattr(AsyncSandbox, "upload", upload)
 
 
-def test_a_failed_asset_upload_stops_the_sandbox(server, root, monkeypatch, stopped):
+def test_failed_asset_upload_keeps_the_session_available_for_close(server, root, monkeypatch, stopped):
     _fail_asset_uploads(monkeypatch, OSError("upload failed"))
 
     with pytest.raises(OSError, match="upload failed"):
         _post_seed(TestClient(server.setup_webserver()), _seed())
 
-    assert len(stopped) == 1
-    assert server._sessions == {}
-
-
-def test_a_seed_without_a_build_image_names_the_setting(server, root, temp_root, monkeypatch):
-    monkeypatch.setattr(server.config.sandbox_config, "image", None)
-
-    with pytest.raises(ValueError, match="VIBENCH_BUILD_IMAGE"):
-        _post_seed(TestClient(server.setup_webserver()), _seed())
-
-    assert not root.exists()
-    assert list(temp_root.iterdir()) == [], "a failed start leaves no scratch directory"
+    assert stopped == [], "only the environment stops the sandbox"
+    assert not server._sessions["session"].ready
+    assert _close(TestClient(server.setup_webserver()), _seed()).is_success
+    assert not server._sessions
 
 
 def test_a_row_naming_a_path_as_its_app_stays_in_the_temporary_directory(server, root, temp_root):
@@ -628,12 +647,12 @@ def test_a_session_that_is_gone_is_masked_instead_of_scored_as_a_failed_build(se
     assert graded == []
 
 
-def test_shutdown_stops_the_sandboxes_of_open_sessions(server, root, stopped):
+def test_shutdown_retires_open_sessions(server, root, stopped):
     with TestClient(server.setup_webserver()) as client:
         _post_seed(client, _seed())
         assert stopped == []
 
-    assert len(stopped) == 1
+    assert stopped == [], "only the environment stops the sandbox"
 
 
 def test_sessions_require_a_single_worker(checkout, root):
@@ -651,104 +670,3 @@ def test_close_follows_the_session_contract(server, root, graded):
         holds_state=lambda resources_session_id: resources_session_id in server._sessions,
         verify_body=_verify_body(),
     )
-
-
-@pytest.mark.parametrize("operation", ["upload", "serialize"])
-def test_failed_setup_retains_cleanup_until_close(server, root, monkeypatch, operation):
-    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
-    seed = _seed()
-    if operation == "upload":
-        _fail_asset_uploads(monkeypatch, OSError("setup failed"))
-    else:
-        monkeypatch.setattr(AsyncSandbox, operation, AsyncMock(side_effect=OSError("setup failed")))
-    stop = AsyncMock(side_effect=[OSError("stop failed"), None])
-    monkeypatch.setattr(AsyncSandbox, "stop", stop)
-
-    assert _post_seed(client, seed).status_code == 500
-    session = server._sessions[seed.resources_session_id]
-    assert session.sandbox is not None and not session.ready
-    assert _post_seed(client, seed).status_code == 409
-    assert _verify(client)["mask_sample"] is True
-    assert _close(client, seed).status_code == 200
-    assert stop.await_count == 2
-    assert server._sessions == {}
-    assert not session.scratch_dir.exists()
-
-
-def test_retirement_retries_failed_teardown_and_fences_session(server, root, monkeypatch):
-    client = TestClient(server.setup_webserver())
-    seed = _seed()
-    _post_seed(client, seed)
-    session = server._sessions[seed.resources_session_id]
-    stop = AsyncMock(side_effect=[OSError("stop failed"), None])
-    monkeypatch.setattr(AsyncSandbox, "stop", stop)
-    with pytest.raises(OSError, match="stop failed"):
-        asyncio.run(server.retire_session_state(seed.resources_session_id))
-    assert server._sessions[seed.resources_session_id] is session
-    asyncio.run(server.retire_session_state(seed.resources_session_id))
-    asyncio.run(server.retire_session_state(seed.resources_session_id))
-    assert stop.await_count == 2
-    assert not session.scratch_dir.exists()
-    assert server._sessions == {}
-    assert _post_seed(client, seed).status_code == 409
-
-
-def test_harvested_session_cannot_be_lent_when_stop_failed(server, root, graded, monkeypatch):
-    client = TestClient(server.setup_webserver())
-    seed = _seed()
-    _post_seed(client, seed)
-    _build(root)
-    monkeypatch.setattr(AsyncSandbox, "stop", AsyncMock(side_effect=OSError("stop failed")))
-    assert _verify(client)["reward"] == 1.0
-    assert _post_seed(client, seed).status_code == 409
-
-
-def test_failed_initial_prd_delivery_retains_cleanup(server, root, monkeypatch):
-    from nemo_gym.sandbox import LocalProvider
-
-    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
-    seed = _seed()
-    monkeypatch.setattr(LocalProvider, "upload_file", AsyncMock(side_effect=OSError("delivery failed")))
-    stop = AsyncMock(side_effect=[OSError("stop failed"), OSError("stop failed"), None])
-    monkeypatch.setattr(AsyncSandbox, "stop", stop)
-    assert _post_seed(client, seed).status_code == 500
-    session = server._sessions[seed.resources_session_id]
-    assert session.sandbox is not None and not session.ready
-    assert _post_seed(client, seed).status_code == 409
-    assert _close(client, seed).status_code == 200
-    assert stop.await_count == 3
-    assert not session.scratch_dir.exists()
-
-
-async def test_a_close_cut_short_by_a_disconnect_still_drops_the_record_and_fences_the_session(server, monkeypatch):
-    seed = _seed()
-    await server.seed_session(SimpleNamespace(session={}), seed)
-    session = server._sessions[seed.resources_session_id]
-    sandbox = session.sandbox
-    stopping = asyncio.Event()
-    real_close = sandbox.provider.close
-
-    async def slow_close(handle):
-        stopping.set()
-        await asyncio.sleep(0.05)
-        await real_close(handle)
-
-    monkeypatch.setattr(sandbox.provider, "close", slow_close)
-    close = ResourcesCloseSessionRequest(resources_session_id=seed.resources_session_id, episode_id=seed.episode_id)
-
-    # A client that disconnects cancels the request's cancel scope while the build sandbox stops.
-    with anyio.fail_after(5):
-        with anyio.CancelScope() as request_scope:
-
-            async def disconnect() -> None:
-                await stopping.wait()
-                request_scope.cancel()
-
-            disconnecting = asyncio.create_task(disconnect())
-            await server.close_resources_session(SimpleNamespace(session={}), close)
-        await disconnecting
-
-    assert seed.resources_session_id not in server._sessions, "the record of the stopped sandbox is dropped"
-    assert not session.scratch_dir.exists()
-    with pytest.raises(ResourcesSessionConflictError, match="already closed"):
-        await server.seed_session(SimpleNamespace(session={}), seed)
