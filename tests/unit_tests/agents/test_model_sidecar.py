@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -26,6 +27,7 @@ from nemo_gym.agents.utils.model_sidecar import (
     ModelSidecar,
     ModelSidecarConfig,
     ModelSidecarError,
+    ModelSidecarStartTimeout,
     _serve,
     model_only_config,
     start_model_sidecar,
@@ -695,3 +697,127 @@ async def test_unavailable_exec_status_is_not_reported_as_process_exit():
     with pytest.raises(NgFailureEvent, match="Model sidecar status unavailable") as failure:
         runtime.check_running()
     assert failure.value.failure_kind == MODEL_TRANSPORT_ERROR
+
+
+class ScriptedSidecarSandbox:
+    """A sandbox that loses the stream observing the supervisor and answers each status waiter as scripted."""
+
+    def __init__(self, waiters=(), *, announce=True):
+        self.waiters = list(waiters)
+        self.announce = announce
+        self.waiter_calls = 0
+        self.token = None
+        self.stopped = asyncio.Event()
+
+    def sidecar(self, name):
+        return self
+
+    def url(self, port):
+        return f"http://127.0.0.1:{port}"
+
+    async def upload(self, local, remote):
+        pass
+
+    async def exec(self, *argv, timeout_s, on_stdout=None):
+        if argv[1] == "-u":
+            self.token = argv[5]
+            if self.announce == "lost":
+                return SandboxExecResult(None, "stream reset", 125, error_type="sandbox")
+            if self.announce:
+                on_stdout(f"{model_sidecar._READY} {argv[5]}\n")
+                return SandboxExecResult(None, "stream reset", 125, error_type="sandbox")
+            await self.stopped.wait()
+            return SandboxExecResult(None, None, 0)
+        if argv[2] == model_sidecar._WAIT_FOR_EXIT:
+            self.waiter_calls += 1
+            script = self.waiters.pop(0)
+            if script == "refuse":
+                return SandboxExecResult(None, "connection refused by the sandbox service", 125, error_type="sandbox")
+            on_stdout("waiting\n")
+            if script == "silent":
+                await self.stopped.wait()
+            elif self.announce == "lost":
+                on_stdout(f"{model_sidecar._READY} {self.token}\n")
+                await self.stopped.wait()
+            return SandboxExecResult(None, None, 0)
+        if argv[2] == model_sidecar._STOP:
+            self.stopped.set()
+        return SandboxExecResult(None, None, 0)
+
+
+_SCRIPTED_MODEL = {"policy_model": {"responses_api_models": {"vllm_model": {"base_url": "http://127.0.0.1:1/v1"}}}}
+
+
+def _scripted_config(**overrides):
+    return ModelSidecarConfig(image="x", upstream_base_url="http://127.0.0.1:1/v1", **overrides)
+
+
+@pytest.mark.asyncio
+async def test_a_status_waiter_refused_at_first_is_tried_again(monkeypatch):
+    monkeypatch.setattr(model_sidecar, "_WAITER_START_DELAY_S", 0)
+    sandbox = ScriptedSidecarSandbox(["refuse", "refuse", "wait"])
+    runtime = await start_model_sidecar(sandbox, _SCRIPTED_MODEL, _scripted_config(), rollout_id="ep")
+    result = await runtime._run
+    assert sandbox.waiter_calls == 3
+    assert (result.error_type, result.return_code) == (None, 0)
+
+
+@pytest.mark.asyncio
+async def test_status_unavailable_names_the_providers_error(monkeypatch):
+    monkeypatch.setattr(model_sidecar, "_WAITER_START_DELAY_S", 0)
+    sandbox = ScriptedSidecarSandbox(["refuse"] * model_sidecar._WAITER_START_ATTEMPTS)
+    runtime = await start_model_sidecar(sandbox, _SCRIPTED_MODEL, _scripted_config(), rollout_id="ep")
+    await runtime._run
+    assert sandbox.waiter_calls == model_sidecar._WAITER_START_ATTEMPTS
+    with pytest.raises(NgFailureEvent, match=r"status unavailable \(sandbox: connection refused by the sandbox"):
+        runtime.check_running()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("announce", "waiters", "step"), [(False, [], "server start"), ("lost", ["silent"], "status wait")]
+)
+async def test_start_timeout_names_the_limit_and_the_step_it_ran_out_in(announce, waiters, step):
+    sandbox = ScriptedSidecarSandbox(waiters, announce=announce)
+    config = _scripted_config(start_timeout_s=0.2, shutdown_timeout_s=0.2)
+    expected = rf"was not ready within 0\.2s, timed out in {step} at 0\.\ds, after prepare 0\.\ds, upload 0\.\ds"
+    with pytest.raises(ModelSidecarStartTimeout, match=expected) as failure:
+        await start_model_sidecar(sandbox, _SCRIPTED_MODEL, config, rollout_id="ep")
+    assert isinstance(failure.value, TimeoutError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("announce", "waiters", "steps"),
+    [(True, ["silent"], r"server start 0\.\ds"), ("lost", ["wait"], r"server start 0\.\ds, status wait 0\.\ds")],
+    ids=["intact-stream", "lost-stream"],
+)
+async def test_a_ready_start_reports_its_time_and_the_time_of_each_step(announce, waiters, steps, capsys):
+    sandbox = ScriptedSidecarSandbox(waiters, announce=announce)
+    runtime = await start_model_sidecar(sandbox, _SCRIPTED_MODEL, _scripted_config(), rollout_id="ep")
+    await runtime.shutdown()
+    expected = rf"Model sidecar for rollout ep was ready in 0\.\ds of 45s: prepare 0\.\ds, upload 0\.\ds, {steps}\n"
+    assert re.fullmatch(expected, capsys.readouterr().err)
+
+
+@pytest.mark.asyncio
+async def test_readiness_announced_after_the_start_stream_was_lost_is_not_missed(monkeypatch):
+    monkeypatch.setattr(model_sidecar, "_WAITER_START_DELAY_S", 0)
+    sandbox = ScriptedSidecarSandbox(["wait"], announce="lost")
+    runtime = await start_model_sidecar(sandbox, _SCRIPTED_MODEL, _scripted_config(), rollout_id="ep")
+    await runtime.shutdown()
+
+
+def test_the_status_waiter_repeats_the_readiness_announcement(tmp_path):
+    (tmp_path / "ready").write_text(f"{model_sidecar._READY} tok\n")
+    waiter = subprocess.Popen(
+        [sys.executable, "-c", model_sidecar._WAIT_FOR_EXIT, str(tmp_path)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert waiter.stdout.readline() == "waiting\n"
+        assert waiter.stdout.readline() == f"{model_sidecar._READY} tok\n"
+        (tmp_path / "exit").write_text("0")
+        assert waiter.wait(10) == 0
+    finally:
+        waiter.kill()
+        waiter.stdout.close()

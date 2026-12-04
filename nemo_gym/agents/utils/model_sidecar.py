@@ -192,15 +192,27 @@ if root.is_dir():
     (root / "config.json").unlink(missing_ok=True)
 """
 # A fresh exec can recover the supervisor's status after its original observation stream is lost.
-# The supervisor publishes this only after its model and registry children have been reaped.
+# It says first that it runs, and repeats the supervisor's readiness announcement once the supervisor has
+# published it, as a stream lost during startup would have carried it.
+# The supervisor publishes the status only after its model and registry children have been reaped.
 _WAIT_FOR_EXIT = """from pathlib import Path
 import sys, time
-path = Path(sys.argv[1]) / "exit"
-while not path.exists():
+root = Path(sys.argv[1])
+print("waiting", flush=True)
+announced = False
+while not (root / "exit").exists():
+    if not announced and (root / "ready").exists():
+        print((root / "ready").read_text(), end="", flush=True)
+        announced = True
     time.sleep(0.1)
-raise SystemExit(int(path.read_text()))
+raise SystemExit(int((root / "exit").read_text()))
 """
 _READY = "NEMO_GYM_MODEL_SIDECAR_READY"
+# A status waiter that could not start is tried again this many times, waiting 1 s, 2 s, then 4 s between tries. A
+# provider connection that has just lost an exec stream can refuse the next exec for a moment although the sandbox
+# is up.
+_WAITER_START_ATTEMPTS = 4
+_WAITER_START_DELAY_S = 1.0
 _CAPTURE_PROBE = """import json, sys
 from nemo_gym.models.model_call_capture import CaptureStore
 store = CaptureStore(sys.argv[1], create=False)
@@ -212,6 +224,37 @@ print(json.dumps({"path": str(path), "records": path.exists(),
 
 class ModelSidecarError(RuntimeError):
     """The sandbox model server could not start or quiesce."""
+
+
+class ModelSidecarStartTimeout(ModelSidecarError, TimeoutError):
+    """The model sidecar did not announce readiness within ``start_timeout_s``."""
+
+
+@dataclass
+class _StartSteps:
+    """The steps of a model sidecar's start and how long each took, for the start timeout and the ready line."""
+
+    current: str = "prepare"
+    began: float = field(default_factory=monotonic)
+    finished: list[str] = field(default_factory=list)
+    opened: float = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.opened = self.began
+
+    def enter(self, step: str) -> None:
+        now = monotonic()
+        self.finished.append(f"{self.current} {now - self.began:.1f}s")
+        self.current, self.began = step, now
+
+    def where(self) -> str:
+        """Where the start is, such as "in server start at 41.3s, after prepare 2.4s, upload 1.3s"."""
+        after = f", after {', '.join(self.finished)}" if self.finished else ""
+        return f"in {self.current} at {monotonic() - self.began:.1f}s{after}"
+
+    def took(self) -> str:
+        """Every step's time, the current one's so far, such as "prepare 2.4s, upload 1.3s, server start 60.4s"."""
+        return ", ".join([*self.finished, f"{self.current} {monotonic() - self.began:.1f}s"])
 
 
 def _check_exec(result: SandboxExecResult, operation: str) -> None:
@@ -241,11 +284,12 @@ class ModelSidecar:
             return
         # Preserve a provider event or cancellation exactly, without inferring a task-container OOM.
         result = self._run.result()
+        detail = " ".join((result.stderr or "").split())[:300]
         raise NgFailureEvent(
             boundary="model",
             failure_kind=MODEL_TRANSPORT_ERROR,
             failure_reason=(
-                f"Model sidecar status unavailable ({result.error_type})"
+                f"Model sidecar status unavailable ({result.error_type}{': ' + detail if detail else ''})"
                 if result.error_type is not None
                 else f"Model sidecar exited ({result.return_code})"
             ),
@@ -453,17 +497,27 @@ async def start_model_sidecar(
             if line == marker and not ready.done():
                 ready.set_result(None)
 
+    start_window = asyncio.timeout(config.start_timeout_s)
+
+    def on_waiter_stdout(text: str) -> None:
+        waiting.set()
+        on_stdout(text)
+
+    waiting = asyncio.Event()
+    steps = _StartSteps()
     try:
-        async with asyncio.timeout(config.start_timeout_s):
+        async with start_window:
             result = await sidecar.exec(
                 config.python, "-c", _PREPARE, config.remote_dir, timeout_s=config.start_timeout_s
             )
             _check_exec(result, "prepare")
+            steps.enter("upload")
             # The stage holds the resolved model settings. Use the container's file transfer, not the exec argv.
             with TemporaryDirectory(prefix="nemo-gym-model-sidecar-") as local:
                 staged_path = Path(local) / "config.json"
                 staged_path.write_text(json.dumps(staged))
                 await sidecar.upload(staged_path, f"{config.remote_dir}/config.json")
+            steps.enter("server start")
 
             async def observe_process() -> SandboxExecResult:
                 nonlocal process_exited
@@ -481,14 +535,29 @@ async def start_model_sidecar(
                     timeout_s=config.start_timeout_s + config.max_lifetime_s + config.shutdown_timeout_s,
                     on_stdout=on_stdout,
                 )
-                if result.error_type is not None:
-                    # Losing an exec stream says nothing about whether the remote listener is still running.
+                unstarted = 0
+                while result.error_type is not None and monotonic() < deadline:
+                    # Losing an exec stream says nothing about whether the remote listener is still running. Wait
+                    # for its status again after every lost stream, unless the waiter could not even start.
+                    if not ready.done() and steps.current != "status wait":
+                        steps.enter("status wait")
+                    waiting.clear()
                     result = await sidecar.exec(
                         config.python,
                         "-c",
                         _WAIT_FOR_EXIT,
                         config.remote_dir,
                         timeout_s=max(0.1, deadline - monotonic()),
+                        on_stdout=on_waiter_stdout,
+                    )
+                    if waiting.is_set() or result.error_type is None:
+                        unstarted = 0
+                        continue
+                    unstarted += 1
+                    if unstarted == _WAITER_START_ATTEMPTS:
+                        break
+                    await asyncio.sleep(
+                        min(_WAITER_START_DELAY_S * 2 ** (unstarted - 1), max(0.0, deadline - monotonic()))
                     )
                 process_exited = result.error_type is None
                 return result
@@ -501,8 +570,18 @@ async def start_model_sidecar(
                 _check_exec(run.result(), "startup")
                 raise ModelSidecarError("Model sidecar exited before readiness")
             serving = True
+            # Every start reports its time, not only one that timed out, so start_timeout_s can be set from real
+            # starts. Server processes may not set up logging, so this goes to stderr like the sidecar's own messages.
+            print(
+                f"Model sidecar for rollout {rollout_id} was ready in {monotonic() - steps.opened:.1f}s of "
+                f"{config.start_timeout_s:g}s: {steps.took()}",
+                file=sys.stderr,
+                flush=True,
+            )
             return handle
-    except BaseException:
+    except BaseException as error:
+        # Read before the cleanup, which takes time of its own.
+        failed_at = steps.where()
         # The stop runs once, as the sidecar's shutdown, whose outcome a caller holding the sidecar reads.
         if handle._shutdown_task is None:
             handle._shutdown_task = asyncio.create_task(stop())
@@ -519,6 +598,10 @@ async def start_model_sidecar(
             cleanup.result()
         except Exception:
             _LOG.exception("Could not confirm shutdown after a failed model-sidecar start")
+        if isinstance(error, TimeoutError) and start_window.expired():
+            raise ModelSidecarStartTimeout(
+                f"Model sidecar was not ready within {config.start_timeout_s:g}s, timed out {failed_at}"
+            ) from error
         raise
     finally:
         ready.cancel()
@@ -582,7 +665,10 @@ def _serve(root: Path, token: str, start_timeout_s: float, grace_s: float, max_l
                 connection.close()
         if not stop_path.exists():
             supervisor.poll()
-            print(f"{_READY} {token}", flush=True)
+            announcement = f"{_READY} {token}\n"
+            (root / "ready.tmp").write_text(announcement)
+            os.replace(root / "ready.tmp", root / "ready")
+            print(announcement, end="", flush=True)
         deadline = monotonic() + max_lifetime_s
         while not stop_path.exists():
             remaining = deadline - monotonic()
