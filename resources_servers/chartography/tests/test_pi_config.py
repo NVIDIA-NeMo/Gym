@@ -2,13 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Pi setting resolves beside the OpenCode setting. This does not install or run Pi."""
 
+import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
+from environment_servers.single_agent_turn_legacy.app import (
+    SingleAgentTurnLegacyEnvironmentServer,
+    SingleAgentTurnLegacyEnvironmentServerConfig,
+)
+from nemo_gym.client import ServerClient
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.config.config_types import ConfigMissingValuesError
+from nemo_gym.config.global_config import resolve_dataset_agent
+from nemo_gym.data import TrainDataProcessor
 
 
 ROOT = Path(__file__).parents[3]
@@ -67,6 +76,11 @@ def test_pi_runs_under_the_limits_of_the_opencode_setting() -> None:
 def test_the_pi_setting_leaves_the_opencode_setting_and_the_policy_model_unchanged() -> None:
     parser, config = _resolve(*PI, **RUNTIME)
     _, opencode_only = _resolve(*OPENCODE)
+    # The one difference: the example rows are declared on the resources server instead of on the OpenCode agent.
+    agent, resources = "chartography_opencode_agent", "chartography_opencode"
+    examples = opencode_only[agent].responses_api_agents.opencode_agent.pop("datasets")
+    assert config[agent].responses_api_agents.opencode_agent.pop("datasets") == []
+    assert config[resources].resources_servers.chartography.pop("datasets") == examples
     for name in opencode_only.keys() - {"config_paths"}:
         assert config[name] == opencode_only[name], name
 
@@ -76,3 +90,35 @@ def test_the_pi_setting_leaves_the_opencode_setting_and_the_policy_model_unchang
         for instance in parser.filter_for_server_instance_configs(config)
     }
     assert {name for name, host in hosts.items() if host != "127.0.0.1"} == {"policy_model"}
+
+
+@pytest.mark.parametrize("harness", ["opencode", "pi"])
+def test_collated_example_rows_run_under_either_agent(harness: str, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(ROOT)
+    parser, config = _resolve(*PI, **RUNTIME)
+    declaring = [instance for instance in parser.filter_for_server_instance_configs(config) if instance.datasets]
+    [collated] = TrainDataProcessor()._collate_samples_single_type("example", declaring, output_dir=tmp_path)
+    rows = [json.loads(line) for line in collated.read_text().splitlines()]
+    # One copy of each task, stamped with the resources server both pairings bind; without --agent it runs OpenCode.
+    assert len(rows) == 5 and {row["task_source"] for row in rows} == {"chartography_opencode"}
+    assert resolve_dataset_agent(config, "chartography_opencode") == "chartography_opencode_agent"
+
+    name = f"chartography_{harness}_environment_server"
+    pairing = OmegaConf.to_container(config[name].environment_servers.single_agent_turn_legacy, resolve=True)
+    adapter = SingleAgentTurnLegacyEnvironmentServer(
+        config=SingleAgentTurnLegacyEnvironmentServerConfig(
+            name=name,
+            host="localhost",
+            port=1,
+            entrypoint="app.py",
+            resources_server=pairing["resources_server"],
+            agent_server=pairing["agent_server"],
+            tool_servers=[],
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    # --agent stamps the selected agent on each row; the row adapter turns it into an episode request or rejects it.
+    for index, row in enumerate(rows):
+        selected = row | {"agent_ref": {"name": f"chartography_{harness}_agent"}}
+        request = adapter._episode_request_from_row(selected | {"_ng_task_index": index, "_ng_rollout_index": 0})
+        assert request.task.task_id.taskset == "chartography_opencode"

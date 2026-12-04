@@ -32,3 +32,24 @@ chartography_pi_environment_server:
   environment_servers:
     single_agent_turn_legacy:
       agent_server: {type: responses_api_agents, name: chartography_pi_agent}
+
+# Collation stamps each row with the instance that declares its dataset, and an Environment Server takes only rows of
+# its own resources server, agent or itself. So here the example rows are declared on the resources server both
+# pairings share instead of on the OpenCode agent: one copy of each task, runnable under either agent. Without
+# --agent they still go to OpenCode, the only agent whose own resources_server names this server.
+chartography_opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      datasets: []
+
+chartography_opencode:
+  resources_servers:
+    chartography:
+      # As in chartography_opencode.yaml: the config hook wants the key in every resources server block.
+      verified: false
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/chartography/data/example.jsonl
+        num_repeats: 1
+        license: Apache 2.0

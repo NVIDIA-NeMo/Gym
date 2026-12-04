@@ -122,15 +122,17 @@ grades it on its last assistant message. The sandbox image is `visual_coding_ope
 
 `configs/chartography_pi.yaml` adds Pi beside OpenCode, as `configs/multiharness.yaml` of `visual_coding_opencode`
 does: `chartography_pi_agent` behind its own Environment Server, on the resources server, sandbox and judge of the
-OpenCode setting, which it leaves unchanged. A row runs under Pi when its `agent_ref.name` is `chartography_pi_agent`
-(`--agent chartography_pi_agent`). The rows are otherwise the same: the Pi agent also writes the chart into the sandbox
-and attaches it. Pi runs under OpenCode's limits: 1800 s per task, a 131072-token context, 32768 output tokens per
-model call and no compaction.
+OpenCode setting, which it leaves unchanged apart from where the example rows are declared (below). A row runs under
+Pi when its `agent_ref.name` is `chartography_pi_agent` (`--agent chartography_pi_agent`). The rows are otherwise the
+same: the Pi agent also writes the chart into the sandbox and attaches it. Pi runs under OpenCode's limits: 1800 s per
+task, a 131072-token context, 32768 output tokens per model call and no compaction.
 
 - The lent sandbox reaches only the policy model, so it cannot download Pi. Use a sandbox image that also holds the Pi
   runtime, laid out with `responses_api_agents/pi_agent/install_pi_runtime.sh`, and set `sandbox_runtime_dir` of
   `chartography_pi_agent` to it. The config leaves the value unset (`???`), so a launch without it stops at start-up.
 - Each Environment Server admits 64 episodes, so a run of both harnesses holds up to 128 sandboxes.
+- With this config loaded, the example rows are declared on the resources server instead of on the OpenCode agent, so
+  prepared rows run under either agent; without `--agent` they go to OpenCode.
 - Do not blend this config with one that edits the stock `pi_agent` block, such as `benchmarks/hle/pi.yaml`: in either
   order, `chartography_pi_agent` takes HLE's Pi settings.
 
