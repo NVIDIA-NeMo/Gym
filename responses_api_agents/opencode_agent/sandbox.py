@@ -1099,7 +1099,11 @@ class OpenCodeSandboxSession(AgentSessionState):
         )
 
     async def _download_database(self, directory: Path, timeout: float) -> bool:
-        """Copy OpenCode's database, with its write-ahead log, into ``directory``; ``False`` when there is none."""
+        """Copy OpenCode's database, with its write-ahead log, into ``directory``; ``False`` when there is none.
+
+        Only a listing of the store that names no database means there is none. A listing or a copy that fails
+        raises: the database it could not read may hold the conversation.
+        """
         deadline = asyncio.get_running_loop().time() + timeout
         try:
             async with asyncio.timeout_at(deadline):
@@ -1111,7 +1115,8 @@ class OpenCodeSandboxSession(AgentSessionState):
         try:
             async with asyncio.timeout_at(deadline):
                 await self.download_store(names, directory)
-        except Exception:
-            LOG.warning("OpenCode session database unavailable", exc_info=True)
-            return False
+        except Exception as error:
+            raise RuntimeError(
+                f"OpenCode transcript capture failed: could not copy {', '.join(names)}: {error!r}"
+            ) from error
         return True
