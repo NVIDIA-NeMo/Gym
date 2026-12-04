@@ -19,6 +19,9 @@ Only the model's query is scored. When the verifier itself cannot measure it (th
 database is missing or corrupt, the gold query cannot run, the executor crashes)
 the row keeps the model's answer, is masked and names ``failure_kind``
 ``verifier_error`` instead of entering the score as a wrong answer.
+
+Besides pass@k, ``compute_metrics`` reports an execution-based majority vote over each task's rollouts
+(``pass@1[mv-of-k]`` and its variants, see ``majority_vote.py``) from result summaries ``verify`` records.
 """
 
 import asyncio
@@ -57,6 +60,12 @@ from resources_servers.bird_sql.eval_utils import (
     execute_and_compare,
     execute_and_compare_postgres,
     execute_and_compare_spark,
+)
+from resources_servers.bird_sql.majority_vote import (
+    VOTES,
+    compute_majority_vote_metrics,
+    summarize_result,
+    vote_metric_pattern,
 )
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 
@@ -183,6 +192,11 @@ class BirdSqlVerifyResponse(BaseVerifyResponse):
     had_codeblock: bool = False
     execution_match: bool = False
     failure_reason: Optional[FailureCode] = None
+    # Summary of the model query's result for the majority vote (``majority_vote.summarize_result``); ``None`` unless
+    # the query executed.
+    pred_result_digest: str | None = None
+    pred_result_row_count: int | None = None
+    pred_result_value_counts: list[dict[str, int]] | None = None
 
 
 # Execution failures that are logged as they happen, with running totals, so a bad run can be spotted and stopped.
@@ -314,7 +328,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
 
         try:
             if self.config.dialect == "spark":
-                match, _gold, _pred, err = await execute_and_compare_spark(
+                match, _gold, pred, err = await execute_and_compare_spark(
                     db_path=db_path,
                     session=self._spark_sessions[body.db_id],
                     gold_sql=body.gt_sql,
@@ -323,7 +337,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     timeout_s=self.config.sql_execution_timeout_s,
                 )
             elif self.config.dialect == "postgres":
-                match, _gold, _pred, err = await execute_and_compare_postgres(
+                match, _gold, pred, err = await execute_and_compare_postgres(
                     db_path=db_path,
                     pool=self._postgres,
                     db_id=body.db_id,
@@ -333,7 +347,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     timeout_s=self.config.sql_execution_timeout_s,
                 )
             else:
-                match, _gold, _pred, err = await execute_and_compare(
+                match, _gold, pred, err = await execute_and_compare(
                     db_path=db_path,
                     gold_sql=body.gt_sql,
                     pred_sql=extracted_sql,
@@ -358,6 +372,9 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 FailureCode.GOLD_EXECUTION_TIMEOUT, f"BIRD gold SQL timed out on db_id={body.db_id!r}"
             )
 
+        # Off the event loop: a result can have hundreds of thousands of rows.
+        result_summary = {} if pred is None else await asyncio.to_thread(summarize_result, pred)
+
         def _grade() -> BirdSqlVerifyResponse:
             # The model's own query failing or timing out is its answer being wrong, as in the
             # official BIRD evaluator, so these stay scored zeros.
@@ -375,6 +392,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 extracted_sql=extracted_sql,
                 failure_reason=failure_reason,
                 had_codeblock=True,
+                **result_summary,
             )
 
         return observe_programmatic_grading(_grade)
@@ -422,8 +440,12 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         }
         return {name: float(value) for name, value in scores.items()}
 
+    @classmethod
+    def _accuracy(cls, r: dict) -> float:
+        return cls._score_fn(r)["accuracy"]
+
     def compute_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
-        """BIRD metrics: overall pass@k + per-difficulty (simple/moderate/challenging) pass@k."""
+        """BIRD metrics: overall and per-difficulty (simple/moderate/challenging) pass@k and execution majority vote."""
         metrics, *_ = compute_pass_majority_metrics(
             tasks,
             score_fn=self._score_fn,
@@ -437,6 +459,15 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                 "extracted_sql",
             )
         )
+        metrics.update(compute_majority_vote_metrics(tasks, self._accuracy))
+        by_difficulty: Dict[str, List[List[Dict[str, Any]]]] = {}
+        for task in tasks:
+            difficulty = next((r["difficulty"] for r in task if r.get("difficulty")), None)
+            if difficulty:
+                by_difficulty.setdefault(difficulty, []).append(task)
+        for difficulty, subset in by_difficulty.items():
+            for name, value in compute_majority_vote_metrics(subset, self._accuracy).items():
+                metrics[f"{difficulty}/{name}"] = value
         rollouts = [r for task in tasks for r in task]
         scores = [self._score_fn(r) for r in rollouts]
         metrics["rollouts_count"] = len(rollouts)
@@ -457,6 +488,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
 
         key.update(highest_k_metrics(agent_metrics, "pass@1[avg-of-{k}]", score_names=["accuracy"]))
         key.update(highest_k_metrics(agent_metrics, "pass@{k}", score_names=["accuracy"]))
+        for vote in VOTES:
+            key.update(highest_k_metrics(agent_metrics, vote_metric_pattern(vote), score_names=["accuracy"]))
         key.update(highest_k_metrics(agent_metrics, "pass@1[avg-of-{k}]", score_names=list(_FAILURE_SCORE_NAMES)))
         for name in ("rollouts", *_FAILURE_SCORE_NAMES):
             if f"{name}_count" in agent_metrics:
