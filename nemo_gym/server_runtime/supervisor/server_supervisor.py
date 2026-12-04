@@ -704,21 +704,28 @@ class _RunToken(NamedTuple):
     token: str
     # Whether this run made the token, rather than finding one set for it.
     minted: bool
-    # The address clients reach the head server at, which names the token's file; None when no file was written.
-    head_server_address: Optional[tuple[str, int]]
+    # The address clients reach the head server at, which names the token's file; None until `publish` wrote it.
+    head_server_address: tuple[str, int] | None = None
 
     @classmethod
-    def start(cls, head_server_config: Optional[DictConfig]) -> "_RunToken":
+    def start(cls) -> "_RunToken":
         """Give this process the run's token unless it has one (`mint_run_token`), so every server it starts inherits
-        it, and write the token's file for the address clients reach the head server at."""
+        it."""
         minted = mint_run_token()
-        token = run_token()
+        return cls(run_token(), minted)
+
+    def publish(self, head_server_config: DictConfig | None) -> "_RunToken":
+        """Write the token's file for the address clients reach the head server at, and return the token with it.
+
+        Only once this run's head server holds that address: a launcher whose head server cannot bind it, because
+        another run holds it, would otherwise replace that run's file, and remove it when its own start fails.
+        """
         host, port = (head_server_config or {}).get("host"), (head_server_config or {}).get("port")
         if host is None or port is None:
-            return cls(token, minted, None)
+            return self
         address = (_connectable_client_host(str(host)), int(port))
         try:
-            write_run_token_file(*address, token)
+            write_run_token_file(*address, self.token)
         except OSError as error:
             # The file only spares clients on this host from setting the token; the run's servers do not need it.
             print(
@@ -726,8 +733,8 @@ class _RunToken(NamedTuple):
                 f"such as `gym eval` in another shell, needs {RUN_TOKEN_ENV} set to the run's token if the run "
                 "requires it."
             )
-            return cls(token, minted, None)
-        return cls(token, minted, address)
+            return self
+        return self._replace(head_server_address=address)
 
     def end(self) -> None:
         """Remove the token's file, and the token when this run made it, so that the next run in this process makes
@@ -879,8 +886,9 @@ class ServerSupervisor:  # pragma: no cover
             OmegaConf.to_yaml(global_config_dict), configured_servers, global_config_dict
         )
 
-        # Before the head server and the servers start, so that each server inherits the run's token.
-        self._run_token = _RunToken.start(global_config_dict.get(HEAD_SERVER_KEY_NAME))
+        # Before the head server and the servers start, so that each server inherits the run's token. Its file is
+        # written once the head server holds its address (below).
+        self._run_token = _RunToken.start()
         if RunTokenConfig.model_validate(global_config_dict).require_run_token:
             _refuse_servers_that_cannot_send_the_run_token(configured_servers, global_config_dict)
 
@@ -965,6 +973,8 @@ class ServerSupervisor:  # pragma: no cover
 
         self._wait_for_head_server()
         self._startup.mark("wait_for_head_server")
+        # Only now that this run's head server holds its address (`_RunToken.publish`).
+        self._run_token = self._run_token.publish(global_config_dict.get(HEAD_SERVER_KEY_NAME))
 
         print("Waiting for servers to spin up")
         if global_config_dict[DRY_RUN_KEY_NAME]:
