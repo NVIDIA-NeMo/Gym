@@ -16,7 +16,12 @@ from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig, get_first_server_config_dict
+from nemo_gym.config import (
+    SERVER_BLOCK_RESERVED_KEYS,
+    GlobalConfigDictParser,
+    GlobalConfigDictParserConfig,
+    get_first_server_config_dict,
+)
 from resources_servers.opencode_search.app import (
     _EXPORT_COPY_TIMEOUT_S,
     SearchResourcesServer,
@@ -34,8 +39,6 @@ RELAY = "benchmarks/browsecomp/configs/browsecomp_opencode_legacy_agent.yaml"
 AGENT = "browsecomp_opencode_agent"
 RESOURCES = "search_browsecomp_resources_server"
 RELAY_AGENT = "opencode_sandboxed_search_agent"
-# Catalog entries of a server block: listings read them, and pairing checks read allowed_agents.
-CATALOG_KEYS = {"allowed_agents", "description", "value", "verified"}
 # Stand-ins for what a run supplies: the files it pins, and the judge it names.
 PINS = {
     "BROWSECOMP_OPENCODE_EXECUTABLE_PATH": "/opt/pinned/opencode",
@@ -64,10 +67,9 @@ def pinned(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-def resolve(path: str, **overrides: Any) -> tuple[GlobalConfigDictParser, DictConfig]:
+def resolve(path: str, **overrides: Any) -> DictConfig:
     """Compose a preset with the vllm_model policy config, refusing to generate a relay for an agent without one."""
-    parser = GlobalConfigDictParser()
-    config = parser.parse(
+    return GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(
                 {
@@ -87,10 +89,9 @@ def resolve(path: str, **overrides: Any) -> tuple[GlobalConfigDictParser, DictCo
             offline=True,
         )
     )
-    return parser, config
 
 
-def sessions(**overrides: Any) -> tuple[GlobalConfigDictParser, DictConfig]:
+def sessions(**overrides: Any) -> DictConfig:
     return resolve(SESSIONS, **(JUDGE_NAMED | overrides))
 
 
@@ -104,13 +105,9 @@ def settings(config: DictConfig, name: str) -> dict[str, Any]:
 def test_every_setting_is_one_gym_reads(name: str, config_class: type[BaseModel]) -> None:
     """Both config classes ignore keys they do not declare, so a misspelled setting would compose and do nothing.
     Gym's config layer reads the other keys: those of every server block, such as datasets, and catalog entries."""
-    parser, config = sessions()
-    (instance,) = (instance for instance in parser.filter_for_server_instance_configs(config) if instance.name == name)
-    block = settings(config, name)
+    block = settings(sessions(), name)
 
-    # The keys of every server block are the fields of the config Gym's config layer reads the block as.
-    read_by_gym = type(instance.get_inner_run_server_config()).model_fields.keys() | CATALOG_KEYS
-    assert block.keys() - config_class.model_fields.keys() - read_by_gym == set()
+    assert block.keys() - config_class.model_fields.keys() - SERVER_BLOCK_RESERVED_KEYS == set()
     config_class.model_validate(block | {"name": name})
 
 
@@ -121,7 +118,7 @@ def test_with_the_search_cache_the_resources_server_starts_only_where_sandboxes_
     """A lent sandbox searches through the resources server's /mcp proxy. On loopback the server refuses to start,
     rather than lend sandboxes whose every search fails."""
     monkeypatch.setenv("NEMO_GYM_EXA_CACHE_ROOT", str(tmp_path / "search-cache"))
-    _, config = sessions(**address)
+    config = sessions(**address)
     resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
 
     with nullcontext() if starts else pytest.raises(ValueError, match="cannot reach the search cache proxy"):
@@ -129,8 +126,8 @@ def test_with_the_search_cache_the_resources_server_starts_only_where_sandboxes_
 
 
 def test_the_agent_runs_opencode_as_the_relay_agent_does() -> None:
-    _, config = sessions()
-    _, relay = resolve(RELAY)
+    config = sessions()
+    relay = resolve(RELAY)
     agent = OpenCodeAgentConfig.model_validate(settings(config, AGENT) | {"name": AGENT})
     theirs = settings(relay, RELAY_AGENT)
 
@@ -168,7 +165,7 @@ def test_the_resources_server_copies_the_exports_from_where_the_agent_writes_the
     the exports from there. The host directory is a run's own, so the preset leaves it to an overlay."""
     if export_dir is not None:
         monkeypatch.setenv("BROWSECOMP_OPENCODE_EXPORT_DIR", export_dir)
-    _, config = sessions()
+    config = sessions()
     resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
     agent = OpenCodeAgentConfig.model_validate(settings(config, AGENT) | {"name": AGENT})
 
@@ -180,7 +177,7 @@ def test_the_readme_gives_the_judge_retry_limits_this_server_applies() -> None:
     """The README's time-limits section names each limit as `setting: value`. Neither preset sets the judge's retry
     limits, so they are this server's defaults, which the core suite's check of that section cannot read; a change to
     one that leaves the section stale fails here."""
-    _, config = sessions()
+    config = sessions()
     resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
     section = README.read_text().split("\n### Time limits\n", 1)[1].split("\n### ", 1)[0]
     documented = {name: float(value) for name, value in re.findall(r"`([\w.]+): (\d+)`", section)}
@@ -194,7 +191,7 @@ def test_the_readme_gives_the_judge_retry_limits_this_server_applies() -> None:
 def test_the_judge_grades_at_temperature_zero_with_its_output_cap() -> None:
     """The judge settings the session preset composes, which the core suite checks are the relay preset's: no request
     setting but temperature 0.0, since verify puts in the prompt and the output cap."""
-    _, config = sessions()
+    config = sessions()
     resources = SearchResourcesServerConfig.model_validate(settings(config, RESOURCES) | {"name": RESOURCES})
 
     assert resources.judge_responses_create_params.model_dump(exclude_unset=True) == {"input": [], "temperature": 0.0}
