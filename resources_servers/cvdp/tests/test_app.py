@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -311,7 +312,7 @@ class TestCVDPServerVerify:
     @pytest.mark.asyncio
     async def test_verify_empty_output_returns_zero_reward(self):
         body_dict = _make_body(output_text="")
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
         assert result.container_exit_code is None
 
@@ -325,7 +326,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             return_value=(0, "", []),
         ) as run:
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         run.assert_awaited_once()
         assert result.reward == 1.0
         assert result.extracted_rtl == {"rtl/foo.sv": SAMPLE_RTL}
@@ -339,7 +340,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             return_value=(1, "FAILED", []),
         ):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
         assert result.extracted_rtl is not None
         assert result.parse_failed is False
@@ -353,7 +354,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             return_value=(0, "", []),
         ):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 1.0
         assert result.container_exit_code == 0
         assert result.extracted_rtl is not None
@@ -367,7 +368,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             return_value=(1, "FAILED: assertion error", [{"service": "direct", "exit_code": 1, "stderr": "FAILED"}]),
         ):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
         assert result.container_exit_code == 1
 
@@ -380,7 +381,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             return_value=(-1, "apptainer exec timed out after 30s", []),
         ):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
         assert result.container_exit_code == -1
         assert result.evaluation_completed is True
@@ -393,7 +394,7 @@ class TestCVDPServerVerify:
             output_text=f"```systemverilog\n{SAMPLE_RTL}\n```",
             harness_files=harness_no_compose,
         )
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.mask_sample and not result.evaluation_completed
         assert "No docker-compose.yml" in result.failure_reason
 
@@ -415,7 +416,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             return_value=(0, "", []),
         ):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 1.0
         assert "rtl/a.sv" in result.extracted_rtl
         assert "rtl/b.sv" in result.extracted_rtl
@@ -435,7 +436,7 @@ class TestCVDPServerVerify:
             json.loads(output)
         body = _make_body(output_text=output, target_files=["rtl/a.sv", "rtl/b.sv"])
         with patch.object(self.server._harness, "run", new_callable=AsyncMock) as run:
-            result = await self.server.verify(_make_request(body))
+            result = await self.server.verify(_NO_SESSION, _make_request(body))
         run.assert_not_awaited()
         assert result.reward == 0.0
         assert result.parse_failed is True
@@ -452,7 +453,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             side_effect=CVDPInfrastructureError("sandbox disappeared", failure_kind=failure_kind),
         ) as run:
-            result = await self.server.verify(body)
+            result = await self.server.verify(_NO_SESSION, body)
         assert run.await_count == 2
         assert result.mask_sample is True
         assert result.evaluation_completed is False
@@ -470,7 +471,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             side_effect=[CVDPInfrastructureError("temporary outage"), (0, "", [])],
         ) as run:
-            result = await self.server.verify(body)
+            result = await self.server.verify(_NO_SESSION, body)
         assert run.await_count == 2
         assert run.await_args_list[0] == run.await_args_list[1]
         assert result.reward == 1.0
@@ -487,7 +488,7 @@ class TestCVDPServerVerify:
             new_callable=AsyncMock,
             side_effect=CVDPInfrastructureError("provider unavailable"),
         ) as run:
-            result = await self.server.verify(_make_request(_make_body(output_text=SAMPLE_RTL)))
+            result = await self.server.verify(_NO_SESSION, _make_request(_make_body(output_text=SAMPLE_RTL)))
         assert run.await_count == 1
         assert result.mask_sample is True
 
@@ -498,7 +499,7 @@ class TestCVDPServerVerify:
             output_text=f"```systemverilog\n{SAMPLE_RTL}\n```",
             harness_files=harness_no_compose,
         )
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
         assert result.mask_sample and not result.evaluation_completed
         assert "No docker-compose.yml" in result.failure_reason
@@ -591,7 +592,7 @@ class TestCVDPServerVerifySubjective:
     async def test_identical_answer_gets_high_reward(self):
         ref = "Testing circular shifts with shift_bits equal to DATA_WIDTH checks correctness."
         body_dict = _make_subjective_body(output_text=ref, subjective_reference=ref)
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == pytest.approx(1.0)
         assert result.bleu_score == pytest.approx(1.0)
         assert result.rouge_score == pytest.approx(1.0)
@@ -599,13 +600,13 @@ class TestCVDPServerVerifySubjective:
     @pytest.mark.asyncio
     async def test_empty_output_returns_zero(self):
         body_dict = _make_subjective_body(output_text="", subjective_reference="some reference")
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
 
     @pytest.mark.asyncio
     async def test_no_reference_returns_zero(self):
         body_dict = _make_subjective_body(output_text="some answer", subjective_reference="")
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 0.0
 
     @pytest.mark.asyncio
@@ -613,7 +614,7 @@ class TestCVDPServerVerifySubjective:
         ref = "The barrel shifter rotates bits in a circular fashion using multiplexers."
         answer = "The barrel shifter rotates bits using a series of multiplexers for shifting."
         body_dict = _make_subjective_body(output_text=answer, subjective_reference=ref)
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert 0.0 < result.reward < 1.0
         assert result.bleu_score is not None
         assert result.rouge_score is not None
@@ -623,14 +624,14 @@ class TestCVDPServerVerifySubjective:
         ref = "The barrel shifter rotates bits in a circular fashion using multiplexers."
         answer = "Quantum computing leverages entanglement for parallel processing."
         body_dict = _make_subjective_body(output_text=answer, subjective_reference=ref)
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward < 0.3
 
     @pytest.mark.asyncio
     async def test_category_6_uses_subjective_path(self):
         ref = "module foo implements a decoder."
         body_dict = _make_subjective_body(output_text=ref, category="cid006", subjective_reference=ref)
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == pytest.approx(1.0)
         assert result.bleu_score is not None
 
@@ -638,7 +639,7 @@ class TestCVDPServerVerifySubjective:
     async def test_category_8_uses_subjective_path(self):
         ref = "The testbench checks reset behavior."
         body_dict = _make_subjective_body(output_text=ref, category="cid008", subjective_reference=ref)
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == pytest.approx(1.0)
 
     @pytest.mark.asyncio
@@ -652,7 +653,7 @@ class TestCVDPServerVerifySubjective:
             new_callable=AsyncMock,
             return_value=(0, "", []),
         ):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 1.0
         assert result.bleu_score is None  # Not a subjective category
 
@@ -679,6 +680,10 @@ class TestHarnessConfigDefects:
 # ---------------------------------------------------------------------------
 
 
+# The HTTP request of a verify sent without a resources session, as cvdp_agent sends it.
+_NO_SESSION = SimpleNamespace(session={})
+
+
 def _make_request(body_dict: dict):
     """Build a CVDPVerifyRequest from a raw dict."""
     from resources_servers.cvdp.app import CVDPVerifyRequest
@@ -702,7 +707,7 @@ class TestVerifyConsumesRtlFiles:
         changes = {"archive": "saved-delta", "changed_count": 1, "deleted": ["old.v"]}
         body_dict["repository_changes"] = changes
         self.server._harness.run = AsyncMock(return_value=(0, "passed", []))
-        result = await self.server.verify(_make_request(body_dict))
+        result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 1.0
         assert not result.parse_failed
         assert result.model_dump()["repository_changes"] == changes
@@ -724,7 +729,7 @@ class TestVerifyConsumesRtlFiles:
         self.server._harness.run = AsyncMock(
             side_effect=[CVDPInfrastructureError("temporary outage"), (0, "passed", [])]
         )
-        result = await self.server.verify(_make_request(body))
+        result = await self.server.verify(_NO_SESSION, _make_request(body))
         calls = self.server._harness.run.await_args_list
         assert len(calls) == 2 and calls[0] == calls[1]
         assert calls[0].kwargs["repository_changes"] == changes
@@ -738,7 +743,7 @@ class TestVerifyConsumesRtlFiles:
         changes = {"archive": "saved-delta", "changed_count": 1, "deleted": ["old.v"]}
         body["repository_changes"] = changes
         self.server._harness.run = AsyncMock(side_effect=CVDPInfrastructureError("persistent outage"))
-        result = await self.server.verify(_make_request(body))
+        result = await self.server.verify(_NO_SESSION, _make_request(body))
         assert self.server._harness.run.await_count == 2
         assert result.repository_changes == changes
         assert result.mask_sample and not result.evaluation_completed
@@ -757,7 +762,7 @@ class TestVerifyConsumesRtlFiles:
             return (0, "", [])
 
         with patch.object(self.server._harness, "run", side_effect=fake_harness):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
 
         assert result.reward == 1.0
         assert result.extracted_rtl == {"rtl/foo.sv": "module from_disk;\nendmodule"}
@@ -768,7 +773,7 @@ class TestVerifyConsumesRtlFiles:
         body_dict = _make_body(output_text=f"```systemverilog\n{SAMPLE_RTL}\n```")
         # No rtl_files key -> text parsing path.
         with patch.object(self.server._harness, "run", new_callable=AsyncMock, return_value=(0, "", [])):
-            result = await self.server.verify(_make_request(body_dict))
+            result = await self.server.verify(_NO_SESSION, _make_request(body_dict))
         assert result.reward == 1.0
         assert "module foo" in result.extracted_rtl["rtl/foo.sv"]
 
@@ -1359,7 +1364,7 @@ class TestVerifyInfrastructureFailure:
         server = _make_server()
         server._harness._sandbox_provider = fake
         # Exercise the same wrapper that SimpleResourcesServer registers on /verify.
-        result = await judge_failsafe(server.verify)(body=_make_request(body_dict))
+        result = await judge_failsafe(server.verify)(request=_NO_SESSION, body=_make_request(body_dict))
         return json.loads(result.body) if isinstance(result, JSONResponse) else result.model_dump(mode="json")
 
     @pytest.mark.asyncio
@@ -1488,7 +1493,7 @@ class TestDefinitiveFailure:
         )
         with patch.object(self.server._harness, "_run_service", new_callable=AsyncMock) as run:
             run.side_effect = [(1, "assertion failed"), CVDPInfrastructureError("later outage")]
-            result = await self.server.verify(_make_request(body))
+            result = await self.server.verify(_NO_SESSION, _make_request(body))
         assert result.reward == 0 and result.evaluation_completed and not result.mask_sample
         assert run.await_count == 1
 
@@ -1513,7 +1518,7 @@ async def test_configuration_failure_is_inconclusive(failure):
         output_text=f"```systemverilog\n{SAMPLE_RTL}\n```",
         harness_files={"docker-compose.yml": compose, "Dockerfile": "FROM example\n"},
     )
-    result = await server.verify(_make_request(body))
+    result = await server.verify(_NO_SESSION, _make_request(body))
     assert result.mask_sample and not result.evaluation_completed
     assert result.container_exit_code is None and expected in result.failure_reason
     assert not fake.created
@@ -1731,7 +1736,7 @@ async def test_empty_repository_delta_verifies_collected_project_not_summary(tmp
         return (0 if actual == expected else 1), "checked prepared source"
 
     server._harness._run_service = check_materialized_project
-    result = await server.verify(_make_request(body))
+    result = await server.verify(_NO_SESSION, _make_request(body))
 
     assert seen == [expected]
     assert result.reward == 1.0 and result.evaluation_completed and not result.mask_sample
