@@ -76,10 +76,10 @@ architecture your sandboxes run on; an arm64 build leaves out the pins in
 
 ## Sandbox network and sidecars
 
-`sandbox_config.network` is the task sandbox's egress. The shipped config sets `inherit`, which keeps the provider's
-default egress: the agent calls the task tools from the sandbox, and the model server too unless a model sidecar
-serves it. GDPVal starts its sandboxes itself, so startup refuses a restricted rule here. A profile that limits
-egress through the provider's own `sandbox_config.provider_options` instead sets `network: null` beside them.
+`sandbox_config.network` is the task sandbox's egress. The shipped config leaves it unset, so the task sandbox keeps
+the provider's default egress or the `network_policy` of `sandbox_config.provider_options`. The agent calls the task
+tools from the sandbox, and the model server too unless a model sidecar serves it. GDPVal starts its sandboxes itself,
+so startup refuses a restricted rule here.
 
 `sandbox_config.sidecars` lists containers started with each task sandbox, as `SandboxSidecarSpec` mappings. An agent
 that borrows the sandbox and serves the model from a sidecar, such as Stirrup with `model_sidecar`, needs it declared

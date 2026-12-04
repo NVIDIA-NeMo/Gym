@@ -5,7 +5,7 @@
 Three roles share an attempt whose tools run in a sidecar:
 
 - the Resources Server, in its own process: seeds the episode's session and owns its lifecycle, starts the tool host
-  and seeds the same session in it, copies the tool state back before ``/verify``, and closes the session;
+  and provides its initial task data, copies the tool state back before ``/verify``, and closes the session;
 - the tool host, in the tool sidecar: the Resources Server's own class serving only its tool routes, for that one
   session (``tool_sidecar_host.py``);
 - the verifier: the Resources Server's ``/verify``, which grades the state copied back, where the verifier mode says.
@@ -15,15 +15,14 @@ derives from :class:`ToolSidecarResourcesConfig`. With ``tool_sidecar`` set, an 
 
 1. Seed: the seed declares the sidecar in ``sandbox_group``, and the Environment Server starts it with the group.
 2. Prepare (``/prepare_sandbox``): install a private Python runtime in the sidecar if the image lacks it, unpack this
-   server's ``nemo_gym`` sources and its own package there, start the tool host, and seed the episode's session in it
+   server's ``nemo_gym`` sources and its own package there, start the tool host
    with the seed's identity and only the ``task_data`` its tools read (:meth:`~ToolSidecarResources.tool_host_task_data`,
    none by default). The tool host signs sessions with this server's key, so the Resources session's cookies name the
    same session there.
-3. Import (``/tool_sidecar/import_state``): read the session's tool state from the tool host
-   (:meth:`~ToolSidecarResources.export_tool_state` there) into this server's session
+3. Import (``/tool_sidecar/import_state``): for tools that export state, download the snapshot after in-flight tool
+   calls finish (:meth:`~ToolSidecarResources.export_tool_state` there) into this server's session
    (:meth:`~ToolSidecarResources.import_tool_state` here).
-4. Verify: ``/verify`` refuses (HTTP 409) a session whose state was never read back, as with an Environment Server
-   that does not grant tool sidecars: grading it would score state no tool call touched.
+4. Verify: if grading requires a snapshot, ``/verify`` returns HTTP 409 until the Resources Server imports it.
 
 This process keeps its tool routes, but the Environment Server grants the agent only the sidecar's address. A server
 whose tools keep no state the grader reads, such as a lookup, overrides neither state hook.
@@ -36,7 +35,6 @@ import inspect
 import io
 import json
 import logging
-import re
 import shlex
 import tarfile
 import tempfile
@@ -44,7 +42,6 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
-from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
@@ -54,7 +51,6 @@ from pydantic import JsonValue, model_validator
 import nemo_gym
 from nemo_gym.agents.utils.sandbox_python import SandboxPythonRequirementsError, SandboxPythonRuntime
 from nemo_gym.client.server_client import SESSION_ID_KEY
-from nemo_gym.environment.tool_sidecar_host import STATE_PATH
 from nemo_gym.sandbox.api import AsyncSandboxSidecar
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest, SandboxGroupSpec
@@ -98,74 +94,22 @@ TOOL_HOST_REQUIREMENTS = (
     "antlr4-python3-runtime-4.9.3.tar.gz#sha256=f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b",
 )
 _IMPORT_CHECK = "import aiohttp, fastapi, hydra, omegaconf, pydantic, uvicorn"
-# Where the tool host keeps its sources, spec, log and call files in the sidecar, outside any working directory.
+# Where the tool host keeps its sources, startup spec, log and final snapshot in the sidecar, outside any working directory.
 _ROOT = "/tmp/nemo-gym-tool-sidecar"
 _HOST = f"{_ROOT}/tool_host/nemo_gym/environment/tool_sidecar_host.py"
-# A config key that names a credential. Code in the main container can read a tool sidecar's files and environment
-# (the provider's exec daemon is reachable from it), so no such value may go there.
-# Matched against the key with hyphens read as underscores, so a header such as X-Api-Key counts.
-_SECRET_KEY = re.compile(
-    r"(api_?key|token|secret|password|passwd|credential|(private|access|secret|signing|session|encryption)_?key"
-    r"|(^|_)key|auth|authorization|bearer|cookie)s?$",
-    re.IGNORECASE,
-)
-# A URL that carries a user name or password.
-_URL_CREDENTIALS = re.compile(r"^[a-z][a-z0-9+.-]*://[^/@\s]+@", re.IGNORECASE)
-
-
-def secret_paths(value: Any, path: str = "") -> list[str]:
-    """The dotted paths in ``value`` that hold a credential: a string, or strings, under a key that names one, such as
-    an API key, and a URL with a user name or password in it."""
-    found: list[str] = []
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            child = f"{path}.{key}" if path else str(key)
-            if isinstance(key, str) and _SECRET_KEY.search(key.replace("-", "_")) and _holds_text(item):
-                found.append(child)
-            else:
-                found.extend(secret_paths(item, child))
-    elif isinstance(value, (list, tuple)):
-        for index, item in enumerate(value):
-            found.extend(secret_paths(item, f"{path}[{index}]"))
-    elif isinstance(value, str) and _URL_CREDENTIALS.match(value):
-        found.append(path)
-    return found
-
-
-def _holds_text(value: Any) -> bool:
-    if isinstance(value, str):
-        return bool(value)
-    if isinstance(value, (list, tuple)):
-        return any(_holds_text(item) for item in value)
-    if isinstance(value, Mapping):
-        return any(_holds_text(item) for item in value.values())
-    return False
 
 
 class ToolSidecarResourcesConfig(BaseResourcesServerConfig):
-    """A Resources Server config that may serve its tools from a sidecar (``tool_sidecar``).
-
-    The tool host receives this config. Supply only public values. The best-effort credential check
-    recognizes some field names and URLs and cannot establish whether the config contains secrets.
-    """
+    """A Resources Server config that may serve its tools from a sidecar. Stage only config suitable for the group."""
 
     tool_sidecar: ToolSidecarConfig | None = None
 
     @model_validator(mode="after")
-    def _no_secret_in_the_sidecar(self) -> "ToolSidecarResourcesConfig":
-        if self.tool_sidecar is not None:
-            secrets = secret_paths(self.model_dump(mode="json", exclude={"tool_sidecar"}))
-            if secrets:
-                raise ValueError(
-                    f"The best-effort tool_sidecar credential check flagged {secrets}. The main container can read "
-                    "the sidecar config. Supply only public values."
-                )
-            if self.expose_tools_over_mcp or self.mcp_bearer_token:
-                raise ValueError(
-                    "tool_sidecar serves this server's tools over direct HTTP from the sidecar; expose_tools_over_mcp "
-                    "would serve them from this process, and mcp_bearer_token signs sessions with a secret the tool "
-                    "host does not share"
-                )
+    def _check_tool_transport(self) -> "ToolSidecarResourcesConfig":
+        if self.tool_sidecar is not None and (self.expose_tools_over_mcp or self.mcp_bearer_token):
+            raise ValueError(
+                "tool_sidecar serves tools over direct HTTP and cannot expose_tools_over_mcp or use mcp_bearer_token"
+            )
         return self
 
 
@@ -181,12 +125,14 @@ class ToolSidecarResources:
     another Gym server cannot run there.
 
     Attributes:
+        tool_host_config_fields: Extra Resources Server config fields used to construct the tool host.
         tool_sidecar_requirements: Packages the server's own module needs beyond Gym's, as requirement strings.
         tool_sidecar_sources: Packages the server imports that are not installed from an index, such as a benchmark's
             own package: each directory, relative to the repository root, and the path it is imported from in the
             sidecar. The server's own directory is always included, at its own path.
     """
 
+    tool_host_config_fields: ClassVar[tuple[str, ...]] = ()
     tool_sidecar_requirements: ClassVar[tuple[str, ...]] = ()
     tool_sidecar_sources: ClassVar[Mapping[str, str]] = {}
 
@@ -239,7 +185,9 @@ class ToolSidecarResources:
         if config is None:
             return declaration
         group = declaration.get("sandbox_group") or SandboxGroupSpec(prepare=True)
-        declaration["sandbox_group"] = group.model_copy(update={"sidecars": [*group.sidecars, config.group_sidecar()]})
+        sidecar = config.group_sidecar()
+        sidecar.collect_tool_state = type(self).export_tool_state is not ToolSidecarResources.export_tool_state
+        declaration["sandbox_group"] = group.model_copy(update={"sidecars": [*group.sidecars, sidecar]})
         return declaration
 
     # 2. Prepare: start the tool host and seed the session in it.
@@ -256,7 +204,7 @@ class ToolSidecarResources:
 
     async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
         """Prepare the group as the server's bases do, if they do, then start the tool host in the group's sidecar
-        unless it runs, and seed the episode's session in it.
+        with this attempt's initial data if it is not already running.
 
         Raises:
             ResourcesSeedRejectedError: If the tool host refuses the seed, as no retry can change.
@@ -266,26 +214,12 @@ class ToolSidecarResources:
         config = self.config.tool_sidecar  # type: ignore[attr-defined]
         if config is None:
             return
-        seed = ResourcesSeedSessionRequest(
-            resources_session_id=body.resources_session_id,
-            episode_id=body.episode_id,
-            task_id=body.task_id,
-            task_data=self.tool_host_task_data(body.task_data),
-        ).model_dump(mode="json")
-        python = self.tool_host_runtime().python
         sandbox = await borrow(body.sandbox_access)
         try:
-            sidecar = sandbox.sidecar(config.name)
-            await self._start_tool_host(sidecar, sandbox.provider_name, config)
-            reply = await _call(sidecar, python, config.port, "POST", "/seed_session", seed, cookies={})
+            async with self.session_lock(body.resources_session_id):  # type: ignore[attr-defined]
+                await self._start_tool_host(sandbox.sidecar(config.name), sandbox.provider_name, config, body)
         finally:
             await _disconnect(sandbox)
-        if 400 <= reply["status"] < 500:
-            raise ResourcesSeedRejectedError(
-                f"The tool host refused the seed with HTTP {reply['status']}: {reply['body'][:2000]}"
-            )
-        if reply["status"] != 200:
-            raise RuntimeError(f"The tool host failed the seed with HTTP {reply['status']}: {reply['body'][:2000]}")
 
     def tool_host_runtime(self) -> SandboxPythonRuntime:
         """The tool host's private Python in the sidecar, pinned to this server's package versions."""
@@ -303,19 +237,26 @@ class ToolSidecarResources:
             "module": ".".join(module),
             "class": type(self).__qualname__,
             # The tool host serves the tools itself, whatever this config class's default.
-            "config": self.config.model_dump(mode="json") | {"tool_sidecar": None},  # type: ignore[attr-defined]
+            "config": self.config.model_dump(  # type: ignore[attr-defined]
+                mode="json", include={"name", "host", "port", "entrypoint", *self.tool_host_config_fields}
+            )
+            | {"tool_sidecar": None},
             "port": self.config.tool_sidecar.port,  # type: ignore[attr-defined]
         }
 
     async def _start_tool_host(
-        self, sidecar: AsyncSandboxSidecar, provider_name: str, config: ToolSidecarConfig
+        self,
+        sidecar: AsyncSandboxSidecar,
+        provider_name: str,
+        config: ToolSidecarConfig,
+        body: ResourcesPrepareSandboxRequest,
     ) -> None:
         """Install the runtime and sources unless the sidecar has them, start the tool host, and wait until it answers.
 
         A tool host that already answers, from an earlier prepare of this group, is left as it is.
         """
         runtime = self.tool_host_runtime()
-        if await _ready(sidecar, runtime.python, config.port):
+        if await _ready(sidecar, runtime.python, config.port, body.resources_session_id):
             return
         server_dir = Path(inspect.getfile(type(self))).resolve().parent
         root = server_dir.parents[1]
@@ -330,12 +271,18 @@ class ToolSidecarResources:
                 if not await runtime.is_installed(shell):  # type: ignore[arg-type]
                     await runtime.install(shell, timeout_s=config.install_timeout_seconds)  # type: ignore[arg-type]
                 _check(
-                    await shell.exec(f"mkdir -p {_ROOT}/tool_host {_ROOT}/calls", timeout_s=30),
+                    await shell.exec(f"mkdir -p {_ROOT}/tool_host", timeout_s=30),
                     "prepare its directories",
                 )
                 uploads = {
                     "sources.tar.gz": await asyncio.to_thread(_sources_bytes, sources),
-                    "spec.json": json.dumps(self.tool_host_spec()).encode(),
+                    "spec.json": json.dumps(
+                        self.tool_host_spec()
+                        | {
+                            "resources_session_id": body.resources_session_id,
+                            "task_data": self.tool_host_task_data(body.task_data),
+                        }
+                    ).encode(),
                 }
                 # A temporary directory only this process's user can read, so no one else can stage what the sidecar runs.
                 with tempfile.TemporaryDirectory() as scratch:
@@ -362,7 +309,7 @@ class ToolSidecarResources:
                 raise
             raise TimeoutError(f"Tool sidecar setup timed out after {config.install_timeout_seconds:g}s") from error
         deadline = time.monotonic() + config.ready_timeout_seconds
-        while not await _ready(sidecar, runtime.python, config.port):
+        while not await _ready(sidecar, runtime.python, config.port, body.resources_session_id):
             alive = await shell.exec(f"kill -0 $(cat {_ROOT}/host.pid)", timeout_s=30)
             if alive.error_type is not None:
                 raise RuntimeError(f"The tool host's process could not be checked: {alive.error_type}")
@@ -383,7 +330,8 @@ class ToolSidecarResources:
             # Import, verify and close for a session reach the same worker. Retain the import acknowledgement
             # until close so retries can grade the same state after a lost verify reply.
             app.state.nemo_gym_tool_state_collected = set()
-            _guard_route(app, "/verify", self._graded_after_collecting)
+            if type(self).export_tool_state is not ToolSidecarResources.export_tool_state:
+                _guard_route(app, "/verify", self._graded_after_collecting)
             _guard_route(app, "/close_session", _forget_collected_on_close)
 
     async def import_tool_sidecar_state(
@@ -391,20 +339,15 @@ class ToolSidecarResources:
     ) -> ToolSidecarImportStateResponse:
         """Copy the session's tool state from the sidecar into this server's session of the same episode."""
         config = self.config.tool_sidecar  # type: ignore[attr-defined]
-        python = self.tool_host_runtime().python
+        session_id = request.session[SESSION_ID_KEY]
+        if type(self).export_tool_state is ToolSidecarResources.export_tool_state:
+            return ToolSidecarImportStateResponse(imported=False)
         sandbox = await borrow(body.sandbox_access)
         try:
-            reply = await _call(
-                sandbox.sidecar(config.name), python, config.port, "POST", STATE_PATH, {}, cookies=request.cookies
-            )
+            sidecar = sandbox.sidecar(config.name)
+            state = await _final_state(sidecar, self.tool_host_runtime().python, session_id)
         finally:
             await _disconnect(sandbox)
-        if reply["status"] != 200:
-            raise RuntimeError(
-                f"The tool host did not export its state: HTTP {reply['status']}: {reply['body'][:2000]}"
-            )
-        state = json.loads(reply["body"])["state"]
-        session_id = request.session[SESSION_ID_KEY]
         if state is not None:
             await self.import_tool_state(session_id, state)
         request.app.state.nemo_gym_tool_state_collected.add(session_id)
@@ -529,50 +472,28 @@ def _sources_bytes(sources: tuple[tuple[str, str], ...]) -> bytes:
     return gzip.compress(buffer.getvalue(), compresslevel=6, mtime=0)
 
 
-async def _ready(sidecar: AsyncSandboxSidecar, python: str, port: int) -> bool:
+async def _ready(sidecar: AsyncSandboxSidecar, python: str, port: int, session_id: str) -> bool:
     """Whether a tool host answers in the sidecar.
 
     Through ``sh``, so a sidecar without the runtime yet answers with exit 127 instead of a provider error.
     """
-    command = shlex.join([python, "-E", "-s", _HOST, "--ready", str(port)])
+    command = shlex.join([python, "-E", "-s", _HOST, "--ready", str(port), f"{_ROOT}/spec.json", session_id])
     result = await sidecar.exec("sh", "-c", f"test -x {shlex.quote(python)} && exec {command}", timeout_s=30)
+    if result.return_code == 65 and result.error_type is None:
+        raise ResourcesSeedRejectedError((result.stderr or "The tool host rejected this prepare request").strip())
     return result.return_code == 0 and result.error_type is None
 
 
-async def _call(
-    sidecar: AsyncSandboxSidecar,
-    python: str,
-    port: int,
-    method: str,
-    path: str,
-    body: Mapping[str, Any],
-    *,
-    cookies: Mapping[str, str],
-) -> dict[str, Any]:
-    """Send one HTTP request to the tool host from inside the sidecar; return its status, body and cookies.
-
-    The request and the reply travel as files, so a large seed or state passes no argument or output limit.
-    """
-    call = f"{_ROOT}/calls/{uuid4().hex}"
-    payload = json.dumps({"method": method, "path": path, "body": body, "cookies": dict(cookies)}).encode()
+async def _final_state(sidecar: AsyncSandboxSidecar, python: str, session_id: str) -> JsonValue:
+    """Collect the final state over the provider handle before the attempt group is released."""
+    finished = await sidecar.exec(
+        python, "-E", "-s", _HOST, "--finish", f"{_ROOT}/spec.json", session_id, timeout_s=300
+    )
+    _check(finished, "finish the tool host")
     with tempfile.TemporaryDirectory() as scratch:
-        request = Path(scratch) / "request.json"
-        await asyncio.to_thread(request.write_bytes, payload)
-        await sidecar.upload(request, f"{call}.request.json")
-    try:
-        result = await sidecar.exec(
-            python, "-E", "-s", _HOST, "--call", str(port), f"{call}.request.json", f"{call}.reply.json", timeout_s=300
-        )
-        _check(result, f"call {path} on the tool host")
-        with tempfile.TemporaryDirectory() as scratch:
-            local = Path(scratch) / "reply.json"
-            await sidecar.download(f"{call}.reply.json", local)
-            return json.loads(await asyncio.to_thread(local.read_text))
-    finally:
-        # The seed and the state stay in the sidecar no longer than the call, whether or not it succeeded. A failed
-        # removal is logged, not raised over the call's own outcome.
-        try:
-            removed = await sidecar.exec("rm", "-f", f"{call}.request.json", f"{call}.reply.json", timeout_s=30)
-            _check(removed, "remove the call's files")
-        except Exception:
-            LOG.warning("The tool sidecar kept the files of call %s", call, exc_info=True)
+        local = Path(scratch) / "state.json"
+        await sidecar.download(f"{_ROOT}/state.json", local)
+        snapshot = json.loads(await asyncio.to_thread(local.read_text))
+    if snapshot["resources_session_id"] != session_id:
+        raise RuntimeError("The tool host snapshot belongs to a different resources session")
+    return snapshot["state"]

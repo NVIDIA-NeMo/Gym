@@ -1681,16 +1681,22 @@ class OpenSandboxProvider:
         """Wake the background command polls of this sandbox and poll at least every
         ``operations.checkpoint_background_poll_interval_s`` until the scope exits.
 
-        For a harness being stopped or paused for a checkpoint, so its command is seen to end promptly.
+        For a harness being stopped or paused for a checkpoint, so its command is seen to end promptly. A sidecar is
+        a sandbox of its own here, so the scope also covers the sandbox's sidecars, for a service stopped with it.
         """
-        sandbox_id = handle.sandbox_id
-        self._checkpoint_poll_scopes[sandbox_id] = self._checkpoint_poll_scopes.get(sandbox_id, 0) + 1
-        self._wake_command_polls(sandbox_id)
+        sandbox_ids = [
+            handle.sandbox_id,
+            *(sidecar.sandbox_id for sidecar in self._sidecars.get(handle.sandbox_id, {}).values()),
+        ]
+        for sandbox_id in sandbox_ids:
+            self._checkpoint_poll_scopes[sandbox_id] = self._checkpoint_poll_scopes.get(sandbox_id, 0) + 1
+            self._wake_command_polls(sandbox_id)
         try:
             yield
         finally:
-            self._leave_scope(self._checkpoint_poll_scopes, sandbox_id)
-            self._wake_command_polls(sandbox_id)
+            for sandbox_id in sandbox_ids:
+                self._leave_scope(self._checkpoint_poll_scopes, sandbox_id)
+                self._wake_command_polls(sandbox_id)
 
     @contextmanager
     def parked_exec_polling(self, handle: SandboxHandle) -> Iterator[None]:
