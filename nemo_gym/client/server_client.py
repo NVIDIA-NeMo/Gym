@@ -209,11 +209,18 @@ class ServerClient(BaseModel):
         url_path: str,
         method: str,
         *,
+        send_run_token: bool = True,
         _control: bool = False,
         _resend_after_disconnect: bool = True,
         **kwargs: Unpack[_RequestOptions],
     ) -> ClientResponse:
-        """Call another server. ``_control`` sends the call over the reserved control pool."""
+        """Call another server. ``_control`` sends the call over the reserved control pool.
+
+        The call carries the run's token, which a server can require on its orchestration routes
+        (``nemo_gym.core.run_token``). ``send_run_token=False`` leaves it out: pass it for a call whose path this
+        server did not choose, such as a tool call a model selected, so that the call reaches no route that requires
+        the token.
+        """
         model_server_name = getenv(NEMO_GYM_MODEL_SERVER_NAME_ENV_VAR_NAME)
         model_server_base_url = getenv(NEMO_GYM_MODEL_SERVER_BASE_URL_ENV_VAR_NAME)
         model_base_prefix = ""
@@ -276,7 +283,7 @@ class ServerClient(BaseModel):
             # calls then carry it too.
             url_path = with_model_sampling_segment(url_path, current_model_sampling_segment())
 
-        token = run_token()
+        token = run_token() if send_run_token else None
         if token is not None:
             # A server of the run may answer its orchestration routes only for callers that send the run's token.
             kwargs["headers"] = {**(kwargs.get("headers") or {}), RUN_TOKEN_HEADER: token}
