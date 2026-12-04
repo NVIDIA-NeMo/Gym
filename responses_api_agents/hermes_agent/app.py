@@ -1057,8 +1057,11 @@ class HermesAgent(SimpleResponsesAPIAgent):
 
             response_error = ResponseError(code="server_error", message=str(harness_error)[:2000])
 
+        terminal_response_id = result.get("terminal_response_id")
+        if not isinstance(terminal_response_id, str) or not terminal_response_id.strip():
+            terminal_response_id = None
         return NeMoGymResponse(
-            id=f"resp_{uuid4().hex}",
+            id=terminal_response_id or f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=model_name,
             object="response",

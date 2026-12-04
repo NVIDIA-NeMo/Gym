@@ -26,7 +26,7 @@ import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from run_agent import AIAgent
 from tools.delegate_tool import _build_child_agent
-from model_kwargs import configure_model_calls
+from model_kwargs import configure_model_calls, retained_terminal_response_id
 from sandbox_observer import SandboxHermesObserver
 parent = AIAgent(base_url=sys.argv[2], api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
@@ -45,7 +45,8 @@ messages = [
 agent._cached_system_prompt = 'Inspect the work.'
 summary = agent._handle_max_iterations(messages, 1)
 rows = observer.finish({'messages': [], 'completed': True}, None)['invocations']
-pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0]]))
+pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0],
+    retained_terminal_response_id(agent, {'messages': messages})]))
 """
     output = tmp_path / "result.json"
     with _ModelServer(responses) as model:
@@ -67,13 +68,15 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0]]))
             timeout=60,
         )
     assert completed.returncode == 0, completed.stderr
-    summary, rows, original = json.loads(output.read_text())
+    summary, rows, original, terminal_id = json.loads(output.read_text())
+    assert terminal_id == responses[-1]["id"]
     assert summary == "Partial findings."
     assert original["tool_calls"][0]["response_item_id"] == "fc_1"
     assert len(model.requests) == len(responses)
     for body in model.requests:
         NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(body)
         assert not body.get("stream")
+        assert body["metadata"]["ng_capture_parent_resolution"] == "source_history"
     owner = "root.child-1" if delegated else "root"
     assert [h.get("x-session-id") for h in model.request_headers] == [owner] * len(responses)
     by_id = {row["invocation_id"]: row for row in rows}
@@ -93,7 +96,7 @@ from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
 from openai.types.chat import ChatCompletion
 from run_agent import AIAgent
-from model_kwargs import configure_model_calls
+from model_kwargs import configure_model_calls, retained_terminal_response_id
 agent = AIAgent(base_url='http://127.0.0.1:9/v1', api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
     skip_context_files=True, skip_background_review=True, max_iterations=1)
@@ -132,7 +135,7 @@ def test_summary_retry_attaches_only_the_final_attempt_tokens(tmp_path):
 import json, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from run_agent import AIAgent
-from model_kwargs import configure_model_calls
+from model_kwargs import configure_model_calls, retained_terminal_response_id
 agent = AIAgent(base_url=sys.argv[2], api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
     skip_context_files=True, skip_background_review=True, max_iterations=1)

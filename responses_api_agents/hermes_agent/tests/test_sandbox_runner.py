@@ -777,14 +777,22 @@ def test_compression_auxiliary_uses_episode_model_route(tmp_path, restore_proces
 
     with _ModelServer([_completion({"content": "done"})]) as server:
         _run(_payload(server.base_url, max_turns=4), tmp_path)
-        probe = "from agent.auxiliary_client import call_llm; print(call_llm(task='compression', messages=[{'role':'user','content':'Summarize'}]).choices[0].message.content)"
+        probe = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from agent import context_compressor
+from sandbox_observer import _install_summary_capture
+_install_summary_capture(context_compressor)
+print(context_compressor.call_llm(task='compression', messages=[{'role':'user','content':'Summarize'}]).choices[0].message.content)
+"""
         response = subprocess.check_output(
-            [str(host_python()), "-I", "-c", probe],
+            [str(host_python()), "-I", "-c", probe, str(Path(sandbox_runner.__file__).parent)],
             text=True,
             env={**os.environ, "HERMES_HOME": str(tmp_path / "hermes-home")},
         )
     assert response.strip().endswith("done")
     assert server.requests[-1]["messages"] == [{"role": "user", "content": "Summarize"}]
+    assert all(request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in server.requests)
     config = yaml.safe_load((tmp_path / "hermes-home/config.yaml").read_text())
     assert config["auxiliary"]["compression"]["base_url"] == server.base_url
     assert config["auxiliary"]["compression"]["model"] == "policy_model"
