@@ -1614,7 +1614,8 @@ the check."""
         harnesses = {
             agent.name: agent
             for agent in self._agent_instances(config)
-            if agent.agent_type in {"opencode_agent", "pi_agent", "codex_agent", "claude_code_agent"}
+            if agent.agent_type
+            in {"opencode_agent", "pi_agent", "codex_agent", "claude_code_agent", "pi_sandboxed_agent"}
             and agent.server_config.get("sandbox_provider")
         }
         if not harnesses:
@@ -1624,15 +1625,22 @@ the check."""
             if not isinstance(instance, DictConfig):
                 continue
             for protocol, environment in (instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) or {}).items():
-                if protocol not in {"single_agent_turn", "single_agent_turn_legacy"}:
-                    continue
                 agent = harnesses.get((environment.get("agent_server") or {}).get("name"))
                 if agent is None:
                     continue
-                bound.add(agent.name)
-                if environment.get("sandbox_config") is not None:
+                legacy_pi = agent.agent_type == "pi_sandboxed_agent"
+                if protocol not in (
+                    {"legacy_agent"} if legacy_pi else {"single_agent_turn", "single_agent_turn_legacy"}
+                ):
                     continue
+                bound.add(agent.name)
                 profile = agent.server_config
+                if legacy_pi:
+                    with open_dict(environment):
+                        environment.resources_server = profile.resources_server
+                existing = environment.get("sandbox_config")
+                if existing is not None and not legacy_pi:
+                    continue
                 network = profile.get("network_access", "inherit")
                 block = profile.get("sandbox_config")
                 spec = OmegaConf.to_container(block, resolve=False) if block is not None else {}
@@ -1662,6 +1670,16 @@ the check."""
                         spec["tool_servers"] = list(dict.fromkeys(tools))
                     else:
                         spec["network"] = "model_only"
+                if legacy_pi:
+                    spec.setdefault("derive_cpu_env", True)
+                    if existing is not None:
+                        if network != "inherit" and (
+                            existing.get("network") != spec["network"]
+                            or existing.get("model_server") != spec["model_server"]
+                            or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
+                        ):
+                            raise ConfigError(f"{agent.name}: the environment must enforce the Pi profile's egress")
+                        continue
                 # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
                 deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
                 cleanup = environment.get("cleanup_timeout_seconds", 180)
@@ -1671,8 +1689,10 @@ the check."""
                     environment.sandbox_config = spec
         for name in bound:
             with open_dict(harnesses[name].server_config):
-                for key in ("sandbox_provider", "sandbox_config", "network_access"):
-                    harnesses[name].server_config.pop(key, None)
+                harnesses[name].server_config.pop("sandbox_provider", None)
+                harnesses[name].server_config.pop("sandbox_config", None)
+                if harnesses[name].agent_type != "pi_sandboxed_agent":
+                    harnesses[name].server_config.pop("network_access", None)
 
     def _front_agents_without_environment_server(self, global_config_dict: DictConfig) -> None:
         """Give every agent an environment server, since rollout collection reaches agents only through one.

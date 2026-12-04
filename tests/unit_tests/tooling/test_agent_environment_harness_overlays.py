@@ -253,6 +253,14 @@ def test_harness_recipes_preserve_routing_and_bindings_across_the_switch(
         agent = next(iter(parsed[agent_name].responses_api_agents.values()))
         assert agent.resources_server.name == resources_name
         assert agent.datasets[0].name == dataset
+        if harness in {"pi", "pi_search"}:
+            relay = parsed[server_name].environment_servers.legacy_agent
+            assert relay.resources_server.name == resources_name
+            assert relay.sandbox_provider == "sandbox" and "sandbox_provider" not in agent
+            assert relay.sandbox_config.model_server == agent.model_server.name
+            assert relay.sandbox_config.image == "test-only" and relay.sandbox_config.derive_cpu_env
+            assert relay.sandbox_config.network == ("model_and_tools" if harness == "pi_search" else "model_only")
+            assert list(relay.sandbox_config.get("tool_servers", [])) == (["tavily"] if harness == "pi_search" else [])
         if harness.endswith("_search"):
             assert agent.tool_servers == [{"type": "resources_servers", "name": "tavily"}]
         participants = {}
