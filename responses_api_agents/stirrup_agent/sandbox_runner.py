@@ -5,7 +5,9 @@
 The agent server stages this file and the Stirrup modules it imports in the sandbox and launches it with the
 sandbox's Stirrup runtime. Shell commands run locally in the working directory; task tools are the resources
 server's routes, called over HTTP with the episode's cookies, except the web search and page fetch tools when
-``web_tools`` is set: the runner answers those itself over an API with Exa's request shapes.
+``web_tools`` is set: the runner answers those itself over an API with Exa's request shapes. With a
+``completion_record_path``, it also answers GDPVal's finish and abandon_task_finish, by writing GDPVal's completion
+record in the sandbox.
 """
 
 from __future__ import annotations
@@ -223,15 +225,42 @@ def local_tool(
     )
 
 
+def completion_tool(spec: FunctionToolParam, *, workdir: str, record_path: str) -> Tool:
+    """Answer GDPVal's finish or abandon_task_finish here: write the completion record its resources server reads.
+
+    The record and its checks are GDPVal's (``completion_record.py``), so a call is answered as the route answers it.
+    """
+    from resources_servers.gdpval.completion_record import write_completion_record
+    from resources_servers.gdpval.tool_api import AbandonTaskFinishRequest, FinishRequest
+
+    async def record(call: FinishRequest | AbandonTaskFinishRequest) -> ToolResult:
+        try:
+            content = write_completion_record(call, workdir=workdir, record_path=record_path)
+        except ValueError as error:
+            # Files that do not exist: the route's 400, which the model can fix.
+            return ToolResult(content=str(error), success=False, metadata=ToolUseCountMetadata())
+        return ToolResult(content=content, metadata=ToolUseCountMetadata())
+
+    return local_tool(spec, FinishRequest if spec["name"] == "finish" else AbandonTaskFinishRequest, record)
+
+
 def task_tool(
-    spec: FunctionToolParam, client: httpx.AsyncClient, *, web: WebTools | None, web_settings: WebToolsSettings | None
+    spec: FunctionToolParam,
+    client: httpx.AsyncClient,
+    *,
+    web: WebTools | None,
+    web_settings: WebToolsSettings | None,
+    completion_record_path: str | None = None,
+    workdir: str = "",
 ) -> Tool:
-    """The tool for one of the request's tools: a web tool answered here, or the resources server's route."""
+    """The tool for one of the request's tools: a web or finish tool answered here, or the resources server's route."""
     name = spec["name"]
 
     async def reply(text: Awaitable[str]) -> ToolResult:
         return ToolResult(content=await text, metadata=ToolUseCountMetadata())
 
+    if completion_record_path and name in ("finish", "abandon_task_finish"):
+        return completion_tool(spec, workdir=workdir, record_path=completion_record_path)
     if web is not None and name == web_settings.search_tool:
         spec = {**spec, "description": web_settings.search_description}
         return local_tool(spec, SearchArguments, lambda call: reply(web.search(call.query)))
@@ -475,7 +504,17 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
         finish_names = payload["finish_tool_names"]
         observer.finish_names = set(finish_names or [])
         web = WebTools(web_settings, web_http or http, web_settings.base_url) if web_settings is not None else None
-        task_tools = [task_tool(spec, http, web=web, web_settings=web_settings) for spec in payload["tools"]]
+        task_tools = [
+            task_tool(
+                spec,
+                http,
+                web=web,
+                web_settings=web_settings,
+                completion_record_path=payload.get("completion_record_path"),
+                workdir=payload["workdir"],
+            )
+            for spec in payload["tools"]
+        ]
         client = DynamicMaxTokensChatCompletionsClient(api_key="gym", **payload["client"])
         shell = LocalShell(payload["workdir"], scratch)
         observer.watch_model_calls(client)

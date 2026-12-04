@@ -21,7 +21,7 @@ from stirrup.clients.utils import to_openai_tools
 from responses_api_agents.stirrup_agent import nemo_agent as runner_agent
 from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
-from responses_api_agents.stirrup_agent.sandbox import HARNESS_FILES, _stopped_without_output
+from responses_api_agents.stirrup_agent.sandbox import GDPVAL_COMPLETION_FILES, HARNESS_FILES, _stopped_without_output
 from responses_api_agents.stirrup_agent.sandbox_runner import (
     InvocationStatus,
     LocalShell,
@@ -436,6 +436,50 @@ def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, re
     assert tools["finish"]["description"] == rows["finish"]["description"]
 
 
+def test_finish_tools_write_the_completion_record_and_never_call_the_resources_server(tmp_path, calls, resources):
+    workdir, record = tmp_path / "work", tmp_path / "completion.json"
+    workdir.mkdir()
+    record.write_text("null")
+    model = _ModelServer(
+        [
+            _call("finish", json.dumps({"reason": "done", "paths": ["report.txt"]})),
+            _call("finish", json.dumps({"why": "done"})),
+            _call("code_exec", json.dumps({"cmd": "echo report > report.txt"})),
+            _call("finish", json.dumps({"reason": "done", "paths": '["report.txt"]'})),
+        ]
+    )
+    payload = {**_payload(model.base_url, resources.base_url, workdir), "completion_record_path": str(record)}
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    # Each call is answered as the route answers it: missing files and invalid arguments reach the model.
+    assert results[0] == "ERROR: Files do not exist: ['report.txt']. Verify paths and ensure files were saved."
+    assert results[1] == (
+        "Tool arguments are not valid: reason: Field required (type=missing); paths: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"why": "done"}\''
+    )
+    assert results[-1] == "done"
+    assert json.loads(record.read_text()) == {"tool": "finish", "reason": "done", "paths": ["report.txt"]}
+    assert calls == []
+
+
+def test_abandon_task_finish_records_its_reason_in_the_sandbox(tmp_path, calls, resources):
+    record = tmp_path / "completion.json"
+    model = _ModelServer([_call("abandon_task_finish", json.dumps({"reason": "the inputs are missing"}))])
+    payload = {**_payload(model.base_url, resources.base_url, tmp_path), "completion_record_path": str(record)}
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert output["observations"]["status"] == "completed"
+    assert json.loads(record.read_text()) == {"tool": "abandon_task_finish", "reason": "the inputs are missing"}
+    assert calls == []
+
+
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):
     transports = []
     real_transport = httpx.AsyncHTTPTransport
@@ -829,8 +873,13 @@ class TestLocalShell:
 def test_the_staged_files_have_no_broken_imports():
     """Tests run with the whole repo importable, so a module missing from the sandbox would go unnoticed."""
     package = Path(__file__).resolve().parents[1]
-    for name in HARNESS_FILES:
-        tree = ast.parse((package / name).read_text())
+    files = [
+        *(package / name for name in HARNESS_FILES),
+        *(package.parents[1] / "resources_servers/gdpval" / name for name in GDPVAL_COMPLETION_FILES),
+    ]
+    for path in files:
+        name = path.name
+        tree = ast.parse(path.read_text())
         type_checking_only = {
             id(node)
             for block in ast.walk(tree)
@@ -841,7 +890,11 @@ def test_the_staged_files_have_no_broken_imports():
             if not isinstance(node, ast.ImportFrom | ast.Import) or id(node) in type_checking_only:
                 continue
             for module in [node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]:
-                assert not module.startswith(("nemo_gym", "resources_servers")), f"{name} imports {module}"
+                assert not module.startswith("nemo_gym"), f"{name} imports {module}"
+                if module.startswith("resources_servers"):
+                    # Only GDPVal's completion-record modules, which gdpval_completion_record stages beside the harness.
+                    staged = {f"resources_servers.gdpval.{Path(staged).stem}" for staged in GDPVAL_COMPLETION_FILES}
+                    assert module in staged, f"{name} imports {module}"
                 if module.startswith("responses_api_agents"):
                     assert f"{module.rsplit('.', 1)[-1]}.py" in HARNESS_FILES, f"{name} imports {module}"
 

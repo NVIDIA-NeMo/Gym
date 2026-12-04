@@ -75,7 +75,8 @@ from nemo_gym.trajectory import (
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.stirrup_agent.sandbox import StirrupSessionState
+from resources_servers.gdpval.completion_record import COMPLETION_RECORD_PATH
+from responses_api_agents.stirrup_agent.sandbox import COMPLETION_TOOL_NAMES, StirrupSessionState
 from responses_api_agents.stirrup_agent.stirrup_utils import messages_from_input
 from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
@@ -329,6 +330,13 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         "/search and /contents routes, instead of the resources server's routes. The API takes no key from the runner, "
         "so no search key reaches the sandbox. None keeps the resources server's routes.",
     )
+    gdpval_completion_record: bool = Field(
+        default=False,
+        description="Answer GDPVal's finish and abandon_task_finish in the runner: check the submitted files and write "
+        "GDPVal's completion record in the sandbox, which the resources server reads at verification, instead of "
+        "calling its routes. For a sandbox with no route to the resources server. Needs a sandbox lent by GDPVal with "
+        "sandbox_config.completion_record, and finish_tool_names that include both tools.",
+    )
     code_exec: bool = Field(
         default=True,
         description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
@@ -347,6 +355,15 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     sandbox_runner_timeout_seconds: float = Field(default=12600, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _gdpval_completion_record_finishes_on_the_recorded_tools(self) -> "StirrupAgentWrapperConfig":
+        # Otherwise Stirrup's own finish ends the run without a completion record, and the task scores as unfinished.
+        if self.gdpval_completion_record and not set(COMPLETION_TOOL_NAMES) <= set(self.finish_tool_names or []):
+            raise ValueError(
+                "gdpval_completion_record needs finish_tool_names to include finish and abandon_task_finish"
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_model_sidecar(self) -> "StirrupAgentWrapperConfig":
@@ -379,6 +396,11 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         if self.config.model_sidecar is not None and self._token_id_capture_configured():
             raise AgentSeedRejectedError("Stirrup model_sidecar cannot export training-token capture")
         if owns_sandbox:
+            if self.config.gdpval_completion_record:
+                # GDPVal reads the record from the sandbox it lent; one started here is never read.
+                raise HTTPException(
+                    422, "gdpval_completion_record requires a sandbox lent by the GDPVal resources server"
+                )
             if self.config.sandbox_provider is None:
                 raise HTTPException(422, "Stirrup requires sandbox_access or a configured sandbox_provider")
             provider_ref = self.config.sandbox_provider
@@ -435,6 +457,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             ),
             tool_access=tool_access,
             resources_cookies=dict(tool_access.cookies) if tool_access else {},
+            completion_record_path=COMPLETION_RECORD_PATH if self.config.gdpval_completion_record else None,
         )
         try:
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
@@ -486,9 +509,12 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         self, body: NeMoGymResponseCreateParamsNonStreaming, state: StirrupSessionState
     ) -> NeMoGymResponse:
         params = body.model_dump(mode="json")
-        # The web tools the runner answers need no tool access, unless their API is a resources server route.
+        # The web tools the runner answers need no tool access, unless their API is a resources server route, and
+        # neither do the finish tools it records in the sandbox.
         web = self.config.web_tools
         answered_here = {web.search_tool, web.fetch_tool} if web and not web.base_url.startswith("/") else set()
+        if state.completion_record_path is not None:
+            answered_here |= set(COMPLETION_TOOL_NAMES)
         if {tool.get("name") for tool in params["tools"] or []} - answered_here and state.tool_access is None:
             raise HTTPException(422, "The request has tools, but the session grants no tool access to call them")
         # Checked here, before the runner starts, so a request that can never run is a terminal 422 and not a
@@ -514,6 +540,7 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "instructions": params["instructions"],
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
+            "completion_record_path": state.completion_record_path,
             "web_tools": self.web_tools_settings,
             "code_exec": self.config.code_exec,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,

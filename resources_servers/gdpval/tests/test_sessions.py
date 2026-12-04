@@ -27,6 +27,8 @@ from nemo_gym.server_runtime import (
 from resources_servers.gdpval import app as gdpval_app
 from resources_servers.gdpval import persisted_layout, task_sandbox
 from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig, GDPValVerifyRequest
+from resources_servers.gdpval.completion_record import write_completion_record
+from resources_servers.gdpval.tool_api import FinishRequest
 
 
 REFERENCE = "reference_files/abc/brief.txt"
@@ -1014,3 +1016,70 @@ async def test_the_task_sandbox_declares_the_configured_sidecars(monkeypatch):
     assert [(sidecar.name, sidecar.image, sidecar.ports) for sidecar in spec.sidecars] == [
         ("gym-model", "test/gym:sidecar", (19001,))
     ]
+
+
+@pytest.fixture
+def completion_record(server, tmp_path, monkeypatch) -> Path:
+    """Turn on sandbox_config.completion_record, with the record in this test's directory instead of the host's /tmp."""
+    record = tmp_path / "completion.json"
+    monkeypatch.setattr(task_sandbox, "COMPLETION_RECORD_PATH", str(record))
+    server.config.sandbox_config.completion_record = True
+    server.config.judge_deliverables = False
+    return record
+
+
+def test_a_finish_recorded_in_the_sandbox_is_collected_at_verification(server, root, tmp_path, completion_record):
+    client = TestClient(server.setup_webserver())
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+    # The sandbox starts with an empty record, which the harness replaces when the model finishes.
+    assert json.loads(completion_record.read_text()) is None
+    (root / "report.txt").write_text("finished report")
+    write_completion_record(
+        FinishRequest(reason="done", paths=["report.txt"]), workdir=str(root), record_path=str(completion_record)
+    )
+
+    result = _verify(client)
+
+    task_dir = tmp_path / "persist" / "task_task-1" / "repeat_1"
+    assert result["failure_kind"] == "gdpval:judging_disabled"
+    assert (task_dir / "report.txt").read_text() == "finished report"
+    assert json.loads((task_dir / "finish_params.json").read_text()) == {"reason": "done", "paths": ["report.txt"]}
+
+
+def test_an_empty_completion_record_keeps_a_finish_made_through_the_route(server, root, tmp_path, completion_record):
+    client = TestClient(server.setup_webserver())
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+    (root / "report.txt").write_text("finished report")
+    assert client.post("/finish", json={"reason": "done", "paths": ["report.txt"]}).status_code == 200
+
+    _verify(client)
+
+    task_dir = tmp_path / "persist" / "task_task-1" / "repeat_1"
+    assert json.loads((task_dir / "finish_params.json").read_text()) == {"reason": "done", "paths": ["report.txt"]}
+
+
+def test_a_recorded_file_removed_before_collection_fails_verification(server, root, tmp_path, completion_record):
+    client = TestClient(server.setup_webserver(), raise_server_exceptions=False)
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+    completion_record.write_text(json.dumps({"tool": "finish", "reason": "done", "paths": ["gone.txt"]}))
+
+    assert client.post("/verify", json=_verify_body().model_dump(mode="json")).status_code == 500
+    assert not (tmp_path / "persist" / "task_task-1" / "repeat_1").exists()
+    assert server._sessions["session"].sandbox is not None
+
+
+def test_without_completion_record_a_record_in_the_sandbox_is_not_read(server, root, tmp_path, monkeypatch):
+    record = tmp_path / "completion.json"
+    monkeypatch.setattr(task_sandbox, "COMPLETION_RECORD_PATH", str(record))
+    server.config.judge_deliverables = False
+    client = TestClient(server.setup_webserver())
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+    assert not record.exists()
+    (root / "report.txt").write_text("finished report")
+    record.write_text(json.dumps({"tool": "finish", "reason": "done", "paths": ["report.txt"]}))
+
+    task_dir = Path(_verify(client)["deliverables_dir"])
+
+    # The record the server did not ask for is not a finish: the task never finished and submitted nothing.
+    assert json.loads((task_dir / "finish_params.json").read_text()) is None
+    assert not (task_dir / "report.txt").exists()
