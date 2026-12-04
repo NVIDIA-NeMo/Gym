@@ -232,6 +232,20 @@ Make sure your input JSONL respects the selected mode in the [Constraint matrix]
 
 ## VLLMModel configuration reference
 
+On the Chat Completions backend, a tool can return a video as
+`{"type":"input_video","video_url":"file:///shared/clip.mp4"}` in a Responses
+`function_call_output.output` list. The corresponding Chat tool content part is
+`{"type":"video_url","video_url":{"url":"file:///shared/clip.mp4"}}`. An inline
+`data:video/mp4;base64,...` URL works in either form. Local files must be accessible
+to vLLM under its allowed local media path.
+
+Use a chat template that renders media in tool messages. Each result keeps its
+`tool_call_id` and the order of its text, images and videos. When parallel calls
+return a video, their results render in the order the assistant called the tools.
+Screenshots returned in that group reach the model with the video, including
+when `drop_unrepresentable_request_fields` is enabled. The image-only settings
+below apply to groups without video.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `base_url` | `str` or `list[str]` | — | **Required.** vLLM server endpoint(s). Supports list for load balancing. |
