@@ -56,7 +56,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
     shell_assignments,
 )
 from nemo_gym.client import get_response_json, raise_for_status
@@ -95,16 +94,15 @@ from nemo_gym.rollouts import (
     read_available_model_call_records,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
     SandboxExecResult,
-    SandboxSpec,
     create_provider,
     read_text,
     resolve_provider_config,
     upload_text,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStreamableHTTPConnection, MCPToolAccess
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
@@ -875,23 +873,15 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
     _local_setup_task: asyncio.Task[None] | None = PrivateAttr(default=None)
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> OpenClawSandboxSession:
-        """Install a pinned runtime in the borrowed or agent-owned session sandbox."""
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise HTTPException(422, "OpenClaw requires sandbox_access or a configured sandbox_provider")
-            spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config})
-            workdir = spec.workdir
-            provider_ref = self.config.sandbox_provider
-        else:
-            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                raise HTTPException(422, "OpenClaw requires direct SandboxAccess")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "OpenClaw network_access applies only to a sandbox it creates, not a borrowed one"
-                )
-            workdir = body.sandbox_access.workdir
-            provider_ref = body.sandbox_access.connection.provider_config_ref
+        """Install a pinned runtime in the environment-owned session sandbox."""
+        if body.sandbox_access is None:
+            raise HTTPException(422, "OpenClaw requires sandbox_access from the Environment Server")
+        if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+            raise HTTPException(422, "OpenClaw requires direct SandboxAccess")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+        workdir = body.sandbox_access.workdir
+        provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/") or workdir in ("/", "/tmp"):
             raise HTTPException(422, "OpenClaw workdir must be absolute and separate from /tmp runtime storage")
         unsupported = [
@@ -932,35 +922,13 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             )
 
         provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
-        if owns_sandbox:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    tool_urls=[
-                        str(access.connection.url)
-                        for access in self.effective_tool_accesses(body)
-                        if isinstance(access, MCPToolAccess)
-                    ],
-                    # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
-                    required_tool_urls=[
-                        str(access.connection.url)
-                        for access in self.effective_tool_accesses(body)
-                        if isinstance(access, MCPToolAccess) and access.required
-                    ],
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await BorrowedSandbox.connect(
+                body.sandbox_access.connection.descriptor, provider=provider, owns_provider=True
+            )
+        except BaseException:
+            await provider.aclose()
+            raise
         directory = f"/tmp/nemo-gym-openclaw-sessions/{uuid4().hex}"
         if self.config.sandbox_runtime_dir:
             runtime = self.config.sandbox_runtime_dir
@@ -971,20 +939,12 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         state = OpenClawSandboxSession(
             request=body,
             session=SandboxSession(
-                sandbox=sandbox, session_dir=directory, workdir=workdir, harness="OpenClaw", owns_sandbox=owns_sandbox
+                sandbox=sandbox, session_dir=directory, workdir=workdir, harness="OpenClaw", owns_sandbox=False
             ),
             runtime=runtime,
         )
         prepared_directory = False
         try:
-            if owns_sandbox:
-                await sandbox.start(spec)
-                # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
-                workspace = await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30)
-                if workspace.return_code != 0 or workspace.error_type:
-                    raise RuntimeError(
-                        f"Cannot create OpenClaw sandbox workdir {workdir}: {workspace.stderr or workspace.stdout}"
-                    )
             prepared = await sandbox.exec(
                 _sandbox_prepare_command(workdir, directory, runtime),
                 timeout_s=self.config.sandbox_install_timeout_seconds,
@@ -1074,15 +1034,14 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                         f"stderr={(installed.stderr or '')[-16000:]}; stdout={(installed.stdout or '')[-16000:]}"
                     )
             await sandbox.upload(HARNESS_RUNNER_SCRIPT, f"{directory}/{HARNESS_RUNNER_FILE}")
-            if not owns_sandbox:
-                # A borrowed sandbox is a task's: read what the task itself declares for its agent.
-                state.task_context = await read_task_context(sandbox)
-                self._check_task_tools(body, state.task_context)
-                if (skills_dir := task_skills_dir(state.task_context)) is not None:
-                    state.task_skills = await task_skill_names(sandbox, skills_dir)
+            # A borrowed sandbox is a task's: read what the task itself declares for its agent.
+            state.task_context = await read_task_context(sandbox)
+            self._check_task_tools(body, state.task_context)
+            if (skills_dir := task_skills_dir(state.task_context)) is not None:
+                state.task_skills = await task_skill_names(sandbox, skills_dir)
         except BaseException as error:
             try:
-                if prepared_directory or owns_sandbox:
+                if prepared_directory:
                     await state.close(self.config.session_close_timeout_seconds)
                 else:
                     # The path check may have rejected overlap with task-owned storage.

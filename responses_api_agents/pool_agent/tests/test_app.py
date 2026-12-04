@@ -257,7 +257,7 @@ async def test_borrowed_setup_failure_disconnects_without_destroying_sandbox():
         patch(APP + ".get_global_config_dict", return_value={}),
         patch(APP + ".resolve_provider_config"),
         patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox.connect", return_value=sandbox),
+        patch(APP + ".BorrowedSandbox.connect", return_value=sandbox),
         patch.object(PoolSession, "install", side_effect=RuntimeError("install failed")),
     ):
         with pytest.raises(RuntimeError, match="install failed"):
@@ -277,7 +277,7 @@ async def test_failed_setup_cleanup_retains_state_for_retry():
         patch(APP + ".get_global_config_dict", return_value={}),
         patch(APP + ".resolve_provider_config"),
         patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox.connect", return_value=sandbox),
+        patch(APP + ".BorrowedSandbox.connect", return_value=sandbox),
         patch.object(PoolSession, "install", side_effect=RuntimeError("install failed")),
         patch.object(PoolSession, "close", side_effect=RuntimeError("disconnect failed")),
     ):
@@ -288,28 +288,10 @@ async def test_failed_setup_cleanup_retains_state_for_retry():
 
 
 @pytest.mark.asyncio
-async def test_owned_seed_merges_metadata_and_sets_ttl():
-    sandbox = AsyncMock()
-    sandbox.sandbox_id = "owned"
-    sandbox.exec.return_value = SandboxExecResult(stdout="", stderr="", return_code=0)
-    provider = MagicMock()
-    provider.name = "docker"
-    with (
-        patch(APP + ".get_global_config_dict", return_value={}),
-        patch(APP + ".resolve_provider_config"),
-        patch(APP + ".resolve_provider_metadata", return_value={"x": "default", "y": "default"}),
-        patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox", return_value=sandbox),
-        patch.object(PoolSession, "install", new_callable=AsyncMock) as install,
-    ):
-        session = await agent(
-            sandbox_provider="sandbox", sandbox_config={"image": "test", "metadata": {"x": "custom"}}
-        )._seed_agent_session_state(seed(borrowed=False))
-    install.assert_awaited_once_with(version="v1.0.16", accept_eula=True, timeout=900)
-    spec = sandbox.start.call_args.args[0]
-    assert spec.metadata == {"x": "custom", "y": "default", "agent_session_id": "session-1"}
-    assert spec.ttl_s > 1800
-    assert session.session.owns_sandbox
+async def test_missing_workspace_grant_cannot_allocate_a_pool_sandbox():
+    with patch(APP + ".create_provider") as create, pytest.raises(HTTPException, match="from the Environment Server"):
+        await agent(sandbox_provider="sandbox")._seed_agent_session_state(seed(borrowed=False))
+    create.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -444,7 +426,7 @@ async def test_failed_connect_releases_provider():
         patch(APP + ".get_global_config_dict", return_value={}),
         patch(APP + ".resolve_provider_config"),
         patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox.connect", side_effect=RuntimeError("connection failed")),
+        patch(APP + ".BorrowedSandbox.connect", side_effect=RuntimeError("connection failed")),
     ):
         with pytest.raises(RuntimeError, match="connection failed"):
             await agent()._seed_agent_session_state(seed())
@@ -509,26 +491,28 @@ async def test_runtime_errors_cannot_be_disguised_as_gradable_partials(cleanup, 
 
 
 @pytest.mark.asyncio
-async def test_owned_start_and_cleanup_failure_retain_state_for_retry():
+async def test_install_and_disconnect_failure_retain_state_for_retry():
     sandbox = AsyncMock()
-    sandbox.sandbox_id = "allocated-before-upload-failed"
-    sandbox.start.side_effect = RuntimeError("initial upload failed")
-    sandbox.stop.side_effect = [RuntimeError("stop failed"), None]
+    sandbox.sandbox_id = "granted-before-upload-failed"
+    sandbox.exec.return_value = SandboxExecResult(stdout="", stderr="", return_code=0)
+    sandbox.disconnect.side_effect = [RuntimeError("stop failed"), None]
     provider = MagicMock()
     provider.name = "docker"
     with (
         patch(APP + ".get_global_config_dict", return_value={}),
         patch(APP + ".resolve_provider_config"),
-        patch(APP + ".resolve_provider_metadata", return_value={}),
         patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox", return_value=sandbox),
+        patch(APP + ".BorrowedSandbox.connect", new_callable=AsyncMock, return_value=sandbox),
+        patch.object(
+            PoolSession, "install", new_callable=AsyncMock, side_effect=RuntimeError("initial upload failed")
+        ),
         pytest.raises(AgentSessionSetupError) as error,
     ):
-        await agent(sandbox_provider="sandbox")._seed_agent_session_state(seed(borrowed=False))
+        await agent(sandbox_provider="sandbox")._seed_agent_session_state(seed())
     retained = error.value.state
     assert retained.session.sandbox is sandbox
     await retained.close(timeout=1)
-    assert sandbox.stop.await_count == 2
+    assert sandbox.disconnect.await_count == 2
     assert retained.session.cleanup_confirmed
 
 
@@ -730,7 +714,7 @@ async def test_shutdown_drains_failed_setup_state():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_during_installation_joins_before_stopping_sandbox():
+async def test_shutdown_during_installation_joins_before_disconnecting():
     server = agent(sandbox_provider="sandbox", sandbox_config={"image": "test", "workdir": "/repo"})
     sandbox = AsyncMock()
     sandbox.sandbox_id = "owned"
@@ -746,21 +730,20 @@ async def test_shutdown_during_installation_joins_before_stopping_sandbox():
     with (
         patch(APP + ".get_global_config_dict", return_value={}),
         patch(APP + ".resolve_provider_config"),
-        patch(APP + ".resolve_provider_metadata", return_value={}),
         patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox", return_value=sandbox),
+        patch(APP + ".BorrowedSandbox.connect", new_callable=AsyncMock, return_value=sandbox),
         patch.object(PoolSession, "_install", side_effect=install),
     ):
-        seeding = asyncio.create_task(server.seed_agent_session(fresh_request(), seed(borrowed=False)))
+        seeding = asyncio.create_task(server.seed_agent_session(fresh_request(), seed()))
         await asyncio.wait_for(entered.wait(), timeout=5)
         shutdown = asyncio.create_task(server._shutdown_sessions())
         await asyncio.sleep(0)
-        sandbox.stop.assert_not_awaited()
+        sandbox.disconnect.assert_not_awaited()
         release.set()
         with pytest.raises(HTTPException, match="shut down"):
             await asyncio.wait_for(seeding, timeout=5)
         await asyncio.wait_for(shutdown, timeout=5)
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -787,18 +770,17 @@ async def test_shutdown_setup_deadline_retains_installation_for_later_close():
     with (
         patch(APP + ".get_global_config_dict", return_value={}),
         patch(APP + ".resolve_provider_config"),
-        patch(APP + ".resolve_provider_metadata", return_value={}),
         patch(APP + ".create_provider", return_value=provider),
-        patch(APP + ".AsyncSandbox", return_value=sandbox),
+        patch(APP + ".BorrowedSandbox.connect", new_callable=AsyncMock, return_value=sandbox),
         patch.object(PoolSession, "_install", side_effect=install),
     ):
-        body = seed(borrowed=False)
+        body = seed()
         seeding = asyncio.create_task(server.seed_agent_session(fresh_request(), body))
         await asyncio.wait_for(entered.wait(), timeout=5)
         await asyncio.wait_for(server._shutdown_sessions(), timeout=1)
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(seeding, timeout=5)
-        sandbox.stop.assert_not_awaited()
+        sandbox.disconnect.assert_not_awaited()
         session = server._session_records[body.agent_session_id].state
         assert isinstance(session, PoolSession)
         release.set()
@@ -807,7 +789,7 @@ async def test_shutdown_setup_deadline_retains_installation_for_later_close():
             fresh_request(),
             AgentCloseSessionRequest(agent_session_id=body.agent_session_id, episode_id=body.episode_id),
         )
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio

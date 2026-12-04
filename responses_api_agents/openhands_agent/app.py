@@ -35,7 +35,6 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
@@ -47,14 +46,12 @@ from nemo_gym.core import (
     sdk_error_details,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPToolAccess
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap, SandboxObservation
 from responses_api_agents.openhands_agent.conversion import (
     RunOutcome,
@@ -154,7 +151,7 @@ class OpenHandsAgentConfig(BaseResponsesAPIAgentConfig):
         allow_inf_nan=False,
         description="Deadline for each request to an MCP grant's server, tool calls and tool discovery included.",
     )
-    # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
+    # Workspace profile settings are placed on the Environment Server during composition.
     sandbox_provider: Optional[str] = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
@@ -207,37 +204,15 @@ class OpenHandsAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(
                 "OpenHands takes tool grants only over MCP and cannot use required tool grants: " + ", ".join(required)
             )
-        mcp_grants = [access for access in accesses if isinstance(access, MCPToolAccess)]
         global_config = self.server_client.global_config_dict
         access = body.sandbox_access
-        owns_sandbox = access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError("OpenHands requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            settings = {"workdir": "/app", **self.config.sandbox_config}
-            # Covers installation, the activation and cleanup, so the provider reclaims a sandbox a crash leaked.
-            settings.setdefault("ttl_s", self.config.sandbox_install_timeout_seconds + self.config.timeout + 600)
-            try:
-                settings["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **(settings.get("metadata") or {}),
-                    "gym-agent": "openhands",
-                    "gym-session": body.agent_session_id[:63],
-                    "gym-rollout": body.episode_id.capture_key[:63],
-                }
-                spec = SandboxSpec(**settings)
-            except (TypeError, ValueError) as error:
-                raise AgentSeedRejectedError(f"Invalid OpenHands sandbox configuration: {error}") from error
-            workdir = spec.workdir
-        else:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("OpenHands supports only direct sandbox connections")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "OpenHands network_access applies only to a sandbox it creates, not a borrowed one"
-                )
-            workdir, provider_ref = access.workdir, access.connection.provider_config_ref
+        if access is None:
+            raise AgentSeedRejectedError("OpenHands requires sandbox_access from the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("OpenHands supports only direct sandbox connections")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+        workdir, provider_ref = access.workdir, access.connection.provider_config_ref
         # A workdir that is not a string (sandbox_config is untyped) is refused like an empty one.
         path = PurePosixPath(workdir if isinstance(workdir, str) else "")
         if (
@@ -258,19 +233,9 @@ class OpenHandsAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(str(error)) from error
 
         try:
-            if owns_sandbox:
-                # Only the model's host and, for model_and_tools, the MCP grants' hosts open.
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=model_base_url,
-                    tool_urls=[str(access.connection.url) for access in mcp_grants],
-                    required_tool_urls=[str(access.connection.url) for access in mcp_grants if access.required],
-                )
-                sandbox = AsyncSandbox(provider)
-            else:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(
+                access.connection.descriptor, provider=provider, owns_provider=True
+            )
         except BaseException:
             try:
                 await provider.aclose()
@@ -293,17 +258,11 @@ class OpenHandsAgent(SimpleResponsesAPIAgent):
         state = OpenHandsSandboxSession(
             request=body,
             session=SandboxSession(
-                sandbox=sandbox, session_dir=directory, workdir=workdir, harness="OpenHands", owns_sandbox=owns_sandbox
+                sandbox=sandbox, session_dir=directory, workdir=workdir, harness="OpenHands", owns_sandbox=False
             ),
         )
         try:
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                if owns_sandbox:
-                    await sandbox.start(spec)
-                    # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
-                    check_exec(
-                        await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30), "workdir"
-                    )
                 check_exec(
                     await sandbox.exec(
                         f"test -d {shlex.quote(workdir)} && umask 077 && mkdir -p {shlex.quote(directory)}/state",

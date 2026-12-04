@@ -8,7 +8,6 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from shlex import quote
 from time import time
 from typing import ClassVar
 from uuid import uuid4
@@ -33,13 +32,11 @@ from nemo_gym.agents import (
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import NeMoGymEasyInputMessage, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.pool_agent.configuration import pool_config
@@ -161,17 +158,12 @@ class PoolAgent(SimpleResponsesAPIAgent):
                 raise HTTPException(422, "Pool does not yet enforce required external tool grant initialization")
             if body.sandbox_access is not None and body.sandbox_access.user is not None:
                 raise HTTPException(422, "Pool does not yet support a SandboxAccess user override")
-            owns_sandbox = body.sandbox_access is None
-            if owns_sandbox:
-                if self.config.sandbox_provider is None:
-                    raise HTTPException(422, "Pool requires SandboxAccess or a configured sandbox_provider")
-                provider_ref = self.config.sandbox_provider
-                workdir = self.config.sandbox_config.get("workdir") or "/app"
-            else:
-                if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                    raise HTTPException(422, "Pool requires direct SandboxAccess")
-                provider_ref = body.sandbox_access.connection.provider_config_ref
-                workdir = body.sandbox_access.workdir
+            if body.sandbox_access is None:
+                raise HTTPException(422, "Pool requires sandbox_access from the Environment Server")
+            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+                raise HTTPException(422, "Pool requires direct SandboxAccess")
+            provider_ref = body.sandbox_access.connection.provider_config_ref
+            workdir = body.sandbox_access.workdir
             root = "/tmp/nemo-gym-pool-sessions"
             if (
                 not isinstance(workdir, str)
@@ -185,14 +177,13 @@ class PoolAgent(SimpleResponsesAPIAgent):
                 raise HTTPException(422, "Pool task workdir must be absolute and disjoint from session storage")
             global_config = get_global_config_dict()
             provider = create_provider(resolve_provider_config(provider_ref, global_config))
-            if owns_sandbox:
-                sandbox = AsyncSandbox(provider)
-            else:
-                try:
-                    sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-                except BaseException:
-                    await provider.aclose()
-                    raise
+            try:
+                sandbox = await BorrowedSandbox.connect(
+                    body.sandbox_access.connection.descriptor, provider=provider, owns_provider=True
+                )
+            except BaseException:
+                await provider.aclose()
+                raise
             state = PoolSession(
                 request=body,
                 provider_name=provider.name,
@@ -202,27 +193,10 @@ class PoolAgent(SimpleResponsesAPIAgent):
                     session_dir=f"{root}/{uuid4().hex}",
                     workdir=workdir,
                     harness="Pool",
-                    owns_sandbox=owns_sandbox,
+                    owns_sandbox=False,
                 ),
             )
             try:
-                if owns_sandbox:
-                    settings = self.config.sandbox_config.copy()
-                    metadata = settings.pop("metadata", {})
-                    if not isinstance(metadata, dict):
-                        raise ValueError("Pool sandbox metadata must be a mapping")
-                    settings["metadata"] = {
-                        **resolve_provider_metadata(provider_ref, global_config),
-                        **metadata,
-                        "agent_session_id": body.agent_session_id[:63],
-                    }
-                    settings.setdefault("workdir", workdir)
-                    settings.setdefault("ttl_s", self.config.setup_timeout + self.config.timeout + 600)
-                    await sandbox.start(SandboxSpec(**settings))
-                    state.sandbox_id = sandbox.sandbox_id
-                    result = await sandbox.exec(f"mkdir -p -- {quote(workdir)}", cwd="/", timeout_s=30)
-                    if result.return_code != 0 or result.error_type:
-                        raise RuntimeError("Cannot prepare Pool task workdir")
                 await state.install(
                     version=self.config.pool_version,
                     accept_eula=self.config.accept_pool_eula,

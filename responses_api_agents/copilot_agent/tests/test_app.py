@@ -241,7 +241,7 @@ def setup():
             return_value={"sandbox": {"local": {}, "default_metadata": {"provider": "test"}}},
         ),
         patch(f"{MODULE}.create_provider"),
-        patch(f"{MODULE}.AsyncSandbox.connect", AsyncMock(return_value=sandbox)),
+        patch(f"{MODULE}.BorrowedSandbox.connect", AsyncMock(return_value=sandbox)),
         patch(f"{MODULE}.copilot_package_metadata", sandbox.metadata),
     ):
         yield CopilotAgent(config=agent_config(), server_client=client), sandbox
@@ -739,7 +739,7 @@ def test_sessionless_calls_and_compatibility_run_are_rejected(setup):
 @pytest.mark.parametrize(
     "option,reason",
     [
-        ("no-sandbox", "sandbox_access or a configured sandbox_provider"),
+        ("no-sandbox", "sandbox_access from the Environment Server"),
         ("relative-workdir", "workdir must be absolute"),
         ("required-tool", "required grants: tools"),
         ("no-model", "sandbox-reachable Gym model_server"),
@@ -950,30 +950,13 @@ def test_changed_activation_is_rejected_and_identical_retry_joins(setup):
     assert sandbox.launch.await_count == 1
 
 
-def test_owned_sandbox_is_created_and_stopped(setup):
+def test_missing_workspace_grant_cannot_fall_back_to_the_configured_provider(setup):
     agent, sandbox = setup
-    sandbox.stop.side_effect = lambda **_: setattr(sandbox, "sandbox_id", None)
     agent.config.sandbox_provider = "sandbox"
-    sandbox.start = AsyncMock()
-    module = "responses_api_agents.copilot_agent.app"
-    with patch(f"{module}.AsyncSandbox", return_value=sandbox):
-        with TestClient(agent.setup_webserver()) as client:
-            created = client.post("/v1/agent_sessions", json=seed(sandbox_access=False).model_dump(mode="json"))
-            assert created.status_code == 200, created.text
-            session_id = created.json()["agent_session_id"]
-            assert client.post("/ng-rollout/copilot-smoke-a2/v1/responses", json={"input": "x"}).status_code == 200
-            closed = client.post(
-                "/v1/agent_sessions/close",
-                json={"agent_session_id": session_id, "episode_id": seed().episode_id.model_dump()},
-            )
-            assert closed.status_code == 200
-    sandbox.start.assert_awaited_once()
-    spec = sandbox.start.await_args.args[0]
-    assert spec.ttl_s == agent.config.sandbox_install_timeout_seconds + agent.config.timeout + 600
-    assert spec.metadata == {"provider": "test", "harness": "copilot", "agent_session_id": seed().agent_session_id}
-    sandbox.stop.assert_awaited_once()
-    assert sandbox.sandbox_id is None
-    assert closed.json()["agent_observations"]["records"][-1]["sandbox_id"] == "resources-owned"
+    assert "from the Environment Server" in check_agent_seed_rejected(
+        agent.setup_webserver(), seed(sandbox_access=False)
+    )
+    sandbox.exec.assert_not_awaited()
 
 
 def test_interrupted_activation_keeps_observations(setup):
@@ -1101,7 +1084,7 @@ def test_connect_failure_survives_a_second_cleanup_failure(setup, typed_cleanup)
     async def scenario():
         with (
             patch(f"{MODULE}.create_provider", return_value=provider),
-            patch(f"{MODULE}.AsyncSandbox.connect", AsyncMock(side_effect=original)),
+            patch(f"{MODULE}.BorrowedSandbox.connect", AsyncMock(side_effect=original)),
             RequestFailureLog.capture() as log,
         ):
             with pytest.raises(NgFailureEvent) as caught:
@@ -1168,8 +1151,7 @@ def test_rejected_calls_have_zero_completed_response_tokens():
 
 
 @pytest.mark.parametrize("provider_config", [{"unknown_provider": {}}, {"local": 17}])
-@pytest.mark.parametrize("borrowed", [True, False])
-def test_invalid_provider_configuration_is_a_final_seed_refusal(setup, provider_config, borrowed):
+def test_invalid_provider_configuration_is_a_final_seed_refusal(setup, provider_config):
     from nemo_gym.sandbox import create_provider
 
     agent, _ = setup
@@ -1177,9 +1159,9 @@ def test_invalid_provider_configuration_is_a_final_seed_refusal(setup, provider_
     with (
         patch(f"{MODULE}.resolve_provider_config", return_value=provider_config),
         patch(f"{MODULE}.create_provider", create_provider),
-        patch(f"{MODULE}.AsyncSandbox.connect", AsyncMock()) as connect,
+        patch(f"{MODULE}.BorrowedSandbox.connect", AsyncMock()) as connect,
     ):
-        reason = check_agent_seed_rejected(agent.setup_webserver(), seed(sandbox_access=borrowed))
+        reason = check_agent_seed_rejected(agent.setup_webserver(), seed(sandbox_access=True))
     assert "provider" in reason.lower()
     connect.assert_not_awaited()
     assert not agent._session_records
@@ -1195,17 +1177,6 @@ def test_unpublished_registry_version_is_a_final_seed_refusal(setup, monkeypatch
     assert "is not published" in reason
     sandbox.disconnect.assert_awaited_once()
     sandbox.launch.assert_not_awaited()
-    assert not agent._session_records
-
-
-@pytest.mark.parametrize("settings", [{"metadata": 17}, {"unknown_setting": True}])
-def test_invalid_owned_sandbox_spec_is_refused_before_provider_allocation(setup, settings):
-    agent, _ = setup
-    agent.config.sandbox_provider = "sandbox"
-    agent.config.sandbox_config = settings
-    with patch(f"{MODULE}.create_provider") as create:
-        assert check_agent_seed_rejected(agent.setup_webserver(), seed(sandbox_access=False))
-    create.assert_not_called()
     assert not agent._session_records
 
 
@@ -1261,60 +1232,3 @@ def test_preinstalled_runtime_checks_bytes_without_registry_or_installer(setup, 
     assert not any(path.endswith("install_copilot_runtime.sh") for path in sandbox.files)
     if bad_digest or wrong_version:
         sandbox.disconnect.assert_awaited_once()
-
-
-@pytest.mark.parametrize("owned", [False, True])
-def test_restricted_network_requires_owned_preinstalled_runtime(setup, owned):
-    agent, sandbox = setup
-    agent.config.network_access = "model_only"
-    agent.config.sandbox_provider = "sandbox"
-    reason = check_agent_seed_rejected(agent.setup_webserver(), seed(sandbox_access=not owned))
-    assert ("preinstalled" if owned else "agent-owned") in reason
-    sandbox.exec.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("network_access", ["model_only", "model_and_tools"])
-async def test_owned_network_policy_is_applied_before_start(setup, network_access):
-    agent, sandbox = setup
-    agent.config.network_access = network_access
-    agent.config.sandbox_provider = "sandbox"
-    agent.config.copilot_binary = "/opt/copilot"
-    agent.config.copilot_binary_sha256 = "a" * 64
-    agent.config.copilot_dist_dir = "/opt/dist"
-    provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
-    with (
-        patch(f"{MODULE}.create_provider", return_value=provider),
-        patch(f"{MODULE}.AsyncSandbox", return_value=sandbox),
-        patch.object(agent, "_install", AsyncMock()) as install,
-    ):
-        await agent._seed_agent_session_state(seed(sandbox_access=False))
-    spec = install.await_args.args[1]
-    assert spec.provider_options["network_policy"] == {
-        "defaultAction": "deny",
-        "egress": [{"action": "allow", "target": "model.example"}],
-    }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["unsupported", "conflict", "loopback"])
-async def test_network_policy_refusal_closes_provider_before_allocation(setup, failure):
-    agent, sandbox = setup
-    agent.config.network_access = "model_only"
-    agent.config.sandbox_provider = "sandbox"
-    agent.config.copilot_binary = "/opt/copilot"
-    agent.config.copilot_binary_sha256 = "a" * 64
-    agent.config.copilot_dist_dir = "/opt/dist"
-    provider = SimpleNamespace(name="docker" if failure == "unsupported" else "opensandbox", aclose=AsyncMock())
-    if failure == "conflict":
-        agent.config.sandbox_config = {"provider_options": {"network_policy": {"defaultAction": "deny"}}}
-    if failure == "loopback":
-        agent.server_client._build_server_base_url.return_value = "http://127.0.0.1:9000"
-    with (
-        patch(f"{MODULE}.create_provider", return_value=provider),
-        patch(f"{MODULE}.AsyncSandbox") as allocate,
-        pytest.raises(ValueError),
-    ):
-        await agent._seed_agent_session_state(seed(sandbox_access=False))
-    allocate.assert_not_called()
-    provider.aclose.assert_awaited_once()

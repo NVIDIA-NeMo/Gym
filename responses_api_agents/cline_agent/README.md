@@ -9,9 +9,8 @@ sandbox record (see [Observations](#observations)); token IDs and logprobs are n
 
 | Request | Where Cline runs | Config |
 |---|---|---|
-| Agent session seeded with `SandboxAccess` (recommended) | The task sandbox the Resources Server supplies | [`cline_agent.yaml`](configs/cline_agent.yaml) |
-| Agent session without `SandboxAccess`, `sandbox_provider` set | A sandbox the agent creates and stops | `cline_agent.yaml` plus `sandbox_provider` / `sandbox_config` |
-| Agent session without either | Nowhere: the seed is refused with HTTP 422 | — |
+| Agent session seeded with `SandboxAccess` | The workspace created by the Environment Server | [`cline_agent.yaml`](configs/cline_agent.yaml) |
+| Agent session without a grant | Seed returns HTTP 422 | — |
 | `/run`, or `/v1/responses` without a session | The Agent Server host | [`cline_local_agent.yaml`](configs/cline_local_agent.yaml) |
 
 `configs/cline_agent.yaml` is the agent-session config. The host config that file used to hold is
@@ -71,17 +70,13 @@ Concurrent replacement of a stale runtime uses `flock` with a 60-second wait. Wi
 install and reuse of a verified runtime still work; replacing a stale directory fails without deleting
 it. Install `flock` or use a fresh sandbox to recover.
 
-`network_access: inherit` (the default) keeps the provider's network policy. For agent-owned sandboxes,
-`network_access: model_only` uses OpenSandbox's policy to deny egress except to the Model Server's host
-(all its ports and paths, including co-hosted services). It refuses providers without that policy,
-loopback or wildcard model endpoints, and a simultaneous `sandbox_config.provider_options.network_policy`
-before allocating a sandbox. Borrowed sandboxes retain the Resources Server's policy and refuse
-`model_only`; Cline does not consume external tool grants, so there is no `model_and_tools` mode.
+The Environment Server sets egress at workspace creation. A profile using `inherit` keeps the provider policy.
+With `model_only`, OpenSandbox allows the Model Server's host. Cline consumes no external tool grants.
 
 Restricted setup downloads the pinned npm archive on the Agent Server, verifies its SHA-512, and uploads
 only the binary. The sandbox checks its transfer digest and version before the same locked publication;
 verified runtimes are reused without downloading. The image must already contain Bash, glibc and coreutils;
-missing prerequisites are a final seed refusal, with the owned sandbox stopped. No sandbox package manager
+missing prerequisites are a final seed refusal, followed by Environment Server cleanup. No sandbox package manager
 or registry access is needed. The Agent Server needs HTTPS access to `registry.npmjs.org`. Under `inherit`,
 installation keeps the in-sandbox download and automatic package setup described above.
 
@@ -98,7 +93,7 @@ sessions reuse, any packages the seed installed, and Cline's checkpoint commits 
 task's `metadata.agent_timeout_sec` below it.
 
 **Close** stops Cline, captures its output, removes the session directory and disconnects; the
-Resources Server keeps and later destroys the borrowed sandbox. `POST /rollouts/<id>/stop` ends a
+Environment Server keeps and later closes the borrowed sandbox. `POST /rollouts/<id>/stop` ends a
 running Cline like its deadline does, where the sandbox provider supports it.
 
 An activation accepts one text user message with an optional system (or developer) message,
@@ -264,7 +259,7 @@ model: claude-sonnet-4-5
   supervisor enforces it
 - `setup_timeout`: seconds for the one-off `cline auth` call
 - `sandbox_provider` / `sandbox_config`: agent sessions only, the provider block and `SandboxSpec`
-  fields for an agent-owned sandbox when the Resources Server supplies none
+  fields applied to its Environment Server during profile composition
 - `sandbox_install_timeout_seconds`: budget for preparing the session and installing Cline in the
   sandbox
 - `extra_args`: extra flags appended to the `cline` invocation

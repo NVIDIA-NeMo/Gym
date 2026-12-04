@@ -45,7 +45,7 @@ from nemo_gym.core import (
     NeMoGymResponseReasoningItem,
     TaskId,
 )
-from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
 from responses_api_agents.hermes_agent import runtime
@@ -170,7 +170,7 @@ class TestSanity:
         )
         monkeypatch.setattr("responses_api_agents.hermes_agent.app.resolve_provider_config", resolve)
         monkeypatch.setattr("responses_api_agents.hermes_agent.app.create_provider", lambda config: provider)
-        monkeypatch.setattr("responses_api_agents.hermes_agent.app.AsyncSandbox.connect", connect)
+        monkeypatch.setattr("responses_api_agents.hermes_agent.app.BorrowedSandbox.connect", connect)
 
         hermes._session_records["session"] = _AgentSessionRecord()
         state = await hermes._initialize_agent_session_state(
@@ -194,6 +194,7 @@ class TestSanity:
         connect.assert_awaited_once_with(
             {"sandbox_id": "sandbox"},
             provider=provider,
+            owns_provider=True,
         )
         sandbox.start.assert_not_awaited()
         assert hermes.config.sandbox_config == {"ttl_s": 123, "workdir": "/unused"}
@@ -227,7 +228,7 @@ class TestSanity:
         monkeypatch.setattr("responses_api_agents.hermes_agent.app.resolve_provider_config", MagicMock())
         monkeypatch.setattr("responses_api_agents.hermes_agent.app.create_provider", lambda config: AsyncMock())
         monkeypatch.setattr(
-            "responses_api_agents.hermes_agent.app.AsyncSandbox.connect", AsyncMock(return_value=sandbox)
+            "responses_api_agents.hermes_agent.app.BorrowedSandbox.connect", AsyncMock(return_value=sandbox)
         )
 
         hermes._session_records["session"] = _AgentSessionRecord()
@@ -256,69 +257,15 @@ class TestSanity:
             "model_kwargs.py",
         }
 
-    @pytest.mark.parametrize(
-        "sandbox_config, install_timeout, runner_timeout, expected_ttl",
-        [
-            ({}, 900, 21600, 23100),
-            ({"workdir": "/fallback"}, 2.5, 3.25, 605.75),
-            ({"workdir": "/fallback", "ttl_s": 42}, 900, 21600, 42),
-            ({"workdir": "/fallback", "ttl_s": None}, 900, 21600, None),
-        ],
-    )
-    async def test_missing_sandbox_access_uses_configured_fallback(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        sandbox_config: dict[str, object],
-        install_timeout: float,
-        runner_timeout: float,
-        expected_ttl: float | None,
-    ) -> None:
-        hermes = HermesAgent(
-            config=_config(
-                enabled_toolsets=["terminal", "web"],
-                sandbox_provider="runtime",
-                sandbox_config=sandbox_config,
-                sandbox_install_timeout_seconds=install_timeout,
-                sandbox_runner_timeout_seconds=runner_timeout,
-            ),
-            server_client=MagicMock(spec=ServerClient),
+    async def test_missing_workspace_grant_rejects_configured_fallback(self) -> None:
+        hermes = HermesAgent(config=_config(sandbox_provider="runtime"), server_client=MagicMock(spec=ServerClient))
+        body = AgentSeedSessionRequest(
+            agent_session_id="session",
+            episode_id=EpisodeId(rollout_id="rollout"),
+            task_id=TaskId(taskset="test", task_id="task"),
         )
-        provider = AsyncMock()
-        sandbox = AsyncMock()
-        sandbox.exec.return_value = SandboxExecResult(stdout="", stderr="", return_code=0)
-        monkeypatch.setattr(HermesAgent, "resolve_model_base_url", lambda *args, **kwargs: "http://model:8000/v1")
-        sandbox_factory = MagicMock(return_value=sandbox)
-        original_config = hermes.config.sandbox_config.copy()
-        monkeypatch.setattr(
-            "responses_api_agents.hermes_agent.app.get_global_config_dict",
-            lambda: {"runtime": {}},
-        )
-        monkeypatch.setattr(
-            "responses_api_agents.hermes_agent.app.resolve_provider_config",
-            MagicMock(return_value={"local": {}}),
-        )
-        monkeypatch.setattr("responses_api_agents.hermes_agent.app.create_provider", lambda config: provider)
-        monkeypatch.setattr("responses_api_agents.hermes_agent.app.AsyncSandbox", sandbox_factory)
-
-        hermes._session_records["session"] = _AgentSessionRecord()
-        state = await hermes._initialize_agent_session_state(
-            "session",
-            AgentSeedSessionRequest(
-                agent_session_id="session",
-                episode_id=EpisodeId(rollout_id="rollout"),
-                task_id=TaskId(taskset="test", task_id="task"),
-            ),
-        )
-
-        sandbox_factory.assert_called_once_with(provider)
-        sandbox.start.assert_awaited_once_with(SandboxSpec(**{**original_config, "ttl_s": expected_ttl}))
-        assert hermes.config.sandbox_config == original_config
-        assert state.session.sandbox is sandbox
-        assert state.session.workdir == original_config.get("workdir")
-        assert state.session.owns_sandbox is True
-        await hermes._close_agent_session_state(state)
-        sandbox.stop.assert_awaited_once()
-        sandbox.disconnect.assert_not_awaited()
+        with pytest.raises(HTTPException, match="Environment Server"):
+            await hermes._seed_agent_session_state(body)
 
     async def test_close_rejects_a_different_episode(self) -> None:
         hermes = HermesAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
@@ -432,7 +379,7 @@ class TestSanity:
         [
             ({"tool_accesses": [_mcp_access("terminal")]}, "MCP tool grants collide with Hermes toolsets: terminal"),
             # No sandbox_access, and this config names no sandbox_provider either.
-            ({}, "Hermes requires sandbox_access or a configured sandbox_provider for an episode session"),
+            ({}, "Hermes requires sandbox_access from the Environment Server"),
         ],
     )
     def test_unsupported_seed_is_refused_with_a_terminal_422(self, unsupported: dict, reason: str) -> None:

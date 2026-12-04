@@ -52,7 +52,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.client import request as http_request
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
@@ -77,15 +76,13 @@ from nemo_gym.core import (
     observe_failure,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
     SandboxExecResult,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -516,38 +513,14 @@ class CopilotAgent(SimpleResponsesAPIAgent):
         return AgentOutcome(failure_kind="unknown")
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> CopilotSandboxSession:
-        owns_sandbox = body.sandbox_access is None
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("Copilot requires sandbox_access from the Environment Server")
         if self.config.network_access != "inherit":
-            if not owns_sandbox:
-                raise AgentSeedRejectedError("Copilot network_access applies only to an agent-owned sandbox")
-            if self.config.copilot_binary is None:
-                raise AgentSeedRejectedError(
-                    "Restricted Copilot setup requires a checksum-pinned preinstalled runtime"
-                )
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError("Copilot requires sandbox_access or a configured sandbox_provider")
-            try:
-                sandbox_config = dict(self.config.sandbox_config)
-                sandbox_config.setdefault(
-                    "ttl_s", self.config.sandbox_install_timeout_seconds + self.config.timeout + 600
-                )
-                sandbox_config["metadata"] = {
-                    **resolve_provider_metadata(self.config.sandbox_provider, get_global_config_dict()),
-                    **sandbox_config.get("metadata", {}),
-                    "harness": "copilot",
-                    "agent_session_id": body.agent_session_id[:63],
-                }
-                spec = SandboxSpec(**{"workdir": "/app", **sandbox_config})
-            except (TypeError, ValueError) as error:
-                raise AgentSeedRejectedError(str(error)) from error
-            workdir = spec.workdir
-            provider_ref = self.config.sandbox_provider
-        else:
-            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Copilot requires direct SandboxAccess")
-            workdir = body.sandbox_access.workdir
-            provider_ref = body.sandbox_access.connection.provider_config_ref
+            raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+        if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Copilot requires direct SandboxAccess")
+        workdir = body.sandbox_access.workdir
+        provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/"):
             raise AgentSeedRejectedError("Copilot sandbox workdir must be absolute")
         required = sorted(access.name for access in self.effective_tool_accesses(body) if access.required)
@@ -565,55 +538,41 @@ class CopilotAgent(SimpleResponsesAPIAgent):
             provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
-        if owns_sandbox:
+        try:
+            sandbox = await BorrowedSandbox.connect(
+                body.sandbox_access.connection.descriptor, provider=provider, owns_provider=True
+            )
+        except BaseException:
             try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name),
-                )
-            except BaseException:
-                try:
-                    await provider.aclose()
-                except BaseException:
-                    LOG.exception("Copilot provider cleanup failed after policy refusal")
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-            except BaseException:
-                try:
-                    await provider.aclose()
-                except BaseException as cleanup_error:
-                    LOG.exception("Copilot provider cleanup failed after connect failed")
-                    if isinstance(cleanup_error, NgFailureEvent):
-                        observe_failure(cleanup_error)
-                    else:
-                        cleanup_failure = NgFailureEvent(
-                            boundary="sandbox",
-                            failure_kind="session_release_failed",
-                            failure_reason=f"Copilot provider cleanup failed: {type(cleanup_error).__name__}",
-                            operation="aclose",
-                            stage="cleanup",
-                        )
-                        cleanup_failure.__cause__ = cleanup_error
-                        observe_failure(cleanup_failure)
-                raise
+                await provider.aclose()
+            except BaseException as cleanup_error:
+                LOG.exception("Copilot provider cleanup failed after connect failed")
+                if isinstance(cleanup_error, NgFailureEvent):
+                    observe_failure(cleanup_error)
+                else:
+                    cleanup_failure = NgFailureEvent(
+                        boundary="sandbox",
+                        failure_kind="session_release_failed",
+                        failure_reason=f"Copilot provider cleanup failed: {type(cleanup_error).__name__}",
+                        operation="aclose",
+                        stage="cleanup",
+                    )
+                    cleanup_failure.__cause__ = cleanup_error
+                    observe_failure(cleanup_failure)
+            raise
         directory = f"/tmp/nemo-gym-copilot-sessions/{uuid4().hex}"
         state = CopilotSandboxSession(
             request=body,
             sandbox_id=sandbox.sandbox_id,
             session=SandboxSession(
-                sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=owns_sandbox, harness="Copilot"
+                sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=False, harness="Copilot"
             ),
             invocation_id=f"copilot-{uuid4().hex}",
         )
         try:
-            # The owned sandbox's TTL counts on setup ending within this budget.
+            # Bound runtime setup inside the granted workspace.
             async with asyncio.timeout(self.config.sandbox_install_timeout_seconds):
-                await self._install(state, spec if owns_sandbox else None)
+                await self._install(state)
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -623,18 +582,9 @@ class CopilotAgent(SimpleResponsesAPIAgent):
             raise
         return state
 
-    async def _install(self, state: CopilotSandboxSession, spec: Optional[SandboxSpec]) -> None:
-        """Start an owned sandbox, then install or reuse the runtime; Resources has already prepared the task."""
-        sandbox, directory, workdir = state.session.sandbox, state.session.session_dir, state.session.workdir
-        if spec is not None:
-            await sandbox.start(spec)
-            state.sandbox_id = sandbox.sandbox_id
-            # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
-            workspace = await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30)
-            if workspace.return_code != 0 or workspace.error_type:
-                raise RuntimeError(
-                    f"Cannot create Copilot sandbox workdir {workdir}: {workspace.stderr or workspace.stdout}"
-                )
+    async def _install(self, state: CopilotSandboxSession) -> None:
+        """Install the Copilot runtime in the workspace prepared by the Environment Server."""
+        sandbox, directory = state.session.sandbox, state.session.session_dir
         prepared = await sandbox.exec(
             _sandbox_prepare_command(directory), timeout_s=self.config.sandbox_install_timeout_seconds
         )

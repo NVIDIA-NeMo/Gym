@@ -70,6 +70,8 @@ HARNESSES = {
 
 
 ENVIRONMENT_OWNED_HARNESSES = {
+    "hermes_agent",
+    "openclaw_agent",
     "goose_agent",
     "kimi_code_agent",
     "qwen_code_agent",

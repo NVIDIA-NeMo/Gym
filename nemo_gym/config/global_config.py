@@ -1939,6 +1939,13 @@ the check."""
             for agent in self._agent_instances(config)
             if agent.agent_type
             in {
+                "pool_agent",
+                "openclaw_agent",
+                "hermes_agent",
+                "openhands_agent",
+                "copilot_agent",
+                "cline_agent",
+                "browsecomp_agent",
                 "goose_agent",
                 "kimi_code_agent",
                 "qwen_code_agent",
@@ -2011,14 +2018,29 @@ the check."""
                         if profile.get("subagent_model_server"):
                             with open_dict(profile):
                                 profile.require_same_subagent_host = True
+                if agent.agent_type == "copilot_agent" and network != "inherit" and not profile.get("copilot_binary"):
+                    raise ConfigError(
+                        f"{agent.name}: restricted Copilot setup requires a checksum-pinned copilot_binary"
+                    )
+                if agent.agent_type == "cline_agent" and network != "inherit":
+                    if network != "model_only":
+                        raise ConfigError(f"{agent.name}: Cline supports only model_only or inherit")
+                    with open_dict(profile):
+                        profile.upload_pinned_runtime = True
                 if network == "model_and_tools":
                     if agent.agent_type == "claude_code_agent":
                         raise ConfigError("Claude Code does not consume remote tool grants")
                     refs = environment.get("tool_servers")
                     refs = profile.get("tool_servers", []) if refs is None else refs
                     tools = [ref["name"] for ref in refs]
-                    if environment.get("resources_tool_transports"):
+                    transports = environment.get("resources_tool_transports", [])
+                    if agent.agent_type in {"openhands_agent", "hermes_agent", "openclaw_agent"}:
+                        if "mcp" in transports:
+                            tools.append(environment.resources_server.name)
+                    elif transports:
                         tools.append(environment.resources_server.name)
+                    if agent.agent_type == "copilot_agent":
+                        tools = []
                     if tools:
                         spec["tool_servers"] = list(dict.fromkeys(tools))
                     else:
@@ -2040,6 +2062,35 @@ the check."""
                         profile.get("sandbox_install_timeout_seconds", 900)
                         + profile.get("sandbox_runner_timeout_seconds", 28800)
                         + 600,
+                    )
+                elif agent.agent_type in {
+                    "pool_agent",
+                    "cline_agent",
+                    "copilot_agent",
+                    "openhands_agent",
+                    "hermes_agent",
+                    "browsecomp_agent",
+                }:
+                    setup_key, setup_default, run_key, run_default = {
+                        "pool_agent": ("setup_timeout", 900, "timeout", 900),
+                        "cline_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
+                        "copilot_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
+                        "openhands_agent": ("sandbox_install_timeout_seconds", 1200, "timeout", 1800),
+                        "hermes_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            21600,
+                        ),
+                        "browsecomp_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            3600,
+                        ),
+                    }[agent.agent_type]
+                    spec.setdefault(
+                        "ttl_s", int(profile.get(setup_key, setup_default) + profile.get(run_key, run_default) + 600)
                     )
                 elif agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
                     default_timeout = 7200 if agent.agent_type == "kimi_code_agent" else 3600

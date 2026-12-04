@@ -54,7 +54,16 @@ def _seed(**overrides) -> AgentSeedSessionRequest:
         agent_session_id="agent-session",
         episode_id=EPISODE,
         task_id=TaskId(taskset="browsecomp", task_id="7"),
-        **({"tool_accesses": [GRANT]} | overrides),
+        **(
+            {
+                "tool_accesses": [GRANT],
+                "sandbox_access": {
+                    "connection": {"provider_config_ref": "sandbox", "descriptor": {"id": "fixture"}},
+                    "workdir": "/task",
+                },
+            }
+            | overrides
+        ),
     )
 
 
@@ -126,13 +135,12 @@ def _agent(model_replies: list, monkeypatch: pytest.MonkeyPatch, **config) -> tu
     monkeypatch.setattr(
         "responses_api_agents.browsecomp_agent.app.resolve_provider_config", lambda *args: {"docker": {}}
     )
-    monkeypatch.setattr("responses_api_agents.browsecomp_agent.app.resolve_provider_metadata", lambda *args: {})
     monkeypatch.setattr(
         "responses_api_agents.browsecomp_agent.app.create_provider", lambda *args: MagicMock(aclose=AsyncMock())
     )
     sandbox = MagicMock(start=AsyncMock(), stop=AsyncMock())
     monkeypatch.setattr(
-        "responses_api_agents.browsecomp_agent.app.AsyncSandbox",
+        "responses_api_agents.browsecomp_agent.app.BorrowedSandbox",
         MagicMock(return_value=sandbox, connect=AsyncMock(return_value=sandbox)),
     )
     monkeypatch.setattr(BrowsecompSandboxSession, "install_runtime", AsyncMock())
