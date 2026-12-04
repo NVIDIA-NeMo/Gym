@@ -233,12 +233,13 @@ The skills path is resolved like `input_jsonl_fpath` (relative paths check the w
   summary call. A call that an invocation names is not captured exactly once. The capture holds a
   request for a summary that used tokens, that no invocation names and that states the session of
   one of the activation's invocations, or no session. The invocations name no call. A named call
-  lacks a token count. A request for a summary used tokens where it was answered. A request that was
-  not answered is taken to have used tokens too where the model server began an answer with a
-  successful status, unless the capture counts zero tokens for it. That covers a stream that ended
-  without its last event, raised or was cancelled. A refused request does not leave the usage
-  unreconciled: neither one that got an HTTP error, nor one that the model server answered with HTTP
-  200 and counts of zero. The agent names no request for a summary that was not answered. It names
+  lacks a token count. A request for a summary is taken to have used tokens where the model server
+  began an answer with a successful status, also where the answer was not completed: a stream that
+  ended without its last event, raised or was cancelled, whatever token counts the capture holds for
+  it. The exception is an answer whose record states the `response_source` `local`: the model server
+  wrote that answer itself. By default, `vllm_model` writes such an answer where its backend refuses
+  a request for its length. A request that got an HTTP error does not leave the usage unreconciled
+  either. The agent names no request for a summary that was not answered. It names
   one whose answer Claude Code did not use only where the run has one invocation, that invocation
   has a compaction, and the request states the invocation's session in `metadata.user_id`. The
   requests of Claude Code 2.1.312 state it there. So the third case arises with a request that was
@@ -355,6 +356,13 @@ through the same command builder used locally. This fallback is sandbox-only:
 local `/run` uses only its explicit `skills_ref`, and unseeded `/v1/responses` does
 not pick up configured skills. The collector's
 run-level skills option remains unsupported for materialized task rows.
+`SandboxAccess.env` is forwarded to Claude Code, except `ANTHROPIC_*`,
+`CLAUDE_CODE_*` and `NEMO_GYM_*` variables, the variables that the agent sets
+itself, and `PWD`, which stays the task workdir. A forwarded entry replaces a
+variable of the same name of the sandbox. The seed is rejected with HTTP 422,
+before the agent connects to the sandbox, when an entry without one of the three
+prefixes has a name that is not a shell variable name or a value that holds a
+NUL character. Client settings belong in `extra_env`.
 
 Sandbox requests accept one user text prompt (a string or a single user message),
 optionally preceded by one system message. Assistant/developer messages, multiple
@@ -367,7 +375,9 @@ Sandbox requests may set `metadata.agent_timeout_sec` to a positive number of
 seconds, encoded as a string. This bounds the activation's model and tool work,
 capped by the configured `timeout`; missing or invalid values use that ceiling.
 Other metadata keys are rejected with HTTP 422. Setup and cleanup keep their
-separate limits.
+separate limits. The response states the limit that the activation ran under as
+`metadata.agent_timeout_sec`, beside `harness_execution`, `claude_code_version` and,
+when the runner reported them, `harness_hostname` and `harness_pid`.
 
 The shared `SandboxSession` supervisor stops the harness before reading its
 dedicated stdout stream and native transcripts. The runner keeps `events.jsonl`,
@@ -455,6 +465,13 @@ container runs it, for benchmarks that grade such a harness.
 - `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:
   "1000000"}`. The variables the agent sets itself (endpoint, credentials, model, `CLAUDE_CONFIG_DIR`, the
   output cap) are rejected.
+- `sandbox_logs_dir` (sandbox sessions): after Claude Code stops, copy its transcripts
+  (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
+  counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
+  before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`,
+  which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit counts
+  from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the
+  session closes. Only the agent server logs a copy that fails. Default `null` (not copied).
 - `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
   `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
@@ -465,3 +482,8 @@ container runs it, for benchmarks that grade such a harness.
   `system_dependencies_timeout_seconds`, default 1800) fails session setup, so the episode is retried rather
   than graded without those tools. With no supported package manager, Harbor only warns, and so does this
   step.
+- `report_agent_sandbox_oom` (sandbox sessions): return a `failed` response of the failure kind
+  `provider_oom_killed` for a run whose whole sandbox the provider reports killed at its memory limit while
+  Claude Code ran, so that the Environment Server's `agent_outcome_policy` decides the episode. By default
+  the provider's failure is raised as the run's error, and the episode is not verified. See
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).

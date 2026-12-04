@@ -371,6 +371,14 @@ best-effort basis. If reassembly fails, request, status, correlation, and latenc
 available. A successful-status stream that closes without its dialect's terminal event retains any
 partial reconstruction and is marked `stream_truncated`.
 
+A stream that reports a failure in its terminal event has the HTTP status 200, and its call is saved as
+`upstream_error`. The exception is a `/v1/messages` stream with `stream_keepalive_s` whose backend call
+fails after a `ping` event. That call keeps the `error_category` that the same failure has before the
+stream opens, so a late 422 stays a `client_error` and a late 429 a `rate_limit`, and its `failure_report`
+selects the failure's Gym failure event, when it has one, with its causes. Its `status_code` is 200, and
+`upstream_status_code` holds the HTTP status of the backend when the failure carries one. `local_status_code`
+holds the status of an `HTTPException` that the model server raised itself.
+
 ## Configure capture
 
 The CLI workflow above sets these top-level fields in Gym's [global config](/main/reference/configuration):
