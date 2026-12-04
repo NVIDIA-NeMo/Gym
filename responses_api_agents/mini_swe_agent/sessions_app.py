@@ -18,7 +18,9 @@ class MiniSWESessionsAgent(MiniSWEAgent):
     calls_model_from_sandbox: ClassVar[bool] = True
 
     async def run(self, body: MiniSWEAgentRunRequest) -> MiniSWEAgentVerifyResponse:
-        raise HTTPException(422, "mini-SWE /run requires the SWE-Gym Environment Server in configs/mini_swe_agent.yaml")
+        raise HTTPException(
+            422, "mini-SWE /run requires the SWE-Gym Environment Server in configs/mini_swe_agent.yaml"
+        )
 
 
 if __name__ == "__main__":
