@@ -24,7 +24,6 @@ from nemo_gym.models._checkpoint import (
     PolicyModelParticipant,
     attach_capture_context,
     import_model_records,
-    is_keepalive_chunk,
     ledger_removal_refusal,
     note_generation_backend,
 )
@@ -60,6 +59,7 @@ from nemo_gym.server_runtime._checkpoint.generation_cut import (
     GenerationCutReceipt,
 )
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
+from tests.unit_tests.models.test_streaming import KEEPALIVE_EVENTS
 from tests.unit_tests.models.test_token_capture_ledger import (
     ASSISTANT_1,
     ASSISTANT_2,
@@ -1478,42 +1478,6 @@ RESPONSE_COMPLETED_EVENT = (
 # message.
 MESSAGES_PING_EVENT = ANTHROPIC_PING_SSE.encode()
 MESSAGE_START_EVENT = b'event: message_start\ndata: {"type": "message_start"}\n\n'
-# The first chunk of the answer of a Chat Completions stream.
-CHAT_ANSWER_EVENT = b'data: {"answer":"done"}\n\n'
-# Every keepalive event that a model server sends, by the dialect of its stream.
-KEEPALIVE_EVENTS = {
-    "chat comment": SSE_KEEPALIVE,
-    "responses created": RESPONSES_LIFECYCLE_EVENTS[0],
-    "responses in_progress": RESPONSES_LIFECYCLE_EVENTS[1],
-    "messages ping": MESSAGES_PING_EVENT,
-}
-
-
-@pytest.mark.parametrize("chunk", KEEPALIVE_EVENTS.values(), ids=KEEPALIVE_EVENTS)
-def test_one_keepalive_event_of_each_dialect_is_a_keepalive_chunk(chunk: bytes) -> None:
-    assert is_keepalive_chunk(chunk)
-
-
-@pytest.mark.parametrize(
-    "chunk",
-    [
-        pytest.param(b"", id="empty"),
-        pytest.param(CHAT_ANSWER_EVENT, id="chat answer"),
-        pytest.param(b"data: [DONE]\n\n", id="chat done"),
-        pytest.param(RESPONSE_COMPLETED_EVENT, id="responses completed"),
-        pytest.param(MESSAGE_START_EVENT, id="messages message_start"),
-        # A chunk that carries an event of the answer after a keepalive event is part of the answer.
-        pytest.param(SSE_KEEPALIVE + CHAT_ANSWER_EVENT, id="chat comment and answer"),
-        pytest.param(RESPONSES_LIFECYCLE_EVENTS[1] + RESPONSE_COMPLETED_EVENT, id="responses event and completed"),
-        pytest.param(MESSAGES_PING_EVENT + MESSAGE_START_EVENT, id="messages ping and message_start"),
-        # Two keepalive events in one chunk are not one keepalive event.
-        pytest.param(SSE_KEEPALIVE + SSE_KEEPALIVE, id="two chat comments"),
-        pytest.param(b"".join(RESPONSES_LIFECYCLE_EVENTS), id="responses created and in_progress"),
-        pytest.param(MESSAGES_PING_EVENT + MESSAGES_PING_EVENT, id="two messages pings"),
-    ],
-)
-def test_a_chunk_that_is_not_one_keepalive_event_is_no_keepalive_chunk(chunk: bytes) -> None:
-    assert not is_keepalive_chunk(chunk)
 
 
 def _staged_call(

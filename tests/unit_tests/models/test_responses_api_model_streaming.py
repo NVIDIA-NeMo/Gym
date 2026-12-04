@@ -43,7 +43,6 @@ from nemo_gym.core.responses_api_types import (
     NeMoGymResponseReasoningInputItemForTraining,
     NeMoGymResponseReasoningItemForTraining,
 )
-from nemo_gym.models._checkpoint import is_keepalive_chunk
 from nemo_gym.models.base_responses_api_model import (
     CONTEXT_LENGTH_EXCEEDED_ERROR_CODE,
     PROPAGATED_REFUSAL_CODE_ATTRIBUTE,
@@ -61,6 +60,7 @@ from nemo_gym.models.responses_streaming import (
     synthesize_responses_sse,
     validate_streaming_responses_params,
 )
+from nemo_gym.models.streaming import is_keepalive_chunk
 
 
 def _build_response(output: list) -> NeMoGymResponse:

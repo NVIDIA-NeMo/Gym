@@ -52,7 +52,6 @@ from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog, St
 from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
 from nemo_gym.models._checkpoint import (
     attach_capture_context,
-    is_keepalive_chunk,
     ledger_removal_refusal,
 )
 from nemo_gym.models.capture_format import (
@@ -63,6 +62,7 @@ from nemo_gym.models.capture_format import (
     CaptureReader,
     DeltaCaptureWriter,
 )
+from nemo_gym.models.streaming import is_keepalive_chunk
 from nemo_gym.models.token_capture.config import token_capture_config
 from nemo_gym.models.token_capture.control_routes import install_rollout_control_routes
 from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLineageStore

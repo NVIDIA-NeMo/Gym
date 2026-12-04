@@ -49,9 +49,7 @@ from pydantic import BaseModel, ConfigDict
 
 from nemo_gym.config.config_types import ROLLOUT_PATH_PREFIX
 from nemo_gym.core.episode_types import EpisodeId
-from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
-from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
-from nemo_gym.models.responses_streaming import is_responses_lifecycle_chunk
+from nemo_gym.models.streaming import is_keepalive_chunk
 from nemo_gym.models.token_capture.config import token_capture_enabled_for_agent
 from nemo_gym.models.token_capture.external_capture import publish_deferred_commit
 from nemo_gym.models.token_capture.fingerprint import conversation_digest
@@ -84,9 +82,6 @@ LOGGER = logging.getLogger(__name__)
 
 GENERATION_ROUTES = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
 _ROLLOUT_PREFIX = re.compile(rf"^/{re.escape(ROLLOUT_PATH_PREFIX)}/(?P<capture_key>[^/]+)")
-# The chunk of a ping event, with which ``stream_keepalive_s`` holds a Messages stream open.
-# Like SSE_KEEPALIVE, it starts no answer.
-_ANTHROPIC_PING = ANTHROPIC_PING_SSE.encode()
 
 # Request fields that compile into a structured decoder.
 # A cut prefix cannot restore that decoder's state,
@@ -954,21 +949,6 @@ def covers(retired: EpisodeId, capture_key: str) -> bool:
     """Whether retiring ``retired`` discards the attempt named by ``capture_key``."""
     other = EpisodeId.from_capture_key(capture_key)
     return other.rollout_id == retired.rollout_id and other.attempt <= retired.attempt
-
-
-def is_keepalive_chunk(chunk: bytes) -> bool:
-    """Whether ``chunk`` is exactly one keepalive event, which carries no model output.
-
-    A model server holds a stream open with these events while the backend computes: the comment ``SSE_KEEPALIVE``
-    of a Chat Completions stream, the ``response.created`` and ``response.in_progress`` events of a Responses
-    stream, and the ``ping`` event of a Messages stream. A buffered Responses stream opens with
-    ``response.created`` too. A chunk that carries another event as well is part of the answer.
-
-    The checkpoint gate asks about the chunks of an event stream and publishes a call's ledger row at the first
-    non-empty chunk that is no keepalive event. Model-call capture asks about every chunk and measures the time to
-    first token at the first such chunk.
-    """
-    return chunk in (SSE_KEEPALIVE, _ANTHROPIC_PING) or is_responses_lifecycle_chunk(chunk)
 
 
 class PolicyAdmissionMiddleware:
