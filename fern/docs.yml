@@ -66,6 +66,13 @@ versions:
 redirects:
   # With `experimental.basepath-aware: true`, both source and destination must include
   # the full `/nemo/gym/` basepath with a leading slash. See nemo-curator's docs.yml.
+  # Agent Skills page folded into development setup
+  - source: "/nemo/gym/main/contribute/agent-skills"
+    destination: "/nemo/gym/main/contribute/development-setup#agent-skills"
+  - source: "/nemo/gym/contribute/agent-skills"
+    destination: "/nemo/gym/main/contribute/development-setup#agent-skills"
+  - source: "/nemo/gym/latest/contribute/agent-skills"
+    destination: "/nemo/gym/main/contribute/development-setup#agent-skills"
   # Legacy Sphinx top-level entry points (Main is now the default version)
   - source: "/nemo/gym/index.html"
     destination: "/nemo/gym/main"
