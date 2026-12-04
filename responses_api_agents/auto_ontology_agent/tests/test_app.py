@@ -644,6 +644,41 @@ async def test_a_c_interact_seed_keeps_the_grant_and_lives_for_four_turns(sandbo
     assert spec.ttl_s == 300 + 4 * 1800 + 2 * 60
 
 
+async def test_a_c_interact_seed_in_a_lent_sandbox_keeps_the_grant_and_its_owner_stops_the_sandbox(
+    sandbox: AsyncMock, staged: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BIRD-Interact's Environment Server lends the sandbox of a multi-turn session, as single_agent_turn does."""
+    borrowed: list[SandboxAccess] = []
+
+    async def borrow(access: SandboxAccess) -> AsyncMock:
+        borrowed.append(access)
+        return sandbox
+
+    monkeypatch.setattr(agent_app, "borrow", borrow)
+    create_provider = MagicMock()
+    monkeypatch.setattr(agent_app, "create_provider", create_provider)
+    agent = _agent()
+
+    state = await agent._seed_agent_session_state(_c_interact_seed(sandbox_access=LENT))
+
+    # The session is c-Interact's, with its grant, in the lent sandbox: the agent starts none of its own.
+    assert state.task is None
+    assert str(state.tool_access.base_url) == C_INTERACT_GRANT["base_url"]
+    assert borrowed == [LENT]
+    create_provider.assert_not_called()
+    sandbox.start.assert_not_awaited()
+    assert "run_episode(" in staged[SANDBOX_RUNNER]
+    [start] = sandbox.exec.await_args_list
+    assert start.args == ("/opt/bird-catalog/start-catalog",)
+    assert not state.session.owns_sandbox
+
+    closed = await agent._close_agent_session_state(state)
+
+    sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    assert closed.cleanup_confirmed is True
+
+
 class _TurnSession(_FakeSession):
     """A sandbox session that runs each turn in its own directory, collecting the next of ``results``."""
 
