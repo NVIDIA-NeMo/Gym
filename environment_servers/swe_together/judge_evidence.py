@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-import shutil
 from collections import defaultdict
 from pathlib import Path
 
@@ -176,8 +175,10 @@ async def collect_judge_evidence(
         store = CaptureStore(directories[0], create=False)
         if not store.path_for(episode).is_file():
             raise FileNotFoundError("Judge capture is unavailable")
-        shutil.copyfile(store.path_for(episode), artifact_dir / "judge-model-calls.capture.jsonl")
-        entries, invalid_count = store.read_available(episode)
+        # Delta-format lines are written rebuilt, so the artifact needs no blobs or capture dir to read. Both reads
+        # wait on the capture's lock and decode lines, so they run off the event loop.
+        await asyncio.to_thread(store.copy_full, episode, artifact_dir / "judge-model-calls.capture.jsonl")
+        entries, invalid_count = await asyncio.to_thread(store.read_available, episode)
         # Checked again under the claims file's lock: a judge call can be claimed after the drain returned.
         try:
             settled = await asyncio.to_thread(store.delete_claims_if_settled, episode)

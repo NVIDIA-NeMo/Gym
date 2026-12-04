@@ -35,7 +35,6 @@ EXTERNAL_CREDENTIALS = {
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
         {
             "ROSTER_TOKEN": "NVIDIA_MANAGEMENT_ORG_PAT",
-            "MEMBERSHIP_APP_PRIVATE_KEY": "GYM_PR_APP_PRIVATE_KEY",
         },
     ),
     (".github/workflows/request-nvskills-ci.yml", "request"): (
@@ -225,18 +224,20 @@ def test_selected_ref_reviewer_job_uses_the_gym_app() -> None:
 
 
 def test_membership_workflow_preserves_selected_ref_and_credentials() -> None:
-    """Check the membership dispatch, schedule and team and roster credentials."""
+    """Check the membership schedule, the OIDC exchange grant and the roster credential."""
     path = ROOT / ".github/workflows/validate-codeowners-membership.yml"
     membership = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
     assert membership["on"] == {"schedule": [{"cron": "0 13 * * *"}], "workflow_dispatch": ""}
+    assert membership["permissions"] == {"contents": "read"}
     job = membership["jobs"]["validate-codeowners-membership"]
     assert job["uses"] == (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml"
-        "@60ab30e64eef6e68648a3c6c31c7521ac686420b"
+        "@03b8dbf75a54aa539e1af6c1ca8c565540a02b7b"
     )
-    assert job["with"] == {"membership_app_id": "${{ vars.GYM_PR_APP_ID }}"}
+    assert "with" not in job and "environment" not in job
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert job["secrets"] == {
-        "MEMBERSHIP_APP_PRIVATE_KEY": "${{ secrets.GYM_PR_APP_PRIVATE_KEY }}",
+        "OIDC_EXCHANGE_URL": "${{ secrets.OIDC_EXCHANGE_URL }}",
         "ROSTER_TOKEN": "${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}",
         "SLACK_TEAM_CHANNEL_WEBHOOK": "${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}",
     }

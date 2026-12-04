@@ -20,14 +20,18 @@ TEST_VERIFIER_ACCESS = SandboxAccess.model_validate(
 @fixture
 def math_verifier_session(monkeypatch: MonkeyPatch) -> Iterator[None]:
     """Run the worker entrypoint on trusted test inputs in a forked child, without a provider."""
-    from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, checks_in_lent_sandbox
+    from resources_servers.math_with_judge.app import (
+        LibraryJudgeMathResourcesServer,
+        _library_check_result,
+        checks_in_lent_sandbox,
+    )
     from resources_servers.math_with_judge.library_check import check
 
-    actual = LibraryJudgeMathResourcesServer._verify_answer_in_lent_sandbox
+    actual = LibraryJudgeMathResourcesServer._check_in_lent_sandbox
 
     async def check_fixture(
         server: LibraryJudgeMathResourcesServer, access: SandboxAccess, expected: str, generated: str
-    ) -> tuple[float, str | None]:
+    ) -> tuple[float, str | None, str]:
         if access != TEST_VERIFIER_ACCESS:
             return await actual(server, access, expected, generated)
         result = check(
@@ -36,8 +40,8 @@ def math_verifier_session(monkeypatch: MonkeyPatch) -> Iterator[None]:
             timeout_s=server.config.library_verifier_timeout_seconds,
             memory_limit_mb=server.config.library_verifier_memory_limit_mb,
         )
-        return result["reward"], result["extracted_answer"]
+        return _library_check_result(result)
 
-    monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_fixture)
+    monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_check_in_lent_sandbox", check_fixture)
     with checks_in_lent_sandbox(TEST_VERIFIER_ACCESS):
         yield

@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field, PositiveFloat, PositiveInt, PrivateAttr
 from nemo_gym.agents import SandboxPythonRuntime, SandboxRuntimeInstallError, probe_sandbox_platform
 from nemo_gym.config import ConfigError, ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
+    JUDGE_UNPARSEABLE,
     PROVIDER_REQUEST_FAILED,
     PROVIDER_UNAVAILABLE,
     VERIFIER_ERROR,
@@ -58,7 +59,12 @@ from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.server_runtime.owned_sandboxes import is_sandbox_config_error
 from nemo_gym.telemetry import MeteredSemaphore, resources_operation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from nemo_gym.verification import VerifierSandboxPool, call_judge, normalize_math_judge_verdict
+from nemo_gym.verification import JudgeError, VerifierSandboxPool, call_judge, normalize_math_judge_verdict
+from resources_servers.math_with_judge.library_check import (
+    LibraryVerifierError,
+    LibraryVerifierTimeout,
+    boxed_reference,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -138,8 +144,8 @@ class LibraryJudgeMathVerifyRequest(LibraryJudgeMathRunRequest, BaseVerifyReques
 class JudgeEvaluation(BaseModel):
     responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     response: NeMoGymResponse
-    # The verdict the reply gave, `[[A=B]]` or `[[A!=B]]`, or `judge_parsing_error` when it gave none. A reply without
-    # a verdict still scores as unequal, and the saved label lets recovery re-judge it instead of keeping that zero.
+    # The verdict the reply gave, `[[A=B]]` or `[[A!=B]]`. A reply without one raises JudgeError, which masks the row;
+    # `judge_parsing_error` appears only on rows saved by earlier versions, which recovery re-judges.
     # Servers that parse their own verdict (physics_judge, math_with_autograder, ugphysics_judge) build this model
     # without a label. Recovery reads a saved null label as a judge that gave no verdict, so an unset label is left
     # out and their evaluations are saved as before the field existed.
@@ -393,6 +399,29 @@ def _prepare_format_tolerant_response(response: str) -> str:
     return _repair_final_unclosed_box(_normalize_unicode_digits(response))
 
 
+def _library_check_result(result: dict[str, Any]) -> tuple[float, str | None, str]:
+    if not isinstance(result, dict):
+        raise ValueError("expected a Math-Verify result object")
+    outcome = result.get("outcome", "checked")
+    if outcome == "error":
+        raise LibraryVerifierError(result["error"])
+    if outcome not in ("checked", "timeout", "crashed"):
+        raise ValueError(f"unexpected Math-Verify outcome {outcome!r}")
+    return float(result["reward"]), result["extracted_answer"], outcome
+
+
+def _judge_refused_prompt(judge_response: NeMoGymResponse) -> bool:
+    """Whether the judge reported a length stop before producing any output token."""
+    usage = judge_response.usage
+    details = judge_response.incomplete_details
+    return (
+        details is not None
+        and details.reason == "max_output_tokens"
+        and usage is not None
+        and usage.output_tokens == 0
+    )
+
+
 class _RuntimeBuildError(RuntimeError):
     """This host cannot build the check's runtime (no uv, no download, no wheel).
 
@@ -574,6 +603,18 @@ Example output: "My final verdict is different [[A!=B]]"."""
         except InconclusiveCheck as error:
             LOG.warning("math_with_judge could not check the answer in its verifier sandbox: %s", error)
             return LibraryJudgeMathVerifyResponse(**body.model_dump(), **error.masked_grade())
+        except LibraryVerifierError as error:
+            # math-verify failed and no judge graded the answer in its place: the zero would not be a measurement.
+            return LibraryJudgeMathVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                extracted_answer=None,
+                library_reward=0.0,
+                judge_evaluations=None,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=str(error),
+            )
         return LibraryJudgeMathVerifyResponse(
             **body.model_dump(),
             reward=reward,
@@ -606,9 +647,24 @@ Example output: "My final verdict is different [[A!=B]]"."""
         if answer_candidate is None or not answer_candidate.strip():
             return 0.0, None, 0.0, None
 
-        library_reward, extracted_answer = await self._verify_answer_with_library_async(
-            expected_answer, verification_response
-        )
+        try:
+            library_reward, extracted_answer = await self._verify_answer_with_library_async(
+                expected_answer, verification_response, raise_on_failure=True
+            )
+        except LibraryVerifierError as error:
+            if not self.config.should_use_judge:
+                if not isinstance(error, LibraryVerifierTimeout):
+                    raise
+                # The timed-out child cannot check the reference. Use a fresh, equally bounded child.
+                gold = boxed_reference(expected_answer)
+                gold_reward, gold_extracted = await self._verify_answer_with_library_async(expected_answer, gold)
+                if gold_reward != 1.0:
+                    raise
+                if verification_response == gold:
+                    return gold_reward, gold_extracted, gold_reward, None
+                return 0.0, None, 0.0, None
+            # The judge grades the answer in math-verify's place.
+            library_reward, extracted_answer = 0.0, None
         if not self.config.should_use_judge or library_reward > 0.5:
             return library_reward, extracted_answer, library_reward, None
 
@@ -618,8 +674,21 @@ Example output: "My final verdict is different [[A!=B]]"."""
         return judge_reward, extracted_answer, library_reward, judge_evaluations
 
     async def _verify_answer_with_library_async(
-        self, expected_answer: str, generated_answer: str
+        self, expected_answer: str, generated_answer: str, *, raise_on_failure: bool = False
     ) -> tuple[float, Optional[str]]:
+        """Grade with math-verify in a child process.
+
+        A failed verification (``LibraryVerifierError``) raises with ``raise_on_failure``, which this server's own
+        grading sets; otherwise it scores 0.0, as subclasses that grade with their own ``_verify_answer`` expect.
+        """
+        try:
+            return await self._grade_with_library(expected_answer, generated_answer)
+        except LibraryVerifierError:
+            if raise_on_failure:
+                raise
+            return 0.0, None
+
+    async def _grade_with_library(self, expected_answer: str, generated_answer: str) -> tuple[float, Optional[str]]:
         lent = _LENT_SANDBOX.get()
         if lent is not None:
             return await self._verify_answer_in_lent_sandbox(lent, expected_answer, generated_answer)
@@ -633,7 +702,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
         """Run the Math-Verify check in the sandbox lent to /verify, and release the client; its owner stops it.
 
         The check's Python runtime is installed there first unless the sandbox already has it. The check scores an
-        answer that times out or crashes its child 0, as this server's own check does. At most
+        answer using the same failure and reference checks as an owned sandbox. At most
         ``library_verifier_max_concurrency`` checks install or run at once, as for this server's own check.
 
         Raises:
@@ -690,6 +759,11 @@ Example output: "My final verdict is different [[A!=B]]"."""
             self._inconclusive_in_a_row, self._last_inconclusive_at = 0, None
             if outcome in ("timeout", "crashed"):
                 operation.outcome = outcome
+                if outcome == "timeout":
+                    raise LibraryVerifierTimeout(
+                        f"math-verify did not finish within {self.config.library_verifier_timeout_seconds} s"
+                    )
+                raise LibraryVerifierError("math-verify child exited without a result")
             return reward, extracted_answer
 
     async def _check_in_lent_sandbox(
@@ -734,7 +808,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     PROVIDER_UNAVAILABLE, f"starting a verifier sandbox failed: {error!r}"
                 ) from error
             result = await self._check_in_sandbox(use.sandbox, expected_answer, generated_answer)
-            use.reusable = True
+            use.reusable = result[2] == "checked"
             return result
 
     async def _check_in_sandbox(
@@ -808,7 +882,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
             if result.return_code != 0 or not lines:
                 raise ValueError(f"exit {result.return_code}")
             outcome = json.loads(lines[-1])
-            return float(outcome["reward"]), outcome["extracted_answer"], str(outcome.get("outcome", "checked"))
+            return _library_check_result(outcome)
         except (ValueError, KeyError, TypeError) as error:
             raise InconclusiveCheck(
                 VERIFIER_ERROR, f"the check failed ({error}): {(result.stderr or '')[-2000:]}"
@@ -864,14 +938,25 @@ Example output: "My final verdict is different [[A!=B]]"."""
             json=responses_create_params,
             response_model=NeMoGymResponse,
         )
-        # Currently, for all the cases in which the response from the LLM judge
-        # does not conform to the expected format, the judge's evaluation is
-        # treated as if the answers are not equal.  This may not be ideal, but it
-        # is intended to minimize the number of failures for verify requests.
-        # The evaluation records that it found no verdict, so the zero is not mistaken for a grade.
-        verdict_label = self.JUDGE_PARSING_ERROR_LABEL
-        last_output = judge_response.output[-1]
-        last_content = last_output.content[-1] if last_output.type == "message" else None
+        if _judge_refused_prompt(judge_response):
+            # The answer, which the policy controls, did not fit the judge's window: it scores as not equal. This
+            # check runs before the cut-reply check below, which masks the row.
+            return False, JudgeEvaluation(responses_create_params=responses_create_params, response=judge_response)
+        # A reply cut at the judge's own output limit, or one that names no verdict (only reasoning, a refusal, or
+        # text without a label), is no grade: the judge failed, not the answer. JudgeError makes judge_failsafe mask
+        # the row as judge_unparseable, and recovery re-judges it from the saved answer.
+        if judge_response.status == "incomplete" or judge_response.incomplete_details is not None:
+            reason = judge_response.incomplete_details.reason if judge_response.incomplete_details else None
+            raise JudgeError(
+                f"math judge reply was cut off ({reason or 'incomplete'})", failure_kind=JUDGE_UNPARSEABLE
+            )
+        verdict_label = None
+        last_output = judge_response.output[-1] if judge_response.output else None
+        last_content = (
+            last_output.content[-1]
+            if last_output is not None and last_output.type == "message" and last_output.content
+            else None
+        )
         if last_content is not None and last_content.type == "output_text":
             output_text = normalize_math_judge_verdict(last_content.text)
             equal_choice_position = output_text.rfind(self.JUDGE_EQUAL_LABEL)
@@ -882,6 +967,14 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     if equal_choice_position > not_equal_choice_position
                     else self.JUDGE_NOT_EQUAL_LABEL
                 )
+        if verdict_label is None:
+            reply = (
+                last_content.text[-500:] if last_content is not None and last_content.type == "output_text" else None
+            )
+            raise JudgeError(
+                f"math judge reply names neither {self.JUDGE_EQUAL_LABEL} nor {self.JUDGE_NOT_EQUAL_LABEL}: {reply!r}",
+                failure_kind=JUDGE_UNPARSEABLE,
+            )
         judge_evaluation = JudgeEvaluation(
             responses_create_params=responses_create_params, response=judge_response, verdict_label=verdict_label
         )

@@ -150,7 +150,9 @@ def normalize_tool_name(name: str, server_name: Optional[str] = None) -> str:
 
 
 # Tool names that would collide with the resources server's own endpoints if advertised over MCP.
-RESERVED_MCP_TOOL_NAMES = frozenset({"verify", "seed_session", "close_session", "aggregate_metrics", "mcp"})
+RESERVED_MCP_TOOL_NAMES = frozenset(
+    {"verify", "seed_session", "prepare_sandbox", "close_session", "aggregate_metrics", "mcp"}
+)
 
 
 class ReverifyMode(str, Enum):
@@ -433,7 +435,7 @@ class ResourcesSeedSessionResponse(BaseModel):
             result.pop("sandbox_group", None)
         if self.verifier_group is None:
             result.pop("verifier_group", None)
-        if self.verifier_mode == "none":
+        if self.verifier_mode == "none" and "verifier_mode" not in self.model_fields_set:
             result.pop("verifier_mode", None)
         return result
 
@@ -1273,7 +1275,9 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         group = self.sandbox_group(body)
         if self._prepares_sandbox():
             group = (group or SandboxGroupSpec()).model_copy(update={"prepare": True})
-        declaration = {"sandbox_group": group, "verifier_mode": self.verifier_mode}
+        declaration: dict[str, Any] = {"sandbox_group": group}
+        if self.verifier_mode != "none":
+            declaration["verifier_mode"] = self.verifier_mode
         if (verifier := self.verifier_group(body)) is not None:
             declaration["verifier_group"] = verifier
         return declaration

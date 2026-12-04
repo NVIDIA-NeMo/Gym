@@ -116,6 +116,7 @@ from nemo_gym.sandbox.providers.base import (
     ConnectableProvider,
     NetworkRule,
     SandboxProvider,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotInUseError,
     SandboxSnapshotNotFoundError,
     SandboxSpec,
@@ -511,7 +512,7 @@ def is_sandbox_config_error(error: BaseException) -> bool:
     The Environment Server fails an attempt on such an error for good, and so does a Resources Server that starts its
     own verifier sandbox. Any other failure to start one, such as an unreachable provider, may pass on a retry.
     """
-    return isinstance(error, (ConfigError, ValueError, ImportError))
+    return isinstance(error, (ConfigError, ValueError, ImportError, SandboxProviderOptionTypeError))
 
 
 def check_provider(

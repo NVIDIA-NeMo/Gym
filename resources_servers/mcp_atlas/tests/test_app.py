@@ -10,6 +10,7 @@ import orjson
 import pytest
 from aiohttp import web
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
@@ -418,7 +419,7 @@ async def test_verify_passes_at_threshold_and_reports_coverage(environment) -> N
     result = await server.verify(http_request(), verify_body("Created 2013; domain from about 2006."))
     assert result.coverage == 0.75
     assert result.reward == 1.0
-    assert result.passed_at_0_50 is True
+    assert result.passed is True and result.passed_at_0_50 is True
     assert result.n_claims == 2
     assert result.mask_sample is False and result.failure_kind is None
     assert "s1" not in server._rollouts
@@ -431,7 +432,50 @@ async def test_verify_below_threshold_scores_zero(environment) -> None:
     result = await server.verify(http_request(), verify_body("Created 2013."))
     assert result.coverage == 0.5
     assert result.reward == 0.0
-    assert result.passed_at_0_50 is True
+    assert result.passed is False and result.passed_at_0_50 is True
+    assert result.reward_mode == "pass"
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "coverage", "passed"),
+    [(("fulfilled", "not_fulfilled"), 0.5, False), (("fulfilled", "partially_fulfilled"), 0.75, True)],
+)
+async def test_coverage_reward_mode_rewards_the_coverage_and_still_reports_the_pass(
+    environment, outcomes, coverage, passed
+) -> None:
+    _, url = environment
+    server = make_server(url, judge_client(*outcomes), reward_mode="coverage")
+    await seed(server)
+    result = await server.verify(http_request(), verify_body("Created 2013; domain from about 2006."))
+    assert result.reward == result.coverage == coverage
+    assert result.passed is passed
+    assert result.reward_mode == "coverage"
+
+
+async def test_coverage_reward_mode_scores_an_empty_answer_zero(environment) -> None:
+    _, url = environment
+    server = make_server(url, judge_client(), reward_mode="coverage")
+    await seed(server)
+    result = await server.verify(http_request(), verify_body(""))
+    assert (result.reward, result.coverage, result.passed) == (0.0, 0.0, False)
+
+
+def test_an_unknown_reward_mode_stops_startup() -> None:
+    with pytest.raises(ValidationError, match="reward_mode"):
+        make_server("http://unused", judge_client(), reward_mode="graded")
+
+
+async def test_reverify_recomputes_the_reward_in_the_servers_reward_mode(environment) -> None:
+    """A row saved by a pass-mode run, re-judged by a coverage-mode server, takes that server's reward."""
+    _, url = environment
+    first = make_server(url, judge_client("fulfilled", "not_fulfilled"))
+    await seed(first)
+    saved = await first.verify(http_request(), verify_body("Created 2013."))
+    assert (saved.reward, saved.reward_mode) == (0.0, "pass")
+    second = make_server(url, judge_client("fulfilled", "not_fulfilled"), reward_mode="coverage")
+    body = MCPAtlasVerifyRequest.model_validate(saved.model_dump())
+    again = await second.verify(SimpleNamespace(session={}, cookies={}), body)
+    assert (again.reward, again.reward_mode, again.passed) == (0.5, "coverage", False)
 
 
 async def test_empty_answer_scores_zero_without_the_judge(environment) -> None:
