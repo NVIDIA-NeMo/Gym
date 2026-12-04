@@ -1770,7 +1770,9 @@ the check."""
                     "vision2code",
                 }:
                     continue
-                if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
+                if kind == "misalignment_monitor" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "monitor_evidence", "app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
                 elif kind == "partner_if" and resource.get("entrypoint") == "prime_app.py":
                     package, entrypoint = "partner_if_swe", "prime_app.py"
@@ -1833,6 +1835,9 @@ the check."""
                         & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
                     }
                     owner["legacy_resources_class"] = video_resources[kind]
+                if kind == "misalignment_monitor":
+                    owner = {key: settings[key] for key in ("sandbox_provider", "sandbox_config") if key in settings}
+                    public_keys = settings.keys() - {"sandbox_provider", "sandbox_config"}
                 if kind == "officeenv_sandbox":
                     # OfficeEnv owns the world, file API and MCP grants; its private owner receives only execution settings.
                     owner = {

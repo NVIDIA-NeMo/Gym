@@ -391,6 +391,7 @@ class _ConfiguredServer(NamedTuple):
 def _workspace_trial_tokens(servers: list[_ConfiguredServer]) -> dict[str, str]:
     """Share a deployment credential between each workspace owner and its configured front end."""
     packages = {("responses_api_agents", name): package for name, package in WORKSPACE_TRIAL_PACKAGES.items()}
+    packages["resources_servers", "misalignment_monitor"] = "monitor_evidence"
     packages["resources_servers", "officeenv_sandbox"] = "officeenv_sandbox"
     owners = {
         server.top_level_path: server.name

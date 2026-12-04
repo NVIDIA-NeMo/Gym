@@ -245,7 +245,6 @@ class TestSearchCacheWiring:
         assert not server._search_cache.enabled
 
     def test_relative_cache_dir_resolves_against_harness_dir(self, tmp_path, monkeypatch) -> None:
-
         monkeypatch.chdir(tmp_path)  # cwd must not matter
         server = self._server(cache_dir="search_cache_test_relative")
         expected = Path(__file__).resolve().parents[1] / "search_cache_test_relative"
