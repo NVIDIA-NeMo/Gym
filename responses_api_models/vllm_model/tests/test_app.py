@@ -9263,9 +9263,10 @@ class TestFoldNonleadingSystemMessages:
 
     @staticmethod
     def _messages() -> list[dict[str, Any]]:
+        # The Responses conversion merges `instructions` and the leading system/developer messages into one system
+        # message; a harness adds the later ones after a tool turn.
         return [
             {"role": "system", "content": "You are a coding agent."},
-            {"role": "developer", "content": "Prefer small diffs."},
             {"role": "user", "content": "Fix the bug."},
             {
                 "role": "assistant",
@@ -9273,18 +9274,28 @@ class TestFoldNonleadingSystemMessages:
                 "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}],
             },
             {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "developer", "content": "Prefer small diffs."},
             {"role": "system", "content": "Background task finished."},
         ]
 
     def test_leading_system_block_kept_later_system_becomes_user(self) -> None:
         messages = fold_nonleading_system_messages(self._messages())
 
-        assert [m["role"] for m in messages] == ["system", "developer", "user", "assistant", "tool", "user"]
+        assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user", "user"]
         assert messages[-1]["content"] == "Background task finished."  # only the role changes
 
     def test_without_leading_system_every_system_message_is_folded(self) -> None:
         messages = [{"role": "user", "content": "hi"}, {"role": "system", "content": "note"}]
         assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["user", "user"]
+
+    def test_leading_system_and_developer_messages_are_kept(self) -> None:
+        # A Chat Completions request is not converted, so it can reach the fold with several leading messages.
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "user", "content": "Fix the bug."},
+        ]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["system", "developer", "user"]
 
     def test_preprocess_applies_fold_only_when_enabled(self) -> None:
         default = self._model()._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
@@ -9293,12 +9304,12 @@ class TestFoldNonleadingSystemMessages:
         folded = self._model(fold_nonleading_system_messages=True)._preprocess_chat_completion_create_params(
             MagicMock(), {"messages": self._messages()}
         )
-        assert [m["role"] for m in folded["messages"]] == ["system", "developer", "user", "assistant", "tool", "user"]
+        assert [m["role"] for m in folded["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
 
     def test_fold_runs_after_developer_to_system_replacement(self) -> None:
         model = self._model(fold_nonleading_system_messages=True, replace_developer_role_with_system=True)
         result = model._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
-        assert [m["role"] for m in result["messages"]] == ["system", "system", "user", "assistant", "tool", "user"]
+        assert [m["role"] for m in result["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
 
     async def test_responses_native_rejects_fold(self) -> None:
         model = self._model(fold_nonleading_system_messages=True, is_responses_native=True)
