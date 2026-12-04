@@ -48,9 +48,10 @@ from pydantic import BaseModel, Field, model_validator
 from nemo_gym.core.correlation import CorrelationPathError, client_session_id, resolve
 from nemo_gym.core.episode_context import CALLER_SERVER_HEADER, VERIFIER_INVOCATION_HEADER, rollout_context
 from nemo_gym.core.episode_types import EpisodeId
-from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
+from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog, StreamFailureReportReader
 from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
 from nemo_gym.models._checkpoint import (
+    _ANTHROPIC_PING,
     attach_capture_context,
     ledger_removal_refusal,
 )
@@ -1045,7 +1046,8 @@ def _with_report_field(payload: dict[str, Any], report: Optional[dict]) -> dict[
     return payload if report is None else {**payload, FailureHeader.STREAM_FIELD: report}
 
 
-_RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+# A report goes on the event types on which ``StreamFailureReportReader`` accepts one.
+_REPORT_EVENT_TYPES = StreamFailureReportReader._TERMINAL_TYPES
 
 
 def _is_chat_done(event: str | bytes) -> bool:
@@ -1054,7 +1056,8 @@ def _is_chat_done(event: str | bytes) -> bool:
 
 
 def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | bytes:
-    """``event`` with the report added to its data object when it is a terminal Responses event or a Chat chunk."""
+    """``event`` with the report added to its data object when it is a terminal Responses or Messages event or a
+    Chat chunk."""
     if report is None:
         return event
     text = event.decode("utf-8") if isinstance(event, bytes) else event
@@ -1063,7 +1066,7 @@ def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | byt
         if not line.startswith("data: ") or line == "data: [DONE]":
             continue
         payload = json.loads(line[len("data: ") :])
-        if payload.get("type", "chat.completion.chunk") not in _RESPONSES_TERMINAL_EVENTS and "choices" not in payload:
+        if payload.get("type", "chat.completion.chunk") not in _REPORT_EVENT_TYPES and "choices" not in payload:
             return event
         lines[index] = "data: " + json.dumps(_with_report_field(payload, report))
         joined = "\n".join(lines)
@@ -1529,7 +1532,7 @@ class _CaptureMiddleware:
                 chunk = message.get("body", b"") or b""
                 if (
                     chunk
-                    and chunk != _SSE_KEEPALIVE
+                    and chunk not in (_SSE_KEEPALIVE, _ANTHROPIC_PING)
                     # Lifecycle events open a `stream_keepalive_s` stream long before the first output item.
                     and not is_responses_lifecycle_chunk(chunk)
                     and state["ttft_ms"] is None

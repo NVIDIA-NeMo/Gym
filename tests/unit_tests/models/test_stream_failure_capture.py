@@ -47,6 +47,7 @@ _KEEPALIVE_S = 0.005
 _FIRST_INTERVAL_S = 30.0
 _ROLLOUT_ID = "0-0"
 _REQUESTS = {
+    "messages": ("/v1/messages", {"stream": True, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
     "responses": ("/v1/responses", {"stream": True, "input": [{"role": "user", "content": "hi"}]}),
     "chat": ("/v1/chat/completions", {"stream": True, "messages": [{"role": "user", "content": "hi"}]}),
 }
@@ -299,13 +300,14 @@ def test_a_status_that_the_adapter_noted_is_kept_for_a_late_failure(
     assert (late["error_category"], late["upstream_status_code"]) == ("rate_limit", 502)
 
 
+# The Responses route notes no typed failure (``_UNNOTED_ON_RESPONSES``).
+@pytest.mark.parametrize("route", ["messages", "chat"])
 def test_a_late_typed_failure_stays_selected_in_the_saved_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     episode = NgFailureEvent(boundary="resources_server", failure_kind="judge_failed", failure_reason="judge error")
     episode_fields = FailureReportRow.fields(report_for_current_request(episode))
-    # On the chat route: the Responses route notes no typed failure (``_UNNOTED_ON_RESPONSES``).
-    row = _saved_row(tmp_path, monkeypatch, "chat", "typed", keepalive=True, after_keepalive=True, row=episode_fields)
+    row = _saved_row(tmp_path, monkeypatch, route, "typed", keepalive=True, after_keepalive=True, row=episode_fields)
 
     report = ModelCallRecord.model_validate(_saved_call(row)).failure_report
     assert report.failure_id == "final"

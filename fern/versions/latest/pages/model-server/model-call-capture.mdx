@@ -371,22 +371,22 @@ partial reconstruction and is marked `stream_truncated`.
 
 A stream that reports a failure in its terminal event has the HTTP status 200, and its call is saved as
 `upstream_error`. The exception is a stream that opened to keep the connection alive before its backend call
-failed. A `/v1/responses` stream opens with keepalive events when its backend call outlasts
-`stream_keepalive_s`, and a `/v1/chat/completions` stream opens with a keepalive comment when its backend call
-takes longer than 15 seconds. The call of such a stream keeps the `error_category` that the same failure has
-before the stream opens: a late 422 stays a `client_error`, a late 429 a `rate_limit`, and a late timeout on
-`/v1/chat/completions` a `timeout`. Its `status_code` is 200, the status that the client received, and
-`upstream_status_code` holds the HTTP status of the backend when the failure carries one. `local_status_code`
-holds the status of an `HTTPException` that the model server raised itself. The call's `failure_report`
-selects the failure's Gym failure event, when it has one, with its causes. On `/v1/responses` this applies to
-an HTTP error of the backend and to an `HTTPException`. That route reports every other failure as
-`response.failed` with the status 200 before its stream opens too, so such a call is saved as `upstream_error`
-at any time.
+failed. A `/v1/responses` stream opens with keepalive events, and a `/v1/messages` stream with `ping` events,
+when the backend call outlasts `stream_keepalive_s`. A `/v1/chat/completions` stream opens with a keepalive
+comment when its backend call takes longer than 15 seconds. The call of such a stream keeps the
+`error_category` that the same failure has before the stream opens: a late 422 stays a `client_error`, a late
+429 a `rate_limit`, and a late timeout on `/v1/messages` or `/v1/chat/completions` a `timeout`. Its
+`status_code` is 200, the status that the client received, and `upstream_status_code` holds the HTTP status of
+the backend when the failure carries one. The call's `failure_report` selects the failure's Gym failure event,
+when it has one, with its causes. On `/v1/responses` this applies to an HTTP error of the backend and to an
+`HTTPException`. That route reports every other failure as `response.failed` with the status 200 before its
+stream opens too, so such a call is saved as `upstream_error` at any time.
 
-The raw record holds `local_status_code` only for a call with such an `HTTPException`. `ModelCallRecord` and
-the response metadata of a trajectory's model call always have the field and set it to `null` otherwise. The
-agent-timeout retry decision on resume reads `status_code`, `upstream_status_code` and `local_status_code`
-alike, so it decides for a failure after keepalive events as for the same failure before them.
+`local_status_code` holds the status of an `HTTPException` that the model server raised itself and reported in
+such a stream. The raw record holds the key only for such a call. `ModelCallRecord` and the response metadata
+of a trajectory's model call always have the field and set it to `null` otherwise. The agent-timeout retry
+decision on resume reads `status_code`, `upstream_status_code` and `local_status_code` alike, so it decides for
+a failure after keepalive events as for the same failure before them.
 
 ## Configure capture
 
