@@ -714,6 +714,29 @@ class SupportsSandboxSidecars(Protocol):
 
 
 @runtime_checkable
+class SupportsSandboxSidecarServices(Protocol):
+    """Optional provider capability to run each service of a Compose collection as a sidecar of one sandbox.
+
+    For a provider whose sandboxes cannot reach each other (no ``SupportsSandboxNetwork``). The sandbox and its
+    sidecars (``SupportsSandboxSidecars``) share one network namespace, so services reach each other on the
+    loopback address, and the provider keeps every container running without an entrypoint.
+    """
+
+    def container_handle(self, handle: SandboxHandle, sidecar: str | None) -> SandboxHandle:
+        """A handle on one container of ``handle``'s sandbox: the sidecar ``sidecar``, or the main container for ``None``.
+
+        Its commands and file transfers run in that container, and it serializes and connects like the sandbox's
+        own handle. Closing it ends the processes of that container only, as stopping a service's own sandbox
+        would; the sandbox stops as a whole through the handle ``create`` returned.
+        """
+        ...
+
+    async def set_hosts(self, handle: SandboxHandle, hosts: Mapping[str, str]) -> None:
+        """Add hostnames to the hosts file of the container ``handle`` names."""
+        ...
+
+
+@runtime_checkable
 class SupportsSandboxPauseResume(Protocol):
     """Optional provider capability to pause and resume a sandbox.
 

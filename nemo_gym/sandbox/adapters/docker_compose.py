@@ -18,6 +18,7 @@ then resolves its external volumes through that provider's own mapping
 """
 
 import asyncio
+import ipaddress
 import logging
 import re
 import shlex
@@ -47,6 +48,7 @@ from nemo_gym.sandbox.providers import SandboxSpec, create_provider
 from nemo_gym.sandbox.providers.base import (
     COMPOSE_SERVICE_OPTION_FIELDS,
     PLACEMENT_GROUP_KEY,
+    SandboxSidecarSpec,
     SupportsSandboxEndpoint,
     SupportsSandboxNetwork,
     SupportsSandboxPortForwarding,
@@ -54,8 +56,10 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxRuntimeRequirements,
     SupportsSandboxServiceOptions,
     SupportsSandboxSharedStorage,
+    SupportsSandboxSidecarServices,
 )
 from nemo_gym.sandbox.resource_telemetry import record_request
+from nemo_gym.sandbox.utils import upload_bytes
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled
 from nemo_gym.telemetry.span_groups import GymSpanGroup
 
@@ -83,6 +87,16 @@ def _merge_provider_options(*layers: Mapping[str, Any]) -> dict[str, Any]:
             else:
                 merged[key] = list(value) if isinstance(value, tuple) else value
     return merged
+
+
+# The limit on a sidecar service's command, which runs until its sandbox stops. A provider may give a command
+# without a limit a short default one, which would end the service, so the limit is one no sandbox outlives.
+SIDECAR_COMMAND_TIMEOUT_S = 7 * 24 * 3600
+
+
+def _sidecar_name(service: str) -> str:
+    """The container name a service runs under as a sidecar: a lowercase DNS label."""
+    return re.sub(r"[^a-z0-9]+", "-", service.lower()).strip("-")[:63]
 
 
 def _seconds(value: str | int | float) -> float:
@@ -127,6 +141,15 @@ class AsyncSandboxCompose:
 
     ``placement_group`` keeps related collections and external helpers on the same router cell. It defaults
     to this collection's unique project; sharing placement does not share managed volumes or cleanup ownership.
+
+    On a provider whose sandboxes cannot reach each other but that runs sidecars
+    (``SupportsSandboxSidecarServices``), the collection is one sandbox: the ``main`` service,
+    or the document's first one, runs in its main container and every other service in a sidecar. All of
+    them share one network namespace, so service names resolve to the loopback address, two services
+    cannot declare the same port, and ``network_mode: service:<name>`` needs no forwarding. What is set per
+    sandbox (TTL, metadata, provider options, the spec's own sidecars) comes from the spec of the service
+    in the main container. ``services`` still holds one sandbox object per service; stopping a sidecar's
+    leaves the sandbox running until the collection stops.
     """
 
     def __init__(
@@ -151,6 +174,10 @@ class AsyncSandboxCompose:
             name: create_provider(value) if isinstance(value, Mapping) else value
             for name, value in (service_providers or {}).items()
         }
+        # Without networking between sandboxes, the services run as sidecars of one sandbox when the provider can.
+        self._as_sidecars = not isinstance(self.provider, SupportsSandboxNetwork) and isinstance(
+            self.provider, SupportsSandboxSidecarServices
+        )
         self.platform = platform
         self.restart_policies: dict[str, str] = {}
         self.pull_policies: dict[str, str] = {}
@@ -182,6 +209,8 @@ class AsyncSandboxCompose:
         self._stop_task: asyncio.Task | None = None
         self._processes: dict[str, asyncio.Task] = {}
         self._seeds: list[AsyncSandbox] = []
+        # The one sandbox of a sidecar collection; `services` holds a view of each of its containers.
+        self._sidecar_sandbox: AsyncSandbox | None = None
 
     def _load(self):
         return yaml.safe_load(self.compose_file.read_text(encoding="utf-8"))
@@ -359,9 +388,11 @@ class AsyncSandboxCompose:
                     raise NotImplementedError(
                         "Forwarded service network mode cannot declare networks or published ports"
                     )
-                if not isinstance(provider, SupportsSandboxPortForwarding):
-                    raise NotImplementedError("Sandbox provider does not support service network forwarding")
-                provider.validate_port_forwarding()
+                # Sidecars already share the target's network namespace.
+                if not self._as_sidecars:
+                    if not isinstance(provider, SupportsSandboxPortForwarding):
+                        raise NotImplementedError("Sandbox provider does not support service network forwarding")
+                    provider.validate_port_forwarding()
                 dependencies[name].setdefault(target, {"condition": "service_started"})
             for port in service.get("ports", []):
                 if set(port) - {"target", "published", "host_ip", "protocol", "mode"}:
@@ -451,6 +482,13 @@ class AsyncSandboxCompose:
             order = list(TopologicalSorter(dependencies).static_order())
         except CycleError as error:
             raise ValueError("Compose dependency cycle") from error
+        if self._as_sidecars:
+            if self.service_providers:
+                raise NotImplementedError(
+                    f"The {_provider_name(self.provider)} sandbox provider runs a collection's services as sidecars "
+                    "of one sandbox, so a service cannot run on another provider"
+                )
+            return order
         for provider in self._providers():
             if not isinstance(provider, SupportsSandboxNetwork):
                 raise NotImplementedError("Sandbox provider does not support networking between sandboxes")
@@ -529,7 +567,8 @@ class AsyncSandboxCompose:
                     workdir=service.get("working_dir", spec.workdir),
                     resources=resources,
                     ports=tuple(dict.fromkeys(ports)),
-                    entrypoint=["/bin/sh", "-c", "while :; do sleep 3600; done"],
+                    # A provider that runs sidecars keeps every container running itself.
+                    entrypoint=None if self._as_sidecars else ["/bin/sh", "-c", "while :; do sleep 3600; done"],
                     metadata={
                         **spec.metadata,
                         **(service.get("labels") or {}),
@@ -542,13 +581,49 @@ class AsyncSandboxCompose:
                 ),
             }
         for name, service in self.document["services"].items():
-            if service.get("network_mode"):
+            if service.get("network_mode") and not self._as_sidecars:
                 target = service["network_mode"].removeprefix("service:")
                 if not self._plans[target]["spec"].ports:
                     raise ValueError(f"Service {target!r} must expose TCP ports for forwarding")
             for dep, options in (service.get("depends_on") or {}).items():
                 if options.get("condition") == "service_healthy" and self._plans[dep]["health"]["test"][0] == "NONE":
                     raise ValueError(f"Service {name!r} requires {dep!r} healthy, but it has no healthcheck")
+        if self._as_sidecars:
+            port_owners: dict[int, str] = {}
+            for name, plan in self._plans.items():
+                for port in plan["spec"].ports:
+                    if port_owners.setdefault(port, name) != name:
+                        raise ValueError(
+                            f"Services {port_owners[port]!r} and {name!r} both declare port {port}; as sidecars of "
+                            "one sandbox they share its network namespace"
+                        )
+            # Two services, or a service and a sidecar the primary's own spec declares (None here), cannot take
+            # the same container name; the provider would refuse it only once it creates the sandbox.
+            primary = self._primary_service()
+            sidecar_owners: dict[str, str | None] = dict.fromkeys(
+                sidecar.name for sidecar in self._plans[primary]["spec"].sidecars
+            )
+            for name in self._plans:
+                if name == primary:
+                    continue
+                sidecar = _sidecar_name(name)
+                if sidecar in sidecar_owners:
+                    owner = sidecar_owners[sidecar]
+                    taken_by = f"service {owner!r}" if owner else f"a sidecar in the spec of service {primary!r}"
+                    raise ValueError(f"Service {name!r} would run as sidecar {sidecar!r}, the name of {taken_by}")
+                sidecar_owners[sidecar] = name
+
+            # Some providers mount one hosts file in all containers of a sandbox.
+            # Refuse conflicting entries before creating the group.
+            shared_hosts = {}
+            for name, hosts in self._visible_hosts(dict.fromkeys(self._plans, "127.0.0.1")).items():
+                if (self.document["services"][name].get("x-sandbox") or {}).get("hosts") == []:
+                    continue
+                for host, address in hosts.items():
+                    ip = ipaddress.ip_address(address)
+                    previous = shared_hosts.setdefault(host.lower(), ip)
+                    if previous != ip:
+                        raise ValueError(f"Conflicting addresses for shared hostname {host!r}: {previous} and {ip}")
 
     @property
     def _volume_helper(self) -> AsyncSandbox | None:
@@ -942,6 +1017,65 @@ class AsyncSandboxCompose:
         output = (log.stdout or "").strip() if log.return_code == 0 else ""
         return f"last output of its command: {output}" if output else "its command wrote no output"
 
+    def _creation_spec(self, name: str) -> SandboxSpec:
+        """The spec a service is created with. Image setup owns directory creation, including its permissions:
+        neither the provider nor our bootstrap may create the final WORKDIR as root before a Dockerfile's RUN lines."""
+        spec = self._plans[name]["spec"]
+        return replace(spec, workdir=None) if name in self.service_setup else spec
+
+    def _primary_service(self) -> str:
+        """The service that runs in the main container of a sidecar collection's sandbox: ``main`` when the
+        document has one, else its first service."""
+        services = self.document["services"]
+        return "main" if "main" in services else next(iter(services))
+
+    async def _start_as_sidecars(self, resource_requests: Mapping[str, Any]) -> None:
+        """Create the one sandbox of a sidecar collection and a sandbox object per service.
+
+        The primary service's spec is the sandbox's, with every other service added as a sidecar that has its
+        own image, environment and resources. Every declared port is the sandbox's (``_prepare`` refused a port
+        two services declare).
+        """
+        primary = self._primary_service()
+        primary_spec = self._creation_spec(primary)
+        # None is the main container.
+        containers = {name: None if name == primary else _sidecar_name(name) for name in self._plans}
+        sidecars = list(primary_spec.sidecars)
+        for name, container in containers.items():
+            if container is not None:
+                spec = self._plans[name]["spec"]
+                sidecars.append(
+                    SandboxSidecarSpec(name=container, image=spec.image, env=spec.env, resources=spec.resources)
+                )
+        ports = [port for plan in self._plans.values() for port in plan["spec"].ports]
+        self._sidecar_sandbox = AsyncSandbox(
+            self.provider, replace(primary_spec, ports=ports, sidecars=sidecars), owns_provider=False
+        )
+        await self._sidecar_sandbox.start(span_attributes=resource_requests.get(primary))
+        handle = self._sidecar_sandbox._require_handle()
+        for name, container in containers.items():
+            spec = self._creation_spec(name)
+            # Each service is a view of its own container: stopping it ends that container's processes, and the
+            # sandbox, with the other services in it, runs until the collection stops.
+            descriptor = {
+                **await self.provider.serialize_handle(self.provider.container_handle(handle, container)),
+                "workdir": spec.workdir,
+                "ports": list(spec.ports),
+                "user": spec.user,
+            }
+            if container is None:
+                # The sidecars the primary's own spec declared stay reachable through `sidecar(name)`.
+                descriptor["sidecars"] = [
+                    {"name": sidecar.name, "image": sidecar.image, "ports": list(sidecar.ports)}
+                    for sidecar in primary_spec.sidecars
+                ]
+            self.services[name] = await AsyncSandbox.connect(descriptor, provider=self.provider, owns_provider=False)
+            if container is not None:
+                # The primary's files were delivered when the sandbox was created.
+                for path, contents in spec.files.items():
+                    data = contents if isinstance(contents, bytes) else contents.encode("utf-8")
+                    await upload_bytes(self.services[name], path=path, data=data)
+
     async def start(self):
         if self._started or self._closed:
             raise RuntimeError("Compose collection already started or closed")
@@ -967,14 +1101,14 @@ class AsyncSandboxCompose:
                         )
                 if any(service.get("volumes") for service in self.document["services"].values()):
                     await self._prepare_volumes()
+                if self._as_sidecars:
+                    await self._start_as_sidecars(resource_requests)
                 for name in order:
                     provider = self._provider_for(name)
                     spec = self._plans[name]["spec"]
-                    # Image setup owns directory creation, including its permissions. Do not let the provider
-                    # or our bootstrap create the final WORKDIR as root before a Dockerfile's RUN lines.
-                    creation_spec = replace(spec, workdir=None) if name in self.service_setup else spec
-                    self.services[name] = AsyncSandbox(provider, creation_spec, owns_provider=False)
-                    await self.services[name].start(span_attributes=resource_requests.get(name))
+                    if not self._as_sidecars:
+                        self.services[name] = AsyncSandbox(provider, self._creation_spec(name), owns_provider=False)
+                        await self.services[name].start(span_attributes=resource_requests.get(name))
                     if name not in self.service_setup:
                         await self._create_workdir(name)
                     service = self.document["services"][name]
@@ -999,7 +1133,11 @@ class AsyncSandboxCompose:
                 if self.services:
                     addresses: dict[str, str] = {}
                     for name, sandbox in self.services.items():
-                        addresses[name] = await self._provider_for(name).network_address(sandbox._require_handle())
+                        addresses[name] = (
+                            "127.0.0.1"
+                            if self._as_sidecars
+                            else await self._provider_for(name).network_address(sandbox._require_handle())
+                        )
                     visible = self._visible_hosts(addresses)
                     hosts = {name: addresses[name] for name in self.services}
                     for name, sandbox in self.services.items():
@@ -1022,6 +1160,7 @@ class AsyncSandboxCompose:
                             plan["resolved_env"][key] = url._replace(netloc=authority).geturl()
                         if options.get("hosts") != []:
                             await self._provider_for(name).set_hosts(sandbox._require_handle(), visible[name])
+                command_timeout_s = SIDECAR_COMMAND_TIMEOUT_S if self._as_sidecars else None
                 for name in order:
                     service = self.document["services"][name]
                     for dep, options in (service.get("depends_on") or {}).items():
@@ -1031,7 +1170,7 @@ class AsyncSandboxCompose:
                     result = await self.services[name].exec(f"mkdir -p {runtime} && chmod 777 {runtime}")
                     if result.return_code:
                         raise RuntimeError(f"Cannot initialize service {name!r}: {result.stderr or result.stdout}")
-                    if service.get("network_mode"):
+                    if service.get("network_mode") and not self._as_sidecars:
                         target = service["network_mode"].removeprefix("service:")
                         ports = self._plans[target]["spec"].ports
                         ready = runtime + "/forwarding-ready"
@@ -1059,7 +1198,7 @@ class AsyncSandboxCompose:
                             f"sh {runtime}/run.sh >{runtime}/log 2>&1 </dev/null",
                             user=plan["user"],
                             env=plan.get("resolved_env"),
-                            timeout_s=None,
+                            timeout_s=command_timeout_s,
                         )
                     )
                     self._processes[name] = process
@@ -1107,7 +1246,9 @@ class AsyncSandboxCompose:
         """Connect to all members without provisioning or restarting services.
 
         Like AsyncSandbox.connect, stop() closes the connected sandboxes using
-        provider semantics. The creator retains ownership of managed-volume
+        provider semantics. For services that are sidecars of one sandbox, that
+        ends each container's processes and leaves the sandbox running: only
+        the creator's stop() shuts it down. The creator retains ownership of managed-volume
         cleanup and running service/forwarding tasks and must also call stop().
         ``service_providers`` names the provider of members that live on another
         one, as it did at start.
@@ -1159,7 +1300,11 @@ class AsyncSandboxCompose:
             process.cancel()
         await asyncio.gather(*self._processes.values(), return_exceptions=True)
         errors = []
-        for sandbox in [*reversed(list(self.services.values())), *self._seeds]:
+        sandboxes = [*reversed(list(self.services.values())), *self._seeds]
+        if self._sidecar_sandbox is not None:
+            # The services are containers of this one sandbox: stopping it stops them all.
+            sandboxes = [self._sidecar_sandbox]
+        for sandbox in sandboxes:
             try:
                 await sandbox.stop()
             except Exception as error:
@@ -1176,6 +1321,9 @@ class AsyncSandboxCompose:
                 del self._volume_helpers[key]
             except Exception as error:
                 errors.append(error)
+        if errors:
+            # The providers stay open: the next stop reaches the sandboxes that are still up through them.
+            raise ExceptionGroup("Compose cleanup failed", errors)
         for provider in self._providers():
             try:
                 await provider.aclose()
