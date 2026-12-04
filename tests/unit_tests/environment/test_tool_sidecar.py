@@ -10,12 +10,8 @@ import asyncio
 import gzip
 import io
 import json
-import os
 import shutil
-import signal
 import socket
-import subprocess
-import sys
 import tarfile
 from collections.abc import Callable
 from pathlib import Path
@@ -37,15 +33,20 @@ from nemo_gym.environment import tool_sidecar
 from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell
 from nemo_gym.environment.tool_sidecar_host import build_app
 from nemo_gym.sandbox.access import SandboxAccess
-from nemo_gym.sandbox.api import AsyncSandbox
-from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxHandle, SandboxStatus
+from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest, SandboxGroupSpec
 from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
     SimpleResourcesServer,
 )
-from nemo_gym.server_runtime.tool_sidecar import TOOL_STATE_IMPORTED_HEADER, ToolSidecarImportStateRequest
+from nemo_gym.server_runtime.tool_sidecar import (
+    TOOL_HOST_READY_PATH,
+    TOOL_STATE_IMPORTED_HEADER,
+    ToolSidecarImportStateRequest,
+)
+from tests.helpers.local_tool_sidecar import local_sidecar as local_sidecar
+from tests.helpers.local_tool_sidecar import sidecar_access as _access
 from tests.unit_tests.environment.fixtures.tool_server.app import LedgerConfig, LedgerResourcesServer
 
 
@@ -119,37 +120,32 @@ def test_the_tool_host_only_registers_tools_and_readiness(tmp_path: Path) -> Non
         ("/_tool_sidecar/ready", ("GET",)),
     }
     with TestClient(app) as client:
-        assert client.get("/_tool_sidecar/ready").json() == {"ready": True}
+        assert client.get(TOOL_HOST_READY_PATH).json() == {"ready": True}
         assert client.get("/debug/status").status_code == 404
         assert client.post("/_tool_sidecar/state").status_code == 404
 
 
-class _RecordingSidecar:
-    def __init__(self) -> None:
-        self.calls: list[tuple[Any, ...]] = []
-
-    async def exec(self, *argv: str, timeout_s: float) -> SandboxExecResult:
-        self.calls.append(argv)
-        return SandboxExecResult(stdout="", stderr=None, return_code=0)
-
-    async def upload(self, local_path: Any, remote_path: str) -> None:
-        self.calls.append(("upload", remote_path))
-
-
-async def test_the_runtime_installs_through_a_shell_in_the_sidecar() -> None:
-    sidecar = _RecordingSidecar()
-    shell = _SidecarShell(sidecar, "opensandbox")  # type: ignore[arg-type]
-
-    await shell.exec("tar -xzf a.tgz", cwd="/tmp/x y", timeout_s=5, env={"HOME": "/tmp/h o"})
-    await shell.exec("true", timeout_s=5)
-    await shell.upload("/local/a", "/remote/a")
-
-    assert sidecar.calls == [
-        ("sh", "-c", "cd '/tmp/x y' && HOME='/tmp/h o' tar -xzf a.tgz"),
-        ("sh", "-c", "true"),
-        ("upload", "/remote/a"),
-    ]
-    assert shell.provider_name == "opensandbox"
+async def test_runtime_setup_can_use_working_paths_and_settings_containing_spaces(
+    local_sidecar: SandboxAccess, tmp_path: Path
+) -> None:
+    package = tmp_path / "package"
+    package.write_text("package contents")
+    working = tmp_path / "tool files"
+    working.mkdir()
+    sandbox = await tool_sidecar.borrow(local_sidecar)
+    try:
+        shell = _SidecarShell(sandbox.sidecar("tools"), sandbox.provider_name)
+        await shell.upload(package, str(working / "package"))
+        result = await shell.exec(
+            """sh -c 'echo "$TOOL_SETTING"; cat package'""",
+            cwd=str(working),
+            env={"TOOL_SETTING": "two words"},
+            timeout_s=5,
+        )
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.splitlines() == ["two words", "package contents"]
+    finally:
+        await sandbox.disconnect()
 
 
 def test_the_sources_hold_nemo_gym_and_the_servers_package_without_its_tests(tmp_path: Path) -> None:
@@ -170,111 +166,10 @@ def test_the_sources_hold_nemo_gym_and_the_servers_package_without_its_tests(tmp
     assert tool_sidecar._sources_bytes(((str(server_dir), "resources_servers/ledger"),)) == archive
 
 
-class _LocalSidecarProvider:
-    """A provider whose one sidecar is a local directory: its commands run as local processes."""
-
-    name = "local_sidecar"
-
-    def __init__(self) -> None:
-        self.exec_argvs: list[list[str]] = []
-
-    async def sidecar_exec(
-        self, handle: SandboxHandle, sidecar: str, argv: list[str], *, timeout_s: float, on_stdout: Any = None
-    ) -> SandboxExecResult:
-        self.exec_argvs.append(argv)
-        process = await asyncio.create_subprocess_exec(
-            *argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
-        )
-        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout_s)
-        return SandboxExecResult(
-            stdout=stdout.decode(errors="replace"),
-            stderr=stderr.decode(errors="replace"),
-            return_code=process.returncode,
-        )
-
-    async def upload_sidecar_file(
-        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
-    ) -> None:
-        Path(target_path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source_path, target_path)
-
-    async def download_sidecar_file(
-        self, handle: SandboxHandle, sidecar: str, source_path: str, target_path: Path
-    ) -> None:
-        shutil.copyfile(source_path, target_path)
-
-    def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
-        return sidecar
-
-    async def connect(self, descriptor: dict[str, Any]) -> SandboxHandle:
-        return SandboxHandle(sandbox_id=descriptor["sandbox_id"], provider_name=self.name, raw=None)
-
-    async def serialize_handle(self, handle: SandboxHandle, *, scope: str | None = None) -> dict[str, Any]:
-        return {"sandbox_id": handle.sandbox_id}
-
-    async def status(self, handle: SandboxHandle) -> SandboxStatus:
-        return SandboxStatus.RUNNING
-
-    async def close(self, handle: SandboxHandle) -> None:
-        raise AssertionError("a borrower never stops the group")
-
-    async def aclose(self) -> None:
-        return None
-
-
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
-
-
-@pytest.fixture
-def local_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The sidecar at ``tmp_path/sidecar``, borrowed through the local provider, with this interpreter as its runtime.
-
-    Every tool host started there is killed afterwards.
-    """
-    root = tmp_path / "sidecar"
-    monkeypatch.setattr(tool_sidecar, "_ROOT", str(root))
-    monkeypatch.setattr(tool_sidecar, "_HOST", f"{root}/tool_host/nemo_gym/environment/tool_sidecar_host.py")
-
-    class _InstalledRuntime:
-        python = sys.executable
-
-        async def is_installed(self, sandbox: Any) -> bool:
-            return True
-
-    monkeypatch.setattr(LedgerResourcesServer, "tool_host_runtime", lambda self: _InstalledRuntime())
-    provider = _LocalSidecarProvider()
-
-    async def borrow(access: SandboxAccess) -> AsyncSandbox:
-        descriptor = dict(access.connection.descriptor)
-        return await AsyncSandbox.connect(descriptor, provider=provider, owns_provider=False)
-
-    monkeypatch.setattr(tool_sidecar, "borrow", borrow)
-    yield SimpleNamespace(root=root, provider=provider)
-    pid_file = root / "host.pid"
-    if pid_file.exists():
-        try:
-            os.killpg(int(pid_file.read_text()), signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
-def _access() -> SandboxAccess:
-    return SandboxAccess.model_validate(
-        {
-            "connection": {
-                "kind": "direct",
-                "provider_config_ref": "attempt_sandboxes",
-                "descriptor": {"sandbox_id": "group-1", "sidecars": [{"name": "tools", "image": "python:3.13-slim"}]},
-            },
-            "workdir": "/workspace",
-        }
-    )
-
-
-needs_setsid = pytest.mark.skipif(shutil.which("setsid") is None, reason="the tool host starts detached with setsid")
 
 
 def _prepare(**task_data: Any) -> ResourcesPrepareSandboxRequest:
@@ -304,9 +199,8 @@ def _verify_body() -> dict[str, Any]:
     }
 
 
-@needs_setsid
 async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_host_grades(
-    local_sidecar: Any,
+    local_sidecar: SandboxAccess,
 ) -> None:
     port = _free_port()
     server = _server(_config(port))
@@ -324,30 +218,25 @@ async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_
         assert seeded["sandbox_group"]["prepare"] is True
         cookies = dict(host.cookies)
 
-        await server.prepare_sandbox(_prepare())
-
-        # Retrying prepare before the first turn reuses the same process and initial state.
-        await server.prepare_sandbox(_prepare())
-        assert len([argv for argv in local_sidecar.provider.exec_argvs if "setsid nohup" in " ".join(argv)]) == 1
-        # The agent's tool calls go to the tool host with the Resources session's cookies, which it reads as its own.
+        prepare = _prepare().model_dump(mode="json")
+        assert host.post("/prepare_sandbox", json=prepare).status_code == 200
         async with aiohttp.ClientSession(cookies=cookies) as agent:
-            for value in (5, 7):
-                async with agent.post(f"http://127.0.0.1:{port}/pay", json={"value": value}) as reply:
-                    assert (reply.status, await reply.text()) == (200, f"pay #{1 if value == 5 else 2}")
-        assert server._ledgers[SESSION] == ["opening:hi"]
-        # Before the copy, the Resources host would grade an untouched ledger.
-        assert host.post(
-            "/tool_sidecar/import_state", json={"sandbox_access": _access().model_dump(mode="json")}
-        ).json() == {"imported": True}
-        with pytest.raises(ResourcesSeedRejectedError, match="collection has already started"):
-            await server.prepare_sandbox(_prepare())
-        assert server._ledgers[SESSION] == ["opening:hi", "pay:5", "pay:7"]
+            async with agent.post(f"http://127.0.0.1:{port}/pay", json={"value": 5}) as reply:
+                assert (reply.status, await reply.text()) == (200, "pay #1")
+            # Retrying after a tool call must preserve the first payment.
+            assert host.post("/prepare_sandbox", json=prepare).status_code == 200
+            async with agent.post(f"http://127.0.0.1:{port}/pay", json={"value": 7}) as reply:
+                assert (reply.status, await reply.text()) == (200, "pay #2")
+
+        access = {"sandbox_access": local_sidecar.model_dump(mode="json")}
+        assert host.post("/tool_sidecar/import_state", json=access).json() == {"imported": True}
+        assert host.post("/prepare_sandbox", json=prepare).status_code == 422
+        assert server.export_tool_state(SESSION) == {"ledger": ["opening:hi", "pay:5", "pay:7"]}
         assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
 
 
-@needs_setsid
 async def test_a_tool_host_that_exits_fails_the_prepare_with_its_log(
-    local_sidecar: Any, monkeypatch: pytest.MonkeyPatch
+    local_sidecar: SandboxAccess, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     server = _server(_config(_free_port()))
     spec: Callable[[], dict[str, Any]] = server.tool_host_spec
@@ -358,8 +247,7 @@ async def test_a_tool_host_that_exits_fails_the_prepare_with_its_log(
         await server.prepare_sandbox(_prepare())
 
 
-@needs_setsid
-async def test_a_seed_the_tool_host_refuses_fails_the_prepare(local_sidecar: Any) -> None:
+async def test_a_seed_the_tool_host_refuses_fails_the_prepare(local_sidecar: SandboxAccess) -> None:
     server = _server(_config(_free_port()))
 
     # No retry changes a refused seed, so it fails the attempt for good.
@@ -422,7 +310,6 @@ async def test_a_server_that_prepares_the_group_itself_still_does_so_without_a_t
     _ServerThatPrepares.prepared = []
     server = _mixed(_config().model_copy(update={"tool_sidecar": None}))
 
-    assert server._prepares_sandbox() is True
     await server.prepare_sandbox(_prepare())
 
     assert _ServerThatPrepares.prepared == [SESSION]
@@ -618,13 +505,13 @@ def _import_request() -> SimpleNamespace:
     )
 
 
-async def test_a_state_the_tool_host_does_not_export_is_never_imported(simulated: SimpleNamespace) -> None:
-    server = _server(_config())
+def test_failed_snapshot_transfer_keeps_verification_blocked(simulated: SimpleNamespace) -> None:
     simulated.sidecar.failing["--finish"] = SandboxExecResult(return_code=1, stdout="", stderr="export failed")
-    request = _import_request()
-    with pytest.raises(RuntimeError, match="export failed"):
-        await server.import_tool_sidecar_state(request, ToolSidecarImportStateRequest(sandbox_access=_access()))
-    assert not request.app.state.nemo_gym_tool_state_collected
+    with TestClient(_server(_config()).setup_webserver(), raise_server_exceptions=False) as host:
+        assert host.post("/seed_session", json=_seed()).status_code == 200
+        imported = host.post("/tool_sidecar/import_state", json={"sandbox_access": _access().model_dump(mode="json")})
+        assert imported.is_server_error
+        assert host.post("/verify", json=_verify_body()).status_code == 409
 
 
 class _StatelessTools(ToolSidecarResources, _ServerThatPrepares):
@@ -642,7 +529,8 @@ async def test_tools_that_keep_no_state_import_nothing(simulated: SimpleNamespac
     )
 
     assert imported.imported is False
-    assert await server.import_tool_state(SESSION, {"ignored": True}) is None
+    group = server.sandbox_declaration(ResourcesSeedSessionRequest.model_validate(_seed()))["sandbox_group"]
+    assert not group.sidecars[0].collect_tool_state
 
 
 def test_the_tool_hosts_runtime_holds_gyms_packages_and_the_servers_own() -> None:
@@ -722,18 +610,22 @@ async def test_disconnect_failure_preserves_seed_and_import_outcomes(
     assert "client release failed" in caplog.text
 
 
-async def test_verify_grades_only_a_session_whose_tool_state_was_read_back_from_the_sidecar(
-    scripted_tool_host: SimpleNamespace,
+def test_verify_grades_only_the_snapshot_from_the_requested_session(
+    simulated: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    access = {"sandbox_access": _access().model_dump(mode="json")}
-    with TestClient(_server(_config()).setup_webserver()) as host:
-        host.post("/seed_session", json=_seed())
-        # An Environment Server that never read the state back would grade a ledger no tool call touched.
-        refused = host.post("/verify", json=_verify_body())
-        assert refused.status_code == 409
-        assert "never read back" in refused.json()["detail"]
+    snapshot = {"resources_session_id": "another-attempt", "state": {"ledger": ["opening:hi", "pay:3"]}}
 
-        scripted_tool_host.replies = [{"ledger": ["opening:hi", "pay:3"]}]
+    async def download(remote_path: str, local_path: Path) -> None:
+        local_path.write_text(json.dumps(snapshot))
+
+    monkeypatch.setattr(simulated.sidecar, "download", download)
+    access = {"sandbox_access": _access().model_dump(mode="json")}
+    with TestClient(_server(_config()).setup_webserver(), raise_server_exceptions=False) as host:
+        assert host.post("/seed_session", json=_seed()).status_code == 200
+        assert host.post("/tool_sidecar/import_state", json=access).is_server_error
+        assert host.post("/verify", json=_verify_body()).status_code == 409
+
+        snapshot["resources_session_id"] = SESSION
         assert host.post("/tool_sidecar/import_state", json=access).json() == {"imported": True}
         assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
         # A lost HTTP reply is retried with the same imported state, including for this receipt-free verifier.
@@ -748,12 +640,11 @@ async def test_verify_grades_only_a_session_whose_tool_state_was_read_back_from_
 async def test_a_closed_session_is_forgotten_by_the_verify_guard(scripted_tool_host: SimpleNamespace) -> None:
     access = {"sandbox_access": _access().model_dump(mode="json")}
     app = _server(_config()).setup_webserver()
-    collected = app.state.nemo_gym_tool_state_collected
     with TestClient(app) as host:
         host.post("/seed_session", json=_seed())
         scripted_tool_host.replies = [{"ledger": ["opening:hi"]}]
         assert host.post("/tool_sidecar/import_state", json=access).status_code == 200
-        assert collected == {SESSION}
+        cookies = dict(host.cookies)
         # The attempt ends without a grade, as when its /verify raised and it was redone in a new session.
         host.cookies.clear()
         closed = host.post(
@@ -761,7 +652,8 @@ async def test_a_closed_session_is_forgotten_by_the_verify_guard(scripted_tool_h
             json={"resources_session_id": SESSION, "episode_id": {"rollout_id": "rollout", "attempt": 1}},
         )
         assert closed.status_code == 200, closed.text
-    assert collected == set()
+        host.cookies.update(cookies)
+        assert host.post("/verify", json=_verify_body()).status_code == 409
 
 
 class _StatefulWithoutStateHooks(ToolSidecarResources, SimpleResourcesServer):

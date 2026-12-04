@@ -15,7 +15,6 @@ import uvicorn
 from fastapi.testclient import TestClient
 
 from nemo_gym.environment import tool_sidecar_host
-from nemo_gym.server_runtime.tool_sidecar import TOOL_HOST_READY_PATH
 from tests.unit_tests.environment.fixtures.tool_server.app import LedgerConfig
 
 
@@ -101,7 +100,3 @@ def test_serve_runs_the_spec_files_server_on_every_address(tmp_path: Path, monke
     with TestClient(served["app"]) as client:
         assert client.get(tool_sidecar_host.READY_PATH).json() == {"ready": True}
     assert not (tmp_path / "state.json").exists()
-
-
-def test_the_tool_host_serves_readiness_where_the_environment_server_probes_it() -> None:
-    assert tool_sidecar_host.READY_PATH == TOOL_HOST_READY_PATH

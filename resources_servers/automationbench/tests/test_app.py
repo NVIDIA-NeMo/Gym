@@ -8,15 +8,17 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from packaging.requirements import Requirement
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
-from nemo_gym.environment.tool_sidecar_host import build_app
+from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
 )
@@ -27,6 +29,7 @@ from resources_servers.automationbench.app import (
     AutomationBenchResourcesServerConfig,
 )
 from resources_servers.automationbench.task_data import TaskData
+from tests.helpers.local_tool_sidecar import local_sidecar as local_sidecar
 
 
 EXAMPLE_FPATH = Path(__file__).parents[3] / "benchmarks" / "automationbench" / "data" / "example.jsonl"
@@ -87,7 +90,7 @@ def _verify(client: TestClient) -> dict[str, Any]:
     return client.post("/verify", json=_verify_body()).json()
 
 
-def _win_the_deal(client: TestClient) -> str:
+def _win_the_deal(client: TestClient | httpx.Client) -> str:
     response = client.post(
         "/api_fetch",
         json={"method": "PATCH", "url": OPPORTUNITY_URL, "params": {}, "body": {"StageName": "Closed Won"}},
@@ -304,68 +307,39 @@ def test_close_releases_the_world_and_the_session_follows_the_contract():
     )
 
 
-# Operate-scope access to an attempt's group with a tool sidecar, as the Environment Server sends it.
-_SANDBOX_ACCESS = {
-    "connection": {
-        "kind": "direct",
-        "provider_config_ref": "attempt_sandboxes",
-        "descriptor": {"sandbox_id": "group-1", "sidecars": [{"name": "tools", "image": "python:3.13-slim"}]},
-    },
-    "workdir": "/workspace",
-}
-
-
-def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(tmp_path, monkeypatch):
-    host_server = _server(tool_sidecar={"image": "python:3.13-slim"})
+def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(
+    local_sidecar: SandboxAccess, unused_tcp_port: int
+) -> None:
+    server = _server(tool_sidecar={"image": "python:3.13-slim", "port": unused_tcp_port})
     seed = _seed()
-    spec = host_server.tool_host_spec() | {
-        "resources_session_id": seed.resources_session_id,
-        "task_data": host_server.tool_host_task_data(seed.task_data),
-    }
-    with TestClient(host_server.setup_webserver()) as host:
-        seeded = _post_seed(host, seed).json()
-        assert seeded["sandbox_group"]["sidecars"][0]["name"] == "tools"
-        with TestClient(build_app(spec, tmp_path)) as sidecar:
-            sidecar.cookies.update(dict(host.cookies))
-            _win_the_deal(sidecar)
-            assert host.post("/verify", json=_verify_body()).status_code == 409
-            (tmp_path / "finish").touch()
+    prepare = ResourcesPrepareSandboxRequest(
+        resources_session_id=seed.resources_session_id,
+        task_id=seed.task_id,
+        episode_id=seed.episode_id,
+        task_data=seed.task_data,
+        sandbox_access=local_sidecar,
+    )
+    with TestClient(server.setup_webserver()) as host:
+        assert _post_seed(host, seed).status_code == 200
+        assert host.post("/prepare_sandbox", json=prepare.model_dump(mode="json")).status_code == 200
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{unused_tcp_port}", cookies=dict(host.cookies), trust_env=False
+        ) as tools:
+            record = tools.post("/api_fetch", json={"method": "GET", "url": OPPORTUNITY_URL, "params": {}, "body": {}})
+            assert record.status_code == 200
+            assert record.json()["StageName"] == "Negotiation"
+            _win_the_deal(tools)
 
-        class Group:
-            def sidecar(self, name):
-                assert name == "tools"
-                return self
-
-            async def exec(self, *argv, timeout_s):
-                from nemo_gym.sandbox.providers.base import SandboxExecResult
-
-                assert argv[-3:] == ("--finish", "/tmp/nemo-gym-tool-sidecar/spec.json", "session")
-                return SandboxExecResult(return_code=0, stdout="", stderr="")
-
-            async def download(self, remote, local):
-                assert Path(remote).name == "state.json"
-                local.write_bytes((tmp_path / "state.json").read_bytes())
-
-            async def disconnect(self):
-                pass
-
-        async def borrow(access):
-            return Group()
-
-        monkeypatch.setattr("nemo_gym.environment.tool_sidecar.borrow", borrow)
-        imported = host.post("/tool_sidecar/import_state", json={"sandbox_access": _SANDBOX_ACCESS})
-        assert imported.json() == {"imported": True}, imported.text
-        on_host = _verify(host)
-        assert _verify(host)["reward"] == on_host["reward"]
-
-    # Graded on the host with the real assertions, the sidecar's world scores as a world built in one process does.
-    with TestClient(_server().setup_webserver()) as in_process:
-        _post_seed(in_process, _seed())
-        _win_the_deal(in_process)
-        expected = _verify(in_process)
-    for score in ("reward", "aa_headline", "partial_credit", "objectives_passed", "guardrails_violated"):
-        assert on_host[score] == expected[score], score
-    assert on_host["objectives_passed"] == 1.0
+        assert host.post("/verify", json=_verify_body()).status_code == 409
+        access = {"sandbox_access": local_sidecar.model_dump(mode="json")}
+        for _ in range(2):  # A lost import acknowledgement can be retried after the tool process has exited.
+            assert host.post("/tool_sidecar/import_state", json=access).json() == {"imported": True}
+        result = _verify(host)
+        assert result["objectives_passed"] == 1
+        assert result["objectives_total"] == 3
+        assert result["guardrails_violated"] == 0
+        assert result["reward"] == result["aa_headline"] == result["partial_credit"] == pytest.approx(1 / 3)
+        assert _verify(host) == result
 
 
 def test_tool_sidecar_dependencies_match_the_sources_of_the_server_and_benchmark():

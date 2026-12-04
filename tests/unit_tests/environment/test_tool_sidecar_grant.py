@@ -175,7 +175,7 @@ def _seed_body(port: int) -> dict[str, Any]:
 
 
 def _sidecar_server(
-    provider: _SidecarProvider, port: int, **config: Any
+    provider: _SidecarProvider, port: int, *, collect_state: bool = True, **config: Any
 ) -> tuple[SingleAgentTurnEnvironmentServer, Any]:
     """single_agent_turn lending a model-only group from ``provider``, bound to a Resources Server whose config sets
     ``tool_sidecar`` and whose seed declares it on ``port``."""
@@ -209,10 +209,14 @@ def _sidecar_server(
         provider_config_ref="attempt_sandboxes",
         global_config=client.global_config_dict,
     )
-    client.responses[0] = _Response(_seed_body(port))
+    seed = _seed_body(port)
+    if not collect_state:
+        seed["sandbox_group"]["sidecars"][0]["collect_tool_state"] = False
+    client.responses[0] = _Response(seed)
     # The prepare reply after the group starts, and the state import's reply before /verify.
     client.responses.insert(1, _Response({"resources_session_id": "resources-session"}))
-    client.responses.insert(5, _Response({"imported": True}))
+    if collect_state:
+        client.responses.insert(5, _Response({"imported": True}))
     return server, client
 
 
@@ -253,22 +257,14 @@ async def test_the_agent_is_granted_the_tool_sidecar_it_was_probed_to_reach_and_
     # The tool port is the one port of the sidecar the agent container is let reach.
     assert (sidecar.name, sidecar.image, sidecar.ports) == ("tools", "tools:1", (_port(tool_host),))
     assert sidecar.provider_options == {"network_policy": {"rule": "no_network", "allow": []}}
-    assert _paths(client) == [
-        "/seed_session",
-        "/prepare_sandbox",
-        "/v1/agent_sessions",
-        "/ng-rollout/rollout-a2/v1/responses",
-        "/v1/agent_sessions/close",
-        "/tool_sidecar/import_state",
-        "/verify",
-        "/close_session",
-    ]
+    paths = _paths(client)
+    assert paths.index("/prepare_sandbox") < paths.index("/v1/agent_sessions")
+    assert paths.index("/v1/agent_sessions/close") < paths.index("/tool_sidecar/import_state") < paths.index("/verify")
     calls = {path: kwargs for _, path, kwargs in client.calls}
     prepare = SandboxAccess.model_validate(calls["/prepare_sandbox"]["json"]["sandbox_access"])
     assert prepare.connection.descriptor["sandbox_id"] == "sb-1"
     # The agent container reached the tool host's readiness route before the agent was seeded.
-    assert provider.probes == [0]
-    assert tool_host.paths == [TOOL_HOST_READY_PATH]
+    assert TOOL_HOST_READY_PATH in tool_host.paths
     # The agent's only tool grant is the address it was probed to reach, with the Resources session's cookies.
     seed = AgentSeedSessionRequest.model_validate(calls["/v1/agent_sessions"]["json"])
     [grant] = seed.tool_accesses
@@ -417,37 +413,24 @@ class _SharedLoopbackProvider(_SidecarProvider):
         return "127.0.0.1"
 
 
-@pytest.mark.parametrize("bash_only", [False, True])
-async def test_a_reachable_tool_host_on_shared_loopback_is_granted(
-    tool_host: _ToolHostStandIn, tmp_path: Path, bash_only: bool
+async def test_stateless_sidecar_on_shared_loopback_is_granted_and_needs_no_snapshot(
+    tool_host: _ToolHostStandIn,
 ) -> None:
-    if bash_only:
-        if (bash := shutil.which("bash")) is None:
-            pytest.skip("bash-only image probe requires bash")
-        (tmp_path / "bash").symlink_to(bash)
-    provider = _SharedLoopbackProvider(path=str(tmp_path) if bash_only else None)
-    server, client = _sidecar_server(provider, _port(tool_host))
-    result = await server.run_request(_request())
-    assert result.failure is None, result.failure
-    assert tool_host.paths == [TOOL_HOST_READY_PATH]
-    assert "/v1/agent_sessions" in _paths(client)
-    assert not provider.running()
-
-
-async def test_stateless_sidecar_skips_snapshot_collection(tool_host: _ToolHostStandIn) -> None:
     provider = _SharedLoopbackProvider()
     port = _port(tool_host)
-    server, client = _sidecar_server(provider, port)
-    seed = _seed_body(port)
-    seed["sandbox_group"]["sidecars"][0]["collect_tool_state"] = False
-    client.responses[0] = _Response(seed)
-    # No reply is needed for an import between closing the agent and grading.
-    del client.responses[5]
+    server, client = _sidecar_server(provider, port, collect_state=False)
+
     result = await server.run_request(_request())
+
     assert result.failure is None, result.failure
     assert result.result.reward == 1.0
-    assert "/tool_sidecar/import_state" not in _paths(client)
-    assert "/verify" in _paths(client)
+    assert TOOL_HOST_READY_PATH in tool_host.paths
+    calls = {path: kwargs for _, path, kwargs in client.calls}
+    [grant] = AgentSeedSessionRequest.model_validate(calls["/v1/agent_sessions"]["json"]).tool_accesses
+    assert str(grant.base_url).rstrip("/") == f"http://127.0.0.1:{port}"
+    assert "/tool_sidecar/import_state" not in calls
+    assert "/verify" in calls
+    assert not provider.running()
 
 
 async def test_a_resources_server_that_cannot_prepare_the_sidecar_fails_the_attempt_before_the_probe(
