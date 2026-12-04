@@ -8,6 +8,7 @@ slurm:
   account: llmservice_modelalignment_ppo
   partition: gb300
   qos: normal
+  _delete_key: gpus-per-node
   container-mounts: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD}
 
 slurm_run:
