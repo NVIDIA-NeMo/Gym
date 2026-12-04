@@ -425,8 +425,10 @@ def test_pi_binding_uses_the_same_prepared_questions_and_stock_agents(artifacts,
     )
     row = json.loads(preparation.prepare(**artifacts).read_text())
     body = NeMoGymResponseCreateParamsNonStreaming.model_validate(row["responses_create_params"])
-    prompt, system = agent._conversation_input(body)
-    assert prompt == body.input[0].content and system == ""
+    # As a session activation does: Pi's own request validation first, which refuses fields Pi cannot honor.
+    validated, media = agent._validate_request(body)
+    prompt, system = agent._conversation_input(validated)
+    assert prompt == body.input[0].content and system == "" and media == []
     resource_settings = get_first_server_config_dict(config, "officeqa_pro_resources_server")
     assert resource_settings.network_access == (network_access or "model_only")
     assert "pi_agent" in resource_settings.allowed_agents
