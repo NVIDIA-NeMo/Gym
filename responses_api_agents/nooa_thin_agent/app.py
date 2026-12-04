@@ -550,35 +550,42 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             )
             for t in episode.tool_calls
         ]
-        # A summarizer's helper call is a compaction event, not a policy turn. Gym joins it to its
-        # captured call by the served response id.
+        # Every collapse of an agent's history is a compaction event: a summarizer's (with its helper
+        # model call, which Gym joins by the served response id and never counts as a policy turn),
+        # the agent's own `self.events.collapse()`, or a runtime policy.
+        def helper(response_id: str) -> list[ModelCallRef]:
+            return [ModelCallRef(model_ref=self.config.model_server, response_id=response_id)]
+
         compactions = [
             ContextCompactionObservation(
                 invocation_id=c.invocation_id,
-                trigger="automatic",
+                trigger=c.trigger,
                 outcome="completed",
+                observed_at=c.at,
+                summary=c.summary,
+                model_calls=helper(c.helper_response_id) if c.helper_response_id else [],
+            )
+            for c in getattr(episode, "compactions", [])
+        ]
+        # A helper call whose summary was never applied still is not a policy turn.
+        applied = {c.helper_response_id for c in getattr(episode, "compactions", [])}
+        compactions += [
+            ContextCompactionObservation(
+                invocation_id=c.invocation_id,
+                trigger="automatic",
+                outcome="failed",
                 observed_at=c.completed_at,
-                summary=_output_text(c.response),
-                model_calls=[ModelCallRef(model_ref=self.config.model_server, response_id=str(c.response["id"]))],
+                model_calls=helper(str(c.response["id"])),
             )
             for c in episode.model_calls
             if getattr(c, "purpose", "policy") == "compaction"
             and c.response
             and c.response.get("id")
-            and (c.status_code or 500) < 400
+            and str(c.response["id"]) not in applied
         ]
         return AgentObservationBundle(
             schema_version="2.0", source="nooa", records=[*invocations.values(), *tools, *compactions], gaps=gaps
         )
-
-
-def _output_text(response: dict[str, Any]) -> str:
-    """The text of a Responses reply's message items."""
-    parts = []
-    for item in response.get("output") or []:
-        if isinstance(item, dict) and item.get("type") == "message":
-            parts += [c.get("text", "") for c in item.get("content") or [] if isinstance(c, dict)]
-    return "".join(parts)
 
 
 if __name__ == "__main__":
