@@ -627,6 +627,18 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                     final_attempt_id=cause.attempt_id,
                     failure_id=cause.event_id,
                 )
+            if cause.http_status not in (None, status):
+                # The selected failure must state the status the caller gets; the provider's own reply is its cause.
+                stated = NgFailureEvent(
+                    boundary=FailureBoundary.MODEL,
+                    failure_kind=MODEL_REQUEST_ERROR,
+                    failure_reason=f"HTTP {status}: the key is spent (the provider answered HTTP {cause.http_status})",
+                    operation="model_request",
+                    operation_id=cause.operation_id,
+                    http_status=status,
+                )
+                stated.__cause__ = cause
+                cause = stated
             raise error from cause
         raise error
 

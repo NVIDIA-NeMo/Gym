@@ -454,7 +454,6 @@ async def test_a_key_spent_with_a_422_fails_over_on_the_wire(monkeypatch):
     [
         pytest.param(401, b'{"error": {"code": "invalid_api_key"}}', id="401-permanent-auth"),
         pytest.param(429, b'{"error": {"code": "insufficient_quota"}}', id="429-permanent-quota"),
-        pytest.param(422, b'{"error": {"type": "budget_exceeded", "code": "422"}}', id="422-permanent-quota"),
     ],
 )
 async def test_a_permanent_trip_names_the_attempt_that_tripped_it_and_later_calls_name_none(monkeypatch, status, body):
@@ -476,6 +475,25 @@ async def test_a_permanent_trip_names_the_attempt_that_tripped_it_and_later_call
     assert report.failure_id == attempt.event_id and attempt.http_status == status
     # No request was sent for the later call, so it has no attempt and no cause.
     assert not script and later_report.failure_id is None and not later_report.events
+
+
+async def test_a_key_spent_with_a_422_is_stated_as_429_above_the_attempt(monkeypatch):
+    body = b'{"error": {"type": "budget_exceeded", "code": "422"}}'
+    model, script, server, session = await _scripted_model(monkeypatch, [(422, body, {})])
+    try:
+        with RequestFailureLog.capture() as log:
+            with pytest.raises(PermanentEndpointError) as tripped:
+                await model.create_response(model="m", input="x")
+            report = log.reply_report(tripped.value)
+    finally:
+        await session.close()
+        await server.close()
+
+    stated = report.events[report.failure_id]
+    attempt = report.events[stated.cause_id]
+    # A caller that checks the reply's status against its selected failure sees one status.
+    assert not script and tripped.value.status == stated.http_status == 429
+    assert attempt.http_status == 422 and attempt.attempt_id == f"{attempt.operation_id}-1"
 
 
 @pytest.mark.parametrize(

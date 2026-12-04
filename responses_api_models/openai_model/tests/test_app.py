@@ -30,6 +30,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from nemo_gym.client import PermanentEndpointError, ServerClient
 from nemo_gym.core import (
+    FailureHeader,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -1081,6 +1082,10 @@ class TestApp:
         assert sent == ["Bearer k0", "Bearer k1"]
         assert [reply.status_code for reply in replies] == [429, 429]
         assert [reply.json()["error"]["type"] for reply in replies] == ["budget_exceeded", "budget_exceeded"]
+        # The forwarded failure states 429 too, with the provider's 422 attempt as its cause.
+        report = FailureHeader.decode(replies[0].headers)
+        stated = report.events[report.failure_id]
+        assert stated.http_status == 429 and report.events[stated.cause_id].http_status == 422
 
     @pytest.mark.parametrize("endpoint", ["responses", "chat_completions"])
     async def test_propagated_spent_key_stops_an_internal_receiving_client(
