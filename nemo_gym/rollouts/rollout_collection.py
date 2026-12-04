@@ -143,10 +143,12 @@ from nemo_gym.rollouts.model_calls import (
     CaptureSnapshot,
     await_model_call_capture_quiescence,
     clear_model_call_capture_after_snapshot,
+    clear_model_call_capture_files,
     clear_model_call_captures_for_rollouts,
     merge_model_call_capture_into_record,
     model_call_capture_dirs_from_config,
     observability_enabled_from_config,
+    remove_earlier_pending_markers,
     snapshot_model_call_capture,
 )
 from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
@@ -915,6 +917,8 @@ class _CompletedRollout:
     # With keep_replies, what an untyped dispatch resolves to: the `/run` reply as it arrived (`null` included), or
     # its failure row. A row never sent has none.
     reply: Any = _NO_REPLY
+    # A failed `/run` that was resent after a connection that may have delivered it: the episode may have started.
+    maybe_delivered_before: bool = False
 
 
 def _collection_failure_report(exc: BaseException, failure_class: str, headers: Any) -> FailureReport:
@@ -1376,8 +1380,11 @@ def _checkpoint_refusal(completed: "_CompletedRollout") -> Optional[Dict[str, An
 
     The refusal comes before the rollout starts, so it is not a failure of the rollout: it carries the marker of a row
     the dispatch budget never started, which every reader skips, so it debits no attempt and a later call that
-    dispatches the row again records its outcome.
+    dispatches the row again records its outcome. A refusal of a resent `/run`, after a connection that may have
+    delivered an earlier send, is a failure like any other: that send may have started the rollout.
     """
+    if completed.maybe_delivered_before:
+        return None
     diagnostics = completed.diagnostics or {}
     if diagnostics.get("_ng_failure_http_status") != AdmissionClosedError.status_code:
         return None
@@ -6322,7 +6329,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         reply validation refused included, or the ``_ng_failure_*`` row of a failed `/run`.
 
         ``clear_captures_in`` clears each row's model-call capture in those directories once the row is admitted, just
-        before its `/run`, so a row never started keeps whatever an earlier dispatch captured under its id.
+        before its `/run`, so a row never started keeps whatever an earlier dispatch captured under its id. It does not
+        list the directories: the caller removes earlier Gym versions' pending markers once, with
+        ``remove_earlier_pending_markers``.
 
         When ``max_resident_tasks`` is set, at most that many rollout tasks are admitted
         at once. When unset, all examples are scheduled as before. The collection
@@ -6427,8 +6436,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         environment_server_type=server_type,
                     )
 
-                if clear_captures_in:
-                    clear_model_call_captures_for_rollouts([row], list(clear_captures_in))
+                if clear_captures_in and (capture_key := maybe_rollout_id_from_run_body(row)) is not None:
+                    await asyncio.to_thread(clear_model_call_capture_files, capture_key, list(clear_captures_in))
                 if is_global_aiohttp_client_request_debug_enabled():
                     print(
                         "[rollout_collection] /run dispatch "
@@ -6605,6 +6614,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         ),
                         run_error=None if route_failures_to_sidecar else e,
                         reply=reply,
+                        maybe_delivered_before=not all(
+                            is_unsent_connection_failure(error) for error in attempt_errors
+                        ),
                     )
                 finally:
                     # Failed and timed-out tasks inform the adaptive margin too, but only by
@@ -6796,8 +6808,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         capture cleared when it is dispatched, just before its `/run`, so the later shard's records carry only their
         own model calls; a row this call never starts keeps the earlier capture. That takes ids unique across
         everything sharing the capture directory, and a caller that sends a row again while an earlier `/run` under
-        its id may still be running has the two share the capture. It only applies with ``record_output_dir``: a call
-        that records no shard already dispatches each row under its own id.
+        its id may still be running has the two share the capture. With ``include_model_call_payloads=False`` an
+        earlier shard's records keep only the calls' metadata, so sending its id again removes that shard's bodies.
+        An ``_ng_attempt_index`` that is not a nonnegative integer is refused. It only applies with
+        ``record_output_dir``: a call that records no shard already dispatches each row under its own id.
 
         ``return_plain_results`` records the shard as above but hands back what the same call without
         ``record_output_dir`` returns: the caller's own rows, routed in place (``agent_ref`` resolved from
@@ -6805,13 +6819,16 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         unrecorded call projects them), and a failed `/run` as its ``_ng_failure_*`` row rather than a
         ``RolloutFailureRecord``. Nothing is enriched on the returned results; the shard and ``record_sink`` have the
         enriched records. It is for a caller whose handling of results predates recording, such as a trainer that
-        reads failure rows. It needs ``record_output_dir`` and ``route_failures_to_sidecar``, and excludes
-        ``enrich_results``.
+        reads failure rows. It needs ``record_output_dir``, ``route_failures_to_sidecar`` and
+        ``scope_rollout_ids=False`` (a scoped id changes the episode a reply echoes), and excludes ``enrich_results``.
 
         In a recorded shard, a `/run` refused because a checkpoint has admission closed is kept as a never-started
         omitted-rollout row (with ``record_omitted_rollouts``), like a row the dispatch budget never started: readers
-        count no attempt or failure for it, so a later call that sends the row again records its outcome. The call
-        still returns the refusal as it returns any failed `/run`.
+        count no attempt or failure for it, so a later call that sends the row again records its outcome. A refusal of
+        a `/run` resent after a dropped connection stays a failure: the first send may have started the rollout. The
+        call still returns the refusal as it returns any failed `/run`. Resuming the shard from the command line
+        sends a rollout's next attempt, which starts from its input; a checkpoint's restored episode is continued only
+        by sending the refused row again under its own id.
 
         ``record_staging_dir`` (a node-local folder, with ``record_output_dir``) writes the shard there and copies it
         into ``record_output_dir`` once: when every row has settled (written or raised), or from ``aclose()`` or
@@ -6861,6 +6878,11 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             raise ValueError(
                 "return_plain_results needs route_failures_to_sidecar: without it, a reply the shard's validation "
                 "refuses would raise where the unrecorded call returns it"
+            )
+        if return_plain_results and scope_rollout_ids:
+            raise ValueError(
+                "return_plain_results needs scope_rollout_ids=False: a scoped id is sent in place of the row's own, "
+                "so a reply that echoes its episode would differ from the unrecorded call's"
             )
         enrich_results = enrich_results or record_output_dir is not None
         if delete_model_call_capture and not include_model_call_payloads:
@@ -6971,10 +6993,19 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     else:
                         # A restored attempt's id carries its attempt (`<id>-a<N>`). The record keys the rollout and
                         # the attempt apart, as collection does; the capture key is unchanged.
+                        attempt = row.get(ATTEMPT_INDEX_KEY_NAME)
+                        if attempt is not None and (
+                            not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 0
+                        ):
+                            raise ValueError(
+                                f"Recording row {index}: {ATTEMPT_INDEX_KEY_NAME} must be a nonnegative integer; "
+                                f"got {attempt!r}"
+                            )
                         source = maybe_rollout_id_from_run_body(row)
                         episode = EpisodeId.from_capture_key(source)
                         scoped = copy[ROLLOUT_ID_KEY_NAME] = episode.rollout_id
-                        copy[ATTEMPT_INDEX_KEY_NAME] = episode.attempt
+                        if episode.attempt != (attempt or 0):
+                            copy[ATTEMPT_INDEX_KEY_NAME] = episode.attempt
                     check_rollout_id_length(scoped)  # the run-id prefix makes a long id longer
                     if scoped in sources:
                         first, first_source = sources[scoped]
@@ -6985,6 +7016,12 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         )
                     sources[scoped] = (index, source)
         callers_rows = {id(sent): row for row, sent in zip(examples, dispatched)} if return_plain_results else {}
+        # An id an earlier call dispatched would otherwise append to that call's capture.
+        clear_captures_in = (
+            capture_dirs if run_id is not None and record_output_dir is not None and not scope_rollout_ids else ()
+        )
+        if clear_captures_in:
+            remove_earlier_pending_markers(dispatched, list(clear_captures_in))
         completions = self._run_examples_with_metadata(
             dispatched,
             head_server_config=head_server_config,
@@ -6998,12 +7035,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             **({"retry_requests": False} if not retry_requests else {}),
             **({"typed_outcomes": route_failures_to_sidecar, "validate_results": True} if run_id is not None else {}),
             **({"keep_replies": True} if return_plain_results else {}),
-            # An id an earlier call dispatched would otherwise append to that call's capture.
-            **(
-                {"clear_captures_in": capture_dirs}
-                if run_id is not None and record_output_dir is not None and not scope_rollout_ids
-                else {}
-            ),
+            **({"clear_captures_in": clear_captures_in} if clear_captures_in else {}),
         )
         if return_plain_results:
             # Routing is resolved on the dispatched copies; an unrecorded call resolves the caller's rows in place.

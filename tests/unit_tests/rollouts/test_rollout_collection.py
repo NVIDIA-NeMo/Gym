@@ -17328,7 +17328,11 @@ class TestRunRecordWriter:
                 raise http_error(500, body=b'{"detail": "tool crashed"}')
             if task == 2:
                 raise http_error(409, body=orjson.dumps(refusal))
-            return FakeResponse(200, {"response": {"output": []}, "reward": 1.0, "_ng_producer_note": "kept"})
+            # The episode the reply names, as an Environment Server derives it from the request.
+            episode = maybe_rollout_id_from_run_body(kwargs["json"])
+            return FakeResponse(
+                200, {"response": {"output": []}, "reward": 1.0, "_ng_producer_note": "kept", "episode": episode}
+            )
 
         install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
 
@@ -17360,6 +17364,7 @@ class TestRunRecordWriter:
                 route_failures_to_sidecar=True,
                 record_output_dir=run_dir,
                 record_shard="s",
+                scope_rollout_ids=False,
                 return_plain_results=True,
             )
         )
@@ -17368,6 +17373,7 @@ class TestRunRecordWriter:
         for task, (row, result) in recorded.items():
             assert row is recorded_rows[task]
             assert result == unrecorded[task][1]
+        assert recorded[0][1]["episode"] == maybe_rollout_id_from_run_body(recorded_rows[0]) == "0-0"
         assert recorded[0][1]["_ng_producer_note"] == "kept" and "_ng_run_id" not in recorded[0][1]
         assert recorded[1][1][NG_FAILURE_CLASS_KEY] == "agent_run_error"
         assert recorded[2][1]["_ng_failure_http_status"] == 409
@@ -17402,6 +17408,7 @@ class TestRunRecordWriter:
                     route_failures_to_sidecar=True,
                     record_output_dir=run_dir,
                     record_shard="s",
+                    scope_rollout_ids=False,
                     return_plain_results=True,
                 )
             )
@@ -17429,6 +17436,7 @@ class TestRunRecordWriter:
                 record_output_dir=run_dir,
                 record_shard="s",
                 record_omitted_rollouts=True,
+                scope_rollout_ids=False,
                 return_plain_results=return_plain_results,
             )
         )
@@ -17447,6 +17455,52 @@ class TestRunRecordWriter:
         returned = recorded[2][1]
         assert isinstance(returned, dict if return_plain_results else RolloutFailureRecord)
 
+    async def test_a_refusal_of_a_resent_run_is_a_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_gym.rollouts.rollout_store import RolloutStore
+
+        refusal = {"error": {"code": "checkpoint_admission_closed", "detail": "agent admission is closed"}}
+
+        async def post(*args, **kwargs):
+            # The first send's connection dropped after the request may have been delivered; the resend is refused.
+            kwargs["_on_transport_failure"](ServerDisconnectedError(), None)
+            raise http_error(409, body=orjson.dumps(refusal))
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        run_dir = tmp_path / "run"
+        await self._pairs(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(2)],
+                route_failures_to_sidecar=True,
+                record_output_dir=run_dir,
+                record_shard="s",
+                record_omitted_rollouts=True,
+                scope_rollout_ids=False,
+                return_plain_results=True,
+            )
+        )
+
+        [failed] = self._lines(run_dir / "rollouts-s_failures.jsonl")
+        assert NG_OMITTED_ROLLOUT_KEY not in failed and "_ng_failure_record" in failed
+        assert RolloutStore.read(run_dir / "rollouts-s.jsonl").attempt_count(failed) == 1
+
+    @pytest.mark.parametrize("attempt", [-1, True, "1", 1.5])
+    def test_an_unscoped_row_with_an_invalid_attempt_is_refused(self, tmp_path: Path, attempt: object) -> None:
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                return SimpleNamespace(global_config_dict={})
+
+        with pytest.raises(ValueError, match="_ng_attempt_index must be a nonnegative integer"):
+            Helper().run_examples(
+                [failing_row() | {ROLLOUT_ID_KEY_NAME: "gate-7", ATTEMPT_INDEX_KEY_NAME: attempt}],
+                route_failures_to_sidecar=True,
+                record_output_dir=tmp_path,
+                record_shard="s",
+                scope_rollout_ids=False,
+            )
+        assert list(tmp_path.iterdir()) == []
+
     def test_plain_results_need_a_shard_and_routed_failures_and_exclude_enrichment(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="needs record_output_dir"):
             RolloutCollectionHelper().run_examples(
@@ -17464,6 +17518,14 @@ class TestRunRecordWriter:
         with pytest.raises(ValueError, match="needs route_failures_to_sidecar"):
             RolloutCollectionHelper().run_examples(
                 [failing_row()], record_output_dir=tmp_path, record_shard="s", return_plain_results=True
+            )
+        with pytest.raises(ValueError, match="needs scope_rollout_ids=False"):
+            RolloutCollectionHelper().run_examples(
+                [failing_row()],
+                route_failures_to_sidecar=True,
+                record_output_dir=tmp_path,
+                record_shard="s",
+                return_plain_results=True,
             )
         assert list(tmp_path.iterdir()) == []
 
@@ -18133,6 +18195,42 @@ class TestRunRecordWriter:
 
         assert result.get(NG_DISPATCH_DRAINED_KEY) is True
         assert CaptureStore(capture_dir).path_for("gate-7").exists()
+
+    async def test_unscoped_rows_list_the_capture_directory_once_per_call(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_gym.models.model_call_capture import CaptureStore
+
+        capture_dir = tmp_path / "capture"
+        self._capture_each_run(monkeypatch, capture_dir, iter(["new0", "new1", "new2"]))
+        for index in range(3):
+            TestEnrichRunResult._store_call(capture_dir, f"gate-{index}", "earlier", "x")
+        legacy_marker = capture_dir / "gate-1.c1.capture.pending"
+        legacy_marker.touch()
+        listings = []
+        remove = CaptureStore.remove_pending_markers
+        monkeypatch.setattr(
+            CaptureStore, "remove_pending_markers", lambda store, ids: (listings.append(ids), remove(store, ids))
+        )
+        run_dir = tmp_path / "run"
+
+        await self._pairs(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(index) | {ROLLOUT_ID_KEY_NAME: f"gate-{index}"} for index in range(3)],
+                route_failures_to_sidecar=True,
+                record_output_dir=run_dir,
+                record_shard="s",
+                scope_rollout_ids=False,
+            )
+        )
+
+        assert listings == [{"gate-0", "gate-1", "gate-2"}] and not legacy_marker.exists()
+        records = self._lines(run_dir / "rollouts-s.jsonl")
+        assert sorted(call["model_call_id"] for row in records for call in row["ng_model_call_capture"]["calls"]) == [
+            "new0",
+            "new1",
+            "new2",
+        ]
 
     async def test_a_restored_attempt_is_recorded_as_its_rollout_and_attempt(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -19149,7 +19247,7 @@ async def test_returned_and_stored_projection_share_one_decision(
     if mode in ("recorded", "plain"):
         options.update(record_output_dir=tmp_path, record_shard="test")
     if mode == "plain":
-        options.update(route_failures_to_sidecar=True, return_plain_results=True)
+        options.update(route_failures_to_sidecar=True, scope_rollout_ids=False, return_plain_results=True)
     _, result = await next(Helper().run_examples([row], **options))
     if envelope == "failure":
         container, bundle_key, trajectory_key = result["failure"], "agent_observations", "trajectory"
