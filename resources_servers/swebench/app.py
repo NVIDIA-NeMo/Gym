@@ -26,12 +26,12 @@ from traceback import format_exc
 from typing import Any, ClassVar, Dict, Literal, Optional, Sequence, Tuple
 from uuid import uuid4
 
-from docker.models.containers import ExecResult
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field, JsonValue, field_validator
 from swebench.harness.run_evaluation import make_test_spec
 from swebench.harness.test_spec.test_spec import LATEST, TestSpec
 
+from docker.models.containers import ExecResult
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
