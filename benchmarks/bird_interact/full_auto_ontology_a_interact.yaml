@@ -48,12 +48,18 @@ bird_interact_a_interact:
       # The whole task is one activation, which the agent bounds at its episode timeout (1800 s, as auto-ontology-eval
       # bounds an a-Interact task); the server waits a little longer so the agent's own bound ends it.
       activation_timeout_seconds: 1900
-      # bird_interact starts the agent's sandbox from the catalog image, lends it to the agent at seed and stops it
-      # when the episode ends. Docker cannot apply model_and_tools, so the sandbox keeps the provider's host
-      # network (inherit).
-      agent_sandbox_provider: auto_ontology_sandbox
-      agent_sandbox:
+      # Each episode's sandbox group on sandbox_provider: the agent's container from the catalog image, which the
+      # agent borrows, and the database as its sidecar, which the container cannot reach. It needs a provider that
+      # starts sidecars, OpenSandbox. The container reaches only the Model Server, this server's tools and the
+      # embedding endpoint the catalog was built with. On Docker, set sandbox_config to null: the database then runs
+      # in a sandbox of its own and the agent starts its own (README.md, "Auto Ontology").
+      sandbox_config:
         image: ${auto_ontology_image}
         workdir: /tmp/nemo-gym-auto-ontology
-        network: inherit
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: [bird_interact_a_interact]
+        # The host of the embedding endpoint the catalog was built with, and of a non-reasoning Model Server on
+        # another host: ++<this server>.environment_servers.bird_interact.sandbox_config.allowed_hosts=[<host>].
+        allowed_hosts: ???
         ttl_s: 7200
