@@ -29,15 +29,23 @@ import json
 import logging
 import shlex
 import uuid
-from collections.abc import Callable, Mapping
-from typing import Any, TypeVar
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Self, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 
 from nemo_gym.core.failure_kinds import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox.api import AsyncSandbox
-from nemo_gym.sandbox.providers import SandboxProvider, SandboxResources, SandboxSpec
+from nemo_gym.sandbox.providers import (
+    SandboxProvider,
+    SandboxResources,
+    SandboxSpec,
+    SupportsSandboxNetworkRules,
+    create_provider,
+    get_provider_class,
+)
 from nemo_gym.sandbox.utils import cpu_cap_env, read_text
+from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
 
 
 LOG = logging.getLogger(__name__)
@@ -61,6 +69,16 @@ class SandboxVerificationConfig(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
     metadata: dict[str, str] = Field(default_factory=dict)
     provider_options: dict[str, Any] = Field(default_factory=dict)
+
+    def with_no_network(self, provider: Mapping[str, Any]) -> Self:
+        """Use the configured provider's offline settings for every sandbox this verifier starts."""
+        name, settings = next(iter(provider.items()))
+        # Check the configuration before constructing a backend (unsupported providers may need a local runtime).
+        check_network_rule(get_provider_class(name), "no_network", provider_config=settings)
+        backend = create_provider(provider)
+        assert isinstance(backend, SupportsSandboxNetworkRules)
+        options = backend.network_options("no_network", (), self.provider_options)
+        return self.model_copy(update={"provider_options": options})
 
     @field_validator("resources", mode="before")
     @classmethod
@@ -87,6 +105,7 @@ async def run_verification_sandbox(
     parse_result: Callable[[str], T],
     metadata: Mapping[str, str],
     work_dir: str,
+    setup: Callable[[AsyncSandbox, str], Awaitable[None]] | None = None,
 ) -> T:
     """Grade one submission in a fresh sandbox and return the parsed result.
 
@@ -104,6 +123,9 @@ async def run_verification_sandbox(
         metadata: Sandbox metadata; ``config.metadata`` entries win on conflicts.
         work_dir: Absolute directory in the sandbox; each call uses its own subdirectory of it for
             the uploaded files and the result.
+        setup: Called with the started sandbox and the call's own subdirectory after ``files`` are
+            uploaded, to deliver what does not fit in text files, such as a large binary uploaded
+            from a host path. A failure counts as a failed start.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the sandbox could not start,
@@ -130,8 +152,12 @@ async def run_verification_sandbox(
     sandbox = AsyncSandbox(provider)
     try:
         try:
-            # Covers allocation, readiness and the file upload.
-            await sandbox.start(spec)
+            # Covers allocation, readiness, the file upload and the setup; start_with_setup stops the
+            # sandbox itself when the setup fails.
+            if setup is None:
+                await sandbox.start(spec)
+            else:
+                await sandbox.start_with_setup(spec, lambda started: setup(started, work_dir))
         except ImportError:
             # A missing provider SDK is a deployment error, not an outage; masking it would drop every sample.
             raise
