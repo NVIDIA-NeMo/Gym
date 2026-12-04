@@ -1122,7 +1122,9 @@ class SandboxSession[Artifacts]:
                 self.capture_error = error
         if self.model_sidecar is not None:
             try:
-                await self.model_sidecar.shutdown()
+                # Bounded like the other close phases. A stop that takes longer is reported below, not waited for.
+                async with asyncio.timeout(timeout):
+                    await self.model_sidecar.shutdown()
             except Exception as error:
                 # The close response reports it as an observation gap, so a dead sidecar or a lost capture is not
                 # only a log line. The owner's teardown removes the sidecar, and a borrowed client is released below.

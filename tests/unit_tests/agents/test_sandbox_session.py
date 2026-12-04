@@ -1478,6 +1478,20 @@ async def test_sidecar_close_shuts_down_before_release(session, owned, fails):
         assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
 
 
+async def test_a_sidecar_shutdown_is_bounded_by_the_close_timeout(session):
+    session.owns_sandbox = True
+    settled = {"response": "submitted answer", "reward": 0.75}
+    assert await execute(session, collect=AsyncMock(return_value=settled)) is settled
+    session.model_sidecar = ModelSidecar(
+        "http://gym-model:19001", 19000, "ep", AsyncMock(side_effect=asyncio.Event().wait)
+    )
+
+    await asyncio.wait_for(session.close(timeout=0.1), timeout=5)
+
+    session.sandbox.stop.assert_awaited_once()
+    assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
+
+
 async def test_a_sidecar_seen_to_exit_after_an_unclean_shutdown_confirms_cleanup(session):
     settled = {"response": "submitted answer", "reward": 0.75}
     assert await execute(session, collect=AsyncMock(return_value=settled)) is settled
