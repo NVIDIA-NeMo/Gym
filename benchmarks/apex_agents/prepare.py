@@ -21,6 +21,9 @@ DATASET_REPO = "mercor/apex-agents"
 # so two prepares grade the same data and the runtime reads the same snapshot back from the offline cache.
 DATASET_REVISION = "92c86856cf1b11f9833a8a076b3a45a63afa3929"
 DATASET_REVISION_KEY = "dataset_revision"
+# The agent session's per-task data; the Environment Server sends it to the agent, never to the verifier.
+AGENT_CONTEXT_KEY = "agent_context"
+AGENT_CONTEXT_FIELDS = ("task_id", "world_id", "task_input_files", "domain", "foundry_services")
 EXCLUDED_WORLD_IDS = frozenset(
     {
         # Investment Banking Worlds 244 and 246 require external EDGAR/FMP data
@@ -91,7 +94,7 @@ def convert_task(task: dict[str, Any], world: dict[str, Any], *, revision: str =
     foundry_services = sorted(
         {SERVICE_MAP[app["service_name"]] for app in world.get("apps") or [] if app.get("service_name") in SERVICE_MAP}
     )
-    return {
+    row = {
         "responses_create_params": {
             "input": [{"role": "user", "content": task["prompt"]}],
         },
@@ -109,6 +112,12 @@ def convert_task(task: dict[str, Any], world: dict[str, Any], *, revision: str =
             "gold_response_type": task.get("gold_response_type"),
         },
     }
+    # The task-visible fields again, for the agent session that runs the world (the row's top-level copy is the
+    # Resources session's); the held-out verifier metadata stays out of it.
+    row[AGENT_CONTEXT_KEY] = {
+        "agent": {"values": {field: row[field] for field in AGENT_CONTEXT_FIELDS if row[field] is not None}}
+    }
+    return row
 
 
 def prepare_rows(
@@ -240,13 +249,16 @@ def prepare(
 
 
 def is_prepared_data_current(jsonl_fpath: str | Path) -> bool:
-    """Whether every prepared row records the pinned revision; ``gym eval prepare`` prepares again otherwise."""
+    """Whether every prepared row records the pinned revision and carries its agent context; ``gym eval prepare``
+    prepares again otherwise."""
     path = Path(jsonl_fpath)
     if not path.is_file():
         return False
     with path.open(encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
-    return bool(rows) and all(row.get(DATASET_REVISION_KEY) == DATASET_REVISION for row in rows)
+    return bool(rows) and all(
+        row.get(DATASET_REVISION_KEY) == DATASET_REVISION and AGENT_CONTEXT_KEY in row for row in rows
+    )
 
 
 def main() -> None:

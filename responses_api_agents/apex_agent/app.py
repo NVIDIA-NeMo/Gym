@@ -20,17 +20,29 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Protocol
 from urllib.parse import urlsplit
 
 from fastapi import Body, Request
-from pydantic import ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym import PARENT_DIR
-from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
+    AgentCloseSessionResponse,
+    AgentOutcome,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    AgentSessionConflictError,
+    AgentSessionState,
+    BaseResponsesAPIAgentConfig,
+    SimpleResponsesAPIAgent,
+)
 from nemo_gym.artifacts import NG_NO_GENERATION_METADATA
 from nemo_gym.client import get_response_json, raise_for_status
+from nemo_gym.client import request as http_request
 from nemo_gym.config import (
     AggregateMetrics,
     AggregateMetricsRequest,
@@ -39,6 +51,7 @@ from nemo_gym.config import (
     get_first_server_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
     AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
     VERIFIER_ERROR,
@@ -57,7 +70,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, DirectHTTPToolAccess
 from responses_api_agents.apex_agent.runtime_bootstrap import STIRRUP_PREFLIGHT, stirrup_runtime_bootstrap_script
 from responses_api_agents.apex_agent.runtime_setup import (
     ApexImageBuildConfig,
@@ -101,6 +114,17 @@ AGENT_INCOMPLETE = "apex_agents:agent_incomplete"
 # The policy left more in the world than the configured snapshot limit: its own result, a scored zero.
 FINAL_SNAPSHOT_TOO_LARGE = "apex_agents:final_snapshot_too_large"
 NG_RUN_ID_KEY = "_ng_run_id"
+# The fields of a scored-zero row that a session hands to the Resources session, which returns them at verify.
+_OUTCOME_FIELDS = (
+    "failure_kind",
+    "apex_error",
+    "container_exit_code",
+    "apex_trajectory",
+    "apex_completion_status",
+    "artifact_output_dir",
+    "initial_snapshot_path",
+    "final_snapshot_path",
+)
 _WORLD_ID_RE = re.compile(r"^world_[0-9a-f]{32}$")
 
 
@@ -171,6 +195,49 @@ class ApexAgentRunRequest(BaseRunRequest):
 
 class ApexAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
+
+
+class ApexAgentContext(BaseModel):
+    """The task fields the harness needs beyond its prompt; a prepared row carries them as ``agent_context``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str = Field(min_length=1)
+    world_id: str = Field(pattern=r"^world_[0-9a-f]{32}$")
+    task_input_files: Optional[str] = None
+    domain: Optional[str] = None
+    foundry_services: List[str] = Field(default_factory=list)
+    runtime_mode: Literal["world_zip", "prebuilt_world"] = "world_zip"
+    task_slug: Optional[str] = Field(default=None, pattern=r"^[a-z0-9][a-z0-9-]*$")
+
+
+@dataclass
+class _CompletedRun:
+    """A rollout that finished: its response, and the snapshots and trajectory its grading reads."""
+
+    response: NeMoGymResponse
+    result: dict[str, Any]
+    grading_inputs: dict[str, Any]
+
+
+class _ResourcesLink(Protocol):
+    """How one rollout reaches its task's Resources session."""
+
+    async def open(self, body: ApexAgentRunRequest) -> None: ...
+
+    async def download_world(self, target: Path) -> None: ...
+
+    async def download_task_files(self, target: Path) -> None: ...
+
+
+@dataclass
+class _ApexSessionState(AgentSessionState):
+    """One episode's agent session: its task, its Resources session, and its one activation."""
+
+    context: ApexAgentContext
+    resources: DirectHTTPToolAccess
+    activation: Optional[asyncio.Task] = None
+    activation_request: Optional[NeMoGymResponseCreateParamsNonStreaming] = None
 
 
 def load_runner_source() -> str:
@@ -264,8 +331,75 @@ class PolicyEgressRelay:
         shutil.rmtree(self.socket_dir, ignore_errors=True)
 
 
+class _AgentRunResourcesLink:
+    """An agent's own ``/run``: it seeds the Resources session with the row, and verifies with the seed's cookies."""
+
+    def __init__(self, agent: ApexAgent, cookies: Any) -> None:
+        self._agent = agent
+        self.cookies = cookies
+
+    async def open(self, body: ApexAgentRunRequest) -> None:
+        seed = await self._agent.server_client.post(
+            server_name=self._agent.config.resources_server.name,
+            url_path="/seed_session",
+            json=body.model_dump(),
+            cookies=self.cookies,
+        )
+        await raise_for_status(seed)
+        self.cookies = seed.cookies
+
+    async def download_world(self, target: Path) -> None:
+        await self._agent._download_world(self.cookies, target)
+
+    async def download_task_files(self, target: Path) -> None:
+        await self._agent._download_task_files(self.cookies, target)
+
+
+class _SessionResourcesLink:
+    """An episode's Resources session, which the Environment Server seeded and granted this agent session."""
+
+    def __init__(self, agent: ApexAgent, access: DirectHTTPToolAccess) -> None:
+        self._agent = agent
+        self._access = access
+
+    async def _call(self, method: str, path: str, **kwargs: Any) -> Any:
+        response = await http_request(
+            method=method,
+            url=f"{str(self._access.base_url).rstrip('/')}{path}",
+            cookies=dict(self._access.cookies),
+            headers=dict(self._access.headers),
+            _internal=True,
+            **kwargs,
+        )
+        await raise_for_status(response)
+        return response
+
+    async def open(self, body: ApexAgentRunRequest) -> None:
+        """Nothing to do: the Environment Server seeded the session before this agent's."""
+
+    async def download_world(self, target: Path) -> None:
+        response = await self._call("GET", "/world")
+        target.write_bytes(self._agent._bounded_archive("world archive", await response.read()))
+
+    async def download_task_files(self, target: Path) -> None:
+        response = await self._call("GET", "/task_files")
+        target.write_bytes(self._agent._bounded_archive("task attachment archive", await response.read()))
+
+    async def submit(self, submission: dict[str, Any]) -> None:
+        """Hand the run to the Resources session; its ``/verify`` then grades it."""
+        await self._call("POST", "/submission", json=submission)
+
+
 class ApexAgent(SimpleResponsesAPIAgent):
-    """Run one upstream Apex rollout, then hand changed artifacts to Gym verification."""
+    """Run one upstream Apex rollout, then hand changed artifacts to Gym verification.
+
+    It serves an episode's turn in an agent session (``single_agent_turn_legacy``): the Environment Server seeds the
+    task's Resources session, grants it to this session over ``direct_http``, and sends the task's fields as
+    ``agent_context``. The one activation runs the rollout and hands the run to the Resources session, whose
+    ``/verify`` grades it. An agent's own ``/run`` still works: it seeds, runs and verifies by itself.
+    """
+
+    agent_context_model: ClassVar[type[BaseModel] | None] = ApexAgentContext
 
     config: ApexAgentConfig
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -352,11 +486,112 @@ class ApexAgent(SimpleResponsesAPIAgent):
             raise FileNotFoundError(f"prebuilt-world image is missing: {image}")
         return image
 
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> _ApexSessionState:
+        if body.sandbox_access is not None:
+            raise AgentSeedRejectedError("The Apex agent starts its own Apptainer sandbox; it does not borrow one")
+        accesses = self.effective_tool_accesses(body)
+        direct = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
+        unusable = sorted(access.name for access in accesses if not isinstance(access, DirectHTTPToolAccess))
+        if unusable:
+            raise AgentSeedRejectedError(
+                f"Apex worlds serve their own tools; the agent cannot use the grants {unusable}"
+            )
+        if len(direct) != 1:
+            raise AgentSeedRejectedError(
+                "The Apex agent needs the task's Resources session as one direct_http grant; set "
+                "resources_tool_transports: [direct_http] on the Environment Server"
+            )
+        context = self.parse_agent_context(body)
+        if context is None:
+            raise AgentSeedRejectedError(
+                "The Apex agent needs the task's agent_context; prepare the data again with "
+                "`gym eval prepare --benchmark apex_agents`"
+            )
+        assert isinstance(context, ApexAgentContext)
+        return _ApexSessionState(request=body.model_copy(deep=True), context=context, resources=direct[0])
+
     async def responses(
-        self,
-        body: NeMoGymResponseCreateParamsNonStreaming = Body(),
+        self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
-        raise NotImplementedError("ApexAgent is driven through /run, not /v1/responses")
+        """Run the episode's turn: the whole rollout, once per agent session."""
+        session_id = self._agent_session_id_from_request(request)
+        if session_id is None:
+            raise AgentSessionConflictError(
+                "The Apex agent runs a task in an agent session (single_agent_turn_legacy) or through /run"
+            )
+        state = self._require_agent_session(session_id)
+        assert isinstance(state, _ApexSessionState)
+        if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
+            raise AgentSessionConflictError("Activation route differs from the seeded episode")
+        if state.activation is None:
+            state.activation_request = body.model_copy(deep=True)
+            state.activation = asyncio.create_task(self._activate(state, body))
+        elif state.activation_request != body:
+            raise AgentSessionConflictError("The Apex agent runs one activation per session; retry the same request")
+        return (await asyncio.shield(state.activation)).model_copy(deep=True)
+
+    async def _activate(
+        self, state: _ApexSessionState, body: NeMoGymResponseCreateParamsNonStreaming
+    ) -> NeMoGymResponse:
+        run_body = ApexAgentRunRequest(responses_create_params=body, **state.context.model_dump())
+        link = _SessionResourcesLink(self, state.resources)
+        # Mid-rollout resume keys on the collector's rollout coordinates, which an episode does not forward, so a
+        # session's rollout starts from its input when Gym runs the episode again.
+        outcome = await self._execute(run_body, None, link)
+        if isinstance(outcome, _CompletedRun):
+            submission: dict[str, Any] = outcome.grading_inputs
+            reply = NeMoGymResponse.model_validate(outcome.response.model_dump() | {"status": "completed"})
+            partial_result = outcome.result
+        elif outcome.model_dump().get(NG_FAILURE_CLASS_KEY):
+            return self._failed_reply(outcome)
+        else:
+            # An ending the policy caused: the Resources session scores it 0 at verify, as /run's row did.
+            fields = outcome.model_dump()
+            submission = {"outcome": {key: fields[key] for key in _OUTCOME_FIELDS if fields.get(key) is not None}}
+            reply = NeMoGymResponse.model_validate(outcome.response.model_dump() | {"status": "incomplete"})
+            partial_result = None
+        try:
+            await link.submit(submission)
+        except Exception as exc:
+            return self._failed_reply(
+                self._failure(
+                    run_body,
+                    f"could not hand the run to the Apex resources server: {exc}",
+                    partial_result=partial_result,
+                )
+            )
+        return reply
+
+    @staticmethod
+    def _failed_reply(row: ApexAgentVerifyResponse) -> NeMoGymResponse:
+        """An environment fault as a failed reply: the Environment Server runs the episode again, unless terminal."""
+        fields = row.model_dump()
+        terminal = bool(fields.get(NG_FAILURE_TERMINAL_KEY))
+        outcome = AgentOutcome(failure_kind=AGENT_RUN_ERROR if terminal else "unknown")
+        return NeMoGymResponse.model_validate(
+            row.response.model_dump()
+            | {
+                "status": "failed",
+                "error": {
+                    "code": "server_error",
+                    "message": f"apex_agents:{fields.get(NG_FAILURE_CLASS_KEY)}: {fields.get('failure_reason')}"[
+                        :4000
+                    ],
+                },
+                "metadata": {
+                    **(row.response.metadata or {}),
+                    AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+                },
+            }
+        )
+
+    async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+        assert isinstance(state, _ApexSessionState)
+        if state.activation is not None and not state.activation.done():
+            # Cancelling the rollout stops its sandbox; wait for that before the session is gone.
+            state.activation.cancel()
+            await asyncio.gather(state.activation, return_exceptions=True)
+        return AgentCloseSessionResponse(agent_session_id=state.request.agent_session_id)
 
     def _model_base_url(self, body: ApexAgentRunRequest) -> str:
         cfg = get_first_server_config_dict(self.server_client.global_config_dict, self.config.model_server.name)
@@ -502,6 +737,11 @@ class ApexAgent(SimpleResponsesAPIAgent):
                 self._host_stirrup_runtime = host_runtime
             return Path(self._host_stirrup_runtime.name)
 
+    def _bounded_archive(self, label: str, data: bytes) -> bytes:
+        if self.config.max_world_bytes is not None and len(data) > self.config.max_world_bytes:
+            raise RuntimeError(f"{label} is {len(data)} bytes; limit is {self.config.max_world_bytes}")
+        return data
+
     async def _download_world(self, cookies: Any, target: Path) -> None:
         response = await self.server_client.get(
             server_name=self.config.resources_server.name,
@@ -509,10 +749,7 @@ class ApexAgent(SimpleResponsesAPIAgent):
             cookies=cookies,
         )
         await raise_for_status(response)
-        data = await response.read()
-        if self.config.max_world_bytes is not None and len(data) > self.config.max_world_bytes:
-            raise RuntimeError(f"world archive is {len(data)} bytes; limit is {self.config.max_world_bytes}")
-        target.write_bytes(data)
+        target.write_bytes(self._bounded_archive("world archive", await response.read()))
 
     async def _download_task_files(self, cookies: Any, target: Path) -> None:
         response = await self.server_client.get(
@@ -521,10 +758,7 @@ class ApexAgent(SimpleResponsesAPIAgent):
             cookies=cookies,
         )
         await raise_for_status(response)
-        data = await response.read()
-        if self.config.max_world_bytes is not None and len(data) > self.config.max_world_bytes:
-            raise RuntimeError(f"task attachment archive is {len(data)} bytes; limit is {self.config.max_world_bytes}")
-        target.write_bytes(data)
+        target.write_bytes(self._bounded_archive("task attachment archive", await response.read()))
 
     def _sandbox_spec(
         self,
@@ -920,6 +1154,37 @@ class ApexAgent(SimpleResponsesAPIAgent):
     async def _run_rollout(
         self, request: Request, body: ApexAgentRunRequest, resume_dir: Path | None
     ) -> ApexAgentVerifyResponse:
+        """An agent's own ``/run``: seed the Resources session itself, run the rollout, then call ``/verify``."""
+        link = _AgentRunResourcesLink(self, request.cookies)
+        outcome = await self._execute(body, resume_dir, link)
+        if not isinstance(outcome, _CompletedRun):
+            return outcome
+        payload = body.model_dump() | {"response": outcome.response.model_dump(), **outcome.grading_inputs}
+        try:
+            verify = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path="/verify",
+                json=payload,
+                cookies=link.cookies,
+            )
+            await raise_for_status(verify)
+            return ApexAgentVerifyResponse.model_validate(await get_response_json(verify))
+        except Exception as exc:
+            return self._failure(
+                body,
+                f"Apex verification failed: {exc}",
+                failure_class="verification_error",
+                partial_result=outcome.result,
+            )
+
+    async def _execute(
+        self, body: ApexAgentRunRequest, resume_dir: Path | None, link: _ResourcesLink
+    ) -> ApexAgentVerifyResponse | _CompletedRun:
+        """Run one rollout up to grading: a completed run for the grader, or the row it ends as without grading.
+
+        That row is a failure row (an environment fault, retried unless terminal) or a scored zero (an ending the
+        policy caused). ``link`` reaches the task's Resources session, on an agent's own ``/run`` or a session's.
+        """
         instruction = instruction_from_input(body.responses_create_params)
         if not instruction:
             return self._failure(
@@ -966,7 +1231,6 @@ class ApexAgent(SimpleResponsesAPIAgent):
                             partial_result=partial_result_from_checkpoint(resume_checkpoint),
                         )
                     timeout_s = max(1, int(remaining))
-                cookies = request.cookies
                 with tempfile.TemporaryDirectory(prefix=f"apex-{_safe_id(body.task_id)}-") as scratch:
                     scratch_path = Path(scratch)
                     world_zip = scratch_path / "world.zip"
@@ -976,18 +1240,11 @@ class ApexAgent(SimpleResponsesAPIAgent):
                     initial_snapshot_path = scratch_path / "initial.zip"
                     snapshot_path = scratch_path / "final.zip"
                     if not prebuilt_world:
-                        seed = await self.server_client.post(
-                            server_name=self.config.resources_server.name,
-                            url_path="/seed_session",
-                            json=body.model_dump(),
-                            cookies=request.cookies,
-                        )
-                        await raise_for_status(seed)
-                        cookies = seed.cookies
+                        await link.open(body)
                         if resume_checkpoint is None:
-                            await self._download_world(cookies, world_zip)
+                            await link.download_world(world_zip)
                             if body.task_input_files:
-                                await self._download_task_files(cookies, task_files_zip)
+                                await link.download_task_files(task_files_zip)
                     async with self._policy_egress(body) as relay:
                         spec = self._sandbox_spec(
                             body,
@@ -1131,33 +1388,18 @@ class ApexAgent(SimpleResponsesAPIAgent):
                             failure.initial_snapshot_path = str(output_dir / "initial_snapshot.zip")
                             failure.final_snapshot_path = str(output_dir / "final_snapshot.zip")
                         return failure
-                    response = self._response_from_result(result, policy_model)
-                    payload = body.model_dump() | {
-                        "response": response.model_dump(),
-                        "initial_artifact_snapshot_b64": base64.b64encode(initial_snapshot).decode("ascii"),
-                        "artifact_snapshot_b64": base64.b64encode(snapshot).decode("ascii"),
-                        "artifact_manifest": result.get("artifact_manifest") or [],
-                        "apex_trajectory": result.get("trajectory") or [],
-                    }
+                    return _CompletedRun(
+                        response=self._response_from_result(result, policy_model),
+                        result=result,
+                        grading_inputs={
+                            "initial_artifact_snapshot_b64": base64.b64encode(initial_snapshot).decode("ascii"),
+                            "artifact_snapshot_b64": base64.b64encode(snapshot).decode("ascii"),
+                            "artifact_manifest": result.get("artifact_manifest") or [],
+                            "apex_trajectory": result.get("trajectory") or [],
+                        },
+                    )
             except Exception as exc:
                 return self._failure(body, str(exc), partial_result=result)
-
-        try:
-            verify = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/verify",
-                json=payload,
-                cookies=cookies,
-            )
-            await raise_for_status(verify)
-            return ApexAgentVerifyResponse.model_validate(await get_response_json(verify))
-        except Exception as exc:
-            return self._failure(
-                body,
-                f"Apex verification failed: {exc}",
-                failure_class="verification_error",
-                partial_result=result,
-            )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         response = await self.server_client.post(

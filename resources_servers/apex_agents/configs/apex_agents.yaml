@@ -5,6 +5,8 @@ apex_agents:
       domain: other
       verified: false
       primary_service: direct
+      # The pairing whose sessions score correctly: the agent runs the world and hands its run to /submission.
+      allowed_agents: [apex_agent]
       description: Apex Agents professional file and workplace benchmark
       value: Evaluate agents on long-horizon professional tasks
       judge_model_server:

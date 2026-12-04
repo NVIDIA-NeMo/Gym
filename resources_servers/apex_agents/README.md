@@ -6,7 +6,7 @@ The public dataset is CC-BY-4.0 and is restricted by its owner to evaluation use
 
 The paired agent is `responses_api_agents/apex_agent`. The data and runtime contract is intentionally
 agent-independent: any future agent can submit a final Responses API response plus an artifact snapshot
-with paths rooted at `filesystem/` or `.apps_data/`.
+with paths rooted at `filesystem/` or `.apps_data/` (see [Sessions](#sessions)).
 
 ## Data preparation
 
@@ -60,6 +60,28 @@ python benchmarks/apex_agents/prepare.py \
 ```
 
 Set `apex_world_cache_dir` to the same path when workers should use a shared cache.
+
+## Sessions
+
+The shipped configs run each episode through the `single_agent_turn_legacy` Environment Server, paired with
+`apex_agent` (`allowed_agents: [apex_agent]`):
+
+1. The Environment Server seeds this server with the row's `task_data`. The seed checks that the task's world and
+   attachments are in the offline cache at the row's `dataset_revision` and opens the session; a task missing from
+   the cache answers 503 with the preparation command, and invalid task data 422. A prebuilt-world row
+   (`runtime_mode: prebuilt_world`) ships its world in its own image and skips the cache.
+2. The agent session gets this session as a `direct_http` grant. Through it the agent downloads `GET /world` and
+   `GET /task_files`, runs the rollout, and hands the run over with `POST /submission`: both snapshots, the changed
+   file manifest and the trajectory, or, for an ending the policy caused (its time or context ran out, it did not
+   finish, or its final snapshot is over the limit), that outcome. A repeated identical hand-over is accepted; a
+   different one is refused with 409.
+3. `/verify` grades the submitted snapshots exactly as before, or returns the outcome's scored zero without grading.
+   It grades once: a retried verify gets the first verdict back. A verify without a hand-over is masked as a
+   verifier error, and a verify after the session closed is masked as `session_lost`.
+4. `/close_session` releases the session; `/world`, `/task_files` and `/submission` then answer 404.
+
+An agent's own `/run` (the agent-run seed, kept for compatibility) still works: it seeds with the row, downloads the
+world with the seed's cookie, and sends its snapshots inline in the `/verify` body, which releases the session.
 
 ## Verification
 

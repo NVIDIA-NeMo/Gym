@@ -62,6 +62,27 @@ rollout starts and automatic building is enabled, the agent builds it the same w
 `stirrup-requirements.txt`, built once inside that image, and cached under `deps/`; it does not vendor either source
 repository into Gym.
 
+## Sessions
+
+The shipped configs drive this agent through the `single_agent_turn_legacy` Environment Server
+(`apex_agent_environment_server`, and `apex_agents_benchmark_environment_server` in the benchmark config), which serves
+each episode's turn in an agent session:
+
+- The seed must grant the task's Resources session as one `direct_http` grant (`resources_tool_transports:
+  [direct_http]`) and carry the row's `agent_context`: `task_id`, `world_id`, and optionally `task_input_files`,
+  `domain`, `foundry_services`, `runtime_mode` and `task_slug`. `gym eval prepare --benchmark apex_agents` writes it
+  into every row; a prebuilt-world delivery must add it too. A seed that lends a sandbox or grants MCP tools is refused:
+  the agent starts its own Apptainer sandbox and the world serves its own tools.
+- The one activation runs the rollout as `/run` does, then hands the run to the Resources session's `/submission`
+  and answers with the final response. An ending the policy caused is handed over as that outcome and answered
+  `incomplete`, so `/verify` returns the same scored zero `/run` returned. An environment fault answers `failed` with
+  an agent outcome: `unknown`, which the Environment Server runs again, or `agent_run_error` for a fault no retry
+  can fix (`invalid_task_input`, a prebuilt-world configuration error, an initial snapshot over the limit).
+- Closing the session cancels a running rollout and stops its sandbox.
+
+A session's rollout has no mid-rollout checkpoint: the Environment Server does not forward the collector's rollout
+coordinates, so a rollout it runs again starts from its input. `/run` keeps the checkpoint described below.
+
 ## Tool-call latency in ZIP worlds
 
 Archipelago's gateway opens a new backend MCP session for every tool call by default. The packaged tool servers

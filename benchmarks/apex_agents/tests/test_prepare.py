@@ -45,6 +45,20 @@ def test_convert_task_keeps_gold_in_verifier_metadata() -> None:
     assert row["responses_create_params"]["input"][0]["content"] == "Build the model"
     assert row["foundry_services"] == ["edgar", "fmp"]
     assert row["task_input_files"] == "snap_0123456789abcdef0123456789abcdef"
+    assert row["dataset_revision"] == DATASET_REVISION
+    # The agent session gets the task-visible fields, and nothing held out.
+    assert row["agent_context"] == {
+        "agent": {
+            "values": {
+                "task_id": "task-1",
+                "world_id": "world-1",
+                "task_input_files": "snap_0123456789abcdef0123456789abcdef",
+                "domain": "Finance",
+                "foundry_services": ["edgar", "fmp"],
+            }
+        }
+    }
+    assert "gold" not in json.dumps(row["agent_context"]) and "rubric" not in json.dumps(row["agent_context"])
     assert "expected_output" not in row
     assert "gold_response" not in row["responses_create_params"]
     assert row["verifier_metadata"]["expected_output"] == "make_new_sheet"
@@ -232,8 +246,12 @@ def test_prepared_data_is_current_only_at_the_pinned_revision(tmp_path: Path) ->
     assert not is_prepared_data_current(path)
     path.write_text("", encoding="utf-8")
     assert not is_prepared_data_current(path)
-    path.write_text(json.dumps({"task_id": "a", "dataset_revision": DATASET_REVISION}) + "\n", encoding="utf-8")
+    current = {"task_id": "a", "dataset_revision": DATASET_REVISION, "agent_context": {"agent": {"values": {}}}}
+    path.write_text(json.dumps(current) + "\n", encoding="utf-8")
     assert is_prepared_data_current(path)
+    # Rows from before the agent session read its context are prepared again.
+    path.write_text(json.dumps({"task_id": "a", "dataset_revision": DATASET_REVISION}) + "\n", encoding="utf-8")
+    assert not is_prepared_data_current(path)
     # Rows prepared before the revision was recorded, or from another one, are prepared again.
     path.write_text(json.dumps({"task_id": "a"}) + "\n", encoding="utf-8")
     assert not is_prepared_data_current(path)
@@ -245,3 +263,16 @@ def test_the_runtime_defaults_to_the_prepared_revision() -> None:
     from resources_servers.apex_agents.app import DEFAULT_DATASET_REVISION
 
     assert DEFAULT_DATASET_REVISION == prepare_module.DATASET_REVISION
+
+
+def test_the_agent_context_is_what_the_agent_session_accepts() -> None:
+    from nemo_gym.server_runtime import AgentContext
+    from responses_api_agents.apex_agent.app import ApexAgentContext
+
+    row = convert_task(
+        {"task_id": "task_x", "world_id": "world_" + "a" * 32, "prompt": "Do it", "rubric": []},
+        {"apps": [{"service_name": "Mail"}]},
+    )
+
+    context = AgentContext.model_validate(row["agent_context"]["agent"])
+    assert ApexAgentContext.model_validate(context.fields()).world_id == "world_" + "a" * 32

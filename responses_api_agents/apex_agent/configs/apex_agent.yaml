@@ -88,10 +88,17 @@ apex_agent:
         license: Creative Commons Attribution 4.0 International
         num_repeats: 1
 
+# Runs each episode's turn in an agent session: it seeds the task's Resources session, grants it to the agent over
+# direct_http (the world download and the run's hand-over), sends the row's agent_context, and calls /verify.
 apex_agent_environment_server:
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
       entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: apex_agents
       agent_server:
         type: responses_api_agents
         name: apex_agent
+      resources_tool_transports:
+      - direct_http
