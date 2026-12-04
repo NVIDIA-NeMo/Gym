@@ -34,7 +34,13 @@ from typing import TYPE_CHECKING, Any, List
 
 import yaml
 from omegaconf import DictConfig, OmegaConf, open_dict
-from pydantic import Field, ValidationError, field_validator  # noqa: F401  (`nemo_gym._moved_paths` resolves it here)
+from pydantic import (  # noqa: F401  (`nemo_gym._moved_paths` resolves it here)
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 from rich.table import Table
 
 from nemo_gym._moved_paths import moved_names_getattr
@@ -140,6 +146,7 @@ from nemo_gym.environment.benchmarks import (
 )
 from nemo_gym.environment.discovery import read_config_metadata
 from nemo_gym.eval.eval_plan import (
+    EvalPlan,
     eval_plan_json_schema,
     write_eval_plan,
 )
@@ -288,16 +295,33 @@ class PlanBenchmarkConfig(PrepareBenchmarkConfig):
     The plan file's format is versioned and printed by `--schema`.
     Benchmarks whose rows have no `task_id`/`problem_id`/`instance_id` are refused.
 
+    The tasks can be selected as `gym eval run` selects them (task ids, a seeded sample, one shard), from the
+    prepared file or from `--benchmark-data`, and `--rows-out` writes the selected prepared rows, each with the task
+    index a run of every task gives it: a prepared subset to host and run with `gym eval run --benchmark-data`.
+
     Examples:
 
     ```bash
     gym eval plan --benchmark terminal_bench_2_1/terminus_2_legacy_agent --out plan.json
+    gym eval plan --benchmark swebench/verified/opencode --task-ids-file ids.txt --sample 100 --out plan.json --rows-out subset.jsonl
     gym eval plan --schema
     ```
     """
 
     plan_output_fpath: Path | None = Field(default=None, description="Where to write the plan file")
     plan_task_ids: List[str] | None = Field(default=None, description="Only plan these task ids")
+    plan_task_ids_fpath: str | None = Field(
+        default=None, description="Only plan the task ids in this file: a path, http(s) URL or ngc:// reference"
+    )
+    plan_task_sample: int | None = Field(default=None, ge=1, description="Plan a seeded sample of this many tasks")
+    plan_task_sample_seed: int = Field(default=0, description="The seed of plan_task_sample")
+    plan_task_shard: str | None = Field(default=None, description="Plan one of COUNT parts of the tasks: INDEX/COUNT")
+    plan_rows_output_fpath: Path | None = Field(
+        default=None, description="Also write the planned tasks' prepared rows here, with their full-run task index"
+    )
+    remote_inputs_dir: str | None = Field(
+        default=None, description="Where remote inputs are downloaded. Default: `remote_inputs` beside --out"
+    )
     print_plan_schema: bool = Field(default=False, description="Print the plan file's JSON Schema and exit")
 
 
@@ -321,9 +345,70 @@ def plan_benchmark() -> None:
     if plan_config.plan_output_fpath is None:
         raise ConfigError("Pass `--out <path>` for the plan file.")
 
-    plan = plan_for_config(global_config_dict, plan_config, plan_config.plan_task_ids)
+    selects = any(
+        value is not None
+        for value in (
+            plan_config.plan_task_ids_fpath,
+            plan_config.plan_task_sample,
+            plan_config.plan_task_shard,
+            plan_config.plan_rows_output_fpath,
+            global_config_dict.get("benchmark_data"),
+        )
+    )
+    if not selects:
+        plan = plan_for_config(global_config_dict, plan_config, plan_config.plan_task_ids)
+    else:
+        plan = _plan_selected_tasks(global_config_dict, plan_config)
     write_eval_plan(plan, plan_config.plan_output_fpath)
     print(f"Wrote the plan for {plan.benchmark.name} ({len(plan.tasks)} tasks) to {plan_config.plan_output_fpath}")
+
+
+def _plan_selected_tasks(global_config_dict: DictConfig, plan_config: PlanBenchmarkConfig) -> EvalPlan:
+    """The plan of the tasks `gym eval run` with the same selection would run, writing their rows when asked."""
+    from nemo_gym.data.remote_inputs import fetch_input, remote_inputs_dir_for
+    from nemo_gym.data.task_selection import parse_task_shard, row_task_id, selected_task_ids
+    from nemo_gym.environment.benchmark_preparation import plan_for_rows, planned_benchmark
+    from nemo_gym.utils.task_ids import task_selection
+
+    if plan_config.plan_task_ids is not None and plan_config.plan_task_ids_fpath is not None:
+        raise ConfigError("Set only one of --task-ids and --task-ids-file.")
+    cache_dir = remote_inputs_dir_for(plan_config.remote_inputs_dir, plan_config.plan_output_fpath)
+    apply_benchmark_data(global_config_dict, cache_dir)
+    benchmark = planned_benchmark(global_config_dict)
+    if (global_config_dict.get("benchmark_data") or {}).get("jsonl") is None:
+        prepare_datasets([benchmark], plan_config)
+    lines = [line for line in Path(benchmark.dataset.jsonl_fpath).read_text().splitlines() if line.strip()]
+    rows = [json.loads(line) for line in lines]
+
+    task_ids = plan_config.plan_task_ids
+    if plan_config.plan_task_ids_fpath is not None:
+        fetched = fetch_input(plan_config.plan_task_ids_fpath, cache_dir=cache_dir)
+        task_ids = task_selection(None, str(fetched.path)).task_ids
+    shard = parse_task_shard(plan_config.plan_task_shard) if plan_config.plan_task_shard is not None else None
+    sample = (
+        (plan_config.plan_task_sample, plan_config.plan_task_sample_seed)
+        if plan_config.plan_task_sample is not None
+        else None
+    )
+    selected = selected_task_ids(rows, task_ids, sample=sample, shard=shard)
+    plan = plan_for_rows(global_config_dict, benchmark, rows, selected)
+
+    if plan_config.plan_rows_output_fpath is not None:
+        kept = set(selected) if selected is not None else None
+        task_index_of_line: dict[str, int] = {}
+        written = 0
+        plan_config.plan_rows_output_fpath.parent.mkdir(parents=True, exist_ok=True)
+        with open(plan_config.plan_rows_output_fpath, "w") as rows_file:
+            for line, row in zip(lines, rows):
+                task_index = task_index_of_line.setdefault(line, len(task_index_of_line))
+                if kept is None or row_task_id(row) in kept:
+                    # The full-run task index travels with the row, so a run of this file keeps it.
+                    rows_file.write(
+                        json.dumps({**row, TASK_INDEX_KEY_NAME: row.get(TASK_INDEX_KEY_NAME, task_index)}) + "\n"
+                    )
+                    written += 1
+        print(f"Wrote {written} rows of the planned tasks to {plan_config.plan_rows_output_fpath}")
+    return plan
 
 
 def _validate_split_datasets_declared(split: str, server_instance_configs: Sequence[ServerInstanceConfig]) -> None:
@@ -375,40 +460,116 @@ def _validate_prepared_split_file_exists(input_jsonl_fpath: Path, split: str, ou
     )
 
 
-@exit_cleanly_on_config_error
-def e2e_rollout_collection():  # pragma: no cover
-    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
+class BenchmarkDataConfig(BaseModel):
+    """Run a benchmark on a prepared dataset given by path or link, instead of the file its prepare step writes.
+
+    `jsonl` is the full prepared dataset or a prepared subset of it. `media` is a tar archive of the files the rows
+    reference by relative path, extracted and used as the `vllm_model` server's
+    `image_root`. Each is a
+    path, an http(s) URL or an ngc:// reference (`nemo_gym.data.remote_inputs`), optionally pinned by sha256.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    jsonl: str | None = Field(default=None, description="Prepared JSONL: path, http(s) URL or ngc:// reference")
+    jsonl_sha256: str | None = Field(default=None, description="The sha256 `jsonl` must have")
+    media: str | None = Field(default=None, description="Tar archive of media: path, http(s) URL or ngc:// ref")
+    media_sha256: str | None = Field(default=None, description="The sha256 `media` must have")
+
+
+def _benchmark_dataset_nodes(global_config_dict: DictConfig) -> list[DictConfig]:
+    """The config nodes of the benchmark datasets the config declares, for editing in place."""
+    nodes = []
+    for instance in global_config_dict.values():
+        if not isinstance(instance, DictConfig):
+            continue
+        for group in ("responses_api_agents", "resources_servers"):
+            servers = instance.get(group)
+            if not isinstance(servers, DictConfig):
+                continue
+            for server in servers.values():
+                if isinstance(server, DictConfig):
+                    nodes.extend(d for d in server.get("datasets") or [] if d.get("type") == "benchmark")
+    return nodes
+
+
+def _vllm_model_nodes(global_config_dict: DictConfig) -> list[DictConfig]:
+    return [
+        instance.responses_api_models.vllm_model
+        for instance in global_config_dict.values()
+        if isinstance(instance, DictConfig)
+        and isinstance(instance.get("responses_api_models"), DictConfig)
+        and isinstance(instance.responses_api_models.get("vllm_model"), DictConfig)
+    ]
+
+
+# The vllm_model settings `benchmark_data.media` points at the extracted archive: its image files.
+BENCHMARK_MEDIA_ROOTS = ("image_root",)
+
+
+def apply_benchmark_data(global_config_dict: DictConfig, cache_dir: Path) -> None:
+    """Fetch `benchmark_data` and point the benchmark at it: its dataset file and, for media, the vllm_model roots.
+
+    Remote files are downloaded into `cache_dir`. The sha256 of each file used is written back into the config, so
+    the resolved config records exactly what ran.
+    """
+    from nemo_gym.data.remote_inputs import extract_archive, fetch_input
+
+    raw = global_config_dict.get("benchmark_data")
+    if raw is None:
+        return
+    data = BenchmarkDataConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
+    with open_dict(global_config_dict):
+        if data.jsonl is not None:
+            datasets = _benchmark_dataset_nodes(global_config_dict)
+            if len(datasets) != 1:
+                raise ConfigError(
+                    f"`benchmark_data` replaces one benchmark's dataset, but the config declares {len(datasets)}: "
+                    f"{[dataset.get('name') for dataset in datasets]}."
+                )
+            fetched = fetch_input(data.jsonl, cache_dir=cache_dir, sha256=data.jsonl_sha256)
+            datasets[0]["jsonl_fpath"] = str(fetched.path.absolute())
+            global_config_dict.benchmark_data.jsonl_sha256 = fetched.sha256
+        if data.media is not None:
+            fetched = fetch_input(data.media, cache_dir=cache_dir, sha256=data.media_sha256)
+            # Absolute: the model server resolves media paths from its own working directory.
+            media_dir = str(extract_archive(fetched, fetched.path.parent / "media").absolute())
+            global_config_dict.benchmark_data.media_sha256 = fetched.sha256
+            models = _vllm_model_nodes(global_config_dict)
+            if not models:
+                raise ConfigError(
+                    "`benchmark_data.media` sets the media root of a vllm_model server; none is configured."
+                )
+            for model in models:
+                for root in BENCHMARK_MEDIA_ROOTS:
+                    if model.get(root) not in (None, media_dir):
+                        raise ConfigError(
+                            f"`benchmark_data.media` is extracted to {media_dir}, but {root} is set to "
+                            f"{model.get(root)}. Drop one of them."
+                        )
+                    model[root] = media_dir
+
+
+def prepare_split_data(
+    global_config_dict: DictConfig, output_fpath: Path, split: str, *, reuse_existing_data_preparation: bool
+) -> Path:  # pragma: no cover
+    """Collate the split's datasets beside the run's output, as `gym eval run` does, and return the prepared JSONL."""
     from nemo_gym.data.dataset_preparation import TrainDataProcessor
-    from nemo_gym.rollouts.rollout_collection import (
-        E2ERolloutCollectionConfig,
-        RolloutCollectionConfig,
-        RolloutCollectionHelper,
-    )
 
-    global_config_dict = get_global_config_dict()
-
-    # Ensure we have the right config first thing
-    e2e_rollout_collection_config = E2ERolloutCollectionConfig.model_validate(global_config_dict)
-
-    # Prepare data
     data_processor_config_dict = deepcopy(global_config_dict)
+    data_process_output_dir = output_fpath.with_suffix("") / "preprocessed_datasets"
     with open_dict(data_processor_config_dict):
         data_processor_config_dict["should_download"] = True
         data_processor_config_dict["mode"] = "train_preparation"
-
-        output_fpath = Path(e2e_rollout_collection_config.output_jsonl_fpath)
-        data_process_output_dir = output_fpath.with_suffix("") / "preprocessed_datasets"
         data_processor_config_dict["output_dirpath"] = str(data_process_output_dir)
 
     server_instance_configs = GlobalConfigDictParser().filter_for_server_instance_configs(global_config_dict)
-    _validate_split_datasets_declared(e2e_rollout_collection_config.split, server_instance_configs)
+    _validate_split_datasets_declared(split, server_instance_configs)
 
-    input_jsonl_fpath = data_process_output_dir / f"{e2e_rollout_collection_config.split}.jsonl"
-    should_skip_data_processing = (
-        e2e_rollout_collection_config.reuse_existing_data_preparation and input_jsonl_fpath.exists()
-    )
+    input_jsonl_fpath = data_process_output_dir / f"{split}.jsonl"
+    should_skip_data_processing = reuse_existing_data_preparation and input_jsonl_fpath.exists()
     if not should_skip_data_processing:
-        if e2e_rollout_collection_config.reuse_existing_data_preparation:
+        if reuse_existing_data_preparation:
             print(
                 f"Even though the `reuse_existing_data_preparation=true` flag was set, we will still do data preparation since the final input jsonl fpath `{input_jsonl_fpath}` does not exist yet"
             )
@@ -420,10 +581,42 @@ def e2e_rollout_collection():  # pragma: no cover
             f"Skipping data preparation since `reuse_existing_data_preparation=true` and the final input jsonl fpath `{input_jsonl_fpath}` already exists"
         )
 
-    # Convert to RolloutCollectionConfig
-    _validate_prepared_split_file_exists(
-        input_jsonl_fpath, e2e_rollout_collection_config.split, data_process_output_dir
+    _validate_prepared_split_file_exists(input_jsonl_fpath, split, data_process_output_dir)
+    return input_jsonl_fpath
+
+
+@exit_cleanly_on_config_error
+def e2e_rollout_collection():  # pragma: no cover
+    from nemo_gym.artifacts.resolved_config import record_deployed_harness_versions, write_resolved_config
+    from nemo_gym.rollouts.rollout_collection import (
+        E2ERolloutCollectionConfig,
+        RolloutCollectionConfig,
+        RolloutCollectionHelper,
     )
+
+    global_config_dict = get_global_config_dict()
+    if global_config_dict.get("benchmark_data") is not None and global_config_dict.get("output_jsonl_fpath"):
+        from nemo_gym.data.remote_inputs import remote_inputs_dir_for
+
+        apply_benchmark_data(
+            global_config_dict,
+            remote_inputs_dir_for(
+                global_config_dict.get("remote_inputs_dir"), Path(global_config_dict["output_jsonl_fpath"])
+            ),
+        )
+
+    # Ensure we have the right config first thing
+    e2e_rollout_collection_config = E2ERolloutCollectionConfig.model_validate(global_config_dict)
+
+    output_fpath = Path(e2e_rollout_collection_config.output_jsonl_fpath)
+    input_jsonl_fpath = prepare_split_data(
+        global_config_dict,
+        output_fpath,
+        e2e_rollout_collection_config.split,
+        reuse_existing_data_preparation=e2e_rollout_collection_config.reuse_existing_data_preparation,
+    )
+
+    # Convert to RolloutCollectionConfig
     requested_config = deepcopy(global_config_dict)
     rollout_collection_config = RolloutCollectionConfig.model_validate(
         {**OmegaConf.to_container(requested_config), "input_jsonl_fpath": str(input_jsonl_fpath)}
@@ -451,7 +644,7 @@ def e2e_rollout_collection():  # pragma: no cover
 
     print(
         f"""Output artifacts:
-1. Preprocessed datasets: {data_processor_config_dict["output_dirpath"]}
+1. Preprocessed datasets: {input_jsonl_fpath.parent}
 2. Dataset file used for rollout collection: {input_jsonl_fpath}
 3. Rollout collection results file: {output_fpath}
 {f"Rollout collection driver: {driver_path}" if driver_path else ""}
@@ -1271,6 +1464,8 @@ def collect_rollouts():  # pragma: no cover
     )
 
     global_config_dict = get_global_config_dict()
+    if global_config_dict.get("benchmark_data") is not None:
+        raise ConfigError("`benchmark_data` sets the data of a served run; with --no-serve, pass the file as --input.")
     config = RolloutCollectionConfig.model_validate(global_config_dict)
     output_fpath = Path(config.output_jsonl_fpath)
     write_resolved_config(global_config_dict, output_fpath)

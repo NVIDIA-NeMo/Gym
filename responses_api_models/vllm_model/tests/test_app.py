@@ -11388,3 +11388,141 @@ class TestSeparateReasoningInChatReplies:
             self._client(separate_reasoning_in_chat_replies=True, uses_reasoning_parser=False)
         with raises(ValueError, match="requires use_completions_api=false"):
             self._client(separate_reasoning_in_chat_replies=True, use_completions_api=True)
+
+
+def _make_image_root_model(image_root: str | None, image_max_bytes: int | None = None) -> VLLMModel:
+    """Build a model with an optional directory for task images."""
+    config = VLLMModelConfig(
+        host="0.0.0.0",
+        port=8080,
+        entrypoint="",
+        name="vllm_model",
+        base_url="http://localhost:9999/v1",
+        api_key="dummy_key",  # pragma: allowlist secret
+        model="dummy-model",
+        return_token_id_information=False,
+        uses_reasoning_parser=False,
+        uses_interleaved_reasoning=False,
+        image_root=image_root,
+        **({"image_max_bytes": image_max_bytes} if image_max_bytes else {}),
+    )
+    return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\nimage-bytes"
+
+
+def _image_body(*urls: str) -> dict:
+    content = [{"type": "text", "text": "Question:"}]
+    for url in urls:
+        content += [
+            {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+            {"type": "text", "text": "and"},
+        ]
+    return {"model": "dummy-model", "messages": [{"role": "user", "content": content}]}
+
+
+class TestImageRoot:
+    def test_relative_references_are_inlined_in_place(self, tmp_path) -> None:
+        (tmp_path / "images").mkdir()
+        (tmp_path / "images" / "a.png").write_bytes(_PNG_BYTES)
+        (tmp_path / "images" / "b.jpg").write_bytes(b"jpeg-bytes")
+        model = _make_image_root_model(str(tmp_path))
+
+        result = model._preprocess_chat_completion_create_params(
+            MagicMock(), _image_body("images/a.png", "images/b.jpg")
+        )
+
+        content = result["messages"][0]["content"]
+        assert [part["type"] for part in content] == ["text", "image_url", "text", "image_url", "text"]
+        assert content[1]["image_url"] == {
+            "url": "data:image/png;base64," + _b64.b64encode(_PNG_BYTES).decode(),
+            "detail": "high",
+        }
+        assert content[3]["image_url"]["url"] == "data:image/jpeg;base64," + _b64.b64encode(b"jpeg-bytes").decode()
+
+    def test_an_absolute_reference_under_the_root_is_inlined(self, tmp_path) -> None:
+        image = tmp_path / "x.webp"
+        image.write_bytes(b"webp")
+        model = _make_image_root_model(str(tmp_path))
+
+        result = model._preprocess_chat_completion_create_params(MagicMock(), _image_body(str(image)))
+
+        assert result["messages"][0]["content"][1]["image_url"]["url"] == "data:image/webp;base64,d2VicA=="
+
+    @mark.parametrize("reference", ["../outside.png", "{outside}"])
+    def test_a_reference_outside_the_root_is_refused(self, tmp_path, reference: str) -> None:
+        root = tmp_path / "root"
+        root.mkdir()
+        outside = tmp_path / "outside.png"
+        outside.write_bytes(_PNG_BYTES)
+        model = _make_image_root_model(str(root))
+
+        with raises(ValueError, match="outside"):
+            model._preprocess_chat_completion_create_params(
+                MagicMock(), _image_body(reference.format(outside=outside))
+            )
+
+    @mark.parametrize(
+        "url",
+        [
+            "data:image/png;base64,iVBORw0KGgo=",
+            "https://example.com/a.png",
+            "http://example.com/a.png",
+            "file:///a.png",
+        ],
+    )
+    def test_urls_pass_through(self, tmp_path, url: str) -> None:
+        model = _make_image_root_model(str(tmp_path))
+
+        result = model._preprocess_chat_completion_create_params(MagicMock(), _image_body(url))
+
+        assert result["messages"][0]["content"][1]["image_url"]["url"] == url
+
+    def test_without_image_root_nothing_changes(self) -> None:
+        model = _make_image_root_model(None)
+
+        result = model._preprocess_chat_completion_create_params(MagicMock(), _image_body("images/a.png"))
+
+        assert result["messages"][0]["content"][1]["image_url"]["url"] == "images/a.png"
+
+    def test_a_missing_file_is_refused(self, tmp_path) -> None:
+        model = _make_image_root_model(str(tmp_path))
+
+        with raises(FileNotFoundError):
+            model._preprocess_chat_completion_create_params(MagicMock(), _image_body("missing.png"))
+
+    def test_a_file_that_is_not_an_image_is_refused(self, tmp_path) -> None:
+        (tmp_path / "a.txt").write_bytes(b"x")
+        model = _make_image_root_model(str(tmp_path))
+
+        with raises(ValueError, match="unsupported task image type"):
+            model._preprocess_chat_completion_create_params(MagicMock(), _image_body("a.txt"))
+
+    def test_an_image_above_the_byte_limit_is_refused(self, tmp_path) -> None:
+        (tmp_path / "a.png").write_bytes(_PNG_BYTES)
+        model = _make_image_root_model(str(tmp_path), image_max_bytes=4)
+
+        with raises(ValueError, match="byte limit"):
+            model._preprocess_chat_completion_create_params(MagicMock(), _image_body("a.png"))
+
+    def test_responses_input_image_reference_reaches_the_chat_request(self, tmp_path) -> None:
+        (tmp_path / "a.png").write_bytes(_PNG_BYTES)
+        model = _make_image_root_model(str(tmp_path))
+        params = NeMoGymResponseCreateParamsNonStreaming(
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Q:"},
+                        {"type": "input_image", "image_url": "a.png", "detail": "auto"},
+                    ],
+                }
+            ]
+        )
+
+        chat = model._responses_to_chat_request(params).model_dump(exclude_unset=True)
+        result = model._preprocess_chat_completion_create_params(MagicMock(), chat)
+
+        image = next(part for part in result["messages"][0]["content"] if part["type"] == "image_url")
+        assert image["image_url"]["url"] == "data:image/png;base64," + _b64.b64encode(_PNG_BYTES).decode()

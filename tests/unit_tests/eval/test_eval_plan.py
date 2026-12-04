@@ -291,6 +291,63 @@ class TestPlanBenchmarkCommand:
 
         assert [task["task_id"]["task_id"] for task in json.loads(out.read_text())["tasks"]] == ["b"]
 
+    def test_a_sample_and_shard_plan_the_tasks_a_run_with_them_selects(self, tmp_path: Path) -> None:
+        from nemo_gym.data.task_selection import selected_task_ids
+
+        rows = [_row(f"t{i}") for i in range(12)]
+        out = tmp_path / "plan.json"
+        config = self._config(
+            tmp_path, plan_output_fpath=str(out), plan_task_sample=6, plan_task_sample_seed=3, plan_task_shard="2/2"
+        )
+
+        self._run(config, self._prepare_module(tmp_path, rows))
+
+        planned = [task["task_id"]["task_id"] for task in json.loads(out.read_text())["tasks"]]
+        assert planned == sorted(selected_task_ids(rows, sample=(6, 3), shard=(2, 2)))
+        assert len(planned) == 3
+
+    def test_given_data_is_planned_without_preparing_and_its_rows_keep_their_task_index(self, tmp_path: Path) -> None:
+        hosted = tmp_path / "hosted.jsonl"
+        hosted.write_text("".join(json.dumps(row) + "\n" for row in [_row("a"), _row("b"), _row("c"), _row("d")]))
+        ids = tmp_path / "ids.txt"
+        ids.write_text("c\nb\n")
+        out, rows_out = tmp_path / "plan.json", tmp_path / "subset" / "rows.jsonl"
+        module = MagicMock()
+        config = self._config(
+            tmp_path,
+            plan_output_fpath=str(out),
+            plan_task_ids_fpath=str(ids),
+            plan_rows_output_fpath=str(rows_out),
+            benchmark_data={"jsonl": str(hosted)},
+        )
+
+        self._run(config, module)
+
+        module.prepare.assert_not_called()
+        assert [task["task_id"]["task_id"] for task in json.loads(out.read_text())["tasks"]] == ["b", "c"]
+        written = [json.loads(line) for line in rows_out.read_text().splitlines()]
+        assert [(row["task_id"], row["_ng_task_index"]) for row in written] == [("b", 1), ("c", 2)]
+
+    def test_a_planned_subset_file_plans_the_same_tasks_and_digests(self, tmp_path: Path) -> None:
+        rows = [_row(f"t{i}", prompt=f"p{i}") for i in range(6)]
+        full_plan, subset_plan, rows_out = tmp_path / "full.json", tmp_path / "subset.json", tmp_path / "rows.jsonl"
+        self._run(
+            self._config(
+                tmp_path,
+                plan_output_fpath=str(full_plan),
+                plan_task_ids=["t4", "t1"],
+                plan_rows_output_fpath=str(rows_out),
+            ),
+            self._prepare_module(tmp_path, rows),
+        )
+
+        self._run(
+            self._config(tmp_path, plan_output_fpath=str(subset_plan), benchmark_data={"jsonl": str(rows_out)}),
+            MagicMock(),
+        )
+
+        assert json.loads(subset_plan.read_text())["tasks"] == json.loads(full_plan.read_text())["tasks"]
+
     def test_several_benchmarks_are_refused(self, tmp_path: Path, capsys) -> None:
         config = self._config(tmp_path, plan_output_fpath=str(tmp_path / "p"))
         second = json.loads(json.dumps(config["fake_agent"]))

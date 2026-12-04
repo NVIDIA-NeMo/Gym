@@ -230,6 +230,7 @@ from nemo_gym.utils.path_utils import (
 )
 from nemo_gym.utils.task_ids import (
     TaskSelection,
+    selection_source,
     task_ids_as_strings,
     task_ids_digest,
     task_selection,
@@ -255,8 +256,9 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.client.server_client import (
     setup_server_client as setup_server_client_utils,
 )
+from nemo_gym.data.remote_inputs import fetch_input, is_remote, remote_inputs_dir_for
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
-from nemo_gym.data.task_selection import select_task_rows, select_tasks
+from nemo_gym.data.task_selection import parse_task_shard, row_task_id, select_tasks, selected_task_ids
 from nemo_gym.models.model_call_capture import ModelCallPayloads
 from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_enabled_for_agent
 from nemo_gym.models.token_capture.consumer import (
@@ -575,23 +577,75 @@ def _rows_of_first_tasks(numbered_rows: Iterable[tuple[int, str]], limit: int) -
             yield line_no, row_str
 
 
-def _task_selection(config: "RolloutCollectionConfig") -> Optional[TaskSelection]:
-    """The task ids the run selects and their source; None when it selects none. Reads the id file, writes nothing."""
-    return task_selection(config.task_ids, config.task_ids_fpath)
+def _task_selection(config: "RolloutCollectionConfig") -> TaskSelection | None:
+    """The task ids the run selects and their source; None when it selects none. Reads the id file, writes nothing
+    but the download of a remote id file (``remote_inputs_dir``), whose source stays the URL or ngc:// reference."""
+    fpath = config.task_ids_fpath
+    if fpath and (is_remote(fpath) or config.task_ids_fpath_sha256 is not None):
+        fetched = fetch_input(
+            fpath,
+            cache_dir=remote_inputs_dir_for(config.remote_inputs_dir, Path(config.output_jsonl_fpath)),
+            sha256=config.task_ids_fpath_sha256,
+        )
+        return TaskSelection(task_selection(None, str(fetched.path)).task_ids, fpath)
+    return task_selection(config.task_ids, fpath)
 
 
 def _select_task_rows(
-    raw_rows: List[Tuple[int, str, Dict]], selection: Optional[TaskSelection]
+    raw_rows: List[Tuple[int, str, Dict]],
+    selection: TaskSelection | None,
+    config: "RolloutCollectionConfig | None" = None,
 ) -> List[Tuple[int, str, Dict]]:
-    """The rows of the selected tasks, every copy of each; all rows without a selection. Writes nothing."""
-    if selection is None:
+    """The rows of the selected tasks, every copy of each; all rows without a selection. Writes nothing.
+
+    The tasks are those ``selection`` lists, then a seeded sample (``task_sample``) and one shard (``task_shard``) of
+    them. Each kept row is stamped with the task index a run of every row gives it, so subset, sample and shard runs
+    of one input join on ``_ng_task_index``.
+    """
+    sample = (config.task_sample, config.task_sample_seed) if config and config.task_sample is not None else None
+    shard = config.task_shard_parts() if config else None
+    if selection is None and sample is None and shard is None:
         return raw_rows
-    selected = [raw_rows[index] for index in select_task_rows([row for _, _, row in raw_rows], selection.task_ids)]
+    rows = [row for _, _, row in raw_rows]
+    kept = set(
+        selected_task_ids(rows, selection.task_ids if selection is not None else None, sample=sample, shard=shard)
+    )
+    positions = [position for position, row in enumerate(rows) if row_task_id(row) in kept]
+    task_index_of_line: Dict[str, int] = {}
+    for _, row_str, _ in raw_rows:
+        task_index_of_line.setdefault(row_str, len(task_index_of_line))
+    selected = []
+    for position in positions:
+        row_idx, row_str, row = raw_rows[position]
+        row.setdefault(TASK_INDEX_KEY_NAME, task_index_of_line[row_str])
+        selected.append((row_idx, row_str, row))
+    task_ids = {row_task_id(row) for _, _, row in selected}
+    described = selection_source(
+        TaskSelection(
+            sorted(task_ids), selection.source if selection is not None else "every task", sample=sample, shard=shard
+        )
+    )
     print(
-        f"Selecting {len(set(selection.task_ids))} tasks ({len(selected)} rows) by task id from {selection.source} "
-        f"(sha256 {task_ids_digest(selection.task_ids)[:12]}): a subset run, not the whole benchmark"
+        f"Selecting {len(task_ids)} tasks ({len(selected)} rows) from {described} "
+        f"(sha256 {task_ids_digest(task_ids)[:12]}): a subset run, not the whole benchmark"
     )
     return selected
+
+
+def _final_task_selection(
+    selection: TaskSelection | None, config: "RolloutCollectionConfig", rows: Sequence[Mapping[str, Any]]
+) -> TaskSelection | None:
+    """The selection a run records: ``selection`` itself, or with a sample or shard, the tasks of the prepared rows."""
+    sample = (config.task_sample, config.task_sample_seed) if config.task_sample is not None else None
+    shard = config.task_shard_parts()
+    if sample is None and shard is None:
+        return selection
+    return TaskSelection(
+        sorted({row_task_id(row) for row in rows}),
+        selection.source if selection is not None else "every task",
+        sample=sample,
+        shard=shard,
+    )
 
 
 def _write_task_selection_record(output_fpath: Path, selection: TaskSelection, rows: int) -> None:
@@ -616,7 +670,7 @@ def _start_or_resume_store(
     def prepare() -> tuple[list[dict], RunManifest]:
         selection = _task_selection(config)
         rows, manifest = prepare_inputs(selection)
-        prepared.update(selection=selection, rows=len(rows))
+        prepared.update(selection=_final_task_selection(selection, config, rows), rows=len(rows))
         return rows, manifest
 
     store = RolloutStore.start_or_resume(
@@ -2494,7 +2548,41 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
         default=None,
         description=(
             "A file with the task ids to run, one per line; blank lines and lines starting with # are skipped. "
-            "Otherwise as task_ids."
+            "A path, or an http(s) URL or ngc://<org>[/<team>]/<name>:<version>/<file> reference, downloaded into "
+            "remote_inputs_dir first. Otherwise as task_ids."
+        ),
+    )
+    task_ids_fpath_sha256: str | None = Field(
+        default=None,
+        description=(
+            "The sha256 task_ids_fpath must have (hex, with or without 'sha256:'). A pinned remote file is downloaded "
+            "once and then reused from remote_inputs_dir."
+        ),
+    )
+    remote_inputs_dir: str | None = Field(
+        default=None,
+        description=(
+            "Where http(s) and ngc:// inputs (a task id file, `benchmark_data`) are downloaded. "
+            "Default: `remote_inputs` beside the output."
+        ),
+    )
+    task_sample: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Run a seeded sample of this many tasks (of task_ids or task_ids_fpath, if set), ranked by a hash of "
+            "task_sample_seed and each task id: the same seed always gives the same tasks, whatever the row order, "
+            "and a larger sample contains a smaller one. A subset run, recorded like task_ids. Not with limit."
+        ),
+    )
+    task_sample_seed: int = Field(default=0, description="The seed of task_sample.")
+    task_shard: str | None = Field(
+        default=None,
+        description=(
+            "Run one of COUNT contiguous parts of the tasks (of the subset or sample, if any), written INDEX/COUNT "
+            "with INDEX from 1, e.g. 2/8. The shards of one input are disjoint and cover every task; each task keeps "
+            "the task index a run of every task gives it, so shard runs merge with `gym eval aggregate`. A subset "
+            "run, recorded like task_ids. Not with limit."
         ),
     )
     num_repeats: Union[int, Dict[str, int]] = Field(
@@ -2594,7 +2682,23 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
             raise ValueError(f"Set only one of task_ids, task_ids_fpath and limit; got {', '.join(chosen)}.")
         if self.task_ids is not None and not self.task_ids:
             raise ValueError("task_ids is empty: list at least one task id, or leave it unset to run every task.")
+        if self.task_ids_fpath_sha256 is not None and not self.task_ids_fpath:
+            raise ValueError("task_ids_fpath_sha256 pins task_ids_fpath, which is not set.")
+        if self.limit and (self.task_sample is not None or self.task_shard is not None):
+            # Both cut the input; composed, a sample of 150 tasks under limit=10 would quietly score 10.
+            raise ValueError(
+                "Set task_sample or task_shard, or limit, not both: limit would cut the subset by position."
+            )
+        if self.task_shard is not None:
+            try:
+                self.task_shard_parts()
+            except ConfigError as error:
+                raise ValueError(f"task_shard: {error}") from error
         return self
+
+    def task_shard_parts(self) -> tuple[int, int] | None:
+        """``task_shard`` as (index, count); None when the run is not sharded."""
+        return None if self.task_shard is None else parse_task_shard(self.task_shard)
 
     @model_validator(mode="after")
     def _validate_num_repeats(self) -> "RolloutCollectionConfig":
@@ -4115,7 +4219,7 @@ class RolloutCollectionHelper(BaseModel):
                 for row_idx, (line_no, row_str) in enumerate(numbered_rows)
             ]
         _reject_attempt_qualified_rollout_ids([row for _, _, row in raw_rows], _input_path)
-        raw_rows = _select_task_rows(raw_rows, selection if selection is not None else _task_selection(config))
+        raw_rows = _select_task_rows(raw_rows, selection if selection is not None else _task_selection(config), config)
 
         # Validate and apply prompt config before per-row processing
         if prompt_cfg is not None:
