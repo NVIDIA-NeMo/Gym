@@ -79,10 +79,10 @@ from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    BorrowedSandbox,
     DirectHTTPToolAccess,
     MCPToolAccess,
 )
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.browsecomp_agent.sandbox import (

@@ -81,8 +81,7 @@ from nemo_gym.sandbox import (
     create_provider,
     resolve_provider_config,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, BorrowedSandbox
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,

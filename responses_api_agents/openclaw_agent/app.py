@@ -101,8 +101,13 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     upload_text,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPStreamableHTTPConnection, MCPToolAccess
-from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
+from nemo_gym.server_runtime import (
+    BaseRunRequest,
+    BaseVerifyResponse,
+    BorrowedSandbox,
+    MCPStreamableHTTPConnection,
+    MCPToolAccess,
+)
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentObservationBundle,
