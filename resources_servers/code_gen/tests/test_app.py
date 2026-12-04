@@ -22,7 +22,7 @@ import sys
 import zlib
 from pathlib import Path
 from typing import Generator
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import app as code_gen_app
 import pytest
@@ -698,38 +698,34 @@ class TestLentSandboxVerify:
             server._semaphore.release()
         assert res.reward == 1.0
 
-    async def test_grades_in_one_lent_sandbox_run_one_at_a_time(self, monkeypatch) -> None:
-        # A /verify resent after a dropped connection must not share the sandbox's CPU with the first one.
-        running, peak, overlap = {}, {}, []
+    async def test_a_retry_waits_for_the_original_grade_after_disconnect(self, monkeypatch) -> None:
+        started, finish = asyncio.Event(), asyncio.Event()
+        lent = _LentSandbox()
+        calls = 0
 
-        async def _borrow(access):
-            sandbox = _LentSandbox()
-            sandbox.sandbox_id = access.connection.descriptor["sandbox_id"]
-            return sandbox
+        async def grade(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await finish.wait()
+            return [calls == 1], None
 
-        async def _grading(*args, sandbox, **kwargs):
-            running[sandbox.sandbox_id] = running.get(sandbox.sandbox_id, 0) + 1
-            peak[sandbox.sandbox_id] = max(peak.get(sandbox.sandbox_id, 0), running[sandbox.sandbox_id])
-            overlap.append(sum(running.values()))
-            await asyncio.sleep(0.05)
-            running[sandbox.sandbox_id] -= 1
-            return [True, True], None
+        monkeypatch.setattr(code_gen_app, "borrow", AsyncMock(return_value=lent))
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", grade)
+        server, request = _make_server(), self._lent_request()
+        first = asyncio.create_task(server.verify(request))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        retry = asyncio.create_task(server.verify(request))
+        finish.set()
+        assert (await retry).reward == 1
+        assert (await server.verify(request)).reward == 1
+        assert calls == lent.disconnected == 1
 
-        def _request(sandbox_id: str) -> CompCodingVerifyRequest:
-            access = {**_ACCESS, "connection": {**_ACCESS["connection"], "descriptor": {"sandbox_id": sandbox_id}}}
-            body = _verify_request("n=int(input())\nprint(n*n)").model_dump(mode="json")
-            return CompCodingVerifyRequest.model_validate(body | {NG_SANDBOX_ACCESS_KEY: access})
-
-        monkeypatch.setattr(code_gen_app, "borrow", _borrow)
-        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _grading)
-        server = _make_server()
-        await asyncio.gather(*(server.verify(_request(name)) for name in ("attempt-1", "attempt-1", "attempt-2")))
-
-        # The two grades in attempt-1's sandbox ran one after the other; attempt-2's did not wait for them.
-        assert peak == {"attempt-1": 1, "attempt-2": 1}
-        assert max(overlap) == 2
-        # No lock outlives the grades that held it.
-        assert len(server._lent_sandbox_locks) == 0
+        different = await server.verify(self._lent_request("print(0)"))
+        assert different.reward == 0 and not different.mask_sample and calls == 2
 
     async def test_a_runner_failure_still_releases_the_borrowed_client(self, monkeypatch) -> None:
         lent = _LentSandbox()

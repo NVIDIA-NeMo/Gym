@@ -13,13 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import base64
 import functools
+import hashlib
 import json
 import logging
 import posixpath
 import zlib
-from asyncio import Lock, Semaphore
+from asyncio import Semaphore
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from time import time
@@ -132,6 +134,9 @@ class CompCodingVerifyResponse(BaseVerifyResponse):
 # ----------------------------
 # Server
 # ----------------------------
+GradeResult = tuple[list[bool | int], dict[str, Any] | None]
+
+
 class CompCodingResourcesServer(SimpleResourcesServer):
     # Each verification runs its candidate code on its own: there is no session state to export,
     # and a checkpoint can re-run a verification after a crash instead of waiting for it.
@@ -147,9 +152,8 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     def model_post_init(self, context):
         self._semaphore: Semaphore = Semaphore(value=self.config.num_processes)
         self._sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = None
-        # One grade at a time per lent sandbox: a /verify the caller resent after a dropped connection waits for the
-        # first instead of sharing the sandbox's CPU with it, which would turn per-test time limits into failures.
-        self._lent_sandbox_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
+        self._lent_grades: dict[tuple[str, bytes], asyncio.Task[GradeResult]] = {}
+        self._lent_sandbox_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's group starts from this server's own image, and a grade writes under its working directory."""
@@ -317,7 +321,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                 code, tests, timeout=timeout, memory_limit_mb=memory_limit_mb, task_limits=task_limits
             )
             try:
-                result, metadata = await self._run_tests(body.ng_sandbox_access, grade)
+                result, metadata = await self._run_tests(body, grade)
             except SandboxVerificationError as e:
                 # The environment failed, not the policy: exclude the sample rather than score it.
                 LOG.warning("code_gen sandbox verification failed (%s): %s", e.failure_kind, e)
@@ -364,7 +368,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         timeout: float,
         memory_limit_mb: int | None,
         task_limits: ResourceLimits,
-    ) -> Callable[..., Awaitable[tuple[list[bool | int], dict[str, Any] | None]]]:
+    ) -> Callable[..., Awaitable[GradeResult]]:
         """How to grade ``code`` against ``tests`` under the task's limits; call it with the sandbox to grade in
         (``sandbox=``) or the provider of a fresh one (``provider=``, ``metadata=``)."""
         if isinstance(tests, AssertionTests):
@@ -391,31 +395,44 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         )
 
     async def _run_tests(
-        self,
-        access: SandboxAccess | None,
-        grade: Callable[..., Awaitable[tuple[list[bool | int], dict[str, Any] | None]]],
-    ) -> tuple[list[bool | int], dict[str, Any] | None]:
-        """Run the tests in the sandbox lent to /verify, or else in a fresh sandbox of this server's own.
+        self, body: CompCodingVerifyRequest, grade: Callable[..., Awaitable[GradeResult]]
+    ) -> GradeResult:
+        access = body.ng_sandbox_access
+        if access is None:
+            provider, sandbox_metadata = self._resolve_sandbox_target()
+            return await grade(provider=provider, metadata=sandbox_metadata)
 
-        A lent sandbox is borrowed: this server releases its client after the tests, and the Environment Server that
-        owns the sandbox stops it.
+        # A separate verifier group belongs to one attempt. Re-executing a submission in its used filesystem
+        # could change its score, even if the first request only lost its HTTP reply.
+        sandbox_id = json.dumps(access.connection.model_dump(mode="json"), sort_keys=True)
+        inputs = json.dumps([body.response.output_text, body.verifier_metadata], sort_keys=True)
+        key = (sandbox_id, hashlib.sha256(inputs.encode()).digest())
+        task = self._lent_grades.get(key)
+        if task is None:
 
-        Raises:
-            SandboxVerificationError: When no sandbox can run them; the caller masks the sample.
-        """
-        if access is not None:
-            key = json.dumps(access.connection.model_dump(mode="json"), sort_keys=True)
-            lock = self._lent_sandbox_locks.setdefault(key, Lock())
-            async with lock:
-                return await self._run_tests_in_lent_sandbox(access, grade)
-        provider, sandbox_metadata = self._resolve_sandbox_target()
-        return await grade(provider=provider, metadata=sandbox_metadata)
+            async def run() -> GradeResult:
+                # Distinct submissions sharing a loan still grade one at a time.
+                async with self._lent_sandbox_locks.setdefault(sandbox_id, asyncio.Lock()):
+                    return await self._run_tests_in_lent_sandbox(access, grade)
+
+            task = asyncio.create_task(run())
+            self._lent_grades[key] = task
+
+            def finished(done: asyncio.Task[GradeResult]) -> None:
+                if not done.cancelled():
+                    done.exception()  # Observe failures even if all HTTP callers disconnected.
+                done.get_loop().call_later(
+                    self.config.session_close_retry_window_seconds, self._lent_grades.pop, key, None
+                )
+
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     async def _run_tests_in_lent_sandbox(
         self,
         access: SandboxAccess,
-        grade: Callable[..., Awaitable[tuple[list[bool | int], dict[str, Any] | None]]],
-    ) -> tuple[list[bool | int], dict[str, Any] | None]:
+        grade: Callable[..., Awaitable[GradeResult]],
+    ) -> GradeResult:
         """Borrow the lent sandbox, run the tests in it, and release the client; its owner stops it."""
         try:
             sandbox = await borrow(access)
