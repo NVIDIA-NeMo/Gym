@@ -56,7 +56,7 @@ from nemo_gym.config.global_config import (
 from nemo_gym.core.episode_context import rollout_context
 from nemo_gym.core.model_call_sampling import model_sampling_context
 from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER, write_run_token_file
+from nemo_gym.core.run_token import RUN_TOKEN_DIR_ENV, RUN_TOKEN_ENV, RUN_TOKEN_HEADER, write_run_token_file
 
 
 @mark.parametrize("header", [None, b"X-Other-Harness-Reply"])
@@ -545,10 +545,10 @@ class TestServerClient:
         assert await sent_run_token(server_client, monkeypatch) == "the-token"
         assert await sent_run_token(server_client, monkeypatch, send_run_token=False) is None
 
-    def test_a_process_the_launcher_did_not_start_reads_the_runs_token_from_its_file(
+    async def test_a_process_the_launcher_did_not_start_reads_the_runs_token_from_its_file(
         self, monkeypatch: MonkeyPatch, tmp_path
     ) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+        monkeypatch.setenv(RUN_TOKEN_DIR_ENV, str(tmp_path))
         monkeypatch.delenv(RUN_TOKEN_ENV, raising=False)
         # The launcher binds every address; a client of this host reaches it on loopback.
         write_run_token_file("127.0.0.1", 11000, "the-token")
@@ -558,19 +558,51 @@ class TestServerClient:
         )
         monkeypatch.setattr(nemo_gym.config.global_config, "_GLOBAL_CONFIG_DICT", global_config_dict)
         monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
-        response = MagicMock(content=b'"remote_server: {host: remote, port: 1234}"')
-        monkeypatch.setattr(nemo_gym.client.server_client.requests, "get", MagicMock(return_value=response))
+        _serve_head_server_config(monkeypatch)
 
-        ServerClient.load_from_global_config()
+        client = ServerClient.load_from_global_config()
 
-        assert os.environ[RUN_TOKEN_ENV] == "the-token"
+        assert await sent_run_token(client, monkeypatch) == "the-token"
+        # The token stays with the client: the process's environment is left as it was.
+        assert RUN_TOKEN_ENV not in os.environ
         # A token set in the environment wins over the file.
         monkeypatch.setenv(RUN_TOKEN_ENV, "set-by-the-user")
-        ServerClient.load_from_global_config()
-        assert os.environ[RUN_TOKEN_ENV] == "set-by-the-user"
+        assert await sent_run_token(client, monkeypatch) == "set-by-the-user"
+        assert await sent_run_token(ServerClient.load_from_global_config(), monkeypatch) == "set-by-the-user"
 
-    def test_a_head_server_without_a_token_file_gives_no_token(self, monkeypatch: MonkeyPatch, tmp_path) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    async def test_clients_of_two_runs_in_one_process_each_send_their_own_runs_token(
+        self, monkeypatch: MonkeyPatch, tmp_path
+    ) -> None:
+        """A process may hold clients of several runs, such as a collection that reaches two deployments, and build a
+        client again after a run restarted with a new token: each client sends the token of the run whose head server
+        it loaded its config from."""
+        monkeypatch.setenv(RUN_TOKEN_DIR_ENV, str(tmp_path))
+        monkeypatch.delenv(RUN_TOKEN_ENV, raising=False)
+        monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
+        write_run_token_file("127.0.0.1", 11000, "run-a-token")
+        write_run_token_file("127.0.0.1", 12000, "run-b-token")
+        _serve_head_server_config(monkeypatch)
+
+        def client_of(port: int) -> ServerClient:
+            return ServerClient.load_from_global_config(BaseServerConfig(host="127.0.0.1", port=port))
+
+        run_a, run_b = client_of(11000), client_of(12000)
+
+        assert await sent_run_token(run_a, monkeypatch) == "run-a-token"
+        assert await sent_run_token(run_b, monkeypatch) == "run-b-token"
+        assert await sent_run_token(run_a, monkeypatch, send_run_token=False) is None
+        assert RUN_TOKEN_ENV not in os.environ
+        # Run A restarts at its address with a new token: a client built now reads it, and run B's keeps its own.
+        write_run_token_file("127.0.0.1", 11000, "run-a-restarted")
+        assert await sent_run_token(client_of(11000), monkeypatch) == "run-a-restarted"
+        assert await sent_run_token(run_b, monkeypatch) == "run-b-token"
+        # A token set in the environment still takes precedence over every file.
+        monkeypatch.setenv(RUN_TOKEN_ENV, "set-by-the-user")
+        assert await sent_run_token(run_a, monkeypatch) == "set-by-the-user"
+        assert await sent_run_token(run_b, monkeypatch) == "set-by-the-user"
+
+    async def test_a_head_server_without_a_token_file_gives_no_token(self, monkeypatch: MonkeyPatch, tmp_path) -> None:
+        monkeypatch.setenv(RUN_TOKEN_DIR_ENV, str(tmp_path))
         monkeypatch.delenv(RUN_TOKEN_ENV, raising=False)
         write_run_token_file("127.0.0.1", 11000, "another-run")
         global_config_dict = DictConfig({"head_server": {"host": "10.0.0.5", "port": 11000}})
@@ -579,28 +611,37 @@ class TestServerClient:
         )
         monkeypatch.setattr(nemo_gym.config.global_config, "_GLOBAL_CONFIG_DICT", global_config_dict)
         monkeypatch.delenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, raising=False)
-        response = MagicMock(content=b'"remote_server: {host: remote, port: 1234}"')
-        monkeypatch.setattr(nemo_gym.client.server_client.requests, "get", MagicMock(return_value=response))
+        _serve_head_server_config(monkeypatch)
 
-        ServerClient.load_from_global_config()
+        client = ServerClient.load_from_global_config()
 
+        assert await sent_run_token(client, monkeypatch) is None
         assert RUN_TOKEN_ENV not in os.environ
 
-    def test_a_process_the_launcher_started_takes_its_token_from_its_environment_alone(
+    async def test_a_process_the_launcher_started_takes_its_token_from_its_environment_alone(
         self, monkeypatch: MonkeyPatch, tmp_path
     ) -> None:
-        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+        monkeypatch.setenv(RUN_TOKEN_DIR_ENV, str(tmp_path))
         monkeypatch.delenv(RUN_TOKEN_ENV, raising=False)
         write_run_token_file("127.0.0.1", 0, "a-file-it-does-not-read")
-        global_config_dict = DictConfig({"head_server": {"host": "127.0.0.1", "port": 0}})
+        global_config_dict = DictConfig(
+            {"head_server": {"host": "127.0.0.1", "port": 0}, "remote_server": {"a": {"b": {"host": "r", "port": 1}}}}
+        )
         monkeypatch.setattr(
             nemo_gym.client.server_client, "get_global_config_dict", MagicMock(return_value=global_config_dict)
         )
         monkeypatch.setenv(NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, "head_server: {host: 127.0.0.1, port: 0}")
 
-        ServerClient.load_from_global_config()
+        client = ServerClient.load_from_global_config()
 
+        assert await sent_run_token(client, monkeypatch) is None
         assert RUN_TOKEN_ENV not in os.environ
+
+
+def _serve_head_server_config(monkeypatch: MonkeyPatch) -> None:
+    """Answer the global config fetch of `ServerClient.load_from_global_config` with a config naming one server."""
+    response = MagicMock(content=b'"remote_server: {a: {b: {host: remote, port: 1234}}}"')
+    monkeypatch.setattr(nemo_gym.client.server_client.requests, "get", MagicMock(return_value=response))
 
 
 async def sent_run_token(
