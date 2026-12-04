@@ -1122,11 +1122,13 @@ def _record(
     execution: Optional[ModelExecutionOutcome] = None,
     failure: BaseException | None = None,
     upstream_status_code: Optional[int] = None,
+    local_status_code: Optional[int] = None,
     caller_server: Optional[str] = None,
 ) -> None:
     """Append one exchange (success or failure). Best-effort: never raises.
 
-    ``upstream_status_code`` is saved where ``execution`` states no status of the backend.
+    ``upstream_status_code`` is saved where ``execution`` states no status of the backend. ``local_status_code`` is
+    the status of a failure that this server raised itself and reported in a stream.
     """
     request_body = None
     request_raw = None
@@ -1169,6 +1171,8 @@ def _record(
                 exchange["error_category"] = "context_length_exceeded"
         if exchange.get("upstream_status_code") is None and upstream_status_code is not None:
             exchange["upstream_status_code"] = upstream_status_code
+        if local_status_code is not None:
+            exchange["local_status_code"] = local_status_code
         if client_assistant_message_id is not None:
             exchange["client_assistant_message_id"] = client_assistant_message_id
         if request_raw is not None:
@@ -1633,13 +1637,16 @@ class _CaptureMiddleware:
                 except Exception:
                     response_body = None
             error_category = _classify_status(status) if status is not None else None
-            upstream_status = None
+            upstream_status = local_status = None
             if error_category is None and stream_failure is not None:
                 # The route reported this failure in the stream; save it as a failure that a route raises.
                 failure_status, _ = _exception_http_details(stream_failure)
                 error_category = _classify_failure(stream_failure, failure_status)
                 # The status of an HTTPException is this server's own; every other status is the backend's.
-                upstream_status = None if isinstance(stream_failure, HTTPException) else failure_status
+                if isinstance(stream_failure, HTTPException):
+                    local_status = failure_status
+                else:
+                    upstream_status = failure_status
             if error_category is None:
                 error_category = {
                     "error": "upstream_error",
@@ -1678,6 +1685,7 @@ class _CaptureMiddleware:
                 execution=request_state.get("nemo_gym_model_execution"),
                 failure=stream_failure,
                 upstream_status_code=upstream_status,
+                local_status_code=local_status,
                 caller_server=caller_server,
             )
 

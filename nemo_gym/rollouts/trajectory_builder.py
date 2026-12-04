@@ -392,6 +392,7 @@ def _build_trajectory_record(
                 "upstream_attempted",
                 "response_source",
                 "upstream_status_code",
+                "local_status_code",
                 "local_response_reason",
                 "failure_report",
                 "model_operations",
