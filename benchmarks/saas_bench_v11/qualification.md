@@ -29,7 +29,7 @@ Acceptance requires ten distinct saved results, wrapper identity `opencode-brows
 
 ## Four-node full-parameter async GRPO smoke
 
-Use the paired NeMo-RL `tools/saasbench/prepare_nano_smoke.py --mode async --async-nodes 4` with a resolved baseline and matching HF/native Nano checkpoints. The four-node candidate uses two learner hosts and two rollout hosts, four GPUs per host. Learner language and image modules each use four ranks; CP1 and EP4 keep one image rank per language data-parallel rank. Adam retains full-parameter training with 70% optimizer CPU offload. This smaller topology needs fresh GPU qualification; the teammate's successful eight-node job does not establish its feasibility.
+Use the paired NeMo-RL `tools/saasbench/prepare_nano_smoke.py --mode async --async-nodes 4 --save-checkpoint` with a resolved baseline and matching HF/native Nano checkpoints. The four-node candidate uses two learner hosts and two rollout hosts, four GPUs per host. Learner language and image modules each use four ranks; CP1 and EP4 keep one image rank per language data-parallel rank. Adam retains full-parameter training with 70% optimizer CPU offload. This smaller topology needs fresh GPU qualification; the teammate's successful eight-node job does not establish its feasibility.
 
 For the requested smoke, resolve two prompts × four generations, global batch eight, two optimizer updates, ten actor steps, `ready_first` with staleness two, two inflight prompt groups, six buffer slots and two complete groups per learner batch. Four buffer slots fail the controller's capacity check for this sampler/staleness combination. Keep matching serving/learner context and output caps, returned-history token capture and importance correction. GRPO disables compaction, history rewriting, actor SDK retries and parser regeneration. Launcher calls are excluded from learner samples.
 
@@ -43,7 +43,7 @@ Put the idle-reaper exemption on the actual Slurm allocation. For a four-hour al
 
 Local custom GPU-idle guards are disabled for this qualification. Confirm the stored Slurm comment before training. This requests the site exemption; it is not an acknowledgement from the reaper.
 
-Acceptance requires two actual optimizer updates with finite loss/gradients, neither skipped, followed by two successful policy refits. Preserve actor capture identities, per-rollout rewards/masks, learner token counts, policy versions and cleanup evidence. Checkpointing is disabled for the bounded smoke, so passing it does not qualify checkpoint save/resume or continuous training.
+Acceptance requires two actual optimizer updates with finite loss/gradients, neither skipped, followed by two successful policy refits. Preserve actor capture identities, per-rollout rewards/masks, learner token counts, policy versions and cleanup evidence. The bounded smoke enables final checkpoint saving at step two, including optimizer and data-plane state. Use the paired memory-bounded synchronous Megatron/PyTorch checkpoint writers in job-private dependencies. Verify a committed final checkpoint, controller version two and complete policy/optimizer shards before claiming a successful save. A successful save alone does not qualify resume or continuous training.
 
 ## Validation record
 
