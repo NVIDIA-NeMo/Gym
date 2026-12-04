@@ -1565,6 +1565,8 @@ the check."""
             )
             if package is None or profile.get("entrypoint") not in entrypoints or profile.get("workspace_environment"):
                 continue
+            if agent.agent_type == "cvdp_agent" and profile.get("simple_agent", False):
+                continue
             if agent.agent_type == "mini_swe_agent" and not profile.get("env"):
                 continue
             owner_name = f"{agent.name}_workspace_environment"
@@ -1593,6 +1595,8 @@ the check."""
                 "resources_server",
                 "token_id_capture",
                 "session_close_timeout_seconds",
+                "skip_verification",
+                "skip_verification_reward",
             }
             if agent.agent_type == "mini_swe_agent":
                 # The app entrypoint may also accept native agent sessions.
@@ -1733,6 +1737,7 @@ the check."""
                 if resource.get("workspace_environment"):
                     continue
                 if not resource.get("sandbox_provider") and kind not in {
+                    "cvdp",
                     "deepcad",
                     "pdf_analyst_qa",
                     "scicode",
@@ -1752,6 +1757,7 @@ the check."""
                 elif (
                     kind
                     in {
+                        "cvdp",
                         "enterpriseops_gym",
                         "job_bench",
                         "pdf_analyst_qa",

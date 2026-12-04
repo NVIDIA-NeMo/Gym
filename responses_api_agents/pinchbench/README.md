@@ -1,5 +1,7 @@
 # PinchBench
 
+The public Agent forwards each trial to its dedicated Environment Server. The Environment Server runs the harness and owns the workspace through cleanup.
+
 [PinchBench](https://github.com/pinchbench/skill) measures how well an LLM performs as the **brain of an
 [OpenClaw](https://github.com/openclaw/openclaw) agent** across 147 real-world tasks (calendar,
 email triage, CSV/log analysis, coding, research, writing). Each task is graded by deterministic

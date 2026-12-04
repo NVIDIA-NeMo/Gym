@@ -1,5 +1,7 @@
 # VCQA Agent
 
+The public Agent forwards each trial to its dedicated Environment Server. The Environment Server runs the harness and owns the workspace through cleanup.
+
 Verified Code QA (VCQA) evaluates code-investigation ability on real GitHub
 repositories. Each task gives the model a problem statement plus a per-task
 working tree: either a repository snapshot tarball or a git bundle checked out

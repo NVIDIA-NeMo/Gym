@@ -49,7 +49,7 @@ from resources_servers.cvdp.repository_workspace import (
 
 
 if TYPE_CHECKING:
-    from resources_servers.cvdp.app import CVDPResourcesServerConfig
+    from resources_servers.cvdp.models import CVDPResourcesServerConfig
 
 
 logger = logging.getLogger(__name__)

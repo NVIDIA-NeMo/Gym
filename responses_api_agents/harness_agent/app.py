@@ -18,7 +18,7 @@
 from fastapi import Request
 
 from nemo_gym.agents.workspace_trial import WorkspaceTrialAgent
-from nemo_gym.config.config_types import TOKEN_CAPTURE_PATH_SEGMENT
+from nemo_gym.config import TOKEN_CAPTURE_PATH_SEGMENT
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.harness_agent.models import HarnessAgentRunRequest, HarnessAgentVerifyResponse

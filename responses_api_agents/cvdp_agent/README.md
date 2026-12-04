@@ -1,5 +1,7 @@
 # CVDP Agent
 
+The Environment Server provisions the agentic harness and its dependencies. The simple agent continues to call the model directly.
+
 For heavy repository tasks, follow the [CVDP heavy preparation and run procedure](https://docs.nvidia.com/nemo/gym/main/build-verifiers/verification-patterns/execution-and-state-match#cvdp-heavy-repository-tasks).
 
 Agents for the **CVDP** (Comprehensive Verilog Design Problems) benchmark — hardware

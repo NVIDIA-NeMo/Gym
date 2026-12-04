@@ -27,17 +27,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from environment_servers.vcqa.app import (
+    VcqaAgentConfig,
+    VcqaTrialServer,
+    _extract_final_assistant_text,
+    _extract_problem_statement,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from responses_api_agents.vcqa_agent import judge as judge_mod
 from responses_api_agents.vcqa_agent import sandbox as sandbox_mod
 from responses_api_agents.vcqa_agent import tools as tools_mod
-from responses_api_agents.vcqa_agent.app import (
-    VcqaAgent,
-    VcqaAgentConfig,
-    _extract_final_assistant_text,
-    _extract_problem_statement,
-)
 from responses_api_agents.vcqa_agent.sandbox import (
     CODEBASE_PATH,
     ApptainerDirectSandbox,
@@ -572,15 +572,20 @@ REQUIRES_APPTAINER = pytest.mark.skipif(
 )
 
 
-@REQUIRES_APPTAINER
 class TestRunEndToEnd:
-    """Boots a real Apptainer instance and drives /run with mocked model+judge HTTP."""
+    """Drive a real workspace through the public Agent and private Environment Server."""
 
-    async def test_run_against_local_fixture(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        from fastapi import Request
+    @pytest.mark.parametrize("backend", ["local", pytest.param("apptainer", marks=REQUIRES_APPTAINER)])
+    def test_run_against_local_fixture(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+        from types import SimpleNamespace
 
+        from fastapi.testclient import TestClient
+
+        from environment_servers.vcqa.app import VcqaAgentRunRequest
+        from nemo_gym.agents.workspace_trial import WorkspaceTrialAgentConfig
+        from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
         from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-        from responses_api_agents.vcqa_agent.app import VcqaAgentRunRequest
+        from responses_api_agents.vcqa_agent.app import VcqaAgent
 
         fixture = tmp_path / "fixture_repo"
         fixture.mkdir()
@@ -590,7 +595,7 @@ class TestRunEndToEnd:
             return fixture
 
         monkeypatch.setattr(
-            "responses_api_agents.vcqa_agent.app.materialize_working_tree",
+            "environment_servers.vcqa.app.materialize_working_tree",
             fake_materialize,
         )
 
@@ -621,7 +626,7 @@ class TestRunEndToEnd:
         post_response = AsyncMock()
         post_response.ok = True
         post_response.read = AsyncMock(return_value=json.dumps(mock_model_response).encode())
-        post_response.cookies = {}
+        post_response.cookies = {"policy_session": "same-episode"}
 
         server_client = MagicMock(spec=ServerClient)
         server_client.post = AsyncMock(return_value=post_response)
@@ -636,7 +641,7 @@ class TestRunEndToEnd:
 
         monkeypatch.setattr(judge_mod, "request", fake_judge_request)
 
-        agent = VcqaAgent(config=_make_config(), server_client=server_client)
+        agent = VcqaTrialServer(config=_make_config(sandbox_backend=backend), server_client=server_client)
 
         body = VcqaAgentRunRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
@@ -651,17 +656,35 @@ class TestRunEndToEnd:
             },
         )
 
-        request = MagicMock(spec=Request)
-        request.cookies = {}
-        response = MagicMock()
+        monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "fixture-trial-auth")
+        with TestClient(agent.setup_webserver()) as owner:
+            assert owner.post("/run", json=body.model_dump(mode="json")).status_code == 403
 
-        result = await agent.run(request=request, response=response, body=body)
-        assert 0.0 <= result.reward <= 1.0
-        assert result.reward == 1.0
-        assert result.must_pass == 1
-        assert result.must_total == 1
-        assert result.error is None
-        assert "forty-two" in (result.final_answer or "").lower()
+            async def post(*, server_name, url_path, params, cookies, data, headers, **kwargs):
+                assert server_name == "owner"
+                reply = owner.post(url_path, params=params, headers=headers, cookies=cookies, content=data)
+                return SimpleNamespace(
+                    status=reply.status_code, headers=reply.headers, read=AsyncMock(return_value=reply.content)
+                )
+
+            relay = MagicMock(spec=ServerClient)
+            relay.global_config_dict = {}
+            relay.post = post
+            config = WorkspaceTrialAgentConfig(
+                name="vcqa",
+                host="127.0.0.1",
+                port=1,
+                entrypoint="app.py",
+                workspace_environment={"type": "environment_servers", "name": "owner"},
+            )
+            with TestClient(VcqaAgent(config=config, server_client=relay).setup_webserver()) as public:
+                result = public.post("/run", json=body.model_dump(mode="json"))
+                assert result.status_code == 200, result.text
+                assert result.cookies["policy_session"] == "same-episode"
+                row = result.json()
+                assert (row["reward"], row["must_pass"], row["must_total"]) == (1.0, 1, 1)
+                assert row["error"] is None
+                assert "forty-two" in row["final_answer"].lower()
 
 
 ########################################
@@ -673,15 +696,15 @@ class TestRunFailureIsolation:
     async def test_run_returns_zero_on_materialize_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from fastapi import Request
 
+        from environment_servers.vcqa.app import VcqaAgentRunRequest
         from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-        from responses_api_agents.vcqa_agent.app import VcqaAgentRunRequest
 
         async def boom(**kwargs):  # type: ignore[no-untyped-def]
             raise RuntimeError("download failed")
 
-        monkeypatch.setattr("responses_api_agents.vcqa_agent.app.materialize_working_tree", boom)
+        monkeypatch.setattr("environment_servers.vcqa.app.materialize_working_tree", boom)
 
-        agent = VcqaAgent(
+        agent = VcqaTrialServer(
             config=_make_config(),
             server_client=MagicMock(spec=ServerClient),
         )
@@ -719,15 +742,15 @@ class TestRunFailureIsolation:
     ) -> None:
         from fastapi import Request
 
+        from environment_servers.vcqa.app import VcqaAgentRunRequest
         from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-        from responses_api_agents.vcqa_agent.app import VcqaAgentRunRequest
 
         async def boom(**kwargs):  # type: ignore[no-untyped-def]
             raise RuntimeError("download failed")
 
-        monkeypatch.setattr("responses_api_agents.vcqa_agent.app.materialize_working_tree", boom)
+        monkeypatch.setattr("environment_servers.vcqa.app.materialize_working_tree", boom)
         kind = "vcqa_agent:artifact_unavailable"
-        agent = VcqaAgent(
+        agent = VcqaTrialServer(
             config=_make_config(
                 outcome_policy={
                     "classification": {"by_stage": {"agent": {"by_failure_kind": {kind: failure_class}}}},
@@ -1036,8 +1059,8 @@ def test_fetch_artifact_omits_headers_when_none(tmp_path: Path, monkeypatch: pyt
 
 
 def _hardening_run_body(text_rubric: str = "Says forty-two.", **body_extra):  # type: ignore[no-untyped-def]
+    from environment_servers.vcqa.app import VcqaAgentRunRequest
     from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-    from responses_api_agents.vcqa_agent.app import VcqaAgentRunRequest
 
     return VcqaAgentRunRequest(
         responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
@@ -1127,14 +1150,14 @@ def _scripted_judge(monkeypatch: pytest.MonkeyPatch, replies: list[tuple[int, st
     return sent
 
 
-async def _run_with_fake_sandbox(agent: VcqaAgent, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, body):  # type: ignore[no-untyped-def]
+async def _run_with_fake_sandbox(agent: VcqaTrialServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, body):  # type: ignore[no-untyped-def]
     from fastapi import Request
 
     async def fake_materialize(**kwargs):  # type: ignore[no-untyped-def]
         return tmp_path
 
-    monkeypatch.setattr("responses_api_agents.vcqa_agent.app.materialize_working_tree", fake_materialize)
-    monkeypatch.setattr(VcqaAgent, "_build_sandbox", lambda self, **kwargs: FakeSandbox())
+    monkeypatch.setattr("environment_servers.vcqa.app.materialize_working_tree", fake_materialize)
+    monkeypatch.setattr(VcqaTrialServer, "_build_sandbox", lambda self, **kwargs: FakeSandbox())
     request = MagicMock(spec=Request)
     request.cookies = {}
     return await agent.run(request=request, response=MagicMock(), body=body)
@@ -1150,10 +1173,10 @@ async def test_local_sandboxes_do_not_share_writable_trees(tmp_path: Path, monke
         await asyncio.sleep(0.05)  # both rollouts hold their trees at once
         return kwargs["scratch_dir"]
 
-    monkeypatch.setattr("responses_api_agents.vcqa_agent.app.materialize_working_tree", fake_materialize)
-    monkeypatch.setattr(VcqaAgent, "_build_sandbox", lambda self, **kwargs: FakeSandbox())
+    monkeypatch.setattr("environment_servers.vcqa.app.materialize_working_tree", fake_materialize)
+    monkeypatch.setattr(VcqaTrialServer, "_build_sandbox", lambda self, **kwargs: FakeSandbox())
     _scripted_judge(monkeypatch, [(200, "YES")])
-    agent = VcqaAgent(
+    agent = VcqaTrialServer(
         config=_make_config(sandbox_backend="local", share_working_trees=True),
         server_client=_answering_server_client(),
     )
@@ -1174,7 +1197,7 @@ class TestRunCapturePathAndMasking:
         server_client = _answering_server_client()
         server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
         _scripted_judge(monkeypatch, [(200, "YES")])
-        agent = VcqaAgent(config=_make_config(), server_client=server_client)
+        agent = VcqaTrialServer(config=_make_config(), server_client=server_client)
 
         result = await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, _hardening_run_body(_ng_rollout_id="r-7"))
 
@@ -1189,7 +1212,7 @@ class TestRunCapturePathAndMasking:
     ) -> None:
         server_client = _answering_server_client()
         _scripted_judge(monkeypatch, [(200, "YES")])
-        agent = VcqaAgent(config=_make_config(), server_client=server_client)
+        agent = VcqaTrialServer(config=_make_config(), server_client=server_client)
 
         await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, _hardening_run_body())
 
@@ -1201,8 +1224,8 @@ class TestRunCapturePathAndMasking:
         async def boom(**kwargs):  # type: ignore[no-untyped-def]
             raise RuntimeError("download failed")
 
-        monkeypatch.setattr("responses_api_agents.vcqa_agent.app.materialize_working_tree", boom)
-        agent = VcqaAgent(config=_make_config(), server_client=MagicMock(spec=ServerClient))
+        monkeypatch.setattr("environment_servers.vcqa.app.materialize_working_tree", boom)
+        agent = VcqaTrialServer(config=_make_config(), server_client=MagicMock(spec=ServerClient))
         request = MagicMock(spec=Request)
         request.cookies = {}
 
@@ -1218,7 +1241,7 @@ class TestRunCapturePathAndMasking:
     async def test_model_server_error_is_masked(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         server_client = MagicMock(spec=ServerClient)
         server_client.post = AsyncMock(side_effect=RuntimeError("model server down"))
-        agent = VcqaAgent(config=_make_config(), server_client=server_client)
+        agent = VcqaTrialServer(config=_make_config(), server_client=server_client)
 
         result = await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, _hardening_run_body())
 
@@ -1240,7 +1263,7 @@ class TestRunCapturePathAndMasking:
         server_client = MagicMock(spec=ServerClient)
         server_client.post = AsyncMock(side_effect=[refusal] if first_call else [tool_turn, refusal])
         sent = _scripted_judge(monkeypatch, [(200, "YES")])
-        agent = VcqaAgent(config=_make_config(), server_client=server_client)
+        agent = VcqaTrialServer(config=_make_config(), server_client=server_client)
 
         result = await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, _hardening_run_body())
 
@@ -1256,7 +1279,7 @@ class TestRunCapturePathAndMasking:
         server_client.post = AsyncMock(
             return_value=_model_error_reply(400, {"message": "bad tool", "code": "invalid_value"})
         )
-        agent = VcqaAgent(config=_make_config(), server_client=server_client)
+        agent = VcqaTrialServer(config=_make_config(), server_client=server_client)
 
         result = await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, _hardening_run_body())
 
@@ -1264,7 +1287,7 @@ class TestRunCapturePathAndMasking:
 
     async def test_judge_outage_is_masked_not_scored(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         sent = _scripted_judge(monkeypatch, [(503, "unavailable")])
-        agent = VcqaAgent(
+        agent = VcqaTrialServer(
             config=_make_config(judge_max_attempts=3, judge_retry_backoff_s=0.0),
             server_client=_answering_server_client(),
         )
@@ -1280,7 +1303,7 @@ class TestRunCapturePathAndMasking:
 
     async def test_empty_answer_is_a_valid_zero(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         sent = _scripted_judge(monkeypatch, [(200, "YES")])
-        agent = VcqaAgent(config=_make_config(), server_client=_answering_server_client(answer="   "))
+        agent = VcqaTrialServer(config=_make_config(), server_client=_answering_server_client(answer="   "))
 
         result = await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, _hardening_run_body())
 
@@ -1664,7 +1687,7 @@ class TestJudgeApiKeyEnv:
 
         monkeypatch.setattr(judge_mod, "request", fake_request)
         monkeypatch.setenv("VCQA_TEST_JUDGE_KEY", "from-env")
-        agent = VcqaAgent(
+        agent = VcqaTrialServer(
             config=_make_config(judge_api_key_env="VCQA_TEST_JUDGE_KEY"), server_client=_answering_server_client()
         )
 
@@ -1675,7 +1698,7 @@ class TestJudgeApiKeyEnv:
 
     async def test_missing_env_var_masks_the_sample(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("VCQA_TEST_JUDGE_KEY_MISSING", raising=False)
-        agent = VcqaAgent(
+        agent = VcqaTrialServer(
             config=_make_config(judge_api_key_env="VCQA_TEST_JUDGE_KEY_MISSING"),
             server_client=_answering_server_client(),
         )
@@ -1693,13 +1716,13 @@ class TestJudgeApiKeyEnv:
         sent = _scripted_judge(monkeypatch, [(200, "YES")])
         config = _make_config(judge_api_key_env="VCQA_TEST_JUDGE_KEY_MISSING")
 
-        empty = VcqaAgent(config=config, server_client=_answering_server_client(answer="   "))
+        empty = VcqaTrialServer(config=config, server_client=_answering_server_client(answer="   "))
         result = await _run_with_fake_sandbox(empty, monkeypatch, tmp_path, _hardening_run_body())
         assert result.reward == 0.0 and result.evaluation_completed is True and result.mask_sample is False
 
         no_criteria = _hardening_run_body()
         no_criteria.verifier_metadata.rubric = {"judge": [{"category": "nice_to_have", "description": "Extra."}]}
-        agent = VcqaAgent(config=config, server_client=_answering_server_client())
+        agent = VcqaTrialServer(config=config, server_client=_answering_server_client())
         result = await _run_with_fake_sandbox(agent, monkeypatch, tmp_path, no_criteria)
         assert result.mask_sample is True and result.failure_kind == "verifier_error"
         assert sent == []
@@ -1742,7 +1765,7 @@ async def test_apptainer_network_none_adds_an_empty_network_namespace(
 
 
 def test_config_wires_network_none_into_the_exec_sandbox(tmp_path: Path) -> None:
-    agent = VcqaAgent(
+    agent = VcqaTrialServer(
         config=_make_config(sandbox_backend="apptainer_exec", apptainer_setup_command="", apptainer_network_none=True),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -2006,7 +2029,7 @@ class TestProviderSandbox:
 
 
 async def test_run_retries_a_failed_sandbox_stop() -> None:
-    from responses_api_agents.vcqa_agent.app import _stop_sandbox
+    from environment_servers.vcqa.app import _stop_sandbox
 
     sandbox = MagicMock()
     sandbox.stop = AsyncMock(side_effect=[ConnectionError("close timed out"), None])
@@ -2038,11 +2061,11 @@ class TestRunWithProviderBackend:
             judge_max_attempts=1,
             **overrides,
         )
-        return VcqaAgent(config=config, server_client=server_client)
+        return VcqaTrialServer(config=config, server_client=server_client)
 
     def _body(self):  # type: ignore[no-untyped-def]
+        from environment_servers.vcqa.app import VcqaAgentRunRequest
         from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-        from responses_api_agents.vcqa_agent.app import VcqaAgentRunRequest
 
         return VcqaAgentRunRequest(
             responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Q?"}]),
@@ -2063,7 +2086,7 @@ class TestRunWithProviderBackend:
         async def host_materialize(**kwargs):  # type: ignore[no-untyped-def]
             raise AssertionError("the provider backend must not extract on the agent host")
 
-        monkeypatch.setattr("responses_api_agents.vcqa_agent.app.materialize_working_tree", host_materialize)
+        monkeypatch.setattr("environment_servers.vcqa.app.materialize_working_tree", host_materialize)
         _scripted_judge(monkeypatch, [(200, "YES")])
         agent = self._agent(fake_provider_global_config, _answering_server_client(), tmp_path)
         request = MagicMock(spec=Request)
@@ -2210,7 +2233,7 @@ async def test_tool_loop_sums_usage_and_details_across_turns(second_usage: dict,
     server_client.post = AsyncMock(
         side_effect=[_model_turn([tool_call], _usage(100, 40, 10, 4)), _model_turn([answer], second_usage)]
     )
-    agent = VcqaAgent(config=_make_config(inject_tools=False), server_client=server_client)
+    agent = VcqaTrialServer(config=_make_config(inject_tools=False), server_client=server_client)
 
     from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 

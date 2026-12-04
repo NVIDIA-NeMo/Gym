@@ -384,9 +384,10 @@ class TestTolerantInterpolationParse:
         config = OmegaConf.create({"config_paths": [str(included)]})
         resolved = _parse_no_environment_tolerating_unset_values(config)
         agent = resolved.agent.responses_api_agents.harness_agent
-        assert agent.sandbox_image == _UNSET_VALUE_PLACEHOLDER
-        assert agent.model == "configured-model"
-        assert agent.fallback == "default-image"
+        owner = resolved[agent.workspace_environment.name].environment_servers.harness_trial
+        assert owner.sandbox_image == _UNSET_VALUE_PLACEHOLDER
+        assert owner.model == "configured-model"
+        assert owner.fallback == "default-image"
         assert "GYM_TEST_LISTING_IMAGE" not in os.environ
         with pytest.raises(InterpolationResolutionError, match="GYM_TEST_LISTING_IMAGE"):
             GlobalConfigDictParser().parse_no_environment(config)

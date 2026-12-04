@@ -26,6 +26,9 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
+from environment_servers.cvdp_harness import app as cvdp_app
+from environment_servers.cvdp_harness.app import CVDPAgentConfig as CVDPTrialConfig
+from environment_servers.cvdp_harness.app import CVDPTrialServer, agent_key, deps_build_env, harvest
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
@@ -39,14 +42,10 @@ from nemo_gym.core import (
     NgFailureEvent,
     observe_scored_despite_failure,
 )
-from responses_api_agents.cvdp_agent import app as cvdp_app
 from responses_api_agents.cvdp_agent.app import (
     CVDPAgent,
     CVDPAgentConfig,
     CVDPAgentRunRequest,
-    agent_key,
-    deps_build_env,
-    harvest,
 )
 
 
@@ -86,7 +85,7 @@ class TestHarvest:
 
     def test_does_not_collect_root_level_rtl_outside_project_roots(self, tmp_path) -> None:
         (tmp_path / "top.sv").write_text("module top; endmodule")
-        assert harvest(tmp_path, CVDPAgentConfig.model_fields["harvest_globs"].default) == {}
+        assert harvest(tmp_path, CVDPTrialConfig.model_fields["harvest_globs"].default) == {}
 
 
 class TestApp:
@@ -228,7 +227,7 @@ class TestAgenticSandboxSpec:
             "sandbox_provider": {"opensandbox": {}},
             **overrides,
         }
-        config = CVDPAgentConfig(
+        config = CVDPTrialConfig(
             host="0.0.0.0",
             port=8080,
             entrypoint="",
@@ -237,7 +236,7 @@ class TestAgenticSandboxSpec:
             resources_server=ResourcesServerRef(type="resources_servers", name="cvdp"),
             **values,
         )
-        return CVDPAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        return CVDPTrialServer(config=config, server_client=MagicMock(spec=ServerClient))
 
     @staticmethod
     def _run_request() -> CVDPAgentRunRequest:
@@ -324,7 +323,7 @@ class TestAgenticSandboxSpec:
         )
 
         with patch(
-            "responses_api_agents.cvdp_agent.app.AsyncSandbox",
+            "environment_servers.cvdp_harness.app.AsyncSandbox",
             return_value=self._sandbox_context(box),
         ):
             result = await agent.run(MagicMock(cookies={}), self._run_request())
@@ -349,7 +348,7 @@ class TestAgenticSandboxSpec:
         box.download = AsyncMock(side_effect=FileNotFoundError("response.json"))
 
         with patch(
-            "responses_api_agents.cvdp_agent.app.AsyncSandbox",
+            "environment_servers.cvdp_harness.app.AsyncSandbox",
             return_value=self._sandbox_context(box),
         ):
             with pytest.raises(NgFailureEvent, match="response.json") as caught:
@@ -374,7 +373,7 @@ class TestAgenticSandboxSpec:
             side_effect=[SimpleNamespace(return_code=0, stdout="", stderr="", error_type=None), result]
         )
         with patch(
-            "responses_api_agents.cvdp_agent.app.AsyncSandbox",
+            "environment_servers.cvdp_harness.app.AsyncSandbox",
             return_value=self._sandbox_context(box),
         ):
             with pytest.raises(NgFailureEvent) as caught:
@@ -467,9 +466,9 @@ class TestAgenticSandboxSpec:
 
     async def _run_to_verification(self, agent, box, body=None):
         with (
-            patch("responses_api_agents.cvdp_agent.app.AsyncSandbox", return_value=self._sandbox_context(box)),
-            patch("responses_api_agents.cvdp_agent.app.raise_for_status", AsyncMock()),
-            patch("responses_api_agents.cvdp_agent.app.get_response_json", AsyncMock(return_value={"reward": 0.0})),
+            patch("environment_servers.cvdp_harness.app.AsyncSandbox", return_value=self._sandbox_context(box)),
+            patch("environment_servers.cvdp_harness.app.raise_for_status", AsyncMock()),
+            patch("environment_servers.cvdp_harness.app.get_response_json", AsyncMock(return_value={"reward": 0.0})),
         ):
             return await agent.run(MagicMock(cookies={}), body if body is not None else self._target_run_request())
 
@@ -720,7 +719,7 @@ class TestAgenticSandboxSpec:
             await asyncio.sleep(0.3)
             archive.write_text("runtime")
 
-        monkeypatch.setattr(CVDPAgent, "_build_deps_archive_in_sandbox", build)
+        monkeypatch.setattr(CVDPTrialServer, "_build_deps_archive_in_sandbox", build)
         first, second = self._agent(), self._agent()
 
         archives = await asyncio.gather(
@@ -765,7 +764,7 @@ class TestAgenticSandboxSpec:
 
     def test_deps_recipe_follows_the_agent_pin(self, tmp_path, monkeypatch: MonkeyPatch) -> None:
         """Hermes reads its source pin from its pyproject.toml, so a pin bump must rebuild the cached prefix."""
-        hermes_dir = Path(cvdp_app.__file__).resolve().parents[1] / "hermes_agent"
+        hermes_dir = Path(__file__).resolve().parents[2] / "hermes_agent"
         assert hermes_dir / "pyproject.toml" in cvdp_app.agent_pin_files("hermes_agent")
         pin = tmp_path / "pyproject.toml"
         pin.write_text("source = 'a'")
@@ -783,7 +782,9 @@ class TestAgenticSandboxSpec:
 
     async def test_hermes_deps_refuse_a_cross_architecture_sandbox_build(self, monkeypatch: MonkeyPatch) -> None:
         """Hermes builds its runtime on the host with uv and the Gym checkout, which a task sandbox lacks."""
-        monkeypatch.setattr("responses_api_agents.cvdp_agent.app.os.uname", lambda: SimpleNamespace(machine="aarch64"))
+        monkeypatch.setattr(
+            "environment_servers.cvdp_harness.app.os.uname", lambda: SimpleNamespace(machine="aarch64")
+        )
         agent = self._agent(
             sandbox_provider={"opensandbox": {}}, agent_server_module="responses_api_agents.hermes_agent.app"
         )
@@ -793,14 +794,18 @@ class TestAgenticSandboxSpec:
             await agent._provision_deps_in_sandbox("image")
 
     def test_opensandbox_deps_default_to_amd64_even_on_arm_host(self, monkeypatch: MonkeyPatch) -> None:
-        monkeypatch.setattr("responses_api_agents.cvdp_agent.app.os.uname", lambda: SimpleNamespace(machine="aarch64"))
+        monkeypatch.setattr(
+            "environment_servers.cvdp_harness.app.os.uname", lambda: SimpleNamespace(machine="aarch64")
+        )
         agent = self._agent(sandbox_provider={"opensandbox": {}})
 
         assert agent._deps_target_arch() == ("amd64", "x86_64-unknown-linux-gnu", "linux-x64")
         assert agent._deps_needs_sandbox_build() is True
 
     def test_opensandbox_deps_honor_explicit_arm64_platform(self, monkeypatch: MonkeyPatch) -> None:
-        monkeypatch.setattr("responses_api_agents.cvdp_agent.app.os.uname", lambda: SimpleNamespace(machine="aarch64"))
+        monkeypatch.setattr(
+            "environment_servers.cvdp_harness.app.os.uname", lambda: SimpleNamespace(machine="aarch64")
+        )
         agent = self._agent(
             sandbox_provider={"opensandbox": {}},
             sandbox_spec={"provider_options": {"platform": {"os": "linux", "arch": "arm64"}}},
@@ -810,7 +815,7 @@ class TestAgenticSandboxSpec:
         assert agent._deps_needs_sandbox_build() is False
 
     def test_named_provider_config_is_resolved(self) -> None:
-        config = CVDPAgentConfig(
+        config = CVDPTrialConfig(
             host="0.0.0.0",
             port=8080,
             entrypoint="",
@@ -827,7 +832,7 @@ class TestAgenticSandboxSpec:
                 }
             }
         )
-        agent = CVDPAgent(config=config, server_client=client)
+        agent = CVDPTrialServer(config=config, server_client=client)
         assert "opensandbox" in agent._sandbox_provider
         assert agent._sandbox_metadata == {"sandbox-api": "opensandbox-sdk"}
 

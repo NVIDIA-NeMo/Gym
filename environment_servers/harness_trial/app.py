@@ -37,8 +37,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     sandbox_server_url,
 )
-from nemo_gym.client import get_response_json, raise_for_status, trace_context_path_segment
-from nemo_gym.client.server_client import rollout_path_prefix
+from nemo_gym.client import get_response_json, raise_for_status, rollout_path_prefix, trace_context_path_segment
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.config.harness_version import hermes_source_spec
 from nemo_gym.core import (
@@ -47,11 +46,12 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
+    current_model_sampling_segment,
+    current_rollout_id,
     failure_kinds,
+    model_sampling_path_segment,
     observe_failure,
 )
-from nemo_gym.core.episode_context import current_rollout_id
-from nemo_gym.core.model_call_sampling import current_model_sampling_segment, model_sampling_path_segment
 from nemo_gym.sandbox import (
     ConnectableProvider,
     SandboxCreateError,
