@@ -3,7 +3,6 @@
 
 """Public agent facade for whole-trial harnesses executed by a dedicated Environment Server."""
 
-from os import environ
 from typing import Literal
 
 from fastapi import FastAPI, Request, Response
@@ -11,10 +10,11 @@ from pydantic import BaseModel
 
 from nemo_gym.agents.base_responses_api_agent import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
 from nemo_gym.client.server_client import rollout_path_prefix
-from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV, EnvironmentServerRef, ModelServerRef
+from nemo_gym.config.config_types import EnvironmentServerRef, ModelServerRef
 from nemo_gym.core.episode_context import current_rollout_id
 from nemo_gym.core.model_call_sampling import current_model_sampling_segment, model_sampling_path_segment
 from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.server_runtime.workspace_trials import workspace_agent_headers
 
 
 class _TrialReplyError(Exception):
@@ -61,7 +61,7 @@ class WorkspaceTrialAgent(SimpleResponsesAPIAgent):
             data=await request.body(),
             headers={
                 "Content-Type": "application/json",
-                "Authorization": f"Bearer {environ[WORKSPACE_TRIAL_TOKEN_ENV]}",
+                **workspace_agent_headers(),
             },
             allow_redirects=False,
             _resend_after_disconnect=False,

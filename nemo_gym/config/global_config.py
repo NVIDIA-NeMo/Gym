@@ -1598,6 +1598,8 @@ the check."""
                 "skip_verification",
                 "skip_verification_reward",
             }
+            if agent.agent_type == "agentvista_agent":
+                public_keys.update({"model_name", "session_close_retry_window_seconds"})
             if agent.agent_type == "mini_swe_agent":
                 # The app entrypoint may also accept native agent sessions.
                 public_keys.update(

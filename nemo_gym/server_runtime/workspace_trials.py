@@ -17,7 +17,14 @@ from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplin
 from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 
 
-def _require_agent(request: Request) -> None:
+def workspace_agent_headers() -> dict[str, str]:
+    """Authenticate a public agent's call to its configured Environment Server."""
+    from os import environ
+
+    return {"Authorization": f"Bearer {environ[WORKSPACE_TRIAL_TOKEN_ENV]}"}
+
+
+def require_workspace_agent(request: Request) -> None:
     token = getenv(WORKSPACE_TRIAL_TOKEN_ENV)
     if not token or not compare_digest(request.headers.get("authorization", "").encode(), f"Bearer {token}".encode()):
         raise HTTPException(status_code=403, detail="The trial requires its configured agent")
@@ -36,6 +43,6 @@ class WorkspaceTrialServer[T: BaseRunRequest](SimpleServer):
         app = FastAPI()
         app.add_middleware(RolloutContextMiddleware)
         app.add_middleware(ModelSamplingContextMiddleware)
-        app.post("/run", dependencies=[Depends(_require_agent)])(self.run)
-        app.post("/v1/responses", dependencies=[Depends(_require_agent)])(self.responses)
+        app.post("/run", dependencies=[Depends(require_workspace_agent)])(self.run)
+        app.post("/v1/responses", dependencies=[Depends(require_workspace_agent)])(self.responses)
         return app

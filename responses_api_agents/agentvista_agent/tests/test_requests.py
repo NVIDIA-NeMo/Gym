@@ -10,14 +10,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import HTTPException
 
+from environment_servers.agentvista.app import AgentVistaRunRequest, AgentVistaWorkspaceConfig, AgentVistaWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
-from responses_api_agents.agentvista_agent.app import AgentVistaAgent, AgentVistaConfig, AgentVistaRunRequest
 
 
 def test_step_budget_must_be_positive(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
-        AgentVistaConfig(
+        AgentVistaWorkspaceConfig(
             host="127.0.0.1",
             port=1234,
             entrypoint="app.py",
@@ -36,7 +36,7 @@ def test_step_budget_must_be_positive(tmp_path: Path) -> None:
 async def test_missing_rollout_identity_never_starts_worker(tmp_path: Path) -> None:
     marker = tmp_path / "infer.py"
     marker.write_text("")
-    config = AgentVistaConfig(
+    config = AgentVistaWorkspaceConfig(
         host="127.0.0.1",
         port=1234,
         entrypoint="app.py",
@@ -48,7 +48,7 @@ async def test_missing_rollout_identity_never_starts_worker(tmp_path: Path) -> N
         model_name="fixture",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
     )
-    agent = AgentVistaAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    agent = AgentVistaWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     body = AgentVistaRunRequest.model_validate(
         {
             "responses_create_params": {"input": "Act"},
@@ -56,7 +56,7 @@ async def test_missing_rollout_identity_never_starts_worker(tmp_path: Path) -> N
         }
     )
     with pytest.raises(HTTPException, match="_ng_rollout_id"):
-        await agent._execute(body)
+        await agent._execute(body, model_url="http://gym/rollout/test/v1")
     assert not (tmp_path / "output").exists()
 
 
@@ -67,7 +67,7 @@ async def test_selected_worker_receives_gym_endpoint_and_isolated_storage(
     tmp_path: Path, monkeypatch, harness: str, sampling
 ) -> None:
     (tmp_path / "infer.py").write_text("")
-    config = AgentVistaConfig(
+    config = AgentVistaWorkspaceConfig(
         host="127.0.0.1",
         port=1234,
         entrypoint="app.py",
@@ -80,11 +80,12 @@ async def test_selected_worker_receives_gym_endpoint_and_isolated_storage(
         harness=harness,
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
     )
-    agent = AgentVistaAgent(config=config, server_client=MagicMock(spec=ServerClient))
-    monkeypatch.setattr(AgentVistaAgent, "resolve_model_base_url", lambda *args: "http://gym/rollout/test/v1")
+    agent = AgentVistaWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
+    monkeypatch.setenv("NEMO_GYM_WORKSPACE_TRIAL_TOKEN", "workspace-test-only")
     started = []
 
     async def spawn(*command, **kwargs):
+        assert "NEMO_GYM_WORKSPACE_TRIAL_TOKEN" not in kwargs["env"]
         started.append((command, kwargs))
         worker = json.loads(Path(command[-1]).read_text())
         assert worker["endpoint"] == "http://gym/rollout/test/v1"
@@ -114,7 +115,7 @@ async def test_selected_worker_receives_gym_endpoint_and_isolated_storage(
             "verifier_metadata": {"task_id": "fixture", "source_sha256": "source", "category_id": "test"},
         }
     )
-    response = await agent._execute(body)
+    response = await agent._execute(body, model_url="http://gym/rollout/test/v1")
     worker_config = json.loads(Path(started[0][0][-1]).read_text())
     expected = "default_worker" if harness == "default" else "worker"
     assert started[0][0][-2] == "responses_api_agents.agentvista_agent.runtime." + expected
