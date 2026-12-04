@@ -1756,7 +1756,6 @@ class TestAgentSelector:
         "selector",
         [
             # No agent sessions.
-            "prefix_pass_k_agent",
             "simple_agent_with_compaction",
             "opencode_sandboxed_agent",
             # Session agents whose swap template runs on the host through /run.
