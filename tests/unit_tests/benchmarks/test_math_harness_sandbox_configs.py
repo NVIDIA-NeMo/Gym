@@ -17,8 +17,8 @@ from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServer,
     SingleAgentTurnLegacyEnvironmentServerConfig,
 )
-from nemo_gym.client import ServerClient
-from nemo_gym.config import BaseServerConfig
+from nemo_gym.client.server_client import ServerClient
+from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 
 
