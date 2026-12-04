@@ -44,7 +44,7 @@ import math
 import posixpath
 import shlex
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from time import monotonic
@@ -68,10 +68,12 @@ from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.base import (
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxResources,
     SandboxSpec,
     SandboxStatus,
 )
+from nemo_gym.sandbox.providers.utils import require_shell_text
 
 
 LOGGER = logging.getLogger(__name__)
@@ -484,6 +486,8 @@ class BoxdProvider:
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         """Create a machine, wait until it runs commands and, in container mode, start the image."""
+        if spec.provider_options is not None and not isinstance(spec.provider_options, Mapping):
+            raise SandboxProviderOptionTypeError("boxd provider_options must be a mapping")
         options = dict(spec.provider_options or {})
         unknown = set(options) - {"from_snapshot", "resource_requests"}
         if unknown:
@@ -495,6 +499,8 @@ class BoxdProvider:
         # SandboxSpec.resources. Accepted so configs written for request-and-limit providers run unchanged.
         options.pop("resource_requests", None)
         from_snapshot = options.get("from_snapshot", self._create.from_snapshot)
+        if from_snapshot is not None and not isinstance(from_snapshot, str):
+            raise SandboxProviderOptionTypeError("boxd provider option 'from_snapshot' must be a string")
         if spec.entrypoint and not spec.image:
             raise ValueError("SandboxSpec.entrypoint needs SandboxSpec.image: it replaces the image's entrypoint")
         if spec.ports:
@@ -794,13 +800,14 @@ class BoxdProvider:
     async def exec(
         self,
         handle: SandboxHandle,
-        command: str,
+        command: str | Sequence[str],
         *,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         timeout_s: int | float | None = None,
         user: str | int | None = None,
     ) -> SandboxExecResult:
+        command = require_shell_text(command, provider=self.name)
         machine = self._machine(handle)
         effective_timeout = timeout_s if timeout_s is not None else self._exec.default_timeout_s
         if effective_timeout is not None and (not _is_number(effective_timeout) or effective_timeout <= 0):
