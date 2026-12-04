@@ -66,6 +66,25 @@ python -m environments.pdf_analyst_qa.check_sandbox \
   --model-url <model-server-url>
 ```
 
+## Pi
+
+[pi.yaml](../../environments/pdf_analyst_qa/pi.yaml) runs the same resources server, sandbox and verifier with the stock Pi harness in place of OpenCode, under the same limits: 8 episodes at once, 3000 s per task, a 262144-token context, 8192 output tokens per model call, image input and no compaction. Pi has no step limit, so where OpenCode stops after 60 steps the task timeout is Pi's only bound.
+
+In the dataset YAML, include `environments/pdf_analyst_qa/pi.yaml` instead of `config.yaml` and declare the dataset on `pdf_analyst_qa_pi_agent.responses_api_agents.pi_agent`. [pi_example.yaml](../../environments/pdf_analyst_qa/pi_example.yaml) does so for the included example.
+
+The sandbox reaches only the model server, so it cannot download Pi. Build the image with the Pi runtime on the OfficeQA document tools image; it keeps the root image user:
+
+```bash
+docker build -f resources_servers/officeqa/Containerfile -t officeqa-tools .
+docker build -f resources_servers/pdf_analyst_qa/Containerfile.pi \
+  --build-arg DOCUMENT_TOOLS_IMAGE=officeqa-tools \
+  -t pdf-analyst-qa-pi .
+```
+
+Set `PDF_ANALYST_QA_DOCUMENT_IMAGE` to that image. The two OpenCode checksums are not used.
+
+Pi rejects a request that carries `temperature`, `top_p` or `max_output_tokens`. The training framework must send its sampling values beside the task, under `_ng_model_sampling`, as current NeMo RL does; Gym applies them to Pi's model calls, with the smaller of the two output limits. A framework that writes them into the task's request cannot use this binding.
+
 ## Verification
 
 Answers receive 1 when the answer value is correct and the requested format is satisfied, including units and citations. Other measured answers receive 0. The response reports value correctness as `semantic_correct` and format compliance as `format_compliant`. Failures that cannot be scored have `evaluation_completed=false` and `mask_sample=true`.

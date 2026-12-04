@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Stock Pi binding on the same resources server, document sandbox and verifier; config.yaml runs OpenCode.
+config_paths:
+- environments/pdf_analyst_qa/config.yaml
+
+pdf_analyst_qa_agent: null
+
+pdf_analyst_qa_pi_agent:
+  responses_api_agents:
+    pi_agent:
+      entrypoint: app.py
+      host: 127.0.0.1
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      model: ${policy_model_name}
+      # As many runs at once as the Environment Server admits.
+      concurrency: 8
+      pi_version: 1.5.2
+      # Containerfile.pi lays the runtime out here; the sandbox reaches only the model server and cannot download it.
+      sandbox_runtime_dir: /opt/cli/pi-runtime
+      image_input: true
+      context_window: 262144
+      max_output_tokens: 8192
+      timeout: ${pdf_analyst_qa_agent_timeout_s}
+      auto_compaction: false
+      datasets: ???
+
+pdf_analyst_qa_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server:
+        type: responses_api_agents
+        name: pdf_analyst_qa_pi_agent
