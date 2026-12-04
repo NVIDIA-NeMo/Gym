@@ -26,7 +26,7 @@ uv pip install nemo-gym
 
 The package includes built-in environments and CLI commands. Config and data paths resolve against the package install location automatically. To pin a release: `python3.13 -m pip install nemo-gym==0.7.0`.
 
-Ray isn't included by default. To run environments that use Ray, such as `local_vllm_model` or the SWE agents, install the `ray` extra: `python3.13 -m pip install "nemo-gym[ray]"`.
+Ray isn't included by default. To run environments that use Ray, such as `local_vllm_model` or the SWE agents, install the `ray` extra: `python3.13 -m pip install "nemo-gym[ray]"`. The resources servers that use Ray are `code_fim`, `cuagym`, `evalplus`, `longmt_eval`, `swerl_gen`, and `wmt_translation`.
 
 </Tab>
 <Tab title="Git">
@@ -38,7 +38,7 @@ uv venv --python 3.13.14 && source .venv/bin/activate
 uv sync --locked
 ```
 
-Add `--extra ray` to `uv sync` to run environments that use Ray.
+Add `--extra ray` to `uv sync` to run environments that use Ray. The resources servers that use Ray are `code_fim`, `cuagym`, `evalplus`, `longmt_eval`, `swerl_gen`, and `wmt_translation`.
 
 </Tab>
 <Tab title="Container">
