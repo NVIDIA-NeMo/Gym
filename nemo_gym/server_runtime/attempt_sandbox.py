@@ -41,6 +41,7 @@ class AttemptSandboxConfig(SandboxConfig):
     entrypoint: list[str] | None = None
     files: dict[str, str] = Field(default_factory=dict)
     user: str | int | None = None
+    only_declared_groups: bool = False
     derive_cpu_env: bool = False
     ports: list[Annotated[int, Field(ge=1, le=65535)]] = Field(default_factory=list)
     ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
@@ -175,6 +176,19 @@ class AttemptSandbox(BaseModel):
     image: str | None
     workdir: str | None
 
+    # Prepared command settings survive a fork without persisting its connection descriptor.
+    agent_workdir: str | None = None
+    agent_user: str | int | None = None
+    agent_env: dict[str, str] = Field(default_factory=dict)
+
+    def agent_access(self, access: SandboxAccess) -> SandboxAccess:
+        """Use the command settings the task prepared in this attempt's own workspace."""
+        if self.agent_workdir is None:
+            return access
+        return access.model_copy(
+            update={"workdir": self.agent_workdir, "user": self.agent_user, "env": self.agent_env}
+        )
+
     @property
     def verifier_key(self) -> str:
         """The key of the group a separate verifier runs in."""
@@ -208,3 +222,4 @@ class ResourcesPrepareSandboxResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     resources_session_id: str
+    agent_access: SandboxAccess | None = Field(default=None, exclude_if=lambda value: value is None)

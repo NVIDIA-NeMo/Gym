@@ -14,24 +14,14 @@
 # limitations under the License.
 """ViBench resources server (P0).
 
-This server owns the build sandbox and lends it to the agent through ``SandboxAccess``, the way
-``resources_servers/gdpval`` does. The agent never sees the test plans; grading happens on this
-host in a fresh compose stack, not in the box the model controlled.
+The Environment Server allocates a build workspace per attempt. The Resources Server declares the PRD
+at seed, stages its public assets during preparation, and harvests the finished app for grading.
+The private test plans stay on the grading host. Each plan runs ViBench's upstream seeding and
+browser evaluation scripts in fresh Compose projects. Closing a resources session removes its
+local scratch copy. The Environment Server stops the build workspace.
 
-  * ``seed_session`` starts the build sandbox from ViBench's base image with the task's PRD at
-    ``<app_workdir>/prd.txt`` and its PRD assets under ``<app_workdir>/assets/``, and lends it.
-    An agent session (e.g. ``opencode_agent``) borrows it and builds the app there.
-  * ``verify`` copies the built app out of that sandbox, stops the sandbox, and grades the copy
-    with ViBench's ``run-seed.py`` then ``run-evaluate-post-seeding.py``, once per test plan.
-    Each run stands up the app + postgres + code-browse in a *fresh* compose project, seeds it
-    with the seeding agent, then scores it with the evaluation agent. (The single-call
-    run-seed-then-evaluate.py is not used; see the comment above SEED_SCRIPT.)
-  * ``close_session`` stops the sandbox if verify has not, and removes the copied app.
-
-The deprecated legacy relay path (``responses_api_agents/vibench_agent``, ``configs/vibench_legacy_agent.yaml``)
-still works: its ``seed_session`` gets the PRD text and asset directories and starts no sandbox, its agent builds in a
-sandbox of its own, and its ``verify`` names a tarball in the shared ``artifact_dir``, which this server unpacks and
-grades the same way.
+The legacy relay lends its build workspace to vibench_agent, which supplies the resulting tarball
+through the shared artifact directory for the same grading pipeline.
 
 Sessions are process-local, so the server runs with one worker. Grading shells into a local
 Docker daemon, so this server needs Docker and ``docker-compose`` on its host.
@@ -670,7 +660,7 @@ class VibenchResourcesServer(SimpleResourcesServer):
     async def seed_session(
         self, request: Request, body: ResourcesSeedSessionRequest | VibenchSeedSessionRequest
     ) -> ResourcesSeedSessionResponse | VibenchSeedSessionResponse:
-        """Start the build sandbox with the task's brief staged, and lend it to the agent.
+        """Declare the task's brief and workspace for the Environment Server.
 
         A legacy relay seed (vibench_agent's /run) gets the brief only, since that agent starts its own sandbox.
         Feature artifacts concatenate their base PRDs in order, matching how ViBench's
@@ -816,10 +806,10 @@ class VibenchResourcesServer(SimpleResourcesServer):
         score a working app as a build failure. prd.txt is dropped because the grader
         supplies its own copy.
 
-        The first verify that harvests stops the sandbox; later ones regrade the same copy. Returns None when the
+        The first successful harvest caches the archive for later grading. Returns None when the
         model left nothing to archive (no app directory, or one tar cannot read), which verify scores as a build
         failure. Raises ``_HarvestUnavailable`` when the provider fails to run the command or transfer the archive;
-        the sandbox is then kept, so a resent verify can try again and close still stops it.
+        the Environment Server retains the workspace so verification can retry the harvest.
         """
         if session.harvested:
             return session.archive

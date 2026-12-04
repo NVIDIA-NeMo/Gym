@@ -98,6 +98,7 @@ from nemo_gym.server_runtime import (
     MCPToolAccess,
     ResourcesCloseSessionRequest,
     ResourcesPrepareSandboxRequest,
+    ResourcesPrepareSandboxResponse,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesTaskState,
@@ -925,7 +926,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
     async def _prepare_resources_sandbox(
         self, request: SingleAgentTurnRequest, handles: "SessionHandles", access: SandboxAccess
-    ) -> None:
+    ) -> SandboxAccess | None:
         """Ask the Resources Server to prepare the task in the attempt's started group, as its seed declared."""
         response = await self.server_client.post(
             server_name=self.config.resources_server.name,
@@ -940,6 +941,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cookies=handles.resources_cookies,
         )
         await raise_boundary_failure(response)
+        payload = await get_response_json(response)
+        if not payload or "agent_access" not in payload:
+            return None
+        prepared = ResourcesPrepareSandboxResponse.model_validate(payload)
+        if prepared.resources_session_id != handles.resources_session_id:
+            raise ValueError("Task preparation replied for another resources session")
+        return prepared.agent_access
 
     @staticmethod
     def _attempt_sandbox_key(handles: "SessionHandles") -> str:
@@ -972,7 +980,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             access = (
                 None
                 if group is not None and group.verifier_only
-                else await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
+                else handles.attempt_sandbox.agent_access(
+                    await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
+                )
             )
             tool_accesses = await self._seed_tool_servers(request, handles)
             await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=access)

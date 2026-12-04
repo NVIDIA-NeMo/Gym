@@ -14,8 +14,8 @@ on its own Harbor harness, is not integrated.
 Two configs run this server:
 
 - `configs/vibench.yaml`, the default, runs the episode through the `single_agent_turn_legacy` Environment
-  Server and the agent-session protocol. This server owns the build sandbox and lends it; the agent
-  only borrows it. The rest of this README describes this path unless it says otherwise.
+  Server and the agent-session protocol. The Environment Server starts and closes the build sandbox. The agent
+  borrows it after the Resources Server stages the task. The rest of this README describes this path unless it says otherwise.
 - `configs/vibench_legacy_agent.yaml` is deprecated. It keeps the legacy relay path through `vibench_agent`;
   see [Legacy relay path](#legacy-relay-path). The two paths are configured differently, so their scores are not
   directly comparable.
@@ -23,19 +23,20 @@ Two configs run this server:
 | Stage | Owner |
 | --- | --- |
 | Task rows (`app`, `artifact`, PRD paths, test-plan paths) | `prepare.py` → `data/*.jsonl` |
-| Build sandbox, PRD and asset staging, `SandboxAccess` | `seed_session` in `app.py` |
+| Build sandbox creation, lending and cleanup | Environment Server |
+| PRD and asset staging | Resources Server seed and preparation |
 | Writing the app in the lent sandbox | `responses_api_agents/opencode_agent` (an agent session) |
-| Harvesting the app, stopping the sandbox, seed → evaluate → score | `verify` in `app.py`, shelling into a ViBench checkout |
-| Stopping a sandbox that was never verified | `close_session` in `app.py` |
+| Harvesting the app, seeding, evaluating and scoring | `verify` in `app.py`, shelling into a ViBench checkout |
+| Removing the workspace after cancellation or verification | Environment Server cleanup |
 
-`verify` tars the app directory inside the sandbox, downloads it and stops the sandbox before
+`verify` tars the app directory inside the sandbox, downloads it and disconnects before
 grading starts. Grading then runs on the copy, in fresh compose stacks on this server's Docker
 daemon; the box the model controlled is never graded in place. A second `verify` of the same
 session regrades the same copy. The harvest holds the session's lock, so a concurrent `verify` or a
 `close` waits for it, and each `verify` grades its own copy outside the lock. A missing app directory, or one tar cannot read, is a build
 failure. A provider that fails to run the harvest or transfer the archive is the environment's
 failure, not the model's: the sample is masked with that failure kind, and the sandbox is kept so
-a resent `verify` can harvest again (close stops it). Sessions are process-local, so the server
+a resent `verify` can harvest again until episode cleanup. Sessions are process-local, so the server
 runs with one worker.
 
 The sandbox provider has to support reattaching (`serialize()`/`connect()`), since the agent
@@ -205,8 +206,7 @@ this config keeps it runnable.
 
 ## Validation
 
-Run end to end on a Docker host with the legacy relay path's agent, `vibench_agent`, which owns the
-build sandbox and hands the app over through a shared directory. Grading is unchanged since. All five
+The original end-to-end run used `vibench_agent` on a Docker host and handed the app over through a shared directory. Grading is unchanged since. All five
 example tasks graded, 16/16 test plans, no build or seeding failures:
 
 | app | reward | plans graded |

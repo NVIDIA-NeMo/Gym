@@ -1544,6 +1544,61 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def _place_task_sandboxes(self, config: DictConfig) -> None:
+        """Bind each task image recipe to its Environment Server after composition and CLI overrides."""
+        agents = {agent.name: agent.server_config for agent in self._agent_instances(config)}
+        resources = {}
+        nested_terminal = {}
+        for name, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            entries = value.get("resources_servers") or {}
+            wrapper = entries.get("agentic_if")
+            if wrapper is not None:
+                backend = (wrapper.get("task_resources") or {}).get("tb21")
+                if backend:
+                    nested_terminal[name] = backend.get("name")
+            block = entries.get("terminal_bench_2_1")
+            if isinstance(block, DictConfig) and block.get("sandbox_provider"):
+                resources[name] = block
+        if not resources:
+            return
+        for _, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            for protocol, environment in (value.get("environment_servers") or {}).items():
+                if protocol not in {"single_agent_turn", "single_agent_turn_legacy", "legacy_agent"}:
+                    continue
+                reference = environment.get("resources_server")
+                if not reference:
+                    agent = agents.get((environment.get("agent_server") or {}).get("name"))
+                    reference = agent.get("resources_server") if agent is not None else None
+                name = reference.get("name") if reference else None
+                resource = resources.get(nested_terminal.get(name, name))
+                if resource is None:
+                    continue
+                with open_dict(environment):
+                    if protocol == "legacy_agent":
+                        environment.resources_server = reference
+                    if environment.get("sandbox_config") is None:
+                        spec = dict(resource.get("sandbox_config") or {})
+                        spec.pop("image_rewrites", None)
+                        if name in nested_terminal:
+                            spec["only_declared_groups"] = True
+                        spec.setdefault("derive_cpu_env", True)
+                        spec.setdefault("network", "inherit")
+                        deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                        cleanup = environment.get("cleanup_timeout_seconds", 180)
+                        spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                        environment.sandbox_provider = resource.sandbox_provider
+                        environment.sandbox_config = spec
+        for resource in resources.values():
+            with open_dict(resource):
+                spec = resource.pop("sandbox_config", {})
+                if spec.get("image_rewrites"):
+                    resource.image_rewrites = spec.image_rewrites
+                resource.pop("sandbox_provider")
+
     def _place_session_harness_sandboxes(self, config: DictConfig) -> None:
         """Apply a swappable harness profile to every environment that runs that harness.
 
@@ -2061,6 +2116,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
+        self._place_task_sandboxes(global_config_dict)
         self._place_session_harness_sandboxes(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs

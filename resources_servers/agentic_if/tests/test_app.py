@@ -30,6 +30,7 @@ from nemo_gym.data import validate_jsonl_rows
 from nemo_gym.sandbox.providers import SandboxExecResult
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
 )
@@ -210,6 +211,43 @@ async def test_seed_lends_the_backend_sandbox_after_preparing_the_workspace_and_
     with pytest.raises(HTTPException) as different:
         await seed(world, swe_row(text="Another task"))
     assert different.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_terminal_backend_declares_then_prepares_the_same_workspace_once(world, monkeypatch):
+    row = tb21_row()
+    seed_request = seed_body(row)
+    grant = {
+        "connection": {"provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "allocated-by-environment"}},
+        "workdir": "/app",
+    }
+
+    def declare(*, session_id, sandbox_id):
+        return {
+            "resources_session_id": session_id,
+            "sandbox_group": {"image": "registry/a:1", "use_image_workdir": True, "prepare": True},
+            "verifier_mode": "shared",
+        }
+
+    monkeypatch.setattr("resources_servers.agentic_if.tests.support.seeded", declare)
+    declared, _ = await seed(world, row)
+    assert declared.sandbox_access is None and declared.sandbox_group.image == "registry/a:1"
+    assert world.staged == []
+    prepare = ResourcesPrepareSandboxRequest(
+        **seed_request.model_dump(exclude={"responses_create_params"}), sandbox_access=grant
+    )
+    agent_access = await world.server.prepare_sandbox(prepare)
+    assert agent_access.connection == prepare.sandbox_access.connection
+    assert (await world.server.prepare_sandbox(prepare)) == agent_access
+    [nested] = world.backends.to("/prepare_sandbox")
+    assert nested["json"]["sandbox_access"] == prepare.sandbox_access.model_dump(mode="json")
+    assert "agentic_if" not in nested["json"]["task_data"]
+    assert nested["cookies"] == {"backend": "cookie"}
+    assert len(world.staged) == 1
+    await world.server.close_resources_session(
+        ResourcesCloseSessionRequest(resources_session_id=seed_request.resources_session_id, episode_id=EPISODE)
+    )
+    assert world.sandbox.stops == 0
 
 
 @pytest.mark.asyncio

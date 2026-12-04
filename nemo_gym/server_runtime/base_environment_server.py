@@ -157,6 +157,18 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
 
     @model_validator(mode="after")
     def _sandbox_provider_and_config_together(self) -> Self:
+        if (
+            self.sandbox_config is not None
+            and self.sandbox_config.only_declared_groups
+            and (
+                self.sandbox_config.network != "inherit"
+                or self.verifier_sandbox is not None
+                or self.checkpoint_workspace
+            )
+        ):
+            raise ValueError(
+                "Mixed task placement requires inherited networking and no environment checkpoint or dedicated grader"
+            )
         if self.checkpoint_workspace and self.sandbox_config is None:
             raise ValueError("checkpoint_workspace requires an agent sandbox_config")
         if (self.sandbox_provider is None) != (self.sandbox_config is None):
@@ -873,6 +885,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 "verifier_sandbox requires verifier_mode 'separate' and a seed with no agent sandbox, "
                 "task preparation or sidecars"
             )
+        if (
+            config is not None
+            and config.only_declared_groups
+            and group is None
+            and verifier_mode == "none"
+            and settings.verifier_sandbox is None
+        ):
+            return None
         if lent is not None and config is not None:
             # One attempt has one sandbox owner, and with sandbox_provider set it is this server.
             raise self._attempt_sandbox_refusal(
@@ -956,7 +976,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         verifier_group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
         resources_server: str = "the Resources Server",
-        prepare: Callable[[SandboxAccess], Awaitable[None]] | None = None,
+        prepare: Callable[[SandboxAccess], Awaitable[SandboxAccess | None]] | None = None,
     ) -> tuple[AttemptSandbox | None, SandboxAccess | None]:
         """Plan the attempt's sandbox groups at seed (``plan_attempt_sandbox``) and start the agent's.
 
@@ -1025,7 +1045,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         *,
         stage: FailureStage,
         for_verifier: bool = False,
-        prepare: Callable[[SandboxAccess], Awaitable[None]] | None = None,
+        prepare: Callable[[SandboxAccess], Awaitable[SandboxAccess | None]] | None = None,
         **evidence: Any,
     ) -> SandboxAccess:
         """Start one of the attempt's sandbox groups, wait until it is ready, let the Resources Server prepare it, and
@@ -1137,7 +1157,14 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             ) from error
         if prepare is not None and group.prepare and not for_verifier:
             try:
-                await prepare(access)
+                prepared = await prepare(access)
+                if prepared is not None:
+                    if prepared.connection != access.connection:
+                        raise ValueError("Task preparation changed the environment-owned workspace connection")
+                    attempt.agent_workdir = prepared.workdir
+                    attempt.agent_user = prepared.user
+                    attempt.agent_env = prepared.env
+                    access = attempt.agent_access(access)
             except Exception as error:
                 raise dependency_failure(error, stage=stage, **evidence) from error
         return access

@@ -78,7 +78,7 @@ class LegacyAgentEnvironmentServerConfig(AttemptSandboxEnvironmentServerConfig):
 
     model_config = ConfigDict(extra="forbid")
 
-    agent_server: AgentServerRef
+    agent_server: AgentServerRef | None = None
     resources_server: ResourcesServerRef | None = None
 
     # The episode deadline bounds the relayed `/run` call, six hours by default like the other Environment Servers.
@@ -91,6 +91,8 @@ class LegacyAgentEnvironmentServerConfig(AttemptSandboxEnvironmentServerConfig):
 
     @model_validator(mode="after")
     def warn_on_unused_limits(self) -> Self:
+        if self.agent_server is None and (self.resources_server is None or self.sandbox_config is None):
+            raise ValueError("A reference-solution deployment requires resources_server and sandbox_config")
         if self.checkpoint_workspace or self.verifier_sandbox is not None:
             raise ValueError("A legacy relay supports one restart-only agent workspace")
         set_limits = sorted(_UNUSED_LIMITS & self.model_fields_set)
@@ -113,13 +115,17 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
     def setup_webserver(self) -> FastAPI:
         app = FastAPI()
         app.post("/run")(self.run_legacy)
+        if self.config.agent_server is None:
+            app.post("/reverify")(self.run_legacy)
         app.post("/aggregate_metrics")(self.aggregate_metrics)
         return app
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Forward to the agent server, which aggregates its own rollouts today."""
+        target = self.config.agent_server or self.config.resources_server
+        assert target is not None
         response = await self.server_client.post(
-            server_name=self.config.agent_server.name,
+            server_name=target.name,
             url_path="/aggregate_metrics",
             json=body,
         )
@@ -193,6 +199,11 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
                     raise HTTPException(
                         422, "The relay requires the matching task session with shared or host grading"
                     )
+                private = seed.sandbox_group is not None and seed.sandbox_group.verifier_only
+                if private != (self.config.agent_server is None):
+                    raise HTTPException(
+                        422, "A reference solution requires a private workspace and a grader-only environment"
+                    )
                 downstream_cookies.update({k: getattr(v, "value", v) for k, v in reply.cookies.items()})
             _, grant = await self.seed_attempt_sandbox(
                 episode,
@@ -232,9 +243,11 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
         deadline = asyncio.timeout(self.config.default_episode_timeout_seconds)
         try:
             async with deadline, self._run_payload(data, request.cookies) as (payload, cookies):
+                target = self.config.agent_server or self.config.resources_server
+                assert target is not None
                 upstream = await self.server_client.post(
-                    server_name=self.config.agent_server.name,
-                    url_path="/run",
+                    server_name=target.name,
+                    url_path="/run" if self.config.agent_server is not None else "/verify",
                     data=payload,
                     headers=dict(_relayed_headers(request.headers.items())),
                     cookies=cookies,

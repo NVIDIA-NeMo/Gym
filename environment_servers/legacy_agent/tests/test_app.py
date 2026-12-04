@@ -137,6 +137,55 @@ def test_run_lends_and_releases_local_directory_and_resource_session(abort: bool
     assert client.workspace is not None and not client.workspace.exists()
 
 
+class _ReferenceClient(_Client):
+    workdir: Path | None = None
+
+    async def post(self, server_name: str, url_path: str, **kwargs) -> _Upstream:
+        self.calls.append((server_name, url_path, kwargs))
+        if url_path == "/verify":
+            assert "ng_sandbox_access" not in orjson.loads(kwargs["data"])
+            assert (self.workdir / "reference.txt").read_text() == "prepared"
+            return _Upstream(b'{"reward": 1.0}')
+        session = kwargs["json"]["resources_session_id"]
+        if url_path == "/prepare_sandbox":
+            self.workdir = Path(kwargs["json"]["sandbox_access"]["workdir"])
+            (self.workdir / "reference.txt").write_text("prepared")
+        answer = {"resources_session_id": session}
+        if url_path == "/seed_session":
+            answer.update(sandbox_group={"prepare": True, "verifier_only": True}, verifier_mode="shared")
+        reply = _Upstream(orjson.dumps(answer))
+        reply.cookies = {"session": "grader"}
+        return reply
+
+
+def test_reference_solution_prepares_grades_and_closes_without_an_agent() -> None:
+    client = _ReferenceClient(
+        head_server_config=BaseServerConfig(host="head", port=1),
+        global_config_dict=OmegaConf.create({"workspaces": {"local": {}}}),
+        calls=[],
+        responses=[],
+    )
+    config = LegacyAgentEnvironmentServerConfig.model_validate(
+        _config().model_dump()
+        | {
+            "agent_server": None,
+            "resources_server": {"type": "resources_servers", "name": "grader"},
+            "sandbox_provider": "workspaces",
+            "sandbox_config": {"ttl_s": 22000, "network": "inherit"},
+        }
+    )
+    with TestClient(LegacyAgentEnvironmentServer(config=config, server_client=client).setup_webserver()) as app:
+        response = app.post("/reverify", json={"task_id": "reference", "response": {}})
+    assert response.status_code == 200 and response.json() == {"reward": 1.0}
+    assert [(server, path) for server, path, _ in client.calls] == [
+        ("grader", "/seed_session"),
+        ("grader", "/prepare_sandbox"),
+        ("grader", "/verify"),
+        ("grader", "/close_session"),
+    ]
+    assert client.workdir is not None and not client.workdir.exists()
+
+
 def test_run_returns_upstream_status_and_repeated_set_cookie_headers() -> None:
     headers = CIMultiDict([("set-cookie", "a=1"), ("set-cookie", "b=2"), ("transfer-encoding", "chunked")])
     app, _ = _app(_Upstream(b'{"detail": "boom"}', status=500, headers=headers))

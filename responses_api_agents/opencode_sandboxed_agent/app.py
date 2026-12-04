@@ -89,6 +89,7 @@ from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
     AsyncSandbox,
+    SandboxAccess,
     SandboxExecResult,
     SandboxResources,
     SandboxSpec,
@@ -98,7 +99,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     sandbox_failure,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse, borrow
 from nemo_gym.trajectory import (
     NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentInvocation,
@@ -698,6 +699,7 @@ class OpenCodeSandboxedAgentRunRequest(BaseRunRequest):
     model_config = ConfigDict(extra="allow")
     sandbox_provider_options: Dict[str, Any] = Field(default_factory=dict)
     sandbox_uploads: Dict[str, str] = Field(default_factory=dict)
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 def _build_remote_opencode_install_command(
@@ -2402,25 +2404,30 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         session_key = request.session[SESSION_ID_KEY]
         rollout_id = self.rollout_id_from_run(body)
 
-        seed_session_response = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/seed_session",
-            json=body.model_dump(),
-            cookies=cookies,
-        )
-        await raise_for_status(seed_session_response)
-        cookies = cookies | seed_session_response.cookies
+        if body.ng_sandbox_access is not None:
+            if body.sandbox_provider_options:
+                raise ValueError("sandbox_provider_options cannot apply to an environment workspace")
+            sandbox = await borrow(body.ng_sandbox_access)
+            seed_session_result = {}
+        else:
+            seed_session_response = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path="/seed_session",
+                json=body.model_dump(),
+                cookies=cookies,
+            )
+            await raise_for_status(seed_session_response)
+            cookies = cookies | seed_session_response.cookies
 
-        request.state._ng_opencode_mcp = await self._seed_tool_servers(request, body)
-
-        # @bxyu-nvidia: "sandbox_handle" comes from resources_servers/swebench/app.py
-        # Once we graduate to use the sandbox server, this will be in a generic seed_session type that can be model validated.
-        seed_session_result = await seed_session_response.json()
-        sandbox = await self._start_sandbox(
-            sandbox_id=seed_session_result.get("sandbox_handle"),
-            workdir=seed_session_result.get("workdir"),
-            provider_options=body.sandbox_provider_options,
-        )
+            # @bxyu-nvidia: "sandbox_handle" comes from resources_servers/swebench/app.py
+            # Once we graduate to use the sandbox server, this will be in a generic seed_session type that can be model validated.
+            seed_session_result = await seed_session_response.json()
+            sandbox = await self._start_sandbox(
+                sandbox_id=seed_session_result.get("sandbox_handle"),
+                workdir=seed_session_result.get("workdir"),
+                provider_options=body.sandbox_provider_options,
+            )
+        request.state._ng_opencode_mcp = {}
         self._sandbox_id_to_sandbox[request.session[SESSION_ID_KEY]] = sandbox
 
         # Propagating the sandbox handle
@@ -2430,6 +2437,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         request.state._ng_observation_invocation_id = rollout_id
         observations = None
         try:
+            request.state._ng_opencode_mcp = await self._seed_tool_servers(request, body)
             if seed_session_result.get("sandbox_handle") and body.sandbox_provider_options:
                 raise ValueError("sandbox_provider_options cannot apply to a seed-supplied sandbox")
             await self._upload_inputs(sandbox, body.sandbox_uploads)
@@ -2486,9 +2494,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             # in its pod regardless: only stopping the sandbox ends it. AsyncSandbox.stop is shielded
             # from that cancellation and bounded in time, so the pod does not generate until its TTL.
             try:
-                await sandbox.stop()
+                if body.ng_sandbox_access is not None:
+                    await sandbox.disconnect()
+                else:
+                    await sandbox.stop()
             except Exception:
-                print("Failed to stop sandbox", format_exc(), file=sys.stderr)
+                print("Failed to release sandbox", format_exc(), file=sys.stderr)
             finally:
                 self._sandbox_id_to_sandbox.pop(session_key, None)
                 self._sandbox_id_to_run_result.pop(session_key, None)

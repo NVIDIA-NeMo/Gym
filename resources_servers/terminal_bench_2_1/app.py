@@ -7,7 +7,6 @@ import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
-from copy import deepcopy
 from dataclasses import dataclass, field
 from glob import glob
 from pathlib import Path
@@ -24,7 +23,6 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from nemo_gym import PARENT_DIR
 from nemo_gym.agents import OutcomeAction, OutcomePolicyConfig, failure_outcome_policy
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
     VERIFIER_ERROR,
     EpisodeId,
@@ -35,29 +33,22 @@ from nemo_gym.core import (
     current_verifier_invocation_id,
     observe_failure,
 )
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    DirectSandboxConnection,
-    SandboxAccess,
-    SandboxResources,
-    SandboxSpec,
-    cpu_cap_env,
-    resolve_provider_config,
-    resolve_provider_metadata,
-)
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess
 from nemo_gym.sandbox.utils import rewrite_image
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
-    BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesSessionConflictError,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    borrow,
 )
 from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
 
@@ -107,9 +98,7 @@ class TerminalBench21ResourcesServerConfig(BaseResourcesServerConfig):
         description="Retain completed close fences for this many seconds; cover the caller's retry horizon.",
     )
 
-    # Sandbox config
-    sandbox_provider: str
-    sandbox_config: Dict[str, Any]
+    image_rewrites: list[dict[str, str]] = Field(default_factory=list)
 
     debug: bool = False
     # Many task test.sh files run pytest under set -e, so failing tests end the script before it writes
@@ -127,10 +116,6 @@ class TerminalBench21ResourcesServerConfig(BaseResourcesServerConfig):
     )
 
 
-class TerminalBench21SeedSessionResponse(BaseSeedSessionResponse):
-    sandbox_handle: str  # @bxyu-nvidia: Just a plain string URI for now for OpenSandbox backend.
-
-
 class TerminalBench21SeedSessionRequest(BaseModel):
     task_name: str
     docker_image: str
@@ -138,7 +123,7 @@ class TerminalBench21SeedSessionRequest(BaseModel):
 
 
 class TerminalBench21VerifyRequest(TerminalBench21SeedSessionRequest, BaseVerifyRequest):
-    pass
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 _MAX_FAILURE_REASON_CHARS = 1000
@@ -202,6 +187,7 @@ class _ResourcesSessionState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     episode_id: EpisodeId | None = None
     request: ResourcesSeedSessionRequest | None = None
+    prepared_access: SandboxAccess | None = None
     closing: bool = False
     expires_at: float = float("inf")
     response: ResourcesSeedSessionResponse | None = None
@@ -290,7 +276,6 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
 
-        self._session_id_to_sandbox: Dict[str, AsyncSandbox] = dict()
         self._session_id_to_state: dict[str, _ResourcesSessionState] = {}
         self._fenced_session_records: OrderedDict[str, _ResourcesSessionState] = OrderedDict()
         self._shutting_down = False
@@ -309,10 +294,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 for record in self._session_id_to_state.values():
                     record.closing = True
                 await asyncio.gather(
-                    *(
-                        self._shutdown_session(session_id)
-                        for session_id in set(self._session_id_to_state) | set(self._session_id_to_sandbox)
-                    )
+                    *(self._shutdown_session(session_id) for session_id in list(self._session_id_to_state))
                 )
 
         app.router.lifespan_context = lifespan
@@ -354,6 +336,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         record.closing = True
         record.request = None
         record.response = None
+        record.prepared_access = None
         record.verification_request = None
         record.verification_response = None
         record.expires_at = monotonic() + self.config.session_close_retry_window_seconds
@@ -362,20 +345,12 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
     async def _shutdown_session(self, session_id: str) -> None:
         try:
             async with self._locked_resources_session(session_id):
-                await self._stop_session_sandbox(session_id)
                 self._session_id_to_state.pop(session_id, None)
                 self._fenced_session_records.pop(session_id, None)
         except Exception:
             LOG.exception(
                 "Failed to stop Terminal-Bench session %s on shutdown; provider TTL is the backstop", session_id
             )
-
-    async def _stop_session_sandbox(self, session_id: str) -> None:
-        sandbox = self._session_id_to_sandbox.get(session_id)
-        if sandbox is not None:
-            await sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
-            # Keep ownership when stop fails so close can retry.
-            self._session_id_to_sandbox.pop(session_id, None)
 
     async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
         """Mark the session as closing, stop the owned sandbox, and fence the session for the close retry window.
@@ -385,115 +360,61 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         """
         session_id = body.resources_session_id
         async with self._locked_resources_session(session_id, close_episode_id=body.episode_id) as record:
-            await self._stop_session_sandbox(session_id)
             self._fence_closed_session(session_id, record)
             return ResourcesCloseSessionResponse(resources_session_id=session_id)
 
-    def _patch_sandbox_provider_options_for_instances(
-        self, task_name: str, resources: SandboxResources, provider_options: Dict[str, Any]
-    ) -> None:
-        # TODO @bxyu-nvidia: These patches may not be necessary eventually, but for now we need them in order for the below instance golden patches to pass.
-        tasks_to_increase_initial_resources_for = {
-            "terminal-bench/torch-pipeline-parallelism",
-            "terminal-bench/torch-tensor-parallelism",
-            "terminal-bench/pytorch-model-recovery",
-            "terminal-bench/mteb-retrieve",
-            "terminal-bench/caffe-cifar-10",
-        }
-        if task_name in tasks_to_increase_initial_resources_for:
-            provider_options["resource_requests"] = {
-                "cpu": resources.cpu,
-                "memory_mib": resources.memory_mib,
-                "disk_gib": resources.disk_gib,
-            }
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        """Configure package sources in the Environment Server's task image, once per session."""
+        async with self._locked_resources_session(body.resources_session_id) as record:
+            if (
+                record.closing
+                or record.request is None
+                or (record.request.episode_id, record.request.task_id) != (body.episode_id, body.task_id)
+            ):
+                raise ResourcesSessionConflictError("No matching Terminal-Bench session")
+            if record.prepared_access is not None:
+                if record.prepared_access != body.sandbox_access:
+                    raise ResourcesSessionConflictError("Terminal-Bench session is already bound to another workspace")
+                return
+            sandbox = await borrow(body.sandbox_access)
+            try:
+                result = await sandbox.exec(
+                    join(
+                        [
+                            "bash",
+                            "-c",
+                            _BULLSEYE_SECURITY_SNAPSHOT_SETUP,
+                            "--",
+                            "/etc/os-release",
+                            "/etc/apt/sources.list",
+                        ]
+                    ),
+                    timeout_s=self.config.evaluation_timeout,
+                )
+                if result.return_code != 0:
+                    raise RuntimeError(f"Failed to prepare TerminalBench package sources: {result}")
+                result = await sandbox.exec("apt-get update", timeout_s=self.config.evaluation_timeout)
+                if result.return_code != 0:
+                    LOG.warning("Failed to apt-get update: %s", result)
+                if record.closing:
+                    raise ResourcesSessionConflictError("Terminal-Bench session closed during setup")
+                record.prepared_access = body.sandbox_access
+            finally:
+                try:
+                    await sandbox.disconnect()
+                finally:
+                    if record.closing:
+                        self._fence_closed_session(body.resources_session_id, record)
 
-    async def _create_sandbox(
-        self, verify_request: TerminalBench21SeedSessionRequest, *, session_id: str | None = None
-    ) -> AsyncSandbox:
-        # TODO @bxyu-nvidia: Refactor this after Hemil's swap from Python dataclass to Pydantic BaseModel
-        global_config_dict = get_global_config_dict()
-        resolved_sandbox_provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
-        provider_default_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
-        resources = dict(self.config.sandbox_config.get("resources", {}))
-
-        # Derive from the final resources map (after the multilingual bump);
-        # explicit sandbox_config.env keys win over the derived caps.
-        sandbox_resources = SandboxResources.from_mapping(resources)
-        env = dict(self.config.sandbox_config.get("env", {}))
-        if self.config.sandbox_config.get("derive_cpu_env", True):
-            env = cpu_cap_env(sandbox_resources.cpu) | env
-
-        provider_options = deepcopy(self.config.sandbox_config.get("provider_options") or {})
-        self._patch_sandbox_provider_options_for_instances(
-            verify_request.task_name, sandbox_resources, provider_options
-        )
-
-        eval_sandbox_spec = SandboxSpec(
-            image=rewrite_image(verify_request.docker_image, self.config.sandbox_config.get("image_rewrites", [])),
-            ttl_s=self.config.sandbox_config.get("ttl_s", None),
-            ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
-            workdir=None,  # Default to container's WORKDIR
-            env=env,
-            files=dict(),
-            metadata=provider_default_metadata
-            | self.config.sandbox_config.get("metadata", {})
-            | {
-                "nemo_gym_agent": self.config.name,
-                "instance_id": verify_request.task_name,
-            },
-            resources=SandboxResources.from_mapping(resources),
-            entrypoint=None,
-            provider_options=provider_options,
-        )
-        eval_sandbox = AsyncSandbox(resolved_sandbox_provider)
-
-        async def _run_setup(sandbox: AsyncSandbox) -> None:
-            result = await sandbox.exec(
-                join(
-                    ["bash", "-c", _BULLSEYE_SECURITY_SNAPSHOT_SETUP, "--", "/etc/os-release", "/etc/apt/sources.list"]
-                ),
-                timeout_s=self.config.evaluation_timeout,
-            )
-            if result.return_code != 0:
-                raise RuntimeError(f"Failed to prepare TerminalBench package sources: {result}")
-
-            result = await sandbox.exec("apt-get update", timeout_s=self.config.evaluation_timeout)
-            if result.return_code != 0:
-                print(f"Failed to apt-get update: {result}")
-
-        if session_id is None:
-            # Direct-agent callers have no Resources session to retain failed cleanup.
-            await eval_sandbox.start_with_setup(eval_sandbox_spec, _run_setup)
-        else:
-            # Resources session setup owns cleanup, preserving the error and a handle
-            # for close/shutdown retries even if the first stop fails.
-            self._session_id_to_sandbox[session_id] = eval_sandbox
-            await eval_sandbox.start(eval_sandbox_spec)
-            await _run_setup(eval_sandbox)
-
-        return eval_sandbox
-
-    async def seed_session(
-        self, request: Request, body: ResourcesSeedSessionRequest | TerminalBench21SeedSessionRequest
-    ) -> ResourcesSeedSessionResponse | TerminalBench21SeedSessionResponse:
+    async def seed_session(self, request: Request, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
         if self._shutting_down:
             raise HTTPException(503, "Terminal-Bench server is shutting down")
-        if isinstance(body, ResourcesSeedSessionRequest):
-            return await self._seed_resources_session(request, body)
-        eval_sandbox = await self._create_sandbox(body)
-        self._session_id_to_sandbox[request.session[SESSION_ID_KEY]] = eval_sandbox
-        if self._shutting_down:
-            await self._stop_session_sandbox(request.session[SESSION_ID_KEY])
-            raise HTTPException(503, "Terminal-Bench server is shutting down")
-
-        return TerminalBench21SeedSessionResponse(sandbox_handle=eval_sandbox._handle.sandbox_id)
+        return await self._seed_resources_session(request, body)
 
     async def _seed_resources_session(
         self, request: Request, body: ResourcesSeedSessionRequest
     ) -> ResourcesSeedSessionResponse:
-        """Bind an EnvironmentServer episode to its benchmark-owned sandbox."""
-        if self.config.is_verifying_golden_patch:
-            raise HTTPException(422, "Golden-patch mode cannot be used with agent sandbox sessions")
+        """Bind the episode and declare the sandbox the Environment Server prepares for it."""
         try:
             task = TerminalBench21SeedSessionRequest.model_validate(body.task_data)
         except ValidationError as error:
@@ -516,34 +437,23 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 return session.response
             session.request = body.model_copy(deep=True)
             session.episode_id = body.episode_id
-            try:
-                sandbox = await self._create_sandbox(task, session_id=session_id)
-                if session.closing:
-                    raise ResourcesSessionConflictError("Resources session closed during setup")
-                working_directory = await sandbox.exec("pwd", timeout_s=30)
-                workdir = (working_directory.stdout or "").strip()
-                if working_directory.return_code != 0 or not Path(workdir).is_absolute():
-                    raise RuntimeError("Could not determine the task sandbox's absolute working directory")
-                session.response = ResourcesSeedSessionResponse(
-                    resources_session_id=session_id,
-                    sandbox_access=SandboxAccess(
-                        connection=DirectSandboxConnection(
-                            provider_config_ref=self.config.sandbox_provider,
-                            descriptor=await sandbox.serialize(),
-                        ),
-                        workdir=workdir,
-                    ),
-                )
-                if session.closing:
-                    raise ResourcesSessionConflictError("Resources session closed during setup")
-            except BaseException:
-                try:
-                    await self._stop_session_sandbox(session_id)
-                    if session.closing:
-                        self._fence_closed_session(session_id, session)
-                except Exception:
-                    LOG.exception("Failed to stop partially seeded Terminal-Bench session %s", session_id)
-                raise
+            group = SandboxGroupSpec(
+                image=rewrite_image(task.docker_image, self.config.image_rewrites),
+                use_image_workdir=True,
+                verifier_only=self.config.is_verifying_golden_patch,
+                request_full_resources=task.task_name
+                in {
+                    "terminal-bench/torch-pipeline-parallelism",
+                    "terminal-bench/torch-tensor-parallelism",
+                    "terminal-bench/pytorch-model-recovery",
+                    "terminal-bench/mteb-retrieve",
+                    "terminal-bench/caffe-cifar-10",
+                },
+                prepare=True,
+            )
+            session.response = ResourcesSeedSessionResponse(
+                resources_session_id=session_id, sandbox_group=group, verifier_mode="shared"
+            )
             request.session[SESSION_ID_KEY] = session_id
             return session.response
 
@@ -635,57 +545,35 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                     return session.verification_response.model_copy(deep=True)
                 finally:
                     if session.closing:
-                        try:
-                            await self._stop_session_sandbox(session_id)
-                            self._fence_closed_session(session_id, session)
-                        except Exception:
-                            LOG.exception(
-                                "Failed to stop closing Terminal-Bench session %s after verification", session_id
-                            )
-        if not self.config.is_verifying_golden_patch and session_id not in self._session_id_to_sandbox:
-            raise ResourcesSessionConflictError("Resources session is unknown or closed")
-        try:
-            return await self._verify(request, body)
-        finally:
-            try:
-                await self._stop_session_sandbox(session_id)
-            except Exception:
-                LOG.exception("Failed to stop Terminal-Bench sandbox after legacy verification")
+                        self._fence_closed_session(session_id, session)
+        raise ResourcesSessionConflictError("Resources session is unknown or closed")
 
     async def _verify(self, request: Request, body: TerminalBench21VerifyRequest) -> TerminalBench21VerifyResponse:
-        task_folder = Path(body.task_folder)
-
-        if self.config.is_verifying_golden_patch:
-            if self.config.debug:
-                print(f"Creating eval sandbox for {body.task_name}", file=stderr)
-            eval_sandbox = await self._create_sandbox(body)
-            try:
-                cwd = (await eval_sandbox.exec("pwd")).stdout.strip()
-                await self._upload_folder(
-                    eval_sandbox,
-                    task_folder / "solution",
-                    cwd,
-                    GOLDEN_PATCH_SOLVE_SH_PATCHES,
-                    task_name=body.task_name,
-                )
-
-                if self.config.debug:
-                    print(f"Running golden patch for {body.task_name}", file=stderr)
-                golden_patch_result = await eval_sandbox.exec(
-                    f"bash {cwd}/solve.sh",
-                    timeout_s=self.config.evaluation_timeout,
-                    preserve_background_services=True,
-                )
-                golden_patch_output = (golden_patch_result.stderr or "") + (golden_patch_result.stdout or "")
-                if self.config.debug:
-                    print(f"Golden patch output for {body.task_name}: {golden_patch_output}", file=stderr)
-                return await self._verify_sandbox(eval_sandbox, body, golden_patch_output=golden_patch_output)
-            finally:
-                try:
-                    await eval_sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
-                except Exception:
-                    LOG.exception("Failed to stop Terminal-Bench golden-patch sandbox")
-        return await self._verify_sandbox(self._session_id_to_sandbox[request.session[SESSION_ID_KEY]], body)
+        session = self._session_id_to_state[request.session[SESSION_ID_KEY]]
+        if session.prepared_access is None:
+            raise ResourcesSessionConflictError("Terminal-Bench verification requires a prepared workspace")
+        sandbox = await borrow(session.prepared_access)
+        try:
+            if not self.config.is_verifying_golden_patch:
+                return await self._verify_sandbox(sandbox, body)
+            cwd = session.prepared_access.workdir
+            await self._upload_folder(
+                sandbox,
+                Path(body.task_folder) / "solution",
+                cwd,
+                GOLDEN_PATCH_SOLVE_SH_PATCHES,
+                task_name=body.task_name,
+            )
+            result = await sandbox.exec(
+                join(["bash", f"{cwd}/solve.sh"]),
+                timeout_s=self.config.evaluation_timeout,
+                preserve_background_services=True,
+            )
+            return await self._verify_sandbox(
+                sandbox, body, golden_patch_output=(result.stderr or "") + (result.stdout or "")
+            )
+        finally:
+            await sandbox.disconnect()
 
     async def _verify_sandbox(
         self,

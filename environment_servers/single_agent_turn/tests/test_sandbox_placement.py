@@ -14,7 +14,12 @@ from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError, SandboxHandle, SandboxSpec
-from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, PREPARE_SANDBOX_PATH, OwnedSandboxes, ResourcesPrepareSandboxRequest
+from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
+    PREPARE_SANDBOX_PATH,
+    OwnedSandboxes,
+    ResourcesPrepareSandboxRequest,
+)
 from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response, _sandbox_access
 
 
@@ -329,6 +334,41 @@ async def test_the_resources_server_prepares_the_agent_group_before_lending_it(v
     assert prepare.sandbox_access.connection.descriptor["sandbox_id"] == "sb-1"
     assert kwargs["cookies"] == {"session": "cookie-value"}
     assert provider.boxes["sb-1"]["spec"].env["TASK"] == "1"
+    assert provider.running() == []
+
+
+@pytest.mark.parametrize("replace_connection", [False, True])
+async def test_preparation_can_set_command_identity_only_in_its_granted_workspace(
+    replace_connection: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider)
+    client.responses[0] = _seed_reply(sandbox_group={"prepare": True}, verifier_mode="shared")
+    dispatch = type(client).post
+
+    async def post(self: Any, server_name: str, url_path: str, **kwargs: Any) -> Any:
+        if url_path != PREPARE_SANDBOX_PATH:
+            return await dispatch(self, server_name, url_path, **kwargs)
+        body = ResourcesPrepareSandboxRequest.model_validate(kwargs["json"])
+        grant = body.sandbox_access.model_dump(mode="json") | {
+            "user": 1001,
+            "workdir": "/opt/task",
+            "env": {"HOME": "/home/actor"},
+        }
+        if replace_connection:
+            grant["connection"]["descriptor"]["sandbox_id"] = "another-episode"
+        return _Response({"resources_session_id": body.resources_session_id, "agent_access": grant})
+
+    monkeypatch.setattr(type(client), "post", post)
+    result = await server.run_request(_request())
+    if replace_connection:
+        assert result.failure and "changed the environment-owned workspace connection" in result.failure.failure_reason
+        assert "/v1/agent_sessions" not in _paths(client)
+    else:
+        assert result.failure is None, result.failure
+        granted = _agent_seed(client).sandbox_access
+        assert (granted.user, granted.workdir, granted.env) == (1001, "/opt/task", {"HOME": "/home/actor"})
+        assert granted.connection.descriptor["sandbox_id"] == "sb-1"
     assert provider.running() == []
 
 
