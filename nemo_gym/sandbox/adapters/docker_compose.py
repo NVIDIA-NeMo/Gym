@@ -1051,6 +1051,8 @@ class AsyncSandboxCompose:
                     with tempfile.TemporaryDirectory() as temp:
                         path = Path(temp) / "run.sh"
                         path.write_text(script)
+                        # Providers that copy the file keep its mode, which the host's umask may have made private.
+                        path.chmod(0o644)
                         await self.services[name].upload(path, runtime + "/run.sh")
                     # Keep the exec request alive: some providers reap background
                     # children as soon as their launching shell exits.
