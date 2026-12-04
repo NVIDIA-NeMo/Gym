@@ -228,7 +228,8 @@ class GradingOperationObservation(ObservationModel):
     outcome: Literal["completed", "failed", "unknown"] = "unknown"
     result_binding_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     dependencies: list[ModelCallRef] | None = None
-    rejected_dependencies: list[Annotated[int, Field(ge=0)]] | None = Field(
+    # Strict, so a bool, string or float position is refused rather than saved as a valid one.
+    rejected_dependencies: list[Annotated[int, Field(ge=0, strict=True)]] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
     )

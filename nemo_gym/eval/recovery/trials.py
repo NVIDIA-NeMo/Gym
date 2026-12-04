@@ -1291,8 +1291,14 @@ def _bound_grading(row: Mapping[str, Any], collected: CollectedEvidence) -> bool
 
 
 def _bound_artifact(row: Mapping[str, Any], collected: CollectedEvidence) -> bool:
-    """Whether a saved grading artifact or the model's own failed answer resolves the row, as the gate requires: an
-    artifact other than the model's failed answer must bind the saved answer and score to its verification owner."""
+    """Whether a saved grading artifact or the model's own failed answer resolves the row, as the gate requires: only
+    when its verifier recorded no grading operation, and an artifact other than the model's failed answer must bind
+    the saved answer and score to its verification owner."""
+    observed = row.get("ng_trial_observations")
+    verifiers = observed.get("verifier_invocations") if isinstance(observed, dict) else None
+    single = verifiers[0] if isinstance(verifiers, list) and len(verifiers) == 1 else None
+    if isinstance(single, dict) and single.get("grading_operations"):
+        return False
     if grading_artifact(row) is None:
         return _model_failure(row)
     provenance = (collected.quality or {}).get("provenance")

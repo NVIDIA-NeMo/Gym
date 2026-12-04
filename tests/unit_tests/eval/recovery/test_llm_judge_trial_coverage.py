@@ -583,6 +583,42 @@ def test_malformed_rejected_dependencies_leave_the_trial_unobserved(rejected):
     assert summary == counts
 
 
+def test_a_saved_judge_response_does_not_observe_a_grade_with_malformed_rejected_dependencies():
+    from nemo_gym.eval.recovery.grading import grading_artifact
+
+    collected = _asked_again(first=_CUT_REPLIES["chat-length"], rejected=[2])
+    row = collected.results[0]
+    row.setdefault("_ng_collected_grading_facts", {})["judge_response"] = True
+    assert grading_artifact(row) == "judge_record"
+    # As in the gate's join, a saved artifact resolves only a trial whose verifier recorded no grading operation.
+    health, counts, unobserved, summary = _published(collected)
+    assert (health, counts["observed_healthy"], counts["unobserved"], unobserved) == (None, 0, 1, {(0, 0)})
+    assert summary == counts
+
+
+@pytest.mark.parametrize("rejected", [[True], ["1"], [1.0]], ids=["bool", "string", "float"])
+def test_the_trajectory_schema_refuses_rejected_positions_that_are_not_ints(rejected):
+    from pydantic import ValidationError
+
+    from nemo_gym.trajectory.trajectory_record import GradingOperationObservation
+
+    collected = _asked_again(second=_CUT_REPLIES["chat-length"], rejected=rejected)
+    grade = collected.results[0]["ng_trial_observations"]["verifier_invocations"][0]["grading_operations"][0]
+    with pytest.raises(ValidationError):
+        GradingOperationObservation.model_validate(grade)
+
+
+def test_a_rejected_position_the_trajectory_schema_saves_reaches_the_gate():
+    from nemo_gym.trajectory.trajectory_record import GradingOperationObservation
+
+    collected = _asked_again(second=_CUT_REPLIES["chat-length"], rejected=[1])
+    grade = collected.results[0]["ng_trial_observations"]["verifier_invocations"][0]["grading_operations"][0]
+    saved = GradingOperationObservation.model_validate(grade).model_dump(mode="json")
+    grade["rejected_dependencies"] = saved["rejected_dependencies"]
+    assert grade["rejected_dependencies"] == [1]
+    assert _published(collected) == (True, _HEALTHY, set(), _HEALTHY)
+
+
 def test_an_unresolved_grade_may_have_rejected_every_reply():
     collected = _asked_again(first=_CUT_REPLIES["chat-length"], rejected=[0, 1])
     grade = collected.results[0]["ng_trial_observations"]["verifier_invocations"][0]["grading_operations"][0]
