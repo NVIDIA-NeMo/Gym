@@ -2377,6 +2377,47 @@ def test_a_judge_failure_before_the_agents_cut_keeps_its_own_ending(tmp_path, ju
     result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
     [digest] = result.rollouts
 
+    failed_endings = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
+    assert bool(failed_endings) is flagged
+    if flagged:
+        # The finding names the judge's failed call, not the agent's excused cut.
+        assert failed_endings[0].detail["status"] == 503
+        assert failed_endings[0].detail["error_category"] == "upstream_error"
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
+
+
+@pytest.mark.parametrize(
+    ("simulator_answered", "flagged"),
+    [(True, False), (False, True)],
+    ids=["overflow-after-an-answer", "overflow-first"],
+)
+def test_a_simulators_overflow_on_the_agents_server_keeps_its_own_rule(tmp_path, simulator_answered, flagged):
+    """A user simulator on the agent's model server that overflowed its context after answering ended on its own
+    result, so the agent's cut is still excused; an overflow before any answer never fit and stays a failure."""
+    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
+    simulator = {"request": {"input": "you are the user"}, "client_session_id": "simulator"}
+    answered = (
+        [_call(model_call_id="s1", started_at=2.0, response_id="r2", **policy, **simulator)]
+        if simulator_answered
+        else []
+    )
+    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
+    overflow = _call(
+        model_call_id="s2",
+        started_at=3.0,
+        tokens_in=None,
+        tokens_out=None,
+        **policy,
+        **simulator,
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    agent_cut = _call(model_call_id="p2", started_at=4.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
+    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    calls = [agent_first, *answered, overflow, agent_cut]
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
     assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
@@ -2659,6 +2700,48 @@ def _referenced_call(call: dict, index: int) -> dict:
 
 
 _SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
+
+
+@pytest.mark.parametrize("judge_last", [True, False], ids=["judge-503-last", "judge-503-before-cut"])
+def test_an_unreadable_judge_request_never_hides_its_http_failure(tmp_path: Path, judge_last: bool) -> None:
+    """The judge's request is only referenced and no capture holds it. The agent's timeout event never turns the
+    judge's HTTP 503 into an unobserved check: a 503 that ends the chain is conclusive without the request, and a
+    chain whose conversations cannot be told apart is judged as without the event."""
+    agent_first = _call(model_call_id="p1", started_at=1.0, model_ref=_POLICY_REF)
+    judge = _call(
+        model_call_id="j1",
+        call_index=1,
+        started_at=4.0 if judge_last else 2.0,
+        tokens_in=None,
+        tokens_out=None,
+        model_ref=_POLICY_REF,
+        client_session_id="judge",
+        **HTTP_503,
+    )
+    agent_cut = _call(
+        model_call_id="p2",
+        call_index=2,
+        started_at=3.0,
+        tokens_in=None,
+        tokens_out=None,
+        model_ref=_POLICY_REF,
+        **BUDGET_CUT,
+    )
+    stored = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    stored["ng_trajectory"]["model_calls"] = [
+        _trajectory_call(agent_first),
+        _referenced_call(judge, 1),
+        _trajectory_call(agent_cut),
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert digest.ended_on_error is True
+    assert digest.ended_on_model_outcome is False
 
 
 def test_an_unavailable_comparison_keeps_another_models_failure(tmp_path: Path) -> None:

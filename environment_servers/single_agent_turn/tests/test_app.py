@@ -2130,14 +2130,13 @@ async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_time
     assert _has_model_outcome_timeout(row)
 
 
-async def test_a_stirrup_wall_time_stop_gets_the_event_without_a_configured_budget() -> None:
-    environment = _budget_cut_episode(roots=[], metadata={"stop_reason": "wall_time"})
+async def test_a_stirrup_wall_time_stop_is_not_taken_as_a_budget_cut() -> None:
+    """Stirrup reports any SIGTERM without a stop marker as ``wall_time``, also one that came before its deadline."""
+    environment = _budget_cut_episode(roots=[], metadata={"stop_reason": "wall_time", "agent_timeout_sec": "12600"})
 
     result = await environment.run_request(_request())
 
-    [event] = result.result.model_dump(mode="json")["timeouts"]
-    assert event["model_outcome"] is True
-    assert "configured_s" not in event
+    assert "timeouts" not in result.result.model_dump(mode="json")
 
 
 async def test_a_verifier_timeout_event_is_kept_beside_the_agent_budget_cut() -> None:

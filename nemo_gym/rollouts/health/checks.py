@@ -951,31 +951,52 @@ def _agent_call_test(
     return is_agent, same
 
 
-def _is_typed_model_outcome(
+def _unexcused_ending(
     chain: Sequence[dict[str, Any]], timed_out: bool, owned_calls: Sequence[dict[str, Any]]
-) -> bool:
-    """A chain's failed ending the row's typed events account for: the agent's own call, cancelled when a
-    model-outcome limit fired. A call with an HTTP error status, such as a 5xx, stays a failure.
+) -> dict[str, Any] | None:
+    """The failed call a chain ended on that the row's typed events do not account for, or None when they account for
+    every failed ending.
 
-    Every other conversation on the model keeps its own ending, so a judge that failed earlier on the agent's model
-    server and never recovered stays a failure. Without timestamps on every call the chain has no known order, so each
-    of its failed calls must be such a cut."""
+    The events account for the agent's own call cancelled when a model-outcome limit fired; a call with an HTTP error
+    status, such as a 5xx, stays a failure. Every other conversation on the model keeps its own ending, judged as
+    `_chain_ended_on_failure` judges a chain's: a judge that failed and was never retried stays a failure, and a
+    context overflow after an answer in the same conversation is that conversation's own end. Without timestamps on
+    every call the chain has no known order, so each of its failed calls must be a cut of the agent's. When the
+    requests needed to tell conversations apart cannot be read, the chain is judged as without the events.
+    """
+    ordered = all(call.get("started_at") is not None for call in chain)
+    last = _last_call(chain)
     if not timed_out:
-        return False
+        return last
+    # An ending that is no cut is conclusive without reading any request.
+    for call in [last] if ordered else chain:
+        if _is_failed(call) and not _is_cancelled_cut(call):
+            return call
     is_agent, same = _agent_call_test(chain, owned_calls)
-    if all(call.get("started_at") is not None for call in chain):
-        # The last call of the agent's own calls, and of each other conversation.
-        agent_last: dict[str, Any] | None = None
-        others: list[dict[str, Any]] = []
-        for call in sorted(chain, key=_time_order):
-            if is_agent(call):
-                agent_last = call
-            else:
-                others = [other for other in others if not same(other, call)] + [call]
-        endings = [agent_last, *others] if agent_last is not None else others
-    else:
-        endings = list(chain)
-    return all(not _is_failed(call) or (_is_cancelled_cut(call) and is_agent(call)) for call in endings)
+    try:
+        if ordered:
+            # The last call of the agent's own calls, and of each other conversation.
+            agent_last: dict[str, Any] | None = None
+            others: list[dict[str, Any]] = []
+            for call in sorted(chain, key=_time_order):
+                if is_agent(call):
+                    agent_last = call
+                else:
+                    others = [other for other in others if not same(other, call)] + [call]
+            endings = [agent_last, *others] if agent_last is not None else others
+        else:
+            endings = list(chain)
+        for call in endings:
+            if not _is_failed(call) or (_is_cancelled_cut(call) and is_agent(call)):
+                continue
+            if _is_context_overflow_rejection(call) and any(
+                _is_successful(other) and same(other, call) for other in chain
+            ):
+                continue
+            return call
+    except PayloadUnavailable:
+        return last
+    return None
 
 
 def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record: dict[str, Any]) -> frozenset[Any]:
@@ -1004,7 +1025,9 @@ def _failed_endings(calls: Sequence[dict[str, Any]], record: dict[str, Any], own
     for key, chain in _model_chains(calls).items():
         try:
             if _chain_ended_on_failure(chain):
-                endings.append(key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls))
+                endings.append(
+                    key in agent_models and _unexcused_ending(chain, timed_out, owned.matched_calls) is None
+                )
         except PayloadUnavailable:
             continue
     return endings
@@ -1044,7 +1067,7 @@ def _rollout_ended_on_failed_model_call(
     the upstream rejected as a context-length overflow is not flagged once the
     model has answered earlier in the same conversation: that zero is the
     model's own result. A producer opts its agent's own endings out with typed
-    events on the row (`_is_typed_model_outcome`, `_agent_models`,
+    events on the row (`_unexcused_ending`, `_agent_models`,
     `_agent_call_test`); a row without them is judged as before. A model
     whose conversations cannot be compared is not judged; the other models
     still are.
@@ -1059,12 +1082,13 @@ def _rollout_ended_on_failed_model_call(
         try:
             if not _chain_ended_on_failure(chain):
                 continue
-            if key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls):
-                continue
         except PayloadUnavailable as error:
             unavailable = error
             continue
-        last = _last_call(chain)
+        # The call to report: the chain's last, or the failed ending of another conversation the events do not cover.
+        last = _unexcused_ending(chain, timed_out, owned.matched_calls) if key in agent_models else _last_call(chain)
+        if last is None:
+            continue
         findings.append(
             Finding(
                 check="rollout_ended_on_failed_model_call",

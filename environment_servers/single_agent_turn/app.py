@@ -1688,9 +1688,10 @@ def _reply_without_run(params: Any) -> NeMoGymResponse:
 
 
 def _agent_budget_cut(response: NeMoGymResponse, observations: AgentObservationBundle | None) -> bool:
-    """Whether the harness stopped the run at its own time budget: Stirrup's ``stop_reason: wall_time`` on the
-    response, or OpenCode's top-level invocation with ``error_type: timeout``. A continued session's observations hold
-    every activation; only the last one's invocation counts. A run a stop ended is not a budget cut."""
+    """Whether the harness stopped the run at its own time budget: OpenCode's top-level invocation with
+    ``error_type: timeout``, which its supervisor sets only when the run reached its deadline. A continued session's
+    observations hold every activation; only the last one's invocation counts. A run a stop ended is not a budget cut.
+    """
     metadata = response.metadata or {}
     if (
         response.status != "incomplete"
@@ -1698,8 +1699,6 @@ def _agent_budget_cut(response: NeMoGymResponse, observations: AgentObservationB
         or TASK_END_STOP_METADATA_KEY in metadata
     ):
         return False
-    if metadata.get("stop_reason") == "wall_time":
-        return True
     roots = [
         record
         for record in (observations.records if observations is not None else [])
