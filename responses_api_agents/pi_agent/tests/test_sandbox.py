@@ -3175,6 +3175,93 @@ def test_runtime_dir_must_be_absolute():
         PiAgentConfig(name="pi", host="localhost", port=8001, entrypoint="app.py", sandbox_runtime_dir="opt")
 
 
+ARCHIVE_SHA256 = hashlib.sha256(b"Pi runtime archive").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("runtime_dir", "unpacked", "outcome"),
+    [(None, 0, "accepted"), ("/opt/pi-runtime", 0, "accepted"), (None, 3, "refused"), (None, 1, "retried")],
+    ids=["default_dir", "named_dir", "refused", "retryable"],
+)
+async def test_runtime_archive_is_unpacked_before_the_version_check(setup, runtime_dir, unpacked, outcome):
+    agent, sandbox = setup
+    agent.config.sandbox_runtime_dir = runtime_dir
+    agent.config.sandbox_runtime_archive = "/mnt/data/harness/pi/runtime.tar.gz"
+    agent.config.sandbox_runtime_archive_sha256 = ARCHIVE_SHA256
+    runtime = runtime_dir or f"/tmp/nemo-gym-pi-runtime-{ARCHIVE_SHA256[:16]}"
+    execute = sandbox.exec.side_effect
+
+    async def answer(command, **kwargs):
+        if "unpack-runtime-archive" in command:
+            return SimpleNamespace(return_code=unpacked, error_type=None, stdout="", stderr="unpack output")
+        if command.endswith("/.bin/pi --version"):
+            return SimpleNamespace(return_code=0, error_type=None, stdout="0.80.2\n", stderr="")
+        return await execute(command, **kwargs)
+
+    sandbox.exec.side_effect = answer
+    request = Request({"type": "http", "session": {}})
+    if outcome == "accepted":
+        await agent.seed_agent_session(request, seed())
+        assert agent._session_records["pi-session"].state.runtime == runtime
+    elif outcome == "refused":
+        with pytest.raises(AgentSeedRejectedError, match="unpack output") as refused:
+            await agent.seed_agent_session(request, seed())
+        assert refused.value.status_code == 422
+    else:
+        with pytest.raises(RuntimeError, match="could not unpack its runtime archive") as failed:
+            await agent.seed_agent_session(request, seed())
+        assert not isinstance(failed.value, AgentSeedRejectedError)
+    commands = [call.args[0] for call in sandbox.exec.await_args_list]
+    (unpack,) = [index for index, command in enumerate(commands) if "unpack-runtime-archive" in command]
+    assert shlex.split(commands[unpack])[4:7] == ["/mnt/data/harness/pi/runtime.tar.gz", ARCHIVE_SHA256, runtime]
+    checks = [index for index, command in enumerate(commands) if command.endswith("/.bin/pi --version")]
+    if outcome == "accepted":
+        # The unpacked runtime gets the same version check as a preinstalled one, and nothing is installed.
+        assert checks == [unpack + 1]
+        assert commands[unpack + 1] == (
+            f"NODE_DISABLE_COMPILE_CACHE=1 {runtime}/node/bin/node {runtime}/pi/node_modules/.bin/pi --version"
+        )
+        assert not any(path.endswith("/install_pi_runtime.sh") for path in sandbox.files)
+    else:
+        assert checks == []
+
+
+@pytest.mark.parametrize("runtime_dir", [None, "/opt"], ids=["installed", "preinstalled"])
+async def test_without_a_runtime_archive_setup_does_not_change(setup, runtime_dir):
+    agent, sandbox = setup
+    agent.config.sandbox_runtime_dir = runtime_dir
+    execute = sandbox.exec.side_effect
+
+    async def report_version(command, **kwargs):
+        if command.endswith("/.bin/pi --version"):
+            return SimpleNamespace(return_code=0, error_type=None, stdout="0.80.2\n", stderr="")
+        return await execute(command, **kwargs)
+
+    sandbox.exec.side_effect = report_version
+    await agent.seed_agent_session(Request({"type": "http", "session": {}}), seed())
+    commands = [call.args[0] for call in sandbox.exec.await_args_list]
+    assert not any("unpack-runtime-archive" in command for command in commands)
+    state = agent._session_records["pi-session"].state
+    assert state.runtime == (runtime_dir or "/tmp/nemo-gym-pi-node-22.19.0-0.80.2")
+    installed = any(path.endswith("/install_pi_runtime.sh") for path in sandbox.files)
+    assert installed == (runtime_dir is None)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sandbox_runtime_archive": "/mnt/runtime.tar.gz"},
+        {"sandbox_runtime_archive_sha256": ARCHIVE_SHA256},
+        {"sandbox_runtime_archive": "mnt/runtime.tar.gz", "sandbox_runtime_archive_sha256": ARCHIVE_SHA256},
+        {"sandbox_runtime_archive": "/mnt/runtime.tar.gz", "sandbox_runtime_archive_sha256": "abc"},
+    ],
+    ids=["no_sha256", "no_archive", "relative", "short_sha256"],
+)
+def test_runtime_archive_needs_an_absolute_path_and_its_sha256(fields):
+    with pytest.raises(ValidationError):
+        PiAgentConfig(name="pi", host="localhost", port=8001, entrypoint="app.py", **fields)
+
+
 def test_owned_stop_failure_blocks_close_until_retry(setup):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"

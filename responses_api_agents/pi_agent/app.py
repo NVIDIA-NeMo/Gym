@@ -52,6 +52,8 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
     restrict_sandbox_network,
+    runtime_archive_dir,
+    unpack_runtime_archive,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
@@ -726,6 +728,21 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
             "installing one."
         ),
     )
+    sandbox_runtime_archive: str | None = Field(
+        default=None,
+        pattern=r"^/",
+        description=(
+            "A .tar.gz inside the sandbox, for example on a read-only shared mount, that holds `node/` and `pi/` at "
+            "its root as `install_pi_runtime.sh` lays them out, for sandboxes that cannot download the runtime. Setup "
+            "copies it, checks the copy's SHA-256, unpacks it once into `sandbox_runtime_dir` (by default a directory "
+            "under /tmp named after the SHA-256), and then checks that it runs `pi_version`."
+        ),
+    )
+    sandbox_runtime_archive_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-fA-F]{64}$",
+        description="The SHA-256 of `sandbox_runtime_archive`. Required with it.",
+    )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     sandbox_bash_timeout_seconds: int = Field(default=900, gt=0)
     sandbox_mcp_timeout_seconds: float = Field(
@@ -814,6 +831,12 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     def _request_log_needs_logs_dir(self) -> "PiAgentConfig":
         if self.log_requests and self.sandbox_logs_dir is None:
             raise ValueError("log_requests requires sandbox_logs_dir")
+        return self
+
+    @model_validator(mode="after")
+    def _runtime_archive_has_sha256(self) -> "PiAgentConfig":
+        if (self.sandbox_runtime_archive is None) != (self.sandbox_runtime_archive_sha256 is None):
+            raise ValueError("sandbox_runtime_archive and sandbox_runtime_archive_sha256 must be set together")
         return self
 
     @property
@@ -936,7 +959,12 @@ class PiAgent(SimpleResponsesAPIAgent):
                 await provider.aclose()
                 raise
         directory = f"/tmp/nemo-gym-pi-sessions/{uuid4().hex}"
-        runtime = self.config.sandbox_runtime_dir or f"/tmp/nemo-gym-pi-node-22.19.0-{self.config.pi_version}"
+        archive_sha256 = self.config.sandbox_runtime_archive_sha256
+        runtime = self.config.sandbox_runtime_dir or (
+            runtime_archive_dir("pi", sha256=archive_sha256)
+            if archive_sha256
+            else f"/tmp/nemo-gym-pi-node-22.19.0-{self.config.pi_version}"
+        )
         state = PiSandboxSession(
             request=body,
             session=SandboxSession(
@@ -963,7 +991,16 @@ class PiAgent(SimpleResponsesAPIAgent):
                     f"Cannot prepare Pi session (exit {prepared.return_code}, "
                     f"error_type={prepared.error_type}): {details[-16000:]}"
                 )
-            if self.config.sandbox_runtime_dir:
+            if self.config.sandbox_runtime_archive and archive_sha256:
+                await unpack_runtime_archive(
+                    sandbox,
+                    self.config.sandbox_runtime_archive,
+                    sha256=archive_sha256,
+                    target=runtime,
+                    timeout_s=self.config.sandbox_install_timeout_seconds,
+                    harness="Pi",
+                )
+            if self.config.sandbox_runtime_dir or self.config.sandbox_runtime_archive:
                 # Pi's entry script enables Node's compile cache, which would leave files in the task's /tmp.
                 checked = await sandbox.exec(
                     f"NODE_DISABLE_COMPILE_CACHE=1 {shlex.quote(runtime + '/node/bin/node')} "
