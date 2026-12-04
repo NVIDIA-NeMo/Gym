@@ -5,7 +5,8 @@
 
 Each episode's database lives in its own sandbox, which the episode starts and stops. The agent's SQL and the grading
 run there (``grading.py``); the agent never gets the sandbox itself. The agent reaches the user and the grader through
-tools that this server serves for the episode, over direct HTTP, MCP or both.
+tools that this server serves for the episode, over direct HTTP, MCP or both. With ``agent_sandbox`` set, the episode
+also starts a sandbox for the agent's harness, lends it to the agent at seed, and stops it when the episode ends.
 
 c-Interact follows the BIRD-Interact ADK: the agent has ``ask_user`` and ``submit_sql``, and the server opens each of
 its turns as the ADK's orchestrator does: phase 1, a debug turn when phase 1 fails, the follow-up question as phase 2,
@@ -19,10 +20,11 @@ import logging
 import posixpath
 import shlex
 import tempfile
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from pydantic import (
@@ -98,8 +100,9 @@ from nemo_gym.core import (
     NgFailureEvent,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
 from nemo_gym.server_runtime import (
+    AttemptSandboxConfig,
     BaseEnvironmentServerWithTools,
     BaseEnvironmentServerWithToolsConfig,
     CleanupContext,
@@ -206,6 +209,18 @@ class BirdInteractEnvironmentServerConfig(BaseEnvironmentServerWithToolsConfig):
     )
     user_model: ModelServerRef
     sandbox_config: BirdInteractSandboxConfig = Field(default_factory=BirdInteractSandboxConfig)
+    agent_sandbox_provider: str | None = Field(
+        default=None, description="The sandbox provider block that agent_sandbox starts on."
+    )
+    agent_sandbox: AttemptSandboxConfig | None = Field(
+        default=None,
+        description=(
+            "A sandbox for the agent's harness, with an image and a workdir: each episode starts it on "
+            "agent_sandbox_provider, lends it to the agent at seed and stops it when the episode ends, after the "
+            "agent closes. Unset, the agent is lent no sandbox. The database sandbox stays this server's own either "
+            "way."
+        ),
+    )
     # A command that fails for infrastructure reasons runs again on a fresh sandbox this many times.
     inconclusive_verification_retries: NonNegativeInt = 1
     # Bounds each statement, as the ADK's 60 seconds do.
@@ -240,6 +255,25 @@ class BirdInteractEnvironmentServerConfig(BaseEnvironmentServerWithToolsConfig):
                 "database_engine postgresql needs sandbox_config.image: an image that holds the release's "
                 "databases, such as one built from benchmarks/bird_interact/Dockerfile"
             )
+        return self
+
+    @model_validator(mode="after")
+    def agent_sandbox_is_complete(self) -> Self:
+        sandbox = self.agent_sandbox
+        if (sandbox is None) != (self.agent_sandbox_provider is None):
+            raise ValueError("set agent_sandbox_provider and agent_sandbox together, or neither")
+        if sandbox is None:
+            return self
+        if not (sandbox.image and sandbox.workdir):
+            raise ValueError("agent_sandbox needs an image and a workdir")
+        if self.default_episode_timeout_seconds is not None:
+            # The provider must not reclaim the agent's sandbox while the episode or its cleanup runs.
+            lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
+            if sandbox.ttl_s <= lifetime:
+                raise ValueError(
+                    f"agent_sandbox.ttl_s ({sandbox.ttl_s}) must exceed default_episode_timeout_seconds plus "
+                    f"cleanup_timeout_seconds ({lifetime})"
+                )
         return self
 
 
@@ -668,12 +702,20 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
     config: BirdInteractEnvironmentServerConfig
     request_model = BirdInteractRequest
     response_model = BirdInteractResponse
+    # The agent's sandbox starts through self.sandboxes, which applies its network rule; the database sandbox does not.
+    owned_sandbox_blocks: ClassVar[Mapping[str, str]] = MappingProxyType({"agent_sandbox": "agent_sandbox_provider"})
     _files: dict[str, _DatabaseFiles] = PrivateAttr(default_factory=dict)
     _queries: asyncio.Semaphore = PrivateAttr()
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._queries = asyncio.Semaphore(self.config.max_concurrent_queries)
+
+    def check_sandbox_provider(self) -> None:
+        """Also refuse, at startup, an ``agent_sandbox_provider`` whose sandboxes no other process can connect to."""
+        super().check_sandbox_provider()
+        if self.config.agent_sandbox is not None:
+            self.sandboxes.on("agent_sandbox_provider").check_provider(lends=True)
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
         metrics = compute_aggregate_metrics(body.verify_responses)
@@ -704,9 +746,13 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         served = await self.serve_tools(request, episode.toolset, cleanup)
         agent = AgentSession(self.server_client, self.config.agent_server, request)
         try:
+            sandbox_access = await self._lend_agent_sandbox(request, cleanup)
             # c-Interact's later turns send only the new message, so the agent must resume its session.
             await agent.seed(
-                cleanup, tool_accesses=served.tool_accesses, continuation=self.config.mode == "c_interact"
+                cleanup,
+                tool_accesses=served.tool_accesses,
+                sandbox_access=sandbox_access,
+                continuation=self.config.mode == "c_interact",
             )
             stop_reason = await self._converse(episode, agent)
             # Each submission was graded in its turn; the agent's session closes before the episode's result is built.
@@ -1055,6 +1101,46 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         await self.start_episode_sandbox(request, cleanup, spec, setup, name="database sandbox")
         assert handle is not None  # setup ran
         return handle
+
+    async def _lend_agent_sandbox(self, request: BirdInteractRequest, cleanup: CleanupContext) -> SandboxAccess | None:
+        """Start the agent's sandbox (``agent_sandbox``) and return the access the agent borrows it with.
+
+        ``None`` without ``agent_sandbox``. The stop is registered first, so the episode's cleanup stops even a sandbox
+        whose start is cancelled, and before the agent's close, so it runs after that close. A sandbox that does not
+        start fails the episode at seed for a retry.
+        """
+        config = self.config.agent_sandbox
+        if config is None:
+            return None
+        assert config.image and config.workdir  # checked by the config
+        owned = self.sandboxes.on("agent_sandbox_provider")
+        key = f"{request.episode_id.capture_key}/agent/{uuid4().hex}"
+
+        async def stop() -> None:
+            await owned.stop(key)
+
+        cleanup.register_cleanup("agent sandbox", stop)
+        try:
+            spec = owned.spec(
+                config,
+                image=config.image,
+                workdir=config.workdir,
+                metadata={
+                    "instance_id": request.task.task_input.instance_id[:63],
+                    "rollout_id": request.episode_id.capture_key[:63],
+                },
+            )
+            sandbox = await owned.create(key, spec)
+            # Not every provider creates the spec's working directory, and the agent runs its commands there.
+            made = await sandbox.exec(f"mkdir -p {shlex.quote(config.workdir)}", cwd="/", timeout_s=60)
+            if made.error_type is not None or made.return_code != 0:
+                raise SandboxCommandError(
+                    f"The agent sandbox's workdir {config.workdir!r} could not be created: "
+                    f"{made.error_type or made.return_code}: {(made.stderr or made.stdout or '')[-500:]}"
+                )
+            return await owned.access(key, workdir=config.workdir)
+        except Exception as error:
+            raise _failure(error, stage="seed", terminal=False, name_error_type=True) from error
 
     async def _run_command(self, handle: _EpisodeSandbox, command: str, request: dict[str, Any]) -> dict[str, Any]:
         """Run ``grading.py <command>`` in the sandbox and return its JSON result."""

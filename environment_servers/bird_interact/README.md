@@ -115,6 +115,37 @@ infrastructure failure, not the agent's mistake. It runs again on a fresh sandbo
 has passed. If it still fails, the result masks the sample with `failure_kind: bird_interact:sandbox_failed`, and
 c-Interact opens no further turn.
 
+## Agent sandbox
+
+By default the agent is lent no sandbox: a harness that needs one starts its own, from the `sandbox_provider` in the
+agent's config. With `agent_sandbox` set, each episode also starts a sandbox for the agent's harness on
+`agent_sandbox_provider`, lends it to the agent at seed (`sandbox_access`), and stops it when the episode ends, after
+the agent closes. The agent borrows it and never stops it. It never holds the database or the ground truth, which stay
+in the database sandbox.
+
+```yaml
+bird_interact_c_interact:
+  environment_servers:
+    bird_interact:
+      agent_sandbox_provider: auto_ontology_sandbox  # a provider block whose sandboxes another process can connect to
+      agent_sandbox:
+        image: nemo-gym/bird-interact-catalog:full
+        workdir: /tmp/nemo-gym-auto-ontology
+        network: inherit
+        ttl_s: 7200
+```
+
+- `agent_sandbox` is a sandbox block, as `single_agent_turn`'s `sandbox_config` is: it needs `image`, `workdir`,
+  `network` and `ttl_s`, and `ttl_s` must exceed `default_episode_timeout_seconds` plus `cleanup_timeout_seconds`.
+- It has its own provider block. On local Docker the agent's sandbox usually needs the host network to reach the Model
+  Server, while each database sandbox runs PostgreSQL on the same port and needs a network of its own.
+- The harness calls the Model Server and this server's tools from the sandbox. On a provider that applies the rule,
+  `model_and_tools` allows the Model Server and the servers in `tool_servers`, and `allowed_hosts` adds other hosts
+  the harness calls, such as an embedding endpoint. Docker cannot apply it, so a Docker sandbox takes `inherit`.
+- Startup refuses a provider whose sandboxes no other process can connect to, such as the local provider. A sandbox
+  that does not start fails the episode at seed for a retry.
+- `benchmarks/bird_interact/auto_ontology_agent.yaml` lends the Auto Ontology agent its catalog sandbox this way.
+
 ## Grading
 
 `grading.py` is an independent implementation of the ADK's default test case, which grades every query phase. A
@@ -195,9 +226,10 @@ with a model; the other rows are not results from runs.
 | Kilo, OpenClaw | No: no multi-turn sessions | Yes, over `mcp`, in its own sandbox |
 | Claude Code | No: no multi-turn sessions | No: it refuses required tool grants, MCP included |
 
-- **Neither mode grants a sandbox.** BIRD's sandbox holds the database and the ground truth. A sandboxed harness
-  runs in its own sandbox, from the `sandbox_provider` in the agent's config. Turn off its built-in tools where the
-  adapter allows it, so scores stay comparable with the paper's.
+- **Neither mode lends the database sandbox**, which holds the database and the ground truth. A sandboxed harness
+  runs in the sandbox `agent_sandbox` lends (see [Agent sandbox](#agent-sandbox)) or, without one, in its own, from
+  the `sandbox_provider` in the agent's config. Turn off its built-in tools where the adapter allows it, so scores stay
+  comparable with the paper's.
 - **Over `mcp`, the harness calls this server from inside its sandbox**, so the server's address must be reachable
   from there. To run a-Interact on Codex or Pi, point `agent_server` at the harness and set
   `tool_transports: [mcp]`. `benchmarks/gdpval/codex.yaml` and `benchmarks/gdpval/pi.yaml` show the agent settings.

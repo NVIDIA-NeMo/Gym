@@ -75,8 +75,15 @@ from environment_servers.bird_interact.task_input import BirdInteractTask
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AgentServerRef, AggregateMetricsRequest, BaseServerConfig, ModelServerRef
 from nemo_gym.core import EpisodeId, MaterializedTask, NeMoGymResponse, TaskId
-from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxSpec
-from nemo_gym.server_runtime import END_ACTIVATION_HEADER
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    SandboxCapabilities,
+    SandboxExecResult,
+    SandboxHandle,
+    SandboxSpec,
+    SandboxStatus,
+)
+from nemo_gym.server_runtime import END_ACTIVATION_HEADER, OwnedSandboxes
 from nemo_gym.trajectory import AgentObservationBundle
 
 
@@ -2143,3 +2150,156 @@ class TestDatabaseSandbox:
         assert _sandboxes(sandbox_workspace) == []
         episode.cancel()
         await asyncio.gather(episode, return_exceptions=True)
+
+
+class _LendingProvider:
+    """A provider whose sandboxes another process can connect to, as Docker's can, for the agent's sandbox."""
+
+    name = "fake"
+    capabilities = SandboxCapabilities(network_rules=frozenset({"inherit"}))
+
+    def __init__(self, client: _Client) -> None:
+        self.client = client
+        self.specs: list[SandboxSpec] = []
+        self.commands: list[str] = []
+        self.running: set[str] = set()
+        # The agent closes before the episode stops the agent's sandbox: the closes counted at each stop.
+        self.closes_at_stop: list[int] = []
+        self.fail_create: Exception | None = None
+
+    async def create(self, spec: SandboxSpec) -> SandboxHandle:
+        if self.fail_create is not None:
+            raise self.fail_create
+        self.specs.append(spec)
+        sandbox_id = f"agent-{len(self.specs)}"
+        self.running.add(sandbox_id)
+        return SandboxHandle(sandbox_id=sandbox_id, provider_name=self.name, raw=None)
+
+    async def exec(self, handle: SandboxHandle, command: str, **kwargs: Any) -> SandboxExecResult:
+        self.commands.append(command)
+        return SandboxExecResult(stdout="", stderr=None, return_code=0)
+
+    async def upload_file(self, handle: SandboxHandle, source_path: Any, target_path: str) -> None:
+        pass
+
+    async def download_file(self, handle: SandboxHandle, source_path: str, target_path: Any) -> None:
+        pass
+
+    async def status(self, handle: SandboxHandle) -> SandboxStatus:
+        return SandboxStatus.RUNNING if handle.sandbox_id in self.running else SandboxStatus.STOPPED
+
+    async def close(self, handle: SandboxHandle) -> None:
+        self.closes_at_stop.append(self.client.closes)
+        self.running.discard(handle.sandbox_id)
+
+    async def aclose(self) -> None:
+        pass
+
+    async def serialize_handle(self, handle: SandboxHandle, *, scope: str | None = None) -> dict[str, Any]:
+        return {"sandbox_id": handle.sandbox_id, "scope": scope}
+
+    async def connect(self, descriptor: dict[str, Any]) -> SandboxHandle:
+        return SandboxHandle(sandbox_id=str(descriptor["sandbox_id"]), provider_name=self.name, raw=None)
+
+
+AGENT_SANDBOX = {"image": "catalog:1", "workdir": "/tmp/agent", "network": "inherit", "ttl_s": 7200}
+
+
+def _lending_server(
+    mode: str = "c_interact", turns: list[Turn] = (), **config: Any
+) -> tuple[BirdInteractEnvironmentServer, _Client, _LendingProvider]:
+    server, client = _server(
+        mode, turns, agent_sandbox_provider="agent_sandboxes", agent_sandbox=AGENT_SANDBOX, **config
+    )
+    provider = _LendingProvider(client)
+    server._owned_sandboxes["agent_sandbox_provider"] = OwnedSandboxes(
+        provider,
+        state_dir=None,
+        server_name="bird_interact",
+        provider_config_ref="agent_sandboxes",
+        global_config=client.global_config_dict,
+    )
+    return server, client, provider
+
+
+class TestAgentSandbox:
+    @pytest.mark.parametrize("mode", ["c_interact", "a_interact"])
+    async def test_the_agent_borrows_a_sandbox_the_episode_stops_after_the_agent_closes(self, mode: str) -> None:
+        running_in_turn: list[set[str]] = []
+
+        async def agent(tools: _Tools) -> str:
+            running_in_turn.append(set(provider.running))
+            if mode == "c_interact":
+                return await _submit(CORRECT_1)(tools)
+            await tools.observe("submit", sql=CORRECT_1)
+            return "Done."
+
+        server, client, provider = _lending_server(mode, turns=[agent])
+
+        response = await _run(server)
+
+        assert response.failure is None
+        [seed] = client.seeds
+        access = seed["sandbox_access"]
+        assert access["connection"]["provider_config_ref"] == "agent_sandboxes"
+        assert access["workdir"] == "/tmp/agent"
+        [spec] = provider.specs
+        assert spec.image == "catalog:1"
+        assert spec.metadata["instance_id"] == "bookshop_1"
+        assert running_in_turn == [{"agent-1"}]
+        assert any("mkdir -p /tmp/agent" in command for command in provider.commands)
+        # Stopped once the episode ended, after the agent's close.
+        assert provider.running == set()
+        assert provider.closes_at_stop == [1]
+
+    async def test_without_agent_sandbox_the_agent_is_lent_none(self) -> None:
+        server, client = _server(turns=[_submit(CORRECT_1)])
+
+        await _run(server)
+
+        assert client.seeds[0]["sandbox_access"] is None
+
+    async def test_an_agent_sandbox_that_cannot_start_fails_the_episode_at_seed_for_a_retry(
+        self, sandbox_workspace: Path
+    ) -> None:
+        server, client, provider = _lending_server(turns=[_submit(CORRECT_1)])
+        provider.fail_create = RuntimeError("no capacity")
+
+        response = await _run(server)
+
+        assert (response.failure.stage, response.failure.terminal) == ("seed", False)
+        assert "no capacity" in response.failure.failure_reason
+        assert client.seeds == []
+        # The episode's database sandbox stopped too.
+        assert _sandboxes(sandbox_workspace) == []
+
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            ({"agent_sandbox_provider": "agent_sandboxes"}, "together, or neither"),
+            ({"agent_sandbox": AGENT_SANDBOX}, "together, or neither"),
+            (
+                {"agent_sandbox_provider": "agent_sandboxes", "agent_sandbox": AGENT_SANDBOX | {"workdir": None}},
+                "needs an image and a workdir",
+            ),
+            (
+                {
+                    "agent_sandbox_provider": "agent_sandboxes",
+                    "agent_sandbox": AGENT_SANDBOX | {"ttl_s": 3600},
+                    "default_episode_timeout_seconds": 3600,
+                },
+                "must exceed default_episode_timeout_seconds",
+            ),
+        ],
+        ids=["a provider without a sandbox", "a sandbox without a provider", "no workdir", "a ttl_s too short"],
+    )
+    def test_an_incomplete_agent_sandbox_is_refused(self, settings: dict[str, Any], message: str) -> None:
+        with pytest.raises(ValidationError, match=message):
+            _server(**settings)
+
+    def test_startup_refuses_an_agent_sandbox_provider_that_cannot_lend(self) -> None:
+        server, client = _server(agent_sandbox_provider="agent_local", agent_sandbox=AGENT_SANDBOX)
+        client.global_config_dict = OmegaConf.merge(client.global_config_dict, {"agent_local": LOCAL_SANDBOX})
+
+        with pytest.raises(ValueError, match="cannot lend"):
+            server.check_sandbox_provider()

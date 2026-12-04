@@ -97,8 +97,9 @@ gym eval run --benchmark bird_interact --model-type vllm_model --split benchmark
 
 `auto_ontology_agent.yaml` (Lite) and `full_auto_ontology_agent.yaml` (Full) run c-Interact with
 [Auto Ontology](https://github.com/NVIDIA/auto-ontology)'s ReAct agent in place of `simple_agent`, on the
-[`auto_ontology_agent`](../../responses_api_agents/auto_ontology_agent/README.md) Agent Server. For each episode, the
-agent starts a sandbox of its own from the catalog image: the release's databases and Auto Ontology's catalog of them.
+[`auto_ontology_agent`](../../responses_api_agents/auto_ontology_agent/README.md) Agent Server. For each episode,
+`bird_interact` starts a sandbox from the catalog image (`agent_sandbox`): the release's databases and Auto Ontology's
+catalog of them. It lends the sandbox to the agent at seed and stops it when the episode ends.
 Each turn runs one Auto Ontology episode there, with Auto Ontology's prompts and tools (`retrieve`, `run_sql`,
 `submit`) and the server's `ask_user`. The query that Auto Ontology accepts goes to the server's `submit_sql`, which
 grades it as it grades the query of any agent.
