@@ -32,6 +32,8 @@ from fastapi import Body, HTTPException, Request
 from nooa_bench.gym import GymEpisode, resource_tools, run_gym_episode
 from pydantic import Field
 
+from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
 from nemo_gym.agent_utils.sandbox_session import SandboxCommand, SandboxSession
 from nemo_gym.agent_utils.task_timeout import resolve_agent_timeout
 from nemo_gym.base_responses_api_agent import (
@@ -472,6 +474,19 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             status = "incomplete"
         elif episode.stop_reason != "completed":
             status, error = "failed", {"code": "server_error", "message": episode.error or episode.stop_reason}
+        # A run that ended on a refused model request says so: the Environment Server classifies the
+        # failure from this outcome and the upstream HTTP status, not from the agent's HTTP 200.
+        outcome: dict[str, str] = {}
+        last_call = episode.model_calls[-1] if episode.model_calls else None
+        if status == "failed" and last_call is not None and (last_call.status_code or 0) >= 400:
+            upstream = (last_call.response or {}).get("error")
+            if isinstance(upstream, dict) and upstream.get("message"):
+                error = {"code": "server_error", "message": str(upstream["message"])}
+            outcome = {
+                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(
+                    failure_kind=MODEL_REQUEST_ERROR, status_code=last_call.status_code
+                ).model_dump_json(exclude_none=True)
+            }
         return NeMoGymResponse.model_validate(
             {
                 "id": f"nooa-{rollout_id}",
@@ -488,6 +503,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 "metadata": {
                     "harness_execution": self.config.execution_mode,
                     **{f"harness_{key}": value for key, value in episode.runtime.items()},
+                    **outcome,
                 },
             }
         )
