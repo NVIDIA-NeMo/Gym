@@ -30,6 +30,7 @@ from environment_servers.single_agent_turn.app import (
 from nemo_gym.agents.base_responses_api_agent import AgentSeedSessionRequest
 from nemo_gym.config.global_config import GlobalConfigDictParser
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.environment.assets import asset_config_path
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
@@ -608,14 +609,18 @@ def test_a_config_without_the_resources_servers_block_serves_the_tools_in_proces
 
 
 @pytest.mark.parametrize(
-    ("resource", "environment_name"),
+    ("selector", "name", "environment_name"),
     [
-        ("example_single_tool_call", "example_single_tool_call_single_agent_turn"),
-        ("automationbench", "automationbench_environment_server"),
+        (
+            "resources-server",
+            "example_single_tool_call/example_single_tool_call_tool_sidecar",
+            "example_single_tool_call_single_agent_turn",
+        ),
+        ("benchmark", "automationbench/tool_sidecar", "automationbench_environment_server"),
     ],
 )
 def test_shipped_tool_sidecar_pairing_resolves_and_validates(
-    resource: str, environment_name: str, monkeypatch: pytest.MonkeyPatch
+    selector: str, name: str, environment_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from environment_servers.single_agent_turn_legacy.app import (
         SingleAgentTurnLegacyEnvironmentServer,
@@ -624,9 +629,8 @@ def test_shipped_tool_sidecar_pairing_resolves_and_validates(
 
     pytest.importorskip("opensandbox", reason="Validating an OpenSandbox pairing requires the sandbox extra")
     monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused-in-offline-validation")
-    pairing = f"resources_servers/{resource}/configs/{resource}_tool_sidecar.yaml"
     parser = GlobalConfigDictParser()
-    _, configs = parser.load_extra_config_paths([pairing])
+    _, configs = parser.load_extra_config_paths([asset_config_path(selector, name)])
     model = {"policy_model": {"responses_api_models": {"vllm_model": {"host": MODEL_HOST, "port": 8000}}}}
     config = OmegaConf.merge(*configs, model)
     parser._recursively_swap_keys(config)
