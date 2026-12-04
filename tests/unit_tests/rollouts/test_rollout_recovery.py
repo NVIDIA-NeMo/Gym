@@ -22,12 +22,14 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError
 from omegaconf import OmegaConf
 
 import nemo_gym.rollouts.rollout_collection as collection
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.core.episode_types import EpisodeId
-from nemo_gym.core.failure_records import EpisodeFailure
+from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary
+from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
 from nemo_gym.rollouts.rollout_outcomes import RolloutFailureRecord
 from nemo_gym.rollouts.rollout_records import (
@@ -1969,6 +1971,7 @@ def test_run_lock_refusal_names_owner_and_releases_after_exit(tmp_path, monkeypa
         ("long_rollout_max_fraction", 0.05, 0.1),
         ("timing_summary_interval_s", 60, 30),
         ("timed_out_max_fraction", 0.01, 0.02),
+        ("judge_access_denied_stop_after", 3, 0),
     ],
 )
 def test_resume_accepts_changed_monitoring_but_checks_task_settings(saved_manifest, field, before, after):
@@ -2478,6 +2481,134 @@ async def test_a_grading_provider_stop_ends_the_run_without_a_retry(
     assert "gym eval resubmit --recover" in str(raised.value)
     if kind == "provider_quota_exhausted":
         assert "resets at 2026-11-07 21:33 UTC" in str(raised.value)
+
+
+def _judge_failed_row(status: int) -> dict:
+    """The row judge_failsafe returns when the judge's own reply was HTTP ``status``."""
+    from nemo_gym.core.failure_transport import FailureReportRow
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.verification.judge import judge_call_failed
+
+    failure = judge_call_failed(
+        f"ClientResponseError: {status}; reply: Your resource has been temporarily blocked",
+        operation="judge.request",
+        operation_id="op",
+        attempt_id="op-1",
+        http_status=status,
+    )
+    return {
+        "_ng_failure_class": "judge_failed",
+        "failure_kind": "judge_failed",
+        "mask_sample": True,
+        "reward": 0,
+        "response": {},
+        **FailureReportRow.fields(failure_report_for(failure)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("replies", "stop_after", "dispatched", "stopped"),
+    [
+        pytest.param("ddddddd", 3, 3, True, id="three-in-a-row"),
+        pytest.param("ddodddd", 3, 6, True, id="a-graded-row-resets-the-count"),
+        pytest.param("dfddddd", 3, 5, True, id="another-judge-failure-resets-the-count"),
+        pytest.param("doooooo", 3, 7, False, id="one-denied-call-stays-a-per-call-failure"),
+        pytest.param("ddddddd", 0, 7, False, id="off"),
+    ],
+)
+async def test_a_judge_that_denies_every_call_stops_the_run(
+    runner_config, monkeypatch, replies, stop_after, dispatched, stopped
+):
+    """A judge answered with 401 or 403 call after call refuses every later grading too, so the collector stops."""
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    source = Path(runner_config.input_jsonl_fpath)
+    source.write_text("".join(json.dumps(failing_row(task) | {"task": task}) + "\n" for task in range(len(replies))))
+    runner_config.judge_access_denied_stop_after = stop_after
+    calls = []
+
+    async def post(**kwargs):
+        calls.append(kwargs["json"])
+        reply = replies[len(calls) - 1]
+        if reply == "o":
+            return FakeResponse(200, {"reward": 1.0, "response": {}})
+        return FakeResponse(200, _judge_failed_row(403 if reply == "d" else 500))
+
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    try:
+        await RolloutCollectionHelper().run_from_config(runner_config)
+        error = None
+    except IncompleteEvaluationError as raised:
+        error = raised
+
+    assert len(calls) == dispatched
+    if stopped:
+        assert error is not None and error.failure_kind == "provider_credentials_rejected" and error.exit_code == 76
+        assert "denied access (HTTP 403) to the last 3 judge calls in a row" in str(error)
+    else:
+        assert error is None or "denied access" not in str(error)
+    # Each denied call stays a per-call judge failure, which a recovery grades again from its saved answer.
+    saved = list(read_records(collection.failures_path_for(Path(runner_config.output_jsonl_fpath))))
+    assert {row["failure_kind"] for row in saved} <= {"judge_failed"}
+
+
+async def _wrapped_judge_failure_row(error: Exception) -> dict:
+    """The row judge_failsafe returns when a judge call wrapped by reraise_judge_errors raised ``error``."""
+    from pydantic import BaseModel
+
+    from nemo_gym.verification.judge import judge_failsafe, reraise_judge_errors
+
+    class Body(BaseModel):
+        response: dict = {}
+
+    async def judge():
+        raise error
+
+    @judge_failsafe
+    async def verify(body: Body):
+        await reraise_judge_errors(judge())
+
+    return json.loads((await verify(body=Body())).body)
+
+
+def _model_client_failure(status: int) -> NgFailureEvent:
+    """The failure the model client raises when the judge model answers HTTP ``status``."""
+    return NgFailureEvent(
+        boundary=FailureBoundary.MODEL,
+        failure_kind="model_request_error",
+        failure_reason=f"HTTP {status}",
+        operation="model_request",
+        http_status=status,
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "denied"),
+    [
+        pytest.param(ClientResponseError(MagicMock(), (), status=403), 403, id="sdk-error-403"),
+        pytest.param(_model_client_failure(401), 401, id="model-client-401"),
+        pytest.param(_model_client_failure(500), None, id="model-client-500"),
+        pytest.param(TimeoutError("judge timed out"), None, id="timeout"),
+    ],
+)
+async def test_a_wrapped_judge_call_is_denied_by_the_status_of_its_cause(error, denied):
+    """reraise_judge_errors records no status of its own: it stays on the SDK error or the model client's failure."""
+    row = await _wrapped_judge_failure_row(error)
+
+    assert row["_ng_failure_class"] == "judge_failed"
+    assert collection._judge_access_denied_status(row) == denied
+
+
+async def test_a_denied_judge_call_a_later_attempt_recovered_from_does_not_count():
+    """Only the selected failure and its causes count; a saved 403 the row recovered from is an observation."""
+    from nemo_gym.core.failure_transport import FailureReportRow
+
+    recovered = FailureReportRow.report(_judge_failed_row(403))
+    row = FailureReportRow.merged_into(await _wrapped_judge_failure_row(TimeoutError("judge timed out")), recovered)
+
+    report = FailureReportRow.report(row)
+    assert report.failure_id not in recovered.events and recovered.events.keys() < report.events.keys()
+    assert collection._judge_access_denied_status(row) is None
 
 
 @pytest.mark.parametrize("old_terminal_stamp", [False, True])

@@ -670,6 +670,8 @@ _COLLECTION_OPTIONS = frozenset(
         "long_rollout_max_fraction",
         "timing_summary_interval_s",
         "timed_out_max_fraction",
+        # When a run stops early, not how a task runs or is graded.
+        "judge_access_denied_stop_after",
     }
 )
 # Server addresses and credentials are resolved anew when a job restarts. Keep model
