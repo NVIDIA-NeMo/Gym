@@ -118,6 +118,22 @@ gym eval run --benchmark healthbench_professional \
 
 HealthBench Full is the default. Pass `--config benchmarks/healthbench/configs/consensus.yaml` or `--config benchmarks/healthbench/configs/hard.yaml` to both prepare and run for the corresponding subset. The headline aggregate metric is `overall_score` for HealthBench and `overall_score_length_adjusted` for Professional. `mean/reward` is a bounded Gym reward, not the published benchmark score. Judge failures are masked and reduce scored coverage; report that coverage with every score.
 
+## ACI-Bench
+
+[ACI-Bench](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md) (`benchmarks/aci_bench`) asks the policy model to write a clinical note from a doctor-patient dialogue, following MedHELM's ACI-Bench protocol: the 120 test encounters of the [ACI-Bench dataset](https://github.com/wyim/aci-bench) (CC BY 4.0), MedHELM's prompt, and a jury of three judge models that rate each note's accuracy, completeness and clarity from 1 to 5 against the dialogue and the reference note. It is an experimental integration. The README's [measurement contract](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md#measurement-contract) gives the dataset provenance, scoring, run conditions and the differences from MedHELM.
+
+The jury needs its own credentials, separate from the policy model's. The three judges share one OpenAI-compatible endpoint, set with `JUDGE_BASE_URL` and `JUDGE_API_KEY` or with `++judge_base_url` and `++judge_api_key`; the default is the NVIDIA inference gateway. The default jury is not MedHELM's: MedHELM used `gpt-4o-2024-05-13`, `llama-3.3-70b-instruct` and `claude-3-7-sonnet-20250219` on its own deployments, and the defaults here are `azure/openai/gpt-4.1`, `nvidia/meta/llama-3.3-70b-instruct` and `azure/anthropic/claude-sonnet-4-6`. Scores from the default jury are therefore not MedHELM scores. Select other judges with `++judge_gpt_model_name`, `++judge_llama_model_name` and `++judge_claude_model_name`.
+
+```bash
+gym eval prepare --benchmark aci_bench
+
+export JUDGE_BASE_URL=... JUDGE_API_KEY=...
+gym eval run --benchmark aci_bench --config model.yaml \
+  --split benchmark --output results/aci_bench/rollouts.jsonl
+```
+
+Here `model.yaml` configures the policy model; the README's [Run](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/aci_bench/README.md#run) section has the full setup. The headline aggregate metric is `mean/jury_score` on MedHELM's 1–5 scale; `mean/reward` is the bounded Gym reward, `(jury_score - 1) / 4`. Sampling follows MedHELM (temperature 0, 768 output tokens); a model that reasons before it answers needs `--max-output-tokens 4000`. Rows whose judges fail are masked and can be graded again with `gym eval reverify --judge-failed-only`; report `empty_answer_rate`, `mean/answer_truncated` and the number of masked rows with every score.
+
 ## NL2RepoBench
 
 [NL2RepoBench](https://github.com/multimodal-art-projection/NL2RepoBench) is an experimental integration of a
