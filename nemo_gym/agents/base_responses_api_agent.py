@@ -52,6 +52,7 @@ from nemo_gym.agents.agent_activation_types import (
 )
 from nemo_gym.agents.agent_outcome import (
     AGENT_OUTCOME_METADATA_KEY,
+    LIMIT_FAILURE_KINDS,
     AgentOutcome,
     policy_timeout_failure,
     reject_configuration_refusal,
@@ -1734,14 +1735,30 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     def report_outcome(self, response: NeMoGymResponse, native_result: Mapping[str, Any]) -> NeMoGymResponse:
         """Attach validated evidence through the existing string-valued response metadata.
 
+        A failed response reports its cause. An incomplete response reports only the limit that ended the run
+        (``LIMIT_FAILURE_KINDS``), so a reader of the results finds it in the same place whether the harness calls
+        such a run incomplete or failed.
+
         On a run that sets ``forward_configuration_refusals`` (a task-folder run of a harness that reports such a
         refusal), an HTTP 400 whose message says the run's own settings are invalid, such as an output limit above the
         model's cap, is reported as ``model_request_rejected`` (see ``reject_configuration_refusal``). When the reply
         carries the Model Server's ``failure_report``, the rejection is selected there too, caused by that 400.
         """
-        if response.status != "failed":
+        if response.status not in ("failed", "incomplete"):
             return response
         outcome = AgentOutcome.model_validate(self.classify_outcome(native_result))
+        if response.status == "incomplete":
+            # An incomplete response names only the limit that ended the run; any other cause belongs to a failure.
+            if outcome.failure_kind not in LIMIT_FAILURE_KINDS:
+                return response
+            return response.model_copy(
+                update={
+                    "metadata": {
+                        **(response.metadata or {}),
+                        AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+                    }
+                }
+            )
         update: dict[str, Any] = {}
         if self._configuration_refusals_forwarded():
             # ``model_copy(update=...)`` keeps an ``error`` given as a dict unvalidated.

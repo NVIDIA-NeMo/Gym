@@ -33,7 +33,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
-    HARNESS_LIMIT_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
     AgentSeedRejectedError,
@@ -43,7 +42,6 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
-    HarnessLimit,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -56,7 +54,9 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_confi
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     MediaFile,
@@ -168,25 +168,6 @@ def _is_limit_result(result: Mapping[str, Any]) -> bool:
             and (error in _OUTPUT_LIMIT_ERRORS or error.startswith("Request payload too large"))
         )
     )
-
-
-def _harness_limit(result: Mapping[str, Any]) -> HarnessLimit | None:
-    """The Hermes limit that ended the run, or ``None`` when no named limit did.
-
-    A request the endpoint refused as too large is a limit result (``_is_limit_result``) but none of the named limits.
-    """
-    if result.get("stop_reason") == "wall_time":
-        return HarnessLimit.TIME
-    if result.get("stop_reason") == "max_iterations":
-        return HarnessLimit.STEPS
-    error = str(result.get("error") or "")
-    if (
-        result.get("failure_reason") == _OUTPUT_TRUNCATED_REASON
-        or error == _TRUNCATION_ERROR
-        or (bool(result.get("partial")) and error in _OUTPUT_LIMIT_ERRORS)
-    ):
-        return HarnessLimit.OUTPUT
-    return None
 
 
 def _model_rejection_status(error: object) -> int | None:
@@ -450,7 +431,16 @@ class HermesAgent(SimpleResponsesAPIAgent):
         error = str(native_result.get("error") or "")
         if _is_context_overflow(native_result):
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        if native_result.get("stop_reason") == "wall_time":
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if (
+            native_result.get("failure_reason") == _OUTPUT_TRUNCATED_REASON
+            or error == _TRUNCATION_ERROR
+            or (bool(native_result.get("partial")) and error in _OUTPUT_LIMIT_ERRORS)
+        ):
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         if _is_limit_result(native_result):
+            # The step limit, or a request the endpoint refused as too large.
             return AgentOutcome(failure_kind=AGENT_LIMIT)
         if native_result.get("failed"):
             match = _HTTP_STATUS.search(error)
@@ -1064,8 +1054,6 @@ class HermesAgent(SimpleResponsesAPIAgent):
             metadata["turns"] = str(result["api_calls"])
         if result.get("stop_reason"):
             metadata["stop_reason"] = str(result["stop_reason"])
-        if (limit := _harness_limit(result)) is not None:
-            metadata[HARNESS_LIMIT_METADATA_KEY] = limit
         if harness_error:
             metadata["hermes_error"] = str(harness_error)[:2000]
 

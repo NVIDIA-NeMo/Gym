@@ -75,8 +75,10 @@ def inspect_compaction(
 
     check(
         "event",
-        lambda: len(events) == len(helper_ids) == int(expected)
-        and all(e.get("outcome") == "completed" and e.get("trigger") == "automatic" for e in events),
+        lambda: (
+            len(events) == len(helper_ids) == int(expected)
+            and all(e.get("outcome") == "completed" and e.get("trigger") == "automatic" for e in events)
+        ),
         "$.ng_agent_observations.records",
         "expected one completed automatic compaction, or none in the control",
         depends_on=("compaction.schema",),

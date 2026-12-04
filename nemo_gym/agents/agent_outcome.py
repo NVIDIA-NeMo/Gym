@@ -3,7 +3,6 @@
 
 """Agent-reported causes, independent of environment grading and retry policy."""
 
-from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
 from aiohttp import ClientResponseError
@@ -13,7 +12,9 @@ from nemo_gym.client.openai_client import MODEL_RESPONSE_TIMEOUT_REASON
 from nemo_gym.core.failure_kinds import (
     AGENT_INVALID_OUTPUT,
     AGENT_LIMIT,
+    AGENT_TIMEOUT,
     FAILURE_KINDS,
+    MODEL_OUTPUT_LIMIT,
     MODEL_POLICY_RESPONSE_TIMEOUT,
     MODEL_REQUEST_ERROR,
     MODEL_REQUEST_REJECTED,
@@ -54,28 +55,19 @@ AGENT_OUTCOME_METADATA_KEY = "ng_agent_outcome"
 # still offers the tools), so the mark says the limit was reached, not how the model answered. The environment decides
 # whether a marked answer is scored.
 HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
-# Response metadata a harness adapter sets when one of the harness's own limits ended the run. The value is a
-# ``HarnessLimit``. Harnesses differ in whether such a run is ``incomplete`` or ``failed``, and ``agent_limit`` does not
-# say which limit it was, so the key is set whatever the response status is. It changes no score and no retry decision.
-HARNESS_LIMIT_METADATA_KEY = "harness_limit"
 
 
-class HarnessLimit(StrEnum):
-    """The harness limit that ended a run: the value of ``HARNESS_LIMIT_METADATA_KEY``."""
-
-    # The run's time limit passed while the harness was still working.
-    TIME = "time_limit"
-    # The harness made as many model calls or turns as it allows.
-    STEPS = "step_limit"
-    # A model reply stopped at its output-token limit and the harness could not continue from it.
-    OUTPUT = "output_limit"
+# The kinds that name the limit which ended a run: the run's time limit, the harness's own cap on steps, and a model
+# reply that stopped at its output-token limit. A harness adapter reports them on an incomplete response too.
+LIMIT_FAILURE_KINDS = frozenset({AGENT_TIMEOUT, AGENT_LIMIT, MODEL_OUTPUT_LIMIT})
 
 
 class AgentOutcome(BaseModel):
-    """Additional evidence distinguishing causes of a failed agent response.
+    """Additional evidence distinguishing causes of a failed agent response, and the limit that ended an incomplete one.
 
-    Ordinary completion and limits already use response.status. HTTP status here
-    belongs to the upstream model request, not the agent endpoint's HTTP 200.
+    Ordinary completion uses response.status alone. A response a limit ended is incomplete or failed, depending on the
+    harness, and names the limit with one of ``LIMIT_FAILURE_KINDS`` either way. HTTP status here belongs to the
+    upstream model request, not the agent endpoint's HTTP 200.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -149,6 +141,9 @@ class AgentOutcomePolicyConfig(OutcomePolicyConfig):
         default_factory=lambda: {
             AGENT_INVALID_OUTPUT: OutcomeAction.VERIFY,
             AGENT_LIMIT: OutcomeAction.VERIFY,
+            # The other limits that end a run are the model's result as well: what it produced is graded.
+            AGENT_TIMEOUT: OutcomeAction.VERIFY,
+            MODEL_OUTPUT_LIMIT: OutcomeAction.VERIFY,
             MODEL_TRANSPORT_ERROR: OutcomeAction.RETRY,
             MODEL_SERVER_QUEUE_TIMEOUT: OutcomeAction.RETRY,
             # Transient sandbox-provider failures reported by an agent: the episode runs again, which is not a

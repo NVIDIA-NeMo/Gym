@@ -39,7 +39,6 @@ from pydantic import ConfigDict, Field, PrivateAttr, ValidationError, model_vali
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
-    HARNESS_LIMIT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
     OUTPUT_LOG_FILE,
@@ -52,7 +51,6 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
-    HarnessLimit,
     SandboxCommand,
     SandboxNetworkAccess,
     SandboxSession,
@@ -67,7 +65,9 @@ from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
     AGENT_ROUTE_FAILED,
     AGENT_RUNTIME_UNSUPPORTED,
+    AGENT_TIMEOUT,
     MODEL_CONTEXT_LIMIT,
+    MODEL_OUTPUT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     FailureHeader,
@@ -838,6 +838,10 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read pinned assistant errors or the CLI's typed context-overflow envelope; tested on 2026.11.5."""
+        if native_result.get("timed_out"):
+            return AgentOutcome(failure_kind=AGENT_TIMEOUT)
+        if native_result.get("stopReason") == "length":
+            return AgentOutcome(failure_kind=MODEL_OUTPUT_LIMIT)
         context_overflow = native_result.get("kind") == "context_overflow"
         message = str(native_result.get("message" if context_overflow else "errorMessage") or "")
         match = re.match(r"^(?:HTTP )?([45]\d{2})(?::|\s|$)", message)
@@ -1631,14 +1635,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             if output is fallback:
                 output = []
         incomplete = bool(result and result["timed_out"]) or last.get("stopReason") == "length"
-        # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
-        limit = (
-            HarnessLimit.TIME
-            if result and result["timed_out"]
-            else HarnessLimit.OUTPUT
-            if last.get("stopReason") == "length"
-            else None
-        )
         if not incomplete and not error and last.get("stopReason") != "stop":
             error = "OpenClaw produced no terminal assistant result"
         status = "failed" if error else "incomplete" if incomplete else "completed"
@@ -1664,7 +1660,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 "harness_execution": "sandbox",
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 "openclaw_version": self.config.openclaw_version,
-                **({HARNESS_LIMIT_METADATA_KEY: limit} if limit is not None else {}),
             },
         )
         input_items = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
@@ -1739,6 +1734,9 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
             # An idle watchdog abort is a model failure; the supervisor's whole-run
             # deadline and unrelated aborts must not be classified as transport errors.
             return self.report_outcome(response, terminal_result)
+        if status == "incomplete":
+            # The limit that ended the run: the whole-run deadline, or a reply that stopped at its output-token limit.
+            return self.report_outcome(response, {**last, "timed_out": bool(result and result["timed_out"])})
         return response
 
     def model_post_init(self, __context: Any) -> None:

@@ -462,8 +462,11 @@ def test_failed_or_partial_openclaw_output_is_preserved(setup, reason):
         if reason in {"length", "error"}:
             assert result.status_code == 200
             assert result.json()["status"] == ("incomplete" if reason == "length" else "failed")
-            # Only the reply that stopped at its output-token limit names a harness limit.
-            assert result.json()["metadata"].get("harness_limit") == ("output_limit" if reason == "length" else None)
+            if reason == "length":
+                # A reply that stopped at its output-token limit names that limit on the incomplete response.
+                assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {
+                    "failure_kind": "model_output_limit"
+                }
             if reason == "error":
                 assert json.loads(result.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "unknown"}
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
@@ -662,7 +665,7 @@ def test_wall_limit_returns_gradable_partial_output(setup, stop_reason):
         response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert response.status_code == 200
         assert response.json()["status"] == "incomplete"
-        assert response.json()["metadata"]["harness_limit"] == "time_limit"
+        assert json.loads(response.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         assert response.json()["output"][-1]["content"][0]["text"] == "Fixed"
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
@@ -2798,7 +2801,8 @@ def test_supervisor_timeout_is_not_a_model_transport_error(setup):
         response = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "incomplete"
-        assert "ng_agent_outcome" not in response.json()["metadata"]
+        # The whole-run deadline is the run's time limit, whatever the last model call's abort message says.
+        assert json.loads(response.json()["metadata"]["ng_agent_outcome"]) == {"failure_kind": "agent_timeout"}
         assert client.post("/v1/agent_sessions/close", json=close_body(session_id)).status_code == 200
 
 

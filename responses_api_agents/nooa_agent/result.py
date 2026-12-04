@@ -6,7 +6,6 @@
 import aiohttp
 from openai.types.responses.response_error import ResponseError
 
-from nemo_gym.agents import HARNESS_LIMIT_METADATA_KEY, HarnessLimit
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.trajectory import AgentObservationBundle
 from responses_api_agents.nooa_agent.observability import ensure_verifier_final_message, finalize_observation_gaps
@@ -14,23 +13,10 @@ from responses_api_agents.nooa_agent.runner import NOOARunResult
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason, cleanup_errors
 
 
-# The NOOA limits that end a run, by the name Gym reports them under.
-_HARNESS_LIMITS = {
-    NOOATerminationReason.TIMEOUT_EXCEEDED: HarnessLimit.TIME,
-    NOOATerminationReason.POLICY_BUDGET_EXCEEDED: HarnessLimit.STEPS,
-    NOOATerminationReason.MAX_ITERATIONS_EXCEEDED: HarnessLimit.STEPS,
-    NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED: HarnessLimit.OUTPUT,
-}
-
-
 def set_response_lifecycle(
     response: NeMoGymResponse, reason: NOOATerminationReason | None, error: str | None
 ) -> NeMoGymResponse:
     """Keep policy termination visible without assigning an episode reward."""
-    if (limit := _HARNESS_LIMITS.get(reason)) is not None:
-        response = response.model_copy(
-            update={"metadata": {**(response.metadata or {}), HARNESS_LIMIT_METADATA_KEY: limit}}
-        )
     if reason is None:
         return response.model_copy(update={"status": "completed", "error": None})
     if reason in {
