@@ -1,5 +1,7 @@
 # Harbor Agent for NeMo Gym
 
+Gym places each Harbor job on a private Environment Server. The public agent forwards the task and reports the original reward and metrics. Existing job directories and trial names are preserved for resume.
+
 > [!warning]
 > **Deprecated.** This agent is superseded by the Harbor task format, where Harbor tasks run through the Harbor
 > environment server with NeMo Gym's own sandboxed harnesses and the `harbor_oracle` agent, with no Harbor

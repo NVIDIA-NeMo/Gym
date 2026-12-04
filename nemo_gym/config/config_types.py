@@ -64,6 +64,7 @@ def ignoring_command_line() -> Iterator[None]:
 WORKSPACE_TRIAL_TOKEN_ENV = "NEMO_GYM_WORKSPACE_TRIAL_TOKEN"
 WORKSPACE_TRIAL_PACKAGES = {
     "harbor_agent": "harbor_trial",
+    "harbor_agent_general": "harbor_general",
     "swe_agents": "swe_agents",
     "anyswe_agent": "anyswe",
     "anyterminal_agent": "anyterminal",

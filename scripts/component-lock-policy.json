@@ -4,6 +4,13 @@
       "opencv-python-headless==5.0.0.93"
     ]
   },
+  "environment_servers/harbor_general": {
+    "override-dependencies": [
+      "pathspec",
+      "litellm<1.106",
+      "cryptography>=45,<51"
+    ]
+  },
   "environment_servers/harbor_trial": {
     "override-dependencies": [
       "pathspec"

@@ -35,11 +35,10 @@ DIRECT_RAY_COMPONENTS = {
         "wmt_translation",
     },
     "responses_api_agents": {
-        "harbor_agent_general",
         "osworld_agent",
     },
     "responses_api_models": {"local_vllm_model"},
-    "environment_servers": {"anyterminal", "harbor_trial", "mini_swe", "mini_swe_2", "swe_agents"},
+    "environment_servers": {"anyterminal", "harbor_general", "harbor_trial", "mini_swe", "mini_swe_2", "swe_agents"},
 }
 
 INHERITED_RAY_DECLARATIONS = {

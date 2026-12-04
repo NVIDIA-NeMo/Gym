@@ -1560,7 +1560,10 @@ the check."""
         for agent in self._agent_instances(config):
             package = WORKSPACE_TRIAL_PACKAGES.get(agent.agent_type)
             profile = agent.server_config
-            if package is None or profile.get("entrypoint") != "app.py" or profile.get("workspace_environment"):
+            entrypoints = (
+                {"app.py", "skillsbench_app.py"} if agent.agent_type == "harbor_agent_general" else {"app.py"}
+            )
+            if package is None or profile.get("entrypoint") not in entrypoints or profile.get("workspace_environment"):
                 continue
             if agent.agent_type == "mini_swe_agent" and not profile.get("env"):
                 continue

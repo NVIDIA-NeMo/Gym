@@ -22,8 +22,10 @@ import pytest
 from harbor.models.trajectories import Trajectory
 
 import nemo_gym.client.http_client
-from responses_api_agents.harbor_agent_general import app
-from responses_api_agents.harbor_agent_general.app import HarborAgent, HarborVerifyResponse
+from environment_servers.harbor_general import app
+from environment_servers.harbor_general.app import HarborTrialServer, HarborVerifyResponse
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+from responses_api_agents.harbor_agent_general.app import HarborAgent
 
 
 def _trajectory(**step_updates) -> Trajectory:
@@ -43,7 +45,9 @@ def _trajectory(**step_updates) -> Trajectory:
 
 def test_prompt_token_ids_do_not_emit_training_metadata() -> None:
     warnings = []
-    output = HarborAgent.convert_atif_to_gym_responses(_trajectory(metrics={"prompt_token_ids": [1, 2]}), warnings)
+    output = HarborTrialServer.convert_atif_to_gym_responses(
+        _trajectory(metrics={"prompt_token_ids": [1, 2]}), warnings
+    )
 
     assert "prompt_token_ids" not in output[0]
     assert "generation_token_ids" not in output[0]
@@ -55,14 +59,14 @@ def test_mismatched_completion_metadata_is_omitted_with_warning() -> None:
     warnings = []
     trajectory = _trajectory(metrics={"prompt_token_ids": [0], "completion_token_ids": [1, 2], "logprobs": [-0.1]})
 
-    output = HarborAgent.convert_atif_to_gym_responses(trajectory, warnings)
+    output = HarborTrialServer.convert_atif_to_gym_responses(trajectory, warnings)
 
     assert "generation_token_ids" not in output[0]
     assert "completion_token_ids and logprobs have different lengths" in warnings[0]
 
 
 def test_completion_token_ids_emit_aligned_training_metadata() -> None:
-    output = HarborAgent.convert_atif_to_gym_responses(
+    output = HarborTrialServer.convert_atif_to_gym_responses(
         _trajectory(
             metrics={
                 "prompt_token_ids": [1, 2],
@@ -79,7 +83,7 @@ def test_completion_token_ids_emit_aligned_training_metadata() -> None:
 
 def test_multimodal_message_is_serialized_with_warning() -> None:
     warnings = []
-    output = HarborAgent.convert_atif_to_gym_responses(
+    output = HarborTrialServer.convert_atif_to_gym_responses(
         _trajectory(
             message=[
                 {"type": "text", "text": "look"},
@@ -97,7 +101,7 @@ def test_multimodal_message_is_serialized_with_warning() -> None:
 
 
 def test_multimodal_tool_output_uses_gym_content_parts() -> None:
-    output = HarborAgent.convert_atif_to_gym_responses(
+    output = HarborTrialServer.convert_atif_to_gym_responses(
         _trajectory(
             tool_calls=[{"tool_call_id": "call-1", "function_name": "inspect", "arguments": {}}],
             observation={
@@ -125,7 +129,7 @@ def test_multimodal_tool_output_uses_gym_content_parts() -> None:
 
 def test_local_tool_image_and_missing_call_id_are_documented() -> None:
     warnings = []
-    output = HarborAgent.convert_atif_to_gym_responses(
+    output = HarborTrialServer.convert_atif_to_gym_responses(
         _trajectory(
             observation={
                 "results": [
@@ -151,7 +155,7 @@ def test_local_tool_image_and_missing_call_id_are_documented() -> None:
 
 def test_copied_context_training_metadata_is_omitted_with_warning() -> None:
     warnings = []
-    output = HarborAgent.convert_atif_to_gym_responses(
+    output = HarborTrialServer.convert_atif_to_gym_responses(
         _trajectory(
             is_copied_context=True,
             metrics={
@@ -170,7 +174,7 @@ def test_copied_context_training_metadata_is_omitted_with_warning() -> None:
 def test_user_step_is_preserved_without_warning() -> None:
     warnings = []
 
-    output = HarborAgent.convert_atif_to_gym_responses(_trajectory(source="user"), warnings)
+    output = HarborTrialServer.convert_atif_to_gym_responses(_trajectory(source="user"), warnings)
 
     assert output == [{"content": "answer", "role": "user", "type": "message", "phase": None}]
     assert warnings == []
@@ -178,7 +182,7 @@ def test_user_step_is_preserved_without_warning() -> None:
 
 def test_system_multimodal_step_uses_gym_content_parts() -> None:
     warnings = []
-    output = HarborAgent.convert_atif_to_gym_responses(
+    output = HarborTrialServer.convert_atif_to_gym_responses(
         _trajectory(
             source="system",
             message=[
@@ -231,7 +235,7 @@ def test_verify_response_preserves_conversion_diagnostics() -> None:
 async def test_run_job_rejects_failed_steps_and_invalidates_resume(tmp_path, monkeypatch, failure_location):
     from harbor.models.job.config import JobConfig
 
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     trial_dir = tmp_path / "job" / "trial"
     trial_dir.mkdir(parents=True)
@@ -249,14 +253,14 @@ async def test_run_job_rejects_failed_steps_and_invalidates_resume(tmp_path, mon
 
     if failure_location is not None:
         with pytest.raises(RuntimeError, match="notebook unavailable"):
-            await HarborAgent.run_job(config.model_dump(mode="json"), "task")
+            await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")
         assert not result_path.exists(), "Gym retries must not reuse a failed step's result"
         archives = list(trial_dir.parent.glob(".failed-trial-result-*.json"))
         assert len(archives) == 1
         assert archives[0].read_bytes() == b"{}"
         assert archives[0].stat().st_mode & 0o777 == 0o600
     else:
-        assert Path(await HarborAgent.run_job(config.model_dump(mode="json"), "task")) == trial_dir
+        assert Path(await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")) == trial_dir
         assert result_path.exists()
         assert not list(trial_dir.parent.glob(".failed-trial-result-*.json"))
 
@@ -268,7 +272,7 @@ async def test_run_job_keeps_graded_agent_timeouts(tmp_path, monkeypatch, failur
     """Harbor runs the tests after an agent timeout; their result is the score, pass or fail, as in Harbor."""
     from harbor.models.job.config import JobConfig
 
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     trial_dir = tmp_path / "job" / "trial"
     trial_dir.mkdir(parents=True)
@@ -292,7 +296,7 @@ async def test_run_job_keeps_graded_agent_timeouts(tmp_path, monkeypatch, failur
     config = JobConfig(job_name="job", jobs_dir=tmp_path)
 
     # Without a test result (the sandbox ends at the agent's deadline) the timeout is still the trial's outcome.
-    assert Path(await HarborAgent.run_job(config.model_dump(mode="json"), "task")) == trial_dir
+    assert Path(await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")) == trial_dir
     assert result_path.exists()
 
 
@@ -310,7 +314,7 @@ async def test_run_job_retries_the_harbor_failures_that_are_not_agent_timeouts(
 ):
     from harbor.models.job.config import JobConfig
 
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     trial_dir = tmp_path / "job" / "trial"
     trial_dir.mkdir(parents=True)
@@ -323,16 +327,16 @@ async def test_run_job_retries_the_harbor_failures_that_are_not_agent_timeouts(
     config = JobConfig(job_name="job", jobs_dir=tmp_path)
 
     with pytest.raises(RuntimeError, match=exception_type):
-        await HarborAgent.run_job(config.model_dump(mode="json"), "task")
+        await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")
     assert not result_path.exists(), "Gym retries must not reuse the failed trial's result"
 
 
 def test_an_agent_timeout_without_a_test_result_is_a_terminal_graded_zero(tmp_path, monkeypatch) -> None:
     """The row is scored 0.0 and completed, unmasked, named agent_timeout: no resume runs it again."""
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
-    agent = HarborAgent.model_construct()
+    agent = HarborTrialServer.model_construct()
     agent.config = app.HarborAgentConfig.model_validate(
         {
             "name": "harbor_agent_general",
@@ -367,8 +371,8 @@ def test_an_agent_timeout_without_a_test_result_is_a_terminal_graded_zero(tmp_pa
     body = app.HarborRunRequest.model_validate(
         {
             "task_name": "task",
-            app.TASK_INDEX_KEY_NAME: 0,
-            app.ROLLOUT_INDEX_KEY_NAME: 0,
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
             "responses_create_params": {"input": []},
         }
     )
@@ -390,7 +394,7 @@ async def test_run_job_rejects_a_graded_timeout_beside_another_failed_step(tmp_p
     """One step's graded timeout doesn't excuse another step's failure."""
     from harbor.models.job.config import JobConfig
 
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     trial_dir = tmp_path / "job" / "trial"
     trial_dir.mkdir(parents=True)
@@ -412,7 +416,7 @@ async def test_run_job_rejects_a_graded_timeout_beside_another_failed_step(tmp_p
     config = JobConfig(job_name="job", jobs_dir=tmp_path)
 
     with pytest.raises(RuntimeError, match="notebook unavailable"):
-        await HarborAgent.run_job(config.model_dump(mode="json"), "task")
+        await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")
     assert not result_path.exists()
 
 
@@ -420,7 +424,18 @@ async def test_run_job_rejects_a_graded_timeout_beside_another_failed_step(tmp_p
 def agent(monkeypatch: pytest.MonkeyPatch) -> HarborAgent:
     """An agent built without a server: compute_metrics reads only the rollouts it is handed."""
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
-    return HarborAgent.model_construct()
+    from unittest.mock import MagicMock
+
+    from nemo_gym.agents.workspace_trial import WorkspaceTrialAgentConfig
+
+    config = WorkspaceTrialAgentConfig(
+        name="public",
+        host="127.0.0.1",
+        port=1,
+        entrypoint="app.py",
+        workspace_environment={"name": "owner", "type": "environment_servers"},
+    )
+    return HarborAgent.model_construct(config=config, server_client=MagicMock())
 
 
 def test_compute_metrics_scores_pass_at_k_from_the_verifier_reward(agent: HarborAgent) -> None:
@@ -444,7 +459,9 @@ def test_compute_metrics_leaves_an_unscored_rollout_out_of_the_average(agent: Ha
     assert agent.compute_metrics([[{"reward": 1.0}, {}]])["pass@1/accuracy"] == 100.0
 
 
-def test_failure_response_uses_native_agent_model(agent: HarborAgent, tmp_path: Path) -> None:
+def test_failure_response_uses_native_agent_model(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
+    agent = HarborTrialServer.model_construct()
     agent.config = app.HarborAgentConfig.model_validate(
         {
             "name": "harbor_agent_general",
@@ -461,8 +478,8 @@ def test_failure_response_uses_native_agent_model(agent: HarborAgent, tmp_path: 
     body = app.HarborRunRequest.model_validate(
         {
             "task_name": "task",
-            app.TASK_INDEX_KEY_NAME: 0,
-            app.ROLLOUT_INDEX_KEY_NAME: 0,
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
             "responses_create_params": {"input": []},
         }
     )
@@ -516,7 +533,7 @@ def test_worker_initializes_and_flushes_telemetry_inside_runtime_environment(mon
             raise RuntimeError("trial failed")
         return "/synthetic/trial"
 
-    monkeypatch.setattr(app.HarborAgent, "run_job", run_job)
+    monkeypatch.setattr(app.HarborTrialServer, "run_job", run_job)
     monkeypatch.delenv("NEMO_GYM_OTEL_ENABLED", raising=False)
     try:
         if fails:
@@ -584,7 +601,7 @@ def test_sequential_worker_jobs_share_live_http_client_and_limits(monkeypatch):
         assert not session.closed
         return task_name
 
-    monkeypatch.setattr(app.HarborAgent, "run_job", run_job)
+    monkeypatch.setattr(app.HarborTrialServer, "run_job", run_job)
     http_config = {"global_aiohttp_connector_limit": 7, "global_aiohttp_connector_limit_per_host": 3}
     try:
         for name in ["first", "second"]:
@@ -613,7 +630,7 @@ def test_sequential_worker_jobs_share_live_http_client_and_limits(monkeypatch):
 async def test_a_failed_trial_names_the_phase_it_was_in(tmp_path, monkeypatch, running, phase):
     from harbor.models.job.config import JobConfig
 
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     trial_dir = tmp_path / "job" / "trial"
     trial_dir.mkdir(parents=True)
@@ -629,7 +646,7 @@ async def test_a_failed_trial_names_the_phase_it_was_in(tmp_path, monkeypatch, r
     config = JobConfig(job_name="job", jobs_dir=tmp_path)
 
     with pytest.raises(RuntimeError) as raised:
-        await HarborAgent.run_job(config.model_dump(mode="json"), "task")
+        await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")
     message = str(raised.value)
     assert message.startswith(f"[sandbox phase={phase} ")
     assert " reason=SandboxApiException] Harbor trial failed with SandboxApiException: sandbox ended" in message
@@ -654,7 +671,7 @@ def test_startup_logs_the_deprecation_notice(agent: HarborAgent, caplog: pytest.
 async def test_run_job_keeps_result_when_failed_result_archive_cannot_be_written(tmp_path, monkeypatch):
     from harbor.models.job.config import JobConfig
 
-    from responses_api_agents.harbor_agent_general import app
+    from environment_servers.harbor_general import app
 
     trial_dir = tmp_path / "job" / "trial"
     trial_dir.mkdir(parents=True)
@@ -675,5 +692,5 @@ async def test_run_job_keeps_result_when_failed_result_archive_cannot_be_written
     monkeypatch.setattr(app.os, "open", fail_archive_open)
     config = JobConfig(job_name="job", jobs_dir=tmp_path)
     with pytest.raises(PermissionError, match="archive unavailable"):
-        await HarborAgent.run_job(config.model_dump(mode="json"), "task")
+        await HarborTrialServer.run_job(config.model_dump(mode="json"), "task")
     assert result_path.read_bytes() == original

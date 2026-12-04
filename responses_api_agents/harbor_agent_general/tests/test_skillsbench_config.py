@@ -12,14 +12,14 @@ import pytest
 from omegaconf import OmegaConf
 from ray.exceptions import RayTaskError
 
+from environment_servers.harbor_general import app, skillsbench_app
+from environment_servers.harbor_general.app import HarborRunRequest, temporary_worker_env
+from environment_servers.harbor_general.skillsbench_app import (
+    SkillsBenchHarborAgentConfig,
+    SkillsBenchHarborTrialServer,
+)
 from nemo_gym.models import CaptureStore, ModelCallCaptureConfig, install_model_call_capture
 from nemo_gym.server_runtime import entrypoint_ray_enabled
-from responses_api_agents.harbor_agent_general import app, skillsbench_app
-from responses_api_agents.harbor_agent_general.app import HarborRunRequest, temporary_worker_env
-from responses_api_agents.harbor_agent_general.skillsbench_app import (
-    SkillsBenchHarborAgent,
-    SkillsBenchHarborAgentConfig,
-)
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -41,8 +41,8 @@ ROOT = Path(__file__).resolve().parents[3]
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_failure_classification_keeps_infrastructure_out_of_timeout_scores(monkeypatch, exception_type, wrapped):
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
-    monkeypatch.setattr(SkillsBenchHarborAgent, "model_post_init", lambda self, context: None)
-    agent = SkillsBenchHarborAgent.model_construct(config=_config(opensandbox=False))
+    monkeypatch.setattr(SkillsBenchHarborTrialServer, "model_post_init", lambda self, context: None)
+    agent = SkillsBenchHarborTrialServer.model_construct(config=_config(opensandbox=False))
     # The misleading text must not turn a transport failure into a task zero.
     error = app.HarborTrialError(exception_type, "AgentTimeoutError mentioned by provider", "/evidence/trial")
     error = pickle.loads(pickle.dumps(error))
@@ -82,8 +82,8 @@ def test_opensandbox_omits_unrelated_platform_s3_mount():
 
 @pytest.mark.parametrize("failure", ["status: 429", "Attempted read from closed stream", "status code: 503"])
 def test_verifier_transfer_failure_preserves_evidence_and_becomes_retryable(tmp_path, monkeypatch, failure):
-    monkeypatch.setattr(SkillsBenchHarborAgent, "model_post_init", lambda self, context: None)
-    agent = SkillsBenchHarborAgent.model_construct(config=_config(opensandbox=False))
+    monkeypatch.setattr(SkillsBenchHarborTrialServer, "model_post_init", lambda self, context: None)
+    agent = SkillsBenchHarborTrialServer.model_construct(config=_config(opensandbox=False))
     body = HarborRunRequest(
         task_name="flink-query", task_index=32, rollout_index=0, responses_create_params={"input": []}
     )
@@ -127,8 +127,8 @@ def test_verifier_transfer_failure_preserves_evidence_and_becomes_retryable(tmp_
     ],
 )
 def test_verifier_guard_preserves_task_failures_and_ignores_unrelated_output(tmp_path, monkeypatch, status, trace):
-    monkeypatch.setattr(SkillsBenchHarborAgent, "model_post_init", lambda self, context: None)
-    agent = SkillsBenchHarborAgent.model_construct(config=_config(opensandbox=False))
+    monkeypatch.setattr(SkillsBenchHarborTrialServer, "model_post_init", lambda self, context: None)
+    agent = SkillsBenchHarborTrialServer.model_construct(config=_config(opensandbox=False))
     (tmp_path / "verifier").mkdir()
     (tmp_path / "verifier" / "ctrf.json").write_text(
         json.dumps(
@@ -150,7 +150,7 @@ def test_verifier_guard_preserves_task_failures_and_ignores_unrelated_output(tmp
     (tmp_path / "result.json").write_text("{}")
     trial = SimpleNamespace(step_results=[], verifier_result=None)
     with (
-        patch.object(app.HarborAgent, "success_response", return_value=official) as parent,
+        patch.object(app.HarborTrialServer, "success_response", return_value=official) as parent,
         patch.object(app.TrialResult, "model_validate_json", return_value=trial),
     ):
         assert agent.success_response(body, tmp_path).reward == 0.0
@@ -172,8 +172,8 @@ def test_profiles_route_model_and_keep_secrets_out_of_harbor_artifacts(tmp_path,
         }
     )
     monkeypatch.setattr(skillsbench_app, "get_global_config_dict", lambda: global_config)
-    monkeypatch.setattr("responses_api_agents.harbor_agent_general.app.get_global_config_dict", lambda: global_config)
-    agent = SkillsBenchHarborAgent.model_construct(config=config)
+    monkeypatch.setattr("environment_servers.harbor_general.app.get_global_config_dict", lambda: global_config)
+    agent = SkillsBenchHarborTrialServer.model_construct(config=config)
     job = agent.config.build_job_config("example-task", "t0-r0")
     assert job.agents[0].kwargs["api_base"] == "http://127.0.0.2:9010/v1"
     assert job.agents[0].model_name == "test-policy"
@@ -196,7 +196,7 @@ def test_profiles_route_model_and_keep_secrets_out_of_harbor_artifacts(tmp_path,
 
 
 def test_entrypoint_starts_ray_and_rows_follow_general_adapter_contract():
-    assert entrypoint_ray_enabled(ROOT / "responses_api_agents/harbor_agent_general/skillsbench_app.py")
+    assert entrypoint_ray_enabled(ROOT / "environment_servers/harbor_general/skillsbench_app.py")
     row = HarborRunRequest.model_validate(
         {
             "task_name": "example-task",
@@ -255,7 +255,7 @@ async def test_concurrent_dispatch_uses_per_row_model_capture_urls(tmp_path, mon
     config.job.datasets[0].path = tmp_path / "tasks"
     (tmp_path / "tasks" / "example").mkdir(parents=True)
     (tmp_path / "tasks" / "example" / "task.toml").write_text("[agent]\ntimeout_sec = 600\n")
-    agent = SkillsBenchHarborAgent.model_construct(
+    agent = SkillsBenchHarborTrialServer.model_construct(
         config=config, server_client=SimpleNamespace(global_config_dict=global_config)
     )
     template = agent.config.job.model_dump(mode="json")
@@ -273,7 +273,7 @@ async def test_concurrent_dispatch_uses_per_row_model_capture_urls(tmp_path, mon
     monkeypatch.setattr(
         app, "harbor_job_worker", SimpleNamespace(options=Mock(return_value=SimpleNamespace(remote=remote)))
     )
-    monkeypatch.setattr(SkillsBenchHarborAgent, "success_response", lambda self, body, trial_dir: body)
+    monkeypatch.setattr(SkillsBenchHarborTrialServer, "success_response", lambda self, body, trial_dir: body)
     identities = [
         {"_ng_task_index": 3, "_ng_rollout_index": 0},
         {"_ng_task_index": 4, "_ng_rollout_index": 1},
@@ -288,7 +288,17 @@ async def test_concurrent_dispatch_uses_per_row_model_capture_urls(tmp_path, mon
     bodies[0].responses_create_params.top_p = 1
     bodies[0].responses_create_params.max_output_tokens = 1024
     bodies[0].responses_create_params.metadata = {"extra_body": '{"seed": 0, "unrelated": "not forwarded"}'}
-    assert await asyncio.gather(*(agent.run(body) for body in bodies)) == bodies
+
+    async def forward(body):
+        # The public /run endpoint supplies this context to its private trial request.
+        from nemo_gym.core import rollout_context
+        from responses_api_agents.harbor_agent_general.app import HarborAgent
+
+        public = HarborAgent.model_construct(config=config, server_client=agent.server_client)
+        with rollout_context(public.rollout_id_from_run(body)):
+            return await agent.run(body)
+
+    assert await asyncio.gather(*(forward(body) for body in bodies)) == bodies
     assert len(submitted) == 4
     assert len({job["job_name"] for job in submitted}) == 4
     assert agent.config.job.model_dump(mode="json") == template
@@ -338,8 +348,8 @@ def test_resource_failures_are_terminal_without_fabricating_verifier_reward(
     monkeypatch, wrapped, exception_type, failure_class
 ):
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
-    monkeypatch.setattr(SkillsBenchHarborAgent, "model_post_init", lambda self, context: None)
-    agent = SkillsBenchHarborAgent.model_construct(config=_config(opensandbox=False))
+    monkeypatch.setattr(SkillsBenchHarborTrialServer, "model_post_init", lambda self, context: None)
+    agent = SkillsBenchHarborTrialServer.model_construct(config=_config(opensandbox=False))
     error = pickle.loads(pickle.dumps(app.HarborTrialError(exception_type, "evidence", "/trial")))
     if wrapped:
         error = RayTaskError("worker", "traceback", error).as_instanceof_cause()
@@ -380,7 +390,7 @@ def test_each_run_bounds_openhands_by_its_task_agent_deadline(tmp_path, monkeypa
     config = _config(opensandbox=False)
     config.job.datasets[0].path = tmp_path
     config.job.agent_timeout_multiplier = multiplier
-    agent = SkillsBenchHarborAgent.model_construct(
+    agent = SkillsBenchHarborTrialServer.model_construct(
         config=config, server_client=SimpleNamespace(global_config_dict=global_config)
     )
     job = agent.config.build_job_config("long-task", "t0-r0")
