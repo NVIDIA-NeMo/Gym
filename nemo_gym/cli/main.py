@@ -487,6 +487,40 @@ def _reject_scratch_namespace_additions(overrides: list[str]) -> None:
             )
 
 
+def _check_host_resolved_values(raw: object, select: str | None, config_path: Path) -> None:
+    """Refuse a secret that submit would read from this machine's environment and write into the run's shareable
+    record; note any other value read that way."""
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.orchestration.submit import host_resolved_values
+
+    selected = {name.strip() for name in select.split(",")} if select is not None else None
+    found = [
+        value
+        for value in host_resolved_values(raw)
+        if selected is None
+        or value.path[:2] != ("driver", "benchmarks")
+        or len(value.path) < 3
+        or value.path[2] in selected
+    ]
+
+    def describe(values: list) -> str:
+        return ", ".join(f"{'.'.join(value.path)} (${{oc.env:{value.variable}}})" for value in values)
+
+    if secrets := [value for value in found if value.secret]:
+        raise ConfigError(
+            f"Submit config '{config_path}' reads secrets from this machine's environment: {describe(secrets)}. "
+            "Submit would write their values into the run's shareable record. Pass each one by reference instead: "
+            "`VAR: host:VAR` in an `env` mapping, and an escaped `\\${oc.env:VAR}` anywhere else, which the job "
+            "resolves from that `env`."
+        )
+    if others := [value for value in found if not value.secret]:
+        print(
+            "Note: these values are read from this machine's environment and written into the run's shareable record: "
+            f"{describe(others)}. If one is a secret, pass it as `host:VAR` in an `env` mapping instead.",
+            file=sys.stderr,
+        )
+
+
 @exit_cleanly_on_config_error
 def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     import rich
@@ -514,6 +548,8 @@ def _eval_submit(args: argparse.Namespace, overrides: list[str]) -> None:
     GlobalHydra.instance().clear()
     with initialize_config_dir(config_dir=str(config_path.parent), version_base=None):
         composed = compose(config_name=config_path.stem, overrides=overrides)
+    # Before resolving, while an escaped `\${...}` still tells a job-time reference from one resolved here.
+    _check_host_resolved_values(OmegaConf.to_container(composed, resolve=False), args.select, config_path)
     # Resolve interpolations (e.g. `${_scratch.value}`) before dropping scratch namespaces (root keys
     # prefixed with `_`) — any other unrecognized root key is a real typo and must reach SubmitConfig's
     # strict validation so it fails loudly instead of being silently dropped.

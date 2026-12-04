@@ -801,3 +801,97 @@ class TestEvalSubmitThroughTheRealCli:
         main()
 
         assert yaml.safe_load(capsys.readouterr().out)["job"]["output_path"] == "/tmp/gym-jobs"
+
+
+def _config_with(tmp_path, *, run=None, env=None, benchmarks=None):
+    driver = {**DRIVER, "benchmarks": benchmarks or {"gsm8k": {"run": run or {}}}}
+    if env is not None:
+        driver["env"] = env
+    path = tmp_path / "submit.yaml"
+    path.write_text(yaml.dump({"services": {"svc": SERVICE}, "compute": COMPUTE, "driver": driver, "job": JOB}))
+    return path
+
+
+class TestEvalSubmitHostResolvedValues:
+    """A whole `${oc.env:VAR}` resolves on the submitting machine, so its value lands in the run's shareable record:
+    submit refuses one that is named like a secret and notes the others."""
+
+    SECRET = "sk-" + "a1B2" * 6
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.setenv("GYM_TEST_SECRET", self.SECRET)
+        monkeypatch.setenv("GYM_TEST_API_KEY", self.SECRET)
+
+    @pytest.mark.parametrize(
+        "run,env",
+        [
+            pytest.param({"judge.api_key": "${oc.env:GYM_TEST_SECRET}"}, None, id="key-names-a-credential"),
+            pytest.param({"judge.endpoint": "${oc.env:GYM_TEST_API_KEY}"}, None, id="variable-names-a-secret"),
+            pytest.param({"tool_access": {"cookies": {"sid": "${oc.env:GYM_TEST_SECRET}"}}}, None, id="parent-key"),
+            pytest.param({"judge.api_keys": ["${oc.env:GYM_TEST_SECRET}"]}, None, id="list-under-a-credential-key"),
+            pytest.param({}, {"JUDGE_API_KEY": "${oc.env:GYM_TEST_SECRET}"}, id="env-mapping"),
+            pytest.param({"judge.api_key": "${oc.env: 'GYM_TEST_SECRET' , unset}"}, None, id="spaces-quotes-default"),
+        ],
+    )
+    @pytest.mark.parametrize("resolve_only", [False, True])
+    def test_a_secret_read_from_the_submitting_machine_is_refused(
+        self, tmp_path, monkeypatch, capsys, run, env, resolve_only
+    ):
+        captured = _capture_submit(monkeypatch)
+
+        with pytest.raises(SystemExit):
+            _eval_submit(_args(_config_with(tmp_path, run=run, env=env), resolve_only=resolve_only), overrides=[])
+
+        out = " ".join(capsys.readouterr().out.split())
+        assert "reads secrets from this machine's environment" in out and "host:VAR" in out
+        assert "${oc.env:GYM_TEST_" in out and self.SECRET not in out
+        assert captured == {}
+
+    def test_a_secret_given_as_an_override_is_refused(self, tmp_path, monkeypatch, capsys):
+        captured = _capture_submit(monkeypatch)
+
+        with pytest.raises(SystemExit):
+            _eval_submit(
+                _args(_config_with(tmp_path)),
+                overrides=["++driver.benchmarks.gsm8k.run.api_key=${oc.env:GYM_TEST_SECRET}"],
+            )
+
+        assert "driver.benchmarks.gsm8k.run.api_key" in " ".join(capsys.readouterr().out.split())
+        assert captured == {}
+
+    @pytest.mark.parametrize(
+        "run,env",
+        [
+            pytest.param({"judge.api_key": "\\${oc.env:GYM_TEST_SECRET}"}, None, id="escaped-resolves-in-the-job"),
+            pytest.param({}, {"JUDGE_API_KEY": "host:GYM_TEST_SECRET"}, id="host-reference"),
+            pytest.param({}, {"IMAGE": "lit:${oc.env:GYM_TEST_UNSET,image}"}, id="part-of-an-env-value"),
+            pytest.param({"judge.base_url": "http://${oc.env:GYM_TEST_UNSET,localhost}:8000/v1"}, None, id="in-a-url"),
+        ],
+    )
+    def test_a_reference_or_part_of_a_value_is_submitted_without_a_note(self, tmp_path, monkeypatch, capsys, run, env):
+        captured = _capture_submit(monkeypatch)
+
+        _eval_submit(_args(_config_with(tmp_path, run=run, env=env)), overrides=[])
+
+        assert "config" in captured
+        assert capsys.readouterr().err == ""
+
+    def test_a_value_not_named_like_a_secret_is_submitted_with_a_note(self, tmp_path, monkeypatch, capsys):
+        captured = _capture_submit(monkeypatch)
+        monkeypatch.setenv("GYM_TEST_ROOT", "/data/root")
+
+        _eval_submit(_args(_config_with(tmp_path, run={"data_root": "${oc.env:GYM_TEST_ROOT}"})), overrides=[])
+
+        assert captured["config"].driver.benchmarks["gsm8k"].run["data_root"] == "/data/root"
+        err = capsys.readouterr().err
+        assert "driver.benchmarks.gsm8k.run.data_root (${oc.env:GYM_TEST_ROOT})" in err
+        assert "/data/root" not in err
+
+    def test_a_benchmark_left_out_by_select_is_not_checked(self, tmp_path, monkeypatch):
+        captured = _capture_submit(monkeypatch)
+        benchmarks = {"gsm8k": {}, "other": {"run": {"judge.api_key": "${oc.env:GYM_TEST_SECRET}"}}}
+
+        _eval_submit(_args(_config_with(tmp_path, benchmarks=benchmarks), select="gsm8k"), overrides=[])
+
+        assert list(captured["config"].driver.benchmarks) == ["gsm8k"]

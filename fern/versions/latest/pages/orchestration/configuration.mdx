@@ -27,6 +27,8 @@ env:
 
 `VAR` must be a valid environment variable name. `host:` values are resolved when the config is validated, so they must be set for `--resolve-only` too. In the persisted `resolved-config.yaml` and `gym-job.json` the original `host:VAR` reference is written back, not the secret.
 
+Any other field reads a secret from the job's `env` with an escaped `\${oc.env:VAR}`, which the job resolves, so the record keeps the reference. An unescaped value that is just `${oc.env:VAR}` resolves on the submitting machine and its value is written into the record. `gym eval submit` refuses one when its key, its parent's key or `VAR` is named like a credential, and prints a note for any other.
+
 ## services
 
 A mapping from service name to a service definition. The `type` field selects the kind: `vllm`, `vllm_pd`, or `ray`. Service names are free-form, but they become part of log file names and shell variable names.

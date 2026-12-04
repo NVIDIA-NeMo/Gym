@@ -21,10 +21,11 @@ import re
 import shlex
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import ValidationError
 
+from nemo_gym.config.secret_utils import looks_like_credential_key
 from nemo_gym.eval.recovery.budgets import OperatorBudget
 from nemo_gym.eval.recovery.decision import (
     ACKNOWLEDGE_JUDGE_JOBS_FLAGS,
@@ -75,6 +76,35 @@ _EXECUTORS = {
 }
 # A record names its executor as a string, so a resubmit dispatches on that.
 _EXECUTORS_BY_NAME = {executor.name: executor for executor in _EXECUTORS.values()}
+
+# A whole value that is one unescaped `${oc.env:VAR}`, also with spaces, a quoted name or a default. Submit resolves it
+# on this machine, so its value is written into the run's shareable record; an escaped `\${...}` resolves in the job.
+_HOST_RESOLVED_VALUE = re.compile(r"""\$\{\s*oc\.env\s*:\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*(?:,[^${}]*)?\}""")
+# A variable named like a secret: KEY, TOKEN, SECRET or PASSWORD as a word of its name.
+_SECRET_VARIABLE = re.compile(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)(?:_|$)")
+
+
+class HostResolvedValue(NamedTuple):
+    """A value of a submit config that `gym eval submit` reads from this machine's environment."""
+
+    path: tuple[str, ...]
+    variable: str
+    # Its key, its parent's key or the variable is named like a credential.
+    secret: bool
+
+
+def host_resolved_values(raw: object, path: tuple[str, ...] = ()) -> list[HostResolvedValue]:
+    """Each value of an unresolved submit config that is a whole `${oc.env:VAR}`, with its path."""
+    if isinstance(raw, dict):
+        return [found for key, value in raw.items() for found in host_resolved_values(value, (*path, str(key)))]
+    if isinstance(raw, list):
+        return [found for index, item in enumerate(raw) for found in host_resolved_values(item, (*path, str(index)))]
+    if not isinstance(raw, str) or not (match := _HOST_RESOLVED_VALUE.fullmatch(raw)):
+        return []
+    variable = match.group(2)
+    names = [part for key in path[-2:] for part in key.split(".")]
+    secret = bool(_SECRET_VARIABLE.search(variable)) or any(map(looks_like_credential_key, names))
+    return [HostResolvedValue(path, variable, secret)]
 
 
 @experimental

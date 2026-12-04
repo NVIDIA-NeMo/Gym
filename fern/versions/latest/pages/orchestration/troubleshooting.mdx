@@ -38,6 +38,12 @@ Every `env` value needs a prefix. A bare value is not treated as a literal. See 
 
 Export the variable in the shell where you run `gym eval submit`. This applies to `--resolve-only` and `--dry-run` as well, since `host:` values are resolved at validation time.
 
+### Secret read from the submitting machine's environment
+
+**Error:** `Submit config '<path>' reads secrets from this machine's environment: <field> (${oc.env:VAR})`
+
+A value that is just `${oc.env:VAR}` resolves on the machine running `gym eval submit`, so the secret would be written into the run's shareable record. Pass it by reference: `VAR: host:VAR` in `driver.env` (or a service's `env`), and `\${oc.env:VAR}` in the field itself. See [env values](/orchestration/configuration#env-values).
+
 ### More than one compute resource
 
 **Error:** `Multiple compute resources are not supported yet`
