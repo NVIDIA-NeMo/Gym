@@ -280,8 +280,10 @@ CLI aggregate usage, and sandbox hostname/PID/version. Wall-time and the pinned 
 model-output-limit event yield incomplete, potentially gradable work. Reported provider failures retain partial output and classified cause; the Environment Server decides grading and episode retries. Worker and cleanup failures remain execution errors. Only Resources determines reward.
 
 A turn that ended on a model request above the model's context window is returned `incomplete`,
-without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`. The
-Environment Server verifies an `incomplete` response under every outcome policy. The invocation in
+without an error, with the cause `model_context_limit` in `metadata.ng_agent_outcome`.
+`SimpleResponsesAPIAgent.report_context_limit` writes that cause: see
+[Report a cause; let the environment decide](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-cause-let-the-environment-decide).
+The Environment Server verifies an `incomplete` response under every outcome policy. The invocation in
 the close observations is `incomplete` with the error type `context_limit`. The agent reads this
 ending from Codex's final error. Codex 0.144.4 and 0.172.0 have their own message for the error
 code `context_length_exceeded`: `Codex ran out of room in the model's context window. Start a new

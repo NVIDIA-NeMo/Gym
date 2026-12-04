@@ -35,7 +35,6 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -1697,10 +1696,6 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 "codex_version": self.config.codex_version,
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
                 **({"graded_agent_error": graded_error[:500]} if graded_error else {}),
-                # report_outcome states the cause of a failed response only.
-                **(
-                    {AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True)} if context_limited else {}
-                ),
             },
         )
 
@@ -1708,6 +1703,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
         if graded_error:
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response
+        if context_limited:
+            return self.report_context_limit(response)
         return self.report_outcome(response, terminal)
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:

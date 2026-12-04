@@ -58,7 +58,8 @@ HARNESS_STEP_LIMIT_METADATA_KEY = "harness_step_limit_reached"
 class AgentOutcome(BaseModel):
     """Additional evidence distinguishing causes of a failed agent response.
 
-    Ordinary completion and limits already use response.status. HTTP status here
+    Ordinary completion and limits already use response.status. A context-limit stop is the exception: its
+    ``incomplete`` response states ``model_context_limit`` (``report_context_limit``). HTTP status here
     belongs to the upstream model request, not the agent endpoint's HTTP 200.
     """
 

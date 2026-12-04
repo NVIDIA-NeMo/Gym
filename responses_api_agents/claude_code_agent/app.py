@@ -34,7 +34,6 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -1097,11 +1096,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             # A turn that failed otherwise stays unclassified, which the Environment Server verifies.
             response = self.report_outcome(response, run_metadata)
         elif reason == "context_limit":
-            # report_outcome states the cause of a failed response only.
-            response.metadata = {
-                **(response.metadata or {}),
-                AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
-            }
+            response = self.report_context_limit(response)
         state.observations = await self._reconcile_captured_calls(
             state.observations, rollout_id=state.request.episode_id.capture_key, response=response
         )
