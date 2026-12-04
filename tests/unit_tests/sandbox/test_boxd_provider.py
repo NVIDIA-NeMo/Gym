@@ -44,7 +44,9 @@ from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers import boxd as boxd_pkg
 from nemo_gym.sandbox.providers.base import (
     ConnectableProvider,
+    SandboxExecArgvUnsupportedError,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxResources,
     SandboxSpec,
     SandboxStatus,
@@ -522,6 +524,19 @@ def test_create_rejects_specs_before_allocating(sdk: FakeSdk, spec: SandboxSpec,
     assert sdk.machines.create_calls == []
 
 
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        (SandboxSpec(provider_options=[("from_snapshot", "warm")]), "provider_options must be a mapping"),
+        (SandboxSpec(provider_options={"from_snapshot": 3}), "'from_snapshot' must be a string"),
+    ],
+)
+def test_create_rejects_provider_options_of_the_wrong_type(sdk: FakeSdk, spec: SandboxSpec, message: str) -> None:
+    with pytest.raises(SandboxProviderOptionTypeError, match=message):
+        _run(_provider().create(spec))
+    assert sdk.machines.create_calls == []
+
+
 def test_create_container_mode_pulls_and_starts_the_image(sdk: FakeSdk) -> None:
     spec = SandboxSpec(image="docker://ghcr.io/acme/task:1.0", workdir="/testbed", env={"A": "b c"})
     handle = _run(_provider().create(spec))
@@ -739,6 +754,12 @@ def test_exec_returns_exit_code_and_split_streams(sdk: FakeSdk) -> None:
     result = _run(_provider().exec(_machine_handle(), "false", timeout_s=30))
     assert (result.stdout, result.stderr, result.return_code, result.error_type) == ("out\n", "err\n", 7, None)
     assert sdk.machines.exec_calls[0][2] == 30.0
+
+
+def test_exec_refuses_an_argument_list_before_running_anything(sdk: FakeSdk) -> None:
+    with pytest.raises(SandboxExecArgvUnsupportedError, match="'boxd' cannot run an argument list"):
+        _run(_provider().exec(_machine_handle(), ["echo", "hi"]))
+    assert sdk.machines.exec_calls == []
 
 
 def test_exec_machine_mode_line_runs_in_a_real_shell(sdk: FakeSdk, tmp_path: Path) -> None:
