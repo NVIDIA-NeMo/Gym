@@ -286,6 +286,8 @@ class RemoteAgent(SimpleResponsesAPIAgent):
                     url_path=f"/{output_function_call.name}",
                     json=parsed_arguments,
                     cookies=resources_server_cookies,
+                    # The service named this path: without the run's token it reaches no route that requires it.
+                    send_run_token=False,
                 )
                 # No raise_for_status: a tool error (unknown tool, invalid call) is a valid
                 # result the service should see and react to.
