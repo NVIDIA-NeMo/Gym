@@ -21,6 +21,7 @@ from PIL import Image
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse
+from nemo_gym.trajectory import AtifExportError, transcript_to_atif
 from responses_api_agents.stirrup_agent.app import _observations
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
 from responses_api_agents.stirrup_agent.sandbox_runner import Observer, run
@@ -79,13 +80,13 @@ def _kept_images(items: list[dict]) -> list[str]:
     return urls
 
 
-def _payload(model_url: str, workdir: Path, content, *, view_image: bool = True) -> dict:
+def _payload(model_url: str, workdir: Path, content, *, view_image: bool = True, code_exec: bool = True) -> dict:
     return {
         "input": [{"role": "user", "content": content}],
         "instructions": None,
         "tools": [],
         "finish_tool_names": None,
-        "code_exec": True,
+        "code_exec": code_exec,
         "view_image": view_image,
         "tool_access": None,
         "workdir": str(workdir),
@@ -95,14 +96,15 @@ def _payload(model_url: str, workdir: Path, content, *, view_image: bool = True)
     }
 
 
-def _run(tmp_path: Path, content, answers: list, *, view_image: bool = True) -> tuple[dict, _ModelServer]:
+def _run(
+    tmp_path: Path, content, answers: list, *, view_image: bool = True, code_exec: bool = True
+) -> tuple[dict, _ModelServer]:
     workdir = tmp_path / "root"
     workdir.mkdir(exist_ok=True)
     model = _ModelServer(answers)
     try:
-        output = asyncio.run(
-            run(_payload(model.base_url, workdir, content, view_image=view_image), tmp_path, Observer())
-        )
+        payload = _payload(model.base_url, workdir, content, view_image=view_image, code_exec=code_exec)
+        output = asyncio.run(run(payload, tmp_path, Observer()))
     finally:
         model.close()
     return output, model
@@ -253,6 +255,26 @@ def test_without_the_option_the_model_has_no_view_image_tool(tmp_path):
     assert "view_image" not in [tool["function"]["name"] for tool in model.requests[0]["tools"]]
 
 
+@pytest.mark.parametrize("absolute", [False, True], ids=["relative-path", "absolute-path"])
+def test_view_image_works_without_the_shell_tool(tmp_path, absolute):
+    """With ``code_exec: false`` the model still views a file by its path in the working directory or its absolute
+    path."""
+    (tmp_path / "root").mkdir()
+    receipt = _png((30, 120, 200))
+    (tmp_path / "root" / "receipt.png").write_bytes(receipt)
+    path = str(tmp_path / "root" / "receipt.png") if absolute else "receipt.png"
+
+    output, model = _run(
+        tmp_path, "Check the receipt.", [_call("view_image", json.dumps({"path": path})), FINISH], code_exec=False
+    )
+
+    names = [tool["function"]["name"] for tool in model.requests[0]["tools"]]
+    assert "view_image" in names and "code_exec" not in names
+    [(_, _, url)] = _sent_images(model.requests[1])
+    assert _pixels(_decoded(url)) == _pixels(receipt)
+    assert _kept_images(output["output_items"]) == [url]
+
+
 def test_a_trajectory_with_images_is_a_valid_response_and_observation(tmp_path):
     (tmp_path / "root").mkdir()
     (tmp_path / "root" / "receipt.png").write_bytes(_png((10, 10, 10)))
@@ -273,3 +295,23 @@ def test_a_trajectory_with_images_is_a_valid_response_and_observation(tmp_path):
     assert len(_kept_images(response.model_dump(mode="json")["output"])) == 2
     bundle = _observations(output, ModelServerRef(type="responses_api_models", name="policy_model"))
     assert bundle.gaps == []
+
+
+def test_only_a_transcript_without_images_converts_to_atif(tmp_path):
+    """The pairing the README states: where a transcript goes to ATIF (Harbor's export for its verifier, the
+    reward-hacking judge), Gym's converter takes text only. A run that viewed an image does not convert, and one that
+    did not does. When the converter takes images, this test and the README's paragraph change together."""
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "receipt.png").write_bytes(_png((10, 10, 10)))
+    viewed, _ = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": "receipt.png"})), FINISH])
+    text_only, _ = _run(tmp_path, "Check it.", [FINISH])
+
+    def export(output: dict):
+        # As Harbor exports a turn: the row's input, then the response's output items.
+        row_input = [{"role": "user", "content": "Check it."}]
+        output_items = output["input_items"] + output["output_items"]
+        return transcript_to_atif(row_input, output_items, session_id="s", agent_name="stirrup", agent_version="0")
+
+    assert export(text_only).steps
+    with pytest.raises(AtifExportError, match="only text content parts are supported"):
+        export(viewed)

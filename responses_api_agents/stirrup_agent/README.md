@@ -27,6 +27,8 @@ supervisor. The runner builds Stirrup's messages from `responses_create_params.i
 
 - `code_exec` (unless the config sets `code_exec: false`), which runs each command in a fresh shell in the working
   directory (`cd <workdir> && ( timeout -k 10 300 bash -c ... )`), so files persist and shell state does not;
+- `view_image` (only when the config sets `view_image: true`), which shows the model an image file in the sandbox.
+  See [Viewing images](#viewing-images);
 - the request's `tools`, each posted to `{base_url}/{name}` with the session cookies. A 400 or 422 answer goes back to
   the model; any other error fails the episode. The tools named in `finish_tool_names` end the episode.
 
@@ -61,11 +63,43 @@ it writes anything (during the seed, before the activation or while the runner s
 | `temperature` | `0.6` | Sampling temperature when the request sets none. |
 | `finish_tool_names` | `null` | Request tools that end the episode when they succeed; `null` uses Stirrup's own finish tool. |
 | `code_exec` | `true` | Whether the model gets the `code_exec` shell tool. Off when the request's tools are the only tools the task allows (EnterpriseOps-Gym). |
+| `view_image` | `false` | Whether the model gets the `view_image` tool, for vision models. It does not need `code_exec`. See [Viewing images](#viewing-images). |
 | `sandbox_install_timeout_seconds` | `900` | Bound on building, uploading and installing the runtime at seed. |
 | `sandbox_runner_timeout_seconds` | `12600` | Bound on one episode; a request's `metadata.agent_timeout_sec` (as Harbor task rows carry) can shorten it, never extend it, and the response metadata records the applied `agent_timeout_sec`. At the limit the response carries the turns completed so far, with `status: incomplete` and `metadata.stop_reason: wall_time`. |
 | `session_close_timeout_seconds` | `30` | Bound on each cleanup phase at close. |
 | `completion_token_buffer` | `1000` | Safety margin (in tokens) reserved when sizing `max_completion_tokens` per call. |
 | `image_token_estimate` | `1536` | Prompt tokens counted per image when sizing `max_completion_tokens`; the base64 bytes are not counted. |
+
+## Viewing images
+
+With `view_image: true` the model gets a `view_image` tool that shows it an image file in the sandbox. It is off by
+default and meant for vision models: a model server whose model takes no image input rejects the request that carries
+the image, and a rejected request ends the episode. The tool needs no shell, so it also works with
+`code_exec: false`:
+
+```yaml
+stirrup_agent:
+  responses_api_agents:
+    stirrup_agent:
+      view_image: true
+      code_exec: false  # optional: only the request's tools and view_image
+```
+
+- The model names the file by its path in the working directory (`charts/q3.png`) or by an absolute path in the
+  sandbox. PNG, JPEG, GIF, WebP, BMP and TIFF files can be viewed.
+- The tool answers in text (`Viewing image at path: <path>`), and Stirrup sends the image in a user message right
+  after that answer, re-encoded as a PNG of at most one megapixel. `image_token_estimate` counts it toward the
+  completion budget.
+- A file that cannot be shown (missing, a directory, unreadable, not an image, or an image whose data does not decode)
+  is a failed call with a one-sentence answer, and no image reaches the model. The episode goes on.
+- The response's output items keep each image the model was sent, viewed or in the task's input, as an `input_image`
+  part with the data URL of the PNG the model got.
+
+Gym's ATIF converter (`nemo_gym/trajectory/atif_export.py`) takes text content only, so a run with an image in its
+transcript is not graded where the transcript goes to ATIF: the `harbor` environment server masks the turn as
+`harbor:trajectory_export_failed` instead of running the task's verifier, the `reward_hacking_judge` resources server
+masks its verdict, and `gym eval export atif` fails on the rollout. Use `view_image` where a resources server grades
+the response or the sandbox's state, not on Harbor task folders.
 
 ## Dynamic `max_completion_tokens` sizing
 

@@ -305,9 +305,12 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     )
     view_image: bool = Field(
         default=False,
-        description="Give the model the view_image tool, which shows it an image file from the working directory. "
-        "Stirrup sends the image in a user message after the tool's answer, as a PNG of at most one megapixel, and "
-        "the trajectory keeps it as an input_image part. For vision models; a text-only model refuses the image.",
+        description="Give the model the view_image tool, which shows it an image file by its path in the working "
+        "directory or its absolute path, with or without code_exec. Stirrup sends the image in a user message after "
+        "the tool's answer, as a PNG of at most one megapixel, and the trajectory keeps it as an input_image part. "
+        "For vision models; a text-only model refuses the image. Gym's ATIF converter takes text only, so where the "
+        "transcript goes to ATIF (Harbor task folders, the reward-hacking judge) a run with an image is masked, not "
+        "graded.",
     )
     sandbox_provider: Optional[str] = Field(
         default=None, description="Sandbox provider config to start a sandbox from when the session lends none."
