@@ -17,7 +17,7 @@
 single full-400 run. The budget is now 15 attempts capped at 120s (~18 min total),
 long enough to ride out a multi-minute overload window."""
 
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     JUDGE_BACKOFF_CAP_S,
     TavilySearchResourcesServer,
     _judge_backoff_s,

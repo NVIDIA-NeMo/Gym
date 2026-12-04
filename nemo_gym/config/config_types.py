@@ -69,6 +69,7 @@ WORKSPACE_TRIAL_PACKAGES = {
     "harbor_agent_general": "harbor_general",
     "vcqa_agent": "vcqa",
     "pinchbench": "pinchbench",
+    "saas_bench_agent": "saas_bench",
     "harness_agent": "harness_trial",
     "cvdp_agent": "cvdp_harness",
     "swe_agents": "swe_agents",

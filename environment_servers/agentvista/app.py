@@ -25,9 +25,8 @@ from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_first_server
 from nemo_gym.core import (
     maybe_rollout_id_from_run_body,
 )
-from nemo_gym.server_runtime import ResourcesSessionFences, SimpleServer
+from nemo_gym.server_runtime import ResourcesSessionFences, RolloutContextMiddleware, SimpleServer
 from nemo_gym.server_runtime.request_handling.model_sampling import ModelSamplingContextMiddleware
-from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 from nemo_gym.server_runtime.workspace_trials import WORKSPACE_TRIAL_TOKEN_ENV, require_workspace_agent
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.agentvista_agent.app import AgentVistaConfig

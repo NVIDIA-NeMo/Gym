@@ -16,13 +16,13 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest import fixture
 
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from resources_servers.browsecomp_advanced_harness import rollout_context as RC
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     TavilySearchRequest,
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from resources_servers.browsecomp_advanced_harness import rollout_context as RC
 from resources_servers.browsecomp_advanced_harness.tests.test_resources_sessions import (
     _close,
     _seed,

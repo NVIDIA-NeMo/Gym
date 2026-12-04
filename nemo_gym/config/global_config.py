@@ -1759,6 +1759,7 @@ the check."""
                 if resource.get("workspace_environment"):
                     continue
                 if not resource.get("sandbox_provider") and kind not in {
+                    "browsecomp_advanced_harness",
                     "critpt_custom_grader",
                     "cvdp",
                     "deepcad",
@@ -1789,6 +1790,7 @@ the check."""
                 elif (
                     kind
                     in {
+                        "browsecomp_advanced_harness",
                         "critpt_custom_grader",
                         "cvdp",
                         "enterpriseops_gym",
