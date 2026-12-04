@@ -5,7 +5,9 @@ asr_leaderboard_asr_with_pc_resources_server:
   _inherit_from: asr_with_pc
   resources_servers:
     asr_with_pc:
-      task_type: ASR
+      task_type: OpenASR
+      # The leaderboard scores the model's original output, so repetitions count as insertions.
+      cleanup_generation_loops: false
 
 asr_leaderboard_asr_with_pc_simple_agent:
   _inherit_from: asr_with_pc_simple_agent
@@ -17,9 +19,33 @@ asr_leaderboard_asr_with_pc_simple_agent:
       - name: asr_leaderboard
         type: benchmark
         jsonl_fpath: benchmarks/asr_leaderboard/data/asr_leaderboard_benchmark.jsonl
-        prompt_config: benchmarks/asr_leaderboard/prompts/default.yaml
         prepare_script: benchmarks/asr_leaderboard/prepare.py
-        license: Creative Commons Attribution 4.0 International
+        prepare_dependencies:
+        - soundfile
+        - whisper-normalizer==0.1.15
+        # Per-subset licenses are in the README; same expression as manifest.yaml `licensing`.
+        license: CC-BY-4.0 AND CC0-1.0 AND CC-BY-SA-4.0 AND Apache-2.0 AND LicenseRef-SPGISpeech-Terms AND LicenseRef-URGENT2024-Unspecified
+
+# ASR request settings: reasoning off, greedy decoding, seed 0. Each prepared row also carries reasoning off and
+# seed 0 in its metadata, so they apply even when a model type's config replaces this block's two keys.
+policy_model:
+  responses_api_models:
+    vllm_model:
+      entrypoint: app.py
+      base_url: ${policy_base_url}
+      api_key: ${policy_api_key}
+      model: ${policy_model_name}
+      return_token_id_information: false
+      chat_template_kwargs:
+        enable_thinking: false
+      extra_body:
+        seed: 0
+
+responses_create_params:
+  temperature: 0.0
+  top_p: 1.0
+  max_output_tokens: 16384
+  stream: false
 
 asr_leaderboard_asr_with_pc_environment_server:
   _inherit_from: asr_with_pc_environment_server
