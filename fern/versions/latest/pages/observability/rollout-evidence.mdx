@@ -70,8 +70,8 @@ evidence with these opt-in options:
   an earlier `/run` under its id may still be running. With `include_model_call_payloads=False` an earlier shard's
   records keep only the calls' metadata, so sending its id again removes that shard's request and response bodies.
   Without a shard, rows always keep their own ids. A `/run` refused because a checkpoint has admission closed never
-  started, so the shard keeps it as a never-started omitted-rollout row (with `record_omitted_rollouts=True`) that
-  readers count as no attempt; a refusal of a `/run` resent after a dropped connection is kept as a failure, since
+  started, so the shard keeps it as a never-started omitted-rollout row (with `record_omitted_rollouts=True` and
+  `route_failures_to_sidecar=True`; without routing the refusal is raised) that readers count as no attempt; a refusal of a `/run` resent after a dropped connection is kept as a failure, since
   the first send may have started it. A shard whose rollouts did not all succeed resumes like a run:
   `gym eval run +input_jsonl_fpath=runs/policy/rollouts-<shard>_materialized_inputs.jsonl
   +output_jsonl_fpath=runs/policy/rollouts-<shard>.jsonl +resume_from_cache=true`, with the same servers, runs only

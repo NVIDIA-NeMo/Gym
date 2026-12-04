@@ -6437,7 +6437,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     )
 
                 if clear_captures_in and (capture_key := maybe_rollout_id_from_run_body(row)) is not None:
-                    await asyncio.to_thread(clear_model_call_capture_files, capture_key, list(clear_captures_in))
+                    # Not in a thread: a deletion that outlived a cancelled dispatch could remove a retry's capture.
+                    clear_model_call_capture_files(capture_key, list(clear_captures_in))
                 if is_global_aiohttp_client_request_debug_enabled():
                     print(
                         "[rollout_collection] /run dispatch "
@@ -6823,7 +6824,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         ``scope_rollout_ids=False`` (a scoped id changes the episode a reply echoes), and excludes ``enrich_results``.
 
         In a recorded shard, a `/run` refused because a checkpoint has admission closed is kept as a never-started
-        omitted-rollout row (with ``record_omitted_rollouts``), like a row the dispatch budget never started: readers
+        omitted-rollout row (with ``record_omitted_rollouts`` and ``route_failures_to_sidecar``; without routing the
+        refusal is raised), like a row the dispatch budget never started: readers
         count no attempt or failure for it, so a later call that sends the row again records its outcome. A refusal of
         a `/run` resent after a dropped connection stays a failure: the first send may have started the rollout. The
         call still returns the refusal as it returns any failed `/run`. Resuming the shard from the command line
@@ -7004,7 +7006,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         source = maybe_rollout_id_from_run_body(row)
                         episode = EpisodeId.from_capture_key(source)
                         scoped = copy[ROLLOUT_ID_KEY_NAME] = episode.rollout_id
-                        if episode.attempt != (attempt or 0):
+                        if episode.attempt != (attempt or 0) or (attempt is None and ATTEMPT_INDEX_KEY_NAME in row):
                             copy[ATTEMPT_INDEX_KEY_NAME] = episode.attempt
                     check_rollout_id_length(scoped)  # the run-id prefix makes a long id longer
                     if scoped in sources:

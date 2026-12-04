@@ -17501,6 +17501,44 @@ class TestRunRecordWriter:
             )
         assert list(tmp_path.iterdir()) == []
 
+    async def test_an_unscoped_row_with_a_null_attempt_is_recorded_as_attempt_zero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._scored_failed_and_refused(monkeypatch)
+        run_dir = tmp_path / "run"
+        await self._pairs(
+            RolloutCollectionHelper().run_examples(
+                [failing_row(0) | {ROLLOUT_ID_KEY_NAME: "job", ATTEMPT_INDEX_KEY_NAME: None}],
+                route_failures_to_sidecar=True,
+                record_output_dir=run_dir,
+                record_shard="s",
+                scope_rollout_ids=False,
+            )
+        )
+
+        [scored] = self._lines(run_dir / "rollouts-s.jsonl")
+        assert (scored[ROLLOUT_ID_KEY_NAME], scored[ATTEMPT_INDEX_KEY_NAME]) == ("job", 0)
+
+    async def test_an_unscoped_row_with_a_null_attempt_is_recorded_as_attempt_zero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        install_fake_server_client(
+            monkeypatch, AsyncMock(return_value=FakeResponse(200, {"response": {"output": []}, "reward": 1.0}))
+        )
+        run_dir = tmp_path / "run"
+        await self._pairs(
+            RolloutCollectionHelper().run_examples(
+                [failing_row() | {ROLLOUT_ID_KEY_NAME: "job", ATTEMPT_INDEX_KEY_NAME: None}],
+                route_failures_to_sidecar=True,
+                record_output_dir=run_dir,
+                record_shard="s",
+                scope_rollout_ids=False,
+            )
+        )
+
+        [record] = self._lines(run_dir / "rollouts-s.jsonl")
+        assert (record[ROLLOUT_ID_KEY_NAME], record[ATTEMPT_INDEX_KEY_NAME]) == ("job", 0)
+
     def test_plain_results_need_a_shard_and_routed_failures_and_exclude_enrichment(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="needs record_output_dir"):
             RolloutCollectionHelper().run_examples(
