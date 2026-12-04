@@ -25,10 +25,11 @@ from contextlib import asynccontextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import wraps
-from time import monotonic
+from time import monotonic, time
 from types import UnionType
 from typing import Any, Awaitable, Callable, ClassVar, Optional, Union, get_args, get_origin
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 from warnings import warn
 
 from aiohttp import ClientResponseError
@@ -56,8 +57,9 @@ from nemo_gym.agents.agent_outcome import (
     reject_configuration_refusal,
     report_rejected_request,
 )
+from nemo_gym.agents.agent_tools import verification_failure_fields
 from nemo_gym.agents.utils.ordered_operations import ActivationConflictError, OrderedOperationLedger
-from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession
+from nemo_gym.agents.utils.sandbox_session import ExpiryUnsupportedError, SandboxSession, observe_sandbox_oom
 from nemo_gym.client.server_client import apply_rollout_prefix, rollout_path_prefix
 from nemo_gym.config.config_types import (
     ROLLOUT_PATH_PREFIX,
@@ -80,7 +82,7 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED, FailureStage
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED, PROVIDER_OOM_KILLED, FailureStage
 from nemo_gym.core.failure_records import FailureBoundary, FailureReport
 from nemo_gym.core.model_call_sampling import (
     MODEL_SAMPLING_NULL,
@@ -94,7 +96,7 @@ from nemo_gym.core.responses_api_types import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.core.typed_exceptions import agent_route_failure, find_boundary_failure
+from nemo_gym.core.typed_exceptions import NgFailureEvent, agent_route_failure, find_boundary_failure
 from nemo_gym.metrics.reward_profile import AggregateMetricsMixin, compute_aggregate_metrics
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.api import AsyncSandbox
@@ -127,7 +129,13 @@ from nemo_gym.server_runtime.request_handling.session_routing import SessionKind
 from nemo_gym.server_runtime.tool_access import ToolAccess
 from nemo_gym.telemetry.endpoints import traced_endpoint, traced_rollout_endpoint
 from nemo_gym.telemetry.span_groups import GymSpanGroup
-from nemo_gym.trajectory.trajectory_record import AgentInvocation, AgentObservationBundle, TrajectoryRecord
+from nemo_gym.trajectory.trajectory_record import (
+    NG_AGENT_SANDBOX_OBSERVATION_KEY,
+    AgentInvocation,
+    AgentObservationBundle,
+    SandboxObservation,
+    TrajectoryRecord,
+)
 
 
 LOG = logging.getLogger(__name__)
@@ -378,6 +386,19 @@ class BaseResponsesAPIAgentConfig(BaseRunServerInstanceConfig):
     )
     skip_verification: bool = False
     skip_verification_reward: float = 0.0
+    report_agent_sandbox_oom: bool = Field(
+        default=False,
+        description=(
+            "Answer the activation of an agent session whose sandbox the provider reports killed at its memory "
+            "limit while the harness ran with a `failed` response of the failure kind `provider_oom_killed`, on "
+            "which the environment server's `agent_outcome_policy` acts. The setting acts for an agent whose "
+            "sandbox session the base class finds (`_find_sandbox_session`): the session that the agent returns for "
+            "rollout stops, or the `session` of its session state when its class declares "
+            "`calls_model_from_sandbox`. It also acts for an agent that reports the kill itself. Any other agent "
+            "raises the failure. False raises the provider's failure as the activation's error, and the episode "
+            "is not verified."
+        ),
+    )
     # Resources servers, such as a search server, whose MCP tools each episode grants this agent besides its own
     # Resources server's. A single_agent_turn Environment Server seeds them; one may also set its own list.
     tool_servers: list[ResourcesServerRef] = Field(default_factory=list)
@@ -534,6 +555,9 @@ class _AgentSessionRecord:
     stop_completed: bool = False
     # Installed by a checkpoint restore and not yet seeded again by its replacement attempt.
     restored: bool = False
+    # The reply that reported the sandbox of the session's harness killed at its memory limit
+    # (report_agent_sandbox_oom). A retried request gets it again, and the close reports its observation.
+    oom_response: NeMoGymResponse | None = None
 
 
 # Sandbox providers whose processes share the host network namespace, so a loopback model URL still resolves
@@ -947,8 +971,9 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         self.setup_agent_checkpoint(app)
 
         agent_attributes = {"nemo.gym.server.name": self.config.name}
+        responses = self._with_sandbox_oom_report(self.responses)
         traced_responses = _agent_boundary(
-            traced_endpoint(GymSpanGroup.AGENT, "gym.agent.responses", self.responses, agent_attributes),
+            traced_endpoint(GymSpanGroup.AGENT, "gym.agent.responses", responses, agent_attributes),
             app=app,
             operation="agent.responses",
         )
@@ -1126,12 +1151,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             if participant is not None and self.rebinds_tool_accesses and response is not None:
                 response.headers[CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER] = "1"
             if response is not None and body.sandbox_access is None:
-                session = self._rollout_sandbox_session(record.state)
-                if session is None and self.calls_model_from_sandbox:
-                    # BrowseComp and other sandbox harnesses keep this controller on their seeded state
-                    # without implementing rollout stops. Its live provider handle also identifies their sandbox.
-                    session = getattr(record.state, "session", None)
-                if isinstance(session, SandboxSession) and session.owns_sandbox:
+                session = self._find_sandbox_session(record.state)
+                if session is not None and session.owns_sandbox:
                     sandbox = session.sandbox
                     if (
                         isinstance(sandbox, AsyncSandbox)
@@ -1227,6 +1248,12 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         # A run a stop ended as completed closes as completed (report_completed_rollout_stop), as it answered.
         if getattr(sandbox_session, "expired", False) and getattr(sandbox_session, "expire_completed", False):
             result = report_completed_rollout_stop(result)
+        # A run whose reply reported its sandbox killed at its memory limit closes with that reply's observation.
+        if record.oom_response is not None:
+            result = report_sandbox_oom_close(
+                result,
+                SandboxObservation.model_validate_json(record.oom_response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY]),
+            )
         if self._restart_only is not None and record.episode_id is not None:
             self._restart_only.close_session(agent_session_id, record.episode_id)
         return result
@@ -1427,6 +1454,23 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
     def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
         """The sandbox session that runs ``state``'s harness; an agent returns it to support rollout stops."""
         return None
+
+    def _find_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        """The sandbox session that runs ``state``'s harness, or None when the base finds none.
+
+        It is the session the agent returns for rollout stops. Otherwise it is ``state.session``, when the agent's
+        class declares ``calls_model_from_sandbox`` and that attribute holds a ``SandboxSession``.
+
+        The seed reads it to name a sandbox that the agent owns in its reply (``AGENT_OWNED_SANDBOX_ID_HEADER``),
+        and the base looks in it for an OOM kill of the sandbox (``report_agent_sandbox_oom``). Rollout stops read
+        ``_rollout_sandbox_session`` alone.
+        """
+        session = self._rollout_sandbox_session(state)
+        if session is None and self.calls_model_from_sandbox:
+            # BrowseComp and other sandbox harnesses keep this controller on their seeded state
+            # without implementing rollout stops. Its live provider handle also identifies their sandbox.
+            session = getattr(state, "session", None)
+        return session if isinstance(session, SandboxSession) else None
 
     async def stop_rollout(self, rollout_id: str, body: RolloutStopRequest | None = None) -> RolloutStopResponse:
         """End a rollout's harness as at its time limit, so the episode is verified and graded as a timeout.
@@ -1752,6 +1796,101 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             }
         )
 
+    def report_sandbox_oom(self, response: NeMoGymResponse, observation: SandboxObservation) -> NeMoGymResponse:
+        """``response`` as the failed reply of a run whose sandbox the provider reports killed at its memory limit.
+
+        ``observation`` is the sandbox's ``oom`` observation from ``observe_sandbox_oom``, which also recorded the
+        provider's failure for the request being served. The reply's metadata gains that observation and the failure
+        kind ``provider_oom_killed`` as the agent's outcome, on which the environment server's ``agent_outcome_policy``
+        acts. The reply's ``failure_report`` holds the failures observed for the request, the provider's among them,
+        and selects none of them.
+
+        The base builds such a reply for every agent whose sandbox session it finds (``_sandbox_oom_response``). An
+        adapter that builds its own reply to such a run calls this method on it.
+        """
+        update: dict[str, Any] = {
+            "metadata": {
+                **(response.metadata or {}),
+                NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(exclude_none=True),
+                AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=PROVIDER_OOM_KILLED).model_dump_json(
+                    exclude_none=True
+                ),
+            }
+        }
+        fields = verification_failure_fields()
+        if fields["failure_report"] is not None:
+            update.update(fields)
+        return response.model_copy(update=update)
+
+    def _with_sandbox_oom_report(
+        self, responses: Callable[..., Awaitable[NeMoGymResponse]]
+    ) -> Callable[..., Awaitable[NeMoGymResponse]]:
+        """``responses`` that answers a sandbox killed at its memory limit instead of raising it.
+
+        An activation of an agent session raises the provider's failure when an OOM kill took the whole sandbox while
+        the harness ran. With ``report_agent_sandbox_oom``, the route answers that activation with
+        ``_sandbox_oom_response``. Every other failure, and every failure without the setting, is raised unchanged.
+        """
+
+        @wraps(responses)
+        async def reporting(*args: Any, **kwargs: Any) -> NeMoGymResponse:
+            try:
+                return await responses(*args, **kwargs)
+            except NgFailureEvent as failure:
+                response = self._sandbox_oom_response(failure, (*args, *kwargs.values()))
+                if response is None:
+                    raise
+                return response
+
+        return reporting
+
+    def _sandbox_oom_response(self, failure: NgFailureEvent, arguments: tuple[object, ...]) -> NeMoGymResponse | None:
+        """The reply to the activation that ``failure`` ended, or None when ``failure`` is no kill to report.
+
+        ``arguments`` are those of ``responses``, which hold the request and its body. ``failure`` is reported when
+        ``report_agent_sandbox_oom`` is set and the sandbox session of the request's agent session recorded it as
+        the OOM kill that took its whole sandbox while the harness ran (``SandboxSession.execution_oom``).
+
+        The harness's events and usage were lost with the sandbox, so the reply is ``failed`` with no output and no
+        usage. It names the request's tools and the request's model, which is empty when the request names none, and
+        ``report_sandbox_oom`` adds the outcome. The session's record keeps the reply: a retried request gets the
+        same one, and the close reports its observation.
+        """
+        if not self.config.report_agent_sandbox_oom:
+            return None
+        request = next((argument for argument in arguments if isinstance(argument, Request)), None)
+        body = next(
+            (argument for argument in arguments if isinstance(argument, NeMoGymResponseCreateParamsNonStreaming)), None
+        )
+        session_id = self._agent_session_id_from_request(request)
+        record = self._session_records.get(session_id) if session_id is not None else None
+        if body is None or record is None or record.state is None:
+            return None
+        session = self._find_sandbox_session(record.state)
+        if session is None or session.execution_oom is not failure:
+            return None
+        if record.oom_response is None:
+            # Recorded first, so that the reply's failure_report holds the kill.
+            observation = observe_sandbox_oom(failure)
+            record.oom_response = self.report_sandbox_oom(
+                NeMoGymResponse(
+                    id=f"resp_{uuid4().hex}",
+                    created_at=int(time()),
+                    model=body.model or "",
+                    object="response",
+                    output=[],
+                    status="failed",
+                    tool_choice=body.tool_choice,
+                    tools=body.tools,
+                    parallel_tool_calls=body.parallel_tool_calls,
+                ),
+                observation,
+            )
+        else:
+            # The failure header of a retried request carries the reply's failure events too.
+            verification_failure_fields(record.oom_response)
+        return record.oom_response.model_copy(deep=True)
+
 
 def report_completed_rollout_stop(result: AgentCloseSessionResponse) -> AgentCloseSessionResponse:
     """The close of a run that a stop ended as completed, its task having ended: its top-level invocations that the
@@ -1768,6 +1907,35 @@ def report_completed_rollout_stop(result: AgentCloseSessionResponse) -> AgentClo
         else record
         for record in observations.records
     ]
+    return result.model_copy(update={"agent_observations": observations.model_copy(update={"records": records})})
+
+
+def report_sandbox_oom_close(
+    result: AgentCloseSessionResponse, observation: SandboxObservation
+) -> AgentCloseSessionResponse:
+    """The close of a run whose reply reported its sandbox killed at its memory limit (``report_sandbox_oom``).
+
+    Its top-level invocations that the kill left ``incomplete`` say ``failed`` with the error type ``server_error``,
+    as the reply says of the run, and an invocation that a top-level one started keeps its status. Its observations
+    gain ``observation``, the sandbox's ``oom`` observation of that reply, unless they already report that outcome of
+    the agent's sandbox.
+    """
+    observations = result.agent_observations
+    if observations is None:
+        return result
+    records = [
+        record.model_copy(update={"status": "failed", "error_type": "server_error"})
+        if isinstance(record, AgentInvocation)
+        and record.parent_invocation_id is None
+        and record.status == "incomplete"
+        else record
+        for record in observations.records
+    ]
+    if not any(
+        isinstance(record, SandboxObservation) and record.role == "agent" and record.outcome == "oom"
+        for record in records
+    ):
+        records.append(observation)
     return result.model_copy(update={"agent_observations": observations.model_copy(update={"records": records})})
 
 
