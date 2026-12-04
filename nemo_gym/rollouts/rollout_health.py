@@ -38,7 +38,6 @@ from nemo_gym.rollouts.health.checks import (
     _ROLLOUT_SPECS,
     _TASK_SPECS,
     CHECK_REGISTRY,
-    _agent_models,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
@@ -311,10 +310,8 @@ def evaluate_record(
             for call in failed
         ),
         errors_by_status=dict(errors_by_status),
-        ended_on_error=model_calls_observed
-        and _ended_on_failed_call(calls, record, _agent_models(owned_bindings, calls, record)),
-        ended_on_model_outcome=model_calls_observed
-        and _ended_on_model_outcome(calls, record, _agent_models(owned_bindings, calls, record)),
+        ended_on_error=model_calls_observed and _ended_on_failed_call(calls, record, owned_bindings),
+        ended_on_model_outcome=model_calls_observed and _ended_on_model_outcome(calls, record, owned_bindings),
         context_window_exceeded=_context_window_exceeded(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None

@@ -2182,6 +2182,20 @@ async def test_a_run_not_cut_at_its_agent_budget_carries_no_timeout_event(
     assert "timeouts" not in result.result.model_dump(mode="json")
 
 
+@pytest.mark.parametrize(
+    "stop",
+    [{"ng_rollout_stop": '{"reason":"operator_stop"}'}, {"ng_task_end_stop": "unconfirmed"}],
+    ids=["stop-request", "task-end-stop"],
+)
+async def test_a_run_a_stop_ended_is_not_a_budget_cut(stop: dict[str, str]) -> None:
+    """A stopped harness can record its top-level invocation as timed out; the stop, not the budget, ended it."""
+    environment = _budget_cut_episode(roots=[(1, "timeout")], metadata={"agent_timeout_sec": "1800.0"} | stop)
+
+    result = await environment.run_request(_request())
+
+    assert "timeouts" not in result.result.model_dump(mode="json")
+
+
 async def test_only_the_last_activation_of_a_continued_session_names_the_cut() -> None:
     environment = _budget_cut_episode(roots=[(1, None), (2, "timeout")])
 

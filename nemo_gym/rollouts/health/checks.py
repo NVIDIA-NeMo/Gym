@@ -869,16 +869,36 @@ def _has_model_outcome_timeout(record: dict[str, Any]) -> bool:
     return any(event.model_outcome for event in events)
 
 
-def _is_typed_model_outcome(chain: Sequence[dict[str, Any]], timed_out: bool) -> bool:
-    """A chain's failed last call the row's typed events account for: a call cancelled when a model-outcome limit
-    fired. A call with an HTTP error status, such as a 5xx, stays a failure."""
-    last = _last_call(chain)
-    status = last.get("status_code")
-    return (
-        timed_out
-        and not (isinstance(status, int) and status >= 400)
-        and "cancelled" in {last.get("error_category"), last.get("response_status")}
+def _is_cancelled_cut(call: dict[str, Any]) -> bool:
+    """A call cancelled without an HTTP error status, as a time limit leaves the call in flight."""
+    status = call.get("status_code")
+    return not (isinstance(status, int) and status >= 400) and "cancelled" in {
+        call.get("error_category"),
+        call.get("response_status"),
+    }
+
+
+def _in_agent_conversation(
+    call: dict[str, Any], chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]]
+) -> bool:
+    """Whether a call continues the agent's own conversation: it shares one with a call the agent's turns own, or its
+    model's chain holds no other conversation. A judge or user simulator on the agent's model server opens another."""
+    return any(_same_conversation(call, owned) for owned in owned_calls) or all(
+        _same_conversation(call, other) for other in chain
     )
+
+
+def _is_typed_model_outcome(
+    chain: Sequence[dict[str, Any]], timed_out: bool, owned_calls: Sequence[dict[str, Any]]
+) -> bool:
+    """A chain's failed ending the row's typed events account for: a call of the agent's own conversation, cancelled
+    when a model-outcome limit fired. A call with an HTTP error status, such as a 5xx, stays a failure. Without
+    timestamps on every call the chain has no known last call, so each of its failed calls must qualify."""
+    if not timed_out:
+        return False
+    ordered = all(call.get("started_at") is not None for call in chain)
+    endings = [_last_call(chain)] if ordered else [call for call in chain if _is_failed(call)]
+    return all(_is_cancelled_cut(call) and _in_agent_conversation(call, chain, owned_calls) for call in endings)
 
 
 def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record: dict[str, Any]) -> frozenset[Any]:
@@ -895,34 +915,29 @@ def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record:
     return frozenset({_model_key(call) for call in owned.matched_calls} | named)
 
 
-def _failed_endings(
-    calls: Sequence[dict[str, Any]], record: dict[str, Any], agent_models: frozenset[Any]
-) -> list[bool]:
+def _failed_endings(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> list[bool]:
     """For each model chain that ended on a failed call, whether the row's typed events account for that call."""
     timed_out = _has_model_outcome_timeout(record)
+    agent_models = _agent_models(owned, calls, record)
     return [
-        key in agent_models and _is_typed_model_outcome(chain, timed_out)
+        key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls)
         for key, chain in _model_chains(calls).items()
         if _chain_ended_on_failure(chain)
     ]
 
 
-def _ended_on_failed_call(
-    calls: Sequence[dict[str, Any]], record: dict[str, Any], agent_models: frozenset[Any]
-) -> bool:
+def _ended_on_failed_call(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> bool:
     """Whether any model's own last call failed, other than one the row's typed events account for."""
-    return not all(_failed_endings(calls, record, agent_models))
+    return not all(_failed_endings(calls, record, owned))
 
 
-def _ended_on_model_outcome(
-    calls: Sequence[dict[str, Any]], record: dict[str, Any], agent_models: frozenset[Any]
-) -> bool:
+def _ended_on_model_outcome(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> bool:
     """Whether the rollout ended on failed calls that the row's typed events all account for.
 
     A rollout with another model's untyped failed ending counts under ``ended_on_error`` only, so the two counts
     partition the rollouts that ended on a failed call.
     """
-    endings = _failed_endings(calls, record, agent_models)
+    endings = _failed_endings(calls, record, owned)
     return bool(endings) and all(endings)
 
 
@@ -944,18 +959,19 @@ def _rollout_ended_on_failed_model_call(
     the upstream rejected as a context-length overflow is not flagged once the
     model has answered earlier in the same conversation: that zero is the
     model's own result. A producer opts its agent's own endings out with typed
-    events on the row (`_is_typed_model_outcome`, `_agent_models`); a row
-    without them is judged as before.
+    events on the row (`_is_typed_model_outcome`, `_agent_models`,
+    `_in_agent_conversation`); a row without them is judged as before.
     """
     findings = []
     timed_out = _has_model_outcome_timeout(record)
     calls = _normalized_trajectory_calls(trajectory)
-    agent_models = _agent_models(_bind_policy_call_views(trajectory, calls)[1], calls, record)
+    owned = _bind_policy_call_views(trajectory, calls)[1]
+    agent_models = _agent_models(owned, calls, record)
     for key, chain in _model_chains(calls).items():
         if not _chain_ended_on_failure(chain):
             continue
         last = _last_call(chain)
-        if key in agent_models and _is_typed_model_outcome(chain, timed_out):
+        if key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls):
             continue
         findings.append(
             Finding(

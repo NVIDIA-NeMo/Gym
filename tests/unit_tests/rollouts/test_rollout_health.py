@@ -2307,6 +2307,77 @@ def test_the_agents_typed_event_does_not_excuse_another_models_cancelled_ending(
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 0
 
 
+@pytest.mark.parametrize(
+    ("judge_last", "flagged"), [(True, True), (False, False)], ids=["judge-cancelled-last", "agent-cut-last"]
+)
+def test_a_judge_on_the_agents_model_server_is_judged_by_its_own_conversation(tmp_path, judge_last, flagged):
+    """A judge that shares the agent's model server opens its own conversation: the agent's timeout event does not
+    excuse the judge's cancelled call, and still excuses the agent's own cut when that call ends the chain."""
+    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
+    judge = {"request": {"input": "grade this answer"}, "client_session_id": "judge"}
+    agent_calls = [
+        _call(model_call_id="p1", started_at=1.0, **policy),
+        _call(
+            model_call_id="p2",
+            started_at=4.0 if not judge_last else 2.0,
+            tokens_in=None,
+            tokens_out=None,
+            **policy,
+            **BUDGET_CUT,
+        ),
+    ]
+    judge_calls = [
+        _call(model_call_id="j1", started_at=3.0 if not judge_last else 3.0, response_id="r2", **policy, **judge),
+        _call(
+            model_call_id="j2",
+            started_at=5.0 if judge_last else 2.5,
+            tokens_in=None,
+            tokens_out=None,
+            **policy,
+            **judge,
+            **BUDGET_CUT,
+        ),
+    ]
+    record = _owned_attempts(*agent_calls) | {"timeouts": [BUDGET_EVENT]}
+    result = run_health_checks(_write_fixture(tmp_path, [(record, agent_calls + judge_calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["503-first", "cancelled-first"])
+def test_an_unordered_chain_is_excused_only_when_every_failed_call_is_a_cut(tmp_path, reverse):
+    """Without timestamps a chain has no known last call, so an HTTP 503 among its failed calls stays a failure
+    whatever order the calls were saved in."""
+    calls = [
+        _call(model_call_id="a", tokens_in=None, tokens_out=None, **HTTP_503),
+        _call(model_call_id="b", tokens_in=None, tokens_out=None, **BUDGET_CUT),
+    ]
+    calls = calls[::-1] if reverse else calls
+    record = _owned_attempts(*calls) | {"timeouts": [BUDGET_EVENT]}
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 0
+
+
+def test_an_unordered_chain_of_cuts_is_excused(tmp_path):
+    calls = [
+        _call(model_call_id="a", tokens_in=None, tokens_out=None, **BUDGET_CUT),
+        _call(model_call_id="b", tokens_in=None, tokens_out=None, **BUDGET_CUT_NO_STATUS),
+    ]
+    record = _owned_attempts(*calls) | {"timeouts": [BUDGET_EVENT]}
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 1
+
+
 def test_a_typed_event_speaks_for_the_named_policy_server_when_no_turn_owns_a_call(tmp_path):
     """A row may bind no call to a turn (`model_call_ownership_unavailable`): the policy model server the row names
     marks its agent's calls, so the typed event excuses the policy's ending and a judge's stays flagged."""
