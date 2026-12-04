@@ -141,7 +141,7 @@ class TestAvIdentityGuard:
 
 class TestJudgeNameCollision:
     def test_duplicate_resolved_names_raise(self, monkeypatch) -> None:
-        from resources_servers.gdpval import app as gdpval_app
+        from environment_servers.gdpval import app as gdpval_app
 
         monkeypatch.setattr(gdpval_app, "get_server_url", lambda name: "http://judge")
 
@@ -178,4 +178,4 @@ class TestJudgeNameCollision:
             _effective_panel=lambda: [member("native_pdf"), member("images_and_text")],
         )
         with pytest.raises(ValueError, match="unique names"):
-            gdpval_app.GDPValResourcesServer._resolve_judges(fake_server)
+            gdpval_app.GDPValWorkspaces._resolve_judges(fake_server)

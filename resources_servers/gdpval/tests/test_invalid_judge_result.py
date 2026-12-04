@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A scorer failure must be flagged, not averaged in as a real low score."""
 
-from resources_servers.gdpval.app import _is_invalid_judge_result
+from environment_servers.gdpval.app import _is_invalid_judge_result
 from resources_servers.gdpval.scoring import SCORING_ERROR_KEY
 
 

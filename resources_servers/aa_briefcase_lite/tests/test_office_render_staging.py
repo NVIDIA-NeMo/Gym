@@ -7,16 +7,16 @@ from contextlib import ExitStack
 
 import pytest
 
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
+    AABriefcaseLiteWorkspaces,
     _stage_submission,
 )
 
 
 @pytest.fixture(autouse=True)
 def _no_dataset_on_disk(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
 
 
 def _deliverable(tmp_path, render=None):
@@ -27,7 +27,7 @@ def _deliverable(tmp_path, render=None):
 
 
 def _server(preconvert):
-    return AABriefcaseLiteResourcesServer.model_construct(
+    return AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(
             dataset_dir="unused", preconvert_office_to_pdf=preconvert
         )

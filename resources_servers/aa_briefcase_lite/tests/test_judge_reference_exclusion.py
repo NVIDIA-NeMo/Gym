@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import pytest
 
-from resources_servers.aa_briefcase_lite.app import (
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseReference,
     _judges_for_reference,
     _skipped_reference,

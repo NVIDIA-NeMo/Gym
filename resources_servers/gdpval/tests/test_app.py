@@ -22,6 +22,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
+from environment_servers.gdpval.app import (
+    _NO_READABLE_SUBMISSION_TEXT,
+    GDPValResourcesServerConfig,
+    GDPValVerifyRequest,
+    GDPValWorkspaces,
+    _judge_usage_metrics,
+    _strict_comparison_trial_failure,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     AGENT_LIMIT,
@@ -36,14 +44,6 @@ from nemo_gym.core import (
 )
 from nemo_gym.verification import judge_failsafe
 from resources_servers.gdpval import persisted_layout
-from resources_servers.gdpval.app import (
-    _NO_READABLE_SUBMISSION_TEXT,
-    GDPValResourcesServer,
-    GDPValResourcesServerConfig,
-    GDPValVerifyRequest,
-    _judge_usage_metrics,
-    _strict_comparison_trial_failure,
-)
 from resources_servers.gdpval.judge_usage import empty_usage, merge_usage
 from resources_servers.gdpval.scoring import SCORING_ERROR_KEY
 
@@ -52,7 +52,7 @@ from resources_servers.gdpval.scoring import SCORING_ERROR_KEY
 _NO_SESSION = SimpleNamespace(session={})
 
 
-def _server(reward_mode: str = "rubric", **extra) -> GDPValResourcesServer:
+def _server(reward_mode: str = "rubric", **extra) -> GDPValWorkspaces:
     kwargs = dict(
         host="0.0.0.0",
         port=8080,
@@ -71,7 +71,7 @@ def _server(reward_mode: str = "rubric", **extra) -> GDPValResourcesServer:
     )
     kwargs.update(extra)
     config = GDPValResourcesServerConfig(**kwargs)
-    return GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return GDPValWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 # A submission with no files: /verify needs a deliverables directory, and the empty one leaves the transcript to judge.
@@ -130,7 +130,7 @@ class TestRubricEmptyCollectedSubmission:
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer),
             patch("resources_servers.gdpval.scoring.score_with_rubric", new=scorer),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             response = await server.verify(_NO_SESSION, body)
 
@@ -186,7 +186,7 @@ class TestRubricEmptyCollectedSubmission:
         scorer = AsyncMock(return_value=(0.0, {}))
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             await _server(rubric_scoring_mode="structured").verify(_NO_SESSION, body)
 
@@ -209,7 +209,7 @@ class TestRubricEmptyCollectedSubmission:
         scorer = AsyncMock(return_value=(0.5, {}))
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric_structured", new=scorer),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             response = await server.verify(_NO_SESSION, body)
 
@@ -277,7 +277,7 @@ class TestStrictComparisonTrials:
             run_trials.side_effect = side_effect
         with (
             patch("resources_servers.gdpval.comparison.run_trials", new=run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -506,7 +506,7 @@ class TestStrictComparisonTrials:
     @pytest.mark.parametrize("transport", [False, True])
     @pytest.mark.asyncio
     async def test_loss_policy_preserves_judge_failures(self, tmp_path, transport) -> None:
-        from resources_servers.gdpval.app import TransportIneligibleError
+        from environment_servers.gdpval.app import TransportIneligibleError
 
         server, body = self._comparison_server_and_body(tmp_path, strict=False)
         server.config.count_eval_missing_as_loss = True
@@ -646,7 +646,7 @@ class TestApp:
         )
         client = MagicMock()
         client.chat.completions.create.return_value.choices = [MagicMock(message=MagicMock(content="BOXED[B]"))]
-        monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda _: "http://localhost:9999")
+        monkeypatch.setattr("environment_servers.gdpval.app.get_server_url", lambda _: "http://localhost:9999")
         monkeypatch.setattr("openai.OpenAI", lambda **_: client)
 
         response = await server.verify(_NO_SESSION, _verify_request(deliverables_dir=str(eval_dir)))
@@ -691,7 +691,7 @@ class TestApp:
             )
         client = MagicMock()
         client.chat.completions.create.return_value.choices = [MagicMock(message=MagicMock(content="BOXED[B]"))]
-        monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda _: "http://localhost:9999")
+        monkeypatch.setattr("environment_servers.gdpval.app.get_server_url", lambda _: "http://localhost:9999")
         monkeypatch.setattr("openai.OpenAI", lambda **_: client)
 
         response = await server.verify(_NO_SESSION, _verify_request(deliverables_dir=str(eval_dir)))
@@ -741,7 +741,7 @@ class TestApp:
         body = _verify_request(rubric_json=[{"criterion": "clarity", "score": 1}], deliverables_dir=str(deliverables))
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric_visual", side_effect=fake_visual),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             await server.verify(_NO_SESSION, body)
 
@@ -786,7 +786,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             resp = await server.verify(_NO_SESSION, body)
 
@@ -806,7 +806,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             dumped = (await server.verify(_NO_SESSION, body)).model_dump()
 
@@ -822,7 +822,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=error),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             dumped = (await server.verify(_NO_SESSION, body)).model_dump()
 
@@ -840,7 +840,7 @@ class TestApp:
                 "resources_servers.gdpval.scoring.score_with_rubric",
                 side_effect=RuntimeError("500 Internal Server Error"),
             ),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             with pytest.raises(RuntimeError, match="500 Internal Server Error"):
                 await server.verify(_NO_SESSION, body)
@@ -875,7 +875,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             await server.verify(_NO_SESSION, body)
 
@@ -918,7 +918,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             await server.verify(_NO_SESSION, body)
 
@@ -967,7 +967,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             # Avoid pulling in real file-reader conversion for the .mp3 stub.
             patch("resources_servers.gdpval.file_reader.read_deliverable_files", return_value=""),
             patch(
@@ -998,7 +998,7 @@ class TestApp:
         body = _verify_request(rubric_json=[{"criterion": "clarity", "score": 1}], deliverables_dir=str(deliv))
 
         with (
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             pytest.raises(ValueError, match="no configured judge can read video"),
         ):
             await server.verify(_NO_SESSION, body)
@@ -1026,7 +1026,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.file_reader.read_deliverable_files", return_value=""),
             patch(
                 "resources_servers.gdpval.file_reader.convert_deliverables_to_content_blocks",
@@ -1062,7 +1062,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric", side_effect=fake_score_with_rubric),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.file_reader.read_deliverable_files", return_value=""),
             patch(
                 "resources_servers.gdpval.file_reader.convert_deliverables_to_content_blocks",
@@ -1128,7 +1128,7 @@ class TestApp:
         )
         client = MagicMock()
         client.chat.completions.create.return_value.choices = [MagicMock(message=MagicMock(content="BOXED[B]"))]
-        monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda _: "http://localhost:9999")
+        monkeypatch.setattr("environment_servers.gdpval.app.get_server_url", lambda _: "http://localhost:9999")
         monkeypatch.setattr("openai.OpenAI", lambda **_: client)
 
         response = await server.verify(_NO_SESSION, _verify_request(deliverables_dir=str(eval_dir)))
@@ -1201,7 +1201,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()) as openai_ctor,
         ):
@@ -1253,7 +1253,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1303,7 +1303,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1404,7 +1404,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1485,7 +1485,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1549,7 +1549,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1580,7 +1580,7 @@ class TestApp:
 
         with (
             patch("resources_servers.gdpval.scoring.score_with_rubric_structured", side_effect=fake_score_structured),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
         ):
             resp = await server.verify(_NO_SESSION, body)
 
@@ -1764,7 +1764,7 @@ class TestMultiReference:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1818,7 +1818,7 @@ class TestMultiReference:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fake_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1846,7 +1846,7 @@ class TestMultiReference:
         )
         body = _verify_request(deliverables_dir=str(eval_dir), reference_ids=[])
 
-        with patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"):
+        with patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"):
             resp = await server.verify(_NO_SESSION, body)
 
         assert resp.reward == 0.0
@@ -1902,7 +1902,7 @@ class TestMultiReference:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=flaky_run_trials),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1928,7 +1928,7 @@ class TestMultiReference:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=always_fail),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1947,7 +1947,7 @@ class TestMultiReference:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=timed_out),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):
@@ -1974,7 +1974,7 @@ class TestMultiReference:
 
         with (
             patch("resources_servers.gdpval.comparison.run_trials", side_effect=fail),
-            patch("resources_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
+            patch("environment_servers.gdpval.app.get_server_url", return_value="http://localhost:9999"),
             patch("resources_servers.gdpval.comparison.build_file_section", return_value=[]),
             patch("openai.OpenAI", return_value=MagicMock()),
         ):

@@ -12,12 +12,12 @@ from openai import OpenAI
 
 import nemo_gym.client.http_client
 import nemo_gym.client.server_client
-from nemo_gym.client import ServerClient
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
+    AABriefcaseLiteWorkspaces,
     _BinaryJudgeHttpClient,
 )
+from nemo_gym.client import ServerClient
 from resources_servers.gdpval.comparison import send_judge_request
 from responses_api_models.openai_model.app import SimpleModelServer, SimpleModelServerConfig
 
@@ -100,8 +100,8 @@ async def test_benchmark_panel_routes_to_matching_upstream_model(
         port=18000,
     )
     # Resolving the panel does not need dataset loading or Office installation.
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    resource = AABriefcaseLiteResourcesServer(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    resource = AABriefcaseLiteWorkspaces(
         config=resource_config, server_client=MagicMock(spec=ServerClient, global_config_dict={})
     )
     judges = resource._resolve_judges()
@@ -132,7 +132,7 @@ async def test_benchmark_panel_routes_to_matching_upstream_model(
         if judge_mode == "pairwise":
             http_client = httpx.Client(transport=_TestClientTransport(test_client))
             monkeypatch.setattr(
-                "resources_servers.aa_briefcase_lite.app.OpenAI",
+                "environment_servers.aa_briefcase_lite.app.OpenAI",
                 lambda **kwargs: OpenAI(**{**kwargs, "http_client": http_client}),
             )
             pairwise_judge = resource._pairwise_judges([judge])[0]
@@ -151,7 +151,7 @@ async def test_benchmark_panel_routes_to_matching_upstream_model(
             resource._aa_binary_system = "Judge the submitted artifact."
             resource._aa_binary_user = "{task_markdown} {check_description} {score_1_criteria} {score_0_criteria}<<<SUBMISSION CONTENT MESSAGES>>>"
             monkeypatch.setattr(
-                "resources_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
+                "environment_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
                 lambda **kwargs: _BinaryJudgeHttpClient(
                     transport=httpx.ASGITransport(app=server.setup_webserver()), **kwargs
                 ),

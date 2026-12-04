@@ -10,12 +10,12 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
-from nemo_gym.client import ServerClient
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
+    AABriefcaseLiteWorkspaces,
     _BinaryJudgeHttpClient,
 )
+from nemo_gym.client import ServerClient
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 
 
@@ -24,8 +24,8 @@ async def test_binary_request_preserves_valid_and_malformed_subtitles(
     monkeypatch, tmp_path: Path, media_mode: str
 ) -> None:
     """Capture serialized SDK requests with real section and binary-call code."""
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    server = AABriefcaseLiteResourcesServer(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    server = AABriefcaseLiteWorkspaces(
         config=AABriefcaseLiteResourcesServerConfig(
             host="127.0.0.1",
             port=18000,
@@ -84,7 +84,7 @@ async def test_binary_request_preserves_valid_and_malformed_subtitles(
         )
 
     monkeypatch.setattr(
-        "resources_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
+        "environment_servers.aa_briefcase_lite.app._BinaryJudgeHttpClient",
         partial(_BinaryJudgeHttpClient, transport=httpx.MockTransport(capture)),
     )
     for content in subtitles:

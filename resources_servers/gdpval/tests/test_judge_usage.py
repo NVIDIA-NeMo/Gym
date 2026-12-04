@@ -10,8 +10,8 @@ import httpx
 import pytest
 from openai import OpenAI
 
+from environment_servers.gdpval.app import _judge_usage_metrics
 from resources_servers.gdpval import comparison
-from resources_servers.gdpval.app import _judge_usage_metrics
 from resources_servers.gdpval.judge_usage import empty_usage, estimated_cost_usd, merge_usage, record_usage
 
 

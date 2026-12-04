@@ -36,7 +36,16 @@ async def forward_workspace_session(
     client: ServerClient,
     owner_name: str,
     request: Request,
-    operation: Literal["seed_session", "verify", "close_session", "call_tool"],
+    operation: Literal[
+        "seed_session",
+        "verify",
+        "close_session",
+        "call_tool",
+        "finish",
+        "abandon_task_finish",
+        "web_search",
+        "fetch_web_page",
+    ],
     body: BaseModel | dict[str, Any] | None,
     *,
     prefix: str = "",
@@ -47,6 +56,8 @@ async def forward_workspace_session(
     if CHECKPOINT_CLOSE_FOLLOWS_HEADER in request.headers:
         headers[CHECKPOINT_CLOSE_FOLLOWS_HEADER] = request.headers[CHECKPOINT_CLOSE_FOLLOWS_HEADER]
     payload = {"json": body.model_dump(mode="json", exclude_unset=True) if isinstance(body, BaseModel) else body}
+    if operation in {"finish", "abandon_task_finish", "web_search", "fetch_web_page"}:
+        payload["_resend_after_disconnect"] = False
     if tool_name is not None:
         headers["Content-Type"] = request.headers.get("content-type", "application/json")
         payload = {"params": {"tool_name": tool_name}, "data": await request.body(), "_resend_after_disconnect": False}

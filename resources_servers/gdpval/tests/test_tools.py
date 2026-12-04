@@ -10,11 +10,11 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.gdpval import app
+from environment_servers.gdpval.app import GDPValResourcesServerConfig, GDPValWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.data import load_prompt_config
 from nemo_gym.server_runtime import harvest_tools
-from resources_servers.gdpval import app
-from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig
 
 
 _BENCHMARKS = Path(__file__).resolve().parents[3] / "benchmarks" / "gdpval"
@@ -22,7 +22,7 @@ _BENCHMARK_TOOLS = _BENCHMARKS / "tools.json"
 _PROMPT = _BENCHMARKS / "prompts" / "default-stirrup.yaml"
 
 
-def _server(**extra) -> GDPValResourcesServer:
+def _server(**extra) -> GDPValWorkspaces:
     config = GDPValResourcesServerConfig(
         host="0.0.0.0",
         port=8080,
@@ -35,11 +35,11 @@ def _server(**extra) -> GDPValResourcesServer:
         persist_deliverables_dir="unused",
         **{"tavily_api_key": "test-key", **extra},
     )
-    return GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return GDPValWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 @pytest.fixture
-def server() -> GDPValResourcesServer:
+def server() -> GDPValWorkspaces:
     return _server()
 
 

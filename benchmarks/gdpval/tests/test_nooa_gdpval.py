@@ -93,6 +93,7 @@ def test_nooa_recipe_preserves_gdpval_tools_grading_and_dispatch(
         port=8001,
         **OmegaConf.to_container(config.gdpval_nooa_agent.responses_api_agents.nooa_agent, resolve=True),
     )
+    parser.place_workspace_servers(config)
     resources = GDPValResourcesServerConfig(
         name="gdpval_resources_server",
         host="localhost",

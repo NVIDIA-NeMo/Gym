@@ -24,8 +24,8 @@ from openai import OpenAI
 
 import nemo_gym.client.http_client
 import nemo_gym.client.server_client
+from environment_servers.gdpval import app as gdpval_app
 from nemo_gym.server_runtime import base_server
-from resources_servers.gdpval import app as gdpval_app
 from resources_servers.gdpval import setup_libreoffice
 from resources_servers.gdpval.comparison import (
     B_WIN_RESPONSE,
@@ -114,7 +114,7 @@ def test_benchmark_panel_reaches_intended_upstream_models_and_credentials(monkey
         proxies[f"http://{fields['host']}:{fields['port']}/v1"] = proxy
     monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", lambda: config)
     monkeypatch.setattr(nemo_gym.client.http_client, "get_global_config_dict", lambda: config)
-    resource = gdpval_app.GDPValResourcesServer.model_construct(
+    resource = gdpval_app.GDPValWorkspaces.model_construct(
         config=gdpval_app.GDPValResourcesServerConfig(
             host="127.0.0.1",
             port=13000,

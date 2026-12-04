@@ -127,6 +127,7 @@ from nemo_gym.utils import (
     materialized_path_for,
     resubmit_offset_path_for,
 )
+from resources_servers.gdpval.deployment import logical_resources_config
 from resources_servers.gdpval.multistage_elo import (
     PartialStagePolicy,
     PerReferenceTotals,
@@ -655,6 +656,8 @@ def _fingerprint_payload(
                 result[key] = jsonable(value)
                 continue
 
+            if key == "resources_servers" and isinstance(value, Mapping) and "gdpval" in value:
+                value = {**value, "gdpval": logical_resources_config(resolved_global_config, value["gdpval"])}
             servers = jsonable(value)
             if not isinstance(servers, Mapping):
                 result[key] = servers
@@ -904,7 +907,7 @@ def find_gdpval_reference_elos(global_config_dict: Mapping[str, Any]) -> Dict[st
         gdpval_cfg = resources_servers.get("gdpval")
         if not isinstance(gdpval_cfg, Mapping):
             continue
-        reference_models = gdpval_cfg.get("reference_models") or {}
+        reference_models = logical_resources_config(global_config_dict, gdpval_cfg).get("reference_models") or {}
         elos: Dict[str, float] = {}
         for ref_id, ref_cfg in reference_models.items():
             if isinstance(ref_cfg, Mapping) and ref_cfg.get("elo") is not None:

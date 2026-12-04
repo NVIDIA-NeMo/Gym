@@ -1784,6 +1784,8 @@ the check."""
                     in {
                         "cvdp",
                         "enterpriseops_gym",
+                        "gdpval",
+                        "aa_briefcase_lite",
                         "job_bench",
                         "pdf_analyst_qa",
                         "scicode",

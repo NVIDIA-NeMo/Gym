@@ -98,7 +98,9 @@ class LegacySignal(NamedTuple):
 LEGACY_TIMEOUT_SIGNALS = (
     # GDPVal no longer masks an agent wall-time stop as a `_ng_failure_class` failure: the row is a scored loss
     # that keeps `failure_kind`.
-    LegacySignal("failure_kind", "agent_timeout", "resources_servers/gdpval/app.py", '"failure_kind": AGENT_TIMEOUT'),
+    LegacySignal(
+        "failure_kind", "agent_timeout", "environment_servers/gdpval/app.py", '"failure_kind": AGENT_TIMEOUT'
+    ),
     LegacySignal(
         "_ng_failure_class", "timeout_exceeded", "environment_servers/pinchbench/app.py", 'return "timeout_exceeded"'
     ),
