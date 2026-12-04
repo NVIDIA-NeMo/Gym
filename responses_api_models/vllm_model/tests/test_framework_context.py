@@ -398,6 +398,36 @@ def test_chat_continuation_tolerates_omitted_empty_tool_calls(monkeypatch, tmp_p
     assert len(manifest.records) == 2 and not manifest.failures and not manifest.pending_call_ids
 
 
+def test_chat_continuation_follows_a_reply_with_separate_reasoning(monkeypatch, tmp_path):
+    # A harness that received the reasoning apart returns it apart; that request continues the served call.
+    config = VLLMModelConfig(
+        host="127.0.0.1",
+        port=8081,
+        base_url="http://worker.test/v1",
+        api_key="test-key",  # pragma: allowlist secret
+        model="test-model",
+        entrypoint="",
+        name="policy",
+        return_token_id_information=False,
+        uses_reasoning_parser=True,
+        separate_reasoning_in_chat_replies=True,
+    )
+    harness = make_capture_harness(monkeypatch, tmp_path, reasoning=True, model_config=config)
+    path = "/ng-rollout/attempt/training-token-capture/v1/chat/completions"
+    history = [{"role": "user", "content": "question"}]
+    message = assert_clean(harness.client.post(path, json={"messages": history}))["choices"][0]["message"]
+    assert (message["reasoning_content"], message["content"]) == ("reasoning 1", "answer")
+    echoed = {"role": "assistant", "content": message["content"], "reasoning_content": message["reasoning_content"]}
+    first_record = harness.manifest("attempt").records[0]
+    assert_clean(harness.client.post(path, json={"messages": history + [echoed, {"role": "user", "content": "next"}]}))
+    admission = harness.worker_calls[-1][0]
+    assert admission.mode == "candidate"
+    assert admission.parent_call_id == first_record.model_call_id
+    assert admission.staging_chain == [first_record.staging_key]
+    manifest = harness.manifest("attempt")
+    assert len(manifest.records) == 2 and not manifest.failures and not manifest.pending_call_ids
+
+
 @pytest.mark.parametrize("with_parent", [False, True])
 @pytest.mark.parametrize(
     "reporting_fields", [{}, {"include": ["reasoning.encrypted_content"]}, {"reasoning": {"summary": "auto"}}]

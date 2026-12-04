@@ -153,12 +153,14 @@ _PRELOAD_CONFIG_ERROR = 78
 
 
 def _import_check(config: PythonToolConfig) -> str:
-    if not config.preload:
-        return "import sys"
-    imports = ", ".join(sorted(set(config.preload.values())))
     return (
-        "import sys\n"
-        f"try:\n    import {imports}\n"
+        "import builtins, importlib, sys\n"
+        f"for name in {config.builtins or []!r}:\n"
+        "    if not hasattr(builtins, name):\n"
+        "        print(f'missing builtin {name!r}', file=sys.stderr)\n"
+        f"        sys.exit({_PRELOAD_CONFIG_ERROR})\n"
+        "try:\n"
+        f"    for module in {sorted(set(config.preload.values()))!r}:\n        importlib.import_module(module)\n"
         "except ImportError as error:\n    print(error, file=sys.stderr)\n"
         f"    sys.exit({_PRELOAD_CONFIG_ERROR})"
     )
@@ -285,12 +287,12 @@ class SandboxLoop:
                 f"{quote(python)} -I -c {quote(_import_check(config))}", cwd="/", timeout_s=min(timeout, 300)
             )
             if checked.error_type is None and checked.return_code == _PRELOAD_CONFIG_ERROR:
-                # The runtime runs but lacks a module: the agent's config is wrong, and no retry changes that.
+                # Missing builtins or modules make the tool unusable on every attempt.
                 detail = (checked.stderr or checked.stdout or "").strip()[-2000:]
                 raise AgentSeedRejectedError(
-                    f"Python tool {name!r} cannot import its preloaded modules in the sandbox: {detail}"
+                    f"Python tool {name!r} cannot load its configuration in the sandbox: {detail}"
                 )
-            _check(checked, f"import the preloaded modules of Python tool {name!r}")
+            _check(checked, f"check the configuration of Python tool {name!r}")
             specs[name] = PythonToolSpec(
                 config=config,
                 python=python,

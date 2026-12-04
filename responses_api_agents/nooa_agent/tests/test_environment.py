@@ -26,14 +26,12 @@ from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
 from responses_api_agents.nooa_agent import resource_tools
 from responses_api_agents.nooa_agent.app import NOOAAgent
 from responses_api_agents.nooa_agent.result import finalize_run_result
-from responses_api_agents.nooa_agent.runner import InProcessNOOARunner, NOOARunFailure, NOOARunRequest, NOOARunResult
-from responses_api_agents.nooa_agent.sandbox_runner import SandboxNOOARunner
+from responses_api_agents.nooa_agent.runner import NOOARunFailure
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 from responses_api_agents.nooa_agent.tests.test_app import agent, result
 from responses_api_agents.nooa_agent.tests.test_app import request as agent_request
 from responses_api_agents.nooa_agent.tests.test_config import agent_config, invocation_config
 from responses_api_agents.nooa_agent.tests.test_resource_tools import FakeResponse, weather_tool
-from responses_api_agents.nooa_agent.tests.test_sandbox_sessions import access, mock_sandbox_provider
 
 
 class _Response:
@@ -63,29 +61,11 @@ def _request() -> SingleAgentTurnRequest:
     )
 
 
-def _environment(
-    instance: NOOAAgent, monkeypatch: pytest.MonkeyPatch
-) -> tuple[SingleAgentTurnEnvironmentServer, MagicMock]:
-    instance.config.nooa.execution_mode = "sandboxed"
-    mock_sandbox_provider(monkeypatch, instance.server_client)
-
-    async def run_worker(runner: SandboxNOOARunner, request: NOOARunRequest) -> NOOARunResult:
-        # Execute the worker with the test's scripted model and resources transports.
-        return await InProcessNOOARunner(
-            invocation=runner.invocation,
-            server_client=instance.server_client,
-            model_server_name=runner.model_server_name,
-            max_policy_calls=runner.max_policy_calls,
-            context_window=runner.context_window,
-        ).run(request)
-
-    monkeypatch.setattr(SandboxNOOARunner, "run", run_worker)
-    binding = instance.config.model_dump(mode="json", include={"entrypoint", "nooa"})
-    binding["token_id_capture"] = True
+def _environment(instance: NOOAAgent) -> tuple[SingleAgentTurnEnvironmentServer, MagicMock]:
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = OmegaConf.create(
         {
-            "agent": {"responses_api_agents": {"nooa_agent": binding}},
+            "agent": {"responses_api_agents": {"nooa_agent": {"entrypoint": "app.py", "token_id_capture": True}}},
             "token_id_capture": {"enabled": True},
         }
     )
@@ -108,10 +88,7 @@ def _environment(
             return _Response(response.model_dump(mode="json"), cookies={"agent": "seed"})
         assert server_name == "resources"
         if url_path == "/seed_session":
-            return _Response(
-                {"resources_session_id": body["resources_session_id"], "sandbox_access": access()},
-                cookies={"resource": "seed"},
-            )
+            return _Response({"resources_session_id": body["resources_session_id"]}, cookies={"resource": "seed"})
         if url_path == "/verify":
             return _Response({**body, "reward": 1.0, "benchmark_field": "preserved"})
         if url_path == "/close_session":
@@ -152,14 +129,12 @@ async def swallow_resource_failure(agent: Agent, request: NeMoGymResponseCreateP
     return f"{weather['weather']} in Paris"
 
 
-def _resource_environment(
-    adapter: str, monkeypatch: pytest.MonkeyPatch
-) -> tuple[NOOAAgent, SingleAgentTurnEnvironmentServer, MagicMock]:
+def _resource_environment(adapter: str) -> tuple[NOOAAgent, SingleAgentTurnEnvironmentServer, MagicMock]:
     instance = NOOAAgent(
         config=agent_config(nooa=invocation_config(invocation_adapter=f"{__name__}:{adapter}").model_dump()),
         server_client=MagicMock(spec=ServerClient),
     )
-    environment, client = _environment(instance, monkeypatch)
+    environment, client = _environment(instance)
     return instance, environment, client
 
 
@@ -183,7 +158,7 @@ async def test_resource_client_error_feedback_allows_correction_and_verification
         ]
     )
     monkeypatch.setattr(resource_tools, "request", outbound)
-    instance, environment, client = _resource_environment("correct_resource_call", monkeypatch)
+    instance, environment, client = _resource_environment("correct_resource_call")
     request = _request()
     request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming(
         input="task", tools=[{**weather_tool(), "strict": False}]
@@ -223,7 +198,7 @@ async def test_swallowed_resource_failure_still_skips_verification_and_closes_wi
     )
     outbound = AsyncMock(side_effect=[first, FakeResponse({"weather": "sunny"}, cookie=("session", "corrected"))])
     monkeypatch.setattr(resource_tools, "request", outbound)
-    instance, environment, client = _resource_environment("swallow_resource_failure", monkeypatch)
+    instance, environment, client = _resource_environment("swallow_resource_failure")
     request = _request()
     request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming(
         input="task", tools=[{**weather_tool(), "strict": False}]
@@ -265,7 +240,7 @@ async def test_nooa_close_precedes_verification_with_final_cookies_and_evidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     instance, runner_run = agent(monkeypatch)
-    environment, client = _environment(instance, monkeypatch)
+    environment, client = _environment(instance)
     request = _request()
     response = await environment.run_request(request)
     assert _paths(client) == [
@@ -281,9 +256,6 @@ async def test_nooa_close_precedes_verification_with_final_cookies_and_evidence(
     assert response.result.reward == 1
     assert response.result.ng_agent_observations.source == "nooa"
     calls = client.post.call_args_list
-    assert (
-        calls[1].kwargs["json"]["sandbox_access"]["connection"]["descriptor"] == access()["connection"]["descriptor"]
-    )
     assert calls[1].kwargs["json"]["tool_accesses"][0]["cookies"] == {"resource": "seed"}
     assert calls[2].kwargs["cookies"] == {"agent": "seed"}
     assert calls[4].kwargs["cookies"] == calls[5].kwargs["cookies"] == {"session": "resource-cookie"}
@@ -309,7 +281,7 @@ async def test_failed_nooa_activation_skips_verification_and_closes_with_evidenc
     instance, runner_run = agent(monkeypatch)
     failure = NOOARunFailure(ValueError("adapter defect"), result())
     runner_run.side_effect = failure
-    environment, client = _environment(instance, monkeypatch)
+    environment, client = _environment(instance)
     response = await environment.run_request(_request())
     assert response.failure.stage == "agent"
     assert response.result is None
@@ -338,7 +310,7 @@ async def test_interrupted_nooa_episode_stops_execution_without_verification(
             raise
 
     runner_run.side_effect = run
-    environment, client = _environment(instance, monkeypatch)
+    environment, client = _environment(instance)
     environment.config.default_episode_timeout_seconds = None if cancel else 0.05
     task = asyncio.create_task(environment.run_request(_request()))
     await asyncio.wait_for(started.wait(), 1)

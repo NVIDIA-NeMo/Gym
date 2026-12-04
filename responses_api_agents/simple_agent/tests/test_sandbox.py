@@ -989,8 +989,6 @@ async def test_a_sandboxed_seed_installs_the_tools_the_task_opted_into_and_stage
         worker=f"{state.sandbox_loop.session.root_dir}/harness/responses_api_agents/simple_agent/python_tool_worker.py",
         workdir="/workspace",
     )
-    # The seed fails, not the first call, when the runtime cannot import the preloaded modules.
-    assert shlex.split(sandbox.commands[-1]) == [runtime.python, "-I", "-c", sandbox_module._import_check(PYTHON_TOOL)]
 
     loop = _LoopInProcess()
     state.sandbox_loop = loop
@@ -1010,11 +1008,16 @@ async def test_a_sandboxed_seed_installs_the_tools_the_task_opted_into_and_stage
     assert payload["python_tools"] == {"execute_python": spec.model_dump(mode="json")}
 
 
-@pytest.mark.parametrize("warm", [True, False])
-async def test_a_tool_whose_runtime_lacks_a_preloaded_module_refuses_the_seed_for_good(
-    installed_runtime, monkeypatch, warm
+@pytest.mark.parametrize(
+    ("warm", "settings", "missing"),
+    [
+        (True, {"preload": {"m": "missing_simple_agent_module"}}, "missing_simple_agent_module"),
+        (False, {"builtins": ["missing_simple_agent_builtin"], "preload": {}}, "missing_simple_agent_builtin"),
+    ],
+)
+async def test_missing_worker_dependencies_refuse_the_seed_for_good(
+    installed_runtime, monkeypatch, warm, settings, missing
 ) -> None:
-    assert sandbox_module.python_tool_runtime(PYTHON_TOOL).import_check == "import sys"
     sandbox = _FakeSandbox()
     monkeypatch.setattr(type(sandbox_module.RUNTIME), "is_installed", lambda runtime, sandbox: _resolved(warm))
 
@@ -1024,11 +1027,9 @@ async def test_a_tool_whose_runtime_lacks_a_preloaded_module_refuses_the_seed_fo
 
     monkeypatch.setattr(sandbox, "exec", check)
     loop = sandbox_module.SandboxLoop.borrowed(sandbox, workdir="/workspace")
-    tool = PYTHON_TOOL.model_copy(update={"preload": {"missing": "missing_simple_agent_preload_for_test"}})
+    tool = PYTHON_TOOL.model_copy(update=settings)
 
-    with pytest.raises(
-        AgentSeedRejectedError, match="'execute_python' cannot import its preloaded modules.*No module named"
-    ):
+    with pytest.raises(AgentSeedRejectedError, match=f"execute_python.*{missing}"):
         await loop.install_python_tools({"execute_python": tool}, timeout=60)
     assert installed_runtime == ([] if warm else [60])
 
@@ -1044,7 +1045,7 @@ async def test_a_sandbox_that_cannot_run_the_import_check_fails_the_seed_for_a_r
         return SandboxExecResult(stdout="", stderr="", return_code=return_code, error_type=error_type)
 
     monkeypatch.setattr(sandbox, "exec", timed_out)
-    with pytest.raises(RuntimeError, match="could not import the preloaded modules") as raised:
+    with pytest.raises(RuntimeError, match="could not check the configuration") as raised:
         await loop.install_python_tools({"execute_python": PYTHON_TOOL}, timeout=60)
     assert not isinstance(raised.value, AgentSeedRejectedError)
 
@@ -1086,7 +1087,6 @@ async def test_a_tool_without_requirements_runs_on_the_loops_runtime(installed_r
     )
 
     assert specs["calc"].python == sandbox_module.RUNTIME.python
-    assert len(sandbox.commands) == 1 and "import math" in shlex.split(sandbox.commands[0])[-1]
 
 
 async def test_the_sandboxed_loop_runs_the_python_tool_beside_itself(tmp_path: Path) -> None:

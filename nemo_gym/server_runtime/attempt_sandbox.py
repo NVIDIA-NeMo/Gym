@@ -47,6 +47,13 @@ class AttemptSandboxConfig(SandboxConfig):
         return self
 
 
+class VerifierSandboxConfig(AttemptSandboxConfig):
+    """A dedicated grader group for a checked model-only agent. The group always has egress disabled."""
+
+    provider: str = Field(min_length=1)
+    network: Literal["no_network"] = "no_network"
+
+
 # Where /verify runs, as the Resources Server declares it at seed; the words are Harbor's verifier modes.
 # "none": in the Resources Server, lent no sandbox. "shared": in the group the agent borrowed, after the agent closes.
 # "separate": in a fresh group of its own, started right before /verify with no_network, after any agent group stops.
@@ -156,6 +163,7 @@ class AttemptSandbox(BaseModel):
     key: str
     verifier_mode: VerifierMode = "none"
     group: SandboxGroupSpec | None = None
+    verifier_group: SandboxGroupSpec | None = None
     image: str
     workdir: str
 
