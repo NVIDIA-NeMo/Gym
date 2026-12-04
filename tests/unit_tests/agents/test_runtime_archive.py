@@ -129,26 +129,53 @@ async def test_a_target_with_a_trailing_slash_is_the_same_directory(tmp_path: Pa
         await unpack(LocalSandbox(), archive, sha256, "/")
 
 
-async def test_concurrent_unpacks_leave_one_runtime(tmp_path: Path) -> None:
+@pytest.mark.parametrize("loser_mv", ["moves_into_the_winner", "fails"])
+async def test_concurrent_unpacks_leave_one_runtime(tmp_path: Path, loser_mv: str) -> None:
     archive = tmp_path / "mount/runtime.tar.gz"
     sha256 = write_archive(archive)
     target = tmp_path / "sandbox/runtime"
-    # Each call waits in mv until both reach it, so both find no runtime and both move theirs into place.
-    shim, arrived = tmp_path / "bin", tmp_path / "arrived"
+    # Each call waits in mv until both reach it, so both found no runtime. Then one moves its runtime into place, and
+    # the other moves after it: GNU mv moves the directory into the winner's, and BusyBox mv can fail.
+    shim, arrived, won = tmp_path / "bin", tmp_path / "arrived", tmp_path / "won"
     shim.mkdir()
     arrived.mkdir()
+    lose = 'echo "mv: can\'t rename: Directory not empty" >&2; exit 1' if loser_mv == "fails" else ":"
     (shim / "mv").write_text(
         f'#!/bin/sh\ntouch "{arrived}/$$"\n'
         f'while [ "$(ls "{arrived}" | wc -l)" -lt 2 ]; do sleep 0.05; done\n'
+        "for last; do :; done\n"
+        f'if ! mkdir "{won}" 2>/dev/null; then\n'
+        '    while [ ! -e "$last" ]; do sleep 0.05; done\n'
+        f"    {lose}\n"
+        "fi\n"
         f'exec {shutil.which("mv")} "$@"\n'
     )
     (shim / "mv").chmod(0o755)
     sandbox = LocalSandbox(env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    # Both calls succeed: the one that lost finds the runtime of its archive in place.
     await asyncio.gather(unpack(sandbox, archive, sha256, target), unpack(sandbox, archive, sha256, target))
     assert len(list(arrived.iterdir())) == 2
-    # The call that lost moved its directory into the winner's. It removed it there, so one runtime is left.
+    # The call that lost removed its directory, from the winner's or from beside it, so one runtime is left.
     assert sorted(path.name for path in target.iterdir()) == [UNPACKED_MARKER, "node", "pi"]
     assert [path.name for path in target.parent.iterdir()] == ["runtime"]
+
+
+async def test_unpacks_the_checked_copy_when_the_mount_changes_after_the_copy(tmp_path: Path) -> None:
+    archive = tmp_path / "mount/runtime.tar.gz"
+    sha256 = write_archive(archive)
+    other = tmp_path / "other/runtime.tar.gz"
+    write_archive(other, cli=CLI + b"// another build\n")
+    # The stand-in for cp replaces the mount file with another build right after the copy.
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    cp = shutil.which("cp")
+    (shim / "cp").write_text(f'#!/bin/sh\n{cp} "$@" && {cp} -f "{other}" "{archive}"\n')
+    (shim / "cp").chmod(0o755)
+    sandbox = LocalSandbox(env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    target = tmp_path / "sandbox/runtime"
+    await unpack(sandbox, archive, sha256, target)
+    assert archive.read_bytes() == other.read_bytes()
+    assert (target / "pi/node_modules/pkg/cli.js").read_bytes() == CLI
 
 
 @pytest.mark.parametrize("found", ["other_bytes", "other_digest"])
@@ -176,12 +203,28 @@ async def test_a_missing_archive_stays_retryable(tmp_path: Path) -> None:
     assert not target.exists()
 
 
-async def test_a_failed_unpack_stays_retryable_and_leaves_no_partial_runtime(tmp_path: Path) -> None:
+async def test_an_archive_tar_cannot_read_refuses_the_seed(tmp_path: Path) -> None:
     archive = tmp_path / "mount/runtime.tar.gz"
     sha256 = write_archive(archive, b"not a gzip stream")
     target = tmp_path / "sandbox/runtime"
-    with pytest.raises(RuntimeError, match="could not unpack its runtime archive") as failed:
+    # The SHA-256 matches, so every retry would read the same bytes.
+    with pytest.raises(AgentSeedRejectedError, match="not in gzip format"):
         await unpack(LocalSandbox(), archive, sha256, target)
+    assert list(target.parent.iterdir()) == []
+
+
+async def test_a_failed_unpack_of_a_readable_archive_stays_retryable(tmp_path: Path) -> None:
+    archive = tmp_path / "mount/runtime.tar.gz"
+    sha256 = write_archive(archive)
+    target = tmp_path / "sandbox/runtime"
+    # tar can list the archive but fails to unpack it, as when the disk is full.
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "tar").write_text(f'#!/bin/sh\n[ "$1" = -x ] && exit 2\nexec {shutil.which("tar")} "$@"\n')
+    (shim / "tar").chmod(0o755)
+    sandbox = LocalSandbox(env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    with pytest.raises(RuntimeError, match="could not unpack its runtime archive") as failed:
+        await unpack(sandbox, archive, sha256, target)
     assert not isinstance(failed.value, AgentSeedRejectedError)
     assert list(target.parent.iterdir()) == []
 
@@ -211,4 +254,5 @@ async def test_a_transport_failure_stays_retryable() -> None:
 
 
 def test_the_default_directory_is_named_after_the_sha256() -> None:
-    assert runtime_archive_dir("pi", "ABCDEF0123456789" + "0" * 48) == "/tmp/nemo-gym-pi-runtime-abcdef0123456789"
+    sha256 = "ABCDEF0123456789" + "0" * 48
+    assert runtime_archive_dir("pi", sha256=sha256) == "/tmp/nemo-gym-pi-runtime-abcdef0123456789"

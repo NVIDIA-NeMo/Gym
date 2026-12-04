@@ -21,9 +21,10 @@ from nemo_gym.sandbox.api import AsyncSandbox
 # directory gets its name, so a directory with the marker is complete.
 UNPACKED_MARKER = ".nemo-gym-unpacked"
 
-# Exit status of an archive that cannot work: another SHA-256, or a target that holds another archive's runtime or that
-# this module did not unpack. Retrying cannot help. A missing archive or tool, or a failed copy or unpack, exits 1, so
-# another attempt can pass, for example when a mount shows a file late.
+# Exit status of an archive that cannot work: another SHA-256, bytes that tar cannot read, or a target that holds
+# another archive's runtime or that this module did not unpack. Retrying cannot help. A missing archive or tool, a
+# failed copy, or a failed unpack of bytes that tar can read exits 1, so another attempt can pass, for example when a
+# mount shows a file late.
 _REJECTED = 3
 
 # sh: unpack the archive "$1" with the SHA-256 "$2" into the directory "$3", using "$4" to name private files beside it.
@@ -53,16 +54,21 @@ if [ "$found" != "$digest" ]; then
     echo "SHA-256 mismatch: expected $digest, found $found in $archive" >&2
     exit {_REJECTED}
 fi
-mkdir -p -- "$part" && tar -x -o -z -f "$copy" -C "$part" || exit 1
+mkdir -p -- "$part" || exit 1
+if ! tar -x -o -z -f "$copy" -C "$part"; then
+    # A listing writes nothing, so when it fails too, the pinned bytes cannot work.
+    tar -t -z -f "$copy" >/dev/null 2>&1 || exit {_REJECTED}
+    exit 1
+fi
 echo "$digest" >"$part/{UNPACKED_MARKER}" || exit 1
-[ -e "$target" ] || mv -- "$part" "$target" || exit 1
-# A call that loses a race with another one moves its directory into the winner's. Remove it there.
+[ -e "$target" ] || mv -- "$part" "$target" || [ -e "$target" ] || exit 1
+# A call that loses a race with another one fails in mv or moves its directory into the winner's. Remove it there.
 rm -rf -- "$target/${{part##*/}}"
 settle
 """
 
 
-def runtime_archive_dir(harness: str, sha256: str) -> str:
+def runtime_archive_dir(harness: str, *, sha256: str) -> str:
     """The runtime directory for an archive when the config names none: private, under /tmp, named after the SHA-256."""
     return f"/tmp/nemo-gym-{harness}-runtime-{sha256.lower()[:16]}"
 
@@ -73,9 +79,9 @@ async def unpack_runtime_archive(
     """Unpack the runtime archive ``archive`` into ``target`` once, after checking the SHA-256 of a private copy.
 
     A target that an earlier call unpacked from the same archive is kept as it is. Raises AgentSeedRejectedError when
-    the archive cannot work (another SHA-256, or a ``target`` that holds another archive's runtime or was not unpacked
-    here, which is kept) and RuntimeError when another attempt can pass: a transport failure or timeout, a missing
-    archive or tool, or a failed copy or unpack.
+    the archive cannot work (another SHA-256, bytes that tar cannot read, or a ``target`` that holds another archive's
+    runtime or was not unpacked here, which is kept) and RuntimeError when another attempt can pass: a transport
+    failure or timeout, a missing archive or tool, a failed copy, or a failed unpack of bytes that tar can read.
     """
     # A trailing "/" would put the private files beside the target inside it.
     target = posixpath.normpath(target)

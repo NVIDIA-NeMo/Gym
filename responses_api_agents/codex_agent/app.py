@@ -1041,7 +1041,7 @@ class CodexAgent(SimpleResponsesAPIAgent):
         directory = f"/tmp/nemo-gym-codex-sessions/{uuid4().hex}"
         archive_sha256 = self.config.sandbox_runtime_archive_sha256
         runtime = self.config.sandbox_runtime_dir or (
-            runtime_archive_dir("codex", archive_sha256)
+            runtime_archive_dir("codex", sha256=archive_sha256)
             if archive_sha256
             else f"/tmp/nemo-gym-codex-node-22.19.0-{self.config.codex_version}"
         )
