@@ -19,6 +19,11 @@ Only the model's query is scored. When the verifier itself cannot measure it (th
 database is missing or corrupt, the gold query cannot run, the executor crashes)
 the row keeps the model's answer, is masked and names ``failure_kind``
 ``verifier_error`` instead of entering the score as a wrong answer.
+
+With ``sandbox_provider`` set, the two queries run in a fresh provider sandbox per verification instead of on this
+server's host (``sandbox_execution.py``): the server then needs no databases of its own, only an image that holds
+them. A sandbox that cannot start or a runner that fails masks the row in the same way, after ``sandbox_retries``
+further attempts. SQLite only for now.
 """
 
 import asyncio
@@ -26,10 +31,11 @@ import logging
 import re
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import ConfigDict
+from pydantic import ConfigDict, Field, model_validator
 
+from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
     VERIFIER_ERROR,
     FailureBoundary,
@@ -42,6 +48,7 @@ from nemo_gym.metrics import (
     compute_subset_metrics,
     highest_k_metrics,
 )
+from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseVerifyRequest,
@@ -51,6 +58,7 @@ from nemo_gym.server_runtime import (
     observe_programmatic_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
 from resources_servers.bird_sql.eval_utils import (
     PostgresPool,
     SparkUnavailableError,
@@ -58,6 +66,7 @@ from resources_servers.bird_sql.eval_utils import (
     execute_and_compare_postgres,
     execute_and_compare_spark,
 )
+from resources_servers.bird_sql.sandbox_execution import execute_and_compare_in_sandbox, sandbox_db_path
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 
 
@@ -77,15 +86,18 @@ class FailureCode(str, Enum):
     GOLD_EXECUTION_TIMEOUT = "gold_execution_timeout"
     DATABASE_MISSING = "database_missing"
     SPARK_UNAVAILABLE = "spark_unavailable"
+    SANDBOX_ERROR = "sandbox_error"
     UNKNOWN_ERROR = "unknown_error"
 
 
-def _observe_verifier_failure(reason: str, *, cause: Optional[BaseException] = None) -> None:
+def _observe_verifier_failure(
+    reason: str, *, cause: Optional[BaseException] = None, failure_kind: str = VERIFIER_ERROR
+) -> None:
     """Record a verifier failure for this request's failure report; the reply row names the same kind."""
     operation_id = current_verifier_invocation_id()
     failure = NgFailureEvent(
         boundary=FailureBoundary.RESOURCES_SERVER,
-        failure_kind=VERIFIER_ERROR,
+        failure_kind=failure_kind,
         failure_reason=reason,
         operation="verify",
         operation_id=operation_id,
@@ -158,6 +170,24 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     postgres_admin_dsn: Optional[str] = None
     max_concurrency: int = 32
     sql_execution_timeout_s: float = 30.0
+    # Run the gold and the model's SQL in a fresh provider sandbox per verification instead of on this host. Names a
+    # top-level sandbox block, such as `sandbox` from nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml,
+    # or is an inline provider mapping. The server then downloads and opens no database itself: ``bird_sql_dir`` and
+    # ``split`` are not used, and ``max_concurrency`` caps the sandboxes running at once.
+    sandbox_provider: Optional[Union[str, Dict[str, Any]]] = None
+    sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
+    # Where the sandbox (its image, or a volume mounted into it) holds the databases:
+    # ``<sandbox_databases_dir>/<db_id>/<db_id>.sqlite``.
+    sandbox_databases_dir: str = "/data/bird_sql/databases"
+    # Further attempts, each in a new sandbox, after a sandbox or its runner fails. The row is masked only when the
+    # last attempt fails too. The queries are read from the row again, so a retry cannot change the outcome.
+    sandbox_retries: int = Field(default=2, ge=0)
+
+    @model_validator(mode="after")
+    def _check_sandbox(self) -> "BirdSqlResourcesServerConfig":
+        if self.sandbox_provider is not None and self.dialect != "sqlite":
+            raise ValueError(f"sandbox_provider supports dialect: sqlite only for now, got {self.dialect!r}")
+        return self
 
 
 class BirdSqlVerifyRequest(BaseVerifyRequest):
@@ -191,6 +221,7 @@ _EXECUTION_FAILURE_LABELS = {
     FailureCode.GOLD_EXECUTION_TIMEOUT: "gold-sql-timeout",
     FailureCode.EXECUTION_ERROR: "pred-sql-error",
     FailureCode.EXECUTION_TIMEOUT: "pred-sql-timeout",
+    FailureCode.SANDBOX_ERROR: "sandbox-error",
 }
 
 # Per-rollout 0/1 scores reported next to accuracy, each over every rollout. Names are the metric names users see.
@@ -211,15 +242,20 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
-        base_dir = self._resolve_dir(self.config.bird_sql_dir)
-        if self.config.split == "train":
-            self._databases_dir: Path = ensure_bird_train(base_dir) / "train_databases"
-        else:
-            self._databases_dir = ensure_bird_sql(base_dir)
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
         self._spark_sessions: Dict[str, Any] = {}
         self._verified_count = 0
         self._failure_counts: Dict[str, int] = {label: 0 for label in _EXECUTION_FAILURE_LABELS.values()}
+        self._sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = None
+        if self.config.sandbox_provider is not None:
+            # The databases live in the sandbox image: nothing to download, load or connect to on this host.
+            self._databases_dir: Optional[Path] = None
+            return
+        base_dir = self._resolve_dir(self.config.bird_sql_dir)
+        if self.config.split == "train":
+            self._databases_dir = ensure_bird_train(base_dir) / "train_databases"
+        else:
+            self._databases_dir = ensure_bird_sql(base_dir)
         if self.config.dialect == "spark":
             # Imported here so the default SQLite path needs neither pandas nor pyspark/JVM.
             from resources_servers.bird_sql.setup_bird_spark import ensure_bird_spark
@@ -247,9 +283,59 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
     def _db_path(self, db_id: str) -> Path:
         return self._databases_dir / db_id / f"{db_id}.sqlite"
 
+    def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str]]:
+        """Provider config and sandbox metadata, resolved once (from the global config for a named provider)."""
+        if self._sandbox_target is None:
+            sandbox_provider = self.config.sandbox_provider
+            named_configs = get_global_config_dict() if isinstance(sandbox_provider, str) else None
+            provider = resolve_provider_config(sandbox_provider, named_configs)
+            metadata = {
+                **resolve_provider_metadata(sandbox_provider, named_configs),
+                "nemo_gym_server": self.config.name,
+            }
+            self._sandbox_target = (provider, metadata)
+        return self._sandbox_target
+
+    async def _execute_and_compare_in_sandbox(
+        self, body: "BirdSqlVerifyRequest", pred_sql: str
+    ) -> Tuple[bool, Optional[str]]:
+        """Grade in a fresh sandbox, trying again in a new one when the sandbox or its runner fails.
+
+        Returns ``(match, error_tag)``. Raises ``SandboxVerificationError`` when the last attempt fails too, and
+        ``ValueError`` when ``db_id`` cannot name a database.
+        """
+        db_path = sandbox_db_path(self.config.sandbox_databases_dir, body.db_id)
+        provider, metadata = self._resolve_sandbox_target()
+        attempts = self.config.sandbox_retries + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                # Held per attempt, so a retry queues behind other rows instead of adding to the sandboxes running.
+                async with self._semaphore:
+                    return await execute_and_compare_in_sandbox(
+                        db_path=db_path,
+                        gold_sql=body.gt_sql,
+                        pred_sql=pred_sql,
+                        timeout_s=self.config.sql_execution_timeout_s,
+                        provider=provider,
+                        config=self.config.sandbox_config,
+                        metadata=metadata,
+                    )
+            except SandboxVerificationError as e:
+                if attempt == attempts:
+                    raise
+                logger.warning(
+                    "BIRD sandbox verification failed on id=%s db_id=%s (%s), attempt %d of %d: %s",
+                    body.id,
+                    body.db_id,
+                    e.failure_kind,
+                    attempt,
+                    attempts,
+                    e,
+                )
+        raise AssertionError("unreachable")  # pragma: no cover
+
     async def verify(self, body: BirdSqlVerifyRequest) -> BirdSqlVerifyResponse:
         generated = body.response.output_text or ""
-        db_path = self._db_path(body.db_id)
 
         base_payload = body.model_dump()
         for f in ("question", "gt_sql", "db_id", "difficulty", "id"):
@@ -286,23 +372,30 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             )
 
         def _verifier_failure(
-            code: FailureCode, reason: str, cause: Optional[BaseException] = None
+            code: FailureCode,
+            reason: str,
+            cause: Optional[BaseException] = None,
+            failure_kind: str = VERIFIER_ERROR,
         ) -> BirdSqlVerifyResponse:
             # The verifier failed, not the model: its query was never measured against the gold
             # result. The row keeps the answer and is masked under a typed kind rather than scored
             # as a wrong answer; the event joins the request's failure report so the collector can
             # group the outage. A stateless reverify can grade the saved answer once the cause is fixed.
-            _observe_verifier_failure(reason, cause=cause)
+            _observe_verifier_failure(reason, cause=cause, failure_kind=failure_kind)
             self._log_execution_failure(body, code)
             return _response(
                 reward=0.0,
                 mask_sample=True,
-                failure_kind=VERIFIER_ERROR,
+                failure_kind=failure_kind,
                 failure_reason=code,
                 extracted_sql=extracted_sql,
                 had_codeblock=True,
             )
 
+        if self.config.sandbox_provider is not None:
+            return await self._verify_in_sandbox(body, extracted_sql, _response, _verifier_failure)
+
+        db_path = self._db_path(body.db_id)
         if not db_path.is_file():
             # Checked before connecting: sqlite3.connect would create an empty database at this
             # path and then report the gold query as broken, hiding the missing data behind a
@@ -347,6 +440,44 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             logger.exception("BIRD verify execution error on id=%s db_id=%s: %s", body.id, body.db_id, e)
             return _verifier_failure(FailureCode.UNKNOWN_ERROR, f"BIRD verifier crashed: {type(e).__name__}", cause=e)
 
+        return self._grade_outcome(body, extracted_sql, match, err, _response, _verifier_failure)
+
+    async def _verify_in_sandbox(
+        self, body: BirdSqlVerifyRequest, extracted_sql: str, _response: Any, _verifier_failure: Any
+    ) -> BirdSqlVerifyResponse:
+        """``verify`` with both queries run in a fresh sandbox (``sandbox_provider``)."""
+        try:
+            match, err = await self._execute_and_compare_in_sandbox(body, extracted_sql)
+        except SandboxVerificationError as e:
+            # The sandbox or its runner failed on every attempt, not the model: mask the row under the provider's
+            # failure kind (``provider_unavailable`` or ``verifier_error``) instead of scoring it.
+            logger.error("BIRD sandbox verification failed on id=%s db_id=%s: %s", body.id, body.db_id, e)
+            return _verifier_failure(
+                FailureCode.SANDBOX_ERROR,
+                f"BIRD sandbox verification failed ({e.failure_kind})",
+                cause=e,
+                failure_kind=e.failure_kind,
+            )
+        except ValueError as e:
+            logger.error("BIRD verify on id=%s: %s", body.id, e)
+            return _verifier_failure(FailureCode.DATABASE_MISSING, str(e), cause=e)
+        if err == "database_missing":
+            logger.error("BIRD verify on id=%s: the sandbox has no database for db_id=%s", body.id, body.db_id)
+            return _verifier_failure(
+                FailureCode.DATABASE_MISSING, f"BIRD database for db_id={body.db_id!r} is missing in the sandbox"
+            )
+        return self._grade_outcome(body, extracted_sql, match, err, _response, _verifier_failure)
+
+    def _grade_outcome(
+        self,
+        body: BirdSqlVerifyRequest,
+        extracted_sql: str,
+        match: bool,
+        err: Optional[str],
+        _response: Any,
+        _verifier_failure: Any,
+    ) -> BirdSqlVerifyResponse:
+        """Turn the outcome of running both queries (``match`` and the error tag) into the reply row."""
         if err == "gold_sql_error":
             # The ground-truth query could not run against its database (a corrupt or incomplete
             # database, a broken gold query): no model output can be measured until that is fixed.

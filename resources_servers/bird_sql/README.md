@@ -70,6 +70,86 @@ startup stops with an error on one loaded with mixed-case column names until it 
 and loaded again. `psycopg` and `psycopg_pool` are dependencies of this server (`pyproject.toml`); the default SQLite
 dialect never imports them.
 
+## Running SQL in a sandbox
+
+By default the gold and the model's SQL run on the server's own host. Set `sandbox_provider` to run them in a fresh
+sandbox per verification from any [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
+instead, so model-written SQL stays off the machine that runs Gym (for RL, the training cluster). SQLite only for now.
+
+Where each part runs:
+
+| Files | Where they run |
+|---|---|
+| `sandbox/sandbox_runner.py` | Only in the sandbox; uploaded with every verification. |
+| `eval_utils.py` | Runs the queries and compares the results: on the host by default, or uploaded next to the runner when `sandbox_provider` is set. |
+| `sandbox/Dockerfile` | Builds the sandbox image (Python and the databases); not uploaded. |
+| Everything else, including `app.py` (SQL extraction, reward, metrics) and `sandbox_execution.py` (the upload) | Only in the Gym server. |
+
+1. Build and push the image. `build_sandbox_image.py` downloads the BIRD split if it is missing, puts its `.sqlite`
+   files and a manifest (every `db_id` with its size and SHA-256) into the image at `/data/bird_sql/databases`, and
+   prints the image's digest reference after the push. A sandbox therefore starts with the databases on its disk
+   and downloads nothing per verification. Prompts and task rows are not in the image:
+
+   ```bash
+   python -m resources_servers.bird_sql.build_sandbox_image \
+       --split dev --image <registry>/bird-sql-verifier:<tag> --push
+   ```
+
+   `--split train` adds BIRD train (about 34 GB of databases), `--databases-dir` adds any folder laid out as
+   `<db_id>/<db_id>.sqlite`, and `--dry-run` prints the docker commands without running them.
+
+   TODO: the image holds SQLite only. The Spark and PostgreSQL copies of the databases, and their engines, are not
+   in it yet.
+
+2. Add a provider config and enable the sandbox path:
+
+   ```bash
+   export BIRD_SQL_SANDBOX_IMAGE=<registry>/bird-sql-verifier@sha256:<digest>
+   gym env start \
+       --model-type openai_model \
+       --config resources_servers/bird_sql/configs/bird_sql.yaml \
+       --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+       ++bird_sql_resources_server.resources_servers.bird_sql.sandbox_provider=sandbox
+   ```
+
+With `sandbox_provider` set:
+
+- The server downloads and opens no database. `bird_sql_dir` and `split` are not used; the image decides which
+  databases exist, at `sandbox_databases_dir` (default `/data/bird_sql/databases`).
+- `max_concurrency` caps the sandboxes running at once, so size it to what the provider can run, not to this host.
+- The reward is unchanged: the sandbox runs the same `eval_utils.execute_and_compare` with the same
+  `sql_execution_timeout_s`, and a response without a SQL block still scores 0 without starting a sandbox.
+- A failure of the sandbox itself, not of a query, is retried in a new sandbox `sandbox_retries` times (default 2).
+  If the last attempt fails too, the row gets `mask_sample: true`, `failure_reason: sandbox_error` and `failure_kind`
+  `provider_unavailable` (the sandbox could not start) or `verifier_error` (the runner failed or returned no valid
+  result). It is never scored 0. Whether training skips masked rows is up to the trainer.
+- The default `sandbox_config.provider_options.network_policy` is an OpenSandbox option that denies all egress. Other
+  providers need their own setting (Docker's `network: none`), and Daytona, E2B and OpenShell reject the key, so
+  remove it for them.
+
+### Checking a sandbox image
+
+`check_sandbox.py` grades rows in sandboxes without a model and compares each outcome with grading on this host, so
+an image and a provider can be checked before a run depends on them. It needs the rows (`gt_sql` and `db_id`) and,
+for the comparison, a copy of the same databases on this host:
+
+```bash
+python -m resources_servers.bird_sql.check_sandbox \
+    --rows benchmarks/birdbench/data/birdbench_sqlite_dev.jsonl \
+    --provider nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
+    --image <registry>/bird-sql-verifier@sha256:<digest> \
+    --host-databases-dir resources_servers/bird_sql/.bird_sql/dev_20240627/dev_databases \
+    --limit 200 --concurrency 32
+```
+
+By default even rows are graded against their own gold query and odd rows against another row's gold query on the
+same database, so both outcomes occur. `--predictions gold` requires every row to match, and `--predictions stored`
+grades a rollout file's `extracted_sql` and compares with its stored `reward`. The JSON summary counts the outcomes
+and the sandbox failures, lists every row whose outcome differs from the host's, and gives the seconds per
+verification (sandbox start, upload, both queries, stop). The exit code is nonzero when a sandbox failed or an
+outcome differs. `--provider local` runs the same path on this host with no isolation and no image, which checks the
+runner and the comparison but not the image.
+
 ## Example usage
 
 ### Running servers
