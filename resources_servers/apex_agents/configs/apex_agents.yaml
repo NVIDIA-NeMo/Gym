@@ -19,6 +19,9 @@ apex_agents:
       max_uncompressed_bytes: ${oc.select:apex_verifier_max_uncompressed_bytes,4294967296}
       max_artifact_files: ${oc.select:apex_verifier_max_artifact_files,2000}
       dataset_repo: ${oc.select:apex_dataset_repo,mercor/apex-agents}
+      # The dataset commit `gym eval prepare --benchmark apex_agents` downloads. Rows record the commit they were
+      # prepared from; this one is read only for rows that do not.
+      dataset_revision: ${oc.select:apex_dataset_revision,92c86856cf1b11f9833a8a076b3a45a63afa3929}
       # Populated by `gym eval prepare --benchmark apex_agents`; rollout
       # execution reads this cache offline and never contacts Hugging Face.
       world_cache_dir: ${oc.select:apex_world_cache_dir,benchmarks/apex_agents/data/world_cache}

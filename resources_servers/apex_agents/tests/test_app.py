@@ -18,6 +18,7 @@ from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.verification import exercise_verifier_fixture
 from resources_servers.apex_agents.app import (
+    DEFAULT_DATASET_REVISION,
     VERIFIER_FIXTURE,
     ApexResourcesServer,
     ApexResourcesServerConfig,
@@ -270,6 +271,7 @@ async def test_seed_session_binds_world_to_session(monkeypatch, tmp_path: Path) 
             "repo_id": "mercor/apex-agents",
             "filename": "world_files_zipped/world_9797d81fa71c4dbfb192e89a0f2ac811.zip",
             "repo_type": "dataset",
+            "revision": DEFAULT_DATASET_REVISION,
             "cache_dir": str(cache_dir),
             "local_files_only": True,
         },
@@ -277,6 +279,7 @@ async def test_seed_session_binds_world_to_session(monkeypatch, tmp_path: Path) 
             "repo_id": "mercor/apex-agents",
             "filename": "world_files_zipped/world_9797d81fa71c4dbfb192e89a0f2ac811.zip",
             "repo_type": "dataset",
+            "revision": DEFAULT_DATASET_REVISION,
             "cache_dir": str(cache_dir),
             "local_files_only": True,
         },
@@ -322,12 +325,57 @@ async def test_seed_session_serves_prefetched_task_files_overlay(monkeypatch, tm
     snapshot_download.assert_called_once_with(
         repo_id="mercor/apex-agents",
         repo_type="dataset",
+        revision=DEFAULT_DATASET_REVISION,
         cache_dir=str(cache_dir),
         allow_patterns=["task_files/task_a/**"],
         local_files_only=True,
     )
+    assert Path(task_download.path).parent == cache_dir / "task_overlays" / DEFAULT_DATASET_REVISION
     with pytest.raises(HTTPException, match="seed_session"):
         await server.task_files(request)
+
+
+async def test_seed_session_reads_the_cache_at_the_row_s_recorded_revision(monkeypatch, tmp_path: Path) -> None:
+    async def run_inline(function, *args, **kwargs):
+        return function(*args, **kwargs)
+
+    world = tmp_path / "world.zip"
+    world.write_bytes(b"world")
+    snapshot_root = tmp_path / "snapshot"
+    (snapshot_root / "task_files" / "task_a").mkdir(parents=True)
+    (snapshot_root / "task_files" / "task_a" / "source.docx").write_bytes(b"task input")
+    world_download = MagicMock(return_value=str(world))
+    snapshot_download = MagicMock(return_value=str(snapshot_root))
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", world_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    monkeypatch.setattr("resources_servers.apex_agents.app.asyncio.to_thread", run_inline)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    server = _server(world_cache_dir=str(cache_dir))
+    recorded = "0123456789abcdef0123456789abcdef01234567"
+    request = Request(scope={"type": "http", "session": {SESSION_ID_KEY: "session-1"}})
+    body = ApexSeedSessionRequest(
+        task_id="task_a",
+        world_id="world_9797d81fa71c4dbfb192e89a0f2ac811",
+        task_input_files="snap_0123456789abcdef0123456789abcdef",
+        dataset_revision=recorded,
+    )
+
+    await server.seed_session(request, body)
+    await server.world(request)
+    await server.task_files(request)
+
+    assert {call.kwargs["revision"] for call in world_download.call_args_list} == {recorded}
+    assert {call.kwargs["revision"] for call in snapshot_download.call_args_list} == {recorded}
+
+
+def test_seed_session_rejects_a_revision_that_is_not_a_commit() -> None:
+    with pytest.raises(ValueError):
+        ApexSeedSessionRequest(
+            task_id="task-1",
+            world_id="world_9797d81fa71c4dbfb192e89a0f2ac811",
+            dataset_revision="main",
+        )
 
 
 def test_seed_session_rejects_invalid_world_id() -> None:
@@ -351,13 +399,16 @@ def test_world_download_is_always_offline(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
 
     cache_dir = tmp_path / "cache"
-    result = _server(world_cache_dir=str(cache_dir))._download_world("world_9797d81fa71c4dbfb192e89a0f2ac811")
+    result = _server(world_cache_dir=str(cache_dir))._download_world(
+        "world_9797d81fa71c4dbfb192e89a0f2ac811", DEFAULT_DATASET_REVISION
+    )
 
     assert result == str(world)
     download.assert_called_once_with(
         repo_id="mercor/apex-agents",
         filename="world_files_zipped/world_9797d81fa71c4dbfb192e89a0f2ac811.zip",
         repo_type="dataset",
+        revision=DEFAULT_DATASET_REVISION,
         cache_dir=str(cache_dir),
         local_files_only=True,
     )

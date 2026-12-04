@@ -40,9 +40,14 @@ gym eval prepare --benchmark apex_agents
 ```
 
 That one preprocessing command downloads the two index files, converts the 480 tasks into Gym rows, and downloads
-all world ZIPs. The token is used only by the preprocessing process; it is never passed to the resources server,
-agent, or sandbox. Environment startup fails immediately if the offline cache is missing, and a missing individual
-world reports the same preparation command.
+all world ZIPs and task attachments. The token is used only by the preprocessing process; it is never passed to the
+resources server, agent, or sandbox. Environment startup fails immediately if the offline cache is missing, and a
+missing individual world reports the same preparation command.
+
+Every download reads one pinned dataset commit, `92c86856cf1b11f9833a8a076b3a45a63afa3929`
+(`DATASET_REVISION` in `prepare.py`), and each prepared row records it as `dataset_revision`. The resources server
+reads a row's world and attachments from the cache at that commit, so two prepares grade the same data. Rows from
+another commit, or from before the commit was recorded, are prepared again by `gym eval prepare`.
 
 The lower-level converter performs the same complete preparation when invoked directly:
 

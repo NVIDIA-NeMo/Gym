@@ -56,6 +56,10 @@ from resources_servers.apex_agents.verifier_fixture import create_fixture_server
 _WORLD_ID_RE = re.compile(r"^world_[0-9a-f]{32}$")
 _TASK_ID_RE = re.compile(r"^task[-_][A-Za-z0-9_-]+$")
 _TASK_INPUT_FILES_RE = re.compile(r"^snap_[0-9a-f]{32}$")
+_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+# The dataset commit the shipped prepare script downloads; a row records the one it was prepared from.
+DEFAULT_DATASET_REVISION = "92c86856cf1b11f9833a8a076b3a45a63afa3929"
+_SESSION_REVISION_KEY = "apex_dataset_revision"
 _SESSION_WORLD_KEY = "apex_world_id"
 _SESSION_TASK_KEY = "apex_task_id"
 _SESSION_TASK_INPUT_FILES_KEY = "apex_task_input_files"
@@ -75,6 +79,8 @@ class ApexResourcesServerConfig(BaseResourcesServerConfig):
     max_uncompressed_bytes: int = 4 * 1024 * 1024 * 1024
     max_artifact_files: int = 2000
     dataset_repo: str = "mercor/apex-agents"
+    # Read from the offline cache for rows that do not record the revision they were prepared from.
+    dataset_revision: str = Field(default=DEFAULT_DATASET_REVISION, pattern=_REVISION_RE.pattern)
     world_cache_dir: str = "benchmarks/apex_agents/data/world_cache"
     task_files_cache_dir: str = "benchmarks/apex_agents/data/task_files_cache"
     artifact_output_dir: Optional[str] = "results/apex_agents_artifacts"
@@ -90,6 +96,8 @@ class ApexSeedSessionRequest(BaseSeedSessionRequest):
     task_id: str = Field(pattern=_TASK_ID_RE.pattern)
     world_id: str = Field(pattern=r"^world_[0-9a-f]{32}$")
     task_input_files: Optional[str] = Field(default=None, pattern=_TASK_INPUT_FILES_RE.pattern)
+    # The dataset commit the row was prepared from; its world and attachments are read from the cache at it.
+    dataset_revision: Optional[str] = Field(default=None, pattern=_REVISION_RE.pattern)
 
 
 class ApexSeedSessionResponse(BaseSeedSessionResponse):
@@ -293,24 +301,27 @@ class ApexResourcesServer(SimpleResourcesServer):
         request: Request,
         body: ApexSeedSessionRequest,
     ) -> ApexSeedSessionResponse:
+        revision = body.dataset_revision or self.config.dataset_revision
         try:
             async with self._semaphore:
-                await asyncio.to_thread(self._download_world, body.world_id)
+                await asyncio.to_thread(self._download_world, body.world_id, revision)
                 if body.task_input_files:
                     await asyncio.to_thread(
                         self._task_files_archive,
                         body.task_id,
                         body.task_input_files,
+                        revision,
                     )
         except Exception as exc:
             input_name = "world and task attachments" if body.task_input_files else "world"
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    f"{input_name} for {body.task_id} are missing from the preprocessed Apex cache; run "
-                    "`gym eval prepare --benchmark apex_agents`"
+                    f"{input_name} for {body.task_id} at dataset revision {revision} are missing from the "
+                    "preprocessed Apex cache; run `gym eval prepare --benchmark apex_agents`"
                 ),
             ) from exc
+        request.session[_SESSION_REVISION_KEY] = revision
         request.session[_SESSION_WORLD_KEY] = body.world_id
         request.session[_SESSION_TASK_KEY] = body.task_id
         if body.task_input_files:
@@ -326,10 +337,11 @@ class ApexResourcesServer(SimpleResourcesServer):
         else:
             world_id = str(request.session.pop(_SESSION_WORLD_KEY, ""))
             request.session.pop(_SESSION_TASK_KEY, None)
-        if not _WORLD_ID_RE.fullmatch(world_id):
+        revision = str(request.session.get(_SESSION_REVISION_KEY) or self.config.dataset_revision)
+        if not _WORLD_ID_RE.fullmatch(world_id) or not _REVISION_RE.fullmatch(revision):
             raise HTTPException(status_code=404, detail="Call seed_session before requesting the world")
         async with self._semaphore:
-            world_path = Path(await asyncio.to_thread(self._download_world, world_id))
+            world_path = Path(await asyncio.to_thread(self._download_world, world_id, revision))
         if world_path is None or not world_path.is_file():
             raise HTTPException(status_code=404, detail="Call seed_session before requesting the world")
         return FileResponse(world_path, media_type="application/zip", filename="world.zip")
@@ -338,33 +350,44 @@ class ApexResourcesServer(SimpleResourcesServer):
         task_id = str(request.session.pop(_SESSION_TASK_KEY, ""))
         task_input_files = str(request.session.pop(_SESSION_TASK_INPUT_FILES_KEY, ""))
         request.session.pop(_SESSION_WORLD_KEY, None)
-        if not _TASK_ID_RE.fullmatch(task_id) or not _TASK_INPUT_FILES_RE.fullmatch(task_input_files):
+        revision = str(request.session.get(_SESSION_REVISION_KEY) or self.config.dataset_revision)
+        if (
+            not _TASK_ID_RE.fullmatch(task_id)
+            or not _TASK_INPUT_FILES_RE.fullmatch(task_input_files)
+            or not _REVISION_RE.fullmatch(revision)
+        ):
             raise HTTPException(status_code=404, detail="Call seed_session before requesting task files")
         async with self._semaphore:
-            archive_path = Path(await asyncio.to_thread(self._task_files_archive, task_id, task_input_files))
+            archive_path = Path(await asyncio.to_thread(self._task_files_archive, task_id, task_input_files, revision))
         if not archive_path.is_file():
             raise HTTPException(status_code=404, detail="Call seed_session before requesting task files")
         return FileResponse(archive_path, media_type="application/zip", filename="task_files.zip")
 
-    def _download_world(self, world_id: str) -> str:
+    def _download_world(self, world_id: str, revision: str) -> str:
         from huggingface_hub import hf_hub_download
 
         return hf_hub_download(
             repo_id=self.config.dataset_repo,
             filename=f"world_files_zipped/{world_id}.zip",
             repo_type="dataset",
+            revision=revision,
             cache_dir=str(self._world_cache_dir()),
             local_files_only=True,
         )
 
-    def _task_files_archive(self, task_id: str, task_input_files: str) -> str:
+    def _task_files_archive(self, task_id: str, task_input_files: str, revision: str) -> str:
         """Build a small filesystem overlay from prefetched task-specific files."""
         from huggingface_hub import snapshot_download
 
-        if not _TASK_ID_RE.fullmatch(task_id) or not _TASK_INPUT_FILES_RE.fullmatch(task_input_files):
+        if (
+            not _TASK_ID_RE.fullmatch(task_id)
+            or not _TASK_INPUT_FILES_RE.fullmatch(task_input_files)
+            or not _REVISION_RE.fullmatch(revision)
+        ):
             raise ValueError("invalid Apex task attachment identity")
         cache_dir = self._task_files_cache_dir()
-        overlay_dir = cache_dir / "task_overlays"
+        # One overlay per revision: a prepare at another revision never serves this one's attachments.
+        overlay_dir = cache_dir / "task_overlays" / revision
         archive_path = overlay_dir / f"{task_id}-{task_input_files}.zip"
         if archive_path.is_file():
             return str(archive_path)
@@ -372,6 +395,7 @@ class ApexResourcesServer(SimpleResourcesServer):
             snapshot_download(
                 repo_id=self.config.dataset_repo,
                 repo_type="dataset",
+                revision=revision,
                 cache_dir=str(cache_dir),
                 allow_patterns=[f"task_files/{task_id}/**"],
                 local_files_only=True,

@@ -17,6 +17,10 @@ OUTPUT_FPATH = Path("benchmarks/apex_agents/data/apex_agents_benchmark.jsonl")
 WORLD_CACHE_DIR = Path("benchmarks/apex_agents/data/world_cache")
 TASK_FILES_CACHE_DIR = Path("benchmarks/apex_agents/data/task_files_cache")
 DATASET_REPO = "mercor/apex-agents"
+# Every download (tasks, worlds and task attachments) reads this one dataset commit, and each prepared row records it,
+# so two prepares grade the same data and the runtime reads the same snapshot back from the offline cache.
+DATASET_REVISION = "92c86856cf1b11f9833a8a076b3a45a63afa3929"
+DATASET_REVISION_KEY = "dataset_revision"
 EXCLUDED_WORLD_IDS = frozenset(
     {
         # Investment Banking Worlds 244 and 246 require external EDGAR/FMP data
@@ -82,7 +86,7 @@ def rubric_with_grading_targets(task: dict[str, Any]) -> list[dict[str, Any]]:
     return [dict(criterion, grading_target=dict(target)) for criterion in task.get("rubric") or []]
 
 
-def convert_task(task: dict[str, Any], world: dict[str, Any]) -> dict[str, Any]:
+def convert_task(task: dict[str, Any], world: dict[str, Any], *, revision: str = DATASET_REVISION) -> dict[str, Any]:
     """Keep task-visible fields separate from held-out verifier metadata."""
     foundry_services = sorted(
         {SERVICE_MAP[app["service_name"]] for app in world.get("apps") or [] if app.get("service_name") in SERVICE_MAP}
@@ -96,6 +100,7 @@ def convert_task(task: dict[str, Any], world: dict[str, Any]) -> dict[str, Any]:
         "task_input_files": task.get("task_input_files"),
         "domain": task.get("domain"),
         "foundry_services": foundry_services,
+        DATASET_REVISION_KEY: revision,
         "verifier_metadata": {
             "task_name": task.get("task_name"),
             "expected_output": task.get("expected_output"),
@@ -106,11 +111,18 @@ def convert_task(task: dict[str, Any], world: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def prepare_rows(tasks_path: Path, worlds_path: Path, output: Path, *, limit: int | None = None) -> int:
+def prepare_rows(
+    tasks_path: Path,
+    worlds_path: Path,
+    output: Path,
+    *,
+    limit: int | None = None,
+    revision: str = DATASET_REVISION,
+) -> int:
     tasks = json.loads(tasks_path.read_text(encoding="utf-8"))
     worlds = {world["world_id"]: world for world in json.loads(worlds_path.read_text(encoding="utf-8"))}
     rows = [
-        convert_task(task, worlds.get(task["world_id"], {}))
+        convert_task(task, worlds.get(task["world_id"], {}), revision=revision)
         for task in tasks
         if task["world_id"] not in EXCLUDED_WORLD_IDS
     ]
@@ -123,7 +135,13 @@ def prepare_rows(tasks_path: Path, worlds_path: Path, output: Path, *, limit: in
     return len(rows)
 
 
-def prefetch_worlds(worlds_path: Path, *, cache_dir: Path, hf_token: str | None = None) -> int:
+def prefetch_worlds(
+    worlds_path: Path,
+    *,
+    cache_dir: Path,
+    hf_token: str | None = None,
+    revision: str = DATASET_REVISION,
+) -> int:
     """Download every unique world ZIP into the offline cache used at runtime."""
     from huggingface_hub import hf_hub_download
 
@@ -135,6 +153,7 @@ def prefetch_worlds(worlds_path: Path, *, cache_dir: Path, hf_token: str | None 
             "repo_id": DATASET_REPO,
             "filename": f"world_files_zipped/{world_id}.zip",
             "repo_type": "dataset",
+            "revision": revision,
             "cache_dir": str(cache_dir),
         }
         if hf_token:
@@ -143,7 +162,13 @@ def prefetch_worlds(worlds_path: Path, *, cache_dir: Path, hf_token: str | None 
     return len(world_ids)
 
 
-def prefetch_task_files(tasks_path: Path, *, cache_dir: Path, hf_token: str | None = None) -> int:
+def prefetch_task_files(
+    tasks_path: Path,
+    *,
+    cache_dir: Path,
+    hf_token: str | None = None,
+    revision: str = DATASET_REVISION,
+) -> int:
     """Download all task-specific attachments into the runtime's offline cache."""
     from huggingface_hub import snapshot_download
 
@@ -162,6 +187,7 @@ def prefetch_task_files(tasks_path: Path, *, cache_dir: Path, hf_token: str | No
     kwargs: dict[str, Any] = {
         "repo_id": DATASET_REPO,
         "repo_type": "dataset",
+        "revision": revision,
         "cache_dir": str(cache_dir),
         "allow_patterns": [f"task_files/{task_id}/**" for task_id in task_ids],
     }
@@ -186,27 +212,41 @@ def prepare(
     world_cache_dir: Path = WORLD_CACHE_DIR,
     task_files_cache_dir: Path = TASK_FILES_CACHE_DIR,
     hf_token: str | None = None,
+    revision: str = DATASET_REVISION,
 ) -> Path:
-    """Prepare Gym rows and the offline world cache required for rollouts."""
+    """Prepare Gym rows and the offline world cache required for rollouts, all from one dataset revision."""
     if tasks_path is None or worlds_path is None:
         from huggingface_hub import hf_hub_download
 
         download_kwargs: dict[str, Any] = {
             "repo_id": DATASET_REPO,
             "repo_type": "dataset",
+            "revision": revision,
         }
         if hf_token:
             download_kwargs["token"] = hf_token
         tasks_path = Path(hf_hub_download(filename="tasks_and_rubrics.json", **download_kwargs))
         worlds_path = Path(hf_hub_download(filename="world_descriptions.json", **download_kwargs))
 
-    count = prepare_rows(tasks_path, worlds_path, output, limit=limit)
-    print(f"wrote {count} Apex Agents rows to {output}")
-    world_count = prefetch_worlds(worlds_path, cache_dir=world_cache_dir, hf_token=hf_token)
+    count = prepare_rows(tasks_path, worlds_path, output, limit=limit, revision=revision)
+    print(f"wrote {count} Apex Agents rows from {DATASET_REPO}@{revision} to {output}")
+    world_count = prefetch_worlds(worlds_path, cache_dir=world_cache_dir, hf_token=hf_token, revision=revision)
     print(f"cached {world_count} Apex Agents world ZIPs")
-    task_file_count = prefetch_task_files(tasks_path, cache_dir=task_files_cache_dir, hf_token=hf_token)
+    task_file_count = prefetch_task_files(
+        tasks_path, cache_dir=task_files_cache_dir, hf_token=hf_token, revision=revision
+    )
     print(f"cached attachments for {task_file_count} Apex Agents tasks")
     return output
+
+
+def is_prepared_data_current(jsonl_fpath: str | Path) -> bool:
+    """Whether every prepared row records the pinned revision; ``gym eval prepare`` prepares again otherwise."""
+    path = Path(jsonl_fpath)
+    if not path.is_file():
+        return False
+    with path.open(encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
+    return bool(rows) and all(row.get(DATASET_REVISION_KEY) == DATASET_REVISION for row in rows)
 
 
 def main() -> None:
@@ -217,6 +257,11 @@ def main() -> None:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--world-cache-dir", type=Path, default=WORLD_CACHE_DIR)
     parser.add_argument("--task-files-cache-dir", type=Path, default=TASK_FILES_CACHE_DIR)
+    parser.add_argument(
+        "--revision",
+        default=DATASET_REVISION,
+        help="Dataset commit for every download; --tasks and --worlds must come from the same commit",
+    )
     args = parser.parse_args()
     if (args.tasks is None) != (args.worlds is None):
         parser.error("--tasks and --worlds must be supplied together")
@@ -228,6 +273,7 @@ def main() -> None:
         world_cache_dir=args.world_cache_dir,
         task_files_cache_dir=args.task_files_cache_dir,
         hf_token=get_hf_token(),
+        revision=args.revision,
     )
 
 

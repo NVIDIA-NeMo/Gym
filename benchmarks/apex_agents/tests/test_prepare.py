@@ -2,12 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+from pathlib import Path
 
+import pytest
+
+from benchmarks.apex_agents import prepare as prepare_module
 from benchmarks.apex_agents.prepare import (
+    DATASET_REVISION,
     EXCLUDED_WORLD_IDS,
     convert_task,
+    is_prepared_data_current,
     prefetch_task_files,
     prefetch_worlds,
+    prepare,
     prepare_rows,
 )
 
@@ -73,6 +80,7 @@ def test_prefetch_worlds_downloads_each_unique_world_once(monkeypatch, tmp_path)
             "repo_id": "mercor/apex-agents",
             "filename": "world_files_zipped/world-a.zip",
             "repo_type": "dataset",
+            "revision": DATASET_REVISION,
             "cache_dir": str(tmp_path / "cache"),
             "token": "hf_test_token",
         },
@@ -80,6 +88,7 @@ def test_prefetch_worlds_downloads_each_unique_world_once(monkeypatch, tmp_path)
             "repo_id": "mercor/apex-agents",
             "filename": "world_files_zipped/world-b.zip",
             "repo_type": "dataset",
+            "revision": DATASET_REVISION,
             "cache_dir": str(tmp_path / "cache"),
             "token": "hf_test_token",
         },
@@ -132,6 +141,7 @@ def test_prefetch_task_files_downloads_all_needed_attachments_once(monkeypatch, 
         {
             "repo_id": "mercor/apex-agents",
             "repo_type": "dataset",
+            "revision": DATASET_REVISION,
             "cache_dir": str(tmp_path / "cache"),
             "allow_patterns": ["task_files/task_a/**", "task_files/task_b/**"],
             "token": "hf_test_token",
@@ -162,3 +172,76 @@ def test_prepare_rows_excludes_external_dependency_worlds_before_limit(tmp_path)
 
     assert count == 1
     assert json.loads(output.read_text(encoding="utf-8"))["task_id"] == "included"
+
+
+def test_the_pinned_revision_is_a_full_commit_hash() -> None:
+    assert len(DATASET_REVISION) == 40 and int(DATASET_REVISION, 16) >= 0
+
+
+@pytest.mark.parametrize("revision", [DATASET_REVISION, "0123456789abcdef0123456789abcdef01234567"])
+def test_every_download_reads_one_revision_and_rows_record_it(monkeypatch, tmp_path: Path, revision: str) -> None:
+    tasks = [
+        {
+            "task_id": "task_a",
+            "world_id": "world-kept",
+            "task_input_files": "snap_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "prompt": "Do it",
+            "rubric": [],
+        }
+    ]
+    source = tmp_path / "hub"
+    source.mkdir()
+    (source / "tasks_and_rubrics.json").write_text(json.dumps(tasks), encoding="utf-8")
+    (source / "world_descriptions.json").write_text(json.dumps([{"world_id": "world-kept"}]), encoding="utf-8")
+    (source / "task_files" / "task_a").mkdir(parents=True)
+    calls: list[dict] = []
+
+    def fake_hf_hub_download(**kwargs):
+        calls.append(kwargs)
+        return str(source / kwargs["filename"])
+
+    def fake_snapshot_download(**kwargs):
+        calls.append(kwargs)
+        return str(source)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_hf_hub_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
+    output = tmp_path / "data" / "rows.jsonl"
+
+    prepare(
+        output=output,
+        world_cache_dir=tmp_path / "worlds",
+        task_files_cache_dir=tmp_path / "task_files",
+        revision=revision,
+    )
+
+    # The task list, the world descriptions, every world and the attachments: one commit for all of them.
+    assert [call.get("filename", "task_files") for call in calls] == [
+        "tasks_and_rubrics.json",
+        "world_descriptions.json",
+        "world_files_zipped/world-kept.zip",
+        "task_files",
+    ]
+    assert {call["revision"] for call in calls} == {revision}
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["dataset_revision"] for row in rows] == [revision]
+
+
+def test_prepared_data_is_current_only_at_the_pinned_revision(tmp_path: Path) -> None:
+    path = tmp_path / "rows.jsonl"
+    assert not is_prepared_data_current(path)
+    path.write_text("", encoding="utf-8")
+    assert not is_prepared_data_current(path)
+    path.write_text(json.dumps({"task_id": "a", "dataset_revision": DATASET_REVISION}) + "\n", encoding="utf-8")
+    assert is_prepared_data_current(path)
+    # Rows prepared before the revision was recorded, or from another one, are prepared again.
+    path.write_text(json.dumps({"task_id": "a"}) + "\n", encoding="utf-8")
+    assert not is_prepared_data_current(path)
+    path.write_text(json.dumps({"task_id": "a", "dataset_revision": "0" * 40}) + "\n", encoding="utf-8")
+    assert not is_prepared_data_current(path)
+
+
+def test_the_runtime_defaults_to_the_prepared_revision() -> None:
+    from resources_servers.apex_agents.app import DEFAULT_DATASET_REVISION
+
+    assert DEFAULT_DATASET_REVISION == prepare_module.DATASET_REVISION
