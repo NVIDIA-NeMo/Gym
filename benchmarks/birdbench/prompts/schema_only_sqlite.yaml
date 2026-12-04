@@ -2,7 +2,8 @@
 # by BIRD's column descriptions. Use with rows prepared with `prompt_format=schema_only` (eval.sh --prompt-format).
 #
 ### Code provenance: this prompt is auto-ontology-eval's schema-only control arm (SYSTEM_PROMPT and _user_prompt in
-### ontology_sql_eval/gym/tasks.py at e727e4d6e, https://github.com/NVIDIA/auto-ontology-eval, Apache-2.0). Its first
+### ontology_sql_eval/gym/tasks.py at commit e727e4d6e1e198355099de4803590bb3681793a4,
+### https://github.com/NVIDIA/auto-ontology-eval, Apache-2.0). Its first
 ### sentence is bird_sql's original prompt. It names the engine only, with no dialect tips. Keep it byte-identical:
 ### the same model then scores the same here as in auto-ontology-eval's runs.
 
