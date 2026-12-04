@@ -27,10 +27,12 @@ from typing import Any, ClassVar, Dict, List, Optional, Union
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
+from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, Field, PositiveFloat, PositiveInt, PrivateAttr
 
 from nemo_gym.agents import SandboxPythonRuntime, SandboxRuntimeInstallError, probe_sandbox_platform
 from nemo_gym.config import ConfigError, ModelServerRef, get_global_config_dict
+from nemo_gym.config.global_config import agents_by_resources_server
 from nemo_gym.core import (
     JUDGE_UNPARSEABLE,
     PROVIDER_REQUEST_FAILED,
@@ -553,12 +555,19 @@ Example output: "My final verdict is different [[A!=B]]"."""
         )
 
     def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-
-        # Additional server routes go here! e.g.:
-        # app.post("/get_weather")(self.get_weather)
-
-        return app
+        config = getattr(self.server_client, "global_config_dict", None)
+        if self.config.own_verifier_sandbox is None and isinstance(config, DictConfig):
+            agents = agents_by_resources_server(config).get(self.config.name, [])
+            for name, block in config.items_ex(resolve=False):
+                if not isinstance(block, DictConfig):
+                    continue
+                relay_agent = OmegaConf.select(block, "environment_servers.legacy_agent.agent_server.name")
+                if relay_agent in agents:
+                    raise ConfigError(
+                        f"{name} uses legacy_agent, which cannot lend a sandbox to {self.config.name}. "
+                        "Use a native environment with verifier_sandbox or configure own_verifier_sandbox."
+                    )
+        return super().setup_webserver()
 
     def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's sandbox starts from ``verifier_sandbox_image``; the check's runtime is uploaded into it."""

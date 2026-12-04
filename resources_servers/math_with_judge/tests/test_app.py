@@ -39,7 +39,7 @@ from sympy.parsing import sympy_parser
 from nemo_gym.agents import SandboxRuntimeInstallError
 from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef
+from nemo_gym.config import ConfigError, ModelServerRef
 from nemo_gym.config.global_config import scoped_global_config_dict
 from nemo_gym.core import (
     JUDGE_UNPARSEABLE,
@@ -1870,6 +1870,14 @@ class TestLentSandboxCheck:
         )
         # A lent sandbox replaces this server's own child process; it must never run here.
         return server
+
+    @mark.parametrize("environment", ["nemo_fabric_deepagents_math", "simple_strands_math"])
+    def test_legacy_recipe_without_a_verifier_fails_at_startup(self, server, environment: str) -> None:
+        root = Path(__file__).resolve().parents[3]
+        server.config.name = "math_with_judge"
+        server.server_client.global_config_dict = OmegaConf.load(root / "environments" / environment / "config.yaml")
+        with raises(ConfigError, match=f"{environment}_environment_server uses legacy_agent"):
+            server.setup_webserver()
 
     @staticmethod
     def _request(answer: str) -> LibraryJudgeMathVerifyRequest:
