@@ -1040,18 +1040,19 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         app.post("/close_session")(self.close_resources_session)
         if self._prepares_sandbox():
             app.post(PREPARE_SANDBOX_PATH)(self._prepare_sandbox_endpoint)
+        app.post("/verify")(self.verification_endpoint())
+
+    def verification_endpoint(self) -> Callable[..., Any]:
+        """The HTTP verifier and the observations produced where grading runs."""
         config = getattr(self.server_client, "global_config_dict", {})
-        # Wrapped outside judge_failsafe so the span covers the failsafe's own handling too.
-        app.post("/verify")(
-            traced_verify_endpoint(
-                observe_verifier(
-                    judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
-                    enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
-                    verifier_name=self.config.name,
-                    uninstrumented_models=self.grading_may_use_uninstrumented_model,
-                ),
-                static_attributes={"nemo.gym.server.name": self.config.name},
-            )
+        return traced_verify_endpoint(
+            observe_verifier(
+                judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
+                enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
+                verifier_name=self.config.name,
+                uninstrumented_models=self.grading_may_use_uninstrumented_model,
+            ),
+            static_attributes={"nemo.gym.server.name": self.config.name},
         )
 
     def judge_failure_placeholder_reward(self) -> float:

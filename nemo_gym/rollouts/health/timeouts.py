@@ -132,7 +132,7 @@ LEGACY_TIMEOUT_SIGNALS = (
     LegacySignal(
         "termination.reason",
         "timeout",
-        "resources_servers/terminal_bench_4/app.py",
+        "environment_servers/terminal_bench_4/sessions.py",
         'session.termination = AgentTermination(reason="timeout"',
     ),
 )

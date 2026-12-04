@@ -40,6 +40,7 @@ from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
 from uuid import uuid4
 
+import anyio
 from fastapi import Request
 from openai.types.responses import ResponseInputTextParam
 from pydantic import BaseModel, ConfigDict, Field, FilePath, model_validator
@@ -982,6 +983,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
     async def _start_sandbox(
         self,
         sandbox_id: Optional[str] = None,
+        sandbox_descriptor: Optional[dict[str, Any]] = None,
         workdir: Optional[str] = None,
         provider_options: Optional[Dict[str, Any]] = None,
     ) -> AsyncSandbox:
@@ -993,11 +995,12 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         )
         provider_default_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
 
-        if sandbox_id:
+        if sandbox_descriptor or sandbox_id:
             if self.config.network_access != "inherit":
                 raise ValueError("Cannot verify network policy on an externally supplied sandbox")
             sandbox = await AsyncSandbox.connect(
-                {"sandbox_id": sandbox_id, "workdir": workdir}, provider=resolved_sandbox_provider
+                sandbox_descriptor or {"sandbox_id": sandbox_id, "workdir": workdir},
+                provider=resolved_sandbox_provider,
             )
             return sandbox
 
@@ -2426,6 +2429,11 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             seed_session_result = await seed_session_response.json()
             sandbox = await self._start_sandbox(
                 sandbox_id=seed_session_result.get("sandbox_handle"),
+                **(
+                    {"sandbox_descriptor": seed_session_result["sandbox_descriptor"]}
+                    if seed_session_result.get("sandbox_descriptor")
+                    else {}
+                ),
                 workdir=seed_session_result.get("workdir"),
                 provider_options=body.sandbox_provider_options,
             )
@@ -2498,6 +2506,18 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             try:
                 if body.ng_sandbox_access is not None:
                     await sandbox.disconnect()
+                elif seed_session_result.get("sandbox_descriptor"):
+                    with anyio.CancelScope(shield=True):
+                        try:
+                            close = await self.server_client.post(
+                                server_name=self.config.resources_server.name,
+                                url_path="/close_session",
+                                cookies=cookies,
+                                json={},
+                            )
+                            await raise_for_status(close)
+                        finally:
+                            await sandbox.disconnect()
                 else:
                     await sandbox.stop()
             except Exception:

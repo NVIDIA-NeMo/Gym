@@ -1617,6 +1617,51 @@ the check."""
                         resource.pop(key, None)
                 resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
 
+    def _place_swe_pro_workspaces(self, config: DictConfig) -> None:
+        """Host each Pro deployment's task allocation, patch capture and verifier retries on one Environment Server."""
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            for kind, resource in (instance.get("resources_servers") or {}).items():
+                if kind not in {"swebench_pro", "swebench_pro_v2"} or not resource.get("sandbox_provider"):
+                    continue
+                owner_name = f"{name}_workspace_environment"
+                if owner_name in config:
+                    raise ConfigError(f"{name}: workspace Environment Server name {owner_name!r} is already in use")
+                # Dataset routing, the published URL and agent compatibility belong to the public interface.
+                # The owner must serialize concurrent operations on a trial, including retries after a lost seed.
+                owner_keys = (
+                    "sandbox_provider",
+                    "sandbox_config",
+                    "task_network_policy",
+                    "image_template",
+                    "image_repository",
+                    "is_verifying_golden_patch",
+                    "apply_anti_cheating",
+                    "prefetch_go_modules",
+                    "evaluation_timeout",
+                    "inconclusive_verification_retries",
+                    "verification_attempt_timeout",
+                    "verification_total_timeout",
+                    "verification_stop_timeout",
+                    "environment_repairs",
+                    "session_close_retry_window_seconds",
+                )
+                declared = OmegaConf.to_container(resource, resolve=False)
+                owner = {key: declared[key] for key in owner_keys if key in declared}
+                owner.update(
+                    entrypoint="v2.py" if kind == "swebench_pro_v2" else "app.py",
+                    resources_name=name,
+                    num_workers=resource.get("num_workers"),
+                )
+                with open_dict(config):
+                    config[owner_name] = {"environment_servers": {"swebench_pro": owner}}
+                with open_dict(resource):
+                    for key in owner_keys:
+                        if key != "session_close_retry_window_seconds":
+                            resource.pop(key, None)
+                    resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+
     def _place_swe_patch_graders(self, config: DictConfig) -> None:
         """Give each SWE deployment an independent workspace and session for grading captured patches."""
         for name, instance in list(config.items_ex(resolve=False)):
@@ -2295,6 +2340,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._place_task_sandboxes(global_config_dict)
         self._place_session_harness_sandboxes(global_config_dict)
         self._place_terminal_bench_workspaces(global_config_dict)
+        self._place_swe_pro_workspaces(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):

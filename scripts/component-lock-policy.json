@@ -9,6 +9,11 @@
       "pyarrow>=25.0.1,<26"
     ]
   },
+  "environment_servers/terminal_bench_4": {
+    "override-dependencies": [
+      "pathspec"
+    ]
+  },
   "resources_servers/agentic_mme": {
     "override-dependencies": [
       "opencv-python-headless==5.0.0.93"

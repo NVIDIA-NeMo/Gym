@@ -1,8 +1,10 @@
 # SWE-bench Pro
 
-This resources server evaluates patches for the public
-[ScaleAI SWE-bench Pro](https://huggingface.co/datasets/ScaleAI/SWE-bench_Pro) benchmark with NeMo Gym
-`AsyncSandbox` providers.
+The Resources Server exposes the dataset and its seed, verify and close endpoints.
+The SWE-bench Pro Environment Server creates each task workspace, captures its patch,
+and starts a separate verifier workspace for each grading attempt. It closes both
+workspaces. The agent can disconnect and reconnect to its task during the trial.
+This also applies to Pro v2, which uses the image digest pinned in its dataset.
 
 The integration follows the evaluator from
 [`scaleapi/SWE-bench_Pro-os`](https://github.com/scaleapi/SWE-bench_Pro-os/tree/ca10a60a5fcae51e6948ffe1485d4153d421e6c5):

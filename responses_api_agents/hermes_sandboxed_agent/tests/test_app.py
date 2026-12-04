@@ -423,10 +423,7 @@ async def test_run_cookies_descriptor_reward_and_cleanup(
     assert agent.server_client.post.call_args.kwargs["cookies"] == {"original": "cookie", "session": "seeded"}
     connected.assert_awaited_once_with({"sandbox_id": "box"}, provider=provider)
     provider.aclose.assert_awaited_once()
-    assert sandbox.stop.await_count == (1 if failed_endpoint in ("/close_session", "/cleanup_timeout") else 0)
-    if sandbox.stop.await_count:
-        # The fallback stop is bounded by the cleanup limit, not only by the sandbox's own default.
-        sandbox.stop.assert_awaited_once_with(timeout_s=agent.config.cleanup_timeout)
+    sandbox.stop.assert_not_awaited()
 
 
 @pytest.mark.asyncio
