@@ -153,6 +153,7 @@ def test_restricted_agent_profile_keeps_its_network_boundary_on_preconfigured_en
     "harness,network,transports,expected_tools,minimum_ttl",
     [
         ("pool_agent", "inherit", [], [], 2400),
+        ("langchain_deepagents_agent", "inherit", [], [], 14100),
         ("openhands_agent", "model_and_tools", ["mcp"], ["grader"], 3600),
         ("openclaw_agent", "model_and_tools", ["direct_http"], [], 181),
         ("hermes_agent", "model_and_tools", ["mcp"], ["grader"], 23100),
@@ -173,6 +174,8 @@ def test_workspace_profile_applies_only_the_harnesses_consumed_hosts_and_its_run
         "model_server": {"type": "responses_api_models", "name": "model"},
         "sandbox_config": {"image": "offline-image", "workdir": "/project", "metadata": {"team": "gym"}},
     }
+    if harness == "langchain_deepagents_agent":
+        agent["tool_profile"] = "builtin"
     if harness == "copilot_agent":
         agent["copilot_binary"] = "/opt/copilot"
     cfg = OmegaConf.create(

@@ -68,14 +68,8 @@ from nemo_gym.core import (
     report_for_current_request,
     sdk_error_details,
 )
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    SandboxSpec,
-    create_provider,
-    resolve_provider_config,
-    resolve_provider_metadata,
-)
-from nemo_gym.server_runtime import is_retryable_dependency_status
+from nemo_gym.sandbox import create_provider, resolve_provider_config
+from nemo_gym.server_runtime import BorrowedSandbox, is_retryable_dependency_status
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.langchain_deepagents_agent.responses_chat_model import is_context_limit
@@ -146,10 +140,10 @@ class DeepAgentsAgentConfig(SimpleAgentConfig):
         description="Maximum concurrent sandbox runs of the builtin profile; search runs are unbounded",
     )
     sandbox_provider: Optional[str] = Field(
-        default=None, description="Sandbox provider config to start a sandbox from when the session lends none."
+        default=None, description="Workspace provider placed on the Environment Server during composition."
     )
     sandbox_config: dict[str, Any] = Field(
-        default_factory=dict, description="SandboxSpec fields for a sandbox started from sandbox_provider."
+        default_factory=dict, description="Workspace settings applied by the Environment Server."
     )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     sandbox_runner_timeout_seconds: float = Field(
@@ -328,15 +322,12 @@ class DeepAgentsAgent(SimpleAgent):
             )
         access = body.sandbox_access
         if access is None:
-            if self.config.sandbox_provider is None:
-                raise AgentSeedRejectedError("Sandboxed DeepAgents requires sandbox_access or a sandbox_provider")
-            provider_ref, workdir = self.config.sandbox_provider, self.config.sandbox_config["workdir"]
-        else:
-            if access.user is not None:
-                raise AgentSeedRejectedError("Sandboxed DeepAgents does not support a sandbox user override")
-            if not PurePosixPath(access.workdir).is_absolute():
-                raise AgentSeedRejectedError("Sandboxed DeepAgents requires an absolute sandbox workdir")
-            provider_ref, workdir = access.connection.provider_config_ref, access.workdir
+            raise AgentSeedRejectedError("Sandboxed DeepAgents requires sandbox_access from the Environment Server")
+        if access.user is not None:
+            raise AgentSeedRejectedError("Sandboxed DeepAgents does not support a sandbox user override")
+        if not PurePosixPath(access.workdir).is_absolute():
+            raise AgentSeedRejectedError("Sandboxed DeepAgents requires an absolute sandbox workdir")
+        provider_ref, workdir = access.connection.provider_config_ref, access.workdir
         try:
             global_config = get_global_config_dict()
             provider_config = resolve_provider_config(provider_ref, global_config)
@@ -345,30 +336,13 @@ class DeepAgentsAgent(SimpleAgent):
                 self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
                 provider_name=next(iter(provider_config), None),
             )
-            spec = None
-            if access is None:
-                sandbox_config = dict(self.config.sandbox_config)
-                # Provider TTLs outlive this server; reserve ten minutes for setup and cleanup.
-                sandbox_config.setdefault(
-                    "ttl_s",
-                    self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
-                )
-                sandbox_config["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **(sandbox_config.get("metadata") or {}),
-                    "gym-agent": "deepagents",
-                    "gym-session": body.agent_session_id[:63],
-                    "gym-rollout": body.episode_id.capture_key[:63],
-                }
-                spec = SandboxSpec(**sandbox_config)
             provider = create_provider(provider_config)
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
         try:
-            if access is None:
-                sandbox = AsyncSandbox(provider)
-            else:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(
+                access.connection.descriptor, provider=provider, owns_provider=True
+            )
         except BaseException:
             # Cleanup must not replace the original connection/start failure.
             try:
@@ -394,16 +368,13 @@ class DeepAgentsAgent(SimpleAgent):
                 sandbox=sandbox,
                 workdir=workdir,
                 session_dir=f"/tmp/nemo-gym-deepagents-sessions/{uuid4().hex}",
-                owns_sandbox=access is None,
+                owns_sandbox=False,
                 harness="DeepAgents",
             ),
             sandbox_provider=sandbox.provider_name,
             sandbox_id=sandbox.sandbox_id,
         )
         try:
-            if access is None:
-                await sandbox.start(spec)
-                state.sandbox_id = sandbox.sandbox_id
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:

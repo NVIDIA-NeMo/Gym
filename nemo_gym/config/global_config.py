@@ -1733,6 +1733,8 @@ the check."""
                     package, entrypoint = "partner_if_swe", "app.py"
                 elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "opencode_search", "app.py"
+                elif kind in {"job_bench", "workspace_bench"} and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = kind, "app.py"
                 elif kind in variants and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "swe_repository", f"{kind}.py"
                 else:
@@ -1939,6 +1941,7 @@ the check."""
             for agent in self._agent_instances(config)
             if agent.agent_type
             in {
+                "langchain_deepagents_agent",
                 "pool_agent",
                 "openclaw_agent",
                 "hermes_agent",
@@ -1972,6 +1975,8 @@ the check."""
                     continue
                 legacy = agent.agent_type in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}
                 profile = agent.server_config
+                if agent.agent_type == "langchain_deepagents_agent" and profile.get("tool_profile") != "builtin":
+                    raise ConfigError(f"{agent.name}: sandbox_provider requires tool_profile=builtin")
                 if agent.agent_type == "opencode_sandboxed_agent":
                     # These host judges can seed a legacy relay without allocating their own sandbox.
                     reference = (profile.get("resources_server") or {}).get("name")
@@ -2064,6 +2069,7 @@ the check."""
                         + 600,
                     )
                 elif agent.agent_type in {
+                    "langchain_deepagents_agent",
                     "pool_agent",
                     "cline_agent",
                     "copilot_agent",
@@ -2072,6 +2078,12 @@ the check."""
                     "browsecomp_agent",
                 }:
                     setup_key, setup_default, run_key, run_default = {
+                        "langchain_deepagents_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            12600,
+                        ),
                         "pool_agent": ("setup_timeout", 900, "timeout", 900),
                         "cline_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
                         "copilot_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),

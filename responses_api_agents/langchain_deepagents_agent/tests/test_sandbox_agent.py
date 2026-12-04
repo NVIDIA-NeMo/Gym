@@ -111,7 +111,7 @@ def _sandbox_record(close) -> SimpleNamespace:
             ),
             "Sandboxed DeepAgents does not support required tool access: task",
         ),
-        (_seed(), "Sandboxed DeepAgents requires sandbox_access or a sandbox_provider"),
+        (_seed(), "Sandboxed DeepAgents requires sandbox_access from the Environment Server"),
         (_seed(sandbox_access=_access(user="agent")), "Sandboxed DeepAgents does not support a sandbox user override"),
         (_seed(sandbox_access=_access("app")), "Sandboxed DeepAgents requires an absolute sandbox workdir"),
     ],
@@ -194,7 +194,7 @@ def runtime(tmp_path, monkeypatch) -> Path:
 
 @pytest.fixture
 async def lent_sandbox(tmp_path, monkeypatch):
-    """A running task sandbox owned by the test (the Resources Server's role), with a task file in its workdir."""
+    """A running task sandbox owned by the test (the Environment Server's role), with a task file in its workdir."""
     register_provider("lendable_local", _LendableLocalProvider, override=True)
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {"lender": {"lendable_local": {}}})
     # The lendable provider shares the host's network as the local one does.
@@ -356,24 +356,11 @@ async def test_a_rollout_stop_ends_the_run_as_a_marked_timeout(lent_sandbox, run
     assert json.loads(response.metadata[ROLLOUT_STOP_METADATA_KEY]) == {"reason": None}
 
 
-@linux_only
-async def test_a_started_sandbox_is_stopped_at_close(tmp_path, runtime, monkeypatch):
-    workdir = tmp_path / "owned"
-    workdir.mkdir()
-    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
-    model = _model(monkeypatch, [[text("done")]])
-    agent = _agent(sandbox_provider="sandbox", sandbox_config={"workdir": str(workdir)})
-    try:
-        state = await agent._seed_agent_session_state(_seed())
-        response = await asyncio.wait_for(
-            agent._run_in_sandbox(NeMoGymResponseCreateParamsNonStreaming(input="Do the task."), state), 120
-        )
-        await asyncio.wait_for(agent._close_agent_session_state(state), 60)
-    finally:
-        model.close()
+async def test_seed_without_a_grant_cannot_allocate_even_with_a_provider(tmp_path):
+    from nemo_gym.agents import check_agent_seed_rejected
 
-    assert response.status == "completed"
-    assert state.session.owns_sandbox and state.session.sandbox_stopped
+    agent = _agent(sandbox_provider="sandbox", sandbox_config={"workdir": str(tmp_path)})
+    assert "Environment Server" in check_agent_seed_rejected(agent.setup_webserver(), _seed())
 
 
 async def test_a_request_with_its_own_tools_is_refused(lent_sandbox, runtime):
@@ -393,16 +380,15 @@ async def test_a_request_with_its_own_tools_is_refused(lent_sandbox, runtime):
 
 
 @pytest.mark.parametrize("provider_config", [{"missing_provider": {}}, {"local": 17}])
-@pytest.mark.parametrize("borrowed", [False, True])
-def test_invalid_provider_configuration_is_a_final_seed_refusal(monkeypatch, provider_config, borrowed):
+def test_invalid_provider_configuration_is_a_final_seed_refusal(monkeypatch, provider_config):
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {"lender": provider_config})
     monkeypatch.setattr(app, "assert_model_url_reachable_from_sandbox", lambda *args, **kwargs: None)
     monkeypatch.setattr(DeepAgentsAgent, "resolve_model_base_url", lambda *args, **kwargs: "http://model:8000/v1")
     connect, start = AsyncMock(), AsyncMock()
     monkeypatch.setattr(AsyncSandbox, "connect", connect)
     monkeypatch.setattr(AsyncSandbox, "start", start)
-    agent = _agent(**({} if borrowed else {"sandbox_provider": "lender", "sandbox_config": {"workdir": "/app"}}))
-    seed = _seed(sandbox_access=_access()) if borrowed else _seed()
+    agent = _agent()
+    seed = _seed(sandbox_access=_access())
 
     from nemo_gym.agents import check_agent_seed_rejected
 
@@ -554,12 +540,11 @@ async def test_rejected_tools_do_not_bind_the_session(lent_sandbox, runtime, mon
         model.close()
 
 
-@pytest.mark.parametrize("owned", [False, True])
-async def test_retirement_releases_sandbox_and_retries_failed_cleanup(lent_sandbox, runtime, monkeypatch, owned):
+async def test_retirement_releases_sandbox_and_retries_failed_cleanup(lent_sandbox, runtime, monkeypatch):
     _, access = lent_sandbox
-    agent = _agent(sandbox_provider="lender", sandbox_config={"workdir": access.workdir}) if owned else _agent()
+    agent = _agent()
     request = _request()
-    await agent.seed_agent_session(request, _seed(**({} if owned else {"sandbox_access": access})))
+    await agent.seed_agent_session(request, _seed(sandbox_access=access))
     state = agent._require_agent_session("agent-session")
     original_close = state.close
     close = AsyncMock(side_effect=RuntimeError("retry cleanup"))
@@ -569,40 +554,24 @@ async def test_retirement_releases_sandbox_and_retries_failed_cleanup(lent_sandb
     assert agent._require_agent_session("agent-session") is state
     monkeypatch.setattr(state, "close", original_close)
     await agent.retire_agent_session("agent-session")
-    assert state.session.sandbox_stopped if owned else state.session.closed
+    assert state.session.closed and not state.session.sandbox_stopped
 
 
-async def test_owned_start_failure_retains_cleanup_handle_and_metadata(monkeypatch):
+async def test_failed_runtime_install_retains_a_grant_when_cleanup_needs_retry(lent_sandbox, runtime, monkeypatch):
     from nemo_gym.agents import AgentSessionSetupError
 
-    provider = SimpleNamespace(name="fake", aclose=AsyncMock())
-    fake = SimpleNamespace(
-        provider_name="fake", sandbox_id="created", start=AsyncMock(side_effect=RuntimeError("upload failed"))
-    )
-    monkeypatch.setattr(
-        app,
-        "get_global_config_dict",
-        lambda: {"sandbox": {"default_metadata": {"team": "eval", "priority": "default"}, "local": {}}},
-    )
-    monkeypatch.setattr(app, "create_provider", lambda config: provider)
-    monkeypatch.setattr(app, "AsyncSandbox", lambda provider: fake)
-    monkeypatch.setattr(app, "assert_model_url_reachable_from_sandbox", lambda *args, **kwargs: None)
-    monkeypatch.setattr(DeepAgentsAgent, "resolve_model_base_url", lambda *args, **kwargs: "http://model:8000/v1")
-    close = AsyncMock(side_effect=RuntimeError("stop failed"))
+    owner, access = lent_sandbox
+    original = RuntimeError("upload failed")
+    monkeypatch.setattr(sandbox.DeepAgentsSandboxSession, "install_runtime", AsyncMock(side_effect=original))
+    close = AsyncMock(side_effect=RuntimeError("disconnect failed"))
     monkeypatch.setattr(sandbox.DeepAgentsSandboxSession, "close", close)
-    agent = _agent(
-        sandbox_provider="sandbox", sandbox_config={"workdir": "/app", "metadata": {"priority": "explicit"}}
-    )
     with pytest.raises(AgentSessionSetupError) as failed:
-        await agent._seed_agent_session_state(_seed())
-    assert "upload failed" in str(failed.value.__cause__)
+        await _agent()._seed_agent_session_state(_seed(sandbox_access=access))
+    assert failed.value.error is original
+    assert failed.value.state.sandbox_id == owner.sandbox_id
+    assert not failed.value.state.session.owns_sandbox
     close.assert_awaited_once()
-    spec = fake.start.call_args.args[0]
-    assert spec.metadata["team"] == "eval"
-    assert spec.metadata["priority"] == "explicit"
-    assert spec.metadata["gym-agent"] == "deepagents"
-    assert spec.ttl_s > 0
-    provider.aclose.assert_not_awaited()
+    await failed.value.state.session.sandbox.disconnect()
 
 
 @pytest.mark.parametrize(

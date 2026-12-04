@@ -142,9 +142,9 @@ For Terminal-Bench 2.1, follow
 name `langchain_deepagents_sandbox_agent` and `resources_tool_transports: []`. The benchmark's `allowed_agents` does
 not list this agent yet, so start its servers with `--allow-unsupported-pairing`.
 
-- **Sandbox.** The session runs in the sandbox the resources server lends (`sandbox_access`, direct connections), or
-  in one the agent starts from `sandbox_provider` with an absolute `sandbox_config.workdir` and stops at close. Seed
-  refuses with HTTP 422 a session with neither, a `sandbox_access.user` override, a relative `workdir`, a *required*
+- **Sandbox.** The Environment Server creates the workspace and supplies its direct grant and absolute workdir.
+  The agent disconnects after capture. The Environment Server closes the workspace after grading. Seed refuses
+  a missing grant, a `sandbox_access.user` override, a relative `workdir`, a *required*
   tool grant (an optional one is skipped; keep `resources_tool_transports: []`), and a loopback Model Server URL
   for a provider whose sandboxes cannot reach the host's loopback.
 - **Runtime.** Seed installs a private Python with deepagents and its dependencies at this server's versions
