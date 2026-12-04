@@ -376,7 +376,8 @@ failed. A `/v1/responses` stream opens with keepalive events when its backend ca
 takes longer than 15 seconds. The call of such a stream keeps the `error_category` that the same failure has
 before the stream opens: a late 422 stays a `client_error`, a late 429 a `rate_limit`, and a late timeout on
 `/v1/chat/completions` a `timeout`. Its `status_code` is 200, the status that the client received, and
-`upstream_status_code` holds the HTTP status of the backend when the failure carries one. Its `failure_report`
+`upstream_status_code` holds the HTTP status of the backend when the failure carries one. `local_status_code`
+holds the status of an `HTTPException` that the model server raised itself. The call's `failure_report`
 selects the failure's Gym failure event, when it has one, with its causes. On `/v1/responses` this applies to
 an HTTP error of the backend and to an `HTTPException`. That route reports every other failure as
 `response.failed` with the status 200 before its stream opens too, so such a call is saved as `upstream_error`
