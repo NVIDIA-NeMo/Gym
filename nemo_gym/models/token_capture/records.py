@@ -293,8 +293,10 @@ class TokenEntry(OmitsAbsentIdentity):
     # ``None`` is reserved for compatibility callers that do not provide one.
     parent_resolution: ParentResolutionStatus | None = None
     # These fields make a committed entry visible to request-time resolution.
-    # The fingerprint identifies the model-authored output.
+    # The unprojected fingerprint identifies the model-authored output for terminal attribution.
     continuation_fingerprint: str = ""
+    # An opt-in projection can also supply a separate key for parent lookup.
+    parent_lookup_fingerprint: str = ""
     # The context fields verify the request that produced this call.
     continuation_context_len: int = 0
     continuation_context_digest: str = ""

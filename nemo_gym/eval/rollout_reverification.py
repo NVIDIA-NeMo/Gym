@@ -36,7 +36,12 @@ from pydantic import BaseModel, Field, PositiveFloat, TypeAdapter, ValidationErr
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
-from nemo_gym.artifacts.rollout_rows import NG_FAILURE_CLASS_KEY, NG_NO_PERSIST_KEY, _rollout_for_export
+from nemo_gym.artifacts.rollout_rows import (
+    NG_FAILURE_CLASS_KEY,
+    NG_NO_PERSIST_KEY,
+    _rollout_for_export,
+    _without_inline_media,
+)
 from nemo_gym.client.http_client import (
     get_response_json,
     is_global_aiohttp_client_request_debug_enabled,
@@ -787,12 +792,14 @@ def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: boo
     # Preserve only verifier inputs, not rewards or failure bookkeeping. SciCode's /verify grades the accumulated
     # per-sub-step solutions an agent sent, which a masked row keeps (the response holds only the last step), with the
     # usage accounting that travels through the verifier.
+    # MCP-Atlas judges the saved answer again under the rollout's own environment record.
     for key in (
         "deliverables_dir",
         "reference_ids",
         "solutions",
         "token_usage_version",
         "step_usage",
+        "mcp_atlas_environment",
         # A verifier that grades a saved source again needs the source, its SHA256 and its binding.
         "source_artifact",
         "source_sha256",
@@ -2076,7 +2083,12 @@ class RolloutReverificationHelper(BaseModel):
                 if no_persist and config.input_format != "atif":
                     # kill_shaped: don't write anywhere. Set-difference on resume
                     # naturally re-dispatches; per-task timeout bounds wallclock.
-                    pass
+                    # Say so as it happens, so the rollout is not an unexplained absence from the output. It is not
+                    # counted as dropped, because a resume grades it again.
+                    tqdm.write(
+                        "[rollout_reverification] rollout not recorded (kill-shaped); a resume verifies it again: "
+                        f"row={json.dumps(_rollout_request_debug_summary(row), sort_keys=True)}"
+                    )
                 elif no_persist or failure_class is not None:
                     # Ordinary failures go to the sidecar. ATIF also persists
                     # kill-shaped diagnostics because that mode cannot resume.
@@ -2084,7 +2096,7 @@ class RolloutReverificationHelper(BaseModel):
                     # contaminates the score.
                     failure_class = failure_class or ATIF_NO_PERSIST_FAILURE_CLASS
                     result[NG_FAILURE_CLASS_KEY] = failure_class
-                    serialized = orjson.dumps(result)
+                    serialized = orjson.dumps(_without_inline_media(result))
                     failure_counts[failure_class] += 1
                     # Every dropped rollout says so as it happens, as in rollout collection.
                     detail = str(result.get("_ng_failure_message") or result.get("error") or "")[:200]

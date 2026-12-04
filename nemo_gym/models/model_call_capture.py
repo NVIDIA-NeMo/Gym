@@ -23,30 +23,45 @@ A call is correlated by a /ng-rollout/<rollout_id>/v1/... base_url prefix, which
 """
 
 import asyncio
+import errno
 import fcntl
 import json
 import logging
 import os
 import re
+import shutil
 import time
-from contextlib import asynccontextmanager
+import warnings
+import zlib
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Any, Literal, NotRequired, Optional, TypedDict
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import orjson
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_gym.core.correlation import CorrelationPathError, client_session_id, resolve
-from nemo_gym.core.episode_context import VERIFIER_INVOCATION_HEADER, rollout_context
-from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
+from nemo_gym.core.episode_context import CALLER_SERVER_HEADER, VERIFIER_INVOCATION_HEADER, rollout_context
+from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog, StreamFailureReportReader
 from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
 from nemo_gym.models._checkpoint import (
+    _ANTHROPIC_PING,
     attach_capture_context,
     ledger_removal_refusal,
+)
+from nemo_gym.models.capture_format import (
+    BLOB_DIR_NAME,
+    CAPTURE_FORMAT_KEY,
+    CaptureDecodeError,
+    CaptureFormat,
+    CaptureReader,
+    DeltaCaptureWriter,
 )
 from nemo_gym.models.responses_streaming import (
     is_responses_lifecycle_chunk,
@@ -113,12 +128,34 @@ def note_finish_reason(request: Request, finish_reason: str | None) -> None:
     execution["finish_reason"] = finish_reason
 
 
+def note_stream_failure(request: Request, failure: BaseException) -> None:
+    """Note the failure that a route reports in the terminal event of a stream, which capture saves with the call.
+
+    Such a stream sent its HTTP status 200 before the backend call failed. Capture saves the call as it saves one
+    whose route raises the failure: with the failure's category and failure report, and with the HTTP status of the
+    backend beside the 200.
+    """
+    request.state.nemo_gym_stream_failure = failure
+
+
 class ModelCallCaptureConfig(BaseModel):
     """Run-wide model-call capture settings from Gym's global config."""
 
     observability_enabled: bool = False
     trajectory_schema_version: Literal["1.0", "2.0"] = "1.0"
     model_call_capture_dir: Optional[Path] = None
+    # Which model servers write evaluation capture records. None (the default) records every model server; a list
+    # records only the named servers, e.g. the judge and simulator servers and not the policy. Unlisted servers still
+    # strip the rollout prefix and keep token capture.
+    model_call_capture_servers: Optional[list[str]] = None
+    # Sample by logical rollout ID so all Gym attempts of a rollout share the same decision.
+    model_call_capture_sample_every: int = Field(default=1, ge=1)
+    # Stop recording new calls while the capture directory's filesystem has less free space than
+    # this (checked at most every 30 s per process). 0 disables the check.
+    model_call_capture_min_free_gib: float = Field(default=0.0, ge=0)
+    # How a capture file stores each call: ``full`` lines (the default), or ``delta`` lines that store only what
+    # earlier calls of the rollout did not already hold. See ``nemo_gym/models/capture_format.py``.
+    model_call_capture_format: CaptureFormat = "full"
 
     @model_validator(mode="after")
     def validate_capture_dir(self) -> "ModelCallCaptureConfig":
@@ -130,29 +167,148 @@ class ModelCallCaptureConfig(BaseModel):
             raise ValueError("model_call_capture_dir must be an absolute path")
         return self
 
+    def records_server(self, model_server_name: Optional[str]) -> bool:
+        """Whether this model server writes evaluation capture records."""
+        return self.model_call_capture_servers is None or model_server_name in self.model_call_capture_servers
 
+
+class _CaptureGate:
+    """Per-rollout sampling and a free-space floor for the evaluation capture store."""
+
+    _SPACE_CHECK_INTERVAL_S = 30.0
+
+    def __init__(self, root: Path, *, sample_every: int, min_free_gib: float) -> None:
+        self._root = root
+        self._sample_every = sample_every
+        self._min_free_bytes = int(min_free_gib * 2**30)
+        self._space_checked_at: Optional[float] = None
+        self._space_ok = True
+
+    @staticmethod
+    def group_of(capture_key: str) -> str:
+        try:
+            return EpisodeId.from_capture_key(capture_key).rollout_id
+        except ValueError:
+            # A caller can use an opaque correlation key outside Gym's episode ID grammar.
+            return capture_key
+
+    def samples(self, rollout_id: str) -> bool:
+        if self._sample_every <= 1:
+            return True
+        return zlib.crc32(self.group_of(rollout_id).encode()) % self._sample_every == 0
+
+    def has_space(self) -> bool:
+        if not self._min_free_bytes:
+            return True
+        now = time.monotonic()
+        if self._space_checked_at is None or now - self._space_checked_at >= self._SPACE_CHECK_INTERVAL_S:
+            self._space_checked_at = now
+            try:
+                stat = os.statvfs(self._root)
+                space_ok = stat.f_bavail * stat.f_frsize >= self._min_free_bytes
+            except OSError:
+                space_ok = False
+            if space_ok != self._space_ok:
+                logger.warning(
+                    "Model-call capture at %s %s: free space is %s the %.1f GiB floor.",
+                    self._root,
+                    "resumed" if space_ok else "paused",
+                    "back above" if space_ok else "below",
+                    self._min_free_bytes / 2**30,
+                )
+            self._space_ok = space_ok
+        return self._space_ok
+
+
+# Earlier Gym versions claimed each call with its own `<rollout id>.<call token>.capture.pending` file.
 _PENDING_SUFFIX = ".capture.pending"
+_CLAIMS_SUFFIX = ".capture.claims"
+_CLAIM_APPEND_ATTEMPTS = 5
+# A claims lock is held for one read or one append; a reader that waits longer counts the claims as outstanding.
+_CLAIMS_LOCK_WAIT_S = 5.0
+# A claims file this process cannot create or write, as in an archived run: no call can claim there either.
+_READ_ONLY_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
 
 
-def _pending_token(model_call_id: str) -> str:
-    """A filename-safe, dot-free token; the dot is the separator `has_pending` globs on."""
-    token = "".join(char if (char.isascii() and (char.isalnum() or char in "_-")) else "_" for char in model_call_id)
-    return token or "unknown"
+def _pending_marker_rollout_id(name: str) -> Optional[str]:
+    """The rollout id an earlier Gym version's pending marker names; its call token has no dot."""
+    if not name.endswith(_PENDING_SUFFIX):
+        return None
+    return name.removesuffix(_PENDING_SUFFIX).rsplit(".", 1)[0]
+
+
+def _is_live(handle: Any, path: Path) -> bool:
+    """Whether a locked file (a claims file, a capture) is still the one at ``path``, not one since deleted."""
+    opened = os.fstat(handle.fileno())
+    if opened.st_nlink == 0:
+        return False
+    try:
+        current = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+def _lock_within(handle: Any, operation: int, wait_s: float) -> bool:
+    """Take a ``flock`` without waiting longer than ``wait_s``; False if another holder kept it that long."""
+    deadline = time.monotonic() + wait_s
+    delay = 0.001
+    while True:
+        try:
+            fcntl.flock(handle.fileno(), operation | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.05)
+
+
+def _file_identity(status: os.stat_result) -> tuple[int, int, int]:
+    return status.st_dev, status.st_ino, status.st_size
+
+
+def _has_outstanding_claim(content: bytes) -> bool:
+    claimed: set[str] = set()
+    released: set[str] = set()
+    for line in content.splitlines():
+        try:
+            entry = orjson.loads(line)
+        except orjson.JSONDecodeError:
+            continue  # A torn claim was never forwarded; a torn release leaves its claim outstanding.
+        if isinstance(entry, dict) and isinstance(entry.get("claim"), str):
+            claimed.add(entry["claim"])
+        elif isinstance(entry, dict) and isinstance(entry.get("release"), str):
+            released.add(entry["release"])
+    return bool(claimed - released)
 
 
 def _validate_rollout_id(rollout_id: str) -> str:
-    if not rollout_id or any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in rollout_id):
+    # "." and ".." would name the capture directory or its parent as a rollout's blob directory.
+    if (
+        not rollout_id
+        or rollout_id in (".", "..")
+        or any(not (char.isascii() and (char.isalnum() or char in "._-")) for char in rollout_id)
+    ):
         raise ValueError(f"Invalid rollout id: {rollout_id!r}")
     return rollout_id
 
 
 class CaptureStore:
-    """Append-only, rollout-keyed JSONL sink for model exchanges."""
+    """Append-only, rollout-keyed JSONL sink for model exchanges.
 
-    def __init__(self, root: str | Path, *, create: bool = True) -> None:
+    ``capture_format`` chooses how this store writes (``full`` or ``delta``, see ``capture_format.py``). Readers
+    accept both formats, line by line, and always return full exchanges.
+    """
+
+    def __init__(self, root: str | Path, *, create: bool = True, capture_format: CaptureFormat = "full") -> None:
         self._root = Path(root)
         if create:
             self._root.mkdir(parents=True, exist_ok=True)
+        if capture_format not in ("full", "delta"):
+            raise ValueError(f"Unknown model-call capture format: {capture_format!r}")
+        self._delta_writer = DeltaCaptureWriter(self._root / BLOB_DIR_NAME) if capture_format == "delta" else None
 
     @property
     def root(self) -> Path:
@@ -160,6 +316,10 @@ class CaptureStore:
 
     def path_for(self, rollout_id: str) -> Path:
         return self._root / f"{_validate_rollout_id(rollout_id)}.capture.jsonl"
+
+    def blob_dir_for(self, rollout_id: str) -> Path:
+        """Where the delta format keeps this rollout's large data URLs, one file per content hash."""
+        return self._root / BLOB_DIR_NAME / _validate_rollout_id(rollout_id)
 
     def incomplete_path_for(self, rollout_id: str) -> Path:
         return self._root / f"{_validate_rollout_id(rollout_id)}.capture.incomplete"
@@ -170,34 +330,232 @@ class CaptureStore:
     def is_incomplete(self, rollout_id: str) -> bool:
         return self.incomplete_path_for(rollout_id).exists()
 
-    def pending_path_for(self, rollout_id: str, model_call_id: str) -> Path:
-        return self._root / f"{_validate_rollout_id(rollout_id)}.{_pending_token(model_call_id)}{_PENDING_SUFFIX}"
+    def claims_path_for(self, rollout_id: str) -> Path:
+        return self._root / f"{_validate_rollout_id(rollout_id)}{_CLAIMS_SUFFIX}"
+
+    def _append_claim_line(self, rollout_id: str, entry: dict[str, str]) -> None:
+        path = self.claims_path_for(rollout_id)
+        # The leading newline ends a torn previous append, so it cannot swallow this entry.
+        line = b"\n" + orjson.dumps(entry, option=orjson.OPT_APPEND_NEWLINE)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
+            # No fsync: readers on other nodes see the line without one, and a crash that loses it ends the call too.
+            with path.open("ab") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    # A file deleted after this open would hide the line; append to its replacement instead.
+                    if _is_live(handle, path):
+                        handle.write(line)
+                        handle.flush()
+                        return
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        raise OSError(f"The claims file of rollout {rollout_id} was deleted on every attempt.")
 
     def mark_pending(self, rollout_id: str, model_call_id: str) -> None:
-        """Claim a write before it is queued, so a reader can tell 'not yet' from 'never'."""
+        """Claim a write before it is queued, so a reader can tell 'not yet' from 'never'.
+
+        ``_record`` releases the claim through ``clear_pending`` once the write has finished or failed.
+        """
         try:
-            self.pending_path_for(rollout_id, model_call_id).touch(exist_ok=True)
+            self._append_claim_line(rollout_id, {"claim": model_call_id})
         except OSError:
-            logger.warning("Could not mark model-call capture pending for rollout %s.", rollout_id, exc_info=True)
+            logger.warning("Could not take the capture claim for rollout %s.", rollout_id, exc_info=True)
 
     def clear_pending(self, rollout_id: str, model_call_id: str) -> None:
+        """Release a claim: its write has finished or failed."""
         try:
-            self.pending_path_for(rollout_id, model_call_id).unlink(missing_ok=True)
+            self._append_claim_line(rollout_id, {"release": model_call_id})
         except OSError:
-            logger.warning("Could not clear model-call capture pending for rollout %s.", rollout_id, exc_info=True)
+            logger.warning("Could not release the capture claim for rollout %s.", rollout_id, exc_info=True)
 
-    def has_pending(self, rollout_id: str) -> bool:
-        """True while any claimed write for this rollout has not finished.
+    def has_pending(self, rollout_id: str, *, lock_wait_s: float = _CLAIMS_LOCK_WAIT_S) -> bool:
+        """True while a claimed write of this rollout has not been released. Reads only the claims file.
 
-        The literal dot after the rollout id keeps `1-0` from matching `1-0-retry1`.
+        A claims lock still held after ``lock_wait_s`` counts as a claim outstanding.
         """
-        pattern = f"{_validate_rollout_id(rollout_id)}.*{_PENDING_SUFFIX}"
-        return any(self._root.glob(pattern))
+        path = self.claims_path_for(rollout_id)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
+            try:
+                handle = path.open("rb")
+            except FileNotFoundError:
+                return False
+            with handle:
+                if not _lock_within(handle, fcntl.LOCK_SH, lock_wait_s):
+                    return True
+                try:
+                    # A file deleted after this open can hide a claim taken in its replacement.
+                    if _is_live(handle, path):
+                        return _has_outstanding_claim(handle.read())
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return True
+
+    def delete_claims_if_settled(
+        self,
+        rollout_id: str,
+        *,
+        lock_wait_s: float = _CLAIMS_LOCK_WAIT_S,
+        while_locked: Optional[Callable[[], None]] = None,
+    ) -> bool:
+        """Delete the claims file if no claim in it is outstanding; False while one is.
+
+        The read and the unlink hold the claims file's lock, and an appender skips a deleted file, so a claim
+        taken at any point stays visible. A lock still held after ``lock_wait_s`` keeps the file.
+        ``while_locked`` runs under that lock before the check, so True means no call claimed or released while it
+        ran. It does not run if the lock is not taken. Where this process cannot write (an archived run), nothing is
+        deleted: the claims are read under a shared lock, and a missing claims file counts as settled.
+        """
+        path = self.claims_path_for(rollout_id)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
+            try:
+                # Created for ``while_locked`` if missing, so a call that claims meanwhile waits on this lock.
+                handle = path.open("r+b" if while_locked is None else "a+b")
+            except FileNotFoundError:
+                return True
+            except OSError as error:
+                if error.errno not in _READ_ONLY_ERRNOS:
+                    raise
+                return self._claims_settled_read_only(rollout_id, lock_wait_s, while_locked)
+            with handle:
+                if not _lock_within(handle, fcntl.LOCK_EX, lock_wait_s):
+                    return False
+                try:
+                    if not _is_live(handle, path):
+                        continue
+                    if while_locked is not None:
+                        while_locked()
+                    handle.seek(0)
+                    if _has_outstanding_claim(handle.read()):
+                        return False
+                    try:
+                        path.unlink()
+                    except OSError:
+                        logger.warning("Could not delete the capture claims of rollout %s.", rollout_id, exc_info=True)
+                    return True
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return while_locked is None and not self.has_pending(rollout_id, lock_wait_s=lock_wait_s)
+
+    def _claims_settled_read_only(
+        self, rollout_id: str, lock_wait_s: float, while_locked: Optional[Callable[[], None]]
+    ) -> bool:
+        """``delete_claims_if_settled`` for claims this process cannot write: a read under a shared lock."""
+        try:
+            handle = self.claims_path_for(rollout_id).open("rb")
+        except FileNotFoundError:
+            if while_locked is not None:
+                while_locked()
+            return True
+        with handle:
+            if not _lock_within(handle, fcntl.LOCK_SH, lock_wait_s):
+                return False
+            try:
+                if while_locked is not None:
+                    while_locked()
+                return not _has_outstanding_claim(handle.read())
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def capture_identity(
+        self, rollout_id: str, *, lock_wait_s: float = _CLAIMS_LOCK_WAIT_S
+    ) -> Optional[tuple[int, int, int]]:
+        """The capture's device, inode and size between appends; None if it is missing or its lock stays held."""
+        try:
+            handle = self.path_for(rollout_id).open("rb")
+        except FileNotFoundError:
+            return None
+        with handle:
+            if not _lock_within(handle, fcntl.LOCK_SH, lock_wait_s):
+                return None
+            try:
+                return _file_identity(os.fstat(handle.fileno()))
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def delete_capture_if_unchanged(
+        self, rollout_id: str, snapshot: tuple[int, int, int], *, lock_wait_s: float = _CLAIMS_LOCK_WAIT_S
+    ) -> bool:
+        """Delete this rollout's capture files if the capture is still ``snapshot`` and no claim is outstanding.
+
+        ``snapshot`` is the ``capture_identity`` taken before the capture was read, so every row it covers was read.
+        The claims file's lock is held throughout: no call can claim meanwhile, and with no claim outstanding no write
+        is still on its way to the capture, so a row that landed after the snapshot keeps every file. When the capture
+        has blobs, its own lock is taken too, waiting up to ``lock_wait_s`` for readers to finish: a reader still
+        reading a delta capture needs its blobs, which an open file handle does not keep. A capture without blobs is
+        deleted at once, as its readers' open handles keep every line they need.
+        """
+        claims = self.claims_path_for(rollout_id)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
+            # Created if the merge already deleted it, so a call claimed meanwhile waits on this lock.
+            with claims.open("a+b") as handle:
+                if not _lock_within(handle, fcntl.LOCK_EX, lock_wait_s):
+                    return False
+                try:
+                    if not _is_live(handle, claims):
+                        continue
+                    handle.seek(0)
+                    if _has_outstanding_claim(handle.read()):
+                        return False
+                    try:
+                        capture = self.path_for(rollout_id).open("rb")
+                    except FileNotFoundError:
+                        return False
+                    with capture:
+                        # Only blobs need readers gone: an open file keeps its own lines readable after the unlink,
+                        # so a capture without blobs (full format, or delta without images) is deleted at once.
+                        has_blobs = self.blob_dir_for(rollout_id).exists()
+                        if has_blobs and not _lock_within(capture, fcntl.LOCK_EX, lock_wait_s):
+                            return False
+                        # Locked, then checked: the path must still name the file locked, unchanged since the snapshot.
+                        try:
+                            current = _file_identity(os.stat(self.path_for(rollout_id)))
+                        except FileNotFoundError:
+                            return False
+                        if current != snapshot or current != _file_identity(os.fstat(capture.fileno())):
+                            return False
+                        self.path_for(rollout_id).unlink()
+                        self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
+                        # The delta format's blobs: only this rollout's capture lines name them.
+                        shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
+                        claims.unlink()
+                        return True
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return False
+
+    def delete_claims(self, rollout_id: str) -> None:
+        """Delete the claims file whatever it holds, before the rollout ID is reused."""
+        self.claims_path_for(rollout_id).unlink(missing_ok=True)
 
     def clear_all_pending(self, rollout_id: str) -> None:
-        pattern = f"{_validate_rollout_id(rollout_id)}.*{_PENDING_SUFFIX}"
-        for marker in self._root.glob(pattern):
-            marker.unlink(missing_ok=True)
+        """Deprecated: use ``delete_claims``. Drops every claim of this rollout, outstanding or not."""
+        warnings.warn(
+            "CaptureStore.clear_all_pending is deprecated; use CaptureStore.delete_claims.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        self.delete_claims(rollout_id)
+        self.remove_pending_markers({rollout_id})
+
+    def remove_pending_markers(self, rollout_ids: set[str]) -> None:
+        """Remove earlier Gym versions' per-call pending markers of these rollouts, listing the directory once."""
+        try:
+            with os.scandir(self._root) as entries:
+                stale = [entry.path for entry in entries if _pending_marker_rollout_id(entry.name) in rollout_ids]
+        except FileNotFoundError:
+            return  # A store opened with ``create=False`` on a missing directory has no markers.
+        for marker in stale:
+            Path(marker).unlink(missing_ok=True)
+
+    def delete(self, rollout_id: str) -> None:
+        """Remove a rollout's capture file, its incomplete marker, its claims file and its blobs, whatever they hold.
+
+        Earlier Gym versions' per-call pending markers stay: ``remove_pending_markers`` removes them in one listing.
+        """
+        self.path_for(rollout_id).unlink(missing_ok=True)
+        self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
+        self.delete_claims(rollout_id)
+        shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
 
     def record(self, rollout_id: str, exchange: dict[str, Any]) -> None:
         """Append one exchange and fsync (durable across a killed box).
@@ -205,64 +563,162 @@ class CaptureStore:
         ``flock`` serializes appends to the same rollout across worker processes and threads while
         allowing independent rollouts to write concurrently. This does blocking file IO + fsync,
         so callers run it off the event loop (the capture middleware uses ``asyncio.to_thread``).
+        In the delta format, the blobs a line names are written durably before the line.
+
+        A writer killed mid-append leaves a partial last line. The next append ends it first, so the new line
+        starts a line of its own: glued to the partial line it would be unreadable with it, and in the delta
+        format so would every later line that extends it.
         """
-        line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE)
         path = self.path_for(rollout_id)
-        with path.open("ab") as handle:
+        writer = self._delta_writer
+        # Serialized and hashed before the lock, so a large request never holds up other writers or readers.
+        full_line = orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE) if writer is None else b""
+        prepared = writer.prepare(exchange) if writer is not None else None
+        # Readable as well: the last byte shows a partial line, and the delta writer reads back its base line's head.
+        with path.open("a+b") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             try:
+                offset = os.fstat(handle.fileno()).st_size
+                if offset and os.pread(handle.fileno(), 1, offset - 1) != b"\n":
+                    handle.write(b"\n")
+                    offset += 1
+                if writer is None:
+                    line = full_line
+                else:
+                    assert prepared is not None
+                    line = writer.encode(rollout_id, prepared, handle.fileno())
                 handle.write(line)
                 handle.flush()
                 os.fsync(handle.fileno())
+                if writer is not None:
+                    writer.remember(rollout_id, prepared, offset)
             finally:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
-    def read(self, rollout_id: str) -> list[dict[str, Any]]:
+    def _raw_lines(self, rollout_id: str, *, missing_ok: bool = True) -> Iterator[bytes]:
+        """The lines of a rollout's capture as stored, line endings included, read under a shared lock.
+
+        The file read is the one the path names once the lock is held: cleanup after a merge can delete the capture
+        and its blobs between this open and this lock, and that capture then reads as missing; a capture replaced
+        meanwhile is opened again. A missing capture yields no line, or raises ``FileNotFoundError`` without
+        ``missing_ok``.
+        """
         path = self.path_for(rollout_id)
-        if not path.exists():
-            return []
-        exchanges: list[dict[str, Any]] = []
-        # Stream line-by-line; a capture can be large (token-ids / logprobs).
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        for _ in range(_CLAIM_APPEND_ATTEMPTS):
             try:
-                for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    exchanges.append(orjson.loads(stripped))
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle = path.open("rb")
+            except FileNotFoundError:
+                break
+            with handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                try:
+                    if not _is_live(handle, path):
+                        if path.exists():
+                            continue  # replaced: read the capture now there
+                        break
+                    # Not ``yield from handle``: closing this generator would close the file before the unlock.
+                    for line in handle:
+                        yield line
+                    return
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        if not missing_ok:
+            raise FileNotFoundError(f"The model-call capture of rollout {rollout_id} is unavailable: {path}")
+
+    def _lines(self, rollout_id: str) -> Iterator[bytes]:
+        """The non-empty lines of a rollout's capture, stripped.
+
+        Callers close it (``closing``) when they stop early, so the shared lock is released then and not when the
+        generator is collected: cleanup after a merge waits on that lock.
+        """
+        with closing(self._raw_lines(rollout_id)) as lines:
+            for line in lines:
+                stripped = line.strip()
+                if stripped:
+                    yield stripped
+
+    def iter_available(self, rollout_id: str, *, payloads: bool = True) -> Iterator[tuple[int, dict[str, Any] | None]]:
+        """Yield ``(capture_index, exchange)`` for each line in append order, one at a time.
+
+        ``capture_index`` is the line's position, as in ``read_available``. ``exchange`` is ``None`` for a line
+        that cannot be read: damaged JSON, or a delta line whose base call or blob cannot be resolved. Without
+        ``payloads`` each exchange is a metadata view: its request keeps its small fields but not its history,
+        and ``request_raw`` is dropped, so memory stays flat however long the conversation grew. Treat yielded
+        exchanges as read-only: later calls of the same rollout can share their objects.
+        """
+        reader = CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads)
+        with closing(self._lines(rollout_id)) as lines:
+            for capture_index, line in enumerate(lines):
+                try:
+                    parsed = orjson.loads(line)
+                except orjson.JSONDecodeError:
+                    yield capture_index, None
+                    continue
+                if not isinstance(parsed, dict):
+                    yield capture_index, None
+                    continue
+                try:
+                    yield capture_index, reader.decode(parsed)
+                except CaptureDecodeError:
+                    logger.debug(
+                        "Model-call capture line %d of rollout %s cannot be rebuilt.", capture_index, rollout_id
+                    )
+                    yield capture_index, None
+
+    def read(self, rollout_id: str) -> list[dict[str, Any]]:
+        """Every exchange of a rollout; raises on a line that cannot be read.
+
+        Treat the exchanges as read-only: calls of the same rollout can share their history items.
+        """
+        reader = CaptureReader(self.blob_dir_for(rollout_id))
+        exchanges: list[dict[str, Any]] = []
+        with closing(self._lines(rollout_id)) as lines:
+            for line in lines:
+                parsed = orjson.loads(line)
+                exchanges.append(reader.decode(parsed) if isinstance(parsed, dict) else parsed)
         return exchanges
 
     def read_available(self, rollout_id: str) -> tuple[list[tuple[int, dict[str, Any]]], int]:
-        """Read valid exchanges without letting one damaged line hide the rest."""
-        path = self.path_for(rollout_id)
-        if not path.exists():
-            return [], 0
+        """Read valid exchanges without letting one damaged line hide the rest.
+
+        Treat the exchanges as read-only: calls of the same rollout can share their history items.
+        """
         exchanges: list[tuple[int, dict[str, Any]]] = []
         invalid_count = 0
-        capture_index = 0
-        with path.open("rb") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-            try:
-                for line in handle:
-                    stripped = line.strip()
-                    if not stripped:
-                        continue
-                    try:
-                        exchange = orjson.loads(stripped)
-                    except orjson.JSONDecodeError:
-                        invalid_count += 1
-                    else:
-                        if isinstance(exchange, dict):
-                            exchanges.append((capture_index, exchange))
-                        else:
-                            invalid_count += 1
-                    capture_index += 1
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        for capture_index, exchange in self.iter_available(rollout_id):
+            if exchange is None:
+                invalid_count += 1
+            else:
+                exchanges.append((capture_index, exchange))
         return exchanges, invalid_count
+
+    def copy_full(self, rollout_id: str, destination: Path) -> None:
+        """Copy a rollout's capture to ``destination`` as full-format lines that need no blobs or other lines.
+
+        Full-format and unreadable lines are copied byte for byte; delta lines are written rebuilt. Raises
+        ``FileNotFoundError`` when the capture is missing or was deleted before its lock was taken; a copy that
+        fails leaves no ``destination``.
+        """
+        reader = CaptureReader(self.blob_dir_for(rollout_id))
+        marker = orjson.dumps(CAPTURE_FORMAT_KEY)
+        try:
+            with closing(self._raw_lines(rollout_id, missing_ok=False)) as lines, destination.open("wb") as output:
+                for line in lines:
+                    exchange = None
+                    if marker in line:
+                        try:
+                            parsed = orjson.loads(line)
+                            if isinstance(parsed, dict) and CAPTURE_FORMAT_KEY in parsed:
+                                exchange = reader.decode(parsed)
+                        except (orjson.JSONDecodeError, CaptureDecodeError):
+                            exchange = None
+                    if exchange is None:
+                        output.write(line)
+                    else:
+                        output.write(orjson.dumps(exchange, default=str, option=orjson.OPT_APPEND_NEWLINE))
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
 
 
 # Request-state key under which the capture middleware leaves the agent instance the stripped prefix named.
@@ -367,7 +823,7 @@ def make_capture_store(config: ModelCallCaptureConfig) -> Optional[CaptureStore]
     root = config.model_call_capture_dir
     assert root is not None  # enforced by ModelCallCaptureConfig
     try:
-        return CaptureStore(root)
+        return CaptureStore(root, capture_format=config.model_call_capture_format)
     except Exception:
         logger.warning("Could not initialize model-call capture at %s; disabling it.", root, exc_info=True)
         return None
@@ -402,6 +858,11 @@ def _classify_exception(exc: BaseException) -> str:
     if "conn" in name:
         return "connection"
     return "exception"
+
+
+def _classify_failure(exc: BaseException, status_code: Optional[int]) -> str:
+    """Normalized error_category of a failed call: from its HTTP status, or from ``exc`` without an error status."""
+    return (_classify_status(status_code) if isinstance(status_code, int) else None) or _classify_exception(exc)
 
 
 def _exception_http_details(exc: BaseException) -> tuple[Optional[int], bytes]:
@@ -585,7 +1046,8 @@ def _with_report_field(payload: dict[str, Any], report: Optional[dict]) -> dict[
     return payload if report is None else {**payload, FailureHeader.STREAM_FIELD: report}
 
 
-_RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+# A report goes on the event types on which ``StreamFailureReportReader`` accepts one.
+_REPORT_EVENT_TYPES = StreamFailureReportReader._TERMINAL_TYPES
 
 
 def _is_chat_done(event: str | bytes) -> bool:
@@ -594,7 +1056,8 @@ def _is_chat_done(event: str | bytes) -> bool:
 
 
 def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | bytes:
-    """``event`` with the report added to its data object when it is a terminal Responses event or a Chat chunk."""
+    """``event`` with the report added to its data object when it is a terminal Responses or Messages event or a
+    Chat chunk."""
     if report is None:
         return event
     text = event.decode("utf-8") if isinstance(event, bytes) else event
@@ -603,7 +1066,7 @@ def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | byt
         if not line.startswith("data: ") or line == "data: [DONE]":
             continue
         payload = json.loads(line[len("data: ") :])
-        if payload.get("type", "chat.completion.chunk") not in _RESPONSES_TERMINAL_EVENTS and "choices" not in payload:
+        if payload.get("type", "chat.completion.chunk") not in _REPORT_EVENT_TYPES and "choices" not in payload:
             return event
         lines[index] = "data: " + json.dumps(_with_report_field(payload, report))
         joined = "\n".join(lines)
@@ -658,8 +1121,15 @@ def _record(
     response_raw: Optional[str] = None,
     execution: Optional[ModelExecutionOutcome] = None,
     failure: BaseException | None = None,
+    upstream_status_code: Optional[int] = None,
+    local_status_code: Optional[int] = None,
+    caller_server: Optional[str] = None,
 ) -> None:
-    """Append one exchange (success or failure). Best-effort: never raises."""
+    """Append one exchange (success or failure). Best-effort: never raises.
+
+    ``upstream_status_code`` is saved where ``execution`` states no status of the backend. ``local_status_code`` is
+    the status of a failure that this server raised itself and reported in a stream.
+    """
     request_body = None
     request_raw = None
     if request_bytes:
@@ -688,6 +1158,8 @@ def _record(
         }
         if verifier_invocation_id is not None:
             exchange["verifier_invocation_id"] = verifier_invocation_id
+        if caller_server is not None:
+            exchange["caller_server"] = caller_server
         if client_session_id is not None:
             exchange["client_session_id"] = client_session_id
         if agent_instance is not None:
@@ -697,6 +1169,10 @@ def _record(
             exchange.update(execution)
             if execution["local_response_reason"] == "context_length_exceeded":
                 exchange["error_category"] = "context_length_exceeded"
+        if exchange.get("upstream_status_code") is None and upstream_status_code is not None:
+            exchange["upstream_status_code"] = upstream_status_code
+        if local_status_code is not None:
+            exchange["local_status_code"] = local_status_code
         if client_assistant_message_id is not None:
             exchange["client_assistant_message_id"] = client_assistant_message_id
         if request_raw is not None:
@@ -714,6 +1190,22 @@ def _record(
             store.mark_incomplete(rollout_id)
         except Exception:
             logger.warning("Could not mark rollout %s capture as incomplete.", rollout_id, exc_info=True)
+    finally:
+        # Released only after the write returns, so a reader that sees no open claim also sees the row.
+        try:
+            store.clear_pending(rollout_id, model_call_id)
+        except Exception:
+            logger.warning("Could not release the capture claim for rollout %s.", rollout_id, exc_info=True)
+
+
+async def _write_after_claim(claim: asyncio.Future, write: Awaitable[None]) -> None:
+    """Run ``write`` once ``claim`` has finished, whatever its outcome.
+
+    A release appended before its claim could be deleted as settled, and the claim that lands next would stay
+    outstanding.
+    """
+    await asyncio.wait({claim})
+    await write
 
 
 async def _fail_uncommitted_external_call(context: CaptureContext | None) -> None:
@@ -787,9 +1279,12 @@ class _CaptureMiddleware:
         token_capture_enabled: bool = False,
         assistant_message_header: bytes | None = None,
         non_generating_requests: frozenset[tuple[str, str]] = frozenset(),
+        capture_gate: "_CaptureGate | None" = None,
     ) -> None:
         self._app = app
         self._store = store
+        # Sampling and free-space floor, applied per call before it is recorded.
+        self._capture_gate = capture_gate
         self._model_server_name = model_server_name
         # Every capture record names the serving model server from this server's own configuration.
         self._model_ref = ModelRef(name=model_server_name) if model_server_name else None
@@ -917,7 +1412,21 @@ class _CaptureMiddleware:
             if not known_non_generating and not response_started:
                 await _mark_unobserved_incomplete("completed without starting a response")
             return
-        if (self._store is None and not capture_wanted) or rollout_from_path is None or dialect is None:
+        store = self._store
+        gate = self._capture_gate
+        if store is not None and gate is not None and rollout_from_path is not None and dialect is not None:
+            if not gate.samples(rollout_from_path):
+                store = None
+            elif not gate.has_space():
+                # Free space can change between calls, leaving an otherwise plausible partial record.
+                try:
+                    store.mark_incomplete(rollout_from_path)
+                except (OSError, ValueError):
+                    logger.warning(
+                        "Could not mark rollout %s capture as incomplete.", rollout_from_path, exc_info=True
+                    )
+                store = None
+        if (store is None and not capture_wanted) or rollout_from_path is None or dialect is None:
             # Publish the id to this handler's current_rollout_id() even on the plain
             # forward path -- this is the common case for a model server with capture
             # disabled, and the id is already known here from the prefix above.
@@ -931,6 +1440,7 @@ class _CaptureMiddleware:
         verifier_invocation_id = _unique_request_header(
             scope.get("headers") or [], VERIFIER_INVOCATION_HEADER.encode("ascii")
         )
+        caller_server = _unique_request_header(scope.get("headers") or [], CALLER_SERVER_HEADER.encode("ascii"))
         session_id = client_session_id(scope)
         client_assistant_message_id = (
             _unique_request_header(scope.get("headers") or [], self._assistant_message_header)
@@ -964,7 +1474,7 @@ class _CaptureMiddleware:
 
         # Training-only capture has no evaluation record.
         # Persist capture failure before forwarding a terminal event or finishing a JSON response.
-        if self._store is None:
+        if store is None:
             streaming = False
             sse_event_buffer = bytearray()
 
@@ -1022,7 +1532,7 @@ class _CaptureMiddleware:
                 chunk = message.get("body", b"") or b""
                 if (
                     chunk
-                    and chunk != _SSE_KEEPALIVE
+                    and chunk not in (_SSE_KEEPALIVE, _ANTHROPIC_PING)
                     # Lifecycle events open a `stream_keepalive_s` stream long before the first output item.
                     and not is_responses_lifecycle_chunk(chunk)
                     and state["ttft_ms"] is None
@@ -1044,11 +1554,13 @@ class _CaptureMiddleware:
             for message in deferred_response_messages:
                 await send(message)
 
-        # Claimed before the call is forwarded, for its whole lifetime. A claim taken only at
-        # write time does not exist while the call is in flight, so a reader can look, see nothing
-        # outstanding, and snapshot the rollout before the row lands.
-        self._store.mark_pending(rollout_id, model_call_id)
+        # Off the event loop, since it waits on the claims file's lock. A task, so a call cancelled while
+        # claiming still claims, and its release can wait for the claim.
+        claim = asyncio.ensure_future(asyncio.to_thread(store.mark_pending, rollout_id, model_call_id))
         try:
+            # Claimed before the call is forwarded and held for its whole lifetime, so a reader never snapshots
+            # before the row lands.
+            await asyncio.shield(claim)
             with rollout_context(rollout_id):
                 await self._app(scope, _receive, _send)
         except (Exception, asyncio.CancelledError) as exc:
@@ -1056,13 +1568,13 @@ class _CaptureMiddleware:
             exception_status, exception_body = _exception_http_details(exc)
             upstream_status = state["status"] or exception_status
             upstream_body = bytes(state["body"]) or exception_body
-            error_category = _classify_status(upstream_status) if isinstance(upstream_status, int) else None
-            error_category = error_category or _classify_exception(exc)
-            # Offload the blocking write+fsync so it never stalls the event loop.
+            error_category = _classify_failure(exc, upstream_status)
+            # Offload the blocking write+fsync so it never stalls the event loop. Shielded: a cancel that
+            # lands while the write is still queued behind busy threads would drop it, and its claim with it.
             try:
-                await asyncio.to_thread(
+                write = asyncio.to_thread(
                     _record,
-                    self._store,
+                    store,
                     dialect,
                     self._model_server_name,
                     bytes(request_body),
@@ -1082,11 +1594,12 @@ class _CaptureMiddleware:
                     response_raw=upstream_body.decode("utf-8", errors="replace") if upstream_body else None,
                     execution=request_state.get("nemo_gym_model_execution"),
                     failure=exc,
+                    caller_server=caller_server,
                 )
+                await asyncio.shield(_write_after_claim(claim, write))
             except Exception:
                 logger.warning("Model-call capture finalization failed.", exc_info=True)
             finally:
-                self._store.clear_pending(rollout_id, model_call_id)
                 await _fail_uncommitted_external_call(capture_context)
                 await _flush_deferred_response()
             raise
@@ -1104,7 +1617,8 @@ class _CaptureMiddleware:
         stream_terminal = state["stream_terminal"]
         ttft_ms = state["ttft_ms"]
         request_bytes = bytes(request_body)
-        store, model_server_name = self._store, self._model_server_name
+        model_server_name = self._model_server_name
+        stream_failure: BaseException | None = request_state.get("nemo_gym_stream_failure")
 
         def _parse_and_record() -> None:
             # Off the event loop: body parse + SSE reassembly is best-effort and fully guarded, so a
@@ -1123,6 +1637,16 @@ class _CaptureMiddleware:
                 except Exception:
                     response_body = None
             error_category = _classify_status(status) if status is not None else None
+            upstream_status = local_status = None
+            if error_category is None and stream_failure is not None:
+                # The route reported this failure in the stream; save it as a failure that a route raises.
+                failure_status, _ = _exception_http_details(stream_failure)
+                error_category = _classify_failure(stream_failure, failure_status)
+                # The status of an HTTPException is this server's own; every other status is the backend's.
+                if isinstance(stream_failure, HTTPException):
+                    local_status = failure_status
+                else:
+                    upstream_status = failure_status
             if error_category is None:
                 error_category = {
                     "error": "upstream_error",
@@ -1139,30 +1663,31 @@ class _CaptureMiddleware:
                 if body_bytes and (streaming or response_body is None)
                 else None
             )
-            try:
-                _record(
-                    store,
-                    dialect,
-                    model_server_name,
-                    request_bytes,
-                    verifier_invocation_id=verifier_invocation_id,
-                    client_session_id=session_id,
-                    agent_instance=agent_instance,
-                    client_assistant_message_id=client_assistant_message_id,
-                    rollout_id=rollout_id,
-                    model_call_id=model_call_id,
-                    started_at=started_at,
-                    completed_at=completed_at,
-                    response_body=response_body,
-                    status_code=status,
-                    error_category=error_category,
-                    latency_ms=latency_ms,
-                    ttft_ms=ttft_ms,
-                    response_raw=response_raw,
-                    execution=request_state.get("nemo_gym_model_execution"),
-                )
-            finally:
-                store.clear_pending(rollout_id, model_call_id)
+            _record(
+                store,
+                dialect,
+                model_server_name,
+                request_bytes,
+                verifier_invocation_id=verifier_invocation_id,
+                client_session_id=session_id,
+                agent_instance=agent_instance,
+                client_assistant_message_id=client_assistant_message_id,
+                rollout_id=rollout_id,
+                model_call_id=model_call_id,
+                started_at=started_at,
+                completed_at=completed_at,
+                response_body=response_body,
+                status_code=status,
+                error_category=error_category,
+                latency_ms=latency_ms,
+                ttft_ms=ttft_ms,
+                response_raw=response_raw,
+                execution=request_state.get("nemo_gym_model_execution"),
+                failure=stream_failure,
+                upstream_status_code=upstream_status,
+                local_status_code=local_status,
+                caller_server=caller_server,
+            )
 
         try:
             # Shielded: cancellation here strands the queued write and the row is
@@ -1266,9 +1791,31 @@ def install_model_call_capture(
                 await _close_capture_endpoints()
 
         app.router.lifespan_context = _capture_lifespan
+
+    if config.observability_enabled and config.model_call_capture_servers and global_config_dict is not None:
+        unknown = [
+            name
+            for name in config.model_call_capture_servers
+            if not isinstance(entry := global_config_dict.get(name), Mapping) or "responses_api_models" not in entry
+        ]
+        if unknown:
+            logger.warning("Unknown model_call_capture_servers entries in this configuration: %s", unknown)
+
+    # Only the configured servers record, through the sampling and free-space gate.
+    store = make_capture_store(config) if config.records_server(model_server_name) else None
+    capture_gate = (
+        _CaptureGate(
+            store.root,
+            sample_every=config.model_call_capture_sample_every,
+            min_free_gib=config.model_call_capture_min_free_gib,
+        )
+        if store is not None
+        else None
+    )
     app.add_middleware(
         _CaptureMiddleware,
-        store=make_capture_store(config),
+        store=store,
+        capture_gate=capture_gate,
         assistant_message_header=assistant_message_header,
         model_server_name=model_server_name,
         token_store=token_store,

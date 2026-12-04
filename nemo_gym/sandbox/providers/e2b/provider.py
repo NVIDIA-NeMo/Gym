@@ -64,11 +64,14 @@ from typing import Any, Awaitable, Callable, ClassVar, TypeVar
 
 from nemo_gym.sandbox.attribution import AttributionConfig
 from nemo_gym.sandbox.providers.base import (
+    NETWORK_RULES,
+    NetworkRule,
     SandboxCapabilities,
     SandboxCreateError,
     SandboxEndpoint,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotError,
     SandboxSnapshotInfo,
     SandboxSnapshotNotFoundError,
@@ -77,6 +80,7 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.sandbox.providers.e2b._sdk import E2B_SDK_CONSTRAINT, require_e2b_sdk
 from nemo_gym.sandbox.providers.utils import require_shell_text
+from nemo_gym.utils.network_policy import allowlist_policy
 
 
 LOGGER = logging.getLogger(__name__)
@@ -568,7 +572,17 @@ class E2BProvider:
 
     name = "e2b"
     # A snapshot saves memory and processes, and a sandbox created from it continues them.
-    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(snapshot_keeps=frozenset({"files", "processes"}))
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(
+        snapshot_keeps=frozenset({"files", "processes"}), network_rules=NETWORK_RULES
+    )
+
+    def network_options(
+        self, rule: NetworkRule, hosts: Sequence[str], provider_options: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Apply a portable egress rule through E2B's existing network_policy adapter."""
+        if rule == "inherit":
+            return dict(provider_options)
+        return {**provider_options, "network_policy": allowlist_policy(hosts)}
 
     def __init__(
         self,
@@ -668,7 +682,7 @@ class E2BProvider:
     def _provider_options(self, spec: SandboxSpec) -> Mapping[str, Any]:
         options = spec.provider_options or {}
         if not isinstance(options, Mapping):
-            raise TypeError("E2B provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("E2B provider_options must be a mapping")
         unknown = set(options) - _PROVIDER_OPTION_KEYS
         if unknown:
             raise ValueError(
@@ -677,7 +691,9 @@ class E2BProvider:
             )
         requests = options.get("resource_requests")
         if requests is not None and requests != "limits" and not isinstance(requests, Mapping):
-            raise TypeError("E2B provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "E2B provider option 'resource_requests' must be a mapping or 'limits'"
+            )
         return options
 
     def _check_resources(self, spec: SandboxSpec, template: str) -> None:

@@ -168,9 +168,9 @@ gym eval run --no-serve \
 For rows that require tool use, `litmus_agent` can host a stateful Python
 code-execution tool directly.
 
-**Enabling it.** Set `sandbox_provider` (a single-key
-[`nemo_gym.sandbox`](../../nemo_gym/sandbox) provider config, e.g.
-`{opensandbox: {...}}`) and `sandbox_spec` (image, resources, ttl). The tool is
+**Enabling it.** Set `sandbox_provider` (the name of a top-level sandbox block such
+as `sandbox`, or a single-key [`nemo_gym.sandbox`](../../nemo_gym/sandbox) provider
+config, e.g. `{opensandbox: {...}}`) and `sandbox_spec` (image, resources, ttl). The tool is
 then served at `/{code_exec_tool_name}` (default `stateful_python_code_exec`),
 the same name the dataset rows advertise in `responses_create_params.tools`. When
 `sandbox_provider` is unset the server is a pure verifier and serves no tool.
