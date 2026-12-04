@@ -8,12 +8,14 @@ dev.
 
 ```
 Environment Server (single_agent_turn)
-  seed     -> agent: start a sandbox from the catalog image, with episode_runner.py; start the catalog's Postgres
+  start    the attempt's sandbox, from the catalog image
+  seed     -> agent: borrow the sandbox; deliver episode_runner.py; start the catalog's Postgres
   activate -> agent: run Auto Ontology's run_episode in the sandbox
                 sandbox -> the policy's Model Server (each model call, on the rollout's route)
                 sandbox -> the catalog and the task's database (retrieve, run_sql, submit)
               <- the submitted query, in a ```sql block
-  close    -> agent: stop the sandbox
+  close    -> agent: release the sandbox
+  stop     the sandbox
   verify   -> bird_sql grades the query
 ```
 
@@ -23,13 +25,21 @@ Environment Server (single_agent_turn)
   does for a SQL answer, with Auto Ontology's reasoning client pointed at the policy's Model Server.
 - **One sandbox per episode**, from the image `benchmarks/birdbench/auto_ontology/build_image.sh` builds. That image
   holds the Auto Ontology version Gym pins, the databases and their catalog. The agent's process imports only Gym.
+- **Who owns the sandbox.** When the seed lends a sandbox (`sandbox_access`), the agent borrows it, and its owner, the
+  Environment Server, stops it. BIRD dev's config has `single_agent_turn` start and lend it
+  (`sandbox_provider` and `sandbox_config` in `benchmarks/birdbench/auto_ontology_agent.yaml`). When the seed lends
+  none, the agent starts the sandbox with its own `sandbox_provider` and `sandbox_config`, stops it at the close, and
+  names it on the seed reply (`x-ng-agent-owned-sandbox-id`).
 
 ## The sandbox's network
 
-The episode calls the policy's Model Server from the sandbox. The config runs local Docker sandboxes on the host
-network, since a host firewall often closes Gym's address to Docker's bridge. Sandboxes then share loopback, so the
-agent starts each episode's catalog on its own port, at random from `catalog_ports`, and tries another port when one is
-taken. On a remote sandbox provider, give the Model Server an address the sandbox can reach (`++use_absolute_ip=true`).
+The episode calls the policy's Model Server and the catalog's embedding endpoint from the sandbox. The config runs
+local Docker sandboxes on the host network, since a host firewall often closes Gym's address to Docker's bridge, so a
+lent sandbox keeps the provider's network (`network: inherit`). Sandboxes then share loopback, so the agent starts
+each episode's catalog on its own port, at random from `catalog_ports`, and tries another port when one is taken. On a
+remote sandbox provider, give the Model Server an address the sandbox can reach (`++use_absolute_ip=true`). A provider
+that enforces network rules can restrict a lent sandbox to `network: model_only`, with `model_server` and the
+embedding endpoint's host in `allowed_hosts`.
 
 ## Settings
 
@@ -37,7 +47,8 @@ taken. On a remote sandbox provider, give the Model Server an address the sandbo
 |---|---|---|
 | `model_server` | required | The policy's Model Server |
 | `model` | `openai/policy` | The name Auto Ontology sends. The `openai/` prefix selects its OpenAI-compatible client; the Model Server uses its own model name |
-| `sandbox_provider`, `sandbox_config` | required | The sandbox of each episode: a provider block of the global config, and the image |
+| `sandbox_provider`, `sandbox_config` | none | The sandbox the agent starts when the seed lends none: a provider block of the global config, and the image. A seed that lends none, with no `sandbox_provider`, is refused |
+| `network_access` | `inherit` | The network rule of a sandbox the agent starts. A seed that lends a sandbox is refused unless it is `inherit` |
 | `catalog_python`, `catalog_workdir`, `catalog_start_command` | the catalog image's | In the image: the Python with Auto Ontology, the folder whose `.env` names the databases and embedding endpoint, and the command that starts the catalog |
 | `environment` | none | Auto Ontology's settings in the sandbox, such as the embedding key (`DEFAULT_MODELS_API_KEY`) or `TEXT_TO_SQL_REACT_MAX_TOOL_CALLS`. They cannot change the model |
 | `catalog_ports` | 20000 to 60000 | The ports an episode's catalog may take |

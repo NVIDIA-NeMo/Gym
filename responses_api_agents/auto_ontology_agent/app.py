@@ -8,11 +8,12 @@ Auto Ontology's catalog (``retrieve``), runs SQL (``run_sql``) and submits a que
 episode as Auto Ontology's own ``ReactSQLAgent`` does, with Auto Ontology's prompts, tools and loop, on the policy.
 
 An Environment Server seeds one agent session per task, with the question, its evidence and its database in the seed's
-agent context, and activates it once. At the seed this server starts a sandbox from the catalog image (Auto Ontology,
-the databases and their catalog; ``benchmarks/birdbench/auto_ontology``) with the episode runner
-(``episode_runner.py``) in it, and starts the catalog's Postgres. At the activation it runs the episode there and
-answers with the submitted query in a fenced ``sql`` block, which the benchmark's Resources Server grades. At the
-close it stops the sandbox. The episode's model calls go from the sandbox to the policy's Model Server, on the
+agent context, and activates it once. The episode runs in a sandbox from the catalog image (Auto Ontology, the
+databases and their catalog; ``benchmarks/birdbench/auto_ontology``). When the seed lends one, this server borrows it;
+otherwise it starts one with its own provider. At the seed it delivers the episode runner (``episode_runner.py``) and
+starts the catalog's Postgres. At the activation it runs the episode there and answers with the submitted query in a
+fenced ``sql`` block, which the benchmark's Resources Server grades. At the close it releases a lent sandbox, which
+its owner stops, or stops its own. The episode's model calls go from the sandbox to the policy's Model Server, on the
 rollout's route, so Gym serves and captures each of them.
 
 This process imports only NeMo Gym: Auto Ontology runs in the sandbox.
@@ -29,7 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
-from typing import Any, Optional, cast
+from typing import Any, ClassVar, Optional, cast
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -71,6 +72,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     upload_text,
 )
+from nemo_gym.server_runtime import borrow
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 
@@ -78,7 +80,8 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 LOG = logging.getLogger(__name__)
 
 RUNNER_SOURCE = Path(__file__).with_name("episode_runner.py")
-# Where the sandbox gets the episode runner, through SandboxSpec.files, and the episode's files.
+# Where the sandbox gets the episode runner, through SandboxSpec.files or an upload to a lent sandbox, and the
+# episode's files.
 SANDBOX_DIR = "/tmp/nemo-gym-auto-ontology"
 SANDBOX_RUNNER = f"{SANDBOX_DIR}/episode_runner.py"
 
@@ -102,9 +105,10 @@ class AutoOntologyAgentConfig(BaseResponsesAPIAgentConfig):
     # The name Auto Ontology sends. Its openai/ prefix selects Auto Ontology's
     # OpenAI-compatible client; the Model Server sends its own model name.
     model: str = Field(default="openai/policy", pattern=r"^(openai|azure|aws)/")
-    # A sandbox provider block of the global config, and the sandbox to start
-    # with it: at least the catalog image.
-    sandbox_provider: str
+    # The sandbox this server starts when the seed lends none: a sandbox provider
+    # block of the global config, and the sandbox to start with it, at least the
+    # catalog image. A lent sandbox uses none of these.
+    sandbox_provider: str | None = None
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = "inherit"
     # In the image: the Python that has Auto Ontology, the folder whose .env
@@ -145,6 +149,9 @@ class AutoOntologySessionState(AgentSessionState):
 class AutoOntologyAgent(SimpleResponsesAPIAgent):
     config: AutoOntologyAgentConfig
     agent_context_model = AutoOntologyTask
+    # The episode calls the Model Server from its sandbox. The seed of a session in a sandbox this server started
+    # names that sandbox (AGENT_OWNED_SANDBOX_ID_HEADER).
+    calls_model_from_sandbox: ClassVar[bool] = True
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
@@ -161,28 +168,27 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
 
     # ----- agent session ----- #
 
-    def parse_agent_context(self, request: AgentSeedSessionRequest) -> BaseModel | None:
-        # The base class reads the context before it calls _seed_agent_session_state: refuse a lent sandbox here, so
-        # that the refusal gives this reason whatever the context holds.
-        if request.sandbox_access is not None:
-            raise AgentSeedRejectedError(
-                "Auto Ontology does not support sandbox access: it runs in its own sandbox, from the Auto Ontology image"
-            )
-        return super().parse_agent_context(request)
-
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AutoOntologySessionState:
         if required := [grant.name for grant in self.effective_tool_accesses(body) if grant.required]:
             raise AgentSeedRejectedError(f"Auto Ontology uses its own tools and cannot use the grants {required}")
         # The base class refuses a context that does not satisfy AutoOntologyTask, a missing one included.
         task = cast(AutoOntologyTask, self.parse_agent_context(body))
+        access = body.sandbox_access
+        if access is not None and self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("network_access applies only to a sandbox this server starts, not a lent one")
+        provider_ref = access.connection.provider_config_ref if access is not None else self.config.sandbox_provider
+        if provider_ref is None:
+            raise AgentSeedRejectedError("Auto Ontology needs a lent sandbox or a configured sandbox_provider")
 
         global_config = get_global_config_dict()
-        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
+        provider_config = resolve_provider_config(provider_ref, global_config)
         model_base_url = self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key)
         try:
             assert_model_url_reachable_from_sandbox(model_base_url, provider_name=next(iter(provider_config), None))
         except ValueError as error:
             raise AgentSeedRejectedError(str(error)) from error
+        if access is not None:
+            return await self._seed_in_lent_sandbox(body, task)
 
         provider = create_provider(provider_config)
         sandbox = AsyncSandbox(provider)
@@ -197,7 +203,7 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
             sandbox_config = dict(self.config.sandbox_config)
             # The provider's default labels, then the agent's own.
             sandbox_config["metadata"] = {
-                **resolve_provider_metadata(self.config.sandbox_provider, global_config),
+                **resolve_provider_metadata(provider_ref, global_config),
                 **(sandbox_config.get("metadata") or {}),
             }
             sandbox_config.setdefault(
@@ -227,6 +233,32 @@ class AutoOntologyAgent(SimpleResponsesAPIAgent):
                 await session.close(timeout=self.config.close_timeout_seconds)
             except BaseException:
                 # The sandbox may still run: keep it in the session, so that close tries to stop it again.
+                state = AutoOntologySessionState(request=body, task=task, session=session, catalog_port=0)
+                raise AgentSessionSetupError(state, error=error) from error
+            raise
+        return AutoOntologySessionState(request=body, task=task, session=session, catalog_port=catalog_port)
+
+    async def _seed_in_lent_sandbox(
+        self, body: AgentSeedSessionRequest, task: AutoOntologyTask
+    ) -> AutoOntologySessionState:
+        """Borrow the sandbox the seed lends, deliver the runner and start the catalog in it. Its owner stops it."""
+        assert body.sandbox_access is not None  # only a seed that lends a sandbox borrows one
+        sandbox = await borrow(body.sandbox_access)
+        session = SandboxSession[dict[str, Any]](
+            sandbox=sandbox,
+            workdir=None,
+            session_dir=f"{SANDBOX_DIR}/sessions/{uuid4().hex}",
+            owns_sandbox=False,
+            harness="Auto Ontology",
+        )
+        try:
+            await upload_text(sandbox, path=SANDBOX_RUNNER, text=RUNNER_SOURCE.read_text())
+            catalog_port = await self._start_catalog(sandbox)
+        except BaseException as error:
+            try:
+                await session.close(timeout=self.config.close_timeout_seconds)
+            except BaseException:
+                # The client may still be connected: keep it in the session, so that close releases it again.
                 state = AutoOntologySessionState(request=body, task=task, session=session, catalog_port=0)
                 raise AgentSessionSetupError(state, error=error) from error
             raise

@@ -248,8 +248,8 @@ every option; other flags pass through to `gym eval run`.
 
 [Auto Ontology](https://github.com/NVIDIA/auto-ontology) answers a question from a catalog of the database: its tables
 and columns, the business terms and definitions compiled over them, and embeddings to search both. Its ReAct agent
-searches the catalog, tests queries and submits one. The Auto Ontology agent runs it in Gym, in a sandbox of its own
-for each episode, from the catalog image.
+searches the catalog, tests queries and submits one. The Auto Ontology agent runs it in Gym, in a sandbox for each
+episode, from the catalog image.
 
 ### The catalog image
 
@@ -271,8 +271,9 @@ Auto Ontology's retries or a database has no vectors, since Auto Ontology logs b
 ### The Auto Ontology agent
 
 `auto_ontology_agent.yaml` runs BIRD dev with `responses_api_agents/auto_ontology_agent` in place of `simple_agent`:
-each episode gets a sandbox from the catalog image, and Auto Ontology's `run_episode` runs there on the policy's Model
-Server, with Auto Ontology's own prompts and tools (`retrieve`, `run_sql`, `submit`). The agent answers with the
+`single_agent_turn` starts each attempt's sandbox from the catalog image and lends it to the agent, and Auto Ontology's
+`run_episode` runs there on the policy's Model Server, with Auto Ontology's own prompts and tools (`retrieve`,
+`run_sql`, `submit`). `single_agent_turn` stops the sandbox after the agent closes. The agent answers with the
 submitted query in a fenced `sql` block, which `bird_sql` grades as it grades `simple_agent`'s. Each row gives the
 agent the task in its agent context, with no schema:
 

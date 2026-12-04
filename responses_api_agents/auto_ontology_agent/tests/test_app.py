@@ -14,9 +14,10 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import openai
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 
 from nemo_gym.agents import (
+    AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
     AgentSessionSetupError,
@@ -32,7 +33,9 @@ from nemo_gym.sandbox import (
     DirectSandboxConnection,
     SandboxAccess,
     SandboxExecResult,
+    SandboxHandle,
     SandboxSpec,
+    get_provider_class,
 )
 from responses_api_agents.auto_ontology_agent import app as agent_app
 from responses_api_agents.auto_ontology_agent.app import (
@@ -55,19 +58,27 @@ TASK = {
     "database": "california_schools",
     "evidence": "school = row",
 }
+# The sandbox an Environment Server lends the session.
+LENT = SandboxAccess(
+    connection=DirectSandboxConnection(provider_config_ref="auto_ontology_sandbox", descriptor={"sandbox_id": "s"}),
+    workdir="/tmp/nemo-gym-auto-ontology",
+)
 
 
 def _agent(**kwargs: Any) -> AutoOntologyAgent:
+    settings = {
+        "sandbox_provider": "auto_ontology_sandbox",
+        "sandbox_config": {"image": "nemo-gym/bird-catalog:dev", "metadata": {"run": "explicit"}},
+        "environment": {"DEFAULT_MODELS_API_KEY": "embed-key"},
+        **kwargs,
+    }
     config = AutoOntologyAgentConfig(
         host="0.0.0.0",
         port=8080,
         entrypoint="",
         name="auto_ontology_agent",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-        sandbox_provider="auto_ontology_sandbox",
-        sandbox_config={"image": "nemo-gym/bird-catalog:dev", "metadata": {"run": "explicit"}},
-        environment={"DEFAULT_MODELS_API_KEY": "embed-key"},
-        **kwargs,
+        **settings,
     )
     return AutoOntologyAgent(config=config, server_client=MagicMock(spec=ServerClient))
 
@@ -98,17 +109,72 @@ def sandbox(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     return sandbox
 
 
-@pytest.mark.parametrize("agent_context", [{"values": TASK}, None], ids=["with the task", "without a task"])
-def test_a_seed_with_a_task_sandbox_is_refused(agent_context: Any) -> None:
-    seed = _seed(
-        agent_context=agent_context,
-        sandbox_access=SandboxAccess(
-            connection=DirectSandboxConnection(provider_config_ref="runtime", descriptor={"sandbox_id": "s"}),
-            workdir="/app",
-        ),
+@pytest.mark.parametrize(
+    "settings, lends, refusal",
+    [
+        ({"network_access": "model_only"}, True, "network_access applies only to a sandbox this server starts"),
+        ({"sandbox_provider": None}, False, "needs a lent sandbox or a configured sandbox_provider"),
+    ],
+    ids=["a network rule for a lent sandbox", "no sandbox to run in"],
+)
+def test_a_seed_the_agent_cannot_place_is_refused(settings: dict[str, Any], lends: bool, refusal: str) -> None:
+    seed = _seed(sandbox_access=LENT if lends else None)
+    assert refusal in check_agent_seed_rejected(_agent(**settings).setup_webserver(), seed)
+
+
+async def test_a_lent_sandbox_runs_the_episode_and_its_owner_stops_it(
+    sandbox: AsyncMock, staged: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    borrowed: list[SandboxAccess] = []
+
+    async def borrow(access: SandboxAccess) -> AsyncMock:
+        borrowed.append(access)
+        return sandbox
+
+    monkeypatch.setattr(agent_app, "borrow", borrow)
+    create_provider = MagicMock()
+    monkeypatch.setattr(agent_app, "create_provider", create_provider)
+    agent = _agent()
+
+    state = await agent._seed_agent_session_state(_seed(sandbox_access=LENT))
+
+    # The agent starts no sandbox of its own: it delivers the runner to the lent one and starts the catalog there.
+    assert borrowed == [LENT]
+    create_provider.assert_not_called()
+    sandbox.start.assert_not_awaited()
+    assert "run_episode(" in staged[SANDBOX_RUNNER]
+    [start] = sandbox.exec.await_args_list
+    assert start.args == ("/opt/bird-catalog/start-catalog",)
+    assert state.catalog_port == int(start.kwargs["env"]["POSTGRES_PORT"])
+    assert not state.session.owns_sandbox
+
+    closed = await agent._close_agent_session_state(state)
+
+    # The close releases the client; the Environment Server stops the sandbox.
+    sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    assert closed.cleanup_confirmed is True
+
+
+async def test_the_seed_names_a_sandbox_the_agent_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An Environment Server that requires an isolated sandbox for the agent's tools reads its ID from the seed."""
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+    provider = get_provider_class("docker")()
+    handle = SandboxHandle(provider_name="docker", sandbox_id="catalog-1", raw=None)
+    monkeypatch.setattr(provider, "create", AsyncMock(return_value=handle))
+    monkeypatch.setattr(provider, "upload_file", AsyncMock())
+    monkeypatch.setattr(
+        provider, "exec", AsyncMock(return_value=SandboxExecResult(stdout="", stderr="", return_code=0))
     )
-    # The refusal the Environment Server compliance probe (rule A4) reads, whatever the context holds.
-    assert "does not support sandbox access" in check_agent_seed_rejected(_agent().setup_webserver(), seed)
+    monkeypatch.setattr(AutoOntologyAgent, "resolve_model_base_url", lambda *args, **kwargs: MODEL_URL)
+    monkeypatch.setattr(agent_app, "get_global_config_dict", lambda: {"auto_ontology_sandbox": {"docker": {}}})
+    monkeypatch.setattr(agent_app, "resolve_provider_config", lambda ref, config: config[ref])
+    monkeypatch.setattr(agent_app, "create_provider", lambda config: provider)
+    response = Response()
+
+    await _agent().seed_agent_session(MagicMock(session={}), _seed(), response)
+
+    assert response.headers[AGENT_OWNED_SANDBOX_ID_HEADER] == "catalog-1"
 
 
 def test_a_seed_without_the_task_is_refused() -> None:
