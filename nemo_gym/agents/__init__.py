@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from nemo_gym.agents.base_responses_api_agent import (
         AGENT_ACTIVATION_HEADER,
         AGENT_EPISODE_STEP_LIMIT_HEADER,
+        AGENT_OWNED_SANDBOX_ID_HEADER,
         AGENT_SESSION_COOKIE_KEY,
         ROLLOUT_STOP_METADATA_KEY,
         AgentCloseSessionRequest,
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
         SandboxCommand,
         SandboxSession,
         SandboxSessionCheckpoint,
+        observe_sandbox_oom,
         prefer_oom_kill_setup,
         shell_assignments,
     )
@@ -122,6 +124,7 @@ _PUBLIC_API = {
     "ActivationConflictError": "utils.ordered_operations",
     "AGENT_ACTIVATION_HEADER": "base_responses_api_agent",
     "AGENT_EPISODE_STEP_LIMIT_HEADER": "base_responses_api_agent",
+    "AGENT_OWNED_SANDBOX_ID_HEADER": "base_responses_api_agent",
     "AGENT_OUTCOME_METADATA_KEY": "agent_outcome",
     "AGENT_SESSION_COOKIE_KEY": "base_responses_api_agent",
     "AGENT_TIMEOUT_METADATA_KEY": "utils.task_timeout",
@@ -192,6 +195,7 @@ _PUBLIC_API = {
     "harness_termination_failure": "utils.supervisor_client",
     "is_harness_termination_failure": "utils.supervisor_client",
     "lifecycle_observation": "utils.sandbox_observation",
+    "observe_sandbox_oom": "utils.sandbox_session",
     "parse_cleanup_receipt": "utils.supervisor_client",
     "prefer_oom_kill_setup": "utils.sandbox_session",
     "probe_sandbox_platform": "utils.sandbox_python",

@@ -34,6 +34,7 @@ from fastapi import HTTPException, Request
 from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
+    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_RUNNER_FILE,
     HARNESS_RUNNER_SCRIPT,
@@ -53,11 +54,13 @@ from nemo_gym.agents import (
     record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
+    shell_assignments,
     stage_skills,
 )
 from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
 from nemo_gym.config import SKILLS_REF_KEY_NAME, ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.core import (
+    MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     NeMoGymEasyInputMessage,
@@ -102,6 +105,7 @@ from responses_api_agents.claude_code_agent.sandbox import (
     ClaudeCodeSandboxSession,
     parse_artifact_observations,
     read_artifact_transcripts,
+    unreserved_access_env,
 )
 from responses_api_agents.claude_code_agent.setup_claude_code import ensure_claude_code
 from responses_api_agents.claude_code_agent.system_dependencies import system_dependencies_command
@@ -147,6 +151,30 @@ fi
 # moves to the background (`run_in_background`) can therefore hold the run open long after the final answer, up to
 # the agent timeout. Keep commands in the foreground, where the Bash tool's own timeout bounds them.
 _HEADLESS_RUN_ENV = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+# The phrases with which vLLM names the model's context window in the HTTP 400 for a request that does not fit it.
+# They occur in "This model's maximum context length is ...", "Input length (N) exceeds model's maximum context
+# length (M)." and "The decoder prompt ... is longer than the maximum model length of M". A request does not fit when
+# its prompt and its output budget, the number of output tokens that it asks for, together exceed the window.
+_CONTEXT_WINDOW_MARKERS = ("maximum context length", "maximum model length")
+# How vLLM states the size of the window and the output budget in one message. The size is W in "maximum context
+# length is W tokens". The output budget is C in "(P in the messages, C in the completion)", in "you requested C
+# output tokens" and in "'max_tokens' or 'max_completion_tokens' is too large: C".
+_CONTEXT_WINDOW_SIZE = re.compile(r"maximum context length is (\d+) tokens")
+_OUTPUT_BUDGET = re.compile(r"(\d+) in the completion|requested (\d+) output tokens|is too large: (\d+)")
+
+
+def _output_budget_exceeds_window(message: str) -> bool:
+    """Whether the refusal of vLLM in ``message`` states an output budget above the whole context window.
+
+    No prompt fits such a request, so vLLM refused its output-token parameter. A message that does not state both
+    numbers proves nothing about the output budget. Neither does a window that is not written as one whole number,
+    such as one with thousands separators.
+    """
+    window = _CONTEXT_WINDOW_SIZE.search(message)
+    budget = _OUTPUT_BUDGET.search(message)
+    if window is None or budget is None:
+        return False
+    return int(budget[budget.lastindex]) > int(window[1])
 
 
 class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
@@ -215,6 +243,24 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Further Claude Code client environment, e.g. {API_TIMEOUT_MS: "3600000"}. The variables the agent
     # sets itself (endpoint, credentials, model, CLAUDE_CONFIG_DIR, the output cap) are rejected.
     extra_env: dict[str, str] = Field(default_factory=dict)
+    # Sandbox sessions: copy Claude Code's transcripts (CLAUDE_CONFIG_DIR/projects, one JSONL file for each session
+    # and for each subagent, with per-call token counts and timestamps) into <sandbox_logs_dir>/sessions/projects
+    # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
+    # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
+    # which ends the copy at its limit.
+    sandbox_logs_dir: str | None = None
+
+    @field_validator("sandbox_logs_dir")
+    @classmethod
+    def _absolute_logs_dir(cls, value: str | None) -> str | None:
+        """Accept an absolute sandbox directory other than ``/`` without a ``..`` part, and return it without a
+        trailing slash."""
+        if value is None:
+            return None
+        path = PurePosixPath(value)
+        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
+            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
+        return str(path)
 
     @field_validator("extra_env", mode="before")
     @classmethod
@@ -255,14 +301,27 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the failed model request that ended the turn from Claude Code 2.1.312's ``result`` event.
 
-        ``api_error_status`` is the HTTP status of that request. A request that got no HTTP response, such as a
-        refused connection, ends the turn for an API error without a status. A turn that ended at the per-call
-        output cap also has no status, and ``api_error`` names it. Its requests got responses, so it is not a
-        failed model request and stays unknown, as any other ending does.
+        ``api_error_status`` is the HTTP status of that request. An ending that names no failed model request
+        stays unknown.
         """
         status = native_result.get("api_error_status")
+        # Claude Code names a context overflow itself.
+        if native_result.get("terminal_reason") == "prompt_too_long":
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
+        # vLLM's refusal for the context window differs from a refused parameter only in the text of the result,
+        # which is ``API Error: 400`` and then the engine's message.
+        message = native_result.get("error_message", "")
+        if (
+            status == 400
+            and any(marker in message for marker in _CONTEXT_WINDOW_MARKERS)
+            # An output budget above the whole window is a refused parameter, although the message names the window.
+            and not _output_budget_exceeds_window(message)
+        ):
+            return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         if type(status) is int and 400 <= status <= 599:
             return AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status)
+        # A request without an HTTP response, such as a refused connection, has no status. A turn at the per-call
+        # output cap has none either, although its requests got responses, and ``api_error`` names it.
         if (
             native_result.get("terminal_reason") == "api_error"
             and native_result.get("api_error") != OUTPUT_LIMIT_API_ERROR
@@ -680,6 +739,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         *,
         status: str | None = None,
         error: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
         incomplete_details: dict[str, str] | None = None,
     ) -> NeMoGymResponse:
         if not any(
@@ -712,6 +772,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         return NeMoGymResponse(
             **({"status": status} if status is not None else {}),
             error=error,
+            metadata=metadata,
             incomplete_details=incomplete_details,
             id=response_id,
             created_at=int(time()),
@@ -752,6 +813,20 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         if not owns_sandbox and self.config.network_access != "inherit":
             raise AgentSeedRejectedError(
                 "Claude network_access applies only to a sandbox it creates, not a borrowed one"
+            )
+        # The activation stages these entries as NAME=VALUE words for env(1). env(1) could take a name that is not a
+        # shell variable name for an option or for an assignment to another variable, and a bash word cannot hold a
+        # NUL character. Each entry is checked alone, so the refusal lists names only: a value can be a credential.
+        invalid = []
+        for name, value in unreserved_access_env(access).items():
+            try:
+                shell_assignments({"access_env": {name: value}})
+            except ValueError:
+                invalid.append(name)
+        if invalid:
+            raise AgentSeedRejectedError(
+                "Claude does not accept SandboxAccess.env entries whose name is not a shell variable name or whose "
+                f"value holds a NUL character: {sorted(invalid)}"
             )
         if owns_sandbox and not self.config.sandbox_provider:
             raise HTTPException(422, "Claude requires sandbox_access or a configured sandbox_provider")
@@ -805,6 +880,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 harness="Claude Code",
                 owns_sandbox=owns_sandbox,
             ),
+            logs_dir=self.config.sandbox_logs_dir,
         )
         try:
             dependencies = self.config.harbor_system_dependencies
@@ -943,6 +1019,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 ANTHROPIC_AUTH_TOKEN="gym" if self.config.model_server else self.config.anthropic_api_key or "local",
             )
         env.update(self._client_env())
+        timeout = resolve_agent_timeout(body.metadata, ceiling=self.config.timeout)
         artifacts = None
         failure = None
         try:
@@ -965,7 +1042,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                         "skills_path": skills_path,
                         **({"prompt": prompt} if stdin else {}),
                     },
-                    timeout=resolve_agent_timeout(body.metadata, ceiling=self.config.timeout),
+                    timeout=timeout,
                     close_timeout=self.config.session_close_timeout_seconds,
                 )
         except BaseException as error:
@@ -983,6 +1060,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 transcript_records=transcripts.usage_records if transcripts is not None else None,
             )
         cleanup = state.session.cleanup
+        outcome = self.classify_outcome(run_metadata)
         if cleanup and cleanup["timed_out"]:
             status, reason = "incomplete", "timeout"
         elif isinstance(failure, asyncio.CancelledError):
@@ -991,6 +1069,9 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             status, reason = "failed", "sandbox_error"
         else:
             status, reason = _invocation_outcome(run_metadata, cleanup["return_code"] if cleanup else None)
+            if status == "failed" and outcome.failure_kind == MODEL_CONTEXT_LIMIT:
+                # A request above the context window ends the turn at a limit of the model, not with a failure.
+                status, reason = "incomplete", "context_limit"
         if artifacts is not None:
             state.observations = await asyncio.to_thread(
                 parse_artifact_observations,
@@ -1004,8 +1085,8 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             state.observations = AgentObservationBundle(
                 source="claude_code", gaps=[ObservationGap(code="agent_artifact_unavailable")]
             )
-        outcome = self.classify_outcome(run_metadata)
         model_request_failed = status == "failed" and outcome.failure_kind != "unknown"
+        runtime = state.runtime_info
         response = self._response_from_output(
             body,
             items,
@@ -1018,11 +1099,23 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             }
             if model_request_failed
             else None,
+            metadata={
+                "harness_execution": "sandbox",
+                **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
+                **({"claude_code_version": version} if (version := self.config.claude_code_version) else {}),
+                AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+            },
             incomplete_details={"reason": "max_output_tokens"} if reason == OUTPUT_LIMIT_API_ERROR else None,
         )
         if model_request_failed:
             # A turn that failed otherwise stays unclassified, which the Environment Server verifies.
             response = self.report_outcome(response, run_metadata)
+        elif reason == "context_limit":
+            # report_outcome states the cause of a failed response only.
+            response.metadata = {
+                **(response.metadata or {}),
+                AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True),
+            }
         state.observations = await self._reconcile_captured_calls(
             state.observations, rollout_id=state.request.episode_id.capture_key, response=response
         )
