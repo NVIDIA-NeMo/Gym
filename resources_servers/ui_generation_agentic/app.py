@@ -248,7 +248,8 @@ def agent_stop_reason(response: NeMoGymResponse) -> Optional[str]:
     """The harness's run status when the run did not complete, with the cause when the harness reports one.
 
     OpenCode stops a run whose model call was cut off at ``max_output_tokens`` as ``incomplete`` and names the cause
-    (``incomplete:max_output_tokens``). A run that ended at the agent timeout is ``incomplete`` without a cause.
+    (``incomplete:max_output_tokens``). A run that is ``incomplete`` for another reason, such as the agent timeout,
+    has no cause.
     """
     if response.status in (None, "completed"):
         return None

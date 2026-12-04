@@ -201,8 +201,8 @@ captured model calls.
 
 `agent_stop_reason` is the harness's run status when the run did not complete (`incomplete`, `failed`), with the cause
 when the harness reports one. OpenCode reports `incomplete:max_output_tokens` for a run whose last reply was cut off at
-the output cap, and `incomplete` for a run that ended at the agent timeout. The per-stack metric `agent_incomplete` is
-the share of unmasked rollouts that stopped incomplete.
+the output cap, and `incomplete` without a cause for a run that stopped incomplete for another reason, such as the
+agent timeout. The per-stack metric `agent_incomplete` is the share of unmasked rollouts that stopped incomplete.
 
 ## Data
 
