@@ -47,7 +47,13 @@ from nemo_gym.agents import (
     check_agent_seed_rejected,
     raises_agent_failure,
 )
-from nemo_gym.client import MODEL_RESPONSE_TIMEOUT_REASON, SESSION_ID_KEY, ServerClient
+from nemo_gym.client import (
+    MODEL_RESPONSE_TIMEOUT_REASON,
+    SESSION_ID_KEY,
+    NeMoGymAsyncOpenAI,
+    PermanentEndpointError,
+    ServerClient,
+)
 from nemo_gym.config import (
     AGENT_REF_KEY_NAME,
     ATTEMPT_INDEX_KEY_NAME,
@@ -3944,11 +3950,15 @@ class TestServerQueueTimeout:
         )
 
 
-def _model_http_error(status: int) -> MagicMock:
+def _model_http_error(status: int, *, headers: dict[str, str] | None = None) -> MagicMock:
     response = _mock_response(status=status, content='{"error":{"message":"controlled model failure"}}')
     url = URL("http://model/v1/responses")
     response.raise_for_status.side_effect = ClientResponseError(
-        RequestInfo(url, "POST", CIMultiDictProxy(CIMultiDict()), url), (), status=status, message="model failure"
+        RequestInfo(url, "POST", CIMultiDictProxy(CIMultiDict()), url),
+        (),
+        status=status,
+        message="model failure",
+        headers=CIMultiDictProxy(CIMultiDict(headers or {})),
     )
     return response
 
@@ -4009,6 +4019,37 @@ async def test_terminal_model_http_error_returns_cause_and_zero_usage(
     invocation = trajectory.invocations[0]
     assert invocation.status == "failed" and invocation.error_type == "model_request_error"
     assert invocation.model_calls == []  # The rejected attempts have no provider response IDs.
+
+
+async def test_a_spent_key_keeps_its_stated_429_through_the_agent_with_retries_disabled(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The outcome and the selected failure both state 429, which the environment server needs to retry the rollout."""
+    body = b'{"error":{"message":"Budget has been exceeded!","type":"budget_exceeded","code":"422"}}'
+    provider = SimpleNamespace(status=422, headers={}, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+    monkeypatch.setattr("nemo_gym.client.openai_client.request", AsyncMock(return_value=provider))
+    with pytest.raises(PermanentEndpointError) as tripped:
+        await NeMoGymAsyncOpenAI(api_key="k", base_url="http://model.test/v1").create_response(input="x")
+    server, client = _make_agent(True)
+    server.config.max_model_retries = 0
+    # The model server forwards the stopped key as 429 with the client's failure report.
+    forwarded = FailureHeader.encode(failure_report_for(tripped.value))
+    client.post = AsyncMock(return_value=_model_http_error(tripped.value.status, headers=forwarded))
+
+    response, _, _, _ = await server._create_episode(
+        NeMoGymResponseCreateParamsNonStreaming(input="hello"),
+        model_url_path="/ng-rollout/rollout/v1/responses",
+        in_session=True,
+        collect_trajectory=True,
+    )
+
+    outcome = AgentOutcome.model_validate_json(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+    report = FailureReport.model_validate(response.failure_report)
+    selected = report.events[report.failure_id]
+    assert client.post.await_count == 1
+    assert (selected.failure_kind, selected.http_status) == (outcome.failure_kind, outcome.status_code)
+    assert outcome == AgentOutcome(failure_kind="model_request_error", status_code=429)
+    assert report.events[selected.cause_id].http_status == 422
 
 
 @pytest.mark.parametrize("has_usage", [False, True])
