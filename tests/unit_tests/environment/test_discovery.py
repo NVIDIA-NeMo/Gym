@@ -14,6 +14,7 @@
 # limitations under the License.
 import os
 import shutil
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -203,6 +204,48 @@ class TestImportPrecedence:
         """)
         pythonpath = [checkout, installed_gym] if mode == "PYTHONPATH" else [installed_gym]
         _run_import_subprocess(["-P", "-S", "-c", code], cwd=cwd, pythonpath=pythonpath)
+
+    @pytest.mark.parametrize("extra_has_component", [False, True])
+    def test_search_dir_keeps_explicit_root_and_cwd_fallback_order(
+        self, tmp_path: Path, installed_gym: Path, extra_has_component: bool
+    ) -> None:
+        # The extra checkout is a plugin root, not an installation that can take over sys.path.
+        (installed_gym / "pyproject.toml").touch()
+        extra = tmp_path / "extra"
+        (extra / "nemo_gym").mkdir(parents=True)
+        (extra / "nemo_gym" / "__init__.py").touch()
+        (extra / "pyproject.toml").touch()
+        cwd = tmp_path / "project"
+        for root in (installed_gym, cwd, *([extra] if extra_has_component else [])):
+            component = root / "resources_servers" / "simpleqa"
+            component.mkdir(parents=True)
+            (component / "__init__.py").touch()
+            (component / "config.yaml").write_text("description: selected component\n")
+        search = tmp_path / "unrelated-search-dir"
+        search.mkdir()
+        expected = (extra if extra_has_component else cwd) / "resources_servers" / "simpleqa"
+        code = dedent(f"""
+            import importlib.util
+            import os
+            import sys
+            from pathlib import Path
+            # Use dependency paths without processing editable-install .pth files.
+            sys.path.extend({site.getsitepackages()!r})
+            os.environ["NEMO_GYM_EXTRA_ROOTS"] = {str(extra)!r}
+            import nemo_gym
+            from nemo_gym.cli.main import _extra_roots_from_search_dir
+            assert Path(nemo_gym.__file__).resolve() == Path({str(installed_gym / "nemo_gym/__init__.py")!r})
+            assert importlib.util.find_spec("resources_servers.simpleqa").origin == {str(expected / "__init__.py")!r}
+            with _extra_roots_from_search_dir([{str(search)!r}]):
+                import resources_servers.simpleqa as component
+                assert component.__file__ == {str(expected / "__init__.py")!r}
+                config = nemo_gym._resolve_under_cwd_or_install("resources_servers/simpleqa/config.yaml")
+                assert config == Path({str(expected / "config.yaml")!r})
+                first = list(sys.path)
+                nemo_gym._augment_sys_path()
+                assert sys.path == first
+        """)
+        _run_import_subprocess(["-P", "-S", "-c", code], cwd=cwd, pythonpath=[installed_gym])
 
     def test_source_checkout_keeps_cwd_override(self, tmp_path: Path) -> None:
         source = tmp_path / "source"

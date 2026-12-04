@@ -72,16 +72,22 @@ def component_search_roots(*, sys_path: List[Path] | None = None) -> List[Path]:
     while demoting an explicit server path could break sibling imports. File lookup (no ``sys_path``)
     remains extra roots, cwd, then the install root in either mode. An editable checkout already
     on ``sys_path`` keeps its position when another Gym installation is present, so initializing
-    the checkout does not switch its component imports to that installation.
+    the checkout does not switch its component imports to that installation. Explicit extra roots do
+    not count as another installation and keep cwd ahead of the built-ins for fallback components.
     """
+    extra_roots = _extra_roots()
     if _is_editable_install:
         # Keep cwd overrides for a single checkout without demoting it behind another Gym copy.
         existing = list(sys_path or [])
         trailing_resolved = {Path.cwd().resolve(), PARENT_DIR.resolve()}
+        # Explicit roots already have priority and must not change cwd's fallback ordering
+        # when the CLI repeats augmentation after adding --search-dir.
+        explicit_resolved = {root.resolve() for root in extra_roots}
         # An earlier checkout must stay ahead of a second Gym installation on sys.path.
         # Otherwise importing this checkout's nemo_gym switches its components to that install.
         if any(
-            entry.resolve() != PARENT_DIR.resolve() and (entry / "nemo_gym" / "__init__.py").is_file()
+            entry.resolve() not in explicit_resolved | {PARENT_DIR.resolve()}
+            and (entry / "nemo_gym" / "__init__.py").is_file()
             for entry in existing
         ):
             trailing_resolved.discard(PARENT_DIR.resolve())
@@ -90,7 +96,7 @@ def component_search_roots(*, sys_path: List[Path] | None = None) -> List[Path]:
         # Wheels and --target installs share their root with dependencies. Preserve their position,
         # including server directories explicitly placed ahead of them via PYTHONPATH.
         middle = list(sys_path or [])
-    candidates = [*_extra_roots(), *middle, Path.cwd(), PARENT_DIR]
+    candidates = [*extra_roots, *middle, Path.cwd(), PARENT_DIR]
     roots: List[Path] = []
     seen: set[Path] = set()
     for root in candidates:
