@@ -78,6 +78,8 @@ class GymDatasetConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Versioned identity emitted in dataset entries and rollout task_source; routing keeps the entry folder name.
+    name: str | None = Field(default=None, pattern=r"^\S(?:.*\S)?$")
     # One of Gym's dataset license values; required for the `train` and `validation` splits, Gym's rule
     # for every dataset. A hub dataset without one evaluates as a benchmark and never enters training.
     license: DatasetLicense | None = None
@@ -177,6 +179,7 @@ class GymDatasetConfig(BaseModel):
         return (
             not self.shapes_tasks
             and self.defaults.num_repeats == 1
+            and self.name is None
             and self.license is None
             and self.type is None
             and self.allowed_agents is None
