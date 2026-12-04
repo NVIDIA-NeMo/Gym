@@ -176,7 +176,8 @@ for longer work, or set `create.max_lifetime_s: null` to create machines without
 
 `pause()` hibernates the machine: memory and disk are kept, so the container and any background
 processes continue where they were after `resume()`. A hibernated machine does not use compute.
-`status()` reports `paused` while it sleeps.
+`status()` reports `paused` while it sleeps. `pause()` returns once the machine is hibernated and
+waits up to `create.ready_timeout_s` for that.
 
 ## Errors
 

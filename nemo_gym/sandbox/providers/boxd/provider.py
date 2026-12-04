@@ -110,6 +110,8 @@ KEEPALIVE_INTERVAL_S = 300
 # the machine by name for this long, this often, and deletes it when it appears.
 ORPHAN_LOOKUP_S = 15.0
 ORPHAN_LOOKUP_INTERVAL_S = 1.0
+# pause() reads the machine's state this often until it is hibernated.
+PAUSE_POLL_INTERVAL_S = 0.5
 # Status codes with which boxd answers a create call it did not carry out.
 _CREATE_REFUSED_CODES = frozenset({"invalid_argument", "failed_precondition", "resource_exhausted", "not_found"})
 
@@ -124,6 +126,14 @@ _STATUS_BY_MACHINE_STATE = {
     "destroyed": SandboxStatus.STOPPED,
     "failed": SandboxStatus.ERROR,
 }
+
+
+class _PauseEndedError(Exception):
+    """The machine reached a state from which it will not hibernate while pause() waited."""
+
+    def __init__(self, state: str) -> None:
+        super().__init__(f"boxd machine is {state}")
+        self.state = state
 
 
 def _require_boxd_sdk() -> Any:
@@ -219,6 +229,7 @@ class BoxdCreateConfig:
     # Labels on every machine, next to SandboxSpec.metadata and job attribution.
     labels: dict[str, str] = field(default_factory=dict)
     # Deadline for the machine to boot and answer a first command, when SandboxSpec.ready_timeout_s is unset.
+    # pause() also waits up to this long for the machine to be hibernated.
     ready_timeout_s: float = 180.0
     # Deadline for ``docker pull`` of SandboxSpec.image in container mode.
     image_pull_timeout_s: float = 1200.0
@@ -712,16 +723,44 @@ class BoxdProvider:
                 await result
 
     async def pause(self, handle: SandboxHandle) -> None:
-        """Hibernate the machine: memory and disk are kept, so running processes resume as they were."""
+        """Hibernate the machine and return once it is hibernated.
+
+        Memory and disk are kept, so running processes resume as they were.
+        """
         self._machine(handle)
+        timeout_s = self._create.ready_timeout_s
         try:
             await self._with_retries(
                 lambda: self._sdk_client().machines.hibernate(handle.sandbox_id),
                 operation="pause",
                 sandbox_id=handle.sandbox_id,
             )
+            deadline = monotonic() + timeout_s
+            while True:
+                machine = await self._with_retries(
+                    lambda: self._sdk_client().machines.get(handle.sandbox_id),
+                    operation="pause",
+                    sandbox_id=handle.sandbox_id,
+                )
+                state = str(getattr(machine, "status", "")).lower()
+                if state == "hibernated":
+                    return
+                if _STATUS_BY_MACHINE_STATE.get(state) in (SandboxStatus.STOPPED, SandboxStatus.ERROR):
+                    # A stopped, deleted, or failed machine will not hibernate: fail now, not at the deadline.
+                    raise _PauseEndedError(state)
+                if monotonic() >= deadline:
+                    raise TimeoutError(f"boxd machine {handle.sandbox_id} is {state or 'unknown'}, not hibernated")
+                await asyncio.sleep(PAUSE_POLL_INTERVAL_S)
         except Exception as exc:
-            raise self._failure(operation="pause", cause=exc, sandbox_id=handle.sandbox_id) from exc
+            reason = failure_kind = None
+            if isinstance(exc, _PauseEndedError):
+                reason = f"boxd machine {handle.sandbox_id} is {exc.state}, so it cannot be hibernated"
+                failure_kind = PROVIDER_REQUEST_FAILED
+            elif isinstance(exc, TimeoutError):
+                reason = f"boxd machine {handle.sandbox_id} was not hibernated within {timeout_s:g}s"
+            raise self._failure(
+                operation="pause", cause=exc, sandbox_id=handle.sandbox_id, failure_kind=failure_kind, reason=reason
+            ) from exc
 
     async def resume(self, handle: SandboxHandle) -> None:
         """Wake a hibernated machine and wait until it runs commands again."""

@@ -158,6 +158,9 @@ class FakeMachines:
         self.deleted: list[str] = []
         self.hibernated: list[str] = []
         self.woken: list[str] = []
+        # After hibernate, this many reads of the machine still show it running.
+        self.hibernate_lag = 0
+        self.hibernating: set[str] = set()
         self.create_error: BaseException | None = None
         # Fail the create call after the machine was made, as a lost answer would.
         self.create_error_after_create: BaseException | None = None
@@ -215,7 +218,14 @@ class FakeMachines:
         machine_id = self.resolve(machine_id)
         if machine_id not in self.machines:
             raise NotFoundError(f"machine {machine_id} not found", code="not_found")
-        return self.machines[machine_id]
+        machine = self.machines[machine_id]
+        if machine_id in self.hibernating:
+            if self.hibernate_lag > 0:
+                self.hibernate_lag -= 1
+            else:
+                self.hibernating.discard(machine_id)
+                machine.status = "hibernated"
+        return machine
 
     async def delete(self, machine_id: str) -> None:
         if self.delete_errors:
@@ -228,7 +238,10 @@ class FakeMachines:
     async def hibernate(self, machine_id: str) -> None:
         self.fail_next("hibernate")
         self.hibernated.append(machine_id)
-        self.machines[machine_id].status = "hibernated"
+        if self.hibernate_lag:
+            self.hibernating.add(machine_id)
+        else:
+            self.machines[machine_id].status = "hibernated"
 
     async def wake(self, machine_id: str) -> None:
         self.fail_next("wake")
@@ -1129,6 +1142,60 @@ def test_pause_hibernates_and_resume_wakes(sdk: FakeSdk) -> None:
     _run(provider.resume(handle))
     assert sdk.machines.hibernated == ["m-1"] and sdk.machines.woken == ["m-1"]
     assert _run(provider.status(handle)) is SandboxStatus.RUNNING
+
+
+def test_pause_returns_only_once_the_machine_is_hibernated(sdk: FakeSdk, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(boxd_provider, "PAUSE_POLL_INTERVAL_S", 0)
+    provider = _provider()
+    handle = _run(provider.create(SandboxSpec()))
+    sdk.machines.hibernate_lag = 3
+    _run(provider.pause(handle))
+    assert sdk.machines.hibernate_lag == 0
+    assert sdk.machines.machines["m-1"].status == "hibernated"
+    _run(provider.resume(handle))
+    assert _run(provider.status(handle)) is SandboxStatus.RUNNING
+
+
+def test_pause_that_never_hibernates_is_a_failure_event(sdk: FakeSdk, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(boxd_provider, "PAUSE_POLL_INTERVAL_S", 0.01)
+    provider = _provider(create={"ready_timeout_s": 0.05})
+    handle = _run(provider.create(SandboxSpec()))
+    sdk.machines.hibernate_lag = 10**6
+    with pytest.raises(NgFailureEvent) as raised:
+        _run(provider.pause(handle))
+    assert raised.value.operation == "pause"
+    assert raised.value.failure_kind == PROVIDER_IO_TIMEOUT
+    assert "was not hibernated within 0.05s" in str(raised.value)
+
+
+def test_pause_from_standby_waits_until_hibernated(sdk: FakeSdk, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A machine in standby reads as paused, but it is not hibernated yet: pause() keeps waiting.
+    monkeypatch.setattr(boxd_provider, "PAUSE_POLL_INTERVAL_S", 0)
+    provider = _provider(create={"auto_suspend_timeout": 60})
+    handle = _run(provider.create(SandboxSpec()))
+    sdk.machines.machines["m-1"].status = "suspended"
+    sdk.machines.hibernate_lag = 3
+    _run(provider.pause(handle))
+    assert sdk.machines.hibernate_lag == 0
+    assert sdk.machines.machines["m-1"].status == "hibernated"
+
+
+@pytest.mark.parametrize("state", ["stopped", "destroyed", "failed"])
+def test_pause_of_a_machine_that_cannot_hibernate_fails_at_once(
+    sdk: FakeSdk, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    monkeypatch.setattr(boxd_provider, "PAUSE_POLL_INTERVAL_S", 0.01)
+    provider = _provider(create={"ready_timeout_s": 5})
+    handle = _run(provider.create(SandboxSpec()))
+    sdk.machines.machines["m-1"].status = state
+    sdk.machines.hibernate_lag = 10**6
+    started = time.monotonic()
+    with pytest.raises(NgFailureEvent) as raised:
+        _run(provider.pause(handle))
+    assert time.monotonic() - started < 1
+    assert raised.value.operation == "pause"
+    assert raised.value.failure_kind == PROVIDER_REQUEST_FAILED
+    assert f"is {state}, so it cannot be hibernated" in str(raised.value)
 
 
 def test_pause_and_resume_failures_are_events(sdk: FakeSdk) -> None:
