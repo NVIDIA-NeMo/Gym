@@ -21,6 +21,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from tenacity import retry, stop_after_attempt, wait_exponential_jitter
 
 from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
+from nemo_gym.client import raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
@@ -143,7 +144,7 @@ class AviaryAgent(SimpleResponsesAPIAgent):
             url_path="/seed_session",
             json=seed_request,
         )
-        reset_response.raise_for_status()
+        await raise_for_status(reset_response)
         seed_session_response = AviarySeedSessionResponse.model_validate(await reset_response.json())
         if not seed_session_response.obs:
             raise ValueError("No observations in seed session response")
@@ -192,7 +193,7 @@ class AviaryAgent(SimpleResponsesAPIAgent):
                         json=agent_state,
                         cookies=model_server_cookies,
                     )
-                    raw_model_response.raise_for_status()
+                    await raise_for_status(raw_model_response)
                     model_server_cookies = raw_model_response.cookies
                     model_response_json = await raw_model_response.json()
                 except (json.JSONDecodeError, aiohttp.ClientResponseError) as e:

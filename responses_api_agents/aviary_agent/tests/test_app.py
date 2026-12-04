@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import logging
 import uuid
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -31,6 +32,7 @@ from responses_api_agents.aviary_agent.app import (
     ModelServerRef,
     ResourcesServerRef,
 )
+from tests.helpers.run_token import reply_to_a_call_with_the_run_token
 
 
 def _usage(input_tokens: int, output_tokens: int, *, cached: int = 0, reasoning: int = 0) -> dict:
@@ -644,6 +646,67 @@ class TestApp:
             isinstance(msg, dict) and msg.get("content") == "Initial env state" for msg in second_model_input
         )
         assert not old_env_state_present, "Old env state content should not be present"
+
+    async def test_a_failed_model_call_keeps_the_runs_token_out_of_the_log(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Every ServerClient call carries the run's token, and an aiohttp error keeps its request's headers: the
+        warning logged for a model call that failed keeps its status, and not the token."""
+        config = AviaryAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            model_server=ModelServerRef(type="responses_api_models", name="my model name"),
+            resources_server=ResourcesServerRef(type="resources_servers", name="my resources name"),
+        )
+        agent = AviaryAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        env_id = str(uuid.uuid4())
+        replies = {
+            "/seed_session": {"env_id": env_id, "obs": [{"role": "user", "content": "Step 0"}], "tools": []},
+            "/v1/responses": {
+                "id": "resp_1",
+                "created_at": 1753983920.0,
+                "model": "dummy_model",
+                "object": "response",
+                "output": [
+                    NeMoGymResponseFunctionToolCall(call_id="call_1", name="tool_1", arguments="{}").model_dump()
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            "/step": {
+                "obs": [{"type": "function_call_output", "call_id": "call_1", "output": "Result 1"}],
+                "reward": 0.0,
+                "done": False,
+            },
+            "/close": {"message": "Success", "success": True},
+        }
+        token = "fake-run-token-for-tests"
+        model_calls = []
+        async with reply_to_a_call_with_the_run_token(token, 500, {"detail": "the model is overloaded"}) as rejected:
+
+            async def post(*, server_name: str, url_path: str, json: object = None, cookies: object = None) -> object:
+                if url_path == "/v1/responses":
+                    model_calls.append(1)
+                    if len(model_calls) > 1:
+                        return rejected
+                reply = AsyncMock(cookies=None)
+                reply.json.return_value = replies[url_path]
+                return reply
+
+            agent.server_client.post = AsyncMock(side_effect=post)
+            with caplog.at_level(logging.WARNING):
+                response = await agent.responses(
+                    AviaryAgentRunRequest(
+                        task_idx=0, responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[])
+                    )
+                )
+
+        assert len(model_calls) == 2 and response.env_id == env_id
+        assert "Error calling /v1/responses" in caplog.text and "status=500" in caplog.text
+        assert token not in caplog.text
 
     async def test_run_workflow(self) -> None:
         config = AviaryAgentConfig(
