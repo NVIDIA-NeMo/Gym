@@ -92,5 +92,15 @@ def test_opencode_is_installed_exactly_as_the_science_image_installs_it():
     assert pinned_lines(reference) == pinned_lines(science) and len(pinned_lines(reference)) == 4
     for name in ("package.json", "package-lock.json"):
         assert (REFERENCE_IMAGE / "opencode" / name).read_bytes() == (SCIENCE_IMAGE / "opencode" / name).read_bytes()
-    assert "npm ci --ignore-scripts --omit=dev --no-audit --no-fund" in reference
     assert "test \"$(opencode --version)\" = '1.17.11'" in reference
+
+
+def test_every_npm_command_installs_from_a_lock_with_install_scripts_off():
+    dockerfile = (REFERENCE_IMAGE / "Dockerfile").read_text()
+
+    # Each npm command of the instructions (comments dropped, continuation lines joined), up to the end of its
+    # shell command: a match anywhere in the file would let one stage drop the flag or the lock while another
+    # keeps the text.
+    instructions = "\n".join(line for line in dockerfile.splitlines() if not line.lstrip().startswith("#"))
+    commands = re.findall(r"\bnpm\b[^&;|\n]*", instructions.replace("\\\n", " "))
+    assert {" ".join(c.split()) for c in commands} == {"npm ci --ignore-scripts --omit=dev --no-audit --no-fund"}
