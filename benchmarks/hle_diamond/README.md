@@ -1875,8 +1875,12 @@ All six rows ran on 2026-11-30 at one commit, `308acfacd3`. A rebase has since r
 this branch with `9149f9ba21`, in which the six preset files are byte-identical. Since those rows, `ttl_s`
 was set to 17,400 on Hermes (unset before) and OpenClaw (16,200 before), `mcp_tool_timeout_seconds` was
 made an explicit `null` on OpenClaw, and the Codex preset dropped its 1,800 s install timeout
-(`sandbox_install_timeout_seconds`, now `codex_agent`'s default 600 s); those changes are covered by unit
-tests only. Common settings: GPT-6 Astra through
+(`sandbox_install_timeout_seconds`, now `codex_agent`'s default 600 s). One row of each of those three
+presets ran again on 2026-12-04 at commit `f5ec6efc73` with the same settings: each completed with no
+failure row and was judged, the resolved lifetimes were 17,400 s (Hermes, OpenClaw) and 16,200 s (Codex),
+and the Codex row ran on the image rebuilt that day for its package name. The table shows the 2026-11-30
+rows. With a 1,800 s run budget these reruns show that the presets start and finish with the new values,
+not that a full-budget run fits inside the lifetime. Common settings: GPT-6 Astra through
 `--model-type litellm_model` with `high` effort requested on the model server
 (`extra_body.reasoning_effort=high`), `judge_openai.yaml` with its default judge
 (`openai/openai/gpt-5.6-luna` at `medium`), `--limit 1`, each image pulled by digest from a private
