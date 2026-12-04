@@ -5,6 +5,13 @@
 # Keep the Super 3.5 feature recipe, including MTP, DWDP, ReplaySSM and Mooncake.
 source "$(dirname "${BASH_SOURCE[0]}")/nemotron_3.5_super.sh"
 
+GYM_MODEL_PARAMS=(
+    "++policy_model.responses_api_models.vllm_model.sampling_overrides.temperature=0.6"
+    "++policy_model.responses_api_models.vllm_model.sampling_overrides.top_p=0.95"
+    "++policy_model.responses_api_models.vllm_model.sampling_overrides.top_k=20"
+    "++policy_model.responses_api_models.vllm_model.chat_template_kwargs.reasoning_effort=max"
+)
+
 # The ~811 GiB BF16 source checkpoint must be converted layerwise to NVFP4.
 # The sequential safetensors iterator also honors DWDP's local expert IDs;
 # the inherited 96-thread whole-shard iterator does not.
