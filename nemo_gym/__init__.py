@@ -73,20 +73,20 @@ def component_search_roots(*, sys_path: List[Path] | None = None) -> List[Path]:
     remains extra roots, cwd, then the install root in either mode. An editable checkout already
     on ``sys_path`` keeps its position when another Gym installation is present, so initializing
     the checkout does not switch its component imports to that installation. Explicit extra roots do
-    not count as another installation and keep cwd ahead of the built-ins for fallback components.
+    not count as another installation. Neither does cwd, which initialization itself adds as a fallback.
     """
     extra_roots = _extra_roots()
     if _is_editable_install:
         # Keep cwd overrides for a single checkout without demoting it behind another Gym copy.
         existing = list(sys_path or [])
         trailing_resolved = {Path.cwd().resolve(), PARENT_DIR.resolve()}
-        # Explicit roots already have priority and must not change cwd's fallback ordering
-        # when the CLI repeats augmentation after adding --search-dir.
+        # Explicit roots and cwd may have been added by a previous augmentation. They must not
+        # turn that fallback ordering into a second-installation override on the next call.
         explicit_resolved = {root.resolve() for root in extra_roots}
         # An earlier checkout must stay ahead of a second Gym installation on sys.path.
         # Otherwise importing this checkout's nemo_gym switches its components to that install.
         if any(
-            entry.resolve() not in explicit_resolved | {PARENT_DIR.resolve()}
+            entry.resolve() not in explicit_resolved | trailing_resolved
             and (entry / "nemo_gym" / "__init__.py").is_file()
             for entry in existing
         ):

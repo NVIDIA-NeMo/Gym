@@ -247,6 +247,47 @@ class TestImportPrecedence:
         """)
         _run_import_subprocess(["-P", "-S", "-c", code], cwd=cwd, pythonpath=[installed_gym])
 
+    def test_search_dir_keeps_checkout_cwd_preparer_and_config(self, tmp_path: Path, installed_gym: Path) -> None:
+        # A console entry point starts outside cwd, then Gym adds that checkout as a fallback.
+        (installed_gym / "pyproject.toml").touch()
+        cwd = tmp_path / "checkout"
+        shutil.copytree(installed_gym / "nemo_gym", cwd / "nemo_gym")
+        (cwd / "pyproject.toml").touch()
+        for root in (installed_gym, cwd):
+            component = root / "resources_servers" / "simpleqa"
+            component.mkdir(parents=True)
+            (component / "__init__.py").touch()
+            (component / "prepare.py").write_text(f"def prepare():\n    return {str(root)!r}\n")
+            (component / "config.yaml").write_text(f"description: {root}\n")
+        search = tmp_path / "unrelated-search-dir"
+        search.mkdir()
+        expected = cwd / "resources_servers" / "simpleqa"
+        code = dedent(f"""
+            import importlib.util
+            import sys
+            from pathlib import Path
+            sys.path.extend({site.getsitepackages()!r})
+            assert Path.cwd() not in [Path(entry).resolve() for entry in sys.path]
+            import nemo_gym
+            from nemo_gym.cli.main import _extra_roots_from_search_dir
+            from nemo_gym.server_runtime.supervisor._prepare_worker import load_preparer
+            assert Path(nemo_gym.__file__).resolve() == Path({str(installed_gym / "nemo_gym/__init__.py")!r})
+            assert importlib.util.find_spec("resources_servers.simpleqa").origin == {str(expected / "__init__.py")!r}
+            first = list(sys.path)
+            nemo_gym._augment_sys_path()
+            assert sys.path == first
+            with _extra_roots_from_search_dir([{str(search)!r}]):
+                preparer = load_preparer("resources_servers.simpleqa.prepare")
+                assert preparer.prepare() == {str(cwd)!r}
+                assert preparer.__file__ == {str(expected / "prepare.py")!r}
+                config = nemo_gym._resolve_under_cwd_or_install("resources_servers/simpleqa/config.yaml")
+                assert config == Path({str(expected / "config.yaml")!r})
+                first = list(sys.path)
+                nemo_gym._augment_sys_path()
+                assert sys.path == first
+        """)
+        _run_import_subprocess(["-P", "-S", "-c", code], cwd=cwd, pythonpath=[installed_gym])
+
     def test_source_checkout_keeps_cwd_override(self, tmp_path: Path) -> None:
         source = tmp_path / "source"
         shutil.copytree(PARENT_DIR / "nemo_gym", source / "nemo_gym", ignore=shutil.ignore_patterns("__pycache__"))
