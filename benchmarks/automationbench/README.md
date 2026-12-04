@@ -7,6 +7,7 @@ AutomationBench scored with the Artificial Analysis headline metric by default.
 | Config | Version | Agent | Path |
 | --- | --- | --- | --- |
 | `config.yaml` | 0.2.0 | `simple_agent` | `single_agent_turn` Environment Server with the [`automationbench` resources server](../../resources_servers/automationbench/README.md) |
+| `nooa.yaml` | none | `nooa_agent` (embedded) | as `config.yaml` |
 | `config_legacy_agent.yaml` (deprecated) | 0.1.0 | `verifiers_agent` | `legacy_agent` relay |
 
 Both run the same tasks, prompts, tools and rubric. `config.yaml` keeps each
@@ -40,6 +41,17 @@ depends on verifiers at the same git pin as `verifiers_agent`, with its uv
 constraint, override and exclude lists copied. Dropping
 verifiers would mean calling upstream `automation-bench`'s tools directly and
 carrying those overrides in the server.
+
+## Other harnesses
+
+`nooa.yaml` is `config.yaml` with `nooa_agent`, in embedded mode, in place of `simple_agent`: the same resources
+server, rows, sampling and `aa_headline` scoring. NOOA calls the api tools over the same direct HTTP tool grant, and
+every model call it makes carries the run's `temperature` and `top_p` and the rows' 131072-token output budget. It
+has no manifest and is not AA-comparable: NOOA's CodeAct loop replaces the tool loop, and `max_policy_calls: 50`
+caps model calls (verifiers' `max_turns`) where `simple_agent` caps 49 tool rounds.
+
+Hermes, OpenCode and Codex refuse a required tool grant that is not MCP, and Claude Code refuses every required
+tool grant, so none of them can use this direct HTTP grant and none has a recipe here.
 
 ## Metric
 
