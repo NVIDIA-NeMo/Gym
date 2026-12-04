@@ -1092,7 +1092,7 @@ class TestLocalDockerOverride:
 
 
 def _network_access_type():
-    from nemo_gym.server_runtime.attempt_sandbox import AttemptSandboxConfig
+    from nemo_gym.server_runtime import AttemptSandboxConfig
 
     return TypeAdapter(AttemptSandboxConfig.model_fields["network"].annotation)
 
