@@ -6,10 +6,28 @@ integration_profile: external-agent-loop
 domain: agent
 description: APEX-Agents professional-services tasks (investment banking, consulting, law) run with a Stirrup
   harness in sandboxed Archipelago worlds and scored by criterion-level LLM judging of the deliverables.
-modality: multimodal
+modality:
+- text
+- image
 licensing: CC-BY-4.0
 authors:
 - Serge Panev
+maintainers:
+- Kh4L
+capabilities:
+- tool_and_computer_use/mcp_tool_use
+- tool_and_computer_use/file_operations
+- tool_and_computer_use/multi_step_tool_use
+- planning_and_autonomy/long_horizon_execution
+- knowledge/expert_knowledge
+domains:
+- finance
+- business_management
+- law
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: allowlist
 reward:
   range:
   - 0.0
