@@ -119,7 +119,8 @@ def test_restricted_profile_without_its_required_setting_fails_at_resolve(
     ],
 )
 def test_restricted_agent_profile_keeps_its_network_boundary_on_preconfigured_environments(extra):
-    from nemo_gym.config import ConfigError, GlobalConfigDictParser
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.config.global_config import GlobalConfigDictParser
 
     cfg = OmegaConf.create(
         {

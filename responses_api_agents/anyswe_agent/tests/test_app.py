@@ -29,15 +29,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from nemo_gym.client import ServerClient
-from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent, RequestFailureLog
-from responses_api_agents.anyswe_agent import agent_runner
-from responses_api_agents.anyswe_agent.agent_runner import _REPO_CANDIDATES, _extract_patch, _snapshot_repo
-from responses_api_agents.anyswe_agent.app import (
-    AnySweAgent,
-    AnySweAgentConfig,
+from environment_servers.anyswe.app import (
     AnySweRunRequest,
     AnySweServerConfig,
+    AnySweTrialConfig,
+    AnySweWorkspaces,
     SWEBenchMetrics,
     _classify_agent_error,
     _dataset_family,
@@ -47,10 +43,14 @@ from responses_api_agents.anyswe_agent.app import (
     _safe_config_json,
     _should_mask_sample,
 )
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent, RequestFailureLog
+from responses_api_agents.anyswe_agent import agent_runner
+from responses_api_agents.anyswe_agent.agent_runner import _REPO_CANDIDATES, _extract_patch, _snapshot_repo
 from responses_api_agents.anyswe_agent.prepare import _to_gym_row
 
 
-def _config(**overrides) -> AnySweAgentConfig:
+def _config(**overrides) -> AnySweTrialConfig:
     base = dict(
         host="0.0.0.0",
         port=8080,
@@ -64,7 +64,7 @@ def _config(**overrides) -> AnySweAgentConfig:
         sandbox_provider={"opensandbox": {}},
     )
     base.update(overrides)
-    return AnySweAgentConfig(**base)
+    return AnySweTrialConfig(**base)
 
 
 class TestAgentRunner:
@@ -180,8 +180,8 @@ class TestSandboxAPI:
 
     def test_sandbox_model_url_keeps_the_rollout_path(self, tmp_path) -> None:
         # The relay reaches the same model server, which attributes the in-box calls by this path.
-        with patch.object(AnySweAgent, "model_post_init", lambda self, context: None):
-            agent = AnySweAgent(
+        with patch.object(AnySweWorkspaces, "model_post_init", lambda self, context: None):
+            agent = AnySweWorkspaces(
                 config=_config(sandbox_model_base_url="http://relay:9000"), server_client=MagicMock(spec=ServerClient)
             )
         agent._server = AnySweServerConfig(
@@ -213,7 +213,7 @@ class TestSandboxAPI:
         assert _model_url_for_rollout("", None) == ""
 
     def test_default_provider_is_named_sandbox(self) -> None:
-        config = AnySweAgentConfig(
+        config = AnySweTrialConfig(
             host="0.0.0.0",
             port=8080,
             entrypoint="app.py",
@@ -228,7 +228,7 @@ class TestSandboxAPI:
         assert config.sanitize_repo_git is True
 
     def test_image_uses_swebench_tag_format(self) -> None:
-        image = AnySweAgent._sandbox_image(
+        image = AnySweWorkspaces._sandbox_image(
             {
                 "instance_id": "Astropy__Astropy-12907",
                 "container_formatter": "docker://swebench/sweb.eval.x86_64.{instance_id}",
@@ -250,7 +250,7 @@ class TestSandboxAPI:
             instance_id="astropy__astropy-12907",
             container="image:tag",
         )
-        spec = AnySweAgent._sandbox_spec(params, files={"/tmp/input": "data"})
+        spec = AnySweWorkspaces._sandbox_spec(params, files={"/tmp/input": "data"})
         assert spec.image == "image:tag"
         assert spec.ttl_s == 600
         assert spec.resources.cpu == 2
@@ -270,15 +270,15 @@ class TestSandboxAPI:
             resolved_sandbox_provider={"opensandbox": {}},
             agent_network_policy=policy,
         )
-        agent_spec = AnySweAgent._sandbox_spec(params, agent=True)
-        grading_spec = AnySweAgent._sandbox_spec(params)
+        agent_spec = AnySweWorkspaces._sandbox_spec(params, agent=True)
+        grading_spec = AnySweWorkspaces._sandbox_spec(params)
         assert agent_spec.provider_options == {"platform": {"arch": "amd64"}, "network_policy": policy}
         assert grading_spec.provider_options == {"platform": {"arch": "amd64"}}
 
         params.agent_network_policy = policy
         params.resolved_sandbox_provider = {"docker": {}}
         with pytest.raises(ValueError, match="opensandbox"):
-            AnySweAgent._sandbox_spec(params, agent=True)
+            AnySweWorkspaces._sandbox_spec(params, agent=True)
 
     @pytest.mark.parametrize(
         ("name", "version"),
@@ -294,7 +294,7 @@ class TestSandboxAPI:
             agent_server_class="Agent",
             agent_config_class="Config",
         )
-        env = AnySweAgent._sandbox_agent_env(params, runtime_dir="/task/portable")
+        env = AnySweWorkspaces._sandbox_agent_env(params, runtime_dir="/task/portable")
         if name == "hermes":
             assert env["HERMES_SPEC"] == f"git+https://github.com/NousResearch/hermes-agent.git@{version}"
         else:
@@ -303,7 +303,7 @@ class TestSandboxAPI:
             assert kwargs["opencode_version"] == version
             for source in ("baked", "/saved.tar.gz", "https://example.com/runtime.tar.gz"):
                 params.agent_runtime_source = source
-                env = AnySweAgent._sandbox_agent_env(params, runtime_dir="/task/portable")
+                env = AnySweWorkspaces._sandbox_agent_env(params, runtime_dir="/task/portable")
                 assert json.loads(base64.b64decode(env["NGSWE_AGENT_KWARGS_B64"])) == {"opencode_version": version}
 
     def test_agent_config_is_forwarded_without_harness_specific_changes(self) -> None:
@@ -316,7 +316,7 @@ class TestSandboxAPI:
             agent_server_class="ExampleAgent",
             agent_config_class="ExampleAgentConfig",
         )
-        env = AnySweAgent._sandbox_agent_env(params)
+        env = AnySweWorkspaces._sandbox_agent_env(params)
         kwargs = json.loads(base64.b64decode(env["NGSWE_AGENT_KWARGS_B64"]))
         assert env["NGSWE_MODEL_NAME"] == "model"
         assert kwargs == params.agent_kwargs
@@ -634,7 +634,7 @@ class TestExampleData:
 class TestRunReportsMaskSample:
     """`/run` must build a serializable response and carry the masking decision."""
 
-    def _agent(self, *, mask_sample: bool) -> AnySweAgent:
+    def _agent(self, *, mask_sample: bool) -> AnySweWorkspaces:
         metrics = SWEBenchMetrics(resolved=True, mask_sample=mask_sample)
         instance_config = {
             "problem_info": {"instance_id": "astropy__astropy-12907"},
@@ -661,7 +661,7 @@ class TestRunReportsMaskSample:
             },
         )
 
-        class _StubbedAgent(AnySweAgent):
+        class _StubbedAgent(AnySweWorkspaces):
             async def _responses(self, *args, **kwargs):
                 return response
 
@@ -708,8 +708,8 @@ class TestSandboxGradingFailures:
     async def test_grading_failure_is_excluded_and_preserves_evidence(
         self, tmp_path, monkeypatch, failure_kind, phase
     ) -> None:
-        with patch.object(AnySweAgent, "model_post_init", lambda self, context: None):
-            agent = AnySweAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        with patch.object(AnySweWorkspaces, "model_post_init", lambda self, context: None):
+            agent = AnySweWorkspaces(config=_config(), server_client=MagicMock(spec=ServerClient))
         agent._server = AnySweServerConfig(
             run_session_id="s",
             base_results_dir=tmp_path,
@@ -718,7 +718,6 @@ class TestSandboxGradingFailures:
             sandbox_default_metadata={},
         )
         agent._sem = asyncio.Semaphore(1)
-        monkeypatch.setattr(AnySweAgent, "rollout_id_from_run", lambda self, body: None)
 
         class Sandbox:
             async def start(self):
@@ -740,7 +739,7 @@ class TestSandboxGradingFailures:
             async def download(self, remote, local):
                 local.write_bytes(b"diff --git a/test.py b/test.py\n")
 
-        monkeypatch.setattr("responses_api_agents.anyswe_agent.app.AsyncSandbox", lambda *args: Sandbox())
+        monkeypatch.setattr("environment_servers.anyswe.app.AsyncSandbox", lambda *args: Sandbox())
         error = None
         if failure_kind is not None:
             cause = ConnectionError("grading sandbox disappeared")
@@ -752,7 +751,7 @@ class TestSandboxGradingFailures:
             )
             error.__cause__ = cause
         grade = AsyncMock(side_effect=error if phase == "grading" else None, return_value=(False, None))
-        monkeypatch.setattr(AnySweAgent, "_grade_sandbox_patch", grade)
+        monkeypatch.setattr(AnySweWorkspaces, "_grade_sandbox_patch", grade)
         body = AnySweRunRequest(
             responses_create_params={
                 "input": "fix it",
@@ -796,8 +795,8 @@ class TestReturnedGradingFailures:
     async def test_returned_grading_failure_has_an_evaluation_reason(
         self, tmp_path, monkeypatch, returned, failure_kind, reason_part
     ) -> None:
-        with patch.object(AnySweAgent, "model_post_init", lambda self, context: None):
-            agent = AnySweAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        with patch.object(AnySweWorkspaces, "model_post_init", lambda self, context: None):
+            agent = AnySweWorkspaces(config=_config(), server_client=MagicMock(spec=ServerClient))
         agent._server = AnySweServerConfig(
             run_session_id="s",
             base_results_dir=tmp_path,
@@ -806,7 +805,6 @@ class TestReturnedGradingFailures:
             sandbox_default_metadata={},
         )
         agent._sem = asyncio.Semaphore(1)
-        monkeypatch.setattr(AnySweAgent, "rollout_id_from_run", lambda self, body: None)
 
         class Sandbox:
             async def start(self):
@@ -826,8 +824,8 @@ class TestReturnedGradingFailures:
             async def download(self, remote, local):
                 local.write_bytes(b"diff --git a/test.py b/test.py\n")
 
-        monkeypatch.setattr("responses_api_agents.anyswe_agent.app.AsyncSandbox", lambda *args: Sandbox())
-        monkeypatch.setattr(AnySweAgent, "_grade_sandbox_patch", AsyncMock(return_value=(False, returned)))
+        monkeypatch.setattr("environment_servers.anyswe.app.AsyncSandbox", lambda *args: Sandbox())
+        monkeypatch.setattr(AnySweWorkspaces, "_grade_sandbox_patch", AsyncMock(return_value=(False, returned)))
         body = AnySweRunRequest(
             responses_create_params={"input": "fix it", "metadata": {"instance_id": "repo__repo-1"}}
         )
@@ -863,8 +861,8 @@ class TestRuntimeSetupFailures:
     async def test_runtime_setup_command_outcome(
         self, tmp_path, monkeypatch, archive, failing, result, failure_kind, reason_part
     ) -> None:
-        with patch.object(AnySweAgent, "model_post_init", lambda self, context: None):
-            agent = AnySweAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
+        with patch.object(AnySweWorkspaces, "model_post_init", lambda self, context: None):
+            agent = AnySweWorkspaces(config=_config(), server_client=MagicMock(spec=ServerClient))
         agent._server = AnySweServerConfig(
             run_session_id="s",
             base_results_dir=tmp_path,
@@ -874,7 +872,6 @@ class TestRuntimeSetupFailures:
             agent_deps_archive=tmp_path / "deps.tar.gz" if archive else None,
         )
         agent._sem = asyncio.Semaphore(1)
-        monkeypatch.setattr(AnySweAgent, "rollout_id_from_run", lambda self, body: None)
         failing_result = SimpleNamespace(
             **{"return_code": 0, "error_type": None, "stdout": "", "stderr": "", **result}
         )
@@ -894,7 +891,7 @@ class TestRuntimeSetupFailures:
                     return failing_result
                 return SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
 
-        monkeypatch.setattr("responses_api_agents.anyswe_agent.app.AsyncSandbox", lambda *args: Sandbox())
+        monkeypatch.setattr("environment_servers.anyswe.app.AsyncSandbox", lambda *args: Sandbox())
         body = AnySweRunRequest(
             responses_create_params={"input": "fix it", "metadata": {"instance_id": "repo__repo-1"}}
         )

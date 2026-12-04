@@ -1552,6 +1552,49 @@ the check."""
         self._place_terminal_bench_workspaces(global_config_dict)
         self._place_swe_pro_workspaces(global_config_dict)
         self._place_benchmark_workspaces(global_config_dict)
+        self._place_sandbox_trials(global_config_dict)
+
+    def _place_sandbox_trials(self, config: DictConfig) -> None:
+        """Keep the public agent endpoints and move whole-trial execution to a separate Environment Server."""
+        agent_types = {"anyswe_agent": "anyswe", "anyterminal_agent": "anyterminal"}
+        for agent in self._agent_instances(config):
+            package = agent_types.get(agent.agent_type)
+            profile = agent.server_config
+            if package is None or profile.get("entrypoint") != "app.py" or profile.get("workspace_environment"):
+                continue
+            owner_name = f"{agent.name}_workspace_environment"
+            if owner_name in config:
+                raise ConfigError(f"{agent.name}: workspace Environment Server name {owner_name!r} is already in use")
+            settings = OmegaConf.to_container(profile, resolve=False)
+            placement = {
+                key: val
+                for key, val in settings.items()
+                if key not in {"host", "port", "datasets", "allowed_agents", "verified", "description", "name"}
+            }
+            placement.update(host="127.0.0.1", agent_name=agent.name)
+            public_keys = {
+                "host",
+                "port",
+                "entrypoint",
+                "name",
+                "num_workers",
+                "uvicorn_reuse_port",
+                "domain",
+                "description",
+                "value",
+                "datasets",
+                "verified",
+                "model_server",
+                "resources_server",
+                "token_id_capture",
+                "session_close_timeout_seconds",
+            }
+            with open_dict(config):
+                config[owner_name] = {"environment_servers": {package: placement}}
+            with open_dict(profile):
+                for key in settings.keys() - public_keys:
+                    profile.pop(key)
+                profile.workspace_environment = {"type": "environment_servers", "name": owner_name}
 
     def _place_terminal_bench_workspaces(self, config: DictConfig) -> None:
         """Move the pinned task, verifier and log-volume lifecycle to the Environment Server that serves the trial."""

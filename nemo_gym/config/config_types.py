@@ -60,6 +60,10 @@ def ignoring_command_line() -> Iterator[None]:
         _COMMAND_LINE_IGNORED.reset(token)
 
 
+# Per-deployment bearer shared only by a whole-trial agent and its Environment Server.
+WORKSPACE_TRIAL_TOKEN_ENV = "NEMO_GYM_WORKSPACE_TRIAL_TOKEN"
+
+
 class BaseNeMoGymCLIConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod

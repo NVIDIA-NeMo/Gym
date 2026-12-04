@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from responses_api_agents.anyswe_agent.app import AnySweAgent, AnySweInstanceConfig, _r2e_resolved
+from environment_servers.anyswe.app import AnySweInstanceConfig, AnySweWorkspaces, _r2e_resolved
 from responses_api_agents.anyswe_agent.tests.test_app import _config
 
 
@@ -59,7 +59,7 @@ class TestR2ETestSetup:
         assert "file or directory not found: r2e_tests" in before
         assert _r2e_resolved(instance, before) is False
 
-        setup = AnySweAgent._r2e_test_setup_script(str(repo), str(tests))
+        setup = AnySweWorkspaces._r2e_test_setup_script(str(repo), str(tests))
         after = _run(setup + "bash run_tests.sh", repo)
         assert f">>>>> Linked {tests} into {repo}" in after
         plain_after = re.sub(r"\x1b\[[0-9;]*m", "", after)
@@ -70,13 +70,13 @@ class TestR2ETestSetup:
     def test_leaves_tests_already_in_the_repo_alone(self, tmp_path: Path) -> None:
         repo, tests = _r2e_image_layout(tmp_path)
         (repo / "r2e_tests").mkdir()
-        output = _run(AnySweAgent._r2e_test_setup_script(str(repo), str(tests)), repo)
+        output = _run(AnySweWorkspaces._r2e_test_setup_script(str(repo), str(tests)), repo)
         assert "Linked" not in output
         assert not (repo / "r2e_tests").is_symlink()
 
     def test_is_a_no_op_for_images_without_hidden_tests(self, tmp_path: Path) -> None:
         repo, _ = _r2e_image_layout(tmp_path)
-        script = AnySweAgent._r2e_test_setup_script(str(repo), str(tmp_path / "missing"))
+        script = AnySweWorkspaces._r2e_test_setup_script(str(repo), str(tmp_path / "missing"))
         proc = subprocess.run(["bash", "-c", script + "echo done"], cwd=repo, capture_output=True, text=True)
         assert proc.returncode == 0 and proc.stdout.strip() == "done"
         assert not (repo / "r2e_tests").exists()
@@ -115,8 +115,8 @@ class TestR2ETestSetup:
             metrics_fpath=tmp_path / "metrics.json",
             container="registry.example.com/r2e:pkg__repo-1",
         )
-        with patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox):
-            asyncio.run(AnySweAgent.__new__(AnySweAgent)._grade_r2e_patch(params, patch_bytes))
+        with patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox):
+            asyncio.run(AnySweWorkspaces.__new__(AnySweWorkspaces)._grade_r2e_patch(params, patch_bytes))
 
         assert uploads == [("/root/patch.diff", patch_bytes)]
         assert len(scripts) == 1

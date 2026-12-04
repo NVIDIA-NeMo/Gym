@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from responses_api_agents.anyswe_agent.app import AnySweAgent, AnySweInstanceConfig
+from environment_servers.anyswe.app import AnySweInstanceConfig, AnySweWorkspaces
 from responses_api_agents.anyswe_agent.prepare import _to_gym_row
 from responses_api_agents.anyswe_agent.tests.test_app import _config
 
@@ -72,8 +72,10 @@ def test_response_reports_the_model_name_the_harness_used(tmp_path: Path, model,
         body["model"] = model
     _FakeSandbox.envs = []
 
-    with patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox):
-        response = asyncio.run(AnySweAgent.__new__(AnySweAgent)._run_agent_in_sandbox(_params(tmp_path, body)))
+    with patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox):
+        response = asyncio.run(
+            AnySweWorkspaces.__new__(AnySweWorkspaces)._run_agent_in_sandbox(_params(tmp_path, body))
+        )
 
     assert response.model == expected
     assert [env["NGSWE_MODEL_NAME"] for env in _FakeSandbox.envs] == [expected]
