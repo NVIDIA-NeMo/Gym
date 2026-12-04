@@ -15,7 +15,7 @@ from packaging.requirements import Requirement
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
-from nemo_gym.sandbox.access import SandboxAccess
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesPrepareSandboxRequest,
