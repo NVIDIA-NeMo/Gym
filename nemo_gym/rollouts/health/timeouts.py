@@ -100,7 +100,7 @@ LEGACY_TIMEOUT_SIGNALS = (
     # that keeps `failure_kind`.
     LegacySignal("failure_kind", "agent_timeout", "resources_servers/gdpval/app.py", '"failure_kind": AGENT_TIMEOUT'),
     LegacySignal(
-        "_ng_failure_class", "timeout_exceeded", "responses_api_agents/pinchbench/app.py", 'return "timeout_exceeded"'
+        "_ng_failure_class", "timeout_exceeded", "environment_servers/pinchbench/app.py", 'return "timeout_exceeded"'
     ),
     LegacySignal(
         "_ng_failure_message",

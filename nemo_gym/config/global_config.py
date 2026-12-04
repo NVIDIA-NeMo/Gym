@@ -1730,6 +1730,26 @@ the check."""
             "mcp_server_name",
             "mcp_bearer_token",
         }
+        video_resources = {
+            "video_mcqa": "VideoMCQAResourcesServer",
+            "videomme_v1": "VideoMMEV1ResourcesServer",
+            "videomme_v2": "VideoMMEV2ResourcesServer",
+            "lvbench": "LVBenchResourcesServer",
+            "video_qa_rubric": "VideoQARubricResourcesServer",
+        }
+        video_settings = {
+            "sandbox_provider",
+            "sandbox_config",
+            "sandbox_workdir",
+            "sandbox_media_root",
+            "sandbox_network_access",
+            "sandbox_model_server",
+            "video_roots",
+            "sandbox_preloaded_images",
+            "video_tools",
+            "video_upload_timeout_seconds",
+            "seed_check_timeout_seconds",
+        }
         for name, instance in list(config.items_ex(resolve=False)):
             if not isinstance(instance, DictConfig):
                 continue
@@ -1741,6 +1761,7 @@ the check."""
                     "deepcad",
                     "pdf_analyst_qa",
                     "scicode",
+                    "toolathlon_verified",
                     "vision2code",
                 }:
                     continue
@@ -1748,8 +1769,12 @@ the check."""
                     package, entrypoint = "partner_if_swe", "app.py"
                 elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
                     package, entrypoint = "gdp_pdf", "app.py"
+                elif kind in video_resources and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "video_workspace", "app.py"
                 elif kind == "swe_atlas_qa" and resource.get("entrypoint") == "app.py":
                     package, entrypoint = kind, "app.py"
+                elif kind == "mm_coding_training" and resource.get("entrypoint") in {"app.py", "session_app.py"}:
+                    package, entrypoint = kind, resource.entrypoint
                 elif kind == "deepcad" and resource.get("entrypoint") in {"app.py", "opencode_app.py"}:
                     package, entrypoint = kind, resource.entrypoint
                 elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
@@ -1762,6 +1787,8 @@ the check."""
                         "job_bench",
                         "pdf_analyst_qa",
                         "scicode",
+                        "ui_generation_agentic",
+                        "toolathlon_verified",
                         "workspace_bench",
                         "vision2code",
                     }
@@ -1782,6 +1809,14 @@ the check."""
                     if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
                 }
                 public_keys = public | {"preparation"} if kind == "vision2code" else public
+                if kind in video_resources:
+                    public_keys = settings.keys() - video_settings
+                    owner = {
+                        key: settings[key]
+                        for key in settings.keys()
+                        & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
+                    }
+                    owner["legacy_resources_class"] = video_resources[kind]
                 if kind == "swe_atlas_qa":
                     public_keys = public | {"sandbox_model_base_url"}
                 if kind == "opencode_search":

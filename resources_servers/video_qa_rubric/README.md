@@ -1,5 +1,7 @@
 # Video QA rubric
 
+Agentic configurations place video staging, workspace creation and cleanup on the Environment Server. Public Resources routes keep their session and grading contracts.
+
 A training environment for open-ended questions about a video. The policy sees the video and the question and writes
 a free-text answer. A judge model grades the final answer against the question's own rubric, and the reward is the
 rubric score from 0 to 1. The judge sees the question, the rubric and the final answer; it never sees the video or the

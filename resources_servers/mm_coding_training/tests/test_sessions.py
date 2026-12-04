@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException, Request
 
+from environment_servers.mm_coding_training.session_app import SessionCodingConfig, SessionCodingWorkspaces
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.eval.rollout_reverification import InputRolloutPair, _build_verify_payload
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxConfig
@@ -20,15 +21,14 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from nemo_gym.verification import JudgeError, judge_failsafe
-from resources_servers.mm_coding_training.app import CodingRequest, CodingSeedRequest
-from resources_servers.mm_coding_training.session_app import SessionCodingConfig, SessionCodingTrainingServer
+from resources_servers.mm_coding_training.models import CodingRequest, CodingSeedRequest
 from resources_servers.mm_coding_training.tests.test_app import png, request
 from resources_servers.mm_coding_training.tests.test_app import server as server
 
 
 @pytest.fixture
 def session_server(server):
-    return SessionCodingTrainingServer(
+    return SessionCodingWorkspaces(
         config=SessionCodingConfig(
             **server.config.model_dump(),
             sandbox_config=SandboxConfig(ttl_s=14400, ready_timeout_s=600, resources={"cpu": 4, "memory_mib": 16384}),
@@ -343,7 +343,7 @@ async def test_missing_answer_zero_survives_full_reverification_after_restart(se
         },
     }
     payload = _build_verify_payload(InputRolloutPair(input=row, rollout=first.model_dump(mode="json")))
-    restarted = SessionCodingTrainingServer(config=session_server.config, server_client=session_server.server_client)
+    restarted = SessionCodingWorkspaces(config=session_server.config, server_client=session_server.server_client)
     replay = CodingRequest.model_validate(payload)
     second = await restarted.verify(http_request("after-restart"), replay)
     assert second.reward == 0 and second.evaluation_completed and not second.mask_sample

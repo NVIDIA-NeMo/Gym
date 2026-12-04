@@ -28,7 +28,7 @@ def runtime_artifact_bindings(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
-def test_training_config_resolves_resource_owned_sessions(monkeypatch, mode):
+def test_training_config_resolves_environment_owned_sessions(monkeypatch, mode):
     from omegaconf import OmegaConf
 
     monkeypatch.chdir(ROOT)
@@ -79,8 +79,9 @@ def test_training_config_resolves_resource_owned_sessions(monkeypatch, mode):
                 assert agent.opencode_config.compaction.auto is False
                 assert agent.opencode_config.agent.build.steps == 8
             owner = env.resources_server.name
-            owners.add(owner)
-            resource = config[owner].resources_servers.mm_coding_training
+            public = config[owner].resources_servers.mm_coding_training
+            owners.add(public.workspace_environment.name)
+            resource = config[public.workspace_environment.name].environment_servers.mm_coding_training
             assert resource.entrypoint == "session_app.py"
             assert resource.sandbox_provider == "sandbox"
             assert resource.judge_model_server.name == "mm_coding_quality_judge"

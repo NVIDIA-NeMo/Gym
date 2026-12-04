@@ -33,8 +33,8 @@ from environments.ui_generation_agentic.prepare import (
 )
 from nemo_gym.core import NeMoGymChatCompletion
 from nemo_gym.verification import JudgeError
-from resources_servers.ui_generation_agentic.app import UiGenTask, UiGenVerifyRequest
 from resources_servers.ui_generation_agentic.judge import SCHEMA_VERSION, judge_case, parse_judge_completion
+from resources_servers.ui_generation_agentic.models import UiGenTask, UiGenVerifyRequest
 from resources_servers.ui_generation_agentic.task_data import TaskData, UiGenTaskFields
 
 
