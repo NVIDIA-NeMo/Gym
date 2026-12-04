@@ -80,11 +80,38 @@ class _VerificationProvider(FakeSandboxProvider):
         target_path.write_text(self._result_json)
 
 
+class _SdkMissingAtRunnerProvider(_VerificationProvider):
+    """The runner's exec raises the ImportError a provider raises when its SDK is not installed."""
+
+    def __init__(self, error: ImportError) -> None:
+        super().__init__()
+        self._error = error
+
+    async def exec(self, handle: SandboxHandle, command: str, **kwargs: object) -> SandboxExecResult:
+        if "sandbox_runner.py" in command:
+            raise self._error
+        return await super().exec(handle, command, **kwargs)
+
+
+class _HangingRunnerProvider(_VerificationProvider):
+    """A runner that never returns, like one stuck behind a slow query."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.runner_started = asyncio.Event()
+
+    async def exec(self, handle: SandboxHandle, command: str, **kwargs: object) -> SandboxExecResult:
+        if "sandbox_runner.py" in command:
+            self.runner_started.set()
+            await asyncio.Event().wait()
+        return await super().exec(handle, command, **kwargs)
+
+
 def _parse(raw: str) -> int:
     return json.loads(raw)["ok"]
 
 
-async def _run(provider, *, config=None, files=None, metadata=None, work_dir="/tmp/verify"):
+async def _run(provider, *, config=None, files=None, metadata=None, work_dir="/tmp/verify", setup=None):
     return await run_verification_sandbox(
         provider=provider,
         config=config or SandboxVerificationConfig(image="verifier:test", resources={"cpu": 4}),
@@ -94,6 +121,7 @@ async def _run(provider, *, config=None, files=None, metadata=None, work_dir="/t
         parse_result=_parse,
         metadata=metadata or {"benchmark": "toy"},
         work_dir=work_dir,
+        setup=setup,
     )
 
 
@@ -134,6 +162,38 @@ async def test_each_call_gets_its_own_work_dir() -> None:
     await _run(first, work_dir="/tmp/verify/")
     await _run(second)
     assert _call_dir(first) != _call_dir(second)
+
+
+async def test_setup_runs_with_the_call_dir_after_the_files_and_before_the_runner() -> None:
+    provider = _VerificationProvider()
+    seen = []
+
+    async def setup(sandbox, call_dir: str) -> None:
+        seen.append((call_dir, sorted(provider.uploaded), list(provider.exec_calls)))
+        await sandbox.upload(Path(__file__), f"{call_dir}/payload.bin")
+
+    assert await _run(provider, setup=setup) == 42
+
+    call_dir = _call_dir(provider)
+    [(setup_dir, uploaded_before, execs_before)] = seen
+    assert setup_dir == call_dir
+    assert f"{call_dir}/request.json" in uploaded_before and execs_before == []
+    assert f"{call_dir}/payload.bin" in provider.uploaded
+    assert len(provider.exec_calls) == 1
+
+
+async def test_setup_failure_is_provider_unavailable_and_stops_the_sandbox() -> None:
+    provider = _VerificationProvider()
+
+    async def setup(sandbox, call_dir: str) -> None:
+        raise OSError("disk full")
+
+    with pytest.raises(SandboxVerificationError) as info:
+        await _run(provider, setup=setup)
+    assert info.value.failure_kind == PROVIDER_UNAVAILABLE
+    assert "disk full" in str(info.value)
+    assert provider.exec_calls == []
+    assert len(provider.closed) == 1
 
 
 async def test_create_failure_is_provider_unavailable() -> None:
@@ -214,7 +274,7 @@ async def _held(provider: _VerificationProvider) -> AsyncSandbox:
     return sandbox
 
 
-async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None):
+async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None, setup=None):
     return await run_verification_in_sandbox(
         sandbox,
         files=files or {"sandbox_runner.py": _RUNNER, "lib/helper.py": "X = 1\n"},
@@ -224,6 +284,7 @@ async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None):
         work_dir="/tmp/verify",
         python="/opt/venv/bin/python",
         env=env,
+        setup=setup,
     )
 
 
@@ -295,6 +356,79 @@ class TestHeldSandbox:
         assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
         assert provider.closed == []
 
+    async def test_setup_runs_in_the_call_dir_after_the_files_and_before_the_runner(self) -> None:
+        provider = _VerificationProvider()
+        sandbox = await _held(provider)
+        seen = []
+
+        async def setup(held: AsyncSandbox, call_dir: str) -> None:
+            seen.append((held, call_dir, sorted(provider.uploaded), [call["command"] for call in provider.exec_calls]))
+            await held.upload(Path(__file__), f"{call_dir}/payload.bin")
+
+        assert await _run_in(sandbox, setup=setup) == 42
+
+        call_dir = _call_dir(provider)
+        [(held, setup_dir, uploaded_before, commands_before)] = seen
+        assert held is sandbox and setup_dir == call_dir
+        assert f"{call_dir}/request.json" in uploaded_before and commands_before == [f"mkdir -p {call_dir}"]
+        assert f"{call_dir}/payload.bin" in provider.uploaded
+        assert provider.exec_calls[-1]["command"].startswith(f"cd {call_dir} && ")
+        assert provider.closed == []
+
+    async def test_a_failed_setup_is_provider_unavailable_and_runs_no_runner(self) -> None:
+        provider = _VerificationProvider()
+        sandbox = await _held(provider)
+
+        async def setup(_held: AsyncSandbox, _call_dir: str) -> None:
+            raise OSError("disk full")
+
+        with pytest.raises(SandboxVerificationError) as info:
+            await _run_in(sandbox, setup=setup)
+        assert info.value.failure_kind == PROVIDER_UNAVAILABLE and "disk full" in str(info.value)
+        assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
+        assert provider.closed == []
+
+    @pytest.mark.parametrize("during", ["setup", "runner"])
+    async def test_a_cancelled_grade_raises_cancelled_and_leaves_the_sandbox_to_its_owner(self, during) -> None:
+        """Cancelling a grade, for example a /verify whose client went away, is neither a failed grade nor a stop."""
+        provider = _HangingRunnerProvider() if during == "runner" else _VerificationProvider()
+        sandbox = await _held(provider)
+        entered = asyncio.Event()
+
+        async def setup(_held: AsyncSandbox, _call_dir: str) -> None:
+            if during == "setup":
+                entered.set()
+                await asyncio.Event().wait()
+
+        task = asyncio.create_task(_run_in(sandbox, setup=setup))
+        async with asyncio.timeout(10):
+            await (entered.wait() if during == "setup" else provider.runner_started.wait())
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(10):
+                await task
+        assert provider.closed == []
+
+    @pytest.mark.parametrize("during", ["upload", "setup", "runner"])
+    async def test_a_missing_provider_sdk_fails_loudly(self, during) -> None:
+        """As in a fresh sandbox: a venv without the provider's SDK must not turn every row into a masked failure."""
+        error = ModuleNotFoundError("E2B SDK is required")
+        if during == "upload":
+            provider = _VerificationProvider(upload_error=error)
+        elif during == "runner":
+            provider = _SdkMissingAtRunnerProvider(error)
+        else:
+            provider = _VerificationProvider()
+        sandbox = await _held(provider)
+
+        async def setup(_held: AsyncSandbox, _call_dir: str) -> None:
+            raise error
+
+        with pytest.raises(ModuleNotFoundError, match="E2B SDK is required"):
+            await _run_in(sandbox, setup=setup if during == "setup" else None)
+        assert provider.closed == []
+
     async def test_runner_failure_is_verifier_error_with_log_tail(self) -> None:
         provider = _VerificationProvider(runner_result=SandboxExecResult(stdout="", stderr="", return_code=1))
         sandbox = await _held(provider)
@@ -324,3 +458,22 @@ class TestHeldSandbox:
             assert result == 42
         finally:
             await sandbox.stop()
+
+
+def test_verifier_network_uses_the_provider_rule_without_changing_the_shared_config(monkeypatch):
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+    original = {"network_policy": {"defaultAction": "allow", "egress": []}}
+    config = SandboxVerificationConfig(provider_options=original)
+    deny_all = {"defaultAction": "deny", "egress": []}
+
+    assert config.with_no_network({"docker": {}}).provider_options["run_args"] == ["--network", "none"]
+    assert config.with_no_network({"e2b": {}}).provider_options["network_policy"] == deny_all
+    enforcing = {"opensandbox": {"networking": {"enforces_network_policy": True}}}
+    assert config.with_no_network(enforcing).provider_options["network_policy"] == deny_all
+    assert config.provider_options == original
+    with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
+        config.with_no_network({"opensandbox": {}})
+    with pytest.raises(ValueError, match="cannot apply network 'no_network'"):
+        config.with_no_network({"enroot": {}})
+    with pytest.raises(ValueError, match="cannot also start one with no network"):
+        config.with_no_network({"docker": {"create": {"network": "bridge"}}})

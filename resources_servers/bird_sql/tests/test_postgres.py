@@ -77,7 +77,7 @@ async def test_verify_postgres_dialect_routes_to_postgres(tmp_path, monkeypatch)
         raise AssertionError("sqlite path must not run for dialect=postgres")
 
     monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare_postgres", fake_postgres)
-    monkeypatch.setattr("resources_servers.bird_sql.app.execute_and_compare", fail_sqlite)
+    monkeypatch.setattr("resources_servers.bird_sql.app.grade_in_fresh_sandbox", fail_sqlite)
     config = BirdSqlResourcesServerConfig(
         host="127.0.0.1",
         port=20099,
@@ -107,7 +107,7 @@ async def test_unreachable_server_is_not_scored_as_a_pred_error(tmp_path, monkey
     (tmp_path / "TestDB" / "TestDB.sqlite").touch()
     monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", lambda _path: tmp_path)
     monkeypatch.setattr("resources_servers.bird_sql.setup_bird_postgres.check_bird_postgres", lambda *_a: None)
-    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", lambda *_a: [(1,)])
+    monkeypatch.setattr("resources_servers.bird_sql.eval_utils.execute_sqlite", lambda *_a, **_k: [(1,)])
     config = BirdSqlResourcesServerConfig(
         host="127.0.0.1",
         port=20099,

@@ -58,6 +58,7 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxSharedStorage,
     SupportsSandboxSidecars,
     SupportsSandboxSnapshot,
+    check_network_rule,
     clamp_resource_requests,
     provider_capabilities,
 )
@@ -91,6 +92,7 @@ __all__ = [
     "SandboxSnapshotInfo",
     "SnapshotContent",
     "provider_capabilities",
+    "check_network_rule",
     "SandboxSnapshotInUseError",
     "SandboxSnapshotNotFoundError",
     "SandboxSpec",

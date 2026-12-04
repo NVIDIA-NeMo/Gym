@@ -11,6 +11,38 @@ bird_sql_resources_server:
       bird_sql_dir: resources_servers/bird_sql/.bird_sql
       max_concurrency: 32
       sql_execution_timeout_s: 30.0
+      # The gold and the model's SQL run in a verifier sandbox, never on this server: the group the Environment
+      # Server lends /verify (bird_sql_environment_server below), or, when none is lent (a re-verification), a fresh
+      # sandbox per grade from sandbox_provider, whose default is the `sandbox` block. For the SQLite dialect, add a
+      # provider config that defines it, e.g. nemo_gym/sandbox/providers/docker/configs/docker.yaml. sandbox_provider
+      # stays unset here: a launch resolves an explicitly set provider for every dialect, and Spark and PostgreSQL,
+      # which grade on their engines, compose no `sandbox` block.
+      sandbox_config:
+        # Needs the shell the provider runs commands with (bash for E2B and OpenSandbox), tar and gzip: the runner runs
+        # on a pinned Python that bird_sql uploads, not on the image's (see the README, "Python and SQLite").
+        image: python:3.13.14-slim-trixie
+        # Each sandbox gets the row's database (up to 600 MB in dev) by upload. Set databases_dir to an image (or a
+        # read-only provider mount) that already holds <db_id>/<db_id>.sqlite to skip the upload.
+        databases_dir: null
+        # Remote providers (OpenSandbox) give up on a sandbox not ready by then; the image is small. Applies to
+        # bird_sql's own sandboxes (the startup probe, grades nothing lends a group for), not the lent group.
+        ready_timeout_s: 180
+        # The pairing's verifier group below reuses these resources and metadata. An alias is a copy made when this
+        # file loads, so an override of either side must set the other too.
+        resources: &grader_resources
+          cpu: 1
+          memory_mib: 4096
+        metadata: &grader_metadata
+          benchmark: bird_sql
+        # The runner's address-space cap, below memory_mib: a query that needs more fails as the model's error.
+        memory_limit_mib: 3072
+        provider_options:
+          # For OpenSandbox, select a router with networking.enforces_network_policy: true.
+          network_policy:
+            defaultAction: deny
+            egress: []
+      # A failed grade is retried this many times, in the lent group or on a fresh sandbox; then the row is masked.
+      inconclusive_verification_retries: 2
       domain: coding
       verified: false
       description: Text-to-SQL with execution-based evaluation on BIRD dev (1534 SQLite tasks). Binary reward from unordered result-set equality.
@@ -42,5 +74,19 @@ bird_sql_environment_server:
       agent_server:
         type: responses_api_agents
         name: bird_sql_simple_agent
-      resources_tool_transports:
-      - direct_http
+      # Each admitted episode holds a verifier group while its grade waits for one of bird_sql's max_concurrency slots,
+      # so admit no more episodes than that; excess episodes wait at admission. Raise both together.
+      max_concurrent_episodes: 32
+      queue_timeout_seconds: 21600
+      # Simple Agent only calls the model, in its own process. Just before grading, the Environment Server starts one
+      # network-isolated group with the image and working directory bird_sql declares, and lends it to /verify.
+      verifier_sandbox:
+        provider: sandbox
+        # Covers the default episode and cleanup timeouts.
+        ttl_s: 25200
+        # bird_sql's own sandbox_config.resources and metadata: the per-query timeouts run on this CPU, and memory
+        # stays above the runner's memory_limit_mib, which bird_sql checks at startup. YAML aliases, since an
+        # interpolation cannot follow the instance birdbench renames; they are copied when this file loads, so an
+        # override of either side must set the other too.
+        resources: *grader_resources
+        metadata: *grader_metadata
