@@ -10,7 +10,9 @@ Adds multiple SWE benchmarks to Gym. These are useable across agents/harnesses.
   issue's images and attaches them to the prompt, and stores the test patch's reference images
   for the verifier, so it needs internet access; rollouts and verification do not. See
   [SWE Bench Multimodal grading](../../resources_servers/swebench/README.md#swe-bench-multimodal-grading).
-  `multimodal/hermes.yaml` runs the same tasks with Hermes, and `multimodal/pi.yaml` with Pi.
+  `multimodal/hermes.yaml` runs the same tasks with Hermes, and `multimodal/pi.yaml` with Pi. Pi is the exception to
+  rollouts needing no internet access: as the recipe is, it downloads its runtime into the task sandbox when a session
+  starts (see [Runtime and model requirements](../../responses_api_agents/pi_agent/README.md#runtime-and-model-requirements)).
 - SWE Bench Multimodal test (`benchmarks/swebench/multimodal_test/opencode.yaml`): the test split of
   `SWE-bench/SWE-bench_Multimodal` at a pinned revision, 480 JavaScript and TypeScript tasks from eleven
   repositories, prepared like the dev split. The pinned SWE-bench harness (swebench 4.1.0) has no environment specs
