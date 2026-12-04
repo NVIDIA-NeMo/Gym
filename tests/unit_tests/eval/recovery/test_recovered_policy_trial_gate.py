@@ -305,6 +305,24 @@ def test_context_limit_evidence_cannot_cover_an_earlier_server_error_with_the_sa
     assert report["exact"] is False
 
 
+@pytest.mark.parametrize("shared_response_id", [None, "shared-response"])
+def test_one_reference_without_a_call_id_cannot_bind_two_context_limit_rejections(shared_response_id):
+    collected = _graded_after_context_limit_rejections()
+    observed = collected.results[0]["ng_trial_observations"]
+    first, second, terminal = [call["response_metadata"] for call in observed["model_calls"][1:]]
+    first["response_id"] = second["response_id"] = shared_response_id
+    terminal["response_id"] = "terminal-response"
+    [invocation] = observed["invocations"]
+    refs = invocation["model_calls"]
+    refs[-1]["response_id"] = terminal["response_id"]
+    refs[1:3] = [{"model_call_id": None, "response_id": shared_response_id, "model_ref": terminal["model_ref"]}]
+
+    passed, reason, report = trial_verdict(_decide(collected), collected)
+    assert passed is None, reason
+    assert report["status"] == "UNVERIFIED"
+    assert report["exact"] is False
+
+
 @pytest.mark.parametrize("defect", ["ordinary_http_400", "foreign_model", "mismatched_event", "mismatched_grade"])
 def test_a_context_limit_does_not_explain_unbound_failures_or_grading(defect: str):
     collected = _graded_after_context_limit_rejections()

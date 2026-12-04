@@ -427,7 +427,11 @@ def _observed_trial_operations(
                 or not math.isfinite(start)
                 or start >= next_start
                 or not nonempty(call.get("model_call_id"))
-                or sum(matches(ref, call) for ref in refs) != 1
+                or sum(
+                    isinstance(ref, dict) and ref.get("model_call_id") == call["model_call_id"] and matches(ref, call)
+                    for ref in refs
+                )
+                != 1
                 or meta.get("status_code") != 400
                 or meta.get("upstream_status_code") != 400
                 or not one_recorded_failure(meta, model)
