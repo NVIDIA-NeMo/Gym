@@ -364,6 +364,8 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 url_path=f"/{output_function_call.name}",
                 json=json.loads(output_function_call.arguments),
                 cookies=cookies,
+                # The model named this path: without the run's token it reaches no route that requires it.
+                send_run_token=False,
             )
             api_response = await asyncio.wait_for(coro, timeout=self.config.tool_call_timeout)
             response_cookies = api_response.cookies
