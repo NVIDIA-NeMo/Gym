@@ -286,8 +286,9 @@ def test_context_limit_evidence_cannot_cover_an_earlier_call_with_the_same_failu
     collected = _graded_after_context_limit_refusals()
     observed = collected.results[0]["ng_trial_observations"]
     answered, first_refusal, *_ = observed["model_calls"]
+    [(event_id, event)] = first_refusal["response_metadata"]["failure_report"]["events"].items()
+    # Each collision adds either an event or a failed operation to the observed counters.
     if collision == "captured_event":
-        [(event_id, event)] = first_refusal["response_metadata"]["failure_report"]["events"].items()
         answered["response_metadata"]["failure_report"]["events"] = {
             event_id: event
             | {"operation_id": "server-error-request", "attempt_id": "server-error-attempt", "http_status": 503}
@@ -299,7 +300,9 @@ def test_context_limit_evidence_cannot_cover_an_earlier_call_with_the_same_failu
         meta = failed["response_metadata"]
         meta.update(status_code=503, upstream_status_code=503, error_category=None)
         [operation] = meta["model_operations"]
-        operation.update(operation_id="server-error-request", final_attempt_id="server-error-attempt")
+        operation.update(
+            operation_id="server-error-request", final_attempt_id="server-error-attempt", failure_id=event_id
+        )
         meta["failure_report"]["events"] = {}
         observed["model_calls"].insert(1, failed)
         observed["invocations"][0]["model_calls"].insert(
