@@ -43,6 +43,7 @@ from nemo_gym.config.global_config import (
     rollout_run_key,
     rollout_run_labels,
 )
+from nemo_gym.core.evaluation_score import EvaluationScore, evaluation_metric_values, is_evaluation_score
 from nemo_gym.metrics.metrics_config import (
     ACROSS_REPEATS_MARKER,
     COMPLETION_TOKEN_METRIC_NAMES,
@@ -424,6 +425,8 @@ class RewardProfiler:
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
         from pandas import DataFrame
 
+        if any(is_evaluation_score(result.get("reward")) for result in results):
+            raise ValueError("Evaluation-only scores cannot be used as optimization rewards")
         aligned_rows_and_results = self.align_rows_and_results(
             rows, results, allow_partial_rollouts=allow_partial_rollouts
         )
@@ -1287,6 +1290,20 @@ def compute_aggregate_metrics(
     # rows stay in `verify_responses` and are reported as coverage below.
     scored, masked = _partition_on_mask(verify_responses)
     coverage = _coverage_metrics(verify_responses, scored, masked)
+
+    if any(is_evaluation_score(row.get("reward")) for row in scored):
+        if not all(is_evaluation_score(row.get("reward")) for row in scored):
+            raise ValueError("Cannot aggregate evaluation-only scores with optimization rewards")
+        if compute_metrics_fn is None:
+            raise ValueError("Evaluation-only scores require the benchmark's metric reducer")
+        decoded = [{**row, "reward": EvaluationScore.model_validate(row["reward"]).to_number()} for row in scored]
+        custom = compute_metrics_fn(_group_by_task(decoded))
+        headlines = get_key_metrics_fn(custom) if get_key_metrics_fn else {}
+        return AggregateMetrics(
+            agent_metrics={**coverage, **evaluation_metric_values(custom)},
+            key_metrics=evaluation_metric_values(headlines),
+            perf_summary=_summarize_perf(verify_responses),
+        )
 
     if not scored:
         # Every rollout was masked. Publishing means over an empty set would invent a

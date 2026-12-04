@@ -24,7 +24,8 @@ def _absolute_path(value: str) -> Path:
 def _run(request_path: Path) -> dict[str, Any]:
     request = json.loads(request_path.read_text(encoding="utf-8"))
     spec_values = dict(request["spec"])
-    spec_values["reward_range"] = tuple(spec_values["reward_range"])
+    if spec_values["reward_range"] is not None:
+        spec_values["reward_range"] = tuple(spec_values["reward_range"])
     update_expected = request.get("update_expected", False)
     if not isinstance(update_expected, bool):
         raise TypeError("update_expected must be a boolean")

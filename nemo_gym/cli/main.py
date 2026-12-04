@@ -386,7 +386,26 @@ def _asset_selector(flag: str, *, repeatable: bool = False) -> Flag:
         if not selected:
             return []
         names = selected if isinstance(selected, list) else [selected]
-        return [f"+config_paths=[{','.join(asset_config_path(flag, name) for name in names)}]"]
+        paths = [asset_config_path(flag, name) for name in names]
+        tokens = [f"+config_paths=[{','.join(paths)}]"]
+        if flag == "benchmark":
+            from nemo_gym.environment.evaluation_contract import _source_location, load_evaluation_contract
+            from nemo_gym.environment.manifest import EvaluationReward, load_manifest
+
+            evaluation_paths = [
+                path.parent / "manifest.yaml"
+                for config in paths
+                if (path := Path(config)).parent.joinpath("manifest.yaml").is_file()
+                and isinstance(load_manifest(path.parent / "manifest.yaml").reward, EvaluationReward)
+            ]
+            if evaluation_paths:
+                if len(paths) != 1:
+                    raise ValueError("An evaluation-only benchmark must be selected on its own")
+                load_evaluation_contract(evaluation_paths[0])
+                tokens.append(
+                    f"+evaluation_manifest_path={_hydra_quote(_source_location(evaluation_paths[0].resolve()))}"
+                )
+        return tokens
 
     return Flag(
         register=lambda p: p.add_argument(

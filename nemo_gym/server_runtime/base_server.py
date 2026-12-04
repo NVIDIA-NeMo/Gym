@@ -816,6 +816,10 @@ repr(e): {repr(e)}"""
         startup.mark("init_telemetry")
 
         app = server.setup_webserver()
+        if _telemetry_server_type(cls) in {"resources_servers", "responses_api_agents", "environment_servers"}:
+            from nemo_gym.server_runtime.evaluation_contract import install_score_contract
+
+            install_score_contract(app, global_config_dict, server.config.name)
         startup.mark("setup_webserver")
         observe_app_event_loop(app, "server")
         server.setup_checkpoint_participant(app)

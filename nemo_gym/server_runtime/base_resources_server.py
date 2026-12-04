@@ -57,6 +57,7 @@ from nemo_gym.client.server_client import SESSION_ID_KEY
 from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.config.global_config import MODEL_SAMPLING_KEY_NAME, model_call_sampling_config
 from nemo_gym.core.episode_types import EpisodeId, TaskId
+from nemo_gym.core.evaluation_score import EvaluationScore
 from nemo_gym.core.failure_kinds import SESSION_LOST, SESSION_RELEASE_FAILED, FailureClass, validate_failure_kind
 from nemo_gym.core.failure_records import FailureBoundary
 from nemo_gym.core.failure_transport import observe_failure
@@ -262,7 +263,29 @@ class BaseVerifyRequest(BaseRunRequest):
 
 
 class BaseVerifyResponse(BaseVerifyRequest):
-    reward: float
+    reward: float | EvaluationScore
+
+    @model_validator(mode="after")
+    def validate_score_contract(self):
+        from nemo_gym.config.config_types import ConfigError
+        from nemo_gym.core.evaluation_contract import validate_score_mode
+        from nemo_gym.server_runtime.evaluation_contract import worker_score_contract
+
+        try:
+            payload = {"reward": self.reward}
+            failure_class = (self.model_extra or {}).get("_ng_failure_class")
+            if failure_class is None:
+                for name, field in type(self).model_fields.items():
+                    if field.alias == "_ng_failure_class" or field.serialization_alias == "_ng_failure_class":
+                        failure_class = getattr(self, name)
+                        break
+            if failure_class is not None:
+                payload["_ng_failure_class"] = failure_class
+            validate_score_mode(payload, worker_score_contract.get())
+        except ConfigError as error:
+            raise ValueError(str(error)) from error
+        return self
+
     failure_outcome_action: OutcomeAction | None = Field(
         default=None,
         exclude_if=lambda value: value is None,

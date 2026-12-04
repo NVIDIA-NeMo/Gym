@@ -1540,6 +1540,20 @@ class TestRunWebserverProxyKwargs:
         TestSimpleServer.run_webserver()
         return captured
 
+    def test_score_contract_dispatch_uses_server_class_without_config_type(self, monkeypatch: MonkeyPatch) -> None:
+        from nemo_gym.server_runtime import evaluation_contract
+
+        installed = []
+        monkeypatch.setattr(
+            evaluation_contract,
+            "install_score_contract",
+            lambda app, config, name: installed.append(name),
+        )
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=1)
+        assert installed == []
+        self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=1, mcp={"mcp_bearer_token": False})
+        assert installed == ["my_server"]
+
     @mark.parametrize("bearer", [False, True])
     def test_multi_worker_main_initializes_the_secret_before_uvicorn_starts(
         self, monkeypatch: MonkeyPatch, bearer: bool

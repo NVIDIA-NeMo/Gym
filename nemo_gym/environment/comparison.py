@@ -15,7 +15,7 @@
 """Resolve catalog reward definitions for evaluation comparisons."""
 
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.environment.manifest import load_manifest
+from nemo_gym.environment.manifest import EvaluationReward, load_manifest
 from nemo_gym.environment.registry import resolve_catalog_entry
 from nemo_gym.eval.comparison.suite.schema import SuiteMetricResult
 
@@ -26,6 +26,8 @@ def resolve_benchmark_reward_metric(benchmark: str) -> SuiteMetricResult:
     if entry.manifest_path is None:
         raise ConfigError(f"Benchmark '{benchmark}' has no reward manifest.")
     manifest = load_manifest(entry.manifest_path)
+    if isinstance(manifest.reward, EvaluationReward):
+        raise ConfigError(f"Benchmark '{benchmark}' has evaluation-only scores, not a bounded optimization reward.")
     low, high = manifest.reward.range
     return SuiteMetricResult(
         name="mean/reward",

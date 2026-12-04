@@ -41,6 +41,8 @@ if TYPE_CHECKING:
         TaskId,
         is_materialized_task_row,
     )
+    from nemo_gym.core.evaluation_contract import resolve_evaluation_contract
+    from nemo_gym.core.evaluation_score import EvaluationScore, evaluation_metric_values
     from nemo_gym.core.failure_kinds import (
         AGENT_COMMAND_NOT_ALLOWED,
         AGENT_INVALID_OUTPUT,
@@ -191,6 +193,9 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "EvaluationScore": "evaluation_score",
+    "evaluation_metric_values": "evaluation_score",
+    "resolve_evaluation_contract": "evaluation_contract",
     "AGENT_COMMAND_NOT_ALLOWED": "failure_kinds",
     "MediaFile": "media",
     "UnsupportedContentError": "media",

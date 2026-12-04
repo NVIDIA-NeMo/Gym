@@ -37,6 +37,8 @@ from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
 from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import EpisodeId
+from nemo_gym.core.evaluation_contract import validate_score_mode
+from nemo_gym.core.evaluation_score import is_evaluation_score
 from nemo_gym.core.failure_kinds import (
     AGENT_TIMEOUT_INFRASTRUCTURE,
     ROLLOUT_ALLOCATION_ENDED,
@@ -574,8 +576,10 @@ def is_rejudgment_of(failure: dict, result: dict, *, failure_record: RolloutReco
         (failure.get("_ng_failure_class") is None or matches_failure_class(failure, {"judge_failed"}))
         and _holds_saved_answer(failure)
         and result.get("_ng_failure_class") is None
-        and type(result.get("reward")) in (int, float)
-        and math.isfinite(result["reward"])
+        and (
+            is_evaluation_score(result.get("reward"))
+            or (type(result.get("reward")) in (int, float) and math.isfinite(result["reward"]))
+        )
         and result.get("evaluation_completed") is not False
         and (not result.get("mask_sample") or is_parsed_judge_abstention(result))
         and result.get(RUN_ID_KEY) == failure.get(RUN_ID_KEY)
@@ -642,6 +646,10 @@ class RolloutRecords:
             if identity in self.expected:
                 raise ConfigError(f"Duplicate logical rollout id {identity!r} in materialized inputs.")
             self.expected[identity] = row
+        for identity, contract in manifest.evaluation_contracts.items():
+            contract.validate_sources()
+            if identity not in self.expected or not contract.owns(self.expected[identity]):
+                raise ConfigError("Saved evaluation score contract does not own its materialized input")
         self.attempt_counts: Counter = Counter()
         self.overridden_terminal_counts: Counter = Counter()
         self.latest: dict[str, int] = {
@@ -687,6 +695,13 @@ class RolloutRecords:
         """Validate without mutation, before a writer appends the payload."""
         key = self._key(row)
         self.check_run_identity(row, legacy=legacy)
+        contract = self.manifest.evaluation_contracts.get(key[0])
+        if contract is not None:
+            expected = self.expected[key[0]]
+            for field in ("agent_ref", "_ng_environment_server"):
+                if row.get(field) != expected.get(field):
+                    raise ConfigError("Evaluation result route differs from its materialized input")
+        validate_score_mode(row, contract)
         if "_ng_failure_record" in row:
             try:
                 failure = RolloutFailureRecord.model_validate(row["_ng_failure_record"])
@@ -782,7 +797,7 @@ class RolloutRecords:
             legacy_failure_class=row.get("_ng_failure_legacy_class"),
             terminal=bool(row.get("_ng_failure_terminal")),
             masked=bool(row.get("mask_sample")),
-            has_reward=type(row.get("reward")) in (int, float),
+            has_reward=type(row.get("reward")) in (int, float) or is_evaluation_score(row.get("reward")),
             elapsed_seconds=observed_elapsed(row),
             # The producer settled this rollout as a scored zero, or the agent's deadline ended it with its answer
             # kept (the model's result, as recovery classifies it): final, so no policy reopens it.

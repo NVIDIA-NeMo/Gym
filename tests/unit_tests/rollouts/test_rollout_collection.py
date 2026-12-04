@@ -11127,7 +11127,15 @@ class TestRolloutAggregationHelper:
         captured: dict[str, list] = {}
 
         async def fake_call(
-            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            self,
+            results,
+            rows,
+            output_fpath,
+            *,
+            raise_on_error: bool = True,
+            export: bool = True,
+            timeout_s=None,
+            evaluation_bindings=None,
         ):
             captured["results"] = results
             captured["rows"] = rows
@@ -11189,7 +11197,15 @@ class TestRolloutAggregationHelper:
         )
 
         async def _noop(
-            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            self,
+            results,
+            rows,
+            output_fpath,
+            *,
+            raise_on_error: bool = True,
+            export: bool = True,
+            timeout_s=None,
+            evaluation_bindings=None,
         ):
             m = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             m.write_text("[]")
@@ -11239,7 +11255,15 @@ class TestRolloutAggregationHelper:
         output_fpath = tmp_path / "rollouts.jsonl"
 
         async def _noop(
-            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            self,
+            results,
+            rows,
+            output_fpath,
+            *,
+            raise_on_error: bool = True,
+            export: bool = True,
+            timeout_s=None,
+            evaluation_bindings=None,
         ):
             m = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             m.write_text("[]")
@@ -11334,7 +11358,15 @@ class TestRolloutAggregationHelper:
         output_fpath = tmp_path / "rollouts.jsonl"
 
         async def fake_call(
-            self, results, rows, output_fpath, *, raise_on_error: bool = True, export: bool = True, timeout_s=None
+            self,
+            results,
+            rows,
+            output_fpath,
+            *,
+            raise_on_error: bool = True,
+            export: bool = True,
+            timeout_s=None,
+            evaluation_bindings=None,
         ):
             metrics_path = output_fpath.with_stem(output_fpath.stem + "_aggregate_metrics").with_suffix(".json")
             metrics_path.write_text("[]")

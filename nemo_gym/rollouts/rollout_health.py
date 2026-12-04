@@ -31,6 +31,8 @@ from nemo_gym.artifacts.run_files import (
     QUALITY_SUMMARY_SOURCES_KEY,
     ROLLOUT_VERDICTS_FILENAME,
 )
+from nemo_gym.core.evaluation_contract import EvaluationContract, validate_score_mode
+from nemo_gym.core.evaluation_score import is_evaluation_score
 from nemo_gym.rollouts.health.checks import (
     _INCOMPLETE_MODEL_CALL_GAPS,
     _LENGTH_LIMIT_FINISH_REASONS,
@@ -147,7 +149,12 @@ def _read_record(line: _LineSlice) -> tuple[dict[str, Any], str | None]:
 def _worker(payload: _WorkerInput) -> RolloutDigest:
     record, parse_error = _read_record(payload.line)
     return evaluate_record(
-        record, payload.ignored_checks, line=payload.line, parse_error=parse_error, capture_dirs=payload.capture_dirs
+        record,
+        payload.ignored_checks,
+        line=payload.line,
+        parse_error=parse_error,
+        capture_dirs=payload.capture_dirs,
+        score_contract=payload.line.score_contract,
     )
 
 
@@ -202,6 +209,7 @@ def evaluate_record(
     line: _LineSlice | None = None,
     parse_error: str | None = None,
     capture_dirs: Sequence[Path] = (),
+    score_contract: EvaluationContract | None = None,
 ) -> RolloutDigest:
     """Evaluate every rollout-level check on one rollout record.
 
@@ -210,6 +218,7 @@ def evaluate_record(
     checks read requests a row only references (``model_call_payloads: reference``); without them, a check that
     needs such a request is unobserved.
     """
+    validate_score_mode(record, score_contract)
     token = REFERENCED_CONVERSATION_HEADS.set(_referenced_conversation_heads(capture_dirs) if capture_dirs else None)
     try:
         return _evaluate_record(record, ignored_checks, line=line, parse_error=parse_error)
@@ -392,7 +401,8 @@ def _evaluate_record(
         transcript_completion_tokens=transcript_completion,
         capture_prompt_tokens=sum(_token_count(call, "tokens_in") for call in calls),
         capture_completion_tokens=sum(_token_count(call, "tokens_out") for call in calls),
-        scored=type(record.get("reward")) in (int, float) and not record.get("mask_sample"),
+        scored=(type(record.get("reward")) in (int, float) or is_evaluation_score(record.get("reward")))
+        and not record.get("mask_sample"),
         timing=read_rollout_timing(record),
     )
 
@@ -469,6 +479,9 @@ def _index_jsonl(
                         file_identity=record.file_identity,
                         expected_identity=record.expected_identity,
                         legacy_attempt_index=record.legacy_attempt_index,
+                        score_contract=store.manifest.evaluation_contracts.get(record.expected_identity[1])
+                        if record.expected_identity is not None
+                        else None,
                     )
                 )
                 ordinal += 1
