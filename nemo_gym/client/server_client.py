@@ -245,6 +245,9 @@ class ServerClient(BaseModel):
         if attribute_rollout and is_model_server:
             path = model_base_prefix + url_path.partition("?")[0]
             generation = parse_generation_path(path)
+            # Decision calls carry rollout attribution without generation sampling.
+            if generation is None and path == "/v1/systemone":
+                generation = CorrelationContext(), path
             if generation is not None:
                 correlation, api_path = generation
                 capture_key = correlation.capture_key
