@@ -5,7 +5,8 @@
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from nemo_gym.sandbox import SandboxAccess, upload_bytes
+from nemo_gym.sandbox.access import SandboxAccess
+from nemo_gym.sandbox.utils import upload_bytes
 from nemo_gym.server_runtime.base_resources_server import ResourcesSessionConflictError
 from nemo_gym.server_runtime.sandbox_borrow import borrow
 

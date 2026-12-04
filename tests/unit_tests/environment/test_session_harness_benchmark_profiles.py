@@ -212,7 +212,7 @@ def test_workspace_profile_applies_only_the_harnesses_consumed_hosts_and_its_run
 @pytest.mark.parametrize("package", ["chartography", "visual_coding_opencode"])
 def test_visual_task_profile_moves_egress_and_image_to_the_environment(package):
     from nemo_gym.config.global_config import GlobalConfigDictParser
-    from nemo_gym.server_runtime import AttemptSandboxConfig
+    from nemo_gym.server_runtime.attempt_sandbox import AttemptSandboxConfig
 
     model = {"type": "responses_api_models", "name": "policy"}
     cfg = OmegaConf.create(
