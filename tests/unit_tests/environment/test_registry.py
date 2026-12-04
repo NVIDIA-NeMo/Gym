@@ -491,6 +491,73 @@ class TestEnvironmentCatalog:
         )
         assert set(deduplicated) == {("benchmark", "resources_servers/mcqa/science")}
 
+    @staticmethod
+    def _write_server_config(root: Path, file_name: str, dataset_type: str = "train") -> None:
+        configs = root / "resources_servers" / "judge" / "configs"
+        configs.mkdir(parents=True, exist_ok=True)
+        configs.joinpath(file_name).write_text(
+            "resource:\n"
+            "  resources_servers:\n"
+            "    judge: {entrypoint: app.py, domain: other}\n"
+            "agent:\n"
+            "  responses_api_agents:\n"
+            "    simple_agent:\n"
+            "      datasets:\n"
+            f"      - {{name: data, type: {dataset_type}, jsonl_fpath: data.jsonl}}\n",
+            encoding="utf-8",
+        )
+
+    def test_an_entry_hides_the_server_config_it_loads_whatever_its_name(self, tmp_path: Path, monkeypatch) -> None:
+        for file_name in ("strict.yaml", "lenient.yaml", "loose.yaml"):
+            self._write_server_config(tmp_path, file_name)
+        # Neither entry has the config's own name ("strict", "lenient"), so only what the entries load can hide a row.
+        manifest_path = _write_manifest(
+            tmp_path, "environments", "judge/strict_variant", _manifest("judge/strict_variant"), with_config=False
+        )
+        manifest_path.with_name("config.yaml").write_text(
+            "config_paths:\n- resources_servers/judge/configs/strict.yaml\n", encoding="utf-8"
+        )
+        _make_env(
+            tmp_path / "environments",
+            "legacy_judge",
+            "config_paths:\n- resources_servers/judge/configs/lenient.yaml\n",
+        )
+        monkeypatch.setattr(registry_module, "component_search_roots", lambda: [tmp_path])
+
+        names = [entry.name for entry in discover_environment_catalog()]
+
+        assert names == ["judge/strict_variant", "legacy_judge", "resources_servers/judge/loose"]
+
+    def test_an_entry_of_the_other_kind_leaves_the_server_config_listed(self, tmp_path: Path, monkeypatch) -> None:
+        self._write_server_config(tmp_path, "strict.yaml")
+        benchmark = tmp_path / "benchmarks" / "judge_bench" / "config.yaml"
+        benchmark.parent.mkdir(parents=True)
+        benchmark.write_text(
+            "config_paths:\n- resources_servers/judge/configs/strict.yaml\n"
+            "bench_agent:\n"
+            "  responses_api_agents:\n"
+            "    simple_agent:\n"
+            "      datasets:\n"
+            "      - {name: test, type: benchmark, jsonl_fpath: test.jsonl}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(registry_module, "component_search_roots", lambda: [tmp_path])
+
+        entries = {(entry.kind, entry.name) for entry in discover_environment_catalog()}
+
+        # The benchmark loads the config for its server; the config's own training set stays listed.
+        assert entries == {("benchmark", "judge_bench"), ("environment", "resources_servers/judge/strict")}
+
+    def test_an_entry_in_another_root_hides_the_server_config_it_loads(self, tmp_path: Path, monkeypatch) -> None:
+        extra, base = tmp_path / "extra", tmp_path / "base"
+        self._write_server_config(base, "strict.yaml")
+        _make_env(
+            extra / "environments", "judge_env", "config_paths:\n- resources_servers/judge/configs/strict.yaml\n"
+        )
+        monkeypatch.setattr(registry_module, "component_search_roots", lambda: [extra, base])
+
+        assert [entry.name for entry in discover_environment_catalog()] == ["judge_env"]
+
 
 class TestReadEnvironmentDetails:
     def test_extracts_resources_servers_agent_datasets_and_value(self, tmp_path: Path) -> None:
