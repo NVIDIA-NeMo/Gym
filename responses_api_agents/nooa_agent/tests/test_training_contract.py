@@ -10,7 +10,7 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseOutputMessage
 from nemo_gym.server_runtime import SingleAgentTurnResult
 from responses_api_agents.nooa_agent.gym_llm import GymModelCall, RolloutLLMState
-from responses_api_agents.nooa_agent.observability import GymTraceHooks, ensure_verifier_final_message
+from responses_api_agents.nooa_agent.observability import GymTraceHooks
 from responses_api_agents.nooa_agent.tests.test_environment import _request, _Response
 from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
 
@@ -65,12 +65,22 @@ def test_later_root_turn_uses_stable_agent_identity_before_late_auxiliary_and_ch
     assert response.output[-1].id == "late-child-item"
 
 
-async def test_verifier_gets_synthetic_answer_and_result_keeps_only_captured_actions():
+async def test_verifier_and_saved_result_keep_the_captured_response():
+    from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
+    from responses_api_agents.nooa_agent.result import finalize_run_result
+    from responses_api_agents.nooa_agent.runner import NOOARunResult
+
     captured = projected_response()
-    assert captured.id == "root-response"
-    verifier_response, _ = ensure_verifier_final_message(captured, {"answer": "structured result"})
-    assert verifier_response.output[-1].synthetic
-    assert len(captured.output) == 3
+    run_result = NOOARunResult(
+        episode=AgentEpisode(response=captured, observations=AgentObservationBundle(source="nooa")),
+        return_value={"answer": "structured result"},
+        model_cookies={},
+        resource_cookies={},
+    )
+    response, _ = finalize_run_result(run_result)
+    assert response.id == "root-response"
+    assert response.output == captured.output
+    assert "structured result" not in response.model_dump_json()
     received = []
 
     async def verify(**kwargs):
@@ -84,21 +94,10 @@ async def test_verifier_gets_synthetic_answer_and_result_keeps_only_captured_act
         _verify_body=SingleAgentTurnEnvironmentServer._verify_body,
     )
     result = await SingleAgentTurnEnvironmentServer._verify(
-        environment, _request(), SimpleNamespace(resources_cookies={}, attempt_sandbox=False), verifier_response, None
+        environment, _request(), SimpleNamespace(resources_cookies={}, attempt_sandbox=False), response, None
     )
-    assert received[0]["output"][-1]["synthetic"] is True
-    assert "structured result" in received[0]["output"][-1]["content"][0]["text"]
-    assert result.reward == 1.0 and result.response.id == "root-response"
-    assert result.response.output == captured.output
-    assert result.verifier_response == verifier_response
+    assert received == [response.model_dump(mode="json")]
+    assert result.reward == 1.0 and result.response == response
     assert SingleAgentTurnResult.model_validate_json(result.model_dump_json()) == result
-
-
-def test_ordinary_output_and_unmarked_edits_are_never_dropped():
-    response = projected_response()
-    ordinary = SingleAgentTurnResult(
-        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="task"), response=response, reward=0
-    )
-    assert ordinary.verifier_response is None and ordinary.response == response
-    assert "verifier_response" not in ordinary.model_dump()
-    assert all("synthetic" not in item.model_dump() for item in ordinary.response.output)
+    assert "verifier_response" not in result.model_dump()
+    assert all("synthetic" not in item.model_dump() for item in response.output)

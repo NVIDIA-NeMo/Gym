@@ -31,7 +31,7 @@ from aiohttp import ClientResponseError
 from nooa.runtime.hooks import hooks_scope
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentEpisode, TrajectoryRecord
 from responses_api_agents.nooa_agent.gym_llm import (
     GymModelClient,
@@ -39,7 +39,6 @@ from responses_api_agents.nooa_agent.gym_llm import (
     RolloutLLMState,
 )
 from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig, validate_invocation
-from responses_api_agents.nooa_agent.mcp_tools import accepts_mcp_servers, connect_mcp_tools, merge_mcp_definitions
 from responses_api_agents.nooa_agent.observability import GymTraceHooks
 from responses_api_agents.nooa_agent.policy_settings import REQUEST_SAMPLING_FIELDS, PolicySettings
 from responses_api_agents.nooa_agent.resource_tools import (
@@ -59,8 +58,6 @@ class NOOARunRequest:
     responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     model_url_path: str
     tool_access: DirectHTTPToolAccess | None = None
-    # MCP servers the environment granted for this rollout (see ``mcp_tools``).
-    mcp_servers: list[MCPToolAccess] = field(default_factory=list)
     model_cookies: dict[str, str] = field(default_factory=dict)
     resource_cookies: dict[str, str] = field(default_factory=dict)
     task_id: str = "unknown"
@@ -271,24 +268,10 @@ class InProcessNOOARunner:
                 raise ValueError(BENCHMARK_POLICY_PATH_OWNED)
             policy_path = self._benchmark_policy_path(request.rollout_id)
             init_kwargs[BENCHMARK_POLICY_PATH] = str(policy_path)
-        mcp_tools: dict[str, Any] = {}
-        if request.mcp_servers:
-            if accepts_mcp_servers(self._agent_class):
-                # The agent (Atom's harness) approves and connects them in its own session.
-                merge_mcp_definitions(init_kwargs, request.mcp_servers)
-            else:
-                mcp_tools = await connect_mcp_tools(request.mcp_servers)
-        # Without a direct HTTP grant the request's tools are the MCP servers' and reach the agent through them.
-        request_tools = (
-            list(request.responses_create_params.tools)
-            if request.tool_access is not None or not request.mcp_servers
-            else []
-        )
         agent_class = create_agent_class_with_resource_methods(
             self._agent_class,
             dispatcher=dispatcher,
-            tools=request_tools,
-            attributes=mcp_tools,
+            tools=list(request.responses_create_params.tools),
         )
         agent = agent_class(llm=llm, **init_kwargs)
         validate_agent_resource_method_bindings(agent)

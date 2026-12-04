@@ -36,7 +36,7 @@ bench agent. Three settings on the agent instance select it: the agent class, th
 (`atom_adapter.invoke_atom`, which hands the latest user message to Atom's session and returns its `TaskResult`), and
 Atom's root turn method, `handle_batch` (one agent, unattended) or `handle_orchestrate` (the root may delegate to child
 sessions). `configs/nooa_atom_agent.yaml` sets the three on an agent instance, and `benchmarks/<bench>/atom.yaml`
-(Terminal-Bench 2.1, SWE-bench Pro, GDPval) applies them to that benchmark's NOOA binding, so a run is one config:
+(Terminal-Bench 2.1, SWE-bench Pro) applies them to that benchmark's NOOA binding, so a run is one config:
 
 ```bash
 gym eval run --config benchmarks/terminal_bench_2_1/atom.yaml \
@@ -67,10 +67,9 @@ termination policy sees the same CodeAct stops and model rejections it sees from
 tools are bound on the harness class, not on Atom's session agent.
 
 The response ID names the last served model response from the root agent. A later child or summary call does not
-replace it. The adapter keeps Atom's structured return as a synthetic assistant message for text verifiers.
-After verification, the generic `SingleAgentTurnResult` contract retains the graded response in `verifier_response`
-and leaves only model-authored actions in `response.output`. Synthetic messages carry `synthetic: true`; ordinary
-output keeps its existing wire shape. Strict capture matching still checks the exact model-authored items and IDs.
+replace it. Responses contain the captured model actions only. Atom's structured Python return is retained
+internally and is not appended as an assistant message. Text verifiers therefore receive model output, not the
+structured return value; a pairing that requires that return value is not supported by this adapter.
 
 NOOA at or above the pinned revision records live context (`<context>`: to-do list, locals, workspace state) as
 `LiveContextSnapshot` events in the message history when `RenderConfig.live_context` is `append` (NOOA's default:
@@ -139,18 +138,14 @@ a configured provider, seeding fails before inference. NOOA closes its worker an
 Resources owns their teardown. NOOA stops its own sandboxes, including after failed or cancelled runtime setup.
 
 `network_access` controls agent-owned sandboxes: `inherit` keeps provider defaults, `model_only` allows the model
-host, and `model_and_tools` also allows the tool hosts of direct HTTP and MCP grants. Restricted modes require an offline runtime bundle
+host, and `model_and_tools` also allows the tool hosts of direct HTTP grants. Restricted modes require an offline runtime bundle
 and a provider that enforces network policies. Required tool grants blocked by `model_only`, conflicting explicit
 network policies, unsupported providers and restricted settings on borrowed sandboxes are rejected before creation.
 
-NOOA accepts a direct HTTP grant (at most one) and MCP grants (streamable HTTP). An agent whose constructor takes
-`mcp_servers` (Atom's `nooa_atom.gym:AtomHarness`) receives each MCP grant as an inline definition
-`{url, headers, transport, required}` under its attribute-safe name. The harness approves those servers for that
-session, connects them before the first turn, and its child sessions inherit them. Any other NOOA agent gets each
-server as `self.<name>`, with one typed method per MCP tool, connected before the agent is built. A required server
-that cannot connect fails the rollout. An optional server that cannot connect is skipped with a warning. When an
-environment grants both transports for the same server (`<name>.direct_http` and `<name>`, each optional), NOOA
-keeps the direct grant, so the model does not see each tool twice.
+NOOA accepts at most one direct HTTP tool grant. Required MCP grants are rejected; optional MCP grants are
+ignored, so an optional direct HTTP alternative still works. Atom pairings that require MCP tools are unsupported.
+MCP support is deferred until both the generic NOOA and Atom paths can use NeMo Gym's shared aiohttp transport.
+No HTTPX transport exception is introduced. Existing MCP support in other NeMo Gym harnesses is unchanged.
 
 When `runtime_wheelhouse` is supplied, its wheels, Python archive, source identity and platform define the worker
 runtime. The controller uses the bundle directly and needs neither Git nor a checkout. It validates the bundle's

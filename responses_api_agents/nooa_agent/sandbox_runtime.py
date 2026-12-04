@@ -233,7 +233,7 @@ async def prepare_nooa_runtime(
     requirements or build isolation. A healthy preinstalled or mounted runtime is
     reused without writing into it.
     """
-    if wheelhouse_path is None:
+    if wheelhouse_path is None and musl_wheelhouse_path is None:
         source, fingerprint = await _runtime_io(_runtime_archive, Path(__file__).resolve().parents[2])
     else:
         # The bundle already contains Gym, NOOA and their dependencies. Do not

@@ -184,7 +184,8 @@ async def test_limit_result_survives_worker_boundary_and_cleanup(reason: NOOATer
     assert result.episode.response == response
     assert result.episode.response.status == "incomplete"
     assert result.episode.response.error is None
-    assert result.episode.response.output[-1].content[0].text == "answer"
+    assert result.episode.response.output == partial.episode.response.output
+    assert result.episode.response.id == partial.episode.response.id
     assert reason in {gap.code for gap in result.episode.observations.gaps}
     await r.close()
     s.disconnect.assert_awaited_once()

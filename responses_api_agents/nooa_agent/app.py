@@ -48,11 +48,10 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
-from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPToolAccess
+from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentInvocation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.nooa_agent.config import NOOAAgentConfig
-from responses_api_agents.nooa_agent.mcp_tools import select_mcp_grants
 from responses_api_agents.nooa_agent.result import finalize_run_result, is_transient_infrastructure_error
 from responses_api_agents.nooa_agent.runner import (
     InProcessNOOARunner,
@@ -69,7 +68,6 @@ from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 @dataclass
 class NOOASessionState(AgentSessionState):
     tool_access: DirectHTTPToolAccess | None = None
-    mcp_servers: list[MCPToolAccess] = field(default_factory=list)
     resources_cookies: dict[str, str] = field(default_factory=dict)
     model_cookies: dict[str, str] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -101,25 +99,19 @@ class NOOAAgent(SimpleResponsesAPIAgent):
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> NOOASessionState:
         accesses = self.effective_tool_accesses(body)
-        if any(
-            access.required and not isinstance(access, (DirectHTTPToolAccess, MCPToolAccess)) for access in accesses
-        ):
-            raise HTTPException(422, "NOOA supports direct HTTP and MCP tool grants only")
+        if any(access.required and not isinstance(access, DirectHTTPToolAccess) for access in accesses):
+            raise HTTPException(422, "NOOA supports direct HTTP tool grants only")
         direct = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
         if len(direct) > 1:
             raise HTTPException(422, "NOOA supports at most one direct HTTP tool grant")
         access = direct[0] if direct else None
-        mcp_servers = select_mcp_grants([grant for grant in accesses if isinstance(grant, MCPToolAccess)], access)
         state = NOOASessionState(
             request=body,
             tool_access=access,
-            mcp_servers=mcp_servers,
             resources_cookies=dict(access.cookies) if access else {},
         )
         tool_urls = [str(access.base_url)] if access else []
         required_tool_urls = [str(access.base_url)] if access and access.required else []
-        tool_urls += [str(grant.connection.url) for grant in mcp_servers]
-        required_tool_urls += [str(grant.connection.url) for grant in mcp_servers if grant.required]
         if self.config.nooa.execution_mode == "embedded":
             state.runner = InProcessNOOARunner(
                 invocation=self.config.nooa,
@@ -220,8 +212,8 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         assert isinstance(state, NOOASessionState)
         if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
             raise AgentSessionConflictError("Agent session does not match the rollout route")
-        if body.tools and state.tool_access is None and not state.mcp_servers:
-            raise HTTPException(422, "Resource tools require a direct HTTP or MCP grant")
+        if body.tools and state.tool_access is None:
+            raise HTTPException(422, "Resource tools require a direct HTTP grant")
         route = self.url_path_for_request("/v1/responses", request)
         async with state.lock:
             if state.closing:
@@ -254,7 +246,6 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                         model_cookies=state.model_cookies,
                         resource_cookies=state.resources_cookies,
                         tool_access=state.tool_access,
-                        mcp_servers=state.mcp_servers,
                         task_id=state.request.task_id.task_id,
                         rollout_id=state.request.episode_id.capture_key,
                     )

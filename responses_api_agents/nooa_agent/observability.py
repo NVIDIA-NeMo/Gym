@@ -32,8 +32,6 @@ from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
-    NeMoGymResponseOutputMessage,
-    NeMoGymResponseOutputText,
     NeMoGymResponseUsage,
 )
 from nemo_gym.trajectory import (
@@ -547,47 +545,6 @@ class GymTraceHooks:
             gaps=gaps,
         )
         return episode, trajectory
-
-
-def _ends_with_completed_assistant_message(response: NeMoGymResponse) -> bool:
-    if not response.output:
-        return False
-    last = response.output[-1]
-    return isinstance(last, NeMoGymResponseOutputMessage) and last.status == "completed"
-
-
-def ensure_verifier_final_message(
-    response: NeMoGymResponse,
-    return_value: Any,
-) -> tuple[NeMoGymResponse, list[ObservationGap]]:
-    """Add a verifier-facing fallback message without mutating the captured episode."""
-
-    gaps: list[ObservationGap] = []
-    if return_value is None:
-        return response, gaps
-    if _ends_with_completed_assistant_message(response):
-        text = "\n".join(part.text for part in response.output[-1].content if part.type == "output_text")
-        if text == _json_output(return_value):
-            return response, gaps
-
-    # Verifiers commonly grade the last assistant message, so preserve the full trace and append the
-    # entrypoint return unless that trace already ends with the same value. A child's
-    # last message or a deterministic post-processing step must not override the return.
-    output = list(response.output)
-    output.append(
-        NeMoGymResponseOutputMessage(
-            id="nooa_fallback",
-            synthetic=True,
-            content=[NeMoGymResponseOutputText(annotations=[], text=_json_output(return_value))],
-        )
-    )
-    gaps.append(
-        ObservationGap(
-            code="non_trainable_terminal_output",
-            detail="NOOA returned a value without a final model-authored message.",
-        )
-    )
-    return response.model_copy(update={"output": output}), gaps
 
 
 def finalize_observation_gaps(

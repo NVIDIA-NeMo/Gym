@@ -130,7 +130,8 @@ async def test_child_preserves_evidence_and_classifies_outcome(monkeypatch, outc
     assert current_rollout_id() is None
     if gradable:
         assert artifact.error is None
-        assert artifact.response.output[-1].content[0].text == "answer"
+        assert artifact.response.output == result.episode.response.output
+        assert artifact.response.id == result.episode.response.id
         assert artifact.termination_reason == result.termination_reason
         if outcome != "success":
             assert artifact.response.status == "incomplete"

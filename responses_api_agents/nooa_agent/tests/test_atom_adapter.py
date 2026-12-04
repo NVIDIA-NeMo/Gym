@@ -13,7 +13,6 @@ import pytest
 import yaml
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NeMoGymResponseFunctionToolCall
-from responses_api_agents.nooa_agent import atom_adapter
 from responses_api_agents.nooa_agent.atom_adapter import invoke_atom
 from responses_api_agents.nooa_agent.config import NOOAAgentConfig, NOOAInvocationConfig
 from responses_api_agents.nooa_agent.invocation import validate_invocation
@@ -117,13 +116,10 @@ async def test_atom_runs_through_the_runner_with_a_scripted_model(tmp_path: Path
     response, observations = finalize_run_result(result)
     assert response.status == "completed"
     assert response.id == "response-0"
-    assert response.output[-1].synthetic  # Verifiers keep the structured return; it is not a sampled action.
-    # The scripted model carries no training metadata. The synthesized final message
-    # remains observable, while the served response ID identifies the scored root call.
-    assert sorted(gap.code for gap in observations.gaps) == [
-        "non_trainable_terminal_output",
-        "public_assistant_metadata_unavailable",
-    ]
+    assert response.output == result.episode.response.output
+    assert all(item.id != "nooa_fallback" for item in response.output)
+    # This scripted response lacks token-capture metadata; no harness answer is invented.
+    assert [gap.code for gap in observations.gaps] == ["public_assistant_metadata_unavailable"]
 
 
 @pytest.mark.asyncio
@@ -267,7 +263,7 @@ async def test_atom_runs_under_the_benchmark_policy_through_the_runner(tmp_path:
 
 @pytest.mark.parametrize(
     "config_path",
-    ["benchmarks/terminal_bench_2_1/atom.yaml", "benchmarks/swebench/pro/atom.yaml", "benchmarks/gdpval/atom.yaml"],
+    ["benchmarks/terminal_bench_2_1/atom.yaml", "benchmarks/swebench/pro/atom.yaml"],
 )
 def test_atom_benchmark_configs_route_every_benchmark_dataset_to_atom(
     config_path: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -312,69 +308,8 @@ def test_atom_benchmark_configs_route_every_benchmark_dataset_to_atom(
             assert agent_class is atom_gym.AtomHarness, (
                 f"{dataset.get('name')} -> {agent_name} runs {agent.nooa.agent_class}"
             )
-            # GDPval has Atom save its files for the adapter to submit; the other benchmarks grade in the sandbox.
-            assert adapter is (atom_adapter.invoke_atom_with_submission if "gdpval" in config_path else invoke_atom)
+            assert adapter is invoke_atom
             assert agent.nooa.execution_mode == "sandboxed"
             assert agent.nooa.init_kwargs == {"turn_method": "handle_batch", **BENCHMARK_POLICY}
             resolved.append((str(dataset.get("name")), agent_name))
     assert resolved, f"{config_path} declares no benchmark dataset"
-
-
-class _FinishingAgent:
-    def __init__(self) -> None:
-        self.finish = AsyncMock(return_value="ok")
-
-
-@pytest.mark.asyncio
-async def test_submission_adapter_finishes_with_the_saved_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "report.pdf").write_bytes(b"%PDF")
-    (tmp_path / "sub" / "data.csv").write_text("a,b")
-    result = SimpleNamespace(report="Made the report", solution_description="unused")
-    monkeypatch.setattr(atom_adapter, "SUBMIT_DIR", tmp_path)
-    monkeypatch.setattr(atom_adapter, "invoke_atom", AsyncMock(return_value=result))
-    agent = _FinishingAgent()
-
-    assert await atom_adapter.invoke_atom_with_submission(agent, None) is result
-
-    agent.finish.assert_awaited_once_with(
-        reason="Made the report", paths=[str(tmp_path / "report.pdf"), str(tmp_path / "sub" / "data.csv")]
-    )
-
-
-@pytest.mark.asyncio
-async def test_submission_adapter_submits_nothing_for_an_empty_folder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(atom_adapter, "SUBMIT_DIR", tmp_path / "outputs")
-    empty = SimpleNamespace(report="", solution_description="x")
-    monkeypatch.setattr(atom_adapter, "invoke_atom", AsyncMock(return_value=empty))
-    agent = _FinishingAgent()
-
-    await atom_adapter.invoke_atom_with_submission(agent, None)
-
-    agent.finish.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_submission_adapter_requires_a_finish_tool() -> None:
-    with pytest.raises(RuntimeError, match="finish"):
-        await atom_adapter.invoke_atom_with_submission(SimpleNamespace(), None)
-
-
-@pytest.mark.asyncio
-async def test_submission_adapter_submits_the_files_of_a_failed_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "report.pdf").write_bytes(b"%PDF")
-    monkeypatch.setattr(atom_adapter, "SUBMIT_DIR", tmp_path)
-    monkeypatch.setattr(atom_adapter, "invoke_atom", AsyncMock(side_effect=RuntimeError("code retries exhausted")))
-    agent = _FinishingAgent()
-
-    with pytest.raises(RuntimeError, match="code retries exhausted"):
-        await atom_adapter.invoke_atom_with_submission(agent, None)
-
-    agent.finish.assert_awaited_once()
-    assert agent.finish.await_args.kwargs["paths"] == [str(tmp_path / "report.pdf")]

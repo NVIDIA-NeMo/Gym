@@ -522,9 +522,13 @@ async def test_offline_runtime_stages_only_verified_local_artifacts(
     assert python == f"/opt/nemo-gym-nooa/{expected_fingerprint}-x86_64-gnu/python/bin/python3"
 
 
+@pytest.mark.parametrize("libc", ["gnu", "musl"])
 async def test_prepared_bundle_needs_no_checkout_and_keeps_its_runtime_identity(
-    monkeypatch, tmp_path, sandbox, wheelhouse, portable_download
+    monkeypatch, tmp_path, sandbox, wheelhouse, portable_download, libc
 ):
+    if libc == "musl":
+        wheelhouse = musl_wheelhouse(tmp_path / "musl-wheelhouse", wheelhouse)
+
     def no_checkout(*args):
         raise AssertionError("A supplied bundle must not inspect Git or rebuild controller source")
 
@@ -534,14 +538,15 @@ async def test_prepared_bundle_needs_no_checkout_and_keeps_its_runtime_identity(
     manifest["source_fingerprint"] = "b" * 64
     (wheelhouse / "manifest.json").write_text(json.dumps(manifest))
     sandbox.exec.side_effect = [
-        SandboxExecResult("x86_64/gnu", "", 0),
-        SandboxExecResult("glibc 2.31", "", 0),
+        SandboxExecResult(f"x86_64/{libc}", "", 0),
+        SandboxExecResult("glibc 2.31" if libc == "gnu" else "musl libc\nVersion 1.2.5", "", 0),
         SandboxExecResult("ready", "", 0),
         SandboxExecResult("", "", 0),
     ]
-    python = await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)
+    bundles = {"wheelhouse_path" if libc == "gnu" else "musl_wheelhouse_path": wheelhouse}
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox, **bundles)
     expected = hashlib.sha256(f"{manifest['source_fingerprint']}:{manifest['wheels_sha256']}".encode()).hexdigest()
-    assert python == f"/opt/nemo-gym-nooa/{expected}-x86_64-gnu/python/bin/python3"
+    assert python == f"/opt/nemo-gym-nooa/{expected}-x86_64-{libc}/python/bin/python3"
     portable_download.assert_not_awaited()
 
 
