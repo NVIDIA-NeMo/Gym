@@ -251,6 +251,18 @@ jobs:
             ${{ needs.pre-flight.outputs.registry }}/gym:${{ steps.image.outputs.cache-key }}
             ${{ steps.image.outputs.image }}
 
+      - name: Smoke test checkout import precedence as the runtime user
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          docker run --rm --user 65532:65532 --workdir /tmp \
+            --env HOME=/home/nemo-runtime \
+            --env XDG_CACHE_HOME=/opt/nemo-gym/cache/xdg \
+            --entrypoint bash "$IMAGE" -euc '
+              gym --help >/dev/null
+              python /opt/nemo-gym/docker/check_import_precedence.py
+            '
+
   gpu_e2e_tests:
     name: ${{ matrix.name }}
     needs: [pre-flight, classify_changes, unit_tests, container_build]
