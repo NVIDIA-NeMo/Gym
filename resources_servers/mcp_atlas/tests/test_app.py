@@ -874,15 +874,18 @@ async def test_a_transport_failure_while_the_server_still_answers_is_not_scored_
     assert [error.split(":")[0] for error in result.service_errors] == ["sandbox_unreachable"]
 
 
-def _deadline_on(monkeypatch, tool_name: str) -> None:
-    """Make calls to ``tool_name`` run past the bridge deadline; other tools answer."""
+def _deadline_on(monkeypatch, tool_name: str, error: type[Exception] | None = None) -> None:
+    """Make ``tool_name``'s server leave its calls unanswered past the deadline; other tools answer."""
     import resources_servers.mcp_atlas.backends.scale_live as scale_live_module
+    from resources_servers.mcp_atlas.sandbox import SandboxReplyTimeoutError
+
+    error = error or SandboxReplyTimeoutError
 
     real_call = scale_live_module.call_sandbox_tool
 
     async def call(box, name, arguments, *, timeout_s):
         if name == tool_name:
-            raise asyncio.TimeoutError
+            raise error
         return await real_call(box, name, arguments, timeout_s=timeout_s)
 
     monkeypatch.setattr(scale_live_module, "call_sandbox_tool", call)
@@ -910,34 +913,46 @@ async def test_a_program_that_outruns_the_deadline_in_a_working_sandbox_is_score
     assert again.mask_sample is False and again.service_errors == result.service_errors
 
 
-async def test_a_deadline_on_a_tool_that_runs_no_program_stays_an_infrastructure_failure(monkeypatch) -> None:
+@pytest.mark.parametrize("tool", ["calculator_calculate", "desktop-commander_get_config"])
+async def test_a_deadline_on_a_tool_that_runs_no_program_stays_an_infrastructure_failure(
+    monkeypatch, tool: str
+) -> None:
+    """A program tool ran earlier, but the call left unanswered was not to one, even on a program tool's server."""
+    tools = [*PROCESS_TOOLS, "desktop-commander_get_config"]
+    metadata = {**PROCESS_META, "enabled_tools": tools}
     server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
-    server._backend.pool = pool(PROCESS_TOOLS)
-    await seed(server, metadata=PROCESS_META)
-    # A program tool ran earlier, but the call that got no reply was not to one.
+    server._backend.pool = pool(tools)
+    await seed(server, metadata=metadata)
     assert await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "ls"}) == "ok"
-    _deadline_on(monkeypatch, "calculator_calculate")
-    output = await server.call_tool(http_request(), "calculator_calculate", {"expression": "1"})
-    assert output == "Error: sandbox transport timed out"
+    _deadline_on(monkeypatch, tool)
+    assert await server.call_tool(http_request(), tool, {}) == "Error: sandbox transport timed out"
     body = verify_body("Created 2013, registered 2006.")
-    body.verifier_metadata = PROCESS_META
+    body.verifier_metadata = metadata
     result = await server.verify(http_request(), body)
     assert result.mask_sample is True and result.failure_kind == "mcp_atlas:sandbox_unreachable"
-    assert result.service_errors == ["sandbox_unreachable: calculator_calculate: transport timeout"]
+    assert result.service_errors == [f"sandbox_unreachable: {tool}: transport timeout"]
 
 
-@pytest.mark.parametrize("broken", ["provider", "server"])
-async def test_a_program_deadline_in_a_sandbox_that_stopped_working_stays_an_infrastructure_failure(
+@pytest.mark.parametrize("broken", ["provider", "server", "tools", "host_deadline"])
+async def test_a_program_deadline_the_environment_may_have_caused_stays_an_infrastructure_failure(
     monkeypatch, broken: str
 ) -> None:
     server = make_server("http://unused", judge_client("fulfilled", "fulfilled"))
     server._backend.pool = pool(PROCESS_TOOLS)
     await seed(server, metadata=PROCESS_META)
+    sandbox = server._rollouts["s1"].handle.sandbox
     if broken == "provider":
-        server._rollouts["s1"].handle.sandbox.provider_lost = True
-    else:
+        sandbox.provider_lost = True
+    elif broken == "server":
         await _destroy_server_inside(server)
-    _deadline_on(monkeypatch, "desktop-commander_start_process")
+    elif broken == "tools":
+        # The server answers HTTP 200 but reports that its tools do not.
+        sandbox.environment.health_status = "health_and_client_connection_health_check_failed"
+    # With "host_deadline" the sandbox is healthy, but the host's deadline ended the call: the request may
+    # never have reached the tool, as when the provider stalls delivering it.
+    _deadline_on(
+        monkeypatch, "desktop-commander_start_process", asyncio.TimeoutError if broken == "host_deadline" else None
+    )
     output = await server.call_tool(http_request(), "desktop-commander_start_process", {"command": "cat"})
     assert output == "Error: sandbox transport timed out"
     body = verify_body("Created 2013, registered 2006.")

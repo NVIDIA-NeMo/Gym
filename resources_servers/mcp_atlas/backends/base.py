@@ -44,10 +44,11 @@ class EnvironmentDestroyedError(BackendTransportError):
 
 
 class ProgramDeadlineExceededError(RuntimeError):
-    """A call to a tool that runs a model-written program or command got no reply within its deadline, while
-    the backend confirms the tools still answer. The program outran the deadline; the model sees the error and
-    the rollout is scored, as upstream's harness returns a timed-out call to the model as a tool error. A
-    deadline the backend cannot attribute this way stays ``asyncio.TimeoutError``, an infrastructure failure."""
+    """A tool that runs a model-written program or command received the call and did not reply within its
+    deadline, while the backend confirms the tools are healthy. The program outran the deadline; the model
+    sees the error and the rollout is scored, as upstream's harness returns a timed-out call to the model as a
+    tool error. A deadline the backend cannot attribute this way stays ``asyncio.TimeoutError``, an
+    infrastructure failure."""
 
 
 class ToolOutcome(StrEnum):

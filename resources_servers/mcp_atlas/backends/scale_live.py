@@ -39,7 +39,15 @@ try:
         task_environment,
         validate_workload_environment,
     )
-    from ..sandbox import AtlasSandbox, SandboxError, SandboxPool, call_sandbox_tool, sandbox_server_answers
+    from ..sandbox import (
+        AtlasSandbox,
+        SandboxError,
+        SandboxPool,
+        SandboxReplyTimeoutError,
+        call_sandbox_tool,
+        sandbox_server_answers,
+        sandbox_tools_healthy,
+    )
     from .base import (
         BackendConfigurationError,
         BackendStartError,
@@ -73,7 +81,15 @@ except ImportError:
         task_environment,
         validate_workload_environment,
     )
-    from sandbox import AtlasSandbox, SandboxError, SandboxPool, call_sandbox_tool, sandbox_server_answers
+    from sandbox import (
+        AtlasSandbox,
+        SandboxError,
+        SandboxPool,
+        SandboxReplyTimeoutError,
+        call_sandbox_tool,
+        sandbox_server_answers,
+        sandbox_tools_healthy,
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -122,9 +138,21 @@ MODEL_RESULT_SERVERS = frozenset(
 # These tools run model-written programs or commands inside the sandbox, so they can end its own server. A
 # transport failure after one of them is scored (see EnvironmentDestroyedError) only when the provider still
 # runs commands in the sandbox and the server's port refuses connections; the call order alone is not evidence.
-# A call to one of them that gets no reply within its deadline is scored (see ProgramDeadlineExceededError) only
-# when the provider still runs commands in the sandbox and the server answers.
 PROCESS_SERVERS = frozenset({"cli-mcp-server", "desktop-commander", "mcp-code-executor", "mcp-server-code-runner"})
+# The tools that run a model-written program or command and wait for it. One of them that gets no reply within
+# its deadline is scored (see ProgramDeadlineExceededError) only when the request reached the tool's server
+# and the sandbox is healthy afterwards. The servers' other tools read or change files, settings and process
+# lists; a deadline on those is not the model's program.
+PROGRAM_TOOLS = frozenset(
+    {
+        "cli-mcp-server_run_command",
+        "desktop-commander_interact_with_process",
+        "desktop-commander_start_process",
+        "mcp-code-executor_execute_code",
+        "mcp-code-executor_execute_code_file",
+        "mcp-server-code-runner_run-code",
+    }
+)
 PROBE_TIMEOUT_S = 30
 # Services a deployment's egress may be unable to reach. Such a reply is a tool result the model sees and the
 # row is scored, as upstream does; the count lets a report label the affected rows without rescanning
@@ -255,9 +283,12 @@ class ScaleLiveBackend(MCPAtlasBackend):
             handle.process_tool_calls += 1
         try:
             status, payload = await call_sandbox_tool(handle, tool_name, arguments, timeout_s=timeout_s)
-        except asyncio.TimeoutError as exc:
-            if server in PROCESS_SERVERS and await self._answers_after_deadline(handle):
+        except SandboxReplyTimeoutError as exc:
+            if tool_name in PROGRAM_TOOLS and await self._healthy_after_deadline(handle):
                 raise ProgramDeadlineExceededError(f"no reply within {timeout_s:g} s") from exc
+            raise
+        except asyncio.TimeoutError:
+            # The host's deadline: the request may never have reached the tool.
             raise
         except (ClientError, OSError, SandboxError) as exc:
             if handle.destroyed or await self._destroyed_from_inside(handle):
@@ -282,16 +313,15 @@ class ScaleLiveBackend(MCPAtlasBackend):
             return False
         return await sandbox_server_answers(handle) is False
 
-    async def _answers_after_deadline(self, handle: AtlasSandbox) -> bool:
-        """Whether the environment is still working after a call ran past its deadline: the provider still runs
-        commands in the sandbox and its server answers ``/health``.
+    async def _healthy_after_deadline(self, handle: AtlasSandbox) -> bool:
+        """Whether the environment still works after a tool's server left a call unanswered: the provider
+        still runs commands in the sandbox and its server reports itself and its tools healthy.
 
-        Then the sandbox, the provider and the server are not what held the reply back, and the call was to a
-        tool that runs a model-written program or command. Every other case stays an infrastructure failure: a
-        shared development environment has no provider to ask, and a probe that fails or cannot tell does not
-        show the environment was working.
+        Then the sandbox, the provider and the server are not what held the reply back. Every other case stays
+        an infrastructure failure: a shared development environment has no provider to ask, and a probe that
+        fails, cannot tell or reports a failed health check does not show the environment was working.
         """
-        return await self._provider_runs_commands(handle) and await sandbox_server_answers(handle) is True
+        return await self._provider_runs_commands(handle) and await sandbox_tools_healthy(handle)
 
     async def _provider_runs_commands(self, handle: AtlasSandbox) -> bool:
         if handle.sandbox is None or handle.stopped:
