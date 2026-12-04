@@ -657,6 +657,7 @@ def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_pat
         str(override),
         "++flashinfer.cpus_per_task=64",
         "++slurm_run.qos=normal",
+        "++vllm.dependency_excludes=[flashinfer-python,flashinfer-cubin]",
     ]
     if overwrite_existing:
         args.append("--overwrite-existing")
@@ -676,6 +677,7 @@ def test_cli_loads_configs_and_overrides(entrypoint, overwrite_existing, tmp_pat
     assert resolved.vllm.branch == "vllm-dev"
     assert resolved.vllm.version == "0.32.0"
     assert resolved.vllm.precompiled_wheel_commit == "wheel-ref"
+    assert resolved.vllm.dependency_excludes == ["flashinfer-python", "flashinfer-cubin"]
     assert resolved.flashinfer.branch == "dev"
     assert resolved.flashinfer.cpus_per_task == 64
     assert resolved.flashinfer.invalidate_modules == ["fused_moe_trtllm_sm100"]
@@ -720,9 +722,17 @@ async def test_vllm_preflight_pins_commit(vllm_builder, container_config, monkey
 
 
 @pytest.mark.parametrize("overrides", [[], ["nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"]])
-def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overrides):
+@pytest.mark.parametrize("excludes", [[], ["flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache"]])
+def test_vllm_dependency_options_reach_resolver(
+    vllm_builder: VLLMBuilder,
+    container_config: BuildContainerConfig,
+    tmp_path: Path,
+    overrides: list[str],
+    excludes: list[str],
+) -> None:
     vllm_builder._head_sha = "a" * 40
     vllm_builder.config.dependency_overrides = overrides
+    vllm_builder.config.dependency_excludes = excludes
     argv = shlex.split(vllm_builder.get_srun_command_str())
     subprocess.run(["bash", "-n", "-c", argv[2]], check=True)
     script = (
@@ -736,16 +746,19 @@ def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overri
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "path = os.environ.get('UV_OVERRIDE')\n"
+        "excluded = os.environ.get('UV_EXCLUDE')\n"
         "print(json.dumps({'args': sys.argv[1:], 'overrides': Path(path).read_text() if path else None, "
+        "'excludes': Path(excluded).read_text() if excluded else None, "
         "'wheel_commit': os.environ.get('VLLM_PRECOMPILED_WHEEL_COMMIT'), "
         "'wheel_location': os.environ.get('VLLM_PRECOMPILED_WHEEL_LOCATION')}))\n"
     )
     uv.chmod(0o755)
-    env = {key: value for key, value in os.environ.items() if key != "UV_OVERRIDE"}
+    env = {key: value for key, value in os.environ.items() if key not in {"UV_OVERRIDE", "UV_EXCLUDE"}}
     result = subprocess.run(
         ["bash", "-c", 'set -euo pipefail\nBUILD_PIP_ARGS=(--python "$TARGET_PYTHON")\n' + script, *argv[3:]],
         env={
             **env,
+            **vllm_builder.get_srun_env_vars(container_config),
             "BUILD_DIR": str(tmp_path),
             "TARGET_PYTHON": "/opt/worker with spaces/bin/python",
             "VLLM_VERSION": "0.32.0",
@@ -775,6 +788,30 @@ def test_vllm_dependency_overrides_reach_resolver(vllm_builder, tmp_path, overri
         "unsafe-best-match",
     ]
     assert call["overrides"] == ("\n".join(overrides) + "\n" if overrides else None)
+    assert call["excludes"] == ("\n".join(excludes) + "\n" if excludes else None)
+
+
+@pytest.mark.parametrize("name", ["", "flashinfer-python==0.7.0.post1", "-r other.txt", "foo\nbar", "foo[extra]"])
+def test_vllm_dependency_excludes_require_package_names(vllm_builder: VLLMBuilder, name: str) -> None:
+    with pytest.raises(ValidationError, match="must contain package names"):
+        VLLMConfig.model_validate({**vllm_builder.config.model_dump(), "dependency_excludes": [name]})
+
+
+def test_vllm_excluded_dependency_overrides_are_not_verified(
+    vllm_builder: VLLMBuilder, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vllm_builder._head_sha = "a" * 40
+    script = shlex.split(vllm_builder.get_srun_command_str())[2]
+    validator = script.split("<<'VERIFY_DEPENDENCIES'\n", 1)[1].split("\nVERIFY_DEPENDENCIES\n", 1)[0]
+    monkeypatch.setenv("VLLM_DEPENDENCY_EXCLUDES", "FlashInfer_Python\nnvidia.nccl.cu13")
+    monkeypatch.setattr(sys, "argv", ["-", "flashinfer-python==0.8.0", "nvidia-nccl-cu13==2.32.3", "nccl4py==0.5.0"])
+    # Exclusion takes precedence even if an inherited override requests a different
+    # version. Do not check that override or load the excluded NCCL library.
+    version = Mock(side_effect={"nccl4py": "0.5.0"}.__getitem__)
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    exec(compile(validator, "<dependency verification>", "exec"), {})
+    version.assert_called_once_with("nccl4py")
+    assert capsys.readouterr().out == "Dependency override: nccl4py==0.5.0\n"
 
 
 @pytest.mark.parametrize("mismatch", [None, "distribution", "torch", "vllm", "nccl4py", "query_error"])

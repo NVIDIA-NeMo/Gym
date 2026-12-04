@@ -93,6 +93,19 @@ class VLLMConfig(GitSourceConfig):
         default_factory=list,
         description="Requirements installed alongside vLLM and overriding its transitive dependency pins.",
     )
+    dependency_excludes: list[str] = Field(
+        default_factory=list,
+        description="Package names excluded from uv resolution during the vLLM build; takes precedence over overrides.",
+    )
+
+    @field_validator("dependency_excludes")
+    @classmethod
+    def validate_dependency_excludes(cls, values: list[str]) -> list[str]:
+        """Accept package names, without requirements-file directives or version constraints."""
+        for name in values:
+            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", name):
+                raise ValueError(f"dependency_excludes must contain package names, got {name!r}")
+        return values
 
 
 class MooncakeConfig(GitSourceConfig):
@@ -742,6 +755,10 @@ class VLLMBuilder(BaseBuilder):
                 printf '%s\n' "$@" > "$BUILD_DIR/dependency-overrides.txt"
                 export UV_OVERRIDE="$BUILD_DIR/dependency-overrides.txt"
             fi
+            if [[ -n "${VLLM_DEPENDENCY_EXCLUDES:-}" ]]; then
+                printf '%s\n' "$VLLM_DEPENDENCY_EXCLUDES" > "$BUILD_DIR/dependency-excludes.txt"
+                export UV_EXCLUDE="$BUILD_DIR/dependency-excludes.txt"
+            fi
             uv pip install "${BUILD_PIP_ARGS[@]}" . "$@" \
                 --prerelease=allow --torch-backend=auto --index-strategy unsafe-best-match
 
@@ -763,12 +780,16 @@ class VLLMBuilder(BaseBuilder):
             cd /
             "$BUILD_PYTHON" - "$@" <<'VERIFY_DEPENDENCIES'
             import importlib.metadata as metadata
+            import os
             import sys
 
             from packaging.requirements import Requirement
+            from packaging.utils import canonicalize_name
 
+            excluded = {canonicalize_name(name) for name in os.environ.get("VLLM_DEPENDENCY_EXCLUDES", "").splitlines()}
             requirements = [Requirement(arg) for arg in sys.argv[1:]]
-            requirements = [req for req in requirements if req.marker is None or req.marker.evaluate()]
+            requirements = [req for req in requirements if canonicalize_name(req.name) not in excluded
+                            and (req.marker is None or req.marker.evaluate())]
             for req in requirements:
                 installed = metadata.version(req.name)
                 print(f"Dependency override: {req.name}=={installed}", flush=True)
@@ -846,6 +867,7 @@ class VLLMBuilder(BaseBuilder):
             "VLLM_VERSION": self.config.version,
             "VLLM_PRECOMPILED_WHEEL_COMMIT": self.config.precompiled_wheel_commit,
             "VLLM_PRECOMPILED_WHEEL_SHA": self.config.precompiled_wheel_sha or "",
+            "VLLM_DEPENDENCY_EXCLUDES": "\n".join(self.config.dependency_excludes),
         }
 
     def get_srun_slurm_vars(self, container_config: BuildContainerConfig) -> Dict[str, Any]:
