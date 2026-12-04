@@ -781,6 +781,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "sent as `high`. Requires `is_responses_native: false`."
         ),
     )
+    inline_tool_output_videos: bool = Field(
+        default=False,
+        description="Keep video_url parts inside tool results for chat templates that support them.",
+    )
     tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(
         default_factory=dict,
         description=(
@@ -937,6 +941,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "forward_unvalidated_reasoning_effort",
                 "translate_none_reasoning_effort",
                 "inline_tool_output_images",
+                "inline_tool_output_videos",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
             ):
@@ -956,6 +961,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
                 "messages, so every inlined image would be refused"
             )
+        if self.inline_tool_output_videos and self.use_completions_api:
+            raise ValueError("inline_tool_output_videos requires use_completions_api=false")
         if self.preserve_thinking_blocks and self.use_completions_api:
             raise ValueError(
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
@@ -1349,6 +1356,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             preserve_thinking_blocks=self.config.preserve_thinking_blocks,
             custom_tool_strategy=self.config.custom_tool_strategy,
             inline_tool_output_images=self.config.inline_tool_output_images,
+            inline_tool_output_videos=self.config.inline_tool_output_videos,
             tool_parameter_types=self.config.tool_parameter_types,
         )
 

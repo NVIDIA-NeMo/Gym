@@ -126,9 +126,7 @@ from openai.types.responses.response_create_params import (
     ToolChoiceSpecificProgrammaticToolCallingParam,
 )
 from openai.types.responses.response_create_params import PromptCacheOptions as ResponsesPromptCacheOptions
-from openai.types.responses.response_function_call_output_item_list_param import (
-    ResponseFunctionCallOutputItemListParam,
-)
+from openai.types.responses.response_function_call_output_item_list_param import ResponseFunctionCallOutputItemParam
 from openai.types.responses.response_function_tool_call import Caller as FunctionToolCallCaller
 from openai.types.responses.response_function_web_search import ActionFind, ActionOpenPage, ActionSearch
 from openai.types.responses.response_input_content_param import ResponseInputContentParam
@@ -395,6 +393,12 @@ class NeMoGymMessage(BaseModel):
     type: Literal["message"] = "message"
 
 
+NeMoGymFunctionCallOutputPart: TypeAlias = Annotated[
+    Union[ResponseFunctionCallOutputItemParam, NeMoGymInputVideoPart],
+    BeforeValidator(_validate_input_video_part),
+]
+
+
 class NeMoGymFunctionCallOutput(BaseModel):
     """
     We copy openai.types.responses.response_input_param.FunctionCallOutput, originally a TypedDict, as a BaseModel here
@@ -403,7 +407,7 @@ class NeMoGymFunctionCallOutput(BaseModel):
 
     call_id: str
     caller: Optional[FunctionCallOutputCaller] = None
-    output: Union[str, ResponseFunctionCallOutputItemListParam]
+    output: Union[str, List[NeMoGymFunctionCallOutputPart]]
     type: Literal["function_call_output"] = "function_call_output"
     id: Optional[str] = None
     status: Optional[Literal["in_progress", "completed", "incomplete"]] = None
@@ -1457,13 +1461,19 @@ class NeMoGymChatCompletionAssistantMessageForTrainingParam(
 
 
 class NeMoGymChatCompletionToolMessageParam(ChatCompletionToolMessageParam):
-    # Override the iterable which is annoying to work with. Unlike the OpenAI SDK type, the content may also hold image
+    # Override the iterable which is annoying to work with. Unlike the OpenAI SDK type, the content may also hold image and video
     # parts: a vision tool may return the image it loaded for a vision-capable model to see, and vLLM parses a tool
     # message's content parts like any other message's, leaving their rendering to the chat template.
     content: Required[
         Union[
             str,
-            List[Union[NeMoGymChatCompletionContentPartTextParam, NeMoGymChatCompletionContentPartImageParam]],
+            List[
+                Union[
+                    NeMoGymChatCompletionContentPartTextParam,
+                    NeMoGymChatCompletionContentPartImageParam,
+                    NeMoGymChatCompletionContentPartVideoUrlParam,
+                ]
+            ],
         ]
     ]
     # Not in the OpenAI SDK type. OpenHands' Message serializer includes name

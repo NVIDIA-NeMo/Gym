@@ -3101,3 +3101,32 @@ def test_a_database_without_a_root_session_raises_the_typed_error(tmp_path: Path
         connection.execute("create table session (id text, parent_id text, time_created integer)")
     with pytest.raises(NoRootSessionError, match="found 0"):
         snapshot(database, tmp_path, harness_session_id=None, previous_message_ids=())
+
+
+def test_native_video_opt_in_stages_bridge_and_preserves_image_capability(setup):
+    agent, sandbox = setup
+    agent.config.video_input = True
+    agent.config.image_input = True
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        response = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "inspect media"})
+        assert response.status_code == 200, response.text
+        params = sandbox.params()
+        config = json.loads(params["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert config["provider"]["nemo_gym"]["models"]["dummy_model"]["modalities"]["input"] == ["text", "image", "video"]
+    assert any(path.endswith("/native_video.mjs") for path in sandbox.files)
+    assert any(path.endswith("/native_video.mjs") for path in config["plugin"])
+    assert params["env"]["NEMO_GYM_OPENCODE_VIDEO_MAX_BYTES"] == str(64 * 1024**2)
+
+
+@pytest.mark.parametrize("version,image_input", [("1.17.11", True), ("2.3.2", True), ("1.19.6", False)])
+def test_native_video_refuses_unqualified_runtime_before_sandbox_launch(setup, version, image_input):
+    agent, sandbox = setup
+    agent.config.video_input = True
+    agent.config.image_input = image_input
+    agent.config.opencode_version = version
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+    assert response.status_code == 422, response.text
+    assert "Native MCP video requires OpenCode 1.19.6 and image_input=true" in response.text
+    assert not sandbox.files

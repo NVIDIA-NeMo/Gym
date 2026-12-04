@@ -213,3 +213,13 @@ def test_token_capture_knows_the_notes_of_the_default_opencode_version() -> None
     notes = [note for note in HARNESS_NOTES if note.harness == "opencode"]
     assert notes
     assert all(OPENCODE_VERSION in note.checked_versions for note in notes)
+
+
+async def test_local_entrypoint_cannot_silently_ignore_native_mcp_video():
+    agent = make_agent()
+    agent.config.video_input = True
+    agent.config.image_input = True
+    with patch("responses_api_agents.opencode_agent.app.ensure_opencode") as install:
+        with pytest.raises(HTTPException, match="requires a Gym sandbox agent session"):
+            await agent._run_opencode("inspect", None)
+    install.assert_not_called()

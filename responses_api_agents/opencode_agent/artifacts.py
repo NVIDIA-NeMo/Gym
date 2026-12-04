@@ -43,6 +43,7 @@ from nemo_gym.trajectory import (
     normalize_operation_timing,
     tool_attempt_id,
 )
+from responses_api_agents.opencode_agent.native_video import native_video_tool_output
 from responses_api_agents.opencode_agent.observability import (
     append_opencode_turns,
     opencode_tool_outcome,
@@ -316,7 +317,7 @@ def _parse_opencode_session(
                 result = NeMoGymFunctionCallOutput(
                     type="function_call_output",
                     call_id=call_id,
-                    output=outcome.output,
+                    output=native_video_tool_output(state, outcome.output),
                     status=response_status,
                 )
                 conversation.append(result)
@@ -657,7 +658,7 @@ def parse_opencode_session(
                     NeMoGymFunctionCallOutput(
                         type="function_call_output",
                         call_id=call_id,
-                        output=str(result),
+                        output=native_video_tool_output(state, str(result)),
                         status=status,
                     )
                 )
@@ -722,7 +723,7 @@ def _assistant_part_items(
             NeMoGymFunctionCallOutput(
                 call_id=part["callID"],
                 # @bxyu-nvidia: Somehow the output here may be missing...
-                output=part["state"].get("output", ""),
+                output=native_video_tool_output(part["state"], part["state"].get("output", "")),
             ),
         ]
     if part["type"] in ("step-finish", "step-start", "patch"):

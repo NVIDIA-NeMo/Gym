@@ -131,6 +131,7 @@ from responses_api_agents.opencode_agent.continuation import (
     classify_opencode_run,
     opencode_error_event_error,
 )
+from responses_api_agents.opencode_agent.native_video import native_video_tool_output
 from responses_api_agents.opencode_agent.opencode2 import LABEL_FILE as OPENCODE2_LABEL_FILE
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_DIRECTORY as OPENCODE2_PLUGIN_DIRECTORY
 from responses_api_agents.opencode_agent.opencode2 import PLUGIN_SOURCE as OPENCODE2_PLUGIN_SOURCE
@@ -149,6 +150,8 @@ from responses_api_agents.opencode_agent.runtime import (
     ASSISTANT_MESSAGE_PLUGIN_FILE,
     ASSISTANT_MESSAGE_PLUGIN_SOURCE,
     IMAGE_INPUT_MODEL_OPTIONS,
+    NATIVE_VIDEO_PLUGIN_FILE,
+    NATIVE_VIDEO_PLUGIN_SOURCE,
     OPENCODE_RELEASE_SHA256,
     OPENCODE_VERSION,
     REQUIRED_MCP_PLUGIN_FILE,
@@ -846,6 +849,10 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
             "always declares it, for that activation and every later one in the session."
         ),
     )
+    video_input: bool = Field(
+        default=False, description="Preserve MP4 MCP observations as native video using OpenCode 1.19.6."
+    )
+    video_max_bytes: int = Field(default=64 * 1024**2, gt=0, le=1024**3)
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
     timeout: int = 900
@@ -1225,6 +1232,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         The last element says how a run that ended on its own did not complete, and is None for a completed run
         or one that reached ``timeout``.
         """
+        if self.config.video_input:
+            raise HTTPException(422, "OpenCode native MCP video requires a Gym sandbox agent session")
         try:
             self.config._validate_prompt_agent()
         except ValueError as error:
@@ -1980,6 +1989,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             r"\d+\.\d+\.\d+", self.config.opencode_version
         ):
             raise HTTPException(422, "OpenCode sandbox execution requires an exact opencode_version")
+        if self.config.video_input and (self.config.opencode_version != "1.19.6" or not self.config.image_input):
+            raise AgentSeedRejectedError("Native MCP video requires OpenCode 1.19.6 and image_input=true")
         tested = [version for version in _CLASSIFIED_OPENCODE_VERSIONS if _is_opencode2(version) == self._opencode2]
         if self.config.opencode_version not in tested:
             LOG.warning(
@@ -2460,6 +2471,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             await sandbox.upload(OPENCODE2_PLUGIN_SOURCE, f"{plugin}/{OPENCODE2_PLUGIN_SOURCE.name}")
         else:
             await sandbox.upload(TASK_ENVIRONMENT_PLUGIN_SOURCE, f"{directory}/{TASK_ENVIRONMENT_PLUGIN_FILE}")
+            if self.config.video_input:
+                await sandbox.upload(NATIVE_VIDEO_PLUGIN_SOURCE, f"{directory}/{NATIVE_VIDEO_PLUGIN_FILE}")
             if self.config.output_token_policy == "remaining_context":
                 await sandbox.upload(
                     Path(__file__).with_name(_REMAINING_CONTEXT_PLUGIN), f"{directory}/{_REMAINING_CONTEXT_PLUGIN}"
@@ -2621,7 +2634,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         for item in items:
                             item.status = "completed" if state.get("status") == "completed" else "incomplete"
                             if isinstance(item, NeMoGymFunctionCallOutput):
-                                item.output = state.get("output") or state.get("error") or ""
+                                item.output = native_video_tool_output(
+                                    state, state.get("output") or state.get("error") or ""
+                                )
                     output.extend(items)
                 except Exception:
                     # A malformed or newer artifact must not discard already captured turns.
@@ -3266,6 +3281,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             model["options"] = {"reasoningEffort": self.config.reasoning_effort}
         if state.declares_image_input:
             model.update(copy.deepcopy(IMAGE_INPUT_MODEL_OPTIONS))
+        if self.config.video_input:
+            model["modalities"] = {"input": ["text", "image", "video"], "output": ["text"]}
         config = {
             "model": f"nemo_gym/{model_id}",
             "small_model": f"nemo_gym/{model_id}",
@@ -3312,6 +3329,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 config.setdefault("agent", {}).setdefault("build", {})["prompt"] = system
             else:
                 config["instructions"] = [f"{state.session.session_dir}/instructions.md"]
+        if self.config.video_input:
+            config.setdefault("plugin", []).append(
+                (Path(state.persistent_directory) / NATIVE_VIDEO_PLUGIN_FILE).as_uri()
+            )
         if self._model_call_capture_enabled():
             apply_observability_patch(
                 config, plugin_path=Path(state.persistent_directory) / ASSISTANT_MESSAGE_PLUGIN_FILE
@@ -3369,6 +3390,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 **_private_directories(state.persistent_directory),
                 **({"NEMO_GYM_OPENCODE_ACTIVATION_ID": state.invocation_prefix} if state.is_continuation else {}),
                 "OPENCODE_CONFIG_CONTENT": serialize(launch_config),
+                **(
+                    {"NEMO_GYM_OPENCODE_VIDEO_MAX_BYTES": str(self.config.video_max_bytes)}
+                    if self.config.video_input
+                    else {}
+                ),
                 **_OPENCODE_ISOLATION,
                 "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": str(self.config.max_output_tokens),
             },
