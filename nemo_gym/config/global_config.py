@@ -1587,7 +1587,22 @@ the check."""
 
     def _place_task_sandboxes(self, config: DictConfig) -> None:
         """Bind each task image recipe to its Environment Server after composition and CLI overrides."""
-        agents = {agent.name: agent.server_config for agent in self._agent_instances(config)}
+        agents = {agent.name: agent for agent in self._agent_instances(config)}
+        bindings: dict[str, list[tuple[str, str | None]]] = {}
+        environments = []
+        for _, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            for protocol, environment in (value.get("environment_servers") or {}).items():
+                agent = agents.get((environment.get("agent_server") or {}).get("name"))
+                reference = environment.get("resources_server") or (
+                    agent.server_config.get("resources_server") if agent else None
+                )
+                if reference and reference.get("name"):
+                    resource_name = reference.name
+                    bindings.setdefault(resource_name, []).append((protocol, agent.agent_type if agent else None))
+                    environments.append((protocol, environment, reference, resource_name))
+        checkpointing = (config.get("checkpoint") or {}).get("enabled", False)
         resources = {}
         nested_terminal = {}
         for name, value in config.items_ex(resolve=False):
@@ -1600,45 +1615,45 @@ the check."""
                 if backend:
                     nested_terminal[name] = backend.get("name")
             block = entries.get("terminal_bench_2_1")
-            if (
-                block is None
-                and (classic := entries.get("swebench")) is not None
-                and (classic.get("is_verifying_golden_patch") or classic.get("submitted_patch_grader"))
-            ):
-                block = classic
+            classic = entries.get("swebench")
+            if block is None and isinstance(classic, DictConfig) and classic.get("sandbox_provider"):
+                pairings = bindings.get(name, [])
+                if classic.get("is_verifying_golden_patch") or classic.get("submitted_patch_grader"):
+                    block = classic
+                elif pairings and all(
+                    (protocol == "legacy_agent" and agent == "opencode_sandboxed_agent")
+                    or (not checkpointing and protocol in {"single_agent_turn", "single_agent_turn_legacy"})
+                    for protocol, agent in pairings
+                ):
+                    block = classic
+                    with open_dict(classic):
+                        classic.environment_owned_task = True
+                        classic.session_ttl_s = (classic.get("sandbox_config") or {}).get("ttl_s")
             if isinstance(block, DictConfig) and block.get("sandbox_provider"):
                 resources[name] = block
         if not resources:
             return
-        for _, value in config.items_ex(resolve=False):
-            if not isinstance(value, DictConfig):
+        for protocol, environment, reference, name in environments:
+            if protocol not in {"single_agent_turn", "single_agent_turn_legacy", "legacy_agent"}:
                 continue
-            for protocol, environment in (value.get("environment_servers") or {}).items():
-                if protocol not in {"single_agent_turn", "single_agent_turn_legacy", "legacy_agent"}:
-                    continue
-                reference = environment.get("resources_server")
-                if not reference:
-                    agent = agents.get((environment.get("agent_server") or {}).get("name"))
-                    reference = agent.get("resources_server") if agent is not None else None
-                name = reference.get("name") if reference else None
-                resource = resources.get(nested_terminal.get(name, name))
-                if resource is None:
-                    continue
-                with open_dict(environment):
-                    if protocol == "legacy_agent":
-                        environment.resources_server = reference
-                    if environment.get("sandbox_config") is None:
-                        spec = dict(resource.get("sandbox_config") or {})
-                        spec.pop("image_rewrites", None)
-                        if name in nested_terminal:
-                            spec["only_declared_groups"] = True
-                        spec.setdefault("derive_cpu_env", True)
-                        spec.setdefault("network", "inherit")
-                        deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
-                        cleanup = environment.get("cleanup_timeout_seconds", 180)
-                        spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
-                        environment.sandbox_provider = resource.sandbox_provider
-                        environment.sandbox_config = spec
+            resource = resources.get(nested_terminal.get(name, name))
+            if resource is None:
+                continue
+            with open_dict(environment):
+                if protocol == "legacy_agent":
+                    environment.resources_server = reference
+                if environment.get("sandbox_config") is None:
+                    spec = dict(resource.get("sandbox_config") or {})
+                    spec.pop("image_rewrites", None)
+                    if name in nested_terminal:
+                        spec["only_declared_groups"] = True
+                    spec.setdefault("derive_cpu_env", True)
+                    spec.setdefault("network", "inherit")
+                    deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                    cleanup = environment.get("cleanup_timeout_seconds", 180)
+                    spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                    environment.sandbox_provider = resource.sandbox_provider
+                    environment.sandbox_config = spec
         for resource in resources.values():
             with open_dict(resource):
                 spec = resource.pop("sandbox_config", {})

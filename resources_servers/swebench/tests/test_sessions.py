@@ -21,6 +21,7 @@ from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.testing import FakeSandboxProvider, fake_sandbox
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     ResourcesSessionConflictError,
 )
@@ -97,6 +98,37 @@ def session_server(monkeypatch: pytest.MonkeyPatch):
     grader = AsyncMock(return_value={"completed": True, "resolved": True})
     monkeypatch.setattr(mod, "run_instance", grader)
     return server, task, verifier, grader
+
+
+async def test_environment_task_preparation_reuses_the_grant_and_disconnects_after_capture(
+    session_server, monkeypatch
+):
+    server, sandbox, _, _ = session_server
+    server.config.environment_owned_task = True
+    server.config.sandbox_provider = None
+    server._make_test_spec.return_value.instance_image_key = "example/task"
+    server._prepare_image = AsyncMock()
+    sandbox.disconnect = AsyncMock()
+    monkeypatch.setattr(mod, "borrow", AsyncMock(return_value=sandbox))
+    seed = _seed()
+    response = await server.seed_session(_request(), seed)
+    assert response.sandbox_access is None and response.sandbox_group.image == "example/task"
+    assert response.sandbox_group.prepare and not response.sandbox_group.verifier_only
+    prepare = ResourcesPrepareSandboxRequest(
+        **seed.model_dump(exclude={"responses_create_params"}),
+        sandbox_access={
+            "connection": {"provider_config_ref": "owner", "descriptor": {"sandbox_id": "actor"}},
+            "workdir": "/testbed",
+        },
+    )
+    await server.prepare_sandbox(prepare)
+    await server.prepare_sandbox(prepare)
+    server._prepare_image.assert_awaited_once()
+    result = await server.verify(_request(), mod.SWEBenchVerifyRequest.model_validate(VERIFY_BODY))
+    assert result.model_patch == PATCH and result.reward == 1
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.provider.on_close.assert_not_awaited()
+    server._create_sandbox.assert_not_awaited()
 
 
 def test_episode_seed_over_http_reuses_sandbox_and_accepts_caller_assigned_task_id(session_server):

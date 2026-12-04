@@ -433,7 +433,7 @@ class TestVerdictMasking:
             sandbox.__aenter__.return_value = sandbox
             monkeypatch.setattr("resources_servers.swebench.app.borrow", AsyncMock(return_value=sandbox))
             _, prepare = reference_inputs(VERIFY_BODY)
-            server._reference_workspaces["sid"] = SandboxAccess.model_validate(prepare["sandbox_access"])
+            server._workspace_grants["sid"] = SandboxAccess.model_validate(prepare["sandbox_access"])
         if not golden:
             connect_patch_grader(server, make_sandbox)
             # The agent's sandbox is gone: extracting the patch raises.

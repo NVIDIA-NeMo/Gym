@@ -26,6 +26,7 @@ from traceback import format_exc
 from typing import Any, ClassVar, Dict, Literal, Optional, Sequence, Tuple
 from uuid import uuid4
 
+import anyio
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field, JsonValue, field_validator
 from swebench.harness.run_evaluation import make_test_spec
@@ -114,6 +115,8 @@ def restore_test_assets_from_staging(test_spec: TestSpec, assets: Sequence[SWEBe
 class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServerConfig):
     is_verifying_golden_patch: bool = False
     submitted_patch_grader: bool = False
+    environment_owned_task: bool = False
+    session_ttl_s: float | None = None
     grading_environment_server: EnvironmentServerRef | None = None
 
     apply_anti_cheating: bool = True
@@ -141,7 +144,7 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
         return self.is_verifying_golden_patch or self.submitted_patch_grader
 
     def model_post_init(self, context: Any, /) -> None:
-        if not self.private_patch_grader and not self.sandbox_provider:
+        if not self.private_patch_grader and not self.environment_owned_task and not self.sandbox_provider:
             raise ValueError("A checkpointed SWE-bench task deployment requires sandbox_provider")
         if self.is_verifying_golden_patch and self.clear_swebench_debug_logs:
             print("Turning off logs clear since `is_verifying_golden_patch=true`")
@@ -408,7 +411,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         # Its caller can replay a grading episode from the captured or reference patch.
-        if self.config.private_patch_grader:
+        if self.config.private_patch_grader or self.config.environment_owned_task:
             return "restart_only"
         return super().checkpoint_mode_in_effect()
 
@@ -416,7 +419,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         super().model_post_init(context)
 
         self._session_id_to_seed_head: Dict[str, str] = dict()
-        self._reference_workspaces: dict[str, SandboxAccess] = {}
+        self._workspace_grants: dict[str, SandboxAccess] = {}
         self._grading_started: dict[str, float] = {}
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
@@ -531,10 +534,10 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         An episode seed returns ``sandbox_access`` with the serialized task sandbox and the image's working
         directory; an agent-run seed returns the sandbox handle.
         """
-        if self.config.private_patch_grader:
+        if self.config.private_patch_grader or self.config.environment_owned_task:
             if not isinstance(body, ResourcesSeedSessionRequest):
-                raise HTTPException(422, "Reference grading requires an Environment Server episode")
-            return await self._seed_reference(request, body)
+                raise HTTPException(422, "SWE-bench requires an Environment Server episode")
+            return await self._declare_workspace(request, body)
         if isinstance(body, ResourcesSeedSessionRequest):
             return await self.seed_task_sandbox_session(request, body, SWEBenchInstanceRequest)
         session_id = request.session[SESSION_ID_KEY]
@@ -551,14 +554,14 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                 sandbox_handle=self._session_id_to_sandbox[session_id]._handle.sandbox_id
             )
 
-    async def _seed_reference(
+    async def _declare_workspace(
         self, request: Request, body: ResourcesSeedSessionRequest
     ) -> ResourcesSeedSessionResponse:
         session_id = body.resources_session_id
         async with self._locked_task_session(session_id) as record:
             self._task_session_fences.raise_if_fenced(session_id)
             if record.seed is not None and record.seed != body:
-                raise ResourcesSessionConflictError("The reference session is bound to another task")
+                raise ResourcesSessionConflictError("The SWE-bench session is bound to another task")
             if record.response is None:
                 task = SWEBenchInstanceRequest.model_validate(body.task_data)
                 spec = self._make_test_spec(task)
@@ -572,29 +575,59 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                     sandbox_group=SandboxGroupSpec(
                         image=spec.instance_image_key,
                         env=env,
-                        verifier_only=True,
+                        verifier_only=self.config.private_patch_grader,
                         use_image_workdir=True,
                         prepare=True,
                     ),
                 )
-                self._grading_started[session_id] = monotonic()
-                self._open_task_sessions[session_id] = self._grading_started[session_id] + self._session_lifetime_s()
+                now = monotonic()
+                if self.config.private_patch_grader:
+                    self._grading_started[session_id] = now
+                self._open_task_sessions[session_id] = now + (self.config.session_ttl_s or self._session_lifetime_s())
             request.session[SESSION_ID_KEY] = session_id
             return record.response
 
     async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
-        """Bind the private reference grader before receiving its verification call."""
-        async with self._locked_task_session(body.resources_session_id) as record:
+        """Prepare the task once in the environment's workspace, or bind a private grading workspace."""
+        key = body.resources_session_id
+        async with self._locked_task_session(key) as record:
             if (
-                not self.config.private_patch_grader
-                or record.seed is None
+                record.seed is None
+                or record.expired
+                or record.verify_request is not None
                 or (record.seed.episode_id, record.seed.task_id, record.seed.task_data)
                 != (body.episode_id, body.task_id, body.task_data)
             ):
-                raise ResourcesSessionConflictError("No matching SWE-bench reference session")
-            previous = self._reference_workspaces.setdefault(body.resources_session_id, body.sandbox_access)
-            if previous != body.sandbox_access:
-                raise ResourcesSessionConflictError("The reference session already has a grader workspace")
+                raise ResourcesSessionConflictError("No matching SWE-bench session for workspace preparation")
+            previous = self._workspace_grants.get(key)
+            if previous is not None:
+                if previous != body.sandbox_access:
+                    raise ResourcesSessionConflictError("The SWE-bench session already has another workspace")
+                return
+            if self.config.environment_owned_task:
+                sandbox = await borrow(body.sandbox_access)
+                try:
+                    spec = self._make_test_spec(record.task)
+                    await self._prepare_image(sandbox, spec, ())
+                    record.workdir = await self._prepare_checkout(key, sandbox, spec)
+                except BaseException:
+                    with anyio.CancelScope(shield=True):
+                        await sandbox.disconnect()
+                    raise
+                self._session_id_to_sandbox[key] = sandbox
+            elif not self.config.private_patch_grader:
+                raise ResourcesSessionConflictError("This SWE-bench deployment takes its task sandbox from the seed")
+            self._workspace_grants[key] = body.sandbox_access
+
+    async def _stop_unclaimed_task_sandbox(self, session_id: str) -> None:
+        if not self.config.environment_owned_task:
+            await super()._stop_unclaimed_task_sandbox(session_id)
+            return
+        sandbox = self._session_id_to_sandbox.get(session_id)
+        if sandbox is not None:
+            await sandbox.disconnect()
+            self._session_id_to_sandbox.pop(session_id, None)
+        self._forget_task_sandbox_state(session_id)
 
     async def _start_task_sandbox(self, session_id: str, body: SWEBenchInstanceRequest) -> str:
         """Create the task sandbox for ``session_id``, apply the anti-cheating setup, and return its WORKDIR.
@@ -605,6 +638,14 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         eval_sandbox = await self._create_sandbox(test_spec, task_session_id=session_id)
         self._session_id_to_sandbox[session_id] = eval_sandbox
 
+        return await self._prepare_checkout(session_id, eval_sandbox, test_spec)
+
+    async def _prepare_checkout(
+        self,
+        session_id: str,
+        eval_sandbox: AsyncSandbox,
+        test_spec: TestSpec | RowTestSpec,
+    ) -> str:
         pwd = await eval_sandbox.exec("pwd")
         wd = (pwd.stdout or "").strip()
         if pwd.error_type is not None or pwd.return_code != 0 or not wd.startswith("/"):
@@ -635,7 +676,7 @@ Stderr:
 
     def _forget_task_sandbox_state(self, session_id: str) -> None:
         self._session_id_to_seed_head.pop(session_id, None)
-        self._reference_workspaces.pop(session_id, None)
+        self._workspace_grants.pop(session_id, None)
         self._grading_started.pop(session_id, None)
 
     def _export_task_sandbox_state(self, session_id: str) -> dict[str, JsonValue]:
@@ -653,7 +694,7 @@ Stderr:
         async def grade() -> SWEBenchVerifyResponse:
             if not self.config.private_patch_grader:
                 return await self._verify(request, body)
-            access = self._reference_workspaces.get(request.session[SESSION_ID_KEY])
+            access = self._workspace_grants.get(request.session[SESSION_ID_KEY])
             if access is None:
                 raise ResourcesSessionConflictError(
                     "SWE-bench reference grading requires a prepared environment workspace"
