@@ -8,3 +8,10 @@ config_paths:
 
 # Eight rollouts per task, as on the resources-server path; `--num-repeats` replaces it.
 num_repeats: 8
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      sandbox_metadata:
+        # Leave out the shared S3 bucket (/mnt/s3-data): a grep or glob from "/" walks it and never returns.
+        nemo.nvidia.com/s3-hostpath: "false"
