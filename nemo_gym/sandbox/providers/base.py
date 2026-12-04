@@ -686,8 +686,8 @@ class SupportsSandboxSidecars(Protocol):
     """Optional provider capability to run sidecar containers next to the sandbox.
 
     The provider creates the sidecars declared in ``SandboxSpec.sidecars`` together with the sandbox, then runs
-    commands in them and reads files from them through these calls. Commands run as an argv without a shell,
-    because sidecar images can be distroless.
+    commands in them and transfers files to and from them through these calls. Commands run as an argv without a
+    shell, because sidecar images can be distroless.
     """
 
     async def sidecar_exec(
@@ -706,6 +706,12 @@ class SupportsSandboxSidecars(Protocol):
         self, handle: SandboxHandle, sidecar: str, source_path: str, target_path: Path
     ) -> None:
         """Download one file from ``sidecar`` to the local filesystem."""
+        ...
+
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        """Upload one local file into ``sidecar``'s filesystem at ``target_path``."""
         ...
 
     def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
