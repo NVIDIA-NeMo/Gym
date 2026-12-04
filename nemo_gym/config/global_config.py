@@ -160,6 +160,8 @@ OBSERVABILITY_ENABLED_KEY_NAME = "observability_enabled"
 ROLLOUT_CORRELATION_KEY_NAME = "rollout_correlation"
 MODEL_CALL_CAPTURE_DIR_KEY_NAME = "model_call_capture_dir"
 TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME = "token_ids_in_all_trajectory_fields"
+# How capture files store each call: ``full`` or ``delta``. See ``nemo_gym/models/capture_format.py``.
+MODEL_CALL_CAPTURE_FORMAT_KEY_NAME = "model_call_capture_format"
 # Run-wide training-token capture settings.
 # See ``nemo_gym/models/token_capture/config.py``.
 TOKEN_CAPTURE_BLOCK = "token_id_capture"
@@ -228,6 +230,7 @@ NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
     ROLLOUT_CORRELATION_KEY_NAME,
     MODEL_CALL_CAPTURE_DIR_KEY_NAME,
     TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
+    MODEL_CALL_CAPTURE_FORMAT_KEY_NAME,
     TOKEN_CAPTURE_BLOCK,
     MODEL_CALL_SAMPLING_BLOCK,
     COMPONENT_NAME_KEY_NAME,
@@ -278,6 +281,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "openhands_agent",
         "pi_agent",
         "pool_agent",
+        "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
         "simple_agent",
@@ -390,6 +394,38 @@ def model_call_sampling_config(global_config_dict: Optional[Mapping[str, Any]]) 
             f"run: {unknown}"
         )
     return config
+
+
+def resolve_server_dir(rel_path: Path) -> Path:
+    """Resolve a relative server dir (e.g. ``resources_servers/<name>``) to an absolute path.
+
+    Searches NEMO_GYM_EXTRA_ROOTS, the current working directory (a user's local server), then the Gym
+    install root (``PARENT_DIR``) where built-in servers live in both editable and wheel installs. A
+    directory counts as a server only if it ships an install marker for one of our two venv setups. This
+    lets ``gym env test`` find and run built-in (and plugin) servers from any cwd, not just a repo checkout.
+
+    A directory at a higher-priority root that holds a server entrypoint (``app.py``) but no install marker is
+    refused rather than skipped, so a local server is never silently replaced by an installed server of the same
+    name. A directory without an entrypoint, such as a local copy of a server's data with its helper scripts, is
+    still skipped.
+    """
+
+    def has_install_marker(d: Path) -> bool:
+        return any((d / name).is_file() for name in ("pyproject.toml", "requirements.txt"))
+
+    resolved = _resolve_under_cwd_or_install(rel_path, validator=has_install_marker)
+    if not rel_path.is_absolute():
+        for root in component_search_roots():
+            candidate = root / rel_path
+            if candidate == resolved:
+                break
+            if (candidate / "app.py").is_file():
+                raise ConfigError(
+                    f"Server directory {candidate} contains server code but no requirements.txt or pyproject.toml, "
+                    f"so Gym would use {resolved} instead. Add a requirements.txt or pyproject.toml listing the "
+                    f"server's dependencies to {candidate}, or move it aside to use {resolved}."
+                )
+    return resolved
 
 
 def environment_server_agent_refs(server: DictConfig) -> list[DictConfig]:
