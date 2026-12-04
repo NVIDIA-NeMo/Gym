@@ -76,3 +76,18 @@ def test_adapter_refuses_to_start_without_its_key(tmp_path, monkeypatch):
     model = app.TextModel.model_construct(config=config)
     with pytest.raises(ValueError, match="SYNTHETIC_MISSING_KEY is not set"):
         model.setup_webserver()
+
+
+def test_forwarding_the_effort_of_a_messages_request_is_refused(tmp_path):
+    # The adapter builds each request from its own settings, so the forwarded effort would be dropped silently.
+    with pytest.raises(ValueError, match="forward_anthropic_reasoning_effort is not supported"):
+        app.TextModelConfig(
+            host="",
+            port=0,
+            name="policy_model",
+            entrypoint="app.py",
+            endpoint="http://synthetic.invalid",
+            model="synthetic-policy",
+            receipt_dir=str(tmp_path / "receipts"),
+            forward_anthropic_reasoning_effort=True,
+        )

@@ -65,6 +65,7 @@ from resources_servers.reasoning_gym.app import (
     _cap_private_memory,
     _is_arithmetic,
     _limit_cpu_time,
+    _normalize_task_answer,
     _scores_in_process,
     _skip_core_dumps,
     _wait_until_gone,
@@ -279,6 +280,33 @@ class TestAnswerExtraction:
     def server(self) -> ReasoningGymResourcesServer:
         config = ReasoningGymResourcesServerConfig(host="0.0.0.0", port=8080, entrypoint="", name="")
         return ReasoningGymResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "task, gold, answer, expected",
+        [
+            ("prime_factorization", "2 × 23 × 31 × 701", r"2 \times 23 \times 31 \times 701", 1.0),
+            ("prime_factorization", "2 × 23 × 31 × 701", r"2 \times 23 \times 31 \times 703", 0.01),
+            ("coin_flip", "4294965651/4294967296", r"\frac{4294965651}{4294967296}\approx 0.9999996169935912", 1.0),
+            ("coin_flip", "1/2", r"\frac{1}{2}\approx 0.1", 0.0),
+            ("coin_flip", "1/2", r"\frac{1}{0}", 0.0),
+            ("coin_flip", "1/2", r"\frac{1}{2} or 0.1", 0.0),
+            ("pool_matrix", "4.32 4.52\n3.96 4.04", r"\begin{matrix}4.32 & 4.52\\3.96 & 4.04\end{matrix}", 1.0),
+            ("pool_matrix", "1 2\n3 4", r"\begin{array}{cc}1 & 2\\3 & 4\end{array}", 1.0),
+            ("pool_matrix", "1 2\n3 4", r"\begin{matrix}1 & 2\\3 & 5\end{matrix}", 0.1),
+            ("pool_matrix", "1 2\n3 4", r"\begin{matrix}1 & 2\end{matrix}", 0.0),
+            ("pool_matrix", "1 2\n3 4", r"\begin{matrix}1 & 2\\3\end{matrix}", 0.0),
+        ],
+    )
+    async def test_task_specific_answer_formats(self, server, task, gold, answer, expected):
+        entry = {"question": "Return the answer in a box.", "answer": gold, "metadata": {"source_dataset": task}}
+        result = await server.verify(_verify_request(entry, [_message(0, rf"\boxed{{{answer}}}")]))
+        assert result.reward == expected
+
+    @pytest.mark.parametrize("task", ["sentence_reordering", "rotate_matrix", "polynomial_expansion"])
+    def test_other_task_grammars_are_unchanged(self, task):
+        answer = r"\frac{1}{2} \times x"
+        assert _normalize_task_answer(task, answer) == answer
 
     @staticmethod
     def _narration(gold: str, wrong: str) -> str:
