@@ -196,9 +196,10 @@ _MATERIAL_CALL_FAILURE_KINDS = frozenset(
 def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The row's captured model calls in capture order, each reduced to the facts a server fault is read from.
 
-    ``status_code``, ``upstream_status_code``, ``error_category``, ``failure_events`` (each failure-report event's
-    ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the collector's projection
-    when the row is one, else from ``ng_model_call_capture.calls``, else from ``ng_trajectory.model_calls``.
+    ``status_code``, ``upstream_status_code``, ``local_status_code``, ``error_category``, ``failure_events`` (each
+    failure-report event's ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the
+    collector's projection when the row is one, else from ``ng_model_call_capture.calls``, else from
+    ``ng_trajectory.model_calls``.
     """
     collected = row.get(COLLECTED_MODEL_CALLS_KEY)
     if isinstance(collected, list):
@@ -221,6 +222,7 @@ def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             {
                 "status_code": meta.get("status_code"),
                 "upstream_status_code": meta.get("upstream_status_code"),
+                "local_status_code": meta.get("local_status_code"),
                 "error_category": meta.get("error_category"),
                 "failure_events": [
                     {
@@ -319,7 +321,7 @@ def is_server_fault_call(
     if any(
         classify_failure(failure_kind=None, http_status=call.get(key), config=classification)
         == FailureClass.EVALUATION
-        for key in ("status_code", "upstream_status_code")
+        for key in ("status_code", "upstream_status_code", "local_status_code")
     ):
         return True
     category = call.get("error_category")

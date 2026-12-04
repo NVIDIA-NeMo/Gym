@@ -99,6 +99,7 @@ class TrajectoryResponseMetadata(ObservationModel):
     upstream_attempted: Optional[bool] = None
     response_source: Optional[Literal["upstream", "local"]] = None
     upstream_status_code: Optional[int] = None
+    local_status_code: Optional[int] = None
     local_response_reason: Optional[str] = None
     failure_report: FailureReport | None = None
     model_operations: list[ModelOperationObservation] | None = None
