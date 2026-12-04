@@ -104,3 +104,9 @@ pytest environments/pdf_analyst_qa/tests resources_servers/pdf_analyst_qa/tests
 ```
 
 Live model rollouts and training runs still need validation before using this environment for training.
+
+## PDF reading and step limit
+
+The policy endpoint does not accept PDF attachments, so OpenCode's read tool cannot open PDFs, although its description says it can. The agent's system prompt says to read PDFs with `pdftotext` and `pdftoppm` instead.
+
+At OpenCode's step limit (`agent.build.steps`), OpenCode asks the model for a summary of its work instead of an answer. The verifier still grades these rollouts but masks them, whatever their reward, and sets `step_limit_reached`. Metrics leave them out of the scores and report their share as `pdf_analyst_qa/step_limit_reached`.

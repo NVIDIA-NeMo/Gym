@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, HARNESS_STEP_LIMIT_METADATA_KEY
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult
@@ -221,6 +221,27 @@ async def test_failed_agent_response_scores_only_failures_gym_verifies(server, o
     metrics = resource.compute_metrics([[{"reward": 1.0, "evaluation_completed": True}, result.model_dump()]])
     assert metrics["pdf_analyst_qa/scored_rollouts"] == (2 if scored else 1)
     assert metrics["pdf_analyst_qa/accuracy"] == (0.5 if scored else 1.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer,reward", [("23", 1.0), ("24", 0.0)])
+@pytest.mark.parametrize("marked", [True, False])
+async def test_step_limit_rollouts_are_graded_and_masked(server, answer, reward, marked):
+    resource, _ = server
+    req = request()
+    await resource.seed_session(req, seed())
+    body = verify_body(answer)
+    if marked:
+        body.response.metadata = {HARNESS_STEP_LIMIT_METADATA_KEY: "true"}
+    result = await resource.verify(req, body)
+    # Correct and wrong answers alike: masking only the failures would bias the signal upward.
+    assert (result.reward, result.evaluation_completed) == (reward, True)
+    assert (result.mask_sample, result.step_limit_reached) == (marked, marked)
+    assert result.failure_kind is None
+    metrics = resource.compute_metrics([[{"reward": 1.0, "evaluation_completed": True}, result.model_dump()]])
+    assert metrics["pdf_analyst_qa/scored_rollouts"] == (1 if marked else 2)
+    assert metrics["pdf_analyst_qa/accuracy"] == (1.0 if marked else (1.0 + reward) / 2)
+    assert metrics["pdf_analyst_qa/step_limit_reached"] == (0.5 if marked else 0.0)
 
 
 @pytest.mark.asyncio

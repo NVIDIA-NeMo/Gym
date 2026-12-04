@@ -16,6 +16,7 @@ from fastapi import FastAPI, Request
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator
 
 from nemo_gym.agents import (
+    HARNESS_STEP_LIMIT_METADATA_KEY,
     OutcomeAction,
     agent_outcome_policy,
     reported_agent_outcome,
@@ -124,6 +125,9 @@ class PdfAnalystQaVerifyResponse(BaseVerifyResponse):
     final_answer: str
     semantic_correct: bool | None = None
     format_compliant: bool | None = None
+    # The agent reached OpenCode's step limit (agent.build.steps). OpenCode's message at the limit asks for a summary
+    # instead of an answer, so these rollouts are graded but masked.
+    step_limit_reached: bool = False
     elapsed_s: float = 0
 
 
@@ -338,6 +342,7 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
         reward = 0.0
         elapsed = 0.0
         completed = False
+        step_limit = (body.response.metadata or {}).get(HARNESS_STEP_LIMIT_METADATA_KEY) == "true"
         async with self.verifying(session_id) as verification:
             if verification.is_lost:
                 failure = SESSION_LOST
@@ -383,7 +388,10 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
                 "final_answer": answer,
                 "semantic_correct": semantic,
                 "format_compliant": compliant,
-                "mask_sample": not completed,
+                # Every rollout at the step limit is masked, whatever its reward: masking only the failures would
+                # bias the training signal upward.
+                "mask_sample": not completed or step_limit,
+                "step_limit_reached": step_limit,
                 "evaluation_completed": completed,
                 "failure_kind": failure,
                 "failure_reason": failure,
@@ -404,6 +412,11 @@ class PdfAnalystQaResourcesServer(SimpleResourcesServer):
             result[f"pdf_analyst_qa/{field}"] = (
                 sum(row.get(field) is True for row in measured) / len(measured) if measured else None
             )
+        # Step-limit rows are graded but masked, so they are left out of the scores above.
+        evaluated = [row for row in rows if row.get("evaluation_completed")]
+        result["pdf_analyst_qa/step_limit_reached"] = (
+            sum(row.get("step_limit_reached") is True for row in evaluated) / len(evaluated) if evaluated else None
+        )
         return result
 
     def get_key_metrics(self, agent_metrics: dict[str, JsonValue]) -> dict[str, JsonValue]:
