@@ -61,7 +61,14 @@ from nemo_gym.trajectory.atif_v1_7 import (
     AtifToolCall,
     AtifTrajectoryV1_7,
 )
-from nemo_gym.trajectory.trajectory_record import ModelCallRef, TrajectoryModelCall, TrajectoryRecord
+from nemo_gym.trajectory.trajectory_record import (
+    NG_AGENT_OBSERVATIONS_KEY,
+    AgentInvocation,
+    AgentObservationBundle,
+    ModelCallRef,
+    TrajectoryModelCall,
+    TrajectoryRecord,
+)
 
 
 class AtifExportError(ConfigError):
@@ -72,6 +79,7 @@ class ExportAtifConfig(RunExportConfig):
     """Settings of ``gym eval export atif``."""
 
     format: Literal["atif"] = "atif"
+    observation_transcript: Literal["structured", "folded"] | None = None
     output_dirpath: Path
     session_id: str = Field(min_length=1)
     agent_version: str = Field(min_length=1)
@@ -1025,6 +1033,46 @@ def _encoded_trajectory(trajectory: AtifTrajectoryV1_7) -> bytes:
         raise AtifExportError("Generated ATIF trajectory is not valid UTF-8 JSON") from exc
 
 
+def _observation_transcript(
+    row: dict[str, Any], config: ExportAtifConfig, *, agent_name: str, trajectory_id: str
+) -> AtifTrajectoryV1_7:
+    try:
+        bundle = AgentObservationBundle.model_validate(row.get(NG_AGENT_OBSERVATIONS_KEY))
+    except ValidationError as exc:
+        raise _path_error(NG_AGENT_OBSERVATIONS_KEY, "missing or invalid observation bundle") from exc
+    roots = [r for r in bundle.records if isinstance(r, AgentInvocation) and r.parent_invocation_id is None]
+    if len(roots) != 1 or not roots[0].conversation:
+        raise _path_error(NG_AGENT_OBSERVATIONS_KEY, "expected one root invocation with a saved conversation")
+    root = roots[0]
+    # Some harnesses include the prompt; Terminus records only the agent turns and their feedback.
+    input_items = None
+    if getattr(root.conversation[0], "role", None) not in ("system", "developer", "user"):
+        params = row.get("responses_create_params")
+        if isinstance(params, dict):
+            input_items = params.get("input")
+    trajectory = transcript_to_atif(
+        input_items,
+        root.conversation,
+        session_id=config.session_id,
+        agent_name=agent_name,
+        agent_version=config.agent_version,
+    )
+    trajectory.trajectory_id = trajectory_id
+    provenance = trajectory.extra["nemo_gym"]
+    provenance["source"] = {"format": NG_AGENT_OBSERVATIONS_KEY, "invocation_id": root.invocation_id}
+    provenance["conversion"]["reasoning_format"] = config.observation_transcript
+    if config.observation_transcript == "folded":
+        for step in trajectory.steps:
+            if step.reasoning_content is not None:
+                prefix = f"<think>{step.reasoning_content}</think>"
+                if isinstance(step.message, str):
+                    step.message = prefix + step.message
+                else:
+                    step.message.insert(0, AtifContentPart(type="text", text=prefix))
+                step.reasoning_content = None
+    return trajectory
+
+
 def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
     """Validate a rollout JSONL completely, then atomically publish ATIF files and a manifest."""
 
@@ -1066,11 +1114,21 @@ def export_rollouts_to_atif(config: ExportAtifConfig) -> AtifExportResult:
                     label = rollout_agent_label(row)
                     if isinstance(label, str):
                         agent_names.add(label)
-                    trajectory = gym_rollout_to_atif(
-                        row,
-                        session_id=config.session_id,
-                        agent_version=config.agent_version,
-                    )
+                    if config.observation_transcript is None:
+                        trajectory = gym_rollout_to_atif(
+                            row,
+                            session_id=config.session_id,
+                            agent_version=config.agent_version,
+                        )
+                    else:
+                        if not isinstance(label, str) or not label.strip():
+                            raise _path_error(AGENT_REF_KEY_NAME, "expected an agent name or environment server stamp")
+                        trajectory = _observation_transcript(
+                            row,
+                            config,
+                            agent_name=label,
+                            trajectory_id=f"{config.session_id}:{task_index}:{rollout_index}",
+                        )
                     encoded = _encoded_trajectory(trajectory)
                     digest = hashlib.sha256(encoded).hexdigest()
                     filename = f"{task_index}-{rollout_index}.json"

@@ -15,6 +15,14 @@ structure, tool correlation, or provider completion evidence would require dropp
 boundary means an accepted conversion is complete for the supported source profile; it does not claim that the original
 agent harness observed every action outside Gym.
 
+### Export the observation conversation
+
+Pass `--observation-transcript structured` to export the saved root invocation conversation, including from rollouts with incomplete timing or model-call evidence. This transcript view requires one root invocation with a conversation. It uses the saved request input as the prompt when the conversation begins with agent output. The ATIF provenance identifies the observation source and the selected reasoning format.
+
+New Terminus 2 sessions store private reasoning separately in this conversation. The returned `response.output` still carries inline thinking and the sampled turn's training tokens. Choose `structured` to keep reasoning in `step.reasoning_content`, or `--observation-transcript folded` to prepend it to `step.message` in `<think>` tags. Both modes preserve literal text already present in older messages and tool results.
+
+### Strict trajectory export
+
 Responses message `phase` values such as `commentary` and `final_answer` are rejected because ATIF v1.7 has no equivalent
 field. Namespaced Responses function calls are also rejected because the standard ATIF tool-call fields cannot retain the
 separate namespace identity. A missing or null phase or namespace is accepted because it carries no additional source meaning.

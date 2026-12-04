@@ -1137,6 +1137,7 @@ row's `agent_ref.name`; `--agent-version` records the version of that agent impl
 | `--rollouts PATH` | Gym rollouts JSONL containing `ng_trajectory` version `1.0` attachments. |
 | `--output-dir DIR` | New directory for the ATIF files and manifest. |
 | `--session-id ID` | Stable identifier for the source evaluation run. |
+| `--observation-transcript structured\|folded` | Export the saved root observation conversation to ATIF. Choose `structured` for a separate reasoning field or `folded` for inline thinking. Omit for strict `ng_trajectory` export. |
 | `--agent-version VERSION` | Version of the agent implementation that produced the rollouts. |
 
 ```bash
