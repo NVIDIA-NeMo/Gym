@@ -85,6 +85,7 @@ class _TaskSession:
     task: BaseModel | None = None
     response: ResourcesSeedSessionResponse | None = None
     workdir: str = ""
+    restored: bool = False
     expired: bool = False
     verify_request: BaseVerifyRequest | None = None
     capture: object = None

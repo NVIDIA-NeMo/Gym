@@ -121,6 +121,8 @@ async def test_environment_task_preparation_reuses_the_grant_and_disconnects_aft
             "workdir": "/testbed",
         },
     )
+    with pytest.raises(mod.ResourcesSessionConflictError, match="restore state"):
+        await server.prepare_sandbox(prepare.model_copy(update={"restored": True}))
     await server.prepare_sandbox(prepare)
     await server.prepare_sandbox(prepare)
     server._prepare_image.assert_awaited_once()

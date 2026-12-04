@@ -1602,7 +1602,6 @@ the check."""
                     resource_name = reference.name
                     bindings.setdefault(resource_name, []).append((protocol, agent.agent_type if agent else None))
                     environments.append((protocol, environment, reference, resource_name))
-        checkpointing = (config.get("checkpoint") or {}).get("enabled", False)
         resources = {}
         nested_terminal = {}
         for name, value in config.items_ex(resolve=False):
@@ -1622,7 +1621,7 @@ the check."""
                     block = classic
                 elif pairings and all(
                     (protocol == "legacy_agent" and agent == "opencode_sandboxed_agent")
-                    or (not checkpointing and protocol in {"single_agent_turn", "single_agent_turn_legacy"})
+                    or protocol in {"single_agent_turn", "single_agent_turn_legacy"}
                     for protocol, agent in pairings
                 ):
                     block = classic
@@ -1642,6 +1641,11 @@ the check."""
             with open_dict(environment):
                 if protocol == "legacy_agent":
                     environment.resources_server = reference
+                elif resource.get("environment_owned_task"):
+                    environment.checkpoint_workspace = "when_supported"
+                    environment.import_resources_workspace_checkpoints = True
+                    if resource.get("sandbox_checkpoint"):
+                        environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
                 if environment.get("sandbox_config") is None:
                     spec = dict(resource.get("sandbox_config") or {})
                     spec.pop("image_rewrites", None)

@@ -102,6 +102,7 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesTaskState,
+    SandboxCheckpointConfig,
     SingleAgentTurnRequest,
     SingleAgentTurnResponse,
     SingleAgentTurnResult,
@@ -236,6 +237,11 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     model_config = ConfigDict(extra="forbid")
 
+    sandbox_checkpoint: SandboxCheckpointConfig = Field(default_factory=SandboxCheckpointConfig)
+    import_resources_workspace_checkpoints: bool = Field(
+        default=False,
+        description="Restore workspaces previously checkpointed by the bound Resources Server and continue using its snapshot index.",
+    )
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
     # Compatibility check for deployments that previously required an isolated agent behind an offline grader.
@@ -279,6 +285,8 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
 
     @model_validator(mode="after")
     def _agent_owns_its_group(self) -> "SingleAgentTurnEnvironmentServerConfig":
+        if self.import_resources_workspace_checkpoints and not self.checkpoint_workspace:
+            raise ValueError("Importing Resources workspace checkpoints requires checkpoint_workspace")
         if self.require_agent_owned_sandbox and (self.verifier_sandbox is None or self.sandbox_config is None):
             raise ValueError("require_agent_owned_sandbox needs environment-owned agent and verifier groups")
         return self
@@ -438,6 +446,11 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 f"has ended (end_on_task_state without max_episode_steps), but its type {agent_type!r} cannot stop a "
                 f"run in flight (ROLLOUT_STOP_AGENT_TYPES: {', '.join(sorted(ROLLOUT_STOP_AGENT_TYPES))})"
             )
+
+    def _sandbox_checkpoint_name(self, provider_field: str) -> str | None:
+        if provider_field == "sandbox_provider" and self.config.import_resources_workspace_checkpoints:
+            return self.config.resources_server.name
+        return super()._sandbox_checkpoint_name(provider_field)
 
     def _bound_agent_type(self) -> str | None:
         """The type of the agent server this server binds, as its config names it (None if it names no one type)."""
@@ -680,6 +693,13 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             # Re-seeding is idempotent, so a checkpoint need not wait for it, and a crash during it re-seeds again.
             async with self.checkpoint_step(request, "replay"):
                 await self.reseed_after_restore(request, handles)
+
+        elif continuation and stage == "verify" and handles.attempt_sandbox is not None:
+            attempt = handles.attempt_sandbox
+            if attempt.group is not None and attempt.group.rebind_on_restore:
+                async with self.checkpoint_step(request, "replay"):
+                    access = await self.attempt_sandbox_access(attempt, stage="verification")
+                    await self._prepare_resources_sandbox(request, handles, access, restored=True)
 
         if stage == "invoke_agent":
             await self.checkpoint_boundary(request, {"next": "invoke_agent", "handles": handles.model_dump()})
@@ -925,7 +945,12 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         return registered
 
     async def _prepare_resources_sandbox(
-        self, request: SingleAgentTurnRequest, handles: "SessionHandles", access: SandboxAccess
+        self,
+        request: SingleAgentTurnRequest,
+        handles: "SessionHandles",
+        access: SandboxAccess,
+        *,
+        restored: bool = False,
     ) -> SandboxAccess | None:
         """Ask the Resources Server to prepare the task in the attempt's started group, as its seed declared."""
         response = await self.server_client.post(
@@ -937,6 +962,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 task_id=request.task.task_id,
                 task_data=request.task.task_input.task_data,
                 sandbox_access=access,
+                restored=restored,
             ).model_dump(mode="json"),
             cookies=handles.resources_cookies,
         )
@@ -984,6 +1010,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     await self.attempt_sandbox_access(handles.attempt_sandbox, stage="seed")
                 )
             )
+            if access is not None and group is not None and group.rebind_on_restore:
+                await self._prepare_resources_sandbox(request, handles, access, restored=True)
             tool_accesses = await self._seed_tool_servers(request, handles)
             await self._seed_agent(request, handles, seed, tool_accesses, sandbox_access=access)
             return

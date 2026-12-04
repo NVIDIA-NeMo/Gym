@@ -175,8 +175,9 @@ async def test_an_episode_seed_lends_the_task_sandbox_and_says_its_verify_replay
     assert len(provider.boxes) == 1
 
 
+@pytest.mark.parametrize("environment_owned", [False, True], ids=["before-migration", "after-migration"])
 async def test_a_commit_during_grading_exports_the_patch_alone_and_a_restore_grades_it_again(
-    tmp_path: Path, offline: AsyncMock
+    tmp_path: Path, offline: AsyncMock, environment_owned: bool
 ) -> None:
     grading, finish = asyncio.Event(), asyncio.Event()
 
@@ -212,7 +213,7 @@ async def test_a_commit_during_grading_exports_the_patch_alone_and_a_restore_gra
     assert provider.snapshots == {}, "a session past its capture exports its patch, not a sandbox"
 
     offline.side_effect = None
-    restored = make_server(provider, config)
+    restored = make_server(provider, config, environment_owned_task=environment_owned)
     async with http(restored) as client:
         client.cookies.update(cookies)
         for operation, body in (

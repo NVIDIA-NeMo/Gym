@@ -150,7 +150,7 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
     sandbox_provider: str | None = None
     sandbox_config: AttemptSandboxConfig | None = None
     verifier_sandbox: VerifierSandboxConfig | None = None
-    checkpoint_workspace: bool = Field(
+    checkpoint_workspace: bool | Literal["when_supported"] = Field(
         default=False,
         description="Snapshot the attempt workspace and rebind the restored agent to its fork on continuation.",
     )
@@ -609,7 +609,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         if mode not in _ENVIRONMENT_CHECKPOINT_MODES:
             raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
         self._checkpoint = EnvironmentParticipant(
-            mode=mode, sandbox_owner=(lambda: self.sandboxes) if self.checkpoints_attempt_workspace else None
+            mode=mode,
+            sandbox_owner=(lambda: self.sandboxes) if self.checkpoints_attempt_workspace else None,
+            legacy_workspace_owner=self._sandbox_checkpoint_name(self._primary_sandbox_provider_field)
+            if self.checkpoints_attempt_workspace
+            else None,
         )
         install_server_participant(
             app,
@@ -783,7 +787,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     def checkpoints_attempt_workspace(self) -> bool:
         """Whether the deployment checkpoints its Environment Server's attempt workspace."""
         settings = self._attempt_sandbox_settings()
-        return settings is not None and settings.checkpoint_workspace
+        if settings is None or not settings.checkpoint_workspace:
+            return False
+        if settings.checkpoint_workspace == "when_supported":
+            return isinstance(self.sandboxes.provider, SupportsSandboxSnapshot)
+        return True
 
     @property
     def starts_attempt_sandboxes(self) -> bool:

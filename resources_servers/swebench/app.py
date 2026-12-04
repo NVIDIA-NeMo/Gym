@@ -409,9 +409,12 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
     # The patch is captured once per session, so a verify repeated after a restore grades the same patch.
     checkpoint_verify: ClassVar[StepType] = "replay"
 
+    def _session_lifetime_s(self) -> float:
+        return self.config.session_ttl_s or super()._session_lifetime_s()
+
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         # Its caller can replay a grading episode from the captured or reference patch.
-        if self.config.private_patch_grader or self.config.environment_owned_task:
+        if self.config.private_patch_grader:
             return "restart_only"
         return super().checkpoint_mode_in_effect()
 
@@ -562,7 +565,9 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
             self._task_session_fences.raise_if_fenced(session_id)
             if record.seed is not None and record.seed != body:
                 raise ResourcesSessionConflictError("The SWE-bench session is bound to another task")
-            if record.response is None:
+            if record.expired:
+                raise ResourcesSessionConflictError("The SWE-bench session expired")
+            if record.response is None or (record.restored and record.response.sandbox_group is None):
                 task = SWEBenchInstanceRequest.model_validate(body.task_data)
                 spec = self._make_test_spec(task)
                 env = {}
@@ -578,12 +583,13 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                         verifier_only=self.config.private_patch_grader,
                         use_image_workdir=True,
                         prepare=True,
+                        rebind_on_restore=self.config.environment_owned_task,
                     ),
                 )
                 now = monotonic()
                 if self.config.private_patch_grader:
                     self._grading_started[session_id] = now
-                self._open_task_sessions[session_id] = now + (self.config.session_ttl_s or self._session_lifetime_s())
+                self._open_task_sessions[session_id] = now + self._session_lifetime_s()
             request.session[SESSION_ID_KEY] = session_id
             return record.response
 
@@ -605,11 +611,16 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                     raise ResourcesSessionConflictError("The SWE-bench session already has another workspace")
                 return
             if self.config.environment_owned_task:
+                if body.restored != record.restored:
+                    raise ResourcesSessionConflictError("Workspace preparation must match the session's restore state")
+                if body.restored and record.capture_ready:
+                    return
                 sandbox = await borrow(body.sandbox_access)
                 try:
-                    spec = self._make_test_spec(record.task)
-                    await self._prepare_image(sandbox, spec, ())
-                    record.workdir = await self._prepare_checkout(key, sandbox, spec)
+                    if not body.restored:
+                        spec = self._make_test_spec(record.task)
+                        await self._prepare_image(sandbox, spec, ())
+                        record.workdir = await self._prepare_checkout(key, sandbox, spec)
                 except BaseException:
                     with anyio.CancelScope(shield=True):
                         await sandbox.disconnect()

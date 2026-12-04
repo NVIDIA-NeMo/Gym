@@ -143,6 +143,7 @@ class SandboxGroupSpec(BaseModel):
     files: dict[str, str] = Field(default_factory=dict)
     sidecars: list[SandboxGroupSidecar] = Field(default_factory=list)
     prepare: bool = False
+    rebind_on_restore: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @field_validator("sidecars")
     @classmethod
@@ -214,6 +215,7 @@ class ResourcesPrepareSandboxRequest(BaseModel):
     task_id: TaskId
     task_data: dict[str, Any]
     sandbox_access: SandboxAccess
+    restored: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ResourcesPrepareSandboxResponse(BaseModel):
