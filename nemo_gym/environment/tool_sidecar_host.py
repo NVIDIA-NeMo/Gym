@@ -1,47 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Serve a Resources Server's tool routes in its tool sidecar: the tool host, one of the three roles
-``nemo_gym.environment.tool_sidecar`` describes.
-
-The Resources Server unpacks ``nemo_gym`` and its own package beside this file and runs it with the sidecar's Python
-runtime:
-
-- ``tool_sidecar_host.py <spec.json>`` builds the Resources Server class the spec names, with its config, and serves
-  its tool routes on ``0.0.0.0:<port>``. Grading and the session's lifecycle stay with the Resources Server: the
-  episode routes other than ``/seed_session`` are not served, and ``/seed_session`` and ``/_tool_sidecar/state``
-  (``export_tool_state()`` of the caller's session) answer only callers inside the sidecar, so the main container
-  reaches the tools alone. ``/_tool_sidecar/ready`` answers anyone.
-- ``tool_sidecar_host.py --ready <port>`` exits 0 once the tool host answers.
-- ``tool_sidecar_host.py --call <port> <request.json> <reply.json>`` sends one request to the tool host and writes its
-  status, body and cookies, so the Resources Server can seed a session and read its state from outside the group.
-
-The probe and the call use only the standard library, so they start quickly.
-"""
+"""Serve the attempt's tool routes. Initialize tool data at startup and export state on graceful finish."""
 
 import http.client
-import http.cookies
 import importlib
 import json
+import os
+import select
+import signal
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 
 READY_PATH = "/_tool_sidecar/ready"
-STATE_PATH = "/_tool_sidecar/state"
-_SEED_PATH = "/seed_session"
-_LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
 
-def build_app(spec: dict[str, Any]) -> Any:
-    """The Resources Server's app as the tool host serves it."""
-    from fastapi import Depends, FastAPI, HTTPException, Request
-    from fastapi.responses import JSONResponse
+def build_app(spec: dict[str, Any], directory: Path) -> Any:
+    """Build the tool-only app for one attempt, with the host's session identity."""
+    from fastapi import FastAPI
     from fastapi.routing import APIRoute
     from omegaconf import OmegaConf
+    from pydantic import ValidationError
 
-    from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
+    from nemo_gym.client.server_client import ServerClient
     from nemo_gym.config.config_types import BaseServerConfig
+    from nemo_gym.server_runtime.base_resources_server import ResourcesSeedRejectedError
 
     server_class: Any = importlib.import_module(spec["module"])
     for name in spec["class"].split("."):
@@ -55,47 +41,42 @@ def build_app(spec: dict[str, Any]) -> Any:
     app: FastAPI = server.setup_webserver()
     server.setup_exception_middleware(app)
 
-    async def from_inside_the_sidecar(request: Request) -> None:
-        # Checked on the route, after any rollout prefix is stripped. The main container reaches this host by its
-        # address, never as loopback; the Resources Server calls from inside the sidecar (``--call``).
-        if request.client is None or request.client.host not in _LOOPBACK:
-            raise HTTPException(
-                status_code=403, detail="only the Resources Server seeds this tool host or reads its state"
-            )
+    session_id = spec["resources_session_id"]
+    original_lifespan = app.router.lifespan_context
 
-    async def ready(request: Request) -> dict[str, bool]:
-        # A provider hostname can resolve to a shared loopback address inside the group. Check the caller as
-        # the control routes see it, even when the provided hostname itself is not a loopback literal.
-        if request.headers.get("x-ng-probe-main-container") and (
-            request.client is None or request.client.host in _LOOPBACK
-        ):
-            raise HTTPException(status_code=403, detail="the tool host sees the main container as a local caller")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[Any]:
+        async with original_lifespan(app) as context:
+            if server._manages_session_state():
+                try:
+                    task = server.seed_request_model.model_validate(spec["task_data"])
+                    async with server.session_lock(session_id):
+                        await server._initialize_session(session_id, task)
+                except (ValidationError, ResourcesSeedRejectedError) as error:
+                    (directory / "rejected").write_text(str(error))
+                    raise
+            try:
+                yield context
+                if (directory / "finish").exists():
+                    # Uvicorn has drained all tool calls. Publish only a complete snapshot for this attempt.
+                    async with server.session_lock(session_id):
+                        state = server.export_tool_state(session_id)
+                        partial = directory / "state.partial"
+                        partial.write_text(json.dumps({"resources_session_id": session_id, "state": state}))
+                        partial.replace(directory / "state.json")
+            finally:
+                async with server.session_lock(session_id):
+                    await server.release_session_state(session_id)
+
+    app.router.lifespan_context = lifespan
+    tools = [route for route in app.router.routes if isinstance(route, APIRoute) and "sidecar-tool" in route.tags]
+
+    app.router.routes.clear()
+
+    @app.get(READY_PATH)
+    async def ready_response() -> dict[str, bool]:
         return {"ready": True}
 
-    async def state(request: Request) -> JSONResponse:
-        session_id = request.session[SESSION_ID_KEY]
-        async with server.session_lock(session_id):
-            # Serialize the snapshot before releasing the lock: exported values can reference live session state.
-            return JSONResponse({"state": server.export_tool_state(session_id)})
-
-    local_only = [Depends(from_inside_the_sidecar)]
-    tools = [
-        route
-        for route in app.router.routes
-        if isinstance(route, APIRoute) and route.path != _SEED_PATH and "sidecar-tool" in route.tags
-    ]
-    [seed] = [
-        route
-        for route in app.router.routes
-        if isinstance(route, APIRoute) and route.path == _SEED_PATH and "POST" in route.methods
-    ]
-    app.router.routes[:] = []
-    app.get(READY_PATH)(ready)
-    app.post(STATE_PATH, dependencies=local_only)(state)
-    app.add_api_route(
-        seed.path, seed.endpoint, methods=["POST"], name=seed.name, dependencies=[*local_only, *seed.dependencies]
-    )
-    # First, so no catch-all tool route of the server answers for them.
     app.router.routes.extend(tools)
     return app
 
@@ -104,10 +85,10 @@ def serve(spec_path: str) -> int:
     import uvicorn
 
     spec = json.loads(Path(spec_path).read_text())
-    # No proxy headers: the seed and state routes trust the client's own address, which a forwarded header would
-    # replace where the image allows it (``FORWARDED_ALLOW_IPS``).
+    directory = Path(spec_path).parent
+    (directory / "tool.pid").write_text(str(os.getpid()))
     uvicorn.run(
-        build_app(spec),
+        build_app(spec, directory),
         host="0.0.0.0",
         port=spec["port"],
         log_level="warning",
@@ -117,7 +98,21 @@ def serve(spec_path: str) -> int:
     return 0
 
 
-def ready(port: int) -> int:
+def ready(port: int, spec_path: str, session_id: str) -> int:
+    """Check a trusted prepare retry against the staged session before accepting an HTTP readiness reply."""
+    spec = Path(spec_path)
+    if not spec.exists():
+        return 1
+    if json.loads(spec.read_text())["resources_session_id"] != session_id:
+        print("The tool host belongs to a different resources session", file=sys.stderr)
+        return 65
+    rejected = spec.parent / "rejected"
+    if rejected.exists():
+        print(f"The tool host rejected its initial task data: {rejected.read_text()}", file=sys.stderr)
+        return 65
+    if (spec.parent / "finish").exists():
+        print("Tool state collection has already started for this attempt", file=sys.stderr)
+        return 65
     try:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         connection.request("GET", READY_PATH)
@@ -126,32 +121,49 @@ def ready(port: int) -> int:
         return 1
 
 
-def call(port: int, request_path: str, reply_path: str) -> int:
-    """Send the request ``request_path`` describes; write ``{"status", "body", "cookies"}`` to ``reply_path``."""
-    request = json.loads(Path(request_path).read_text())
-    headers = {"Content-Type": "application/json"}
-    if request["cookies"]:
-        headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in request["cookies"].items())
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=280)
-    connection.request(request["method"], request["path"], body=json.dumps(request["body"]), headers=headers)
-    response = connection.getresponse()
-    cookies: dict[str, str] = {}
-    for header in response.headers.get_all("Set-Cookie") or []:
-        parsed = http.cookies.SimpleCookie()
-        parsed.load(header)
-        cookies.update({name: morsel.value for name, morsel in parsed.items()})
-    reply = {"status": response.status, "body": response.read().decode(errors="replace"), "cookies": cookies}
-    partial = Path(f"{reply_path}.partial")
-    partial.write_text(json.dumps(reply))
-    partial.replace(reply_path)
+def finish(spec_path: str, session_id: str) -> int:
+    """Drain the tool host and wait for its final snapshot. A retried collection reuses the same file."""
+    spec = Path(spec_path)
+    if json.loads(spec.read_text())["resources_session_id"] != session_id:
+        raise ValueError("The tool host belongs to a different resources session")
+    directory = spec.parent
+    snapshot = directory / "state.json"
+    if snapshot.exists():
+        return 0
+    pid = int((directory / "tool.pid").read_text())
+    # A pidfd pins the specific Linux process across retries and PID reuse.
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        if snapshot.exists():
+            return 0
+        raise
+    try:
+        if os.fsencode(spec_path) not in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0"):
+            if snapshot.exists():
+                return 0
+            raise RuntimeError("The tool host process is no longer running")
+        (directory / "finish").touch()
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if not poller.poll(270_000):
+            raise TimeoutError("Timed out waiting for the tool host to finish")
+    except ProcessLookupError:
+        if not snapshot.exists():
+            raise
+    finally:
+        os.close(fd)
+    if not snapshot.exists():
+        raise RuntimeError("The tool host exited without publishing its final state")
     return 0
 
 
 def main(argv: list[str]) -> int:
     if argv[1:2] == ["--ready"]:
-        return ready(int(argv[2]))
-    if argv[1:2] == ["--call"]:
-        return call(int(argv[2]), argv[3], argv[4])
+        return ready(int(argv[2]), argv[3], argv[4])
+    if argv[1:2] == ["--finish"]:
+        return finish(argv[2], argv[3])
     return serve(argv[1])
 
 

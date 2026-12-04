@@ -17,8 +17,7 @@ import socket
 import subprocess
 import sys
 import tarfile
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -31,11 +30,11 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 from nemo_gym.agents.utils import sandbox_python
-from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient, rollout_path_prefix
+from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId, TaskId
 from nemo_gym.environment import tool_sidecar
-from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell, secret_paths
+from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell
 from nemo_gym.environment.tool_sidecar_host import build_app
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.api import AsyncSandbox
@@ -87,86 +86,42 @@ def test_a_tool_sidecar_cannot_also_serve_the_tools_over_mcp() -> None:
         _config(expose_tools_over_mcp=True)
 
 
-class SecretConfig(LedgerConfig):
-    judge_api_key: str | None = None
-    refresh_token: bool = False
+def test_config_fields_are_selected_by_the_tool_host_without_name_based_rejection() -> None:
+    class Config(LedgerConfig):
+        sort_key: str
+        lookup_api_key: str
+        host_setting: str = "default"
+
+    class Tool(LedgerResourcesServer):
+        config: Config
+        tool_host_config_fields = ("sort_key", "lookup_api_key")
+
+    config = Config.model_validate(
+        _config().model_dump()
+        | {"sort_key": "city", "lookup_api_key": "test-placeholder", "host_setting": "host-only"}
+    )
+    server = Tool(config=config, server_client=_server(_config()).server_client)
+    staged = server.tool_host_spec()["config"]
+    assert staged["sort_key"] == "city"
+    assert Config.model_validate(staged).lookup_api_key == "test-placeholder"
+    assert "host_setting" not in staged
 
 
-def test_a_config_that_holds_a_credential_cannot_serve_its_tools_from_a_sidecar() -> None:
-    with pytest.raises(ValidationError, match=r"\['judge_api_key'\]"):
-        SecretConfig.model_validate(_config().model_dump() | {"judge_api_key": "sk-123"})
-    # The same credential is fine while the tools run in process, and a flag named like a credential is no credential.
-    assert SecretConfig.model_validate(_config().model_dump() | {"judge_api_key": "sk-123", "tool_sidecar": None})
-    assert SecretConfig.model_validate(_config().model_dump() | {"refresh_token": True})
-    assert secret_paths(
-        {
-            "judge": {"API_KEY": "x", "private_key": "k"},
-            "tokens": ["a"],
-            "passwords": "",
-            "aws_secret_access_key": "s",
-            "auth": {"user": "u"},
-            "base_url": "https://user:pass@example.com/v1",  # pragma: allowlist secret
-            "plain_url": "https://example.com/v1",
-        }
-    ) == ["judge.API_KEY", "judge.private_key", "tokens", "aws_secret_access_key", "auth", "base_url"]
-
-
-def test_the_tool_host_serves_the_tools_and_their_state_but_not_grading(monkeypatch: pytest.MonkeyPatch) -> None:
-    locked_sessions = set()
-    lock = LedgerResourcesServer.session_lock
-    export = LedgerResourcesServer.export_tool_state
-
-    @asynccontextmanager
-    async def record_lock(server: LedgerResourcesServer, session_id: str) -> AsyncIterator[None]:
-        async with lock(server, session_id):
-            locked_sessions.add(session_id)
-            try:
-                yield
-            finally:
-                locked_sessions.remove(session_id)
-
-    def export_while_locked(server: LedgerResourcesServer, session_id: str) -> dict[str, Any]:
-        assert session_id in locked_sessions
-        return export(server, session_id)
-
-    monkeypatch.setattr(LedgerResourcesServer, "session_lock", record_lock)
-    monkeypatch.setattr(LedgerResourcesServer, "export_tool_state", export_while_locked)
-    config = _config()
-    spec = _server(config).tool_host_spec()
-    # Relative to the directory above the server's own, as resources_servers/<name>/app.py is to the repository.
-    assert spec["module"] == "fixtures.tool_server.app"
-    assert spec["class"] == "LedgerResourcesServer"
-    # The tool host serves the tools itself.
-    assert spec["config"]["tool_sidecar"] is None
-    # In this process the fixture's module is importable under its test package's name.
-    app = build_app(spec | {"module": "tests.unit_tests.environment.fixtures.tool_server.app"})
-
-    # The Resources Server calls from inside the sidecar; the agent container calls from its own address.
-    with TestClient(app, client=("127.0.0.1", 40000)) as local, TestClient(app, client=("10.0.0.7", 40000)) as agent:
-        assert agent.get("/debug/status").status_code == 404
-        assert agent.get("/_tool_sidecar/ready").json() == {"ready": True}
-        probe = {"x-ng-probe-main-container": "1"}
-        assert agent.get("/_tool_sidecar/ready", headers=probe).status_code == 200
-        assert local.get("/_tool_sidecar/ready", headers=probe).status_code == 403
-        # Only the Resources Server seeds the tool host.
-        assert agent.post("/seed_session", json=_seed()).status_code == 403
-        assert local.post("/seed_session", json=_seed()).status_code == 200
-        agent.cookies.clear()
-        agent.cookies.update(dict(local.cookies))
-        assert agent.post("/pay", json={"value": 3}).text == "pay #1"
-        # Only the Resources Server reads the state, and the catch-all tool route does not answer for that route. A
-        # rollout prefix, which the server strips before routing, does not get around that.
-        assert agent.post("/_tool_sidecar/state").status_code == 403
-        prefix = rollout_path_prefix("rollout-1")
-        assert agent.post(f"{prefix}/_tool_sidecar/state").status_code == 403
-        assert agent.post(f"{prefix}/seed_session", json=_seed()).status_code == 403
-        assert local.post("/_tool_sidecar/state").json() == {"state": {"ledger": ["opening:hi", "pay:3"]}}
-        # The session's lifecycle and grading stay with the Resources Server: these reach the tool route as unknown
-        # tools, so nothing is scored or closed.
-        for path in ("/verify", "/close_session", "/aggregate_metrics"):
-            reply = agent.post(path, json={"resources_session_id": SESSION})
-            assert (reply.status_code, "reward" in reply.text) == (200, False), path
-        assert local.post("/_tool_sidecar/state").json()["state"]["ledger"][-1] == "aggregate_metrics:None"
+def test_the_tool_host_only_registers_tools_and_readiness(tmp_path: Path) -> None:
+    spec = _server(_config()).tool_host_spec() | {
+        "module": "tests.unit_tests.environment.fixtures.tool_server.app",
+        "resources_session_id": SESSION,
+        "task_data": {"opening": "hi"},
+    }
+    app = build_app(spec, tmp_path)
+    assert {(route.path, tuple(route.methods)) for route in app.routes} == {
+        ("/{tool_name}", ("POST",)),
+        ("/_tool_sidecar/ready", ("GET",)),
+    }
+    with TestClient(app) as client:
+        assert client.get("/_tool_sidecar/ready").json() == {"ready": True}
+        assert client.get("/debug/status").status_code == 404
+        assert client.post("/_tool_sidecar/state").status_code == 404
 
 
 class _RecordingSidecar:
@@ -371,6 +326,9 @@ async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_
 
         await server.prepare_sandbox(_prepare())
 
+        # Retrying prepare before the first turn reuses the same process and initial state.
+        await server.prepare_sandbox(_prepare())
+        assert len([argv for argv in local_sidecar.provider.exec_argvs if "setsid nohup" in " ".join(argv)]) == 1
         # The agent's tool calls go to the tool host with the Resources session's cookies, which it reads as its own.
         async with aiohttp.ClientSession(cookies=cookies) as agent:
             for value in (5, 7):
@@ -381,14 +339,10 @@ async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_
         assert host.post(
             "/tool_sidecar/import_state", json={"sandbox_access": _access().model_dump(mode="json")}
         ).json() == {"imported": True}
+        with pytest.raises(ResourcesSeedRejectedError, match="collection has already started"):
+            await server.prepare_sandbox(_prepare())
         assert server._ledgers[SESSION] == ["opening:hi", "pay:5", "pay:7"]
         assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
-
-    # A second prepare of the same group finds the tool host answering and starts no second one.
-    starts = [argv for argv in local_sidecar.provider.exec_argvs if "setsid nohup" in " ".join(argv)]
-    await server.prepare_sandbox(_prepare())
-    assert [argv for argv in local_sidecar.provider.exec_argvs if "setsid nohup" in " ".join(argv)] == starts
-    assert len(starts) == 1
 
 
 @needs_setsid
@@ -409,7 +363,7 @@ async def test_a_seed_the_tool_host_refuses_fails_the_prepare(local_sidecar: Any
     server = _server(_config(_free_port()))
 
     # No retry changes a refused seed, so it fails the attempt for good.
-    with pytest.raises(ResourcesSeedRejectedError, match="refused the seed with HTTP 422"):
+    with pytest.raises(ResourcesSeedRejectedError, match="rejected its initial task data"):
         await server.prepare_sandbox(_prepare(opening=["not", "a", "string"]))
 
 
@@ -497,14 +451,13 @@ class _SimulatedSidecar:
     """A sidecar that answers the commands the Resources Server sends it, without running anything.
 
     ``ready`` lists what each readiness probe answers, in turn; ``failing`` maps a command fragment to the result it
-    gets instead of success; ``tool_host`` answers each ``--call`` request with ``(status, body)``.
+    gets instead of success.
     """
 
-    def __init__(self, tool_host: Callable[[dict[str, Any]], tuple[int, str]]) -> None:
+    def __init__(self) -> None:
         self.files: dict[str, bytes] = {}
         self.ready: list[bool] = []
         self.failing: dict[str, SandboxExecResult] = {}
-        self.tool_host = tool_host
         self.commands: list[str] = []
 
     async def exec(self, *argv: str, timeout_s: float) -> SandboxExecResult:
@@ -516,12 +469,6 @@ class _SimulatedSidecar:
         if "--ready" in command:
             answered = self.ready.pop(0) if self.ready else True
             return SandboxExecResult(stdout="", stderr=None, return_code=0 if answered else 1)
-        if "--call" in argv:
-            request = json.loads(self.files[argv[argv.index("--call") + 2]])
-            status, body = self.tool_host(request)
-            self.files[argv[argv.index("--call") + 3]] = json.dumps(
-                {"status": status, "body": body, "cookies": {}}
-            ).encode()
         return SandboxExecResult(stdout="", stderr=None, return_code=0)
 
     async def upload(self, local_path: Any, remote_path: str) -> None:
@@ -549,14 +496,7 @@ class _Runtime:
 @pytest.fixture
 def simulated(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """The group the Resources Server borrows, holding one simulated tool sidecar."""
-    calls: list[dict[str, Any]] = []
-    replies: dict[str, tuple[int, str]] = {}
-
-    def tool_host(request: dict[str, Any]) -> tuple[int, str]:
-        calls.append(request)
-        return replies.get(request["path"], (200, "{}"))
-
-    sidecar = _SimulatedSidecar(tool_host)
+    sidecar = _SimulatedSidecar()
     runtime = _Runtime()
     monkeypatch.setattr(LedgerResourcesServer, "tool_host_runtime", lambda self: runtime)
 
@@ -574,7 +514,7 @@ def simulated(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return _Group()
 
     monkeypatch.setattr(tool_sidecar, "borrow", borrow)
-    return SimpleNamespace(sidecar=sidecar, runtime=runtime, calls=calls, replies=replies)
+    return SimpleNamespace(sidecar=sidecar, runtime=runtime)
 
 
 async def test_a_sidecar_without_the_runtime_gets_it_before_the_tool_host_starts(simulated: SimpleNamespace) -> None:
@@ -585,10 +525,8 @@ async def test_a_sidecar_without_the_runtime_gets_it_before_the_tool_host_starts
     assert simulated.runtime.installed is True
     started = [command for command in simulated.sidecar.commands if "setsid nohup" in command]
     assert len(started) == 1 and "/runtime/python3 -E -s" in started[0]
-    # The seed reached the tool host once it answered, and its call files are gone from the sidecar.
-    assert [call["path"] for call in simulated.calls] == ["/seed_session"]
-    [removed] = [command for command in simulated.sidecar.commands if command.startswith("rm -f")]
-    assert ".request.json" in removed and ".reply.json" in removed
+    spec = json.loads(simulated.sidecar.files[f"{tool_sidecar._ROOT}/spec.json"])
+    assert spec["resources_session_id"] == SESSION
 
 
 class _LedgerWithTheDefaultTaskData(LedgerResourcesServer):
@@ -602,18 +540,13 @@ async def test_the_tool_host_is_seeded_with_only_the_task_data_its_server_hands_
 
     # Code in the agent container can reach the sidecar, so by default the tool host gets none of the task.
     default = _LedgerWithTheDefaultTaskData(config=_config(), server_client=_server(_config()).server_client)
+    simulated.sidecar.ready = [False, True]
     await default.prepare_sandbox(prepare)
-    # A server whose tools read part of the task hands over that part alone.
+    spec = f"{tool_sidecar._ROOT}/spec.json"
+    assert json.loads(simulated.sidecar.files[spec])["task_data"] == {}
+    simulated.sidecar.ready = [False, True]
     await _server(_config()).prepare_sandbox(prepare)
-
-    assert [call["body"]["task_data"] for call in simulated.calls] == [{}, {"opening": "hi"}]
-
-
-async def test_a_tool_host_that_fails_the_seed_fails_the_prepare_for_a_retry(simulated: SimpleNamespace) -> None:
-    simulated.replies["/seed_session"] = (503, "busy")
-
-    with pytest.raises(RuntimeError, match="failed the seed with HTTP 503: busy"):
-        await _server(_config()).prepare_sandbox(_prepare())
+    assert json.loads(simulated.sidecar.files[spec])["task_data"] == {"opening": "hi"}
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="building tool sidecar requirements uses uv")
@@ -687,15 +620,11 @@ def _import_request() -> SimpleNamespace:
 
 async def test_a_state_the_tool_host_does_not_export_is_never_imported(simulated: SimpleNamespace) -> None:
     server = _server(_config())
-    simulated.replies["/_tool_sidecar/state"] = (500, "export failed")
-
-    with pytest.raises(RuntimeError, match="did not export its state: HTTP 500: export failed"):
-        await server.import_tool_sidecar_state(
-            _import_request(),  # type: ignore[arg-type]
-            ToolSidecarImportStateRequest(sandbox_access=_access()),
-        )
-    # The call carried the Resources session's cookie.
-    assert simulated.calls[-1]["cookies"] == {"session": "signed"}
+    simulated.sidecar.failing["--finish"] = SandboxExecResult(return_code=1, stdout="", stderr="export failed")
+    request = _import_request()
+    with pytest.raises(RuntimeError, match="export failed"):
+        await server.import_tool_sidecar_state(request, ToolSidecarImportStateRequest(sandbox_access=_access()))
+    assert not request.app.state.nemo_gym_tool_state_collected
 
 
 class _StatelessTools(ToolSidecarResources, _ServerThatPrepares):
@@ -706,7 +635,6 @@ class _StatelessTools(ToolSidecarResources, _ServerThatPrepares):
 
 async def test_tools_that_keep_no_state_import_nothing(simulated: SimpleNamespace) -> None:
     server = _StatelessTools(config=_config(), server_client=_server(_config()).server_client)
-    simulated.replies["/_tool_sidecar/state"] = (200, json.dumps({"state": server.export_tool_state(SESSION)}))
 
     imported = await server.import_tool_sidecar_state(
         _import_request(),  # type: ignore[arg-type]
@@ -738,33 +666,6 @@ def test_a_server_that_signs_sessions_with_a_secret_cannot_serve_its_tools_from_
         _RunSecret(config=_config(), server_client=_server(_config()).server_client)
 
 
-def test_credentials_in_lists_of_blocks_are_found() -> None:
-    assert secret_paths({"servers": [{"name": "a"}, {"api_key": "k"}]}) == ["servers[1].api_key"]
-
-
-class _ScriptedSidecar:
-    """A sidecar whose commands answer from ``answers``: the first pattern found in the command picks the result."""
-
-    def __init__(self, answers: list[tuple[str, SandboxExecResult]]) -> None:
-        self.answers = answers
-        self.commands: list[str] = []
-        self.uploads: list[str] = []
-
-    async def exec(self, *argv: str, timeout_s: float) -> SandboxExecResult:
-        command = " ".join(argv)
-        self.commands.append(command)
-        for pattern, result in self.answers:
-            if pattern in command:
-                return result
-        return SandboxExecResult(stdout="", stderr="", return_code=0)
-
-    async def upload(self, local_path: Any, remote_path: str) -> None:
-        self.uploads.append(remote_path)
-
-    async def download(self, remote_path: str, local_path: Path) -> None:
-        raise AssertionError("no reply to download")
-
-
 class _BorrowedGroup:
     def __init__(self) -> None:
         self.disconnected = 0
@@ -790,16 +691,13 @@ def scripted_tool_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     async def borrow(access: SandboxAccess) -> _BorrowedGroup:
         return state.group
 
-    async def call(sidecar: str, python: str, port: int, method: str, path: str, body: Any, *, cookies: Any) -> Any:
-        state.calls.append((sidecar, path, dict(cookies)))
+    async def final_state(sidecar: str, python: str, session_id: str) -> Any:
+        assert session_id == SESSION
         return state.replies.pop(0)
 
-    async def started(self: Any, sidecar: Any, provider_name: str, config: Any) -> None:
-        return None
-
     monkeypatch.setattr(tool_sidecar, "borrow", borrow)
-    monkeypatch.setattr(tool_sidecar, "_call", call)
-    monkeypatch.setattr(LedgerResourcesServer, "_start_tool_host", started)
+    monkeypatch.setattr(tool_sidecar, "_final_state", final_state)
+    monkeypatch.setattr(LedgerResourcesServer, "_start_tool_host", AsyncMock())
     return state
 
 
@@ -810,37 +708,18 @@ async def test_disconnect_failure_preserves_seed_and_import_outcomes(
         raise OSError("client release failed")
 
     monkeypatch.setattr(scripted_tool_host.group, "disconnect", fail_disconnect)
-    scripted_tool_host.replies = [
-        {"status": 200},
-        {"status": 422, "body": "invalid seed"},
-        {"status": 200, "body": '{"state": null}'},
-    ]
+    scripted_tool_host.replies = [None]
     server = _server(_config())
     await server.prepare_sandbox(_prepare())
+    monkeypatch.setattr(
+        LedgerResourcesServer, "_start_tool_host", AsyncMock(side_effect=ResourcesSeedRejectedError("invalid seed"))
+    )
     with pytest.raises(ResourcesSeedRejectedError, match="invalid seed"):
         await server.prepare_sandbox(_prepare())
     request = _import_request()
     await server.import_tool_sidecar_state(request, ToolSidecarImportStateRequest(sandbox_access=_access()))
     assert SESSION in request.app.state.nemo_gym_tool_state_collected
     assert "client release failed" in caplog.text
-
-
-async def test_a_failed_call_still_removes_the_seed_it_left_in_the_sidecar() -> None:
-    sidecar = _ScriptedSidecar(
-        [
-            ("--call", SandboxExecResult(stdout="", stderr="tool host died", return_code=1)),
-            ("rm -f", SandboxExecResult(stdout="", stderr="busy", return_code=1)),
-        ]
-    )
-
-    # The call's own failure is raised, not the failed removal after it.
-    with pytest.raises(
-        RuntimeError, match="Could not call /seed_session on the tool host in the tool sidecar: tool host"
-    ):
-        await tool_sidecar._call(sidecar, "/py", 8000, "POST", "/seed_session", {"task_data": {}}, cookies={})  # type: ignore[arg-type]
-
-    [uploaded] = sidecar.uploads
-    assert any(command.startswith("rm -f") and uploaded in command for command in sidecar.commands)
 
 
 async def test_verify_grades_only_a_session_whose_tool_state_was_read_back_from_the_sidecar(
@@ -854,9 +733,7 @@ async def test_verify_grades_only_a_session_whose_tool_state_was_read_back_from_
         assert refused.status_code == 409
         assert "never read back" in refused.json()["detail"]
 
-        scripted_tool_host.replies = [
-            {"status": 200, "body": '{"state": {"ledger": ["opening:hi", "pay:2"]}}', "cookies": {}}
-        ]
+        scripted_tool_host.replies = [{"ledger": ["opening:hi", "pay:3"]}]
         assert host.post("/tool_sidecar/import_state", json=access).json() == {"imported": True}
         assert host.post("/verify", json=_verify_body()).json()["reward"] == 1.0
         # A lost HTTP reply is retried with the same imported state, including for this receipt-free verifier.
@@ -874,7 +751,7 @@ async def test_a_closed_session_is_forgotten_by_the_verify_guard(scripted_tool_h
     collected = app.state.nemo_gym_tool_state_collected
     with TestClient(app) as host:
         host.post("/seed_session", json=_seed())
-        scripted_tool_host.replies = [{"status": 200, "body": '{"state": {"ledger": ["opening:hi"]}}', "cookies": {}}]
+        scripted_tool_host.replies = [{"ledger": ["opening:hi"]}]
         assert host.post("/tool_sidecar/import_state", json=access).status_code == 200
         assert collected == {SESSION}
         # The attempt ends without a grade, as when its /verify raised and it was redone in a new session.
@@ -909,34 +786,3 @@ def test_a_server_that_keeps_session_state_must_bring_its_tool_state_to_verify()
         _StatefulWithoutStateHooks(config=_config(), server_client=client)
     # With the tools in process, there is no state to bring back.
     _StatefulWithoutStateHooks(config=_config().model_copy(update={"tool_sidecar": None}), server_client=client)
-
-
-def test_a_credential_is_found_under_a_header_name_a_key_name_or_a_position_in_a_list() -> None:
-    assert secret_paths(
-        {
-            "headers": {"X-Api-Key": "k", "Accept": "application/json"},
-            "secret_key": "s",
-            "exa_key": "e",
-            "sort_key": 3,
-            "session_cookie": "c",
-            "mirrors": ["https://example.com", "https://user:pass@example.com"],  # pragma: allowlist secret
-        }
-    ) == ["headers.X-Api-Key", "secret_key", "exa_key", "session_cookie", "mirrors[1]"]
-
-
-class _Lookup(ToolSidecarResources, SimpleResourcesServer):
-    """Tools that keep no state, such as a lookup: the tool host has no state to hand back."""
-
-    config: LedgerConfig
-
-    async def verify(self, body: Any) -> Any:
-        raise AssertionError("not graded here")
-
-
-def test_a_tool_host_whose_tools_keep_no_state_exports_none() -> None:
-    lookup = _Lookup(config=_config(), server_client=_server(_config()).server_client)
-    spec = lookup.tool_host_spec() | {"module": __name__, "class": "_Lookup"}
-
-    with TestClient(build_app(spec), client=("127.0.0.1", 40000)) as local:
-        local.post("/seed_session", json=_seed())
-        assert local.post("/_tool_sidecar/state").json() == {"state": None}

@@ -54,7 +54,6 @@ class _ToolHostStandIn(http.server.ThreadingHTTPServer):
     """Answers the tool host's readiness route, as a started tool host does, and records each request's path."""
 
     paths: list[str]
-    sees_local_client = False
 
 
 class _Ready(http.server.BaseHTTPRequestHandler):
@@ -66,8 +65,7 @@ class _Ready(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self.server.paths.append(self.path)
         if self.path == TOOL_HOST_READY_PATH:
-            local_probe = self.server.sees_local_client and self.headers.get("x-ng-probe-main-container")
-            self.send_response(403 if local_probe else 200)
+            self.send_response(200)
         else:
             self.send_response(404)
         self.send_header("Content-Length", "0")
@@ -419,43 +417,37 @@ class _SharedLoopbackProvider(_SidecarProvider):
         return "127.0.0.1"
 
 
-async def test_a_tool_sidecar_on_the_agent_containers_own_loopback_is_never_granted(
-    tool_host: _ToolHostStandIn,
-) -> None:
-    # The tool host trusts loopback callers on its seed and state routes; code in an agent container that shares its
-    # loopback would pass that check, so the attempt fails for good before the probe or the agent's seed.
-    provider = _SharedLoopbackProvider()
-    server, client = _sidecar_server(provider, _port(tool_host))
-
-    result = await server.run_request(_request())
-
-    assert result.result is None
-    assert (result.failure.stage, result.failure.terminal) == ("seed", True)
-    assert f"on its own loopback (http://127.0.0.1:{_port(tool_host)})" in result.failure.failure_reason
-    assert provider.probes == []
-    assert tool_host.paths == []
-    assert "/v1/agent_sessions" not in _paths(client)
-    assert provider.running() == []
-
-
 @pytest.mark.parametrize("bash_only", [False, True])
-async def test_main_container_probe_recognized_as_local_fails_before_the_agent_is_seeded(
+async def test_a_reachable_tool_host_on_shared_loopback_is_granted(
     tool_host: _ToolHostStandIn, tmp_path: Path, bash_only: bool
 ) -> None:
-    tool_host.sees_local_client = True
     if bash_only:
         if (bash := shutil.which("bash")) is None:
             pytest.skip("bash-only image probe requires bash")
         (tmp_path / "bash").symlink_to(bash)
-    provider = _SidecarProvider(path=str(tmp_path) if bash_only else None)
+    provider = _SharedLoopbackProvider(path=str(tmp_path) if bash_only else None)
     server, client = _sidecar_server(provider, _port(tool_host))
-
     result = await server.run_request(_request())
+    assert result.failure is None, result.failure
+    assert tool_host.paths == [TOOL_HOST_READY_PATH]
+    assert "/v1/agent_sessions" in _paths(client)
+    assert not provider.running()
 
-    assert (result.failure.stage, result.failure.terminal) == ("seed", True)
-    assert "sees the main container as a local caller" in result.failure.failure_reason
-    assert "/v1/agent_sessions" not in _paths(client)
-    assert provider.running() == []
+
+async def test_stateless_sidecar_skips_snapshot_collection(tool_host: _ToolHostStandIn) -> None:
+    provider = _SharedLoopbackProvider()
+    port = _port(tool_host)
+    server, client = _sidecar_server(provider, port)
+    seed = _seed_body(port)
+    seed["sandbox_group"]["sidecars"][0]["collect_tool_state"] = False
+    client.responses[0] = _Response(seed)
+    # No reply is needed for an import between closing the agent and grading.
+    del client.responses[5]
+    result = await server.run_request(_request())
+    assert result.failure is None, result.failure
+    assert result.result.reward == 1.0
+    assert "/tool_sidecar/import_state" not in _paths(client)
+    assert "/verify" in _paths(client)
 
 
 async def test_a_resources_server_that_cannot_prepare_the_sidecar_fails_the_attempt_before_the_probe(

@@ -14,6 +14,7 @@ from packaging.requirements import Requirement
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
+from nemo_gym.environment.tool_sidecar_host import build_app
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
@@ -314,46 +315,47 @@ _SANDBOX_ACCESS = {
 }
 
 
-def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(monkeypatch):
+def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(tmp_path, monkeypatch):
     host_server = _server(tool_sidecar={"image": "python:3.13-slim"})
-    # The tool host runs this same class without tool_sidecar, seeded with the task as the host hands it over.
-    sidecar_tool = _server()
-    sidecar_seed = _seed()
-    sidecar_seed.task_data = host_server.tool_host_task_data(sidecar_seed.task_data)
-    with TestClient(sidecar_tool.setup_webserver()) as sidecar, TestClient(host_server.setup_webserver()) as host:
-        _post_seed(sidecar, sidecar_seed)
-        seeded = _post_seed(host, _seed()).json()
-        # The seed declares the tool sidecar in the attempt's group.
+    seed = _seed()
+    spec = host_server.tool_host_spec() | {
+        "resources_session_id": seed.resources_session_id,
+        "task_data": host_server.tool_host_task_data(seed.task_data),
+    }
+    with TestClient(host_server.setup_webserver()) as host:
+        seeded = _post_seed(host, seed).json()
         assert seeded["sandbox_group"]["sidecars"][0]["name"] == "tools"
-        # The tool host signs sessions with the host's key, so the agent's calls carry the host's cookie.
-        sidecar.cookies.clear()
-        sidecar.cookies.update(dict(host.cookies))
-        _win_the_deal(sidecar)
+        with TestClient(build_app(spec, tmp_path)) as sidecar:
+            sidecar.cookies.update(dict(host.cookies))
+            _win_the_deal(sidecar)
+            assert host.post("/verify", json=_verify_body()).status_code == 409
+            (tmp_path / "finish").touch()
 
-        # The world crosses a process boundary as JSON: the tool host's state route answers in the sidecar, and the
-        # host reads it back before /verify, which grades only a world read back.
-        assert host.post("/verify", json=_verify_body()).status_code == 409
-
-        class _Group:
+        class Group:
             def sidecar(self, name):
-                return name
+                assert name == "tools"
+                return self
+
+            async def exec(self, *argv, timeout_s):
+                from nemo_gym.sandbox.providers.base import SandboxExecResult
+
+                assert argv[-3:] == ("--finish", "/tmp/nemo-gym-tool-sidecar/spec.json", "session")
+                return SandboxExecResult(return_code=0, stdout="", stderr="")
+
+            async def download(self, remote, local):
+                assert Path(remote).name == "state.json"
+                local.write_bytes((tmp_path / "state.json").read_bytes())
 
             async def disconnect(self):
-                return None
+                pass
 
         async def borrow(access):
-            return _Group()
-
-        async def call(sidecar, python, port, method, path, body, *, cookies):
-            state = sidecar_tool.export_tool_state("session")
-            return {"status": 200, "body": json.dumps({"state": state}), "cookies": {}}
+            return Group()
 
         monkeypatch.setattr("nemo_gym.environment.tool_sidecar.borrow", borrow)
-        monkeypatch.setattr("nemo_gym.environment.tool_sidecar._call", call)
         imported = host.post("/tool_sidecar/import_state", json={"sandbox_access": _SANDBOX_ACCESS})
-        assert imported.json() == {"imported": True}
+        assert imported.json() == {"imported": True}, imported.text
         on_host = _verify(host)
-        # A resent /verify gets the grade the server kept, not a refusal for a world no longer read back.
         assert _verify(host)["reward"] == on_host["reward"]
 
     # Graded on the host with the real assertions, the sidecar's world scores as a world built in one process does.

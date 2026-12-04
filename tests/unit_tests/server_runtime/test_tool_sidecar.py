@@ -80,25 +80,19 @@ def test_the_seed_declares_the_tool_sidecar_with_its_tools_port_as_the_one_port_
 
 
 @pytest.mark.parametrize(
-    ("url", "on_loopback"),
+    "url",
     [
-        ("http://tools:8000", False),
-        ("http://10.0.0.7:8000", False),
-        ("http://127.0.0.1:8000", True),
-        ("http://127.0.0.2:8000", True),
-        ("http://[::1]:8000", True),
-        ("http://localhost:8000", True),
+        "http://tools:8000",
+        "http://10.0.0.7:8000",
+        "http://127.0.0.1:8000",
+        "http://[::1]:8000",
+        "http://localhost:8000",
     ],
 )
-async def test_a_tool_host_on_the_agent_containers_own_loopback_is_never_granted(url: str, on_loopback: bool) -> None:
-    # The tool host answers its seed and state routes to loopback callers, which code in such an agent container is.
+async def test_the_provider_address_is_granted_after_a_successful_probe(url: str) -> None:
     shell = _LocalShell(exit_code=0)
-    if on_loopback:
-        with pytest.raises(ToolSidecarGrantError, match="on its own loopback"):
-            await tool_sidecar_address(_group(_TOOLS), _AttemptGroup(shell, url), **_GRANT)
-        assert shell.commands == []
-    else:
-        assert await tool_sidecar_address(_group(_TOOLS), _AttemptGroup(shell, url), **_GRANT) == url
+    assert await tool_sidecar_address(_group(_TOOLS), _AttemptGroup(shell, url), **_GRANT) == url
+    assert len(shell.commands) == 1
 
 
 def test_a_provider_that_runs_no_sidecar_or_cannot_close_its_egress_is_refused() -> None:
@@ -324,11 +318,6 @@ async def test_an_agent_image_that_cannot_probe_is_refused_and_a_group_that_is_g
     with pytest.raises(ToolSidecarGrantError, match="neither python3 nor bash"):
         await tool_sidecar_address(
             _group(_TOOLS), _AttemptGroup(_LocalShell(exit_code=127), "http://tools:8000"), **_GRANT
-        )
-    # The hostname looks external, but the tool host sees the probe coming from the sidecar itself.
-    with pytest.raises(ToolSidecarGrantError, match="sees the main container as a local caller"):
-        await tool_sidecar_address(
-            _group(_TOOLS), _AttemptGroup(_LocalShell(exit_code=42), "http://tools:8000"), **_GRANT
         )
     # A group that stopped under the attempt is an infrastructure failure.
     with pytest.raises(RuntimeError, match="sandbox group is gone"):

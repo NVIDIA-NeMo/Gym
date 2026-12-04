@@ -187,15 +187,15 @@ For SWE environments that currently checkpoint a Resources-owned task sandbox, m
 
 A Resources Server whose config sets `tool_sidecar` serves its HTTP tools from a sidecar of the group instead of its
 own process (`ToolSidecarResources` in `nemo_gym.environment`). Its seed declares the sidecar, and at
-`/prepare_sandbox` it starts its own class there as the tool host and seeds the attempt's session in it. Three roles
+`/prepare_sandbox` it starts the tool host with the session ID and the task data its tools need. Three roles
 share the attempt: the Resources Server (seed, session lifecycle, copying the tool state back), its tool host (the
 tools, in the sidecar) and the verifier (`/verify`, where the verifier mode says). This server then:
 
 | Step | What it does |
 |------|------|
-| Grant | Grants the provider's address for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`. The agent sends the Resources session's cookies with each tool call. A loopback address or a probe that the tool host sees as local fails the attempt because the seed and state routes trust local callers. |
+| Grant | Grants the provider's address for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`. The agent sends the Resources session's cookies with each tool call. Providers with a shared loopback can use their local tool port. |
 | Check | Probes that address from the main container before the agent is seeded, with `python3` or else `bash`; an agent image with neither fails the attempt for good. |
-| Import state | After the agent closes and before `/verify`, asks the Resources Server to copy the session's tool state out of the sidecar (`/tool_sidecar/import_state`), so the grader reads the final state. It runs before the group stops, whatever the verifier mode, so a verifier that executes nothing keeps `none`. Verification before import returns HTTP 409. If the Resources Server loses the imported state after a worker restart, it returns HTTP 503 so Gym can retry the attempt. |
+| Import state | For a tool that exports state, after the agent closes and before `/verify`, asks the Resources Server to copy the session's tool state out of the sidecar (`/tool_sidecar/import_state`), so the grader reads the final state. It runs before the group stops, whatever the verifier mode, so a verifier that executes nothing keeps `none`. Verification before import returns HTTP 409. If the Resources Server loses the imported state after a worker restart, it returns HTTP 503 so Gym can retry the attempt. |
 
 The tool endpoint and its operations run together when a per-attempt service owns mutable state, as in
 AutomationBench. The agent can call that service with `model_only` egress. The Resources Server keeps the rubric
@@ -209,12 +209,12 @@ good. Invalid Python requirements or missing imports during runtime installation
 Filesystem errors, provider failures, setup timeouts and a tool host that exits after launch allow a fresh attempt.
 Failures to reach the host or copy its state also allow a retry.
 
-The agent is granted only the tool host's address, and the tool host answers its seed and state routes only from
-inside the sidecar. OpenSandbox requires port-level egress enforcement for a restricted main container, and opens
-only the declared tools port. The tool host serves its seed, state and readiness routes, and the FastAPI tool routes
-explicitly tagged `sidecar-tool`. Supply only public config values. The credential check flags common names and
-credentialed URLs on a best-effort basis.
-The tool host receives only the task fields the server explicitly supplies through `tool_host_task_data`.
+The tool host exposes readiness and the FastAPI tool routes tagged `sidecar-tool`. It receives the attempt's session
+ID and the task fields selected by `tool_host_task_data` at startup. A Resources Server can list extra config
+fields its tools need in `tool_host_config_fields`. Choose values suitable for the provider's isolation.
+For stateful tools, the Resources Server finishes the tool host over the provider handle and downloads its final
+snapshot. The tool host publishes the snapshot after in-flight tool calls finish. A retried collection uses the same
+snapshot. Tools whose grader needs no tool state skip collection entirely.
 A tool sidecar currently requires the stock `simple_agent` with no agent-local `tools` configured. Its
 direct HTTP tools remain available, including AutomationBench's SaaS APIs. Startup rejects other pairings. If a task
 first declares its tool sidecar at seed, the Environment Server checks the agent before creating the sandbox group.
