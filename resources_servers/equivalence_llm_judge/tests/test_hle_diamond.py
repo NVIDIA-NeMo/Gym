@@ -462,6 +462,15 @@ HERMES_REFERENCE_AGENT = "hle_diamond_hermes_reference_agent"
 CODEX_REFERENCE_AGENT = "hle_diamond_codex_reference_agent"
 OPENCLAW_REFERENCE_AGENT = "hle_diamond_openclaw_reference_agent"
 FULL_AGENT = "hle_diamond_opencode_full_agent"
+# The six *_hle_tools presets on the text rows, each with the agent it starts.
+HLE_TOOLS_PRESETS = {
+    "opencode_hle_tools.yaml": REFERENCE_AGENT,
+    "opencode2_hle_tools.yaml": REFERENCE_AGENT,
+    "pi_hle_tools.yaml": PI_REFERENCE_AGENT,
+    "hermes_hle_tools.yaml": HERMES_REFERENCE_AGENT,
+    "codex_hle_tools.yaml": CODEX_REFERENCE_AGENT,
+    "openclaw_hle_tools.yaml": OPENCLAW_REFERENCE_AGENT,
+}
 OPENCODE_SCIENCE_DOCKERFILE = (
     REPO_ROOT / "responses_api_agents" / "opencode_sandboxed_agent" / "offline_science_image" / "Dockerfile"
 )
@@ -561,13 +570,20 @@ class TestConfigs:
         differing = {key for key in set(agent_dict) | set(reference) if agent_dict.get(key) != reference.get(key)}
         assert differing - {"port"} == {"tool_servers", "system_prompt"}
 
-    @pytest.mark.parametrize("default_host", [None, "192.0.2.20"], ids=["resolved_address", "explicit_default_host"])
-    def test_hle_tools_sandbox_reaches_exactly_the_model_server_and_the_tool_server(self, monkeypatch, default_host):
+    @pytest.mark.parametrize(
+        ("preset", "default_host"),
+        [("opencode_hle_tools.yaml", None), *((preset, "192.0.2.20") for preset in HLE_TOOLS_PRESETS)],
+    )
+    def test_hle_tools_sandbox_reaches_exactly_the_model_server_and_the_tool_server(
+        self, monkeypatch, preset, default_host
+    ):
         """`absolute_ip_server_types` moves every model and Resources server to the routable address, and an
         explicit `default_host` moves every server without a host of its own; the egress policy then opens that
         address on every port. The judge resources server (config.yaml), the judge model (judge_openai.yaml) and
         the Environment Server (preset) pin their own loopback host, and a server's own host wins either way, so
-        the sandbox reaches exactly two servers: the model server and web_tools."""
+        the sandbox reaches exactly two servers: the model server and web_tools. Every *_hle_tools preset is
+        parsed under an explicit `default_host`, the only case in which its Environment Server pin decides the
+        address (the offline listing parse gives every server loopback, pinned or not)."""
         import nemo_gym.config.global_config as global_config
         from nemo_gym.config import GlobalConfigDictParser
 
@@ -584,7 +600,7 @@ class TestConfigs:
             GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT,
             {
                 "config_paths": [
-                    "benchmarks/hle_diamond/opencode_hle_tools.yaml",
+                    f"benchmarks/hle_diamond/{preset}",
                     "benchmarks/hle_diamond/judge_openai.yaml",
                 ]
             },
@@ -608,7 +624,7 @@ class TestConfigs:
         }
         assert {name for name, host in hosts.items() if host != "127.0.0.1"} == {"policy_model", "web_tools"}
         assert hosts["policy_model"] == hosts["web_tools"] == "192.0.2.20"
-        assert {JUDGE_SERVER, "hle_diamond_judge_model", REFERENCE_AGENT} <= set(hosts)
+        assert {JUDGE_SERVER, "hle_diamond_judge_model", HLE_TOOLS_PRESETS[preset]} <= set(hosts)
         assert config["head_server"]["host"] == "127.0.0.1"
 
     def test_hle_tools_judge_reads_the_bare_question_under_upstreams_output_cap(self):
@@ -997,11 +1013,16 @@ class TestAgentSessions:
             if config_file == "opencode_reference.yaml"
             else OPENCODE_SCIENCE_DOCKERFILE
         ).read_text(encoding="utf-8")
-        digest, path = re.search(r"echo '([0-9a-f]{64})  (/\S+/opencode)' \| sha256sum -c", dockerfile).groups()
+        # The one instruction that downloads the release and checks the binary at the preset's path, so the
+        # version does not depend on where another OpenCode download stands in the file (the reference
+        # Dockerfile has one for OpenCode 2).
+        checked = r"echo '([0-9a-f]{64})  (/\S+/opencode)' \| sha256sum -c"
+        (install,) = [i for i in dockerfile.replace("\\\n", " ").splitlines() if re.search(checked, i)]
+        digest, path = re.search(checked, install).groups()
         assert (agent["sandbox_executable_path"], agent["sandbox_executable_sha256"]) == (path, digest)
         from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
 
-        version = re.search(r"releases/download/v([0-9.]+)/opencode-linux", dockerfile).group(1)
+        version = re.search(r"releases/download/v([0-9.]+)/opencode-linux", install).group(1)
         assert agent.get("opencode_version", OPENCODE_VERSION) == version
 
     def test_restricted_pi_sandboxes_run_the_images_runtime(self):
@@ -1093,6 +1114,39 @@ def _copies(instructions: list[str]) -> list[tuple[str | None, list[str], str]]:
         *sources, destination = (a for a in arguments if not a.startswith("--"))
         copies.append((source, sources, destination))
     return copies
+
+
+@pytest.mark.parametrize(
+    ("target", "harness_stages", "packages"),
+    [
+        ("bare", set(), []),
+        ("pi", {"pi-runtime"}, []),
+        ("codex", {"codex-runtime"}, []),
+        ("opencode2", {"opencode2-binary"}, ["ripgrep"]),
+    ],
+    ids=["bare", "pi", "codex", "opencode2"],
+)
+def test_reference_image_target_adds_at_most_its_own_harness_to_upstreams_python(target, harness_stages, packages):
+    stages = _reference_image_stages()
+    parent, *stage = stages[target]
+
+    # A second harness, a build tool or Node on PATH could enter through the parent stage, an ENV, a copy from
+    # another stage or the build context, a download or an install. The target has none: it starts from the
+    # shared base, which sets no PATH, and sets no variable itself; it copies only the Python tools stage, the
+    # provenance files and its own harness stage; it installs only the Debian packages listed here; and its
+    # other commands only check and record what is installed.
+    assert parent == "base"
+    assert not [i for i in stages["base"] if re.match(r"ENV .*\bPATH=", i)]
+    assert {instruction.split()[0] for instruction in stage} == {"COPY", "RUN", "USER", "WORKDIR", "CMD"}
+    copies = _copies(stage)
+    assert {source for source, _, _ in copies} == {"python-tools", None} | harness_stages
+    assert {to for source, _, to in copies if source is None} == {"/opt/image-provenance/"}
+    commands = [c.strip() for i in stage if i.startswith("RUN ") for c in i.removeprefix("RUN ").split("&&")]
+    assert "test \"$(python --version)\" = 'Python 3.11.16'" in commands
+    apt_words = [word for c in commands if c.startswith("apt-get ") for word in c.split()[1:]]
+    assert [w for w in apt_words if not w.startswith("-") and w not in ("update", "install")] == packages
+    allowed = ("test ", "pip freeze ", "dpkg-query ") + (("apt-get ", "rm ") if packages else ())
+    assert all(command.startswith(allowed) for command in commands)
 
 
 class TestLocalDockerOverride:
@@ -1366,11 +1420,8 @@ class TestPiHleToolsPreset:
         assert agent["system_prompt"] == get_first_server_config_dict(opencode, REFERENCE_AGENT)["system_prompt"]
         for name in ("web_tools_web_search", "web_tools_web_fetch"):
             assert name in agent["system_prompt"]
+        # Which servers take the routable address; TestConfigs checks the resulting hosts under the full parse.
         assert list(resolved["absolute_ip_server_types"]) == list(opencode["absolute_ip_server_types"])
-        legacy = "single_agent_turn_legacy"
-        env_server = "hle_diamond_equivalence_llm_judge_environment_server"
-        assert resolved[env_server]["environment_servers"][legacy]["host"] == "127.0.0.1"
-        assert opencode[env_server]["environment_servers"][legacy]["host"] == "127.0.0.1"
 
     def test_reference_image_pi_target_carries_the_presets_pi_release_at_its_runtime_dir(self, monkeypatch):
         """A sandbox limited to the model and tool servers cannot download Pi, so the image carries it: the
@@ -1393,9 +1444,6 @@ class TestPiHleToolsPreset:
         assert any(f"$({cli} --version)\" = '{agent['pi_version']}'" in instruction for instruction in stages["pi"])
         # The Pi target is not the default: a build without --target still produces the OpenCode image.
         assert list(stages)[-1] == "runtime"
-        # Node stays off PATH in the Pi target (pi_agent calls it by absolute path).
-        assert stages["pi"][0] == "base"
-        assert not [i for i in stages["base"] + stages["pi"] if re.match(r"ENV .*\bPATH=", i)]
 
 
 class TestOpenCode2HleToolsPreset:
@@ -1494,24 +1542,8 @@ class TestHermesHleToolsPreset:
             "web_tools_web_search and web_tools_web_fetch", "mcp__web_tools__web_search and mcp__web_tools__web_fetch"
         )
         assert "mcp__web_tools__web_search" in agent["system_prompt"]
+        # Which servers take the routable address; TestConfigs checks the resulting hosts under the full parse.
         assert list(resolved["absolute_ip_server_types"]) == list(opencode["absolute_ip_server_types"])
-        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
-        assert env_server["single_agent_turn_legacy"]["host"] == "127.0.0.1"
-
-    def test_reference_image_bare_target_is_upstreams_python_without_a_harness(self):
-        parent, *bare = _reference_image_stages()["bare"]
-
-        # A harness could enter through the parent stage, a copy from another stage or the build context, a
-        # download or an install. The stage has none: it starts from the shared base, copies only the Python
-        # tools stage and the provenance files, and its commands only check and record what is installed.
-        assert parent == "base"
-        assert {instruction.split()[0] for instruction in bare} == {"COPY", "RUN", "USER", "WORKDIR", "CMD"}
-        copies = _copies(bare)
-        assert {source for source, _, _ in copies} == {"python-tools", None}
-        assert {to for source, _, to in copies if source is None} == {"/opt/image-provenance/"}
-        commands = [c.strip() for i in bare if i.startswith("RUN ") for c in i.removeprefix("RUN ").split("&&")]
-        assert "test \"$(python --version)\" = 'Python 3.11.16'" in commands
-        assert all(command.startswith(("test ", "pip freeze ", "dpkg-query ")) for command in commands)
 
 
 class TestCodexAndOpenClawHleToolsPresets:
@@ -1557,9 +1589,13 @@ class TestCodexAndOpenClawHleToolsPresets:
             "web_tools_web_search and web_tools_web_fetch", tool_names
         )
         assert tool_names in agent["system_prompt"]
+        # Which servers take the routable address; TestConfigs checks the resulting hosts under the full parse.
         assert list(resolved["absolute_ip_server_types"]) == list(opencode["absolute_ip_server_types"])
         # The run budget and sandbox of the OpenCode preset, in this harness's image.
         assert agent["timeout"] == theirs["timeout"]
+        if preset == "codex_hle_tools.yaml":
+            # Its tool-call timeout too. OpenClaw's is unset as a workaround, which the last test of this class holds.
+            assert agent["mcp_tool_timeout_seconds"] == theirs["mcp_tool_timeout_seconds"]
         assert agent["sandbox_config"]["image"] == image
         for key in ("workdir", "entrypoint", "resources", "env"):
             assert agent["sandbox_config"][key] == theirs["sandbox_config"][key], key
@@ -1568,9 +1604,6 @@ class TestCodexAndOpenClawHleToolsPresets:
             get_first_server_config_dict(_resolve(preset), agent_name)["sandbox_config"]["image"]
             == "registry/reference@sha256:abc"
         )
-        # The Environment Server stays on loopback.
-        env_server = resolved["hle_diamond_equivalence_llm_judge_environment_server"]["environment_servers"]
-        assert env_server["single_agent_turn_legacy"]["host"] == "127.0.0.1"
 
     def test_codex_runs_the_pinned_release_from_the_image(self, monkeypatch):
         monkeypatch.delenv("CODEX_REFERENCE_SANDBOX_IMAGE", raising=False)
@@ -1583,8 +1616,6 @@ class TestCodexAndOpenClawHleToolsPresets:
         codex = _reference_image_stages()["codex"]
         assert ("codex-runtime", [runtime], runtime) in _copies(codex)
         assert any(f"= 'codex-cli {agent['codex_version']}'" in instruction for instruction in codex)
-        assert "python-tools" in {source for source, _, _ in _copies(codex)}
-        assert any("test \"$(python --version)\" = 'Python 3.11.16'" in instruction for instruction in codex)
         package = json.loads((REFERENCE_IMAGE_DIR / "codex" / "package.json").read_text(encoding="utf-8"))
         assert package["dependencies"] == {"@openai/codex": agent["codex_version"]}
         lock = json.loads((REFERENCE_IMAGE_DIR / "codex" / "package-lock.json").read_text(encoding="utf-8"))
