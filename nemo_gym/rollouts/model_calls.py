@@ -172,12 +172,27 @@ def clear_model_call_captures_for_rollouts(records: list[Any], capture_dirs: lis
     if not capture_dirs:
         return
     rollout_ids = _rollout_ids(records)
+    for rollout_id in rollout_ids:
+        clear_model_call_capture_files(rollout_id, capture_dirs)
+    remove_earlier_pending_markers(records, capture_dirs)
+
+
+def clear_model_call_capture_files(rollout_id: str, capture_dirs: list[Path]) -> None:
+    """Remove one rollout's capture files and blobs without listing the directories.
+
+    Earlier Gym versions' pending markers stay: ``remove_earlier_pending_markers`` removes them in one listing.
+    """
     for directory in capture_dirs:
-        store = CaptureStore(directory)
-        for rollout_id in rollout_ids:
-            store.delete(rollout_id)
-        if rollout_ids:
-            store.remove_pending_markers(rollout_ids)
+        CaptureStore(directory).delete(rollout_id)
+
+
+def remove_earlier_pending_markers(records: list[Any], capture_dirs: list[Path]) -> None:
+    """Remove earlier Gym versions' pending markers of these records' rollouts, with one listing of each directory."""
+    rollout_ids = _rollout_ids(records)
+    if not rollout_ids:
+        return
+    for directory in capture_dirs:
+        CaptureStore(directory).remove_pending_markers(rollout_ids)
 
 
 class CaptureSnapshot(NamedTuple):
