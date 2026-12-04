@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The shipped configs, resolved offline by Gym's own parser."""
 
+import pytest
 import yaml
 from omegaconf import OmegaConf
 
@@ -63,3 +64,17 @@ def test_the_legacy_agent_config_still_runs_vibench_agent_against_this_server():
     assert resources["artifact_dir"] == agent["artifact_dir"]
     assert "sandbox_provider" not in resources
     assert environment["agent_server"]["name"] == "vibench_opencode_agent"
+
+
+@pytest.mark.parametrize(
+    ("recipe", "owner"),
+    [("vibench", "vibench_environment_server"), ("vibench_legacy_agent", "vibench_opencode_environment_server")],
+)
+def test_only_the_environment_configures_the_compose_grader(recipe, owner):
+    config = f"resources_servers/vibench/configs/{recipe}.yaml"
+    environment = _server_config(owner, config)
+    resource = _server_config("vibench_resources_server", config)
+    assert environment["entrypoint"] == "vibench.py"
+    assert environment["grading"]["resources_server"]["name"] == "vibench_resources_server"
+    assert resource["grading_environment_server"]["name"] == owner
+    assert "vibench_env_file" not in resource and "vibench_env_file" in environment["grading"]

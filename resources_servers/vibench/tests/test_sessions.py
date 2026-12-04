@@ -31,11 +31,12 @@ from nemo_gym.server_runtime import (
 )
 from resources_servers.vibench import app as app_module
 from resources_servers.vibench.app import (
-    GraderConfigError,
     PlanResult,
     VibenchResourcesServer,
     VibenchResourcesServerConfig,
 )
+from resources_servers.vibench.grading import GraderConfigError, VibenchGrader, VibenchGradingConfig
+from resources_servers.vibench.tests.grading_client import connect_grader
 
 
 PRD = "v1/prds/notes/prd/mvp.txt"
@@ -113,7 +114,7 @@ def graded(monkeypatch) -> list[dict[str, str]]:
             duration_s=0.0,
         )
 
-    monkeypatch.setattr(VibenchResourcesServer, "_grade_one_test_plan", grade)
+    monkeypatch.setattr(VibenchGrader, "_grade_one_test_plan", grade)
     return graded
 
 
@@ -124,10 +125,19 @@ def _server(checkout: Path, root: Path, **extra) -> VibenchResourcesServer:
         entrypoint="",
         name="vibench_resources_server",
         vibench_repo_root=str(checkout),
+        grading_environment_server={"type": "environment_servers", "name": "env"},
         app_workdir=str(root),
         **extra,
     )
-    return VibenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = VibenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    grader = VibenchGrader(
+        VibenchGradingConfig(
+            vibench_repo_root=str(checkout), resources_server={"type": "resources_servers", "name": config.name}
+        ),
+        MagicMock(spec=ServerClient),
+    )
+    connect_grader(server, grader)
+    return server
 
 
 @pytest.fixture
@@ -427,7 +437,7 @@ def test_a_grader_config_error_fails_verify_and_removes_its_work_dir(server, roo
     async def misconfigured(self, app_dir, test_plan_rel, work_dir, test_assets_dir):
         raise GraderConfigError("no docker-compose")
 
-    monkeypatch.setattr(VibenchResourcesServer, "_grade_one_test_plan", misconfigured)
+    monkeypatch.setattr(VibenchGrader, "_grade_one_test_plan", misconfigured)
 
     assert client.post("/verify", json=_verify_body()).status_code == 500
     assert not list(temp_root.glob("vibench-notes-mvp-*")), "the grading work dir is removed"

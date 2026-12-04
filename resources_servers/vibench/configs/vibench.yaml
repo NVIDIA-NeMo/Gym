@@ -1,6 +1,6 @@
 # ViBench through an EnvironmentServer: the Environment Server starts the build sandbox with the PRD
 # staged and lends it, OpenCode builds the app there through an agent session, then the resources
-# server copies the app out and grades the copy in fresh compose stacks.
+# server copies the app out for the Environment Server to grade in fresh Compose projects.
 # configs/vibench_legacy_agent.yaml keeps the deprecated legacy relay path through vibench_agent; the two paths are
 # configured differently, so do not compare their scores as the same measurement.
 # With Docker, pair this config with resources_servers/vibench/configs/docker.yaml, not
@@ -33,18 +33,10 @@ vibench_resources_server:
       app_workdir: /app
       harvest_timeout_s: 900
 
-      # Supplies AGENT_SEEDING_LLM_* / AGENT_EVALUATION_LLM_* for the grader agents.
-      # These are the verifier's models, deliberately not the policy model under test.
-      vibench_env_file: ${oc.env:VIBENCH_ENV_FILE,null}
+      grading_environment_server:
+        type: environment_servers
+        name: vibench_environment_server
 
-      evaluation_timeout_s: 5400
-      # Each test plan stands up postgres + the app + playwright. Two at a time per rollout
-      # is already heavy; raise only on a big host.
-      max_concurrent_test_plans: 2
-      # Set VIBENCH_KEEP_ARTIFACTS=true to retain per-test-plan traces, screenshots,
-      # DB dumps and container logs -- the only way to diagnose a grading failure
-      # after the fact, since the work dir is otherwise removed.
-      keep_evaluation_artifacts: ${oc.env:VIBENCH_KEEP_ARTIFACTS,false}
 
 # OpenCode builds the app in the lent sandbox, with opencode_agent's command deny-list and without the web, subagent
 # and skill tools, all of which the legacy recipe allows. The other settings keep vibench_agent's
@@ -94,6 +86,16 @@ vibench_environment_server:
       resources_server:
         type: resources_servers
         name: vibench_resources_server
+      entrypoint: vibench.py
+      grading:
+        resources_server:
+          type: resources_servers
+          name: vibench_resources_server
+        vibench_repo_root: ${oc.env:VIBENCH_REPO_ROOT,/nonexistent/set-VIBENCH_REPO_ROOT}
+        vibench_env_file: ${oc.env:VIBENCH_ENV_FILE,null}
+        evaluation_timeout_s: 5400
+        max_concurrent_test_plans: 2
+        keep_evaluation_artifacts: ${oc.env:VIBENCH_KEEP_ARTIFACTS,false}
       agent_server:
         type: responses_api_agents
         name: vibench_opencode_agent

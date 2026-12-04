@@ -1,11 +1,11 @@
 # Deprecated: vibench_agent and its legacy_agent relay will be removed after the Environment Server migration.
 # Use vibench.yaml instead, which runs opencode_agent through single_agent_turn_legacy with a build sandbox this
-# resources server owns. Switch the overlay too: with Docker, vibench.yaml takes
+# environment owns. Switch the overlay too: with Docker, vibench.yaml takes
 # resources_servers/vibench/configs/docker.yaml, and with OpenSandbox it takes use_absolute_ip instead of this agent's
 # sandbox_model_base_url.
 #
 # Resources server: owns the task data and ViBench-backed grading. It creates no sandbox --
-# the agent copies the built app out and this server grades it in a fresh stack.
+# the agent copies the built app out and the environment runs the fresh grading stacks.
 vibench_resources_server:
   resources_servers:
     vibench:
@@ -28,18 +28,10 @@ vibench_resources_server:
       # processes are on one host regardless.
       artifact_dir: ${oc.env:VIBENCH_ARTIFACT_DIR,/tmp/vibench-artifacts}
 
-      # Supplies AGENT_SEEDING_LLM_* / AGENT_EVALUATION_LLM_* for the grader agents.
-      # These are the verifier's models, deliberately not the policy model under test.
-      vibench_env_file: ${oc.env:VIBENCH_ENV_FILE,null}
+      grading_environment_server:
+        type: environment_servers
+        name: vibench_opencode_environment_server
 
-      evaluation_timeout_s: 5400
-      # Each test plan stands up postgres + the app + playwright. Two at a time per rollout
-      # is already heavy; raise only on a big host.
-      max_concurrent_test_plans: 2
-      # Set VIBENCH_KEEP_ARTIFACTS=true to retain per-test-plan traces, screenshots,
-      # DB dumps and container logs -- the only way to diagnose a grading failure
-      # after the fact, since the work dir is otherwise removed.
-      keep_evaluation_artifacts: ${oc.env:VIBENCH_KEEP_ARTIFACTS,false}
 
 # OpenCode builds and harvests the app in the workspace lent by the environment.
 vibench_opencode_agent:
@@ -86,7 +78,16 @@ vibench_opencode_agent:
 vibench_opencode_environment_server:
   environment_servers:
     legacy_agent:
-      entrypoint: app.py
+      entrypoint: vibench.py
+      grading:
+        resources_server:
+          type: resources_servers
+          name: vibench_resources_server
+        vibench_repo_root: ${oc.env:VIBENCH_REPO_ROOT,/nonexistent/set-VIBENCH_REPO_ROOT}
+        vibench_env_file: ${oc.env:VIBENCH_ENV_FILE,null}
+        evaluation_timeout_s: 5400
+        max_concurrent_test_plans: 2
+        keep_evaluation_artifacts: ${oc.env:VIBENCH_KEEP_ARTIFACTS,false}
       agent_server:
         type: responses_api_agents
         name: vibench_opencode_agent

@@ -26,12 +26,12 @@ Two configs run this server:
 | Build sandbox creation, lending and cleanup | Environment Server |
 | PRD and asset staging | Resources Server seed and preparation |
 | Writing the app in the lent sandbox | `responses_api_agents/opencode_agent` (an agent session) |
-| Harvesting the app, seeding, evaluating and scoring | `verify` in `app.py`, shelling into a ViBench checkout |
+| Harvesting the finished app | Resources Server |
+| Creating and closing the upstream seeding and browser grading stacks | Environment Server |
 | Removing the workspace after cancellation or verification | Environment Server cleanup |
 
 `verify` tars the app directory inside the sandbox, downloads it and disconnects before
-grading starts. Grading then runs on the copy, in fresh compose stacks on this server's Docker
-daemon; the box the model controlled is never graded in place. A second `verify` of the same
+grading starts. Grading then runs on the copy, in fresh Compose projects on the Environment Server's Docker daemon. A second `verify` of the same
 session regrades the same copy. The harvest holds the session's lock, so a concurrent `verify` or a
 `close` waits for it, and each `verify` grades its own copy outside the lock. A missing app directory, or one tar cannot read, is a build
 failure. A provider that fails to run the harvest or transfer the archive is the environment's
@@ -40,8 +40,7 @@ a resent `verify` can harvest again until episode cleanup. Sessions are process-
 runs with one worker.
 
 The sandbox provider has to support reattaching (`serialize()`/`connect()`), since the agent
-borrows the sandbox from another process. OpenSandbox, Docker, Apptainer and E2B do; enroot and the
-local provider do not.
+borrows the sandbox from another process. The local provider reconnects between processes on the same host. Container recipes use a reconnectable provider such as Docker or OpenSandbox.
 
 One row is one `(app, artifact)` pair. Reward is the mean normalized score
 (`score / full_points`) across that artifact's test plans, with the per-plan values exposed
@@ -53,8 +52,7 @@ partial credit is the signal the benchmark is built around.
 
 ## Setup
 
-The resources server's host needs Docker and a vibench-public checkout, because grading runs
-there. ViBench's grading scripts invoke the legacy `docker-compose` name, which Docker 29.x no
+The Environment Server's host needs Docker and a vibench-public checkout to run the official grading scripts. The Resources Server needs the same checkout revision for the task briefs and assets. The servers can run on the same host or transfer the harvested app over their Gym connection. ViBench's grading scripts invoke the legacy `docker-compose` name, which Docker 29.x no
 longer ships; without it seeding fails in seconds and reports a fully failed seeding rate,
 which reads like a bad app rather than a missing binary. The build sandbox can run on any
 provider that supports reattaching.
@@ -185,10 +183,9 @@ per test plan; wall-clock is tens of minutes and the box needs headroom for
 ## Legacy relay path
 
 `responses_api_agents/vibench_agent` still runs ViBench behind the `legacy_agent` relay, from
-`configs/vibench_legacy_agent.yaml`, which is deprecated. That agent starts its own build sandbox
-from the same image, runs OpenCode in it with the legacy recipe above, and writes the app as a
+`configs/vibench_legacy_agent.yaml`, which is deprecated. The environment lends the builder a workspace using the same image. The agent runs OpenCode there and writes the app as a
 tarball into `artifact_dir`, a directory it shares with this server; `seed_session` hands it only the PRD text and asset
-directories, and `verify` unpacks the tarball and grades it the same way. The shared directory puts
+directories. The Environment Server fetches the tarball and runs the same grading pipeline. The shared directory puts
 the agent and this server on one host. With Docker, use the agent's own `configs/docker.yaml`; with
 OpenSandbox, set `sandbox_model_base_url` on the agent. See
 [its README](../../responses_api_agents/vibench_agent/README.md).
@@ -240,11 +237,8 @@ profiling sweep across many tasks and repeats, not five single rollouts.
 
 These are known and deliberate; each is a follow-up rather than a bug.
 
-- **Grading runs on the resources server's Docker daemon**, not inside a Gym sandbox,
-  because ViBench's grading stack is multi-container (app + postgres + code-browse). Folding
-  it into one supervisord image is the prerequisite for running this on more than one host.
-- **Sessions are process-local**: the resources server runs with one worker and holds every
-  episode's build sandbox until its verify or close.
+- **The Environment Server runs ViBench’s upstream Compose projects** for seeding and evaluation. It needs access to its host’s Docker daemon. Set grader credentials and time limits under the Environment Server’s `grading` configuration.
+- **Sessions are process-local**: the Resources Server runs with one worker and keeps each harvested archive until the episode closes.
 - **The verifier is itself an LLM agent** driving a browser, so reward is stochastic.
   Profile that variance — repeated grading of one fixed app — before treating this as a
   training signal. `REVERIFY_MODE` is `UNSUPPORTED` for the same reason: scores cannot be
