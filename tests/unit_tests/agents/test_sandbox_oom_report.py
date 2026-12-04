@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from itertools import chain, repeat
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome, OutcomeAction, agent_outcome_policy
 from nemo_gym.agents.base_responses_api_agent import (
+    AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionResponse,
     AgentSeedSessionRequest,
     AgentSessionState,
@@ -37,7 +38,8 @@ from nemo_gym.core.responses_api_types import NeMoGymResponse, NeMoGymResponseCr
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.failures import sandbox_failure
-from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxProvider
+from nemo_gym.sandbox.providers.registry import get_provider_class
 from nemo_gym.trajectory.trajectory_record import (
     NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentInvocation,
@@ -76,16 +78,24 @@ class _State(AgentSessionState):
 
 class _Agent(SimpleResponsesAPIAgent):
     """Runs each session's one activation in a ``SandboxSession`` and raises what the run failed with, as the
-    adapters of sandboxed harnesses do. It tells the base nothing about its sandbox session."""
+    adapters of sandboxed harnesses do. It has no rollout hook and does not declare ``calls_model_from_sandbox``, so
+    the base finds no sandbox session for it."""
 
     sandbox: Any = None
+    owns_sandbox: bool = False
     stage_activation: Any = None
 
     async def run(self, body):
         raise NotImplementedError
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> _State:
-        session = SandboxSession(sandbox=self.sandbox, session_dir="/session", workdir="/app", harness="test")
+        session = SandboxSession(
+            sandbox=self.sandbox,
+            owns_sandbox=self.owns_sandbox,
+            session_dir="/session",
+            workdir="/app",
+            harness="test",
+        )
         return _State(request=body, session=session)
 
     async def responses(
@@ -131,10 +141,17 @@ class _StoppableAgent(_Agent):
         return state.session
 
 
-class _UnstoppableAgent(_Agent):
-    """An agent that cannot stop a rollout and returns its sandbox session for the kill report alone."""
+class _StateSessionAgent(_Agent):
+    """An agent that cannot stop a rollout. Its class declares ``calls_model_from_sandbox``, so the base reads the
+    sandbox session that the agent's state keeps as ``session``."""
 
-    def _sandbox_session(self, state: AgentSessionState) -> SandboxSession:
+    calls_model_from_sandbox: ClassVar[bool] = True
+
+
+class _OwnLookupAgent(_Agent):
+    """An agent whose own ``_find_sandbox_session`` returns its sandbox session to the base."""
+
+    def _find_sandbox_session(self, state: AgentSessionState) -> SandboxSession:
         return state.session
 
 
@@ -148,17 +165,28 @@ class _FailsAfterTheKill(_StoppableAgent):
             raise sandbox_failure(operation="collect", failure_kind=PROVIDER_IO_TIMEOUT, **SANDBOX) from kill
 
 
-def serve(agent_class: type[_Agent], *, report: bool, exec_results: list, stage_activation=None) -> TestClient:
+def serve(
+    agent_class: type[_Agent],
+    *,
+    report: bool,
+    exec_results: list,
+    stage_activation=None,
+    provider: SandboxProvider | None = None,
+) -> TestClient:
     """A client of an agent of ``agent_class``. The agent's sandbox answers its commands with ``exec_results`` in
-    turn, and every later command with success."""
+    turn, and every later command with success. With ``provider``, the agent owns the sandbox, which that provider
+    started under the ID of ``SANDBOX``."""
     sandbox = AsyncMock(spec=AsyncSandbox)
     sandbox.exec.side_effect = chain(exec_results, repeat(OK))
+    if provider is not None:
+        sandbox.provider, sandbox.sandbox_id = provider, SANDBOX["sandbox_id"]
     agent = agent_class(
         config=BaseResponsesAPIAgentConfig(
             host="", port=0, entrypoint="", name="agent", report_agent_sandbox_oom=report
         ),
         server_client=MagicMock(spec=ServerClient),
         sandbox=sandbox,
+        owns_sandbox=provider is not None,
         stage_activation=stage_activation,
     )
     app = agent.setup_webserver()
@@ -181,13 +209,15 @@ def test_the_setting_is_off_by_default() -> None:
     assert config.report_agent_sandbox_oom is False
 
 
-@pytest.mark.parametrize("agent_class", [_StoppableAgent, _UnstoppableAgent])
+@pytest.mark.parametrize("agent_class", [_StoppableAgent, _StateSessionAgent])
 @pytest.mark.parametrize("confirmation", ["launch", "next command"])
 def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(agent_class, confirmation) -> None:
     """With the setting, the activation of a sandbox that the provider confirms killed at its memory limit answers
     `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. That holds
-    when the launch command reports the kill and when the provider confirms it on the session's next command. The
-    reply and the close hold the sandbox's `oom` observation, and every reply to the activation is the same."""
+    for an agent that returns its sandbox session for rollout stops and for one that exposes only `state.session`.
+    It holds when the launch command reports the kill and when the provider confirms it on the session's next
+    command. The reply and the close hold the sandbox's `oom` observation, and every reply to the activation is the
+    same."""
     kill, exec_results = confirmed_kill(confirmation)
     client = serve(agent_class, report=True, exec_results=exec_results)
     with client:
@@ -224,9 +254,10 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_reply_of_that_kind(age
     ]
 
 
-def test_without_the_setting_the_kill_is_the_activations_error() -> None:
+@pytest.mark.parametrize("agent_class", [_StoppableAgent, _StateSessionAgent])
+def test_without_the_setting_the_kill_is_the_activations_error(agent_class) -> None:
     kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
-    client = serve(_StoppableAgent, report=False, exec_results=[kill])
+    client = serve(agent_class, report=False, exec_results=[kill])
     with client:
         assert client.post("/v1/agent_sessions", json=SEED).status_code == 200
         reply = client.post("/v1/responses", json=ACTIVATION)
@@ -243,8 +274,8 @@ def test_without_the_setting_the_kill_is_the_activations_error() -> None:
 @pytest.mark.parametrize("case", ["another kind", "kill while staging", "no sandbox session"])
 def test_with_the_setting_other_failures_stay_the_activations_error(case) -> None:
     """The reply is only for the kill that the agent's sandbox session recorded while the harness ran. A sandbox
-    failure of another kind, a kill before the launch, and the kill of an agent that returns no sandbox session to
-    the base all end the activation with the failure, as without the setting."""
+    failure of another kind, a kill before the launch, and the kill of an agent for which the base finds no sandbox
+    session all end the activation with the failure, as without the setting."""
     kind = PROVIDER_IO_TIMEOUT if case == "another kind" else PROVIDER_OOM_KILLED
     failure = sandbox_failure(operation="exec", failure_kind=kind, **SANDBOX)
     staging = case == "kill while staging"
@@ -278,6 +309,59 @@ def test_with_the_setting_a_failure_after_the_recorded_kill_stays_the_activation
     report = FailureHeader.decode(reply.headers)
     raised = report.events[report.events[report.failure_id].cause_id]
     assert (raised.failure_kind, raised.cause_id) == (PROVIDER_IO_TIMEOUT, kill.event_id)
+
+
+@pytest.mark.parametrize(
+    "agent_class, found",
+    [(_StoppableAgent, True), (_StateSessionAgent, True), (_OwnLookupAgent, True), (_Agent, False)],
+)
+def test_the_seed_and_the_kill_report_find_the_same_sandbox_session(monkeypatch, agent_class, found) -> None:
+    """The seed and the kill report read an agent's sandbox session through one method, ``_find_sandbox_session``. So
+    the seed's reply names the sandbox that the agent owns exactly when the kill of that sandbox is the failed
+    reply. Both happen for an agent with a rollout hook, for one that exposes only `state.session`, and for one whose
+    own ``_find_sandbox_session`` returns the session. For an agent with none of the three, the seed names no sandbox
+    and the kill stays the activation's error."""
+    monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+    kill = sandbox_failure(operation="exec", failure_kind=PROVIDER_OOM_KILLED, **SANDBOX)
+    client = serve(agent_class, report=True, exec_results=[kill], provider=get_provider_class("docker")())
+    with client:
+        seeded = client.post("/v1/agent_sessions", json=SEED)
+        reply = client.post("/v1/responses", json=ACTIVATION)
+
+    assert seeded.status_code == 200, seeded.text
+    assert seeded.headers.get(AGENT_OWNED_SANDBOX_ID_HEADER) == (SANDBOX["sandbox_id"] if found else None)
+    assert reply.status_code == (200 if found else 500), reply.text
+
+
+@pytest.mark.parametrize("session", [None, "the harness's own session"])
+def test_a_states_session_of_another_type_is_no_sandbox_session(session) -> None:
+    """An agent may keep None or another object as ``state.session``. The base then finds no sandbox session."""
+    agent = _StateSessionAgent(
+        config=BaseResponsesAPIAgentConfig(host="", port=0, entrypoint="", name="agent"),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    assert agent._find_sandbox_session(_State(request=MagicMock(), session=session)) is None
+
+
+def test_the_session_for_rollout_stops_comes_before_state_session() -> None:
+    """An agent with a rollout hook may keep another sandbox session as ``state.session``. The base reads the
+    session that the hook returns."""
+    hooked, kept = (
+        SandboxSession(sandbox=MagicMock(), session_dir=f"/{name}", workdir="/app", harness="test")
+        for name in ("hooked", "kept")
+    )
+
+    class _BothAgent(_Agent):
+        calls_model_from_sandbox: ClassVar[bool] = True
+
+        def _rollout_sandbox_session(self, state: AgentSessionState) -> SandboxSession:
+            return hooked
+
+    agent = _BothAgent(
+        config=BaseResponsesAPIAgentConfig(host="", port=0, entrypoint="", name="agent"),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    assert agent._find_sandbox_session(_State(request=MagicMock(), session=kept)) is hooked
 
 
 def test_report_sandbox_oom_adds_the_outcome_and_the_observation_to_a_failed_reply() -> None:

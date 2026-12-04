@@ -910,7 +910,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             ),
         )
 
-    def _sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+    def _find_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
         """The session's sandbox session, which the base reads for `report_agent_sandbox_oom`."""
         return state.session if isinstance(state, ClaudeCodeSandboxSession) else None
 

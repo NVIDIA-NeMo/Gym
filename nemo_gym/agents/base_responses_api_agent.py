@@ -391,10 +391,12 @@ class BaseResponsesAPIAgentConfig(BaseRunServerInstanceConfig):
         description=(
             "Answer the activation of an agent session whose sandbox the provider reports killed at its memory "
             "limit while the harness ran with a `failed` response of the failure kind `provider_oom_killed`, on "
-            "which the environment server's `agent_outcome_policy` acts. The setting acts for an agent that "
-            "returns its sandbox session to the base class (`_sandbox_session`) or that reports the kill itself; "
-            "any other agent raises the failure. False raises the provider's failure as the activation's error, "
-            "and the episode is not verified."
+            "which the environment server's `agent_outcome_policy` acts. The setting acts for an agent whose "
+            "sandbox session the base class finds (`_find_sandbox_session`): the session that the agent returns for "
+            "rollout stops, or the `session` of its session state when its class declares "
+            "`calls_model_from_sandbox`. It also acts for an agent that reports the kill itself. Any other agent "
+            "raises the failure. False raises the provider's failure as the activation's error, and the episode "
+            "is not verified."
         ),
     )
     # Resources servers, such as a search server, whose MCP tools each episode grants this agent besides its own
@@ -1149,12 +1151,8 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
             if participant is not None and self.rebinds_tool_accesses and response is not None:
                 response.headers[CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER] = "1"
             if response is not None and body.sandbox_access is None:
-                session = self._rollout_sandbox_session(record.state)
-                if session is None and self.calls_model_from_sandbox:
-                    # BrowseComp and other sandbox harnesses keep this controller on their seeded state
-                    # without implementing rollout stops. Its live provider handle also identifies their sandbox.
-                    session = getattr(record.state, "session", None)
-                if isinstance(session, SandboxSession) and session.owns_sandbox:
+                session = self._find_sandbox_session(record.state)
+                if session is not None and session.owns_sandbox:
                     sandbox = session.sandbox
                     if (
                         isinstance(sandbox, AsyncSandbox)
@@ -1457,14 +1455,22 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         """The sandbox session that runs ``state``'s harness; an agent returns it to support rollout stops."""
         return None
 
-    def _sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
-        """The sandbox session that runs ``state``'s harness, in which the base looks for an OOM kill of the sandbox
-        (``report_agent_sandbox_oom``).
+    def _find_sandbox_session(self, state: AgentSessionState) -> SandboxSession | None:
+        """The sandbox session that runs ``state``'s harness, or None when the base finds none.
 
-        The default is the session the agent returns for rollout stops. An agent that cannot stop a rollout
-        overrides this method and leaves ``_rollout_sandbox_session`` alone.
+        It is the session the agent returns for rollout stops. Otherwise it is ``state.session``, when the agent's
+        class declares ``calls_model_from_sandbox`` and that attribute holds a ``SandboxSession``.
+
+        The seed reads it to name a sandbox that the agent owns in its reply (``AGENT_OWNED_SANDBOX_ID_HEADER``),
+        and the base looks in it for an OOM kill of the sandbox (``report_agent_sandbox_oom``). Rollout stops read
+        ``_rollout_sandbox_session`` alone.
         """
-        return self._rollout_sandbox_session(state)
+        session = self._rollout_sandbox_session(state)
+        if session is None and self.calls_model_from_sandbox:
+            # BrowseComp and other sandbox harnesses keep this controller on their seeded state
+            # without implementing rollout stops. Its live provider handle also identifies their sandbox.
+            session = getattr(state, "session", None)
+        return session if isinstance(session, SandboxSession) else None
 
     async def stop_rollout(self, rollout_id: str, body: RolloutStopRequest | None = None) -> RolloutStopResponse:
         """End a rollout's harness as at its time limit, so the episode is verified and graded as a timeout.
@@ -1799,7 +1805,7 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         acts. The reply's ``failure_report`` holds the failures observed for the request, the provider's among them,
         and selects none of them.
 
-        The base builds such a reply for every agent that returns its sandbox session (``_sandbox_oom_response``). An
+        The base builds such a reply for every agent whose sandbox session it finds (``_sandbox_oom_response``). An
         adapter that builds its own reply to such a run calls this method on it.
         """
         update: dict[str, Any] = {
@@ -1860,7 +1866,7 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
         record = self._session_records.get(session_id) if session_id is not None else None
         if body is None or record is None or record.state is None:
             return None
-        session = self._sandbox_session(record.state)
+        session = self._find_sandbox_session(record.state)
         if session is None or session.execution_oom is not failure:
             return None
         if record.oom_response is None:
