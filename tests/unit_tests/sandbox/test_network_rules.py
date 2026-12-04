@@ -217,6 +217,7 @@ TABLE = [
     ("enroot", {"inherit"}, "same_host"),
     ("local", {"inherit"}, "never"),
     ("ecs_fargate", {"inherit"}, "same_host"),
+    ("boxd", {"inherit"}, "always"),
 ]
 BUILT_IN_PROVIDERS = sorted(registry._BUILTIN_PROVIDER_LOADERS)
 

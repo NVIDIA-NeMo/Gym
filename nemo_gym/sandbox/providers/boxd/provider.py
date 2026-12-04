@@ -48,7 +48,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from time import monotonic
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 from nemo_gym.core.failure_kinds import (
     PROVIDER_COMMAND_OUTCOME_UNKNOWN,
@@ -66,6 +66,7 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.attribution import AttributionConfig
 from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.base import (
+    SandboxCapabilities,
     SandboxExecResult,
     SandboxHandle,
     SandboxProviderOptionTypeError,
@@ -364,6 +365,8 @@ class BoxdProvider:
     """Provider backed by boxd machines."""
 
     name = "boxd"
+    # No snapshots or egress rules; a serialized handle connects from any process that has the API key.
+    capabilities: ClassVar[SandboxCapabilities] = SandboxCapabilities(reconnect="always")
 
     def __init__(
         self,
