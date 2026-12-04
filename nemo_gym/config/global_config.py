@@ -282,6 +282,7 @@ AGENT_SESSION_AGENT_TYPES = frozenset(
         "openhands_agent",
         "pi_agent",
         "pool_agent",
+        "prefix_pass_k_agent",
         "prime_agent",
         "qwen_code_agent",
         "simple_agent",
