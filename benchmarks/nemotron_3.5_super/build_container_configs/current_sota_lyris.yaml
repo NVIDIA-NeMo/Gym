@@ -5,24 +5,24 @@ config_paths:
 - benchmarks/nemotron_3.5_super/build_container_configs/current_sota.yaml
 
 slurm:
-  account: nemotron_n4_post
-  partition: batch
-  qos: short
+  account: llmservice_modelalignment_ppo
+  partition: gb300
+  qos: normal
   container-mounts: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD}
 
 slurm_run:
-  account: nemotron_n4_post
-  partition: batch
-  qos: short
+  account: llmservice_modelalignment_ppo
+  partition: gb300
+  qos: normal
 
 shared_run_warmup_env_vars:
-  UCX_NET_DEVICES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
+  UCX_NET_DEVICES: mlx5_0,mlx5_1,mlx5_2,mlx5_3
 
   SEGMENT: 1
   SBATCH_CPU_QOS: cpu-normal
-  MOUNTS: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
+  MOUNTS: /lustre:/lustre,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
 
-  LOCAL_RIPGREP_BINARY_PATH: /scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_nemogym/users/bxyu/pipeline/results/rg
+  LOCAL_RIPGREP_BINARY_PATH: /lustre/fsw/llmservice_modelalignment_ppo/bxyu/pipeline/results/rg
 
 run:
   env:
