@@ -55,6 +55,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     OutcomePolicyConfig,
     SimpleResponsesAPIAgent,
+    check_sandbox_access_env,
     confirmed_policy_response_timeout,
     failure_outcome_policy,
     sandbox_server_url,
@@ -457,6 +458,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> SimpleAgentSessionState:
         state = self._new_session_state(body)
         if body.sandbox_access is not None:
+            check_sandbox_access_env(body.sandbox_access, harness="Simple Agent")
             # The environment owns where the loop runs: a lent sandbox runs it there, never in this process.
             await self._borrow_sandbox(state)
         return state
