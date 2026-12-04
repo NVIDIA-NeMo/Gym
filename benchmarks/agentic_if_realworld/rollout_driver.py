@@ -19,12 +19,14 @@ from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
 from nemo_gym.verification import judge_provider_stopped
 from resources_servers.agentic_if_realworld.benchmark.core import (
+    REASONING_EFFORTS,
     Dataset,
     digest,
     indexed,
     judge,
     read,
     runtime_identity,
+    schedule,
     source_preflight,
     summarize,
     write,
@@ -92,16 +94,28 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
             raise ValueError(
                 "Adaptive delivery requires single-attempt policy calls without budget refitting or sampling overrides"
             )
-    reasoning_effort = (
-        model.get("reasoning_effort")
-        if raw_receipt
-        else (model.get("chat_template_kwargs") or {}).get("reasoning_effort")
-    )
-    if reasoning_effort not in (None, "max"):
-        raise ValueError("Policy reasoning effort must be null or max")
+    if raw_receipt:
+        reasoning_effort = model.get("reasoning_effort")
+    else:
+        # A vLLM chat template reads the effort from chat_template_kwargs; an endpoint that refuses that field
+        # reads the request's own reasoning_effort, which the model server sends from extra_body.
+        template_effort = (model.get("chat_template_kwargs") or {}).get("reasoning_effort")
+        request_effort = (model.get("extra_body") or {}).get("reasoning_effort")
+        if template_effort is not None and request_effort is not None:
+            raise ValueError("Set the policy reasoning effort in chat_template_kwargs or in extra_body, not in both")
+        reasoning_effort = request_effort if template_effort is None else template_effort
+    if reasoning_effort is not None and reasoning_effort not in REASONING_EFFORTS:
+        raise ValueError(f"Policy reasoning effort must be null or one of {', '.join(REASONING_EFFORTS)}")
     output_permissions = resource.get("output_permissions", "private")
     if output_permissions not in ("private", "umask"):
         raise ValueError("output_permissions must be private or umask")
+    output_token_limit = resource.get("policy_output_token_limit")
+    if output_token_limit is not None:
+        if raw_receipt:
+            raise ValueError("policy_output_token_limit requires the vllm_model profile")
+        if type(output_token_limit) is not int or output_token_limit < 1:
+            raise ValueError("policy_output_token_limit must be null or a positive integer")
+    phases = schedule(output_token_limit)
     dataset = Dataset(resource["dataset_dir"], synthetic=resource["synthetic"])
     if not dataset.synthetic:
         source_preflight(resource["split_registry_path"], resource["ground_truth_path"], directory=dataset.directory)
@@ -132,7 +146,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
             ]
         },
         "policy_assets": dataset.pin["policy_assets"],
-        "profile": "adaptive_first_complete_max_effort_v1" if reasoning_effort else "adaptive_first_complete_v1",
+        "profile": f"adaptive_first_complete_{reasoning_effort}_effort_v1"
+        if reasoning_effort
+        else "adaptive_first_complete_v1",
         "response_source": resource.get("response_source", "raw_receipt"),
         "runtime": runtime_identity(),
         "observability": {
@@ -142,6 +158,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     }
     if resource.get("judge_evidence_transport", "quotes") != "quotes":
         settings["judge"]["judge_evidence_transport"] = resource["judge_evidence_transport"]
+    if output_token_limit is not None:
+        # Recorded only when set, so a run without a limit keeps the settings it had before the limit existed.
+        settings["policy_output_token_limit"] = output_token_limit
     settings = OmegaConf.to_container(OmegaConf.create(settings), resolve=True)
     helper = RolloutCollectionHelper()
     capture_dirs = model_call_capture_dirs_from_config(global_config_dict)
@@ -351,6 +370,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     verify=verify,
                     resume=True,
                     validate_only=True,
+                    phases=phases,
                 )
             async with slots:
                 # After a failure, admit no new task, but let started ones settle their journals.
@@ -367,6 +387,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                             generate=generate,
                             verify=verify,
                             resume=config.resume_from_cache,
+                            phases=phases,
                         )
                     # Exactly one canonical row per task; attempt placeholders never enter metrics.
                     state = read(directory / "cells" / (judge.sha(identifier) + ".json"))

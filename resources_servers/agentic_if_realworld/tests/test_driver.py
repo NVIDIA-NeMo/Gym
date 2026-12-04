@@ -51,7 +51,7 @@ from responses_api_models.agentic_if_text import app as text_model
         (1, False, False, False, False, True),
     ],
 )
-@pytest.mark.parametrize("reasoning_effort", [None, "max"])
+@pytest.mark.parametrize("reasoning_effort", [None, "high", "max"])
 def test_adaptive_capture_selected_parameters_and_resume(
     tmp_path,
     monkeypatch,
@@ -468,9 +468,13 @@ def test_adaptive_capture_selected_parameters_and_resume(
     assert snapshot.policy_model.responses_api_models.agentic_if_text.reasoning_effort == reasoning_effort
     run_settings = core.read(tmp_path / "out.run.json")["settings"]
     assert run_settings["policy"]["reasoning_effort"] == reasoning_effort
-    assert run_settings["profile"] == (
-        "adaptive_first_complete_max_effort_v1" if reasoning_effort else "adaptive_first_complete_v1"
-    )
+    profiles = {
+        None: "adaptive_first_complete_v1",
+        "high": "adaptive_first_complete_high_effort_v1",
+        "max": "adaptive_first_complete_max_effort_v1",
+    }
+    assert run_settings["profile"] == profiles[reasoning_effort]
+    assert "policy_output_token_limit" not in run_settings
     assert snapshot.observability_enabled is True and snapshot_path.stat().st_mode & 0o777 == result_mode
     assert (tmp_path / "out.run.json").stat().st_mode & 0o777 == result_mode
     # Receipts and journals stay private whatever the result files' permissions are.
@@ -535,7 +539,8 @@ def test_adaptive_capture_selected_parameters_and_resume(
     assert all(path.read_bytes() == saved for path, saved in artifacts.items())
     assert len(calls) == last_stage + 1 and len(judge_calls) == int(complete_stage is not None)
     model_settings = settings["policy_model"]["responses_api_models"]["agentic_if_text"]
-    model_settings["reasoning_effort"] = "max" if reasoning_effort is None else None
+    # Another effort is another profile, between two efforts as between an effort and none.
+    model_settings["reasoning_effort"] = {None: "max", "high": "max", "max": None}[reasoning_effort]
     with pytest.raises(ValueError, match="fingerprint mismatch"):
         asyncio.run(rollout_driver.run_rollout_collection(config, settings))
     assert all(path.read_bytes() == saved for path, saved in artifacts.items())
@@ -919,6 +924,12 @@ def test_pending_resume_binds_runtime_inputs(tmp_path, monkeypatch, change):
         with pytest.raises(RetryableTransportError, match="before dispatch"):
             asyncio.run(run_cell(dataset, "synthetic", **args, resume=True))
         assert generate.await_count == 2 and verify.await_count == 0
+
+
+def test_schedule_keeps_each_attempt_within_the_output_token_limit():
+    assert core.schedule() is core.PHASES
+    assert core.schedule(131072) == core.PHASES
+    assert core.schedule(128000) == ((17, 32768), (17, 65536), (17, 128000), (29, 128000), (43, 128000))
 
 
 @pytest.mark.parametrize("umask,mode", [(0o027, 0o640), (0o077, 0o600), (0o022, 0o644), (0o000, 0o644)])

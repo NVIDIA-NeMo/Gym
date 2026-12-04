@@ -36,25 +36,41 @@ from responses_api_models.vllm_model.app import VLLMModel, VLLMModelConfig
 
 
 @pytest.mark.parametrize(
-    "observed,connection_failures,incomplete_first,text,stream_failure,standard",
+    "observed,connection_failures,incomplete_first,text,stream_failure,standard,effort_field,effort,limit",
     [
-        (True, 0, False, "OK.", None, False),
-        (False, 0, False, "OK.", None, False),
-        (True, 1, False, "OK.", None, False),
-        (True, 2, False, "OK..", None, False),
-        (True, 1, True, "OK.", None, False),
-        (True, 0, True, "OK.", SocketTimeoutError, False),
-        (True, 0, True, "OK.", ServerDisconnectedError, False),
-        (True, 0, True, "OK.", ClientPayloadError, False),
-        (True, 0, False, "OK.", None, True),
-        (False, 0, False, "OK.", None, True),
-        (True, 0, True, "OK.", None, True),
-        (True, 0, False, "OK..", None, True),
-        (True, 0, False, "context-overflow", None, True),
+        (True, 0, False, "OK.", None, False, None, None, None),
+        (False, 0, False, "OK.", None, False, None, None, None),
+        (True, 1, False, "OK.", None, False, None, None, None),
+        (True, 2, False, "OK..", None, False, None, None, None),
+        (True, 1, True, "OK.", None, False, None, None, None),
+        (True, 0, True, "OK.", SocketTimeoutError, False, None, None, None),
+        (True, 0, True, "OK.", ServerDisconnectedError, False, None, None, None),
+        (True, 0, True, "OK.", ClientPayloadError, False, None, None, None),
+        (True, 0, False, "OK.", None, True, "chat_template_kwargs", "max", None),
+        (False, 0, False, "OK.", None, True, "chat_template_kwargs", "max", None),
+        (True, 0, True, "OK.", None, True, "chat_template_kwargs", "max", None),
+        (True, 0, False, "OK..", None, True, "chat_template_kwargs", "max", None),
+        (True, 0, False, "context-overflow", None, True, "chat_template_kwargs", "max", None),
+        (True, 0, False, "OK.", None, True, "chat_template_kwargs", "medium", None),
+        (True, 0, False, "OK.", None, True, None, None, None),
+        # An endpoint that refuses chat_template_kwargs reads the request's own reasoning_effort.
+        (True, 0, False, "OK.", None, True, "extra_body", "high", None),
+        # The second attempt asks for the model's output-token limit, not the schedule's 65536.
+        (True, 0, True, "OK.", None, True, "extra_body", "max", 40000),
     ],
 )
 def test_http_resume_and_connection_recovery(
-    tmp_path, monkeypatch, observed, connection_failures, incomplete_first, text, stream_failure, standard
+    tmp_path,
+    monkeypatch,
+    observed,
+    connection_failures,
+    incomplete_first,
+    text,
+    stream_failure,
+    standard,
+    effort_field,
+    effort,
+    limit,
 ):
     # Other CI workers change source files while installing and testing components.
     # Keep this synthetic run stable; exercise a deliberate runtime change below.
@@ -94,10 +110,13 @@ def test_http_resume_and_connection_recovery(
             model="synthetic-policy",
             return_token_id_information=True,
             uses_reasoning_parser=True,
-            chat_template_kwargs={"reasoning_effort": "max"},
             max_num_tries=1,
             refit_output_budget_to_window=False,
         )
+        if effort_field:
+            model[effort_field] = {"reasoning_effort": effort}
+        if limit:
+            resource["policy_output_token_limit"] = limit
         settings["policy_model"]["responses_api_models"] = {"vllm_model": model}
         settings["agentic_if_realworld_agent"] = {"responses_api_agents": {"simple_agent": {"max_model_retries": 0}}}
     server_client = MagicMock(spec=ServerClient)
@@ -168,7 +187,10 @@ def test_http_resume_and_connection_recovery(
                 prompt = "".join(part["text"] for part in prompt)
             assert prompt == dataset.request(next(iter(dataset.inputs)))["messages"][0]["content"]
             assert body["temperature"] == 0.7
-            assert body["chat_template_kwargs"] == {"reasoning_effort": "max"}
+            # The effort reaches the engine in the one field the run configured, or not at all.
+            template_effort = (body.get("chat_template_kwargs") or {}).get("reasoning_effort")
+            assert template_effort == (effort if effort_field == "chat_template_kwargs" else None)
+            assert body.get("reasoning_effort") == (effort if effort_field == "extra_body" else None)
             if text == "context-overflow":
                 policy_calls.append((body["seed"], body["max_tokens"]))
                 error = ClientResponseError(None, (), status=400, message="context length")
@@ -278,9 +300,8 @@ def test_http_resume_and_connection_recovery(
             config.resume_from_cache = True
         asyncio.run(rollout_driver.run_rollout_collection(config, settings))
         assert all(path.read_bytes() == value for path, value in preserved.items())
-        assert policy_calls == [core.PHASES[0]] * (connection_failures + 1) + (
-            [core.PHASES[1]] if incomplete_first else []
-        )
+        phases = core.schedule(limit)
+        assert policy_calls == [phases[0]] * (connection_failures + 1) + ([phases[1]] if incomplete_first else [])
         if text == "context-overflow":
             assert not judge_calls
             journal = core.read(next((receipts / "cells").glob("*.json")))
@@ -297,6 +318,11 @@ def test_http_resume_and_connection_recovery(
         assert len(set(receipt_ids)) == len(dispatched)
         record = core.read(tmp_path / "out.jsonl")
         assert record["item_verdict"] == ("pass" if text == "OK." else "fail") and record["mask_sample"] is False
+        run_settings = core.read(tmp_path / "out.run.json")["settings"]
+        assert run_settings["profile"] == (
+            f"adaptive_first_complete_{effort}_effort_v1" if effort else "adaptive_first_complete_v1"
+        )
+        assert run_settings.get("policy_output_token_limit") == limit
         if standard:
             output = record["response"]["output"]
             assert output[0]["type"] == "reasoning"
@@ -366,6 +392,13 @@ def test_http_resume_and_connection_recovery(
                 assert core.read(tmp_path / "out.jsonl") == record
                 assert len(policy_calls) == len(judge_calls) == 1
 
+        if limit:
+            # The limit is part of each task's fingerprint: another limit cannot resume this run.
+            resource["policy_output_token_limit"] = limit + 1
+            with pytest.raises(ValueError, match="fingerprint mismatch"):
+                asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+            resource["policy_output_token_limit"] = limit
+            assert core.read(tmp_path / "out.jsonl") == record
         if standard:
             response_path = next((receipts / "model").glob("*.response.json"))
             original = response_path.read_bytes()
