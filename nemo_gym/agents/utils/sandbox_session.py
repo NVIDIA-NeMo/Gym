@@ -686,7 +686,20 @@ class SandboxSession[Artifacts]:
         try:
             self._exec_task = await launch()
             if self.model_sidecar is not None:
-                await self.model_sidecar.wait_for_activation(self._exec_task)
+                try:
+                    await self.model_sidecar.wait_for_activation(self._exec_task)
+                except NgFailureEvent as error:
+                    # The provider confirms an OOM only for the sandbox's main container, to any exec on that
+                    # sandbox, so the sidecar listener can hear of the harness's OOM first. Any other sidecar
+                    # failure says nothing about the task container's OOM state.
+                    sandbox_id = getattr(error.details, "sandbox_id", None)
+                    if (
+                        _provider_oom_killed(error)
+                        and sandbox_id is not None
+                        and sandbox_id == self.sandbox.sandbox_id
+                    ):
+                        self.execution_oom = error
+                    raise
             try:
                 result = await asyncio.shield(self._exec_task)
             except NgFailureEvent as error:

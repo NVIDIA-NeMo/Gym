@@ -1449,6 +1449,35 @@ async def test_model_listener_is_observed_until_the_harness_settles(session, out
         await asyncio.gather(activation, listener, return_exceptions=True)
 
 
+async def test_confirmed_oom_of_this_sandbox_first_seen_by_the_model_listener_is_the_execution_oom(session):
+    # The provider confirms the main container's OOM to every exec on the sandbox, so the listener can hear it first.
+    session.sandbox.sandbox_id = "task-5"
+    launched = asyncio.Event()
+    error = sandbox_oom("OpenSandbox reason='OOMKilled'; sandbox_id='task-5'")
+
+    async def serve():
+        await launched.wait()
+        raise error
+
+    async def provider_exec(command, **kwargs):
+        if "exec bash " in command:
+            launched.set()
+            await asyncio.Event().wait()
+        return OK
+
+    listener = asyncio.create_task(serve())
+    session.model_sidecar = ModelSidecar("http://gym-model:19001", 19000, "ep", AsyncMock(), _run=listener)
+    session.sandbox.exec.side_effect = provider_exec
+
+    with pytest.raises(NgFailureEvent) as caught:
+        await asyncio.wait_for(execute(session), 2)
+
+    assert caught.value is error
+    assert session.execution_oom is error
+    await session.close(timeout=1)
+    assert session.closed
+
+
 @pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("fails", [False, True])
 async def test_sidecar_close_shuts_down_before_release(session, owned, fails):
