@@ -21,6 +21,7 @@ two directions against drift.
 """
 
 import json
+import re
 
 import pytest
 from anthropic.types import Message
@@ -131,6 +132,165 @@ class TestAnthropicRequestToResponses:
         assert params.input[0].role == "system"
         assert params.input[0].content == "stay terse"
         assert params.input[1].role == "user"
+
+    def test_nonleading_system_message_becomes_a_user_message_with_the_note(self) -> None:
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "system", "content": "stay terse"},
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": "the environment"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call", "name": "run", "input": {}}]},
+                {"role": "system", "content": [{"type": "text", "text": "a reminder"}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call", "content": "done"}]},
+            ],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The system message that opens the conversation keeps its role, and the two nonleading ones become user
+        # messages. The second of them follows the tool result that it preceded.
+        assert [(item.get("role"), item["type"]) for item in items] == [
+            ("system", "message"),
+            ("user", "message"),
+            ("user", "message"),
+            (None, "function_call"),
+            (None, "function_call_output"),
+            ("user", "message"),
+        ]
+        note = {"type": "input_text", "text": "An operator wrote:"}
+        assert items[2]["content"] == [note, {"type": "input_text", "text": "the environment"}]
+        assert items[5]["content"] == [note, {"type": "input_text", "text": "a reminder"}]
+        # Without the note every system message keeps its role and its place.
+        unchanged = _converter().anthropic_request_to_responses(body).input
+        assert [getattr(item, "role", None) for item in unchanged] == [
+            "system",
+            "user",
+            "system",
+            None,
+            "system",
+            None,
+        ]
+
+    @pytest.mark.parametrize("separate", [True, False], ids=["results in separate messages", "results in one message"])
+    def test_nonleading_system_message_follows_every_result_of_parallel_tool_calls(self, separate: bool) -> None:
+        calls = [{"type": "tool_use", "id": call, "name": "run", "input": {}} for call in ("a", "b")]
+        results = [{"type": "tool_result", "tool_use_id": call, "content": "done"} for call in ("a", "b")]
+        if separate:
+            result_messages = [{"role": "user", "content": [result]} for result in results]
+        else:
+            result_messages = [{"role": "user", "content": results}]
+        body = {
+            "max_tokens": 10,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": calls},
+                {"role": "system", "content": "a reminder"},
+                *result_messages,
+            ],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+        items = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The converted message follows the last result, so no message separates a result from its tool call.
+        assert [(item["type"], item.get("call_id") or item.get("role")) for item in items] == [
+            ("message", "user"),
+            ("function_call", "a"),
+            ("function_call", "b"),
+            ("function_call_output", "a"),
+            ("function_call_output", "b"),
+            ("message", "user"),
+        ]
+        assert items[-1]["content"][0] == {"type": "input_text", "text": "An operator wrote:"}
+
+    def test_nonleading_system_message_precedes_the_user_text_behind_tool_results(self) -> None:
+        result = {"type": "tool_result", "tool_use_id": "a", "content": "done"}
+        layouts = {
+            "one message": [{"role": "user", "content": [result, {"type": "text", "text": "NEXT"}]}],
+            "two messages": [{"role": "user", "content": [result]}, {"role": "user", "content": "NEXT"}],
+        }
+        converted = {}
+        for layout, user_messages in layouts.items():
+            body = {
+                "max_tokens": 10,
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "run", "input": {}}]},
+                    {"role": "system", "content": "NOTICE"},
+                    *user_messages,
+                ],
+            }
+            params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+            converted[layout] = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # The converted message follows the tool result and precedes the user text in both layouts.
+        assert converted["one message"] == converted["two messages"]
+        assert [item.get("call_id") or item["content"] for item in converted["one message"]] == [
+            "hi",
+            "a",
+            "a",
+            [{"type": "input_text", "text": "An operator wrote:"}, {"type": "input_text", "text": "NOTICE"}],
+            "NEXT",
+        ]
+
+    def test_note_precedes_the_text_that_a_mid_conv_system_block_wraps(self) -> None:
+        wrapped = [{"type": "text", "text": "the environment"}, {"type": "text", "text": "a rule"}]
+        system_content = [{"type": "mid_conv_system", "content": wrapped}, {"type": "text", "text": "a reminder"}]
+        body = {
+            "max_tokens": 10,
+            "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": system_content}],
+        }
+        params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+
+        # The text blocks of the mid_conv_system block take its place, in their order.
+        assert params.input[1].role == "user"
+        assert [part["text"] for part in params.input[1].content] == [
+            "An operator wrote:",
+            "the environment",
+            "a rule",
+            "a reminder",
+        ]
+
+    def test_nonleading_system_message_without_a_block_adds_no_user_message(self) -> None:
+        contents = {"no block": [], "an empty mid_conv_system block": [{"type": "mid_conv_system", "content": []}]}
+        converted = {}
+        for form, content in contents.items():
+            body = {
+                "max_tokens": 10,
+                "messages": [{"role": "user", "content": "hi"}, {"role": "system", "content": content}],
+            }
+            params = _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
+            converted[form] = [item.model_dump(exclude_none=True) for item in params.input]
+
+        # No user message holds the note alone.
+        assert converted == dict.fromkeys(contents, [{"role": "user", "content": "hi", "type": "message"}])
+
+    @pytest.mark.parametrize(
+        ("first", "malformed"),
+        [
+            ("hi", {"role": "system", "content": None}),
+            ("hi", {"role": "system", "content": ["text"]}),
+            ("hi", {"role": "system", "content": [{"type": "mid_conv_system", "content": "text"}]}),
+            ("hi", {"role": "user", "content": ["text"]}),
+            ("hi", {"content": "no role"}),
+            # The conversion refuses the first message before it reaches the block that is no mapping.
+            ([{"type": "document"}], {"role": "user", "content": ["text"]}),
+        ],
+        ids=[
+            "no content",
+            "a system block that is no mapping",
+            "a mid_conv_system block whose content is no list",
+            "a user block that is no mapping",
+            "no role",
+            "a user block that is no mapping behind a refused block",
+        ],
+    )
+    def test_note_leaves_malformed_content_to_the_conversion(self, first: str | list, malformed: dict) -> None:
+        body = {"max_tokens": 10, "messages": [{"role": "user", "content": first}, malformed]}
+        with pytest.raises(Exception) as without_note:
+            _converter().anthropic_request_to_responses(body)
+        with pytest.raises(type(without_note.value), match=re.escape(str(without_note.value))):
+            _converter().anthropic_request_to_responses(body, nonleading_system_note="An operator wrote:")
 
     def test_user_text_and_image_blocks(self) -> None:
         params = _converter().anthropic_request_to_responses(
