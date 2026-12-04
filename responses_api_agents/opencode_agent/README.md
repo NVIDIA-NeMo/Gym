@@ -350,6 +350,13 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   inner quotes escaped, when it contains a space.
 - `raise_oom_score_adj`: make OpenCode and its tools the memory-cgroup OOM killer's preferred victims
   (`oom_score_adj` 1000, or 0 when the sandbox starts below zero), not the exec daemon or the supervisor.
+- `report_agent_sandbox_oom`: return a `failed` response of the failure kind `provider_oom_killed` for a
+  run whose whole sandbox the provider reports killed at its memory limit while OpenCode ran, so that the
+  Environment Server's `agent_outcome_policy` decides the episode. By default the provider's failure is
+  raised as the run's error, and the episode is not verified. The response has the fields of
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit)
+  and keeps the metadata of OpenCode's other responses. In a continuation session it also holds the
+  activation's observations.
 - `verify_after_agent_error`: return a failed run (a nonzero exit, an error on the last assistant turn, no
   terminal assistant result) as a gradable `failed` response (`incomplete` at the deadline; the error is
   in `metadata.graded_agent_error`), as Harbor grades after any agent exit, when cleanup is confirmed, the

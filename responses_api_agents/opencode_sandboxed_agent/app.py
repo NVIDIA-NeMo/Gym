@@ -46,14 +46,12 @@ from openai.types.responses import ResponseInputTextParam
 from pydantic import BaseModel, ConfigDict, Field, FilePath, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
-    AgentOutcome,
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
+    observe_sandbox_oom,
     sandbox_server_url,
     seed_mcp_servers,
-    verification_failure_fields,
     verify_agent_response,
 )
 from nemo_gym.client import SESSION_ID_KEY, get_server_url, raise_for_status
@@ -81,7 +79,6 @@ from nemo_gym.core import (
     NeMoGymResponseUsage,
     NeMoGymSummary,
     NgFailureEvent,
-    SandboxFailureDetails,
     agent_route_failure,
     observe_failure,
 )
@@ -96,7 +93,6 @@ from nemo_gym.sandbox import (
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse, BorrowedSandbox, borrow
 from nemo_gym.trajectory import (
-    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentInvocation,
     AgentObservationBundle,
     ContextCompactionObservation,
@@ -599,8 +595,6 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     # download fallback and fails there, after the sandbox is already seeded, before its first model call.
     require_opencode_runtime: bool = False
     execution_failure_reward_zero: bool = False
-    # Opt-in mode gives setup and agent execution separate sandbox_timeout budgets.
-    report_agent_sandbox_oom: bool = False
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
     network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
     tool_servers: List[ResourcesServerRef] = Field(default_factory=list)
@@ -1795,6 +1789,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         && echo "OpenCode run finished"
         """
         if self.config.report_agent_sandbox_oom:
+            # Setup and agent execution run as separate commands, each with its own sandbox_timeout budget.
             try:
                 setup_result = await sandbox.exec(command=setup_command, timeout_s=self.config.sandbox_timeout)
             except NgFailureEvent:
@@ -1852,16 +1847,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 and exc.failure_kind == PROVIDER_OOM_KILLED
             ):
                 raise
-            observe_failure(exc)
-            details = exc.details
-            observation = SandboxObservation(
-                role="agent",
-                provider=details.provider if isinstance(details, SandboxFailureDetails) else None,
-                sandbox_id=details.sandbox_id if isinstance(details, SandboxFailureDetails) else None,
-                stage=exc.stage or "agent",
-                outcome="oom",
-                failure_id=exc.event_id,
-            )
+            observation = observe_sandbox_oom(exc)
             self._sandbox_id_to_run_result[request.cookies["sandbox_id"]] = {
                 "opencode_failed": True,
                 "opencode_exit_code": None,
@@ -1896,13 +1882,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 tool_choice=body.tool_choice,
                 tools=body.tools,
                 parallel_tool_calls=body.parallel_tool_calls,
-                metadata={
-                    NG_AGENT_SANDBOX_OBSERVATION_KEY: observation.model_dump_json(),
-                    AGENT_OUTCOME_METADATA_KEY: AgentOutcome(failure_kind=exc.failure_kind).model_dump_json(),
-                },
             )
-            fields = verification_failure_fields()
-            return response.model_copy(update=fields) if fields["failure_report"] is not None else response
+            return self.report_sandbox_oom(response, observation)
         except Exception as error:
             # A foreign exec exception leaves the outcome unknown; report the failed harness operation with
             # the sandbox facts known here, rather than grade a substituted partial run.

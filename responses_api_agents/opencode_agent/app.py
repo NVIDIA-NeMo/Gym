@@ -40,7 +40,6 @@ from openai.types.responses.response import IncompleteDetails
 from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
 
 from nemo_gym.agents import (
-    AGENT_OUTCOME_METADATA_KEY,
     AGENT_TIMEOUT_METADATA_KEY,
     HARNESS_COMMAND_NOT_STARTED,
     HARNESS_RUNNER_FAILED,
@@ -69,6 +68,7 @@ from nemo_gym.agents import (
     check_restored,
     exec_idempotent,
     is_harness_termination_failure,
+    observe_sandbox_oom,
     resolve_agent_timeout,
     run_with_checkpoint_pauses,
     stop_and_confirm_cleanup,
@@ -93,9 +93,7 @@ from nemo_gym.core import (
     NeMoGymResponseOutputTokensDetails,
     NeMoGymResponseUsage,
     NgFailureEvent,
-    SandboxFailureDetails,
     UnsupportedContentError,
-    observe_failure,
     split_text_and_media,
 )
 from nemo_gym.models import chat_stream_error_status
@@ -110,7 +108,6 @@ from nemo_gym.sandbox import (
 )
 from nemo_gym.server_runtime import Activation, BaseRunRequest, BaseVerifyResponse, MCPToolAccess, RestoredAgentSession
 from nemo_gym.trajectory import (
-    NG_AGENT_SANDBOX_OBSERVATION_KEY,
     AgentEpisode,
     AgentInvocation,
     AgentObservationBundle,
@@ -872,7 +869,6 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
         description="Harness profile egress, applied by the Environment Server when the deployment is composed.",
     )
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
-    report_agent_sandbox_oom: bool = False
     # Connection and per-call timeout of a sandbox session's MCP tool grants. Unset, OpenCode connects within 30 s
     # and each call gets the MCP SDK's 60 s.
     mcp_tool_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -3617,16 +3613,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             else None
         )
         if execution_oom is not None:
-            observe_failure(execution_oom)
-            details = execution_oom.details
-            observation = SandboxObservation(
-                role="agent",
-                provider=details.provider if isinstance(details, SandboxFailureDetails) else None,
-                sandbox_id=details.sandbox_id if isinstance(details, SandboxFailureDetails) else None,
-                outcome="oom",
-                stage=execution_oom.stage or "agent",
-                failure_id=execution_oom.event_id,
-            )
+            observation = observe_sandbox_oom(execution_oom)
             observations.records.append(observation)
         observations.gaps.append(
             ObservationGap(
@@ -3641,11 +3628,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 timeout=timeout,
                 outcome=OpenCodeRunOutcome(status="failed", error_type="server_error"),
             )
-            response.metadata[NG_AGENT_SANDBOX_OBSERVATION_KEY] = observation.model_dump_json(exclude_none=True)
-            response.metadata[AGENT_OUTCOME_METADATA_KEY] = AgentOutcome(
-                failure_kind=execution_oom.failure_kind
-            ).model_dump_json()
-            return response
+            return self.report_sandbox_oom(response, observation)
         if failure is not None:
             raise failure
         if error and not reported_error:

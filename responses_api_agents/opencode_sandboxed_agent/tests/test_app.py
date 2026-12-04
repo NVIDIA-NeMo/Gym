@@ -2183,6 +2183,28 @@ class TestBenchmarkLifecycle:
         assert client.post.await_count == 3
         sandbox.disconnect.assert_awaited_once()
 
+    async def test_agent_sandbox_oom_reporting_is_opt_in(self):
+        """By default an OOM kill of the sandbox while OpenCode runs is raised as the run's error."""
+        config = self._create_config()
+        config.preinstalled_opencode = True
+        assert config.report_agent_sandbox_oom is False
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        failure = sandbox_oom("OOM while OpenCode ran")
+        # Without the setting, setup and OpenCode run as one command.
+        sandbox = MagicMock(upload=AsyncMock(), exec=AsyncMock(side_effect=[failure]))
+        server._sandbox_id_to_sandbox = {"trial": sandbox}
+        server._create_opencode_config = AsyncMock(return_value={})
+        request = SimpleNamespace(
+            cookies={"sandbox_id": "trial"}, session={SESSION_ID_KEY: "trial"}, state=SimpleNamespace()
+        )
+        body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
+
+        with raises(NgFailureEvent) as caught:
+            await server.responses(request, body)
+
+        assert caught.value is failure
+        assert server._sandbox_id_to_run_result == {}
+
     @mark.parametrize("failure_phase", ["setup_oom", "agent_transport", "status_timeout", "io_timeout"])
     async def test_unconfirmed_agent_oom_does_not_produce_a_scored_response(
         self, monkeypatch, tmp_path, failure_phase
