@@ -11,6 +11,8 @@ import asyncio
 import base64
 import io
 import json
+import struct
+import zlib
 from pathlib import Path
 
 import pytest
@@ -184,23 +186,52 @@ def test_two_images_keep_their_order(tmp_path, one_turn):
     assert _kept_images(output["output_items"]) == sent
 
 
-@pytest.mark.parametrize(
-    ("name", "data", "message"),
-    [("missing.png", None, "not found"), ("notes.png", b"total: 12 boxes\n", "Unsupported")],
-    ids=["missing", "not-an-image"],
+def _png_chunk(kind: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+
+# A 64 x 48 RGB PNG whose chunks and checksums are valid but whose pixel data is no zlib stream: Pillow opens and
+# verifies it, and fails only on reading the pixels, as encoding the image for a model request does.
+_UNDECODABLE_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    + _png_chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 48, 8, 2, 0, 0, 0))
+    + _png_chunk(b"IDAT", b"\x78\x9c" + b"\xff" * 40)
+    + _png_chunk(b"IEND", b"")
 )
-def test_a_missing_or_invalid_image_is_a_failed_call_and_no_pixels_reach_the_model(tmp_path, name, data, message):
+
+
+@pytest.mark.parametrize(
+    ("path", "files", "message"),
+    [
+        ("missing.png", {}, "Image `missing.png` not found."),
+        ("notes.png", {"notes.png": b"total: 12 boxes\n" * 5000}, "`notes.png` is not an image file"),
+        ("scans", {"scans": None}, "`scans` is a directory, not an image file."),
+        ("notes.txt/a.png", {"notes.txt": b"total\n"}, "Image `notes.txt/a.png` cannot be read: Not a directory."),
+        ("broken.png", {"broken.png": b"\x89PNG\r\n\x1a\nnot a picture"}, "Image `broken.png` cannot be decoded"),
+        ("damaged.png", {"damaged.png": _UNDECODABLE_PNG}, "Image `damaged.png` cannot be decoded"),
+    ],
+    ids=["missing", "not-an-image", "directory", "file-as-directory", "png-signature-only", "undecodable-pixels"],
+)
+def test_a_file_that_cannot_be_shown_is_a_failed_call_and_the_model_goes_on(tmp_path, path, files, message):
+    """A wrong path or a damaged image is the model's to recover from: the call fails with a sentence that says why
+    (never the file's contents), no pixels reach the model, and the next turn's finish ends the run as usual."""
     (tmp_path / "root").mkdir()
-    if data is not None:
-        (tmp_path / "root" / name).write_bytes(data)
+    for name, data in files.items():
+        if data is None:
+            (tmp_path / "root" / name).mkdir()
+        else:
+            (tmp_path / "root" / name).write_bytes(data)
 
-    output, model = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": name})), FINISH])
+    output, model = _run(tmp_path, "Check it.", [_call("view_image", json.dumps({"path": path})), FINISH])
 
+    assert len(model.requests) == 2
     assert all(_sent_images(request) == [] for request in model.requests)
     [result] = [item for item in output["output_items"] if item["type"] == "function_call_output"][:1]
-    assert message in result["output"]
+    assert message in result["output"] and len(result["output"]) < 200
     assert _kept_images(output["output_items"]) == []
-    assert output["observations"]["tool_calls"][0]["status"] == "failed"
+    calls = [(call["tool_name"], call["status"]) for call in output["observations"]["tool_calls"]]
+    assert calls == [("view_image", "failed"), ("finish", "completed")]
+    assert output["observations"]["status"] == "completed"
 
 
 def test_a_large_image_reaches_the_model_downscaled_to_one_megapixel_and_the_trajectory_keeps_what_it_got(tmp_path):
