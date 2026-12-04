@@ -130,6 +130,88 @@ class TestDefaultMessagesRoute:
         assert result.status_code == 200
         assert "reasoning" not in server.last_params.model_dump(exclude_unset=True)
 
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("output_config", "reasoning"),
+        [(None, None), ({"effort": None}, None), ({"effort": "max"}, {"effort": "max"})],
+    )
+    def test_output_config_effort_is_forwarded_when_configured(
+        self, output_config: object, reasoning: object, stream: bool
+    ) -> None:
+        client, server = _client(_BodyOnlyModel, forward_anthropic_reasoning_effort=True)
+        result = client.post(
+            "/v1/messages",
+            json={
+                "model": "synthetic",
+                "messages": [],
+                "max_tokens": 8,
+                "stream": stream,
+                "output_config": output_config,
+            },
+        )
+        assert result.status_code == 200
+        assert server.last_params.model_dump(exclude_unset=True).get("reasoning") == reasoning
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("output_config", "field"),
+        [
+            ("high", ["body", "output_config"]),
+            (["effort"], ["body", "output_config"]),
+            (3, ["body", "output_config"]),
+            ({"effort": 3}, ["body", "output_config", "effort"]),
+            ({"effort": "utmost"}, ["body", "output_config", "effort"]),
+        ],
+    )
+    def test_malformed_output_config_is_refused_when_the_effort_is_forwarded(
+        self, output_config: object, field: list[str], stream: bool
+    ) -> None:
+        client, server = _client(_BodyOnlyModel, forward_anthropic_reasoning_effort=True)
+        result = client.post(
+            "/v1/messages",
+            json={
+                "model": "synthetic",
+                "messages": [],
+                "max_tokens": 8,
+                "stream": stream,
+                "output_config": output_config,
+            },
+        )
+        assert result.status_code == 422
+        assert [error["loc"] for error in result.json()["detail"]] == [field]
+        assert server.last_params is None, "the request did not reach responses()"
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("output_config", ["high", ["effort"], 3])
+    def test_malformed_output_config_is_ignored_when_the_effort_is_dropped(
+        self, output_config: object, stream: bool
+    ) -> None:
+        client, server = _client(_BodyOnlyModel)
+        result = client.post(
+            "/v1/messages",
+            json={
+                "model": "synthetic",
+                "messages": [],
+                "max_tokens": 8,
+                "stream": stream,
+                "output_config": output_config,
+            },
+        )
+        assert result.status_code == 200
+        assert "reasoning" not in server.last_params.model_dump(exclude_unset=True)
+
+    def test_forwarding_the_effort_is_refused_where_the_server_would_drop_it(self) -> None:
+        class _TextOnlyConfig(BaseResponsesAPIModelConfig):
+            def reasoning_effort_unsupported_reason(self) -> str:
+                return "the backend takes a prompt only"
+
+        settings = {"host": "0.0.0.0", "port": 8099, "entrypoint": "", "name": ""}
+        assert not _TextOnlyConfig(**settings).forward_anthropic_reasoning_effort
+        with pytest.raises(
+            ValueError, match="forward_anthropic_reasoning_effort is not supported: the backend takes a prompt only"
+        ):
+            _TextOnlyConfig(**settings, forward_anthropic_reasoning_effort=True)
+
     def test_messages_route_registered_alongside_openai_routes(self) -> None:
         server = _BodyOnlyModel(config=_config(), server_client=MagicMock(spec=ServerClient, global_config_dict={}))
         paths = {route.path for route in server.setup_webserver().routes}
