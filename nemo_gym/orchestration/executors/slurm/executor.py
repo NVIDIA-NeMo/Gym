@@ -25,6 +25,7 @@ import tempfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +89,7 @@ from nemo_gym.orchestration.executors.slurm_status import (
 )
 from nemo_gym.orchestration.jobs import (
     LOGS_DIRNAME,
+    MANIFEST_NAME,
     RESOLVED_CONFIG_NAME,
     BenchmarkJob,
     JobKey,
@@ -145,6 +147,11 @@ def _validate_mounts(config: SubmitConfig, conn: Connection) -> None:
         bad = [(label, src) for label, src in srcs_by_label if src in missing]
         details = "\n".join(f"  {label}: {src!r}" for label, src in bad)
         raise ValueError(f"Mount src paths do not exist:\n{details}")
+
+
+def _write_run_record(conn: Connection, remote: Path, content: str, **kwargs: bool) -> None:
+    """Write a run record, keeping the manifest readable by others whatever the submitter's umask is."""
+    conn.write_text(remote, content, readable=remote.name == MANIFEST_NAME, **kwargs)
 
 
 def _validate_env_file(compute: SlurmComputeConfig, conn: Connection) -> None:
@@ -224,7 +231,7 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
                 # Inside the connection, because that is the transport persist()
                 # needs and reopening one would cost a second connection per
                 # submit. Ordering and failure handling live in the base class.
-                self.persist(record, config, conn.write_text)
+                self.persist(record, config, partial(_write_run_record, conn))
 
         return record
 
@@ -415,12 +422,16 @@ class SlurmExecutor(ChainRecovery, JudgeJobs, BaseExecutor, Resubmittable, Termi
             bench_dir.mkdir()
             (bench_dir / LOGS_DIRNAME).mkdir()
             (bench_dir / ARTIFACTS_DIRNAME).mkdir()
+            # The caller's umask may be 077; these folders must stay readable like the run dir.
+            for directory in (bench_dir, bench_dir / LOGS_DIRNAME, bench_dir / ARTIFACTS_DIRNAME):
+                directory.chmod(0o755)
             script = build_sbatch_script(config, name, benchmark, compute, remote_run_dir / name)
             job_script = bench_dir / "job.sh"
             job_script.write_text(script)
             job_script.chmod(0o600)
             if otel_active(config):
                 (bench_dir / COLLECTOR_DIR).mkdir()
+                (bench_dir / COLLECTOR_DIR).chmod(0o755)
                 (bench_dir / COLLECTOR_DIR / COLLECTOR_CONFIG_NAME).write_text(
                     render_collector_config(config, name, remote_run_dir / name)
                 )

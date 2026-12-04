@@ -8263,6 +8263,69 @@ class TestRolloutCollection:
         if redact_payloads:
             assert "data:image/png;base64,secret" not in orjson.dumps(results[0]).decode()
 
+    @pytest.mark.parametrize("keep_copies", [False, True])
+    @pytest.mark.usefixtures("empty_global_config")
+    async def test_run_from_config_keeps_token_metadata_once_unless_all_copies_are_requested(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keep_copies: bool
+    ) -> None:
+        monkeypatch.setattr(
+            nemo_gym.rollouts.rollout_collection,
+            "get_global_config_dict",
+            lambda: {"token_ids_in_all_trajectory_fields": True} if keep_copies else {},
+        )
+        source_row = {"responses_create_params": {"input": []}, AGENT_REF_KEY_NAME: {"name": "agent"}}
+        input_fpath = tmp_path / "input.jsonl"
+        input_fpath.write_bytes(orjson.dumps(source_row) + b"\n")
+        output_fpath = tmp_path / "output.jsonl"
+        config = RolloutCollectionConfig(
+            input_jsonl_fpath=str(input_fpath), output_jsonl_fpath=str(output_fpath), disable_aggregation=True
+        )
+        from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, TrajectoryTurn
+
+        item = {
+            "id": "msg-1",
+            "type": "message",
+            "prompt_token_ids": [101, 102],
+            "generation_token_ids": [201, 202, 203],
+            "generation_log_probs": [-0.5, -0.25, -0.125],
+        }
+
+        class Helper(RolloutCollectionHelper):
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                [example] = examples
+                trajectory = TrajectoryRecord(
+                    task_id="0",
+                    rollout_id="0-0",
+                    turns=[
+                        TrajectoryTurn(
+                            invocation_id="root",
+                            task_id="0",
+                            rollout_id="0-0",
+                            turn_no=1,
+                            timestamp=1.0,
+                            step_count=0,
+                            answer=[dict(item)],
+                        )
+                    ],
+                )
+                result = {
+                    "response": {"output": [dict(item)]},
+                    "ng_model_call_capture": {
+                        "calls": [{"model_call_id": "call-1", "response": {"output": [dict(item)]}}]
+                    },
+                    "ng_trajectory": trajectory.model_dump(mode="json"),
+                }
+                future = Future()
+                future.set_result(_CompletedRollout(row=example, result=result, rollout_latency_ms=None))
+                return [future]
+
+        await Helper().run_from_config(config)
+
+        written = orjson.loads(output_fpath.read_bytes().splitlines()[0])
+        assert written["response"]["output"][0]["generation_token_ids"] == [201, 202, 203]
+        # The canonical output is the only copy by default; the compatibility option keeps all three.
+        assert output_fpath.read_bytes().count(b"[201,202,203]") == (3 if keep_copies else 1)
+
     async def test_run_from_config_keys_capture_by_an_explicit_rollout_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock
     ) -> None:
@@ -17095,6 +17158,68 @@ class TestRunRecordWriter:
         assert {record[RUN_ID_KEY] for record in shard} == {replay}
         assert len({record[RUN_ID_KEY] for record in received}) == 2
         assert [record for record in received if record[RUN_ID_KEY] == replay] == shard
+
+    @pytest.mark.parametrize("keep_copies", [False, True])
+    async def test_recorded_shards_keep_token_metadata_once_unless_all_copies_are_requested(
+        self, tmp_path: Path, keep_copies: bool
+    ) -> None:
+        from nemo_gym.trajectory.trajectory_record import TrajectoryRecord, TrajectoryTurn
+
+        item = {
+            "id": "msg-1",
+            "type": "message",
+            "prompt_token_ids": [101, 102],
+            "generation_token_ids": [201, 202, 203],
+            "generation_log_probs": [-0.5, -0.25, -0.125],
+        }
+
+        class Helper(RolloutCollectionHelper):
+            def setup_server_client(self, head_server_config=None):
+                config = {"token_ids_in_all_trajectory_fields": True} if keep_copies else {}
+                return SimpleNamespace(global_config_dict=config)
+
+            def _run_examples_with_metadata(self, examples, *args, **kwargs):
+                [row] = examples
+                trajectory = TrajectoryRecord(
+                    task_id=str(row[TASK_INDEX_KEY_NAME]),
+                    rollout_id=row[ROLLOUT_ID_KEY_NAME],
+                    turns=[
+                        TrajectoryTurn(
+                            invocation_id="root",
+                            task_id=str(row[TASK_INDEX_KEY_NAME]),
+                            rollout_id=row[ROLLOUT_ID_KEY_NAME],
+                            turn_no=1,
+                            timestamp=1.0,
+                            step_count=0,
+                            answer=[dict(item)],
+                        )
+                    ],
+                )
+                future = Future()
+                future.set_result(
+                    _CompletedRollout(
+                        row=row,
+                        result={
+                            "response": {"output": [dict(item)]},
+                            "ng_trajectory": trajectory.model_dump(mode="json"),
+                        },
+                        rollout_latency_ms=1.0,
+                    )
+                )
+                return iter([future])
+
+        run_dir = tmp_path / "run"
+        [completion] = list(
+            Helper().run_examples(
+                [TestEnrichRunResult._row()], record_output_dir=run_dir, record_shard="token-metadata"
+            )
+        )
+        await completion
+
+        output = run_dir / "rollouts-token-metadata.jsonl"
+        [written] = self._lines(output)
+        assert written["response"]["output"][0]["generation_token_ids"] == [201, 202, 203]
+        assert output.read_bytes().count(b"[201,202,203]") == (2 if keep_copies else 1)
 
     def test_an_async_sink_is_refused(self, tmp_path: Path) -> None:
         async def sink(kind: str, record: dict) -> None:
