@@ -344,6 +344,12 @@ A call that a Gym server made while handling a rollout, such as a judge call fro
 `NEMO_GYM_CONFIG_PATH`. The field is
 absent when the caller is not a Gym server. It is in the raw record only, not in `ModelCallRecord`.
 
+`latency_ttft_ms` is the time from the start of the call to its first answer chunk, in milliseconds. Every
+non-empty chunk of a response body is an answer chunk, except a chunk that consists of one keepalive event: the
+`: keep-alive` comment of a Chat Completions stream, a `response.created` or `response.in_progress` event of a
+Responses stream, or the `ping` event of a Messages stream. The policy checkpoint gate finds the first answer
+chunk of an event stream with the same function, `is_keepalive_chunk` of `nemo_gym.models`.
+
 Writes are flushed and fsynced. Capture failures are logged without failing model requests. Resume
 attempts use an `-a<n>` suffix so their data does not mix with an earlier attempt. Before dispatch,
 the collector clears any existing capture for the exact rollout-attempt id.

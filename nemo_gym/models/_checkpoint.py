@@ -956,6 +956,21 @@ def covers(retired: EpisodeId, capture_key: str) -> bool:
     return other.rollout_id == retired.rollout_id and other.attempt <= retired.attempt
 
 
+def is_keepalive_chunk(chunk: bytes) -> bool:
+    """Whether ``chunk`` is exactly one keepalive event, which carries no model output.
+
+    A model server holds a stream open with these events while the backend computes: the comment ``SSE_KEEPALIVE``
+    of a Chat Completions stream, the ``response.created`` and ``response.in_progress`` events of a Responses
+    stream, and the ``ping`` event of a Messages stream. A buffered Responses stream opens with
+    ``response.created`` too. A chunk that carries another event as well is part of the answer.
+
+    The checkpoint gate asks about the chunks of an event stream and publishes a call's ledger row at the first
+    non-empty chunk that is no keepalive event. Model-call capture asks about every chunk and measures the time to
+    first token at the first such chunk.
+    """
+    return chunk in (SSE_KEEPALIVE, _ANTHROPIC_PING) or is_responses_lifecycle_chunk(chunk)
+
+
 class PolicyAdmissionMiddleware:
     """Pure ASGI gate in front of generation routes."""
 
@@ -987,14 +1002,12 @@ class PolicyAdmissionMiddleware:
                 )
             elif message["type"] == "http.response.body" and not ticket.response_started:
                 body = message.get("body", b"")
-                # Headers and liveness (comments, or Responses lifecycle events) can precede backend completion.
+                # Headers and keepalive events can precede backend completion.
                 # Treating them as delivered output would make prepare wait on a call whose terminal token write is
                 # blocked by the framework's snapshot fence, and would skip publishing the row deferred later.
                 # Gate only the first answer chunk; after it starts,
                 # all remaining chunks must drain even while admission is closed.
-                if body and not (
-                    event_stream and (body in (SSE_KEEPALIVE, _ANTHROPIC_PING) or is_responses_lifecycle_chunk(body))
-                ):
+                if body and not (event_stream and is_keepalive_chunk(body)):
                     await self.gate.deliver_response(ticket)
                     # Before the answer leaves: a row exists for every answer a client receives.
                     await self.gate.publish(ticket)

@@ -51,8 +51,8 @@ from nemo_gym.core.episode_types import EpisodeId
 from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog, StreamFailureReportReader
 from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
 from nemo_gym.models._checkpoint import (
-    _ANTHROPIC_PING,
     attach_capture_context,
+    is_keepalive_chunk,
     ledger_removal_refusal,
 )
 from nemo_gym.models.capture_format import (
@@ -62,9 +62,6 @@ from nemo_gym.models.capture_format import (
     CaptureFormat,
     CaptureReader,
     DeltaCaptureWriter,
-)
-from nemo_gym.models.responses_streaming import (
-    is_responses_lifecycle_chunk,
 )
 from nemo_gym.models.token_capture.config import token_capture_config
 from nemo_gym.models.token_capture.control_routes import install_rollout_control_routes
@@ -1530,13 +1527,8 @@ class _CaptureMiddleware:
                 state["streaming"] = content_type.startswith(b"text/event-stream")
             elif message_type == "http.response.body":
                 chunk = message.get("body", b"") or b""
-                if (
-                    chunk
-                    and chunk not in (_SSE_KEEPALIVE, _ANTHROPIC_PING)
-                    # Lifecycle events open a `stream_keepalive_s` stream long before the first output item.
-                    and not is_responses_lifecycle_chunk(chunk)
-                    and state["ttft_ms"] is None
-                ):
+                # Keepalive events open and hold a stream long before the first chunk of the answer.
+                if chunk and not is_keepalive_chunk(chunk) and state["ttft_ms"] is None:
                     state["ttft_ms"] = (time.perf_counter() - start) * 1000.0
                 state["body"].extend(chunk)  # buffered for both shapes; SSE is reassembled below
                 if state["streaming"] and chunk and not defer_response:

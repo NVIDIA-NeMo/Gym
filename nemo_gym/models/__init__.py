@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from nemo_gym.models._checkpoint import (
         PolicyModelParticipant,
         generation_cut_requester,
+        is_keepalive_chunk,
         note_generation_backend,
         note_generation_request,
     )
@@ -101,6 +102,7 @@ _PUBLIC_API = {
     "flatten_namespace_tools": "responses_streaming",
     "generation_cut_requester": "_checkpoint",
     "install_model_call_capture": "model_call_capture",
+    "is_keepalive_chunk": "_checkpoint",
     "is_propagated_refusal": "base_responses_api_model",
     "is_responses_lifecycle_chunk": "responses_streaming",
     "make_external_capture_handler": "token_capture.external_capture",

@@ -24,6 +24,7 @@ from nemo_gym.models._checkpoint import (
     PolicyModelParticipant,
     attach_capture_context,
     import_model_records,
+    is_keepalive_chunk,
     ledger_removal_refusal,
     note_generation_backend,
 )
@@ -1477,6 +1478,42 @@ RESPONSE_COMPLETED_EVENT = (
 # message.
 MESSAGES_PING_EVENT = ANTHROPIC_PING_SSE.encode()
 MESSAGE_START_EVENT = b'event: message_start\ndata: {"type": "message_start"}\n\n'
+# The first chunk of the answer of a Chat Completions stream.
+CHAT_ANSWER_EVENT = b'data: {"answer":"done"}\n\n'
+# Every keepalive event that a model server sends, by the dialect of its stream.
+KEEPALIVE_EVENTS = {
+    "chat comment": SSE_KEEPALIVE,
+    "responses created": RESPONSES_LIFECYCLE_EVENTS[0],
+    "responses in_progress": RESPONSES_LIFECYCLE_EVENTS[1],
+    "messages ping": MESSAGES_PING_EVENT,
+}
+
+
+@pytest.mark.parametrize("chunk", KEEPALIVE_EVENTS.values(), ids=KEEPALIVE_EVENTS)
+def test_one_keepalive_event_of_each_dialect_is_a_keepalive_chunk(chunk: bytes) -> None:
+    assert is_keepalive_chunk(chunk)
+
+
+@pytest.mark.parametrize(
+    "chunk",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(CHAT_ANSWER_EVENT, id="chat answer"),
+        pytest.param(b"data: [DONE]\n\n", id="chat done"),
+        pytest.param(RESPONSE_COMPLETED_EVENT, id="responses completed"),
+        pytest.param(MESSAGE_START_EVENT, id="messages message_start"),
+        # A chunk that carries an event of the answer after a keepalive event is part of the answer.
+        pytest.param(SSE_KEEPALIVE + CHAT_ANSWER_EVENT, id="chat comment and answer"),
+        pytest.param(RESPONSES_LIFECYCLE_EVENTS[1] + RESPONSE_COMPLETED_EVENT, id="responses event and completed"),
+        pytest.param(MESSAGES_PING_EVENT + MESSAGE_START_EVENT, id="messages ping and message_start"),
+        # Two keepalive events in one chunk are not one keepalive event.
+        pytest.param(SSE_KEEPALIVE + SSE_KEEPALIVE, id="two chat comments"),
+        pytest.param(b"".join(RESPONSES_LIFECYCLE_EVENTS), id="responses created and in_progress"),
+        pytest.param(MESSAGES_PING_EVENT + MESSAGES_PING_EVENT, id="two messages pings"),
+    ],
+)
+def test_a_chunk_that_is_not_one_keepalive_event_is_no_keepalive_chunk(chunk: bytes) -> None:
+    assert not is_keepalive_chunk(chunk)
 
 
 def _staged_call(
@@ -1702,6 +1739,26 @@ async def test_messages_ping_events_are_liveness_not_the_answer(tmp_path: Path) 
     assert [message.get("body") for message in sent[1:]] == [MESSAGES_PING_EVENT, MESSAGE_START_EVENT]
     assert published == [(2, [contexts[0].model_call_id])], "one row, published before the message leaves"
     assert contexts[0].committed
+
+
+@pytest.mark.parametrize("chunk", KEEPALIVE_EVENTS.values(), ids=KEEPALIVE_EVENTS)
+async def test_a_response_that_is_no_event_stream_starts_its_answer_at_its_first_chunk(chunk: bytes) -> None:
+    """Only an event stream has keepalive events: the same bytes in another response are its answer."""
+    participant = PolicyModelParticipant()
+    delivering = watch_delivery(participant.gate)
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]})
+        await send({"type": "http.response.body", "body": chunk, "more_body": False})
+
+    async def send(message):
+        pass
+
+    await PolicyAdmissionMiddleware(app, participant.gate)(
+        {"type": "http", "path": "/ng-rollout/r/v1/chat/completions"}, None, send
+    )
+
+    assert delivering.is_set()
 
 
 async def test_a_call_that_leaves_before_its_response_starts_leaves_no_row_and_is_not_poisoned(tmp_path: Path) -> None:
