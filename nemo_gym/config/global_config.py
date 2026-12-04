@@ -1615,7 +1615,14 @@ the check."""
             agent.name: agent
             for agent in self._agent_instances(config)
             if agent.agent_type
-            in {"opencode_agent", "pi_agent", "codex_agent", "claude_code_agent", "pi_sandboxed_agent"}
+            in {
+                "opencode_agent",
+                "pi_agent",
+                "codex_agent",
+                "claude_code_agent",
+                "pi_sandboxed_agent",
+                "opencode_sandboxed_agent",
+            }
             and agent.server_config.get("sandbox_provider")
         }
         if not harnesses:
@@ -1628,18 +1635,24 @@ the check."""
                 agent = harnesses.get((environment.get("agent_server") or {}).get("name"))
                 if agent is None:
                     continue
-                legacy_pi = agent.agent_type == "pi_sandboxed_agent"
-                if protocol not in (
-                    {"legacy_agent"} if legacy_pi else {"single_agent_turn", "single_agent_turn_legacy"}
-                ):
+                legacy = agent.agent_type in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}
+                profile = agent.server_config
+                if agent.agent_type == "opencode_sandboxed_agent":
+                    # These host judges can seed a legacy relay without allocating their own sandbox.
+                    reference = (profile.get("resources_server") or {}).get("name")
+                    resource_types = (config.get(reference) or {}).get("resources_servers") if reference else None
+                    if not resource_types or not {"equivalence_llm_judge", "math_with_judge"}.intersection(
+                        resource_types
+                    ):
+                        continue
+                if protocol not in ({"legacy_agent"} if legacy else {"single_agent_turn", "single_agent_turn_legacy"}):
                     continue
                 bound.add(agent.name)
-                profile = agent.server_config
-                if legacy_pi:
+                if legacy:
                     with open_dict(environment):
                         environment.resources_server = profile.resources_server
                 existing = environment.get("sandbox_config")
-                if existing is not None and not legacy_pi:
+                if existing is not None and not legacy:
                     continue
                 network = profile.get("network_access", "inherit")
                 block = profile.get("sandbox_config")
@@ -1670,7 +1683,7 @@ the check."""
                         spec["tool_servers"] = list(dict.fromkeys(tools))
                     else:
                         spec["network"] = "model_only"
-                if legacy_pi:
+                if legacy:
                     spec.setdefault("derive_cpu_env", True)
                     if existing is not None:
                         if network != "inherit" and (
@@ -1678,7 +1691,9 @@ the check."""
                             or existing.get("model_server") != spec["model_server"]
                             or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
                         ):
-                            raise ConfigError(f"{agent.name}: the environment must enforce the Pi profile's egress")
+                            raise ConfigError(
+                                f"{agent.name}: the environment must enforce the harness profile's egress"
+                            )
                         continue
                 # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
                 deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
@@ -1691,7 +1706,7 @@ the check."""
             with open_dict(harnesses[name].server_config):
                 harnesses[name].server_config.pop("sandbox_provider", None)
                 harnesses[name].server_config.pop("sandbox_config", None)
-                if harnesses[name].agent_type != "pi_sandboxed_agent":
+                if harnesses[name].agent_type not in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}:
                     harnesses[name].server_config.pop("network_access", None)
 
     def _front_agents_without_environment_server(self, global_config_dict: DictConfig) -> None:

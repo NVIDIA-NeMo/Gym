@@ -117,7 +117,7 @@ class TestOpenCodeSandboxedAgent:
             resources_server=ResourcesServerRef(type="resources_servers", name=""),
             model_server=ModelServerRef(type="responses_api_models", name=""),
             opencode_version="",
-            sandbox_provider="",
+            sandbox_provider="sandbox",
             sandbox_config=dict(),
             sandbox_timeout=60,
             opencode_max_context_window=0,

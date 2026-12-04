@@ -563,7 +563,7 @@ class VibenchResourcesServer(SimpleResourcesServer):
     async def grade_input(self, ticket: GradeTicket) -> GradeInput:
         grade = self._lookup_grade(ticket)
         if grade.claimed:
-            raise HTTPException(409, "An Environment Server already claimed this verification")
+            raise ResourcesSessionConflictError("An Environment Server already claimed this verification")
         grade.claimed = True
         return GradeInput(task=grade.task, archive_present=grade.archive is not None)
 

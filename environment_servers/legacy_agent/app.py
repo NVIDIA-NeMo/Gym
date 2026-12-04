@@ -271,7 +271,7 @@ class LegacyAgentEnvironmentServer(BaseEnvironmentServer):
                     "_ng_failure_terminal": False,
                     "_ng_failure_message": "Episode timed out",
                     "_ng_failure_stage": None,
-                    "agent_ref": {"name": self.config.agent_server.name},
+                    **({"agent_ref": {"name": self.config.agent_server.name}} if self.config.agent_server else {}),
                 }
             )
         response = Response(content=body, status_code=upstream.status)

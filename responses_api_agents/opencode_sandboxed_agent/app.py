@@ -674,8 +674,8 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     opencode_plugins: List[str] = Field(default_factory=list)
 
     # Sandbox config
-    sandbox_provider: str
-    sandbox_config: Dict[str, Any]
+    sandbox_provider: str | None = None
+    sandbox_config: Dict[str, Any] = Field(default_factory=dict)
     sandbox_timeout: float
 
     debug: bool = False
@@ -985,6 +985,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         workdir: Optional[str] = None,
         provider_options: Optional[Dict[str, Any]] = None,
     ) -> AsyncSandbox:
+        if not self.config.sandbox_provider:
+            raise ValueError("OpenCode requires the workspace grant from its Environment Server")
         global_config_dict = get_global_config_dict()
         resolved_sandbox_provider = create_provider(
             resolve_provider_config(self.config.sandbox_provider, global_config_dict)
