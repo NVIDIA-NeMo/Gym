@@ -30,7 +30,8 @@ from swebench.harness.constants import END_TEST_OUTPUT, START_TEST_OUTPUT
 from swebench.harness.run_evaluation import make_test_spec
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxExecResult, SandboxHandle
+from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxAccess, SandboxExecResult, SandboxHandle
+from nemo_gym.server_runtime import ResourcesSeedSessionRequest
 from resources_servers.swebench.app import (
     DockerContainer,
     SwebenchResourcesServer,
@@ -65,6 +66,25 @@ def make_sandbox(
     return sandbox
 
 
+def reference_inputs(row: dict) -> tuple[dict, dict]:
+    seed = ResourcesSeedSessionRequest(
+        resources_session_id="sid",
+        episode_id={"rollout_id": "reference"},
+        task_id={"taskset": "reference", "task_id": row["instance_id"]},
+        task_data={key: value for key, value in row.items() if key not in {"response", "responses_create_params"}},
+    )
+    access = SandboxAccess.model_validate(
+        {
+            "connection": {"provider_config_ref": "reference", "descriptor": {"sandbox_id": "private"}},
+            "workdir": "/testbed",
+        }
+    )
+    prepare = seed.model_dump(mode="json", exclude={"responses_create_params"}) | {
+        "sandbox_access": access.model_dump(mode="json")
+    }
+    return seed.model_dump(mode="json"), prepare
+
+
 class TestApp:
     def test_sanity(self, monkeypatch: MonkeyPatch) -> None:
         config = SwebenchResourcesServerConfig(
@@ -91,38 +111,46 @@ class TestApp:
             AsyncMock(return_value=dict(resolved=True, completed=True)),
         )
 
-        res = client.post(
-            "/verify",
-            json={
-                "repo": "astropy/astropy",
-                "instance_id": "my instance_id",
-                "base_commit": "my base_commit",
-                "patch": "my patch",
-                "test_patch": "my test_patch",
-                "problem_statement": "my problem_statement",
-                "hints_text": "",
-                "created_at": "my created_at",
-                "version": "4.3",
-                "FAIL_TO_PASS": "[]",
-                "PASS_TO_PASS": "[]",
-                "environment_setup_commit": "my environment_setup_commit",
-                "difficulty": "my difficulty",
-                "responses_create_params": {"input": []},
-                "response": {
-                    "output": [],
-                    "id": "",
-                    "created_at": 0,
-                    "model": "",
-                    "object": "response",
-                    "parallel_tool_calls": False,
-                    "tool_choice": "auto",
-                    "tools": [],
-                },
-                "subset": "my subset",
-                "split": "my split",
+        row = {
+            "repo": "astropy/astropy",
+            "instance_id": "my instance_id",
+            "base_commit": "my base_commit",
+            "patch": "my patch",
+            "test_patch": "my test_patch",
+            "problem_statement": "my problem_statement",
+            "hints_text": "",
+            "created_at": "my created_at",
+            "version": "4.3",
+            "FAIL_TO_PASS": "[]",
+            "PASS_TO_PASS": "[]",
+            "environment_setup_commit": "my environment_setup_commit",
+            "difficulty": "my difficulty",
+            "responses_create_params": {"input": []},
+            "response": {
+                "output": [],
+                "id": "",
+                "created_at": 0,
+                "model": "",
+                "object": "response",
+                "parallel_tool_calls": False,
+                "tool_choice": "auto",
+                "tools": [],
             },
-        )
+            "subset": "my subset",
+            "split": "my split",
+        }
+        seed, prepare = reference_inputs(row)
+        eval_sandbox.__aenter__.return_value = eval_sandbox
+        monkeypatch.setattr("resources_servers.swebench.app.borrow", AsyncMock(return_value=eval_sandbox))
+        first = client.post("/seed_session", json=seed)
+        assert first.status_code == 200
+        assert first.json()["sandbox_group"]["verifier_only"] and first.json().get("sandbox_access") is None
+        assert client.post("/prepare_sandbox", json=prepare).status_code == 200
+        res = client.post("/verify", json=row)
+        eval_sandbox.stop.assert_not_awaited()
+        server._create_sandbox.assert_not_awaited()
         assert res.status_code == 200
+        assert res.json()["reward"] == 1 and res.json()["model_patch"] == row["patch"]
         observation = res.json()["verifier_sandbox_observation"]
         wall_time_s = observation["wall_time_s"]
         assert wall_time_s >= 0
@@ -399,6 +427,12 @@ class TestVerdictMasking:
         monkeypatch.setattr("resources_servers.swebench.app.run_instance", fake_run_instance)
         observed = []
         monkeypatch.setattr("resources_servers.swebench.app.observe_failure", observed.append)
+        if golden:
+            sandbox = make_sandbox()
+            sandbox.__aenter__.return_value = sandbox
+            monkeypatch.setattr("resources_servers.swebench.app.borrow", AsyncMock(return_value=sandbox))
+            _, prepare = reference_inputs(VERIFY_BODY)
+            server._reference_workspaces["sid"] = SandboxAccess.model_validate(prepare["sandbox_access"])
         if not golden:
             # The agent's sandbox is gone: extracting the patch raises.
             server._session_id_to_sandbox["sid"] = make_sandbox(exec_error=RuntimeError("sandbox lost"))
@@ -559,7 +593,7 @@ class TestImageAssets:
             schema.model_validate(CHART_ROW | {"image_assets": {"test_patch": not_base64}})
 
     async def test_only_the_verifier_sandbox_receives_the_test_assets(self, monkeypatch: MonkeyPatch) -> None:
-        server = make_server()
+        server = make_server(golden=False)
         create = AsyncMock(
             return_value=make_sandbox(exec_result=SandboxExecResult(return_code=0, stdout="/testbed\n", stderr=""))
         )

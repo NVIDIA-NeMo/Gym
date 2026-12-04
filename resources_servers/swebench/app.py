@@ -26,12 +26,12 @@ from traceback import format_exc
 from typing import Any, ClassVar, Dict, Literal, Optional, Sequence, Tuple
 from uuid import uuid4
 
-from fastapi import Request
+from docker.models.containers import ExecResult
+from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field, JsonValue, field_validator
 from swebench.harness.run_evaluation import make_test_spec
 from swebench.harness.test_spec.test_spec import LATEST, TestSpec
 
-from docker.models.containers import ExecResult
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
@@ -44,6 +44,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import (
     AsyncSandbox,
+    SandboxAccess,
     SandboxResources,
     SandboxSpec,
     cpu_cap_env,
@@ -57,10 +58,13 @@ from nemo_gym.server_runtime import (
     BaseVerifyRequest,
     BaseVerifyResponse,
     CheckpointMode,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesSessionConflictError,
+    SandboxGroupSpec,
     StepType,
+    borrow,
     lost_session_verification,
 )
 from nemo_gym.trajectory import SandboxObservation
@@ -125,12 +129,14 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
     evaluation_spec_source: Literal["swebench_harness", "row"] = "swebench_harness"
 
     # Sandbox config
-    sandbox_provider: str
-    sandbox_config: Dict[str, Any]
+    sandbox_provider: str | None = None
+    sandbox_config: Dict[str, Any] = Field(default_factory=dict)
 
     clear_swebench_debug_logs: bool = True
 
     def model_post_init(self, context: Any, /) -> None:
+        if not self.is_verifying_golden_patch and not self.sandbox_provider:
+            raise ValueError("A checkpointed SWE-bench task deployment requires sandbox_provider")
         if self.is_verifying_golden_patch and self.clear_swebench_debug_logs:
             print("Turning off logs clear since `is_verifying_golden_patch=true`")
             self.clear_swebench_debug_logs = False
@@ -245,6 +251,7 @@ class DockerContainer(BaseModel):
     instance_id: str
 
     _inner_container: AsyncSandbox
+    _borrowed: bool = False
     _eval_return_code: Optional[int] = None
     _sandbox_error_type: Optional[str] = None
 
@@ -326,6 +333,9 @@ class DockerContainer(BaseModel):
             raise
 
     async def cleanup(self) -> None:
+        if self._borrowed:
+            # The Environment Server closes the verifier after collecting its result.
+            return
         try:
             await self._inner_container.stop()
         except Exception as exc:
@@ -407,6 +417,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         super().model_post_init(context)
 
         self._session_id_to_seed_head: Dict[str, str] = dict()
+        self._reference_workspaces: dict[str, SandboxAccess] = {}
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
         return resolved_without_openlayers_rendering_only(tasks)
@@ -464,23 +475,26 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         if verifier_session_id is not None:
             self._verifier_sandboxes[verifier_session_id] = eval_sandbox
 
-        async def _run_setup(sandbox: AsyncSandbox) -> None:
-            await patch_swebench_multilingual_sandbox(
-                test_spec.repo,
-                test_spec.instance_id,
-                sandbox,
-                overwrite_maven_settings=self.config.overwrite_maven_settings,
-            )
-            if test_assets:
-                with TemporaryDirectory(prefix="nemo-gym-swebench-test-assets-") as staging_dir:
-                    for index, asset in enumerate(test_assets):
-                        local_path = Path(staging_dir) / str(index)
-                        local_path.write_bytes(asset.content)
-                        await sandbox.upload(local_path, staged_test_asset_path(index))
-
-        await eval_sandbox.start_with_setup(eval_sandbox_spec, _run_setup)
-
+        await eval_sandbox.start_with_setup(
+            eval_sandbox_spec, lambda sandbox: self._prepare_image(sandbox, test_spec, test_assets)
+        )
         return eval_sandbox
+
+    async def _prepare_image(
+        self, sandbox: AsyncSandbox, test_spec: TestSpec | RowTestSpec, test_assets: Sequence[SWEBenchTestAsset]
+    ) -> None:
+        await patch_swebench_multilingual_sandbox(
+            test_spec.repo,
+            test_spec.instance_id,
+            sandbox,
+            overwrite_maven_settings=self.config.overwrite_maven_settings,
+        )
+        if test_assets:
+            with TemporaryDirectory(prefix="nemo-gym-swebench-test-assets-") as staging_dir:
+                for index, asset in enumerate(test_assets):
+                    local_path = Path(staging_dir) / str(index)
+                    local_path.write_bytes(asset.content)
+                    await sandbox.upload(local_path, staged_test_asset_path(index))
 
     def _make_test_spec(self, body: SWEBenchInstanceRequest) -> TestSpec | RowTestSpec:
         if self.config.evaluation_spec_source == "row":
@@ -528,6 +542,10 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         An episode seed returns ``sandbox_access`` with the serialized task sandbox and the image's working
         directory; an agent-run seed returns the sandbox handle.
         """
+        if self.config.is_verifying_golden_patch:
+            if not isinstance(body, ResourcesSeedSessionRequest):
+                raise HTTPException(422, "Reference grading requires an Environment Server episode")
+            return await self._seed_reference(request, body)
         if isinstance(body, ResourcesSeedSessionRequest):
             return await self.seed_task_sandbox_session(request, body, SWEBenchInstanceRequest)
         session_id = request.session[SESSION_ID_KEY]
@@ -543,6 +561,50 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
             return SWEBenchSeedSessionResponse(
                 sandbox_handle=self._session_id_to_sandbox[session_id]._handle.sandbox_id
             )
+
+    async def _seed_reference(
+        self, request: Request, body: ResourcesSeedSessionRequest
+    ) -> ResourcesSeedSessionResponse:
+        session_id = body.resources_session_id
+        async with self._locked_task_session(session_id) as record:
+            self._task_session_fences.raise_if_fenced(session_id)
+            if record.seed is not None and record.seed != body:
+                raise ResourcesSessionConflictError("The reference session is bound to another task")
+            if record.response is None:
+                task = SWEBenchInstanceRequest.model_validate(body.task_data)
+                spec = self._make_test_spec(task)
+                env = {}
+                patch_swebench_verified_env_vars(spec.repo, env)
+                record.seed = body.model_copy(deep=True)
+                record.task = task
+                record.response = ResourcesSeedSessionResponse(
+                    resources_session_id=session_id,
+                    verifier_mode="shared",
+                    sandbox_group=SandboxGroupSpec(
+                        image=spec.instance_image_key,
+                        env=env,
+                        verifier_only=True,
+                        use_image_workdir=True,
+                        prepare=True,
+                    ),
+                )
+                self._open_task_sessions[session_id] = monotonic() + self._session_lifetime_s()
+            request.session[SESSION_ID_KEY] = session_id
+            return record.response
+
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+        """Bind the private reference grader before receiving its verification call."""
+        async with self._locked_task_session(body.resources_session_id) as record:
+            if (
+                not self.config.is_verifying_golden_patch
+                or record.seed is None
+                or (record.seed.episode_id, record.seed.task_id, record.seed.task_data)
+                != (body.episode_id, body.task_id, body.task_data)
+            ):
+                raise ResourcesSessionConflictError("No matching SWE-bench reference session")
+            previous = self._reference_workspaces.setdefault(body.resources_session_id, body.sandbox_access)
+            if previous != body.sandbox_access:
+                raise ResourcesSessionConflictError("The reference session already has a grader workspace")
 
     async def _start_task_sandbox(self, session_id: str, body: SWEBenchInstanceRequest) -> str:
         """Create the task sandbox for ``session_id``, apply the anti-cheating setup, and return its WORKDIR.
@@ -583,6 +645,7 @@ Stderr:
 
     def _forget_task_sandbox_state(self, session_id: str) -> None:
         self._session_id_to_seed_head.pop(session_id, None)
+        self._reference_workspaces.pop(session_id, None)
 
     def _export_task_sandbox_state(self, session_id: str) -> dict[str, JsonValue]:
         # The commit a restored session's patch is captured against.
@@ -595,15 +658,29 @@ Stderr:
 
     async def verify(self, request: Request, body: SWEBenchVerifyRequest) -> SWEBenchVerifyResponse:
         """Grade the resources-owned sandbox, reusing the patch and verdict on an episode session's retries."""
+
+        async def grade() -> SWEBenchVerifyResponse:
+            if not self.config.is_verifying_golden_patch:
+                return await self._verify(request, body)
+            access = self._reference_workspaces.get(request.session[SESSION_ID_KEY])
+            if access is None:
+                raise ResourcesSessionConflictError(
+                    "SWE-bench reference grading requires a prepared environment workspace"
+                )
+            async with await borrow(access) as verifier:
+                return await self._verify(request, body, grader=verifier)
+
         return await self.verify_task_sandbox_session(
             request,
             body,
-            verify=lambda: self._verify(request, body),
+            verify=grade,
             lost_response=lambda reason, failure_kind: _lost_session_response(body, reason, failure_kind=failure_kind),
             allow_seedless=self.config.is_verifying_golden_patch,
         )
 
-    async def _verify(self, request: Request, body: SWEBenchVerifyRequest) -> SWEBenchVerifyResponse:
+    async def _verify(
+        self, request: Request, body: SWEBenchVerifyRequest, *, grader: AsyncSandbox | None = None
+    ) -> SWEBenchVerifyResponse:
         session_id = request.session[SESSION_ID_KEY]
         test_spec = self._make_test_spec(body)
         patch_extraction_failed = False
@@ -641,10 +718,14 @@ Stderr:
             await self.stop_task_sandbox_after_capture(session_id)
 
         verifier_sandbox_lifecycle_started_at = monotonic()
-        eval_sandbox = await self._create_sandbox(
-            test_spec, test_assets=body.test_assets(), verifier_session_id=session_id
-        )
-        self._verifier_sandboxes[session_id] = eval_sandbox
+        if grader is None:
+            eval_sandbox = await self._create_sandbox(
+                test_spec, test_assets=body.test_assets(), verifier_session_id=session_id
+            )
+            self._verifier_sandboxes[session_id] = eval_sandbox
+        else:
+            eval_sandbox = grader
+            await self._prepare_image(grader, test_spec, body.test_assets())
         eval_sandbox_start_time_taken = monotonic() - verifier_sandbox_lifecycle_started_at
 
         # One run id per grading: run_instance returns a report.json it finds in the run's log directory, so a verify
@@ -652,6 +733,7 @@ Stderr:
         run_id = f"{session_id}-{uuid4().hex[:8]}"
         mock_container = DockerContainer(id=run_id, instance_id=test_spec.instance_id)
         mock_container._inner_container = eval_sandbox
+        mock_container._borrowed = grader is not None
 
         # Res has 2 keys: completed (whether evaluation completed or not), resolved (whether the issue is resolved)
         start_time = time()

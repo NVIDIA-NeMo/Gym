@@ -230,20 +230,15 @@ def test_http_verify_masks_unavailable_session_without_creating_sandbox(session_
         grader.assert_not_awaited()
 
 
-def test_http_golden_patch_verify_does_not_require_seed(session_server):
+def test_reference_grade_requires_a_workspace_from_the_environment(session_server):
     server, _, _, grader = session_server
     server.config.is_verifying_golden_patch = True
     with TestClient(server.setup_webserver()) as client:
         response = client.post("/verify", json=VERIFY_BODY)
-        assert response.status_code == 200, response.text
-        result = response.json()
-        assert result["evaluation_completed"] is True
-        assert result["reward"] == 1
-        assert result["mask_sample"] is False
-        assert result["model_patch"] == VERIFY_BODY["patch"]
-        assert grader.await_args.kwargs["pred"]["model_patch"] == VERIFY_BODY["patch"]
-        grader.assert_awaited_once()
-        server._create_sandbox.assert_awaited_once()
+    assert response.status_code == 409
+    assert "prepared environment workspace" in response.json()["detail"]
+    grader.assert_not_awaited()
+    server._create_sandbox.assert_not_awaited()
 
 
 async def test_unknown_close_fences_late_seed_and_rejects_another_episode(session_server):

@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+config_paths:
+  - resources_servers/swebench/configs/swebench.yaml
+
+swebench_resources_server:
+  resources_servers:
+    swebench:
+      is_verifying_golden_patch: true
+      verified: false
+
+swebench_reference_environment:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: swebench_resources_server

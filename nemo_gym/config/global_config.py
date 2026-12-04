@@ -1559,6 +1559,12 @@ the check."""
                 if backend:
                     nested_terminal[name] = backend.get("name")
             block = entries.get("terminal_bench_2_1")
+            if (
+                block is None
+                and (classic := entries.get("swebench")) is not None
+                and classic.get("is_verifying_golden_patch")
+            ):
+                block = classic
             if isinstance(block, DictConfig) and block.get("sandbox_provider"):
                 resources[name] = block
         if not resources:

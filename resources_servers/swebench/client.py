@@ -41,8 +41,8 @@ async def main():
 
     server_client = ServerClient.load_from_global_config()
     result = await server_client.post(
-        server_name="swebench_resources_server",
-        url_path="/verify",
+        server_name="swebench_reference_environment",
+        url_path="/reverify",
         json=first_example,
     )
     print(json.dumps(await result.json(), indent=4))

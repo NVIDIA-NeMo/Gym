@@ -7,7 +7,7 @@ Data links: ?
 ### Start resources server
 ```bash
 gym env start \
-    --config resources_servers/swebench/configs/swebench.yaml \
+    --config resources_servers/swebench/configs/golden_patch.yaml \
     --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
     +swebench_resources_server.resources_servers.swebench.is_verifying_golden_patch=true
 ```
@@ -92,7 +92,7 @@ Dependencies
 With a top-level `checkpoint:` block and a sandbox provider that can snapshot (OpenSandbox), episode sessions take part
 in partial-rollout checkpoints: a commit snapshots each task sandbox, a restore forks it, and `/verify` grades the patch
 it captured once (`checkpoint_verify = "replay"`). On any other provider the server runs `restart_only`. Golden-patch
-grading (`is_verifying_golden_patch`) seeds no episode sessions and has nothing to checkpoint.
+grading (`is_verifying_golden_patch`) uses a private Environment Server workspace and can restart from its reference patch.
 
 Settings: `sandbox_checkpoint.parallelism`, `.snapshot_attempts` and `.snapshot_retry_delay_s`; a server that exports
 its sessions needs `checkpoint.state_dir`. See "Make a Resources Server Checkpointable" in the docs.

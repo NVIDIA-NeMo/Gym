@@ -7,6 +7,7 @@ terminal_bench_2_1_resources_server:
   resources_servers:
     terminal_bench_2_1:
       is_verifying_golden_patch: true
+      verified: false
 
 terminal_bench_2_1_reference_environment:
   environment_servers:
