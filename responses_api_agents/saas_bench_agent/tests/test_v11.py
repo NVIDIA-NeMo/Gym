@@ -56,12 +56,21 @@ def test_four_profiles_choose_actor_budgets_and_worker_contract(tmp_path, purpos
     assert visible["training_reward_mode"] == ("llm_judge" if purpose == "grpo" else "native")
     assert not visible["opencode_compaction_auto"] and not visible["opencode_compaction_prune"]
     env = agent._worker_environment(
-        {"NVIDIA_API_KEY": "private-judge-key", "HF_TOKEN": "private-model-token", "PATH": "/bin"}
+        {
+            "NVIDIA_API_KEY": "private-judge-key",
+            "HF_TOKEN": "private-model-token",
+            "PATH": "/bin",
+            "PMI_FD": "17",
+            "PMIX_SERVER_URI2": "stale-trainer-uri",
+            "SLURM_MPI_TYPE": "pmix",
+        }
     )
     if purpose == "grpo":
         assert "NVIDIA_API_KEY" not in env and "HF_TOKEN" not in env
     assert env["SAAS_NRT_ENROOT"] == "1"
     assert "OPENSANDBOX_API_KEY" not in env
+    assert "PMI_FD" not in env and "PMIX_SERVER_URI2" not in env
+    assert env["SLURM_MPI_TYPE"] == "none"
 
 
 def test_profile_mismatch_and_missing_grpo_inputs_fail_before_apps(tmp_path):

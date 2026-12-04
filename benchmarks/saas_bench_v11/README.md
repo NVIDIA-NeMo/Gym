@@ -13,6 +13,8 @@ cancellation. Evaluation grades the final app state before cleanup. GRPO instead
 runs the frozen-rubric LLM judge against saved rollout evidence after cleanup.
 The GRPO judge does not query the collected app-state API adapters.
 
+For the current ARM smoke procedure, see [evaluation and async qualification](qualification.md).
+
 For another cluster, use the [GRPO agent handoff](grpo-agent-handoff.md) and
 [separate pilot38 dataset/preparation handoff](grpo-dataset-handoff.md). The
 pilot dataset is distributed as a checksummed S3 asset, outside the Git tree.
@@ -139,7 +141,7 @@ provide the runtime prerequisites from PR5969. Inside each allocation, configure
 
 - `SAAS_BENCH_V11_RUNTIME`, `SAAS_BENCH_V11_DATASET` and a fresh
   `SAAS_BENCH_RUN_ROOT`; keep `SAAS_BENCH_CACHE_ROOT` on project storage.
-- `SAAS_BENCH_WORKER_PYTHON`: Python environment with Browser-Use 0.13.7 and the
+- `SAAS_BENCH_WORKER_PYTHON`: Python environment with Browser-Use 0.13.8 and the
   MCP/browser dependencies. `SAAS_BENCH_OPENCODE`: OpenCode executable 1.17.11.
 - `SAAS_BENCH_APP_IMAGES`, `SAAS_BENCH_ENROOT_HELPERS` (including static BusyBox),
   optional `SAAS_BENCH_ENROOT_PLATFORM_ROOT`, `SAAS_BENCH_CHROMIUM`,

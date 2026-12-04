@@ -124,7 +124,9 @@ class SaasV11Agent(SaasBenchAgent):
         return result
 
     def _worker_environment(self, env: dict[str, str]) -> dict[str, str]:
-        result = dict(env)
+        # Episode workers are independent processes, not ranks in the trainer's MPI job.
+        result = {name: value for name, value in env.items() if not name.startswith(("PMI_", "PMIX_"))}
+        result["SLURM_MPI_TYPE"] = "none"
         if self.config.purpose == "grpo":
             for name in list(result):
                 if re.search(r"(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD)(?:_|$)", name):
