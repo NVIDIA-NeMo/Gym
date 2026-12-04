@@ -494,14 +494,7 @@ def _check_host_resolved_values(raw: object, select: str | None, config_path: Pa
     from nemo_gym.orchestration.submit import host_resolved_values
 
     selected = {name.strip() for name in select.split(",")} if select is not None else None
-    found = [
-        value
-        for value in host_resolved_values(raw)
-        if selected is None
-        or value.path[:2] != ("driver", "benchmarks")
-        or len(value.path) < 3
-        or value.path[2] in selected
-    ]
+    found = host_resolved_values(raw, selected=selected)
 
     def describe(values: list) -> str:
         return ", ".join(f"{'.'.join(value.path)} (${{oc.env:{value.variable}}})" for value in values)
@@ -509,9 +502,12 @@ def _check_host_resolved_values(raw: object, select: str | None, config_path: Pa
     if secrets := [value for value in found if value.secret]:
         raise ConfigError(
             f"Submit config '{config_path}' reads secrets from this machine's environment: {describe(secrets)}. "
-            "Submit would write their values into the run's shareable record. Pass each one by reference instead: "
-            "`VAR: host:VAR` in an `env` mapping, and an escaped `\\${oc.env:VAR}` anywhere else, which the job "
-            "resolves from that `env`."
+            "Submit would write their values into the run's shareable record. Pass each one by reference instead. "
+            "In an `env` mapping, write `host:VAR`. In a benchmark's `run`, `prepare` or reverify `overrides`, add "
+            "`VAR: host:VAR` to `driver.env` and write `\\${oc.env:VAR}`, which the job resolves. Anywhere else, such "
+            "as a service's arguments or an export setting, add `VAR: host:VAR` to the `env` of the service or the "
+            "driver that uses it, so its process reads `VAR` from its environment, and leave the value out of the "
+            "field."
         )
     if others := [value for value in found if not value.secret]:
         print(

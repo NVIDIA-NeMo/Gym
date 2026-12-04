@@ -822,16 +822,20 @@ class TestEvalSubmitHostResolvedValues:
     def _env(self, monkeypatch):
         monkeypatch.setenv("GYM_TEST_SECRET", self.SECRET)
         monkeypatch.setenv("GYM_TEST_API_KEY", self.SECRET)
+        # Named like nothing, so only the key decides.
+        monkeypatch.setenv("GYM_TEST_VALUE", self.SECRET)
 
     @pytest.mark.parametrize(
         "run,env",
         [
             pytest.param({"judge.api_key": "${oc.env:GYM_TEST_SECRET}"}, None, id="key-names-a-credential"),
             pytest.param({"judge.endpoint": "${oc.env:GYM_TEST_API_KEY}"}, None, id="variable-names-a-secret"),
-            pytest.param({"tool_access": {"cookies": {"sid": "${oc.env:GYM_TEST_SECRET}"}}}, None, id="parent-key"),
-            pytest.param({"judge.api_keys": ["${oc.env:GYM_TEST_SECRET}"]}, None, id="list-under-a-credential-key"),
+            pytest.param({"tool_access": {"cookies": {"sid": "${oc.env:GYM_TEST_VALUE}"}}}, None, id="parent-key"),
+            pytest.param({"judge.api_keys": ["${oc.env:GYM_TEST_VALUE}"]}, None, id="list-under-a-credential-key"),
             pytest.param({}, {"JUDGE_API_KEY": "${oc.env:GYM_TEST_SECRET}"}, id="env-mapping"),
-            pytest.param({"judge.api_key": "${oc.env: 'GYM_TEST_SECRET' , unset}"}, None, id="spaces-quotes-default"),
+            pytest.param({"judge.api_key": "${oc.env: 'GYM_TEST_VALUE' , unset}"}, None, id="spaces-quotes-default"),
+            pytest.param({"judge.api_key": "${oc.env:GYM_TEST_VALUE,'{}'}"}, None, id="default-with-braces"),
+            pytest.param({"judge.api_key": "${_judge.key}"}, None, id="through-a-scratch-value"),
         ],
     )
     @pytest.mark.parametrize("resolve_only", [False, True])
@@ -839,9 +843,11 @@ class TestEvalSubmitHostResolvedValues:
         self, tmp_path, monkeypatch, capsys, run, env, resolve_only
     ):
         captured = _capture_submit(monkeypatch)
+        config_path = _config_with(tmp_path, run=run, env=env)
+        config_path.write_text(config_path.read_text() + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n")
 
         with pytest.raises(SystemExit):
-            _eval_submit(_args(_config_with(tmp_path, run=run, env=env), resolve_only=resolve_only), overrides=[])
+            _eval_submit(_args(config_path, resolve_only=resolve_only), overrides=[])
 
         out = " ".join(capsys.readouterr().out.split())
         assert "reads secrets from this machine's environment" in out and "host:VAR" in out
@@ -874,8 +880,11 @@ class TestEvalSubmitHostResolvedValues:
 
         _eval_submit(_args(_config_with(tmp_path, run=run, env=env)), overrides=[])
 
-        assert "config" in captured
         assert capsys.readouterr().err == ""
+        submitted = captured["config"].model_dump()
+        assert self.SECRET not in json.dumps(submitted) or env == {"JUDGE_API_KEY": "host:GYM_TEST_SECRET"}
+        if "judge.api_key" in run:
+            assert submitted["driver"]["benchmarks"]["gsm8k"]["run"]["judge.api_key"] == "${oc.env:GYM_TEST_SECRET}"
 
     def test_a_value_not_named_like_a_secret_is_submitted_with_a_note(self, tmp_path, monkeypatch, capsys):
         captured = _capture_submit(monkeypatch)
@@ -888,10 +897,18 @@ class TestEvalSubmitHostResolvedValues:
         assert "driver.benchmarks.gsm8k.run.data_root (${oc.env:GYM_TEST_ROOT})" in err
         assert "/data/root" not in err
 
-    def test_a_benchmark_left_out_by_select_is_not_checked(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(
+        "other",
+        [
+            pytest.param({"run": {"judge.api_key": "${oc.env:GYM_TEST_SECRET}"}}, id="own-value"),
+            pytest.param({"run": {"judge.api_key": "${_judge.key}"}}, id="scratch-value-it-uses"),
+        ],
+    )
+    def test_a_benchmark_left_out_by_select_is_not_checked(self, tmp_path, monkeypatch, other):
         captured = _capture_submit(monkeypatch)
-        benchmarks = {"gsm8k": {}, "other": {"run": {"judge.api_key": "${oc.env:GYM_TEST_SECRET}"}}}
+        config_path = _config_with(tmp_path, benchmarks={"gsm8k": {}, "other": other})
+        config_path.write_text(config_path.read_text() + "_judge:\n  key: ${oc.env:GYM_TEST_SECRET}\n")
 
-        _eval_submit(_args(_config_with(tmp_path, benchmarks=benchmarks), select="gsm8k"), overrides=[])
+        _eval_submit(_args(config_path, select="gsm8k"), overrides=[])
 
         assert list(captured["config"].driver.benchmarks) == ["gsm8k"]

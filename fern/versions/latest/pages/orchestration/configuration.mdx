@@ -27,7 +27,9 @@ env:
 
 `VAR` must be a valid environment variable name. `host:` values are resolved when the config is validated, so they must be set for `--resolve-only` too. In the persisted `resolved-config.yaml` and `gym-job.json` the original `host:VAR` reference is written back, not the secret.
 
-Any other field reads a secret from the job's `env` with an escaped `\${oc.env:VAR}`, which the job resolves, so the record keeps the reference. An unescaped value that is just `${oc.env:VAR}` resolves on the submitting machine and its value is written into the record. `gym eval submit` refuses one when its key, its parent's key or `VAR` is named like a credential, and prints a note for any other.
+A benchmark's `run`, `prepare` and reverify `overrides` are read again by the job, so they can take a secret from `driver.env` with an escaped `\${oc.env:VAR}`, and the record keeps the reference. A service or an exporter reads its secret from its own environment: put it in that service's `env`, or in `driver.env`, and leave it out of its arguments and settings.
+
+An unescaped value that is just `${oc.env:VAR}`, with or without a default, resolves on the submitting machine, and its value is written into the record. That includes a scratch value such a field uses. `gym eval submit` refuses one when its key, its parent's key, the key of a field that uses it, or `VAR` is named like a credential, and prints a note for any other.
 
 ## services
 

@@ -101,11 +101,12 @@ def test_submit_allows_resumable_on_supporting_executor(monkeypatch: MonkeyPatch
         ("${oc.env: VAR }", "VAR"),
         ("${oc.env:'VAR'}", "VAR"),
         ("${oc.env:VAR,fallback}", "VAR"),
+        ("${oc.env:VAR,'{}'}", "VAR"),
+        ("${oc.env:VAR,${oc.env:OTHER}}", "VAR"),
         ("\\${oc.env:VAR}", None),
         ("lit:${oc.env:VAR}", None),
         ("http://${oc.env:VAR}:8000", None),
         ("${oc.env:VAR}${oc.env:OTHER}", None),
-        ("${oc.env:VAR,${oc.env:OTHER}}", None),
         ("${oc.decode:VAR}", None),
     ],
 )
@@ -129,3 +130,31 @@ def test_a_host_resolved_value_is_secret_by_its_key_or_its_variable(key, variabl
     [value] = submit_module.host_resolved_values({"run": {key: f"${{oc.env:{variable}}}"}})
 
     assert value.secret is secret
+
+
+def test_a_value_counts_when_the_submitted_config_uses_it():
+    raw = {
+        "_judge": {"key": "${oc.env:JUDGE}", "unused": "${oc.env:UNUSED_KEY}"},
+        "_plain": {"root": "${oc.env:ROOT}"},
+        "driver": {
+            "benchmarks": {
+                "kept": {
+                    "run": {"judge.api_key": "${_judge.key}", "data": "${_plain}", "escaped": "\\${_judge.unused}"}
+                },
+                "left_out": {"run": {"judge.api_key": "${oc.env:LEFT_OUT_KEY}", "own": "${_judge.unused}"}},
+            }
+        },
+    }
+
+    values = submit_module.host_resolved_values(raw, selected={"kept"})
+
+    assert [(value.path, value.variable, value.secret) for value in values] == [
+        (("_judge", "key"), "JUDGE", True),
+        (("_plain", "root"), "ROOT", False),
+    ]
+    assert {value.variable for value in submit_module.host_resolved_values(raw)} == {
+        "JUDGE",
+        "ROOT",
+        "LEFT_OUT_KEY",
+        "UNUSED_KEY",
+    }
