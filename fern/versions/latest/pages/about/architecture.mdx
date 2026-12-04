@@ -103,7 +103,7 @@ Manages environment-specific tools, per-task state isolation, and verification f
 - **Environment-Specific Tools** — capabilities the environment provides to any agent (e.g., code execution, database queries, API calls)
 - **State Isolation** — each rollout gets its own session, so attempts never interfere with each other. Environments range from lightweight (verify a math answer, no setup needed) to heavyweight (provision a Docker container with a specific repo checkout for SWE-Bench-style tasks).
 - **Verification** — scoring logic that evaluates the agent's output and returns a reward
-- **Sandbox ownership** — when a task needs an isolated runtime, the Resources Server usually creates the sandbox and passes the agent a handle to it. When an Environment Server drives agent sessions, the agent borrows the sandbox and never destroys it; some agents behind `legacy_agent` still stop it themselves. The Resources Server decides whether to verify in the same sandbox or in a fresh one, and destroys each sandbox it owns. This keeps the benchmark's verification policy the same no matter which agent runs the task.
+- **Task workspaces and grading** — the Environment Server creates and closes the task sandbox. The Agent and Resources Server receive a connection to run the harness, prepare files, or inspect results. A benchmark that grades in a separate sandbox describes that requirement to the Environment Server, which also owns the grader.
 
 ## Where Tools Live
 

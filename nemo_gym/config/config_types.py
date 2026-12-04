@@ -70,6 +70,7 @@ WORKSPACE_TRIAL_PACKAGES = {
     "vcqa_agent": "vcqa",
     "pinchbench": "pinchbench",
     "saas_bench_agent": "saas_bench",
+    "osworld_agent": "osworld_trial",
     "harness_agent": "harness_trial",
     "cvdp_agent": "cvdp_harness",
     "swe_agents": "swe_agents",

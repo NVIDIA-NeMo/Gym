@@ -1,5 +1,7 @@
 # OSWorld Responses API Agent
 
+The Agent serves rollout requests and aggregate metrics. Its Environment Server runs Ray and creates and closes the desktop. The decoupled desktop profile uses the worker pool behind the OSWorld Resources endpoint.
+
 The OSWorld agent runs complete desktop-computer tasks through NeMo Gym. The
 agent and benchmark stay in the Gym process; only the OSWorld desktop
 container/VM lifecycle moves into Gym Docker Sandbox. Each `/run` request
@@ -692,7 +694,7 @@ python3 prepare.py \
 # prepare.py prints these commands with the exact configured venv path.
 gym env prefetch
 bash ../../responses_api_agents/osworld_agent/install_optional_runtime_deps.sh \
-  ../../responses_api_agents/osworld_agent/.venv
+  ../../environment_servers/osworld_trial/.venv
 
 # Terminal 1: start configured servers.
 gym env start

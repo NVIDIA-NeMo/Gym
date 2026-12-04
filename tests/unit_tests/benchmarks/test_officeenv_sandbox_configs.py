@@ -108,6 +108,14 @@ def check_harness(resolved: dict, harness: str) -> None:
     if binding["max_concurrent_episodes"] is not None:
         assert binding["max_concurrent_episodes"] == settings["concurrency"]  # its own harness's cap
     server = resolved[resources_server_of(harness)]["resources_servers"]["officeenv_sandbox"]
+    workspace = server["workspace_environment"]
+    assert workspace == {
+        "type": "environment_servers",
+        "name": f"{resources_server_of(harness)}_workspace_environment",
+    }
+    owner = resolved[workspace["name"]]["environment_servers"]["officeenv_sandbox"]
+    assert "sandbox_provider" not in server and owner["sandbox_provider"] == "sandbox"
+    assert owner["resources_name"] == resources_server_of(harness)
     # The MCP endpoint lists itself under a company's name, never an instance's
     assert server["mcp_server_name"] == "company" and server["expose_tools_over_mcp"]
     assert server["sandbox_config"].get("mcp_tool_prefix", "") == (prefix or "")
@@ -121,7 +129,8 @@ def test_each_harness_config_names_its_instances_after_its_harness(harness: str)
 
     check_harness(resolved, harness)
     instances = [f"officeenv_sandbox_{harness}_{kind}" for kind in ("resources_server", "agent", "environment_server")]
-    assert sorted(started) == sorted(["policy_model", *instances])
+    owner = f"{resources_server_of(harness)}_workspace_environment"
+    assert sorted(started) == sorted(["policy_model", owner, *instances])
     check_no_shared_server(started, resolved)
     assert not GENERIC & set(resolved) and "oe" not in resolved
 
@@ -163,7 +172,8 @@ def test_the_harness_configs_compose_in_one_run_without_overriding_each_other() 
     servers = [resources_server_of(harness) for harness in HARNESSES]
     agents = [f"officeenv_sandbox_{harness}_agent" for harness in HARNESSES]
     environments = [f"officeenv_sandbox_{harness}_environment_server" for harness in HARNESSES]
-    assert sorted(started) == sorted(["policy_model", *servers, *agents, *environments])
+    owners = [f"{server}_workspace_environment" for server in servers]
+    assert sorted(started) == sorted(["policy_model", *servers, *agents, *environments, *owners])
     check_no_shared_server(started, resolved)  # no idle episodes' server beside the six harnesses'
     assert not GENERIC & set(resolved)
     # A row that names a harness's agent reaches that harness's environment server, the one that fronts it
@@ -239,7 +249,7 @@ def test_the_episodes_config_runs_its_server_on_its_own() -> None:
     # harness to it.
     started, _, resolved = resolve(f"{CONFIGS}/officeenv_sandbox_episodes.yaml", DOCKER)
 
-    assert sorted(started) == sorted(["policy_model", SHARED])
+    assert sorted(started) == sorted(["policy_model", SHARED, f"{SHARED}_workspace_environment"])
     server = resolved[SHARED]["resources_servers"]["officeenv_sandbox"]
     assert server["mcp_server_name"] == "company" and server["sandbox_config"]["image"] == "officeenv-sandbox:pilot"
 

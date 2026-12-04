@@ -13,17 +13,13 @@ import json
 import os
 from types import SimpleNamespace
 from typing import Any, Dict, List, Literal, Optional
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import ray
 from fastapi.testclient import TestClient
 
-from nemo_gym.client import ServerClient
-from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest, ModelServerRef
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-from responses_api_agents.osworld_agent.app import (
-    OSWorldAgent,
+from environment_servers.osworld_trial.app import (
     OSWorldAgentConfig,
     OSWorldRunRequest,
     OSWorldVerifyResponse,
@@ -40,6 +36,12 @@ from responses_api_agents.osworld_agent.app import (
     _resolve_run_rollout_purpose,
     _validate_runner_runtime,
 )
+from environment_servers.osworld_trial.app import (
+    OSWorldWorkspaces as OSWorldAgent,
+)
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest, ModelServerRef
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.osworld_agent.client import EPISODE_END_KINDS
 from responses_api_agents.osworld_agent.rollout_outcome import (
     LEGACY_RUNTIME_ADMISSION_POLICY_ID,
@@ -1538,7 +1540,7 @@ class TestApp:
                 server_client=MagicMock(spec=ServerClient),
             )
 
-    @patch("responses_api_agents.osworld_agent.app.load_attr")
+    @patch("environment_servers.osworld_trial.app.load_attr")
     def test_startup_validates_runner_in_agent_runtime(self, mock_load_attr) -> None:
         agent = OSWorldAgent(
             config=make_config(
@@ -1551,7 +1553,7 @@ class TestApp:
         assert agent.sem is not None
         mock_load_attr.assert_called_once_with("custom_runtime.M3Agent")
 
-    @patch("responses_api_agents.osworld_agent.app.load_attr")
+    @patch("environment_servers.osworld_trial.app.load_attr")
     def test_pointer_startup_disables_unconfigured_parallel_tools(self, mock_load_attr, monkeypatch) -> None:
         monkeypatch.delenv("PARALLEL_API_KEY", raising=False)
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -1647,27 +1649,35 @@ class TestApp:
         with pytest.raises(NotImplementedError):
             await agent.responses(NeMoGymResponseCreateParamsNonStreaming(input=[], temperature=1.0, top_p=0.9))
 
-    def test_endpoints_registration(self) -> None:
+    def test_endpoints_registration(self, monkeypatch) -> None:
+        from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
+
+        monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "test-owner")
         agent = OSWorldAgent(config=make_config(), server_client=MagicMock(spec=ServerClient))
         app = agent.setup_webserver()
         client = TestClient(app, raise_server_exceptions=False)
 
         # /v1/responses raises NotImplementedError -> 500 (not 404).
-        resp = client.post("/v1/responses", json={"input": [], "temperature": 1.0, "top_p": 0.9})
+        resp = client.post(
+            "/v1/responses",
+            headers={"Authorization": "Bearer test-owner"},
+            json={"input": [], "temperature": 1.0, "top_p": 0.9},
+        )
         assert resp.status_code == 500
 
         # /run is registered (anything other than 404 satisfies registration).
         run_resp = client.post("/run", json={})
         assert run_resp.status_code != 404
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     def test_http_run_recovers_evaluation_rollout_purpose_from_metadata(
         self,
         mock_to_thread,
         mock_remote,
         mock_get_first_server_config_dict,
+        monkeypatch,
     ) -> None:
         """Exercise the real FastAPI/Pydantic boundary used by NeMo-RL."""
         assert "rollout_purpose" in OSWorldRunRequest.__annotations__
@@ -1709,7 +1719,34 @@ class TestApp:
         payload.pop("rollout_purpose")
         payload["responses_create_params"]["metadata"] = {"nemo_rl_rollout_purpose": "evaluation"}
 
-        response = TestClient(agent.setup_webserver()).post("/run", json=payload)
+        from nemo_gym.agents.workspace_trial import WorkspaceTrialAgentConfig
+        from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
+        from responses_api_agents.osworld_agent.app import OSWorldAgent as PublicOSWorld
+
+        monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "desktop-test")
+        private = TestClient(agent.setup_webserver())
+        assert private.post("/run", json=payload).status_code == 403
+        transport = MagicMock(spec=ServerClient)
+
+        async def forward(*, server_name, url_path, data, params, headers, cookies, **options):
+            assert server_name == "desktop_owner" and options["_resend_after_disconnect"] is False
+            reply = private.post(url_path, params=params, headers=headers, content=data, cookies=cookies)
+            return SimpleNamespace(
+                status=reply.status_code, headers=reply.headers, read=AsyncMock(return_value=reply.content)
+            )
+
+        transport.post = forward
+        interface = PublicOSWorld(
+            config=WorkspaceTrialAgentConfig(
+                name="public",
+                host="127.0.0.1",
+                port=8123,
+                entrypoint="app.py",
+                workspace_environment={"type": "environment_servers", "name": "desktop_owner"},
+            ),
+            server_client=transport,
+        )
+        response = TestClient(interface.setup_webserver()).post("/run", json=payload)
 
         assert response.status_code == 200
         payload = response.json()
@@ -1753,8 +1790,8 @@ class TestApp:
         assert "osworld_error" in response.verifier_metadata
         assert "No 'osworld_task'" in response.verifier_metadata["osworld_error"]
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_successful_execution(
         self,
@@ -1896,8 +1933,8 @@ class TestApp:
                 model_name="policy-model",
             )
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_forwards_required_rollout_env_to_ray_child(
         self,
@@ -1927,8 +1964,8 @@ class TestApp:
         assert {name: runtime_env["env_vars"][name] for name in expected_env} == expected_env
         assert "NEMO_GYM_CONFIG_DICT" not in runtime_env["env_vars"]
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_resolves_named_gym_sandbox_config_to_plain_ray_payload(
         self,
@@ -1975,8 +2012,8 @@ class TestApp:
         assert runner_kwargs["vm_path"] == "/assets/Ubuntu.qcow2"
         assert runner_kwargs["sandbox_vm_path"] is None
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_applies_osworld_scoped_opensandbox_create_budget(
         self,
@@ -2012,8 +2049,8 @@ class TestApp:
             }
         }
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_proxy_required_task_runs_directly_when_proxy_is_disabled(
         self,
@@ -2040,7 +2077,7 @@ class TestApp:
         assert response.verifier_metadata["osworld_proxy_enabled"] is False
         assert response.verifier_metadata["osworld_proxy_configured"] is False
 
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     async def test_proxy_required_task_is_masked_in_explicit_strict_mode(self, mock_remote) -> None:
         task = {**DEFAULT_OSWORLD_TASK, "proxy": True}
         agent = OSWorldAgent(
@@ -2056,8 +2093,8 @@ class TestApp:
         assert response.verifier_metadata["osworld_proxy_enabled"] is False
         mock_remote.options.assert_not_called()
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_proxy_required_task_can_run_directly_when_explicitly_allowed(
         self,
@@ -2083,7 +2120,7 @@ class TestApp:
         assert response.verifier_metadata["osworld_proxy_required"] is True
         assert response.verifier_metadata["osworld_proxy_enabled"] is False
 
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     async def test_direct_proxy_mode_rejects_remote_resources_before_ray(self, mock_remote) -> None:
         task = {**DEFAULT_OSWORLD_TASK, "proxy": True}
         agent = OSWorldAgent(
@@ -2101,8 +2138,8 @@ class TestApp:
         assert "remote Resources Server" in response.verifier_metadata["osworld_error"]
         mock_remote.options.assert_not_called()
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_proxy_enable_env_validates_and_reaches_ray(
         self,
@@ -2151,8 +2188,8 @@ class TestApp:
         assert response.mask_sample is True
         assert response.verifier_metadata["osworld_termination_reason"] == "proxy_configuration_error"
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_ray_failure_returns_empty_response(
         self,
@@ -2174,9 +2211,9 @@ class TestApp:
         assert "RuntimeError" in response.verifier_metadata["osworld_error"]
         assert "docker daemon unreachable" in response.verifier_metadata["osworld_error"]
 
-    @patch("responses_api_agents.osworld_agent.app.ray.cancel")
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.ray.cancel")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_end_to_end_timeout_cancels_ray_task_and_masks_sample(
         self,
@@ -2201,9 +2238,9 @@ class TestApp:
         assert response.verifier_metadata["osworld_termination_reason"] == "task_timeout"
         assert response.verifier_metadata["osworld_error"] == ("task_timeout exceeded (12s) during end-to-end rollout")
 
-    @patch("responses_api_agents.osworld_agent.app.ray.cancel")
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.ray.cancel")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_end_to_end_timeout_force_cancels_after_cleanup_grace(
         self,
@@ -2229,8 +2266,8 @@ class TestApp:
         assert response.mask_sample is True
         assert response.verifier_metadata["osworld_termination_reason"] == "task_timeout"
 
-    @patch("responses_api_agents.osworld_agent.app.get_first_server_config_dict")
-    @patch("responses_api_agents.osworld_agent.app._run_osworld_task_remote")
+    @patch("environment_servers.osworld_trial.app.get_first_server_config_dict")
+    @patch("environment_servers.osworld_trial.app._run_osworld_task_remote")
     @patch("asyncio.to_thread")
     async def test_run_partial_score_thresholds_to_zero(
         self,
@@ -2294,7 +2331,7 @@ def _child_result(**fields: Any) -> SimpleNamespace:
 
 
 def _run_child(fake_run_osworld_task: Any, completions: list[Any]) -> Dict[str, Any]:
-    from responses_api_agents.osworld_agent.app import _run_osworld_task_remote
+    from environment_servers.osworld_trial.app import _run_osworld_task_remote
 
     client = MagicMock()
     client.chat.completions.create.side_effect = completions
@@ -2307,7 +2344,7 @@ def _run_child(fake_run_osworld_task: Any, completions: list[Any]) -> Dict[str, 
         "top_p": None,
     }
     with (
-        patch("responses_api_agents.osworld_agent.app._build_policy_openai_client", return_value=client),
+        patch("environment_servers.osworld_trial.app._build_policy_openai_client", return_value=client),
         patch("responses_api_agents.osworld_agent.client.run_osworld_task", side_effect=fake_run_osworld_task),
     ):
         return _run_osworld_task_remote._function({"id": "test-task-001"}, runner_kwargs)
@@ -2361,7 +2398,7 @@ def test_child_result_usage_is_unknown_when_the_runner_calls_its_own_model_clien
 def test_policy_usage_treats_a_malformed_usage_block_as_unknown() -> None:
     from openai.types.completion_usage import CompletionUsage
 
-    from responses_api_agents.osworld_agent.app import _PolicyUsage
+    from environment_servers.osworld_trial.app import _PolicyUsage
 
     policy_usage = _PolicyUsage()
     # The SDK builds responses without validating them, so a provider's partial usage block arrives as-is.

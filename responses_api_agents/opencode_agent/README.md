@@ -48,11 +48,9 @@ Restrict tools with `permission` rules, not a `tools` map: OpenCode 1.17.11 and 
 a `tools` map names before the permission map's `"*"` rule and applies the last matching rule,
 so `"*": allow` then overrides every rule for those keys (naming `bash` voids every command filter).
 
-Other flat-row benchmarks keep the `opencode_sandboxed_agent` entrypoint and configuration for their
-Resources-owned lifecycle. HLE and APEX Shortlist run this agent from their plain-named OpenCode presets, with
+Other flat-row benchmarks keep the `opencode_sandboxed_agent` entrypoint and borrow their task workspace from the Environment Server. HLE and APEX Shortlist run this agent from their plain-named OpenCode presets, with
 `configs/profiles/offline_science.yaml`; their `*_legacy_agent` presets keep the deprecated agent.
-BrowseComp's `benchmarks/browsecomp/configs/browsecomp_opencode.yaml` runs this agent in the sandbox that
-`opencode_search` lends, with owner-staged plugins, `compaction.reserved` and `exclude_compaction_summaries`. The
+BrowseComp's `benchmarks/browsecomp/configs/browsecomp_opencode.yaml` runs this agent in the workspace its Environment Server lends, with owner-staged plugins, `compaction.reserved` and `exclude_compaction_summaries`. The
 other BrowseComp OpenCode preset, `browsecomp_opencode_legacy_agent.yaml`, keeps the deprecated agent; the
 BrowseComp README lists how the two differ.
 
@@ -395,7 +393,7 @@ local/session score parity or migrate existing benchmark defaults.
 
 ## Multi-turn continuation
 
-Seed an owned or borrowed sandbox session with `continuation: {mode: resume_harness_session}`.
+Seed a session in the borrowed workspace with `continuation: {mode: resume_harness_session}`.
 Call the existing `/v1/responses` endpoint with an ordinary Responses request and
 `x-ng-agent-activation: 1`, then increment the header for each new user message.
 Use the session cookie returned by seed. Checkpointed calls require the
