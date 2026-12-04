@@ -172,6 +172,38 @@ def _run_import_subprocess(args: list[str], *, cwd: Path, pythonpath: list[Path]
 
 
 class TestImportPrecedence:
+    @pytest.mark.parametrize("mode", ["PYTHONPATH", "sys.path"])
+    @pytest.mark.parametrize("other_editable", [False, True])
+    def test_checkout_stays_ahead_of_another_gym_install(
+        self, tmp_path: Path, installed_gym: Path, mode: str, other_editable: bool
+    ) -> None:
+        checkout = tmp_path / "checkout"
+        shutil.copytree(PARENT_DIR / "nemo_gym", checkout / "nemo_gym", ignore=shutil.ignore_patterns("__pycache__"))
+        (checkout / "pyproject.toml").touch()
+        if other_editable:
+            (installed_gym / "pyproject.toml").touch()
+        for root in (checkout, installed_gym):
+            component = root / "resources_servers" / "simpleqa"
+            component.mkdir(parents=True)
+            (component / "__init__.py").touch()
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+        code = dedent(f"""
+            import sys
+            from pathlib import Path
+            if {mode!r} == "sys.path":
+                sys.path.insert(0, {str(checkout)!r})
+            import nemo_gym
+            assert nemo_gym.__file__ == {str(checkout / "nemo_gym" / "__init__.py")!r}
+            import resources_servers.simpleqa as component
+            assert component.__file__ == {str(checkout / "resources_servers/simpleqa/__init__.py")!r}
+            first = list(sys.path)
+            nemo_gym._augment_sys_path()
+            assert sys.path == first
+        """)
+        pythonpath = [checkout, installed_gym] if mode == "PYTHONPATH" else [installed_gym]
+        _run_import_subprocess(["-P", "-S", "-c", code], cwd=cwd, pythonpath=pythonpath)
+
     def test_source_checkout_keeps_cwd_override(self, tmp_path: Path) -> None:
         source = tmp_path / "source"
         shutil.copytree(PARENT_DIR / "nemo_gym", source / "nemo_gym", ignore=shutil.ignore_patterns("__pycache__"))
