@@ -333,16 +333,20 @@ async def test_deadline_covers_sending_to_an_unresponsive_worker(tmp_path: Path,
         assert (await _run(tools, "3"))["result"] == "3"
 
 
-async def test_a_stale_response_is_discarded_before_the_next_call(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("reply", ["stale", "too_deep"])
+async def test_an_unusable_reply_restarts_the_worker(tmp_path: Path, monkeypatch, reply: str) -> None:
     async with _tools(tmp_path) as tools:
         await _run(tools, "x = 1")
 
-        async def old_reply(*args: Any) -> dict[str, Any]:
+        def decode(_: bytes) -> dict[str, Any]:
+            if reply == "too_deep":
+                raise RecursionError
             return {"id": "previous", "ok": True, "out": "", "err": "", "res": "old"}
 
         with monkeypatch.context() as patch:
-            patch.setattr(python_tool_client, "_receive", old_reply)
-            assert "worker stopped" in (await _run(tools, "1"))["error_message"]
+            patch.setattr(python_tool_client.json, "loads", decode)
+            output, _ = await tools.call("execute_python", {"code": "1"})
+        assert "worker stopped" in json.loads(output)["error_message"]
         assert (await _run(tools, "3"))["result"] == "3"
 
 

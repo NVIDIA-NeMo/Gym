@@ -64,7 +64,7 @@ async def _receive(process: asyncio.subprocess.Process) -> dict[str, Any] | None
         if length > 40 * 1024 * 1024:
             return None
         message = json.loads(await process.stdout.readexactly(length))
-    except (asyncio.IncompleteReadError, ValueError):
+    except (asyncio.IncompleteReadError, ValueError, RecursionError):
         return None
     return message if isinstance(message, dict) else None
 
