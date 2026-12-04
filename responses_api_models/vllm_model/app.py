@@ -947,6 +947,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
         if self.is_responses_native:
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
+                "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
@@ -1567,8 +1568,6 @@ class VLLMModel(SimpleResponsesAPIModel):
         if self.config.return_token_id_information:
             raise NotImplementedError
         if self.config.replace_developer_role_with_system:
-            raise NotImplementedError
-        if self.config.fold_nonleading_system_messages:
             raise NotImplementedError
         if not self.config.sequential_reasoning_allowed:
             raise NotImplementedError

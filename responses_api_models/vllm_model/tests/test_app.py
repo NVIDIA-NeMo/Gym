@@ -9311,10 +9311,9 @@ class TestFoldNonleadingSystemMessages:
         result = model._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
         assert [m["role"] for m in result["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
 
-    async def test_responses_native_rejects_fold(self) -> None:
-        model = self._model(fold_nonleading_system_messages=True, is_responses_native=True)
-        with raises(NotImplementedError):
-            await model._responses_native(MagicMock(), NeMoGymResponseCreateParamsNonStreaming(input="hi"))
+    def test_responses_native_rejects_fold(self) -> None:
+        with raises(ValueError, match="fold_nonleading_system_messages applies to the Chat Completions conversion"):
+            self._model(fold_nonleading_system_messages=True, is_responses_native=True)
 
 
 def _control_url_config(**overrides: Any) -> VLLMModelConfig:
