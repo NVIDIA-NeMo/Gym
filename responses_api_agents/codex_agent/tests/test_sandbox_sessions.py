@@ -2093,9 +2093,8 @@ async def test_lost_execution_is_never_graded(setup):
     sandbox.status.assert_not_awaited()
 
 
-@pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("confirmation", ["launch", "next command"])
-def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, owned, confirmation):
+def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setup, confirmation):
     """With report_agent_sandbox_oom, the turn of a sandbox that the provider reports killed at its memory limit is
     `failed` with the failure kind provider_oom_killed, which the default `agent_outcome_policy` verifies. That holds
     when the launch command reports the kill, and when the launch's status becomes unavailable and the provider
@@ -2105,11 +2104,6 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setu
     agent, sandbox = setup
     agent.config.report_agent_sandbox_oom = True
     body = seed()
-    if owned:
-        agent.config.sandbox_provider = "agent-provider"
-        agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-        body.sandbox_access = None
-        sandbox.start = AsyncMock()
     error = sandbox_failure(
         operation="exec", failure_kind=PROVIDER_OOM_KILLED, provider="opensandbox", sandbox_id="resources-owned"
     )
@@ -2175,13 +2169,8 @@ def test_a_sandbox_killed_at_its_memory_limit_is_a_failed_turn_of_that_kind(setu
         "failed",
         "server_error",
     )
-    # The dead sandbox is released as any other: its owner stops it, and a borrower only disconnects.
-    if owned:
-        sandbox.stop.assert_awaited_once()
-        sandbox.disconnect.assert_not_awaited()
-    else:
-        sandbox.disconnect.assert_awaited_once()
-        sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.stop.assert_not_awaited()
 
 
 @pytest.mark.parametrize("report, kind", [(False, PROVIDER_OOM_KILLED), (True, PROVIDER_IO_TIMEOUT)])

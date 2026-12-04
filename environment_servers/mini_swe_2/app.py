@@ -668,8 +668,6 @@ class MiniSWEWorkspaces(WorkspaceTrialServer[MiniSWEAgentRunRequest]):
             if output_dir == root or not output_dir.is_relative_to(root):
                 raise HTTPException(422, "The result path must stay within the configured results directory")
             output_file_dir = str(output_dir)
-            config_path = mini_swe_config_path
-            should_write_config = bool(model_kwargs)
             if self.config.sandbox_provider is None:
                 raise ValueError("mini_swe_agent_2 requires sandbox_provider")
             resolved_sandbox_provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
@@ -685,17 +683,19 @@ class MiniSWEWorkspaces(WorkspaceTrialServer[MiniSWEAgentRunRequest]):
                 # Provider defaults first; the agent's own spec metadata wins on conflict.
                 instance_spec["metadata"] = {**provider_default_metadata, **(instance_spec.get("metadata") or {})}
             config["environment"]["spec"] = instance_spec
-            should_write_config = True
-
-            if should_write_config:
-                config_output_dir = Path(output_file_dir) / "_configs"
-                config_output_dir.mkdir(parents=True, exist_ok=True)
-                config_path = config_output_dir / f"{instance_id}.sandbox.yaml"
-                # Repeats of one instance share this path and rewrite it per
-                # rollout; replace atomically so a reader never sees it empty.
-                tmp_path = config_path.with_name(f"{config_path.name}.{uuid4().hex}.tmp")
-                tmp_path.write_text(yaml.safe_dump(config, sort_keys=False))
-                os.replace(tmp_path, config_path)
+            # A queued worker must see its own sampling and provider settings across concurrent repeats.
+            payload = yaml.safe_dump(config, sort_keys=False).encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            config_output_dir = Path(output_file_dir) / "_configs"
+            config_output_dir.mkdir(parents=True, exist_ok=True)
+            config_path = config_output_dir / f"{instance_id}.{digest}.sandbox.yaml"
+            if not config_path.exists():
+                pending = config_path.with_suffix(f".{uuid4().hex}.tmp")
+                try:
+                    pending.write_bytes(payload)
+                    pending.replace(config_path)
+                finally:
+                    pending.unlink(missing_ok=True)
 
             if self.config.skip_if_exists:
                 if Path(f"{output_file_dir}/{instance_id}/{instance_id}.json").exists():
