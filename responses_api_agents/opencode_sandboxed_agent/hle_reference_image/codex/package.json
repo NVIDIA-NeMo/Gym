@@ -1,5 +1,5 @@
 {
-  "name": "gym-hle-reference-codex",
+  "name": "gym-sandbox-harnesses",
   "private": true,
   "dependencies": {
     "@openai/codex": "0.144.4"

@@ -129,11 +129,15 @@ With `sandbox_runtime_dir` set, `codex_agent` does not run the installer: it run
 Codex 0.144.4 on Node 22.23.2 has passed that check at build time and in one benchmark row (OpenSandbox
 cell runs, below). It has not been compared with a runtime built by the installer on Node 22.19.0.
 
-Offline verification, run on 2026-11-30 against the local build (image id
-`sha256:567884207f1c95429f522ed92e90b44810212f8c9bd9b59ce2ffcf1234cc26ca`, <!-- pragma: allowlist secret -->
+Offline verification, run on 2026-12-04 against the local build (image id
+`sha256:beb4bf637b0efa52c26bf3ecac3a75aa58a1e040bb85749c75f7145bfb11b431`, <!-- pragma: allowlist secret -->
 1.11 GB, `docker run --rm --network=none`): the CLI's `--version` printed `codex-cli 0.144.4`;
 `python --version` printed `Python 3.11.16`; `pip freeze` listed 34 distributions, the count of
-`requirements.lock`; none of `node npm codex curl git gcc opencode rg` is on `PATH`.
+`requirements.lock`; none of `node npm codex curl git gcc opencode rg` is on `PATH`; and no text file in
+the image names the benchmark. The build of 2026-11-30 (image id
+`sha256:567884207f1c95429f522ed92e90b44810212f8c9bd9b59ce2ffcf1234cc26ca`) differed only in <!-- pragma: allowlist secret -->
+the `name` field of `codex/package.json` and its lock, which named the benchmark where the model's shell
+could read it; the field now carries the neutral name the Pi target uses.
 
 The OpenSandbox section below applies to this target as well.
 
@@ -157,8 +161,9 @@ The OpenSandbox section below applies to this target as well.
 
 On 2026-12-03 the Dockerfile gained the shared `node` build stage (the Pi and Codex stages no longer
 start from the OpenCode plugin stage) and the OpenCode 2 binary digest check. All five targets were then
-rebuilt on the machine that holds the layer cache of the builds above, and each kept the image id recorded
-in its section. A build without that cache was not tried.
+rebuilt on the machine that holds the layer cache of the builds above, and each kept the image id it had
+then. A build without that cache was not tried. The Codex target was rebuilt once more on 2026-12-04 for
+the package name (Codex target, above); the other four ids are unchanged.
 
 ## Refreshing the lock
 
