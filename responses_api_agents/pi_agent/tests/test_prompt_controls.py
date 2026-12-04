@@ -69,11 +69,14 @@ async def test_pinned_pi_keeps_explicit_mcp_tools_when_builtins_are_disabled(tmp
     assert [tool["function"]["name"] for tool in requests[0]["tools"]] == ["resources_finish"]
 
 
+@pytest.mark.parametrize("mode", ["append", "replace"])
 @pytest.mark.parametrize("plain", [False, True])
-async def test_pinned_pi_leaves_its_documentation_out_of_a_plain_system_prompt(tmp_path, monkeypatch, plain):
+async def test_pinned_pi_leaves_its_documentation_out_of_a_plain_system_prompt(tmp_path, monkeypatch, plain, mode):
     _pinned_pi_package()
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.delenv(key, raising=False)
+    # A task that sets its own time in its instructions.
+    task_prompt = "G10 task instructions\nCurrent date: 2020-01-01\nWork as of that date."
     requests = []
     with _http_server(_finishing_model(requests, [])) as model_url:
         agent = _make_agent(
@@ -81,17 +84,20 @@ async def test_pinned_pi_leaves_its_documentation_out_of_a_plain_system_prompt(t
             model="synthetic",
             model_server=ModelServerRef(type="responses_api_models", name="policy"),
             plain_system_prompt=plain,
+            system_prompt_mode=mode,
         )
         with (
             patch("responses_api_agents.pi_agent.app.ensure_pi"),
             patch.object(agent, "_resolve_model_base_url", return_value=model_url),
         ):
             output, _, _, _ = await agent._run_pi(
-                "Synthetic user task", "G10 appended marker", collect_observations=False, timeout=30
+                "Synthetic user task", task_prompt, collect_observations=False, timeout=30
             )
     assert output[0].content[0].text == "Done."
     system = "\n".join(message["content"] for message in requests[0]["messages"] if message["role"] == "system")
-    # The rest of Pi's prompt stays: its preamble, its tools and the appended system prompt.
-    assert "You are a coding assistant running inside pi" in system and "G10 appended marker" in system
+    # The rest of the prompt stays: the task's instructions whole, their date line included, Pi's preamble when the
+    # task's prompt is appended to it, and Pi's tools.
+    assert task_prompt in system
+    assert ("You are a coding assistant running inside pi" in system) is (mode == "append")
     assert bool(requests[0].get("tools"))
-    assert ("Pi documentation" in system) is not plain
+    assert ("Pi documentation" in system) is (mode == "append" and not plain)
