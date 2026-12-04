@@ -126,7 +126,11 @@ def _free_port() -> int:
 
 
 async def test_the_probe_reports_a_closed_or_silent_mcp_endpoint_as_down() -> None:
-    pytest.importorskip("mcp")
+    # The probe runs in the sandbox against the mcp that stirrup-requirements.txt pins (1.x); mcp 2.x renamed its
+    # client, so a host with mcp 2.x cannot run it.
+    streamable_http = pytest.importorskip("mcp.client.streamable_http")
+    if not hasattr(streamable_http, "streamablehttp_client"):
+        pytest.skip("the host mcp is not the sandbox's pinned mcp 1.x")
 
     assert await mcp_tools_respond(f"http://127.0.0.1:{_free_port()}", timeout_seconds=5) is False
 
