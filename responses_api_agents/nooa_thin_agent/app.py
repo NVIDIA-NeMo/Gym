@@ -516,7 +516,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         gaps: list[ObservationGap] = []
         if episode is None:
             gaps.append(ObservationGap(code="observation_capture_failed", detail=state.failure or "no activation ran"))
-            return AgentObservationBundle(source="nooa", gaps=gaps)
+            return AgentObservationBundle(schema_version="2.0", source="nooa", gaps=gaps)
         if episode.error:
             gaps.append(ObservationGap(code=episode.stop_reason, detail=episode.error))
         status = (
@@ -548,7 +548,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             )
             for t in episode.tool_calls
         ]
-        return AgentObservationBundle(source="nooa", records=[*invocations.values(), *tools], gaps=gaps)
+        return AgentObservationBundle(schema_version="2.0", source="nooa", records=[*invocations.values(), *tools], gaps=gaps)
 
 
 if __name__ == "__main__":
