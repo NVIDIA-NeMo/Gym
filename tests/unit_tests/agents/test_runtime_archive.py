@@ -30,25 +30,32 @@ CLI = b"console.log('1.5.2')\n"
 class LocalSandbox:
     """Runs each command in a local shell, as a sandbox's exec does."""
 
-    def __init__(self) -> None:
+    def __init__(self, env: dict[str, str] | None = None) -> None:
         self.commands: list[str] = []
+        self.env = env
 
     async def exec(self, command: str, *, cwd: str | None = None, timeout_s: float | None = None) -> SimpleNamespace:
         self.commands.append(command)
         done = await asyncio.to_thread(
-            subprocess.run, ["/bin/sh", "-c", command], cwd=cwd, capture_output=True, text=True, timeout=60
+            subprocess.run,
+            ["/bin/sh", "-c", command],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=self.env,
         )
         return SimpleNamespace(return_code=done.returncode, error_type=None, stdout=done.stdout, stderr=done.stderr)
 
 
-def write_archive(path: Path, data: bytes | None = None) -> str:
+def write_archive(path: Path, data: bytes | None = None, *, cli: bytes = CLI) -> str:
     """Write a runtime archive with an executable and a symbolic link, as npm lays them out, and return its SHA-256."""
     if data is None:
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
             for name, content, mode in (
                 ("node/bin/node", NODE, 0o755),
-                ("pi/node_modules/pkg/cli.js", CLI, 0o644),
+                ("pi/node_modules/pkg/cli.js", cli, 0o644),
             ):
                 member = tarfile.TarInfo(name)
                 member.size, member.mode = len(content), mode
@@ -63,7 +70,7 @@ def write_archive(path: Path, data: bytes | None = None) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-async def unpack(sandbox: LocalSandbox, archive: Path, sha256: str, target: Path) -> None:
+async def unpack(sandbox: LocalSandbox, archive: Path, sha256: str, target: Path | str) -> None:
     await unpack_runtime_archive(sandbox, str(archive), sha256=sha256, target=str(target), timeout_s=60, harness="Pi")
 
 
@@ -77,7 +84,7 @@ async def test_unpacks_a_checked_copy_with_its_links_and_modes(tmp_path: Path) -
     # Pi runs through npm's bin link, which an object store mount cannot keep.
     assert os.readlink(target / "pi/node_modules/.bin/pi") == "../pkg/cli.js"
     assert (target / "pi/node_modules/.bin/pi").read_bytes() == CLI
-    assert (target / UNPACKED_MARKER).is_file()
+    assert (target / UNPACKED_MARKER).read_text() == f"{sha256}\n"
     # The private copy and the partial directory are gone.
     assert [path.name for path in target.parent.iterdir()] == ["runtime"]
 
@@ -94,6 +101,54 @@ async def test_unpacks_once_and_keeps_the_runtime_on_a_later_call(tmp_path: Path
     await unpack(sandbox, archive, sha256, target)
     assert (target / "kept").read_text() == "from the first call"
     assert len(sandbox.commands) == 2
+
+
+async def test_a_runtime_from_another_archive_is_refused_and_kept(tmp_path: Path) -> None:
+    first = tmp_path / "mount/first.tar.gz"
+    second = tmp_path / "mount/second.tar.gz"
+    first_sha256 = write_archive(first)
+    # Another build of the same version: the version check alone cannot tell the two apart.
+    second_sha256 = write_archive(second, cli=CLI + b"// another build\n")
+    target = tmp_path / "sandbox/runtime"
+    await unpack(LocalSandbox(), first, first_sha256, target)
+    with pytest.raises(AgentSeedRejectedError, match=f"holds the runtime of another archive .SHA-256 {first_sha256}"):
+        await unpack(LocalSandbox(), second, second_sha256, target)
+    assert (target / "pi/node_modules/pkg/cli.js").read_bytes() == CLI
+    assert [path.name for path in target.parent.iterdir()] == ["runtime"]
+
+
+async def test_a_target_with_a_trailing_slash_is_the_same_directory(tmp_path: Path) -> None:
+    archive = tmp_path / "mount/runtime.tar.gz"
+    sha256 = write_archive(archive)
+    target = tmp_path / "sandbox/runtime"
+    await unpack(LocalSandbox(), archive, sha256, f"{target}/")
+    assert (target / "node/bin/node").read_bytes() == NODE
+    assert [path.name for path in target.parent.iterdir()] == ["runtime"]
+    # The root holds everything else, so it is refused before anything is copied.
+    with pytest.raises(AgentSeedRejectedError, match="/ exists and was not unpacked from a runtime archive"):
+        await unpack(LocalSandbox(), archive, sha256, "/")
+
+
+async def test_concurrent_unpacks_leave_one_runtime(tmp_path: Path) -> None:
+    archive = tmp_path / "mount/runtime.tar.gz"
+    sha256 = write_archive(archive)
+    target = tmp_path / "sandbox/runtime"
+    # Each call waits in mv until both reach it, so both find no runtime and both move theirs into place.
+    shim, arrived = tmp_path / "bin", tmp_path / "arrived"
+    shim.mkdir()
+    arrived.mkdir()
+    (shim / "mv").write_text(
+        f'#!/bin/sh\ntouch "{arrived}/$$"\n'
+        f'while [ "$(ls "{arrived}" | wc -l)" -lt 2 ]; do sleep 0.05; done\n'
+        f'exec {shutil.which("mv")} "$@"\n'
+    )
+    (shim / "mv").chmod(0o755)
+    sandbox = LocalSandbox(env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    await asyncio.gather(unpack(sandbox, archive, sha256, target), unpack(sandbox, archive, sha256, target))
+    assert len(list(arrived.iterdir())) == 2
+    # The call that lost moved its directory into the winner's. It removed it there, so one runtime is left.
+    assert sorted(path.name for path in target.iterdir()) == [UNPACKED_MARKER, "node", "pi"]
+    assert [path.name for path in target.parent.iterdir()] == ["runtime"]
 
 
 @pytest.mark.parametrize("found", ["other_bytes", "other_digest"])

@@ -9,6 +9,7 @@ unpacks it into the runtime directory once. Unlike a runtime directory kept on a
 the symbolic links and file modes that a Node.js harness runs through.
 """
 
+import posixpath
 import shlex
 from uuid import uuid4
 
@@ -16,23 +17,30 @@ from nemo_gym.agents.base_responses_api_agent import AgentSeedRejectedError
 from nemo_gym.sandbox.api import AsyncSandbox
 
 
-# Marks a runtime directory that this module unpacked. It is created before the directory gets its name, so a
-# directory with the marker is complete.
+# Marks a runtime directory that this module unpacked, and holds the SHA-256 of its archive. It is written before the
+# directory gets its name, so a directory with the marker is complete.
 UNPACKED_MARKER = ".nemo-gym-unpacked"
 
-# Exit status of an archive that cannot work: another SHA-256, or a target this module did not unpack. Retrying cannot
-# help. A missing archive or tool, or a failed copy or unpack, exits 1, so another attempt can pass, for example when a
-# mount shows a file late.
+# Exit status of an archive that cannot work: another SHA-256, or a target that holds another archive's runtime or that
+# this module did not unpack. Retrying cannot help. A missing archive or tool, or a failed copy or unpack, exits 1, so
+# another attempt can pass, for example when a mount shows a file late.
 _REJECTED = 3
 
 # sh: unpack the archive "$1" with the SHA-256 "$2" into the directory "$3", using "$4" to name private files beside it.
 _UNPACK = f"""archive=$1 digest=$2 target=$3
 copy=$target.$4.tar.gz part=$target.$4.part
-[ -f "$target/{UNPACKED_MARKER}" ] && exit 0
-if [ -e "$target" ]; then
-    echo "$target exists and was not unpacked from a runtime archive" >&2
+# Exit 0 when the target holds this archive's runtime, and refuse it when it holds another one or none.
+settle() {{
+    if [ -f "$target/{UNPACKED_MARKER}" ]; then
+        read -r unpacked <"$target/{UNPACKED_MARKER}" || unpacked=
+        [ "$unpacked" = "$digest" ] && exit 0
+        echo "$target holds the runtime of another archive (SHA-256 $unpacked), not of $digest" >&2
+    else
+        echo "$target exists and was not unpacked from a runtime archive" >&2
+    fi
     exit {_REJECTED}
-fi
+}}
+[ -e "$target" ] && settle
 [ -f "$archive" ] || {{ echo "Runtime archive $archive is missing" >&2; exit 1; }}
 for tool in sha256sum tar gzip; do
     command -v "$tool" >/dev/null 2>&1 || {{ echo "Unpacking a runtime archive requires $tool" >&2; exit 1; }}
@@ -45,8 +53,12 @@ if [ "$found" != "$digest" ]; then
     echo "SHA-256 mismatch: expected $digest, found $found in $archive" >&2
     exit {_REJECTED}
 fi
-mkdir -p -- "$part" && tar -x -o -z -f "$copy" -C "$part" && touch -- "$part/{UNPACKED_MARKER}" || exit 1
+mkdir -p -- "$part" && tar -x -o -z -f "$copy" -C "$part" || exit 1
+echo "$digest" >"$part/{UNPACKED_MARKER}" || exit 1
 [ -e "$target" ] || mv -- "$part" "$target" || exit 1
+# A call that loses a race with another one moves its directory into the winner's. Remove it there.
+rm -rf -- "$target/${{part##*/}}"
+settle
 """
 
 
@@ -60,10 +72,13 @@ async def unpack_runtime_archive(
 ) -> None:
     """Unpack the runtime archive ``archive`` into ``target`` once, after checking the SHA-256 of a private copy.
 
-    A target that an earlier call unpacked is kept as it is. Raises AgentSeedRejectedError when the archive cannot
-    work (another SHA-256, or a ``target`` that exists but was not unpacked here) and RuntimeError when another attempt
-    can pass: a transport failure or timeout, a missing archive or tool, or a failed copy or unpack.
+    A target that an earlier call unpacked from the same archive is kept as it is. Raises AgentSeedRejectedError when
+    the archive cannot work (another SHA-256, or a ``target`` that holds another archive's runtime or was not unpacked
+    here, which is kept) and RuntimeError when another attempt can pass: a transport failure or timeout, a missing
+    archive or tool, or a failed copy or unpack.
     """
+    # A trailing "/" would put the private files beside the target inside it.
+    target = posixpath.normpath(target)
     arguments = ["sh", "-c", _UNPACK, "unpack-runtime-archive", archive, sha256.lower(), target, uuid4().hex]
     result = await sandbox.exec(shlex.join(arguments), cwd="/", timeout_s=timeout_s)
     if result.return_code == 0 and not result.error_type:
