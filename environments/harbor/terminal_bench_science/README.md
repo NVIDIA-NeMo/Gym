@@ -21,7 +21,8 @@ route does not support (see Known limits). A direct `gym eval run terminal_bench
 the benchmark's settings: the server's 21600-second episode cap would cut every 8-hour run short and retry it, and the
 run gets the default harness setup allowance, no sandbox labels or disk limit, and the harness's own step limit. Use
 it only for short smoke runs. `--agent-type` on the benchmark runs another harness with the same server settings;
-only `mini_swe_agent` has been run on this entry.
+`terminal_bench_science/pi`, `/opencode` and `/claude_code` run those CLIs with their own settings. Other
+harnesses have not been run on this entry.
 
 `dataset.toml` here declares the source. The pull fetches it into this folder (the 70 task folders and `manifest.toml`
 are gitignored beside this README), and the commands above resolve the entry name to this folder.

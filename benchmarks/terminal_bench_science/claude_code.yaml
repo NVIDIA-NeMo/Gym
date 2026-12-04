@@ -1,0 +1,53 @@
+# Terminal-Bench-Science v0.1 with Claude Code 2.1.207 in each task sandbox, run through the Harbor environment server
+# on the pinned task folders of environments/harbor/terminal_bench_science (`gym dataset pull terminal_bench_science`
+# fetches them), as terminal_bench_science/miniswe runs mini-SWE. Claude Code starts the way Harbor 0.24's
+# claude-code agent starts it (README.md, "Claude Code in the task sandbox"), and calls the Gym model server's
+# /v1/messages route. The model and its client settings go in the run config. The run refuses while preparation
+# skips a task, so exclude the three unsupported Compose tasks (README.md, "Run").
+harbor_target: terminal_bench_science
+config_paths:
+- responses_api_agents/claude_code_agent/configs/claude_code_agent.yaml
+
+claude_code_agent:
+  responses_api_agents:
+    claude_code_agent:
+      # The shipped config sets neither route, and the CLI would then call Anthropic's own API.
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      anthropic_api_key: ""
+      model: ${oc.select:tbsci_claude_model,${policy_model_name}}
+      claude_code_version: ${oc.select:tbsci_claude_code_version,2.1.207}
+      reasoning_effort: ${oc.select:tbsci_reasoning_effort,null}
+      max_output_tokens: ${oc.select:tbsci_claude_max_output_tokens,null}
+      extra_env: ${oc.select:tbsci_claude_env,{}}
+      # Harbor's launch: no turn limit, no --bare, its system-dependency step, the instruction on stdin.
+      max_turns: null
+      bare: false
+      harbor_system_dependencies: true
+      instruction_on_stdin: true
+      allow_root_workdir: true
+      # The longest agent run. A smaller value caps smoke runs; each task's own 8-hour budget can only shorten it.
+      timeout: ${oc.select:tbsci_agent_max_timeout_sec,28800}
+      concurrency: ${oc.select:tbsci_agent_concurrency,1024}
+      sandbox_install_timeout_seconds: 1200
+      session_close_timeout_seconds: 300
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      # miniswe.yaml's bound with the 1200 s harness setup below in place of mini-SWE's 900 s: the sandbox-ready
+      # wait (1200 s), harness setup, the 8-hour agent budget, the separate verifier's start and the slowest
+      # verifier (12000 s) with its grace, 44430 s in all and 47055 s with every image-pull retry.
+      default_episode_timeout_seconds: ${oc.select:tbsci_episode_timeout_sec,47100}
+      # The harness install may take up to its sandbox_install_timeout_seconds.
+      harness_setup_allowance_s: 1200
+      sandbox_ready_timeout_s: 1200
+      sandbox_metadata:
+        nemo.nvidia.com/resources: custom
+        nemo.nvidia.com/oom-kill: process
+        nemo.nvidia.com/s3-hostpath: 'false'
+      sandbox_resources_override:
+        disk_gib: ${oc.select:tbsci_min_disk_gib,100}
+      sandbox_provider_options:
+        resource_requests: limits
