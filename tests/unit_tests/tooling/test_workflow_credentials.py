@@ -18,10 +18,6 @@ EXTERNAL_CREDENTIALS = {
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml",
         {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
     ),
-    (".github/workflows/community-bot.yml", "community-bot"): (
-        "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_community_label.yml",
-        {"NVIDIA_MANAGEMENT_ORG_PAT": "NVIDIA_MANAGEMENT_ORG_PAT"},
-    ),
     (".github/workflows/validate-codeowners-membership.yml", "validate-codeowners-membership"): (
         "NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml",
         {
