@@ -62,6 +62,8 @@ def test_one_keepalive_event_of_each_dialect_is_a_keepalive_chunk(chunk: bytes) 
         pytest.param(SSE_KEEPALIVE + SSE_KEEPALIVE, id="two chat comments"),
         pytest.param(RESPONSES_CREATED_EVENT + RESPONSES_IN_PROGRESS_EVENT, id="responses created and in_progress"),
         pytest.param(MESSAGES_PING_EVENT + MESSAGES_PING_EVENT, id="two messages pings"),
+        # A keepalive event in another encoding than the one a model server writes is not recognized.
+        pytest.param(b'event: ping\ndata: {"type":"ping"}\n\n', id="messages ping with compact data"),
     ],
 )
 def test_a_chunk_that_is_not_one_keepalive_event_is_no_keepalive_chunk(chunk: bytes) -> None:

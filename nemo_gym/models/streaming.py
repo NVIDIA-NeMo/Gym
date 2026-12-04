@@ -30,15 +30,24 @@ _ANTHROPIC_PING = ANTHROPIC_PING_SSE.encode()
 
 
 def is_keepalive_chunk(chunk: bytes) -> bool:
-    """Whether ``chunk`` is exactly one keepalive event, which carries no model output.
+    """Whether ``chunk`` is exactly one keepalive event as a Gym model server writes it.
 
-    A model server holds a stream open with these events while the backend computes: the comment ``SSE_KEEPALIVE``
-    of a Chat Completions stream, the ``response.created`` and ``response.in_progress`` events of a Responses
-    stream, and the ``ping`` event of a Messages stream. A buffered Responses stream opens with
-    ``response.created`` too. A chunk that carries another event as well is part of the answer.
+    A model server holds a stream open with these events while the backend computes. None of them carries model
+    output. The function recognizes the encodings that Gym emits:
+
+    - Chat Completions: the comment ``SSE_KEEPALIVE``, compared byte for byte.
+    - Responses: one event whose first line is ``event: response.created`` or ``event: response.in_progress``
+      (``is_responses_lifecycle_chunk``). Its data is not compared. A buffered Responses stream opens with
+      ``response.created`` too.
+    - Messages: the ``ping`` event ``ANTHROPIC_PING_SSE``, compared byte for byte.
+
+    A chunk that carries another event as well is part of the answer. A keepalive event in any other encoding is not
+    recognized. For example, the function returns ``False`` for a ``ping`` whose data line is the compact
+    ``data: {"type":"ping"}``, as another server may write it.
 
     The checkpoint gate asks about the chunks of an event stream and publishes a call's ledger row at the first
     non-empty chunk that is no keepalive event. Model-call capture asks about every chunk and measures the time to
-    first token at the first such chunk.
+    first token at the first such chunk. Both therefore take a keepalive event that the function does not recognize
+    for the start of the answer.
     """
     return chunk in (SSE_KEEPALIVE, _ANTHROPIC_PING) or is_responses_lifecycle_chunk(chunk)
