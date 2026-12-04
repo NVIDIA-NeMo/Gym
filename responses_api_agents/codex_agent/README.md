@@ -549,8 +549,9 @@ instead of installing, and refuses the seed with a 422 when it does not. `sandbo
 sandbox too: it is checked there in the same way, and a borrowed sandbox is never stopped.
 
 A sandbox that cannot download the runtime but can read a shared mount can unpack the runtime from an archive. Set
-`sandbox_runtime_archive` to a `.tar.gz` of the directory that `install_codex_runtime.sh` fills, for example
-`tar -czf runtime.tar.gz -C <dir> .`, and `sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive,
+`sandbox_runtime_archive` to a `.tar.gz` of the runtime that `install_codex_runtime.sh` fills, for example
+`tar -czf runtime.tar.gz -C <dir> node codex` (add `libstdcpp` when `<dir>` has it; the installer's Node download and
+npm cache in `<dir>` are not needed), and `sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive,
 checks the SHA-256 of the copy, and unpacks the copy once into `sandbox_runtime_dir`, by default
 `/tmp/nemo-gym-codex-runtime-<first 16 characters of the SHA-256>`. That directory must not exist yet or must hold the
 runtime of this archive. Any other directory there refuses the seed with a 422 and is kept. Then the same version

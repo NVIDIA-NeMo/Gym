@@ -115,15 +115,16 @@ replacing the task's system library. The pinned Node version has no arm64 musl b
 The provider must support sandbox exec and file upload/download.
 Installation needs network access to nodejs.org and npm; musl also uses unofficial-builds.nodejs.org
 and, for the older C++ runtime fallback, dl-cdn.alpinelinux.org. An image without that access can carry the
-runtime instead: set `sandbox_runtime_dir` to the directory `install_pi_runtime.sh` produces, copied whole
-(`node/`, `pi/` and, on older Alpine, `libstdcpp/`), and setup checks that it runs `pi_version` rather than
-installing one. Copy it with its symbolic links: Gym runs `pi/node_modules/.bin/pi`, npm's link to Pi's entry
-script, which fails when copied as a plain file. A runtime that is missing or runs another version refuses the seed
-with HTTP 422.
+runtime instead: set `sandbox_runtime_dir` to the directory that `bash install_pi_runtime.sh <dir> <pi_version>`
+produces, copied whole (`node/`, `pi/` and, on older Alpine, `libstdcpp/`), and setup checks that it runs
+`pi_version` rather than installing one. Copy it with its symbolic links: Gym runs `pi/node_modules/.bin/pi`, npm's
+link to Pi's entry script, which fails when copied as a plain file. A runtime that is missing or runs another
+version refuses the seed with HTTP 422.
 
 A sandbox that cannot download the runtime but can read a shared mount can unpack the runtime from an archive. Set
-`sandbox_runtime_archive` to a `.tar.gz` of that runtime directory, for example `tar -czf runtime.tar.gz -C <dir> .`,
-and `sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive, checks the SHA-256 of the copy, and
+`sandbox_runtime_archive` to a `.tar.gz` of that runtime, for example `tar -czf runtime.tar.gz -C <dir> node pi` (add
+`libstdcpp` when `<dir>` has it; the installer's Node download in `<dir>` is not needed), and
+`sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive, checks the SHA-256 of the copy, and
 unpacks the copy once into `sandbox_runtime_dir`, by default `/tmp/nemo-gym-pi-runtime-<first 16 characters of the
 SHA-256>`. That directory must not exist yet or must hold the runtime of this archive. Any other directory there
 refuses the seed with HTTP 422 and is kept. Then the version check above runs. Unlike a directory on an object store
