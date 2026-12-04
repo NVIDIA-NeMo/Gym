@@ -389,18 +389,20 @@ class _ConfiguredServer(NamedTuple):
 
 
 def _workspace_trial_tokens(servers: list[_ConfiguredServer]) -> dict[str, str]:
-    """Give each whole-trial owner and its public agent a deployment-scoped credential."""
+    """Share a deployment credential between each workspace owner and its configured front end."""
+    packages = {("responses_api_agents", name): package for name, package in WORKSPACE_TRIAL_PACKAGES.items()}
+    packages["resources_servers", "officeenv_sandbox"] = "officeenv_sandbox"
     owners = {
-        server.top_level_path: secrets.token_urlsafe(32)
+        server.top_level_path: server.name
         for server in servers
-        if server.server_type == "environment_servers" and server.name in WORKSPACE_TRIAL_PACKAGES.values()
+        if server.server_type == "environment_servers" and server.name in packages.values()
     }
-    tokens = dict(owners)
+    tokens = {path: secrets.token_urlsafe(32) for path in owners}
     for server in servers:
-        if server.server_type == "responses_api_agents" and server.name in WORKSPACE_TRIAL_PACKAGES:
-            binding = server.config.get("workspace_environment")
-            if binding and binding.get("name") in owners:
-                tokens[server.top_level_path] = owners[binding.name]
+        package = packages.get((server.server_type, server.name))
+        binding = server.config.get("workspace_environment") if package is not None else None
+        if binding and owners.get(binding.get("name")) == package:
+            tokens[server.top_level_path] = tokens[binding["name"]]
     return tokens
 
 

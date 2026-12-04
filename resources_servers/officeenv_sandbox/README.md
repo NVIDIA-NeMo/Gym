@@ -105,11 +105,10 @@ with no MCP tools. Each episode also:
    until verification starts, but not while the world is graded. A failed stop is logged and
    grading goes on; `/close_session` stops the sandbox then.
 
-The server lends its sandboxes through Gym's `LentSandboxes`: the harness gets an `operate`
-descriptor, which lets it use the sandbox but not destroy it, and only this server stops it. When
-the server shuts down (a job's end, Ctrl-C), it stops every sandbox at once, those of failed seeds
-whose stop failed among them, within Gym's `server_shutdown_timeout_seconds` less 2 s for the
-exit; no seed starts a sandbox from then on (503). The sandboxed configs set that timeout to 30 s,
+The workspace Environment Server creates each sandbox from the selected image and lends an `operate`
+connection to the harness and to the OfficeEnv file API. The Resources Server keeps the OfficeEnv world,
+MCP grants and file tokens. It revokes file access and asks the owner to stop the workspace before grading.
+On shutdown, the owner drains active and starting workspaces within the run's configured grace period. The sandboxed configs set that timeout to 30 s,
 since Gym's default of 1 s cannot stop a collection's sandboxes; it is run-wide, so every server
 of the run gets it. Any sandbox that may still run is logged at ERROR with its session, for a
 reaper. Gym cancels the requests in flight first, and a request whose client gives up: a seed

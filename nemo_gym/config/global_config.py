@@ -1800,6 +1800,7 @@ the check."""
                         "aa_briefcase_lite",
                         "job_bench",
                         "mcp_atlas",
+                        "officeenv_sandbox",
                         "pdf_analyst_qa",
                         "scicode",
                         "ui_generation_agentic",
@@ -1832,6 +1833,21 @@ the check."""
                         & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
                     }
                     owner["legacy_resources_class"] = video_resources[kind]
+                if kind == "officeenv_sandbox":
+                    # OfficeEnv owns the world, file API and MCP grants; its private owner receives only execution settings.
+                    owner = {
+                        key: value
+                        for key, value in settings.items()
+                        if key
+                        in {
+                            "sandbox_provider",
+                            "sandbox_config",
+                            "files_api_url",
+                            "num_workers",
+                            "session_close_retry_window_seconds",
+                        }
+                    }
+                    public_keys = settings.keys() - {"sandbox_provider"}
                 if kind == "partner_if" and entrypoint == "mock_tools_app.py":
                     public_keys = public | {"tasks_path"}
                 if kind == "litmus_agent":
