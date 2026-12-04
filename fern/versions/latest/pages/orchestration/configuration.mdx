@@ -146,24 +146,14 @@ compute:
     env_file: /shared/team/keys.env
 ```
 
-Every job of the run reads the `forward_env` names from that file when it starts, before anything else in the job.
-That covers each job of a resumable chain, a job queued by `gym eval resubmit`, and judge-only jobs. A job that waited
-in the queue uses the value the file holds when it starts. A job that is already running keeps the values it started
-with, and so does a name the file does not set.
+With `env_file`, the file is the source of truth for the `forward_env` names it sets, from the first job on. Every job
+of the run reads those names from the file when it starts, before anything else in the job. That covers each job of a
+resumable chain, a job queued by `gym eval resubmit`, and judge-only jobs. A job that waited in the queue uses the
+value the file holds when it starts. A job that is already running keeps the values it started with, and so does a
+name the file does not set.
 
 Only a value the job reads when it runs follows the file: an `env` entry with `runtime:`, as in the `forward_env`
-example above, or a run setting that leaves `${oc.env:...}` for the driver to resolve. Write that setting in single
-quotes with one backslash, so submit does not resolve it:
-
-```yaml
-driver:
-  benchmarks:
-    my_benchmark:
-      run:
-        judge_api_key: '\${oc.env:INFERENCE_API_KEY}'
-```
-
-A `host:` value, an unescaped `${oc.env:...}` and a literal key are fixed at submit, so the file does not change them.
+example above. A `host:` value and a literal key are fixed at submit, so the file does not change them.
 
 - The file is read as data and never run. Each line is `NAME=value`, optionally after `export`. The value loses its
   surrounding spaces and one pair of matching quotes. Other lines are skipped, and the last line that sets a name wins.

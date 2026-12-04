@@ -15,21 +15,15 @@
 
 """`compute.env_file`: every job of a run re-reads the forwarded variables from a file on the cluster."""
 
-import argparse
 import contextlib
-import json
 import os
-import re
 import shutil
 import signal
 import subprocess
 from pathlib import Path
 
 import pytest
-from hydra.core.override_parser.overrides_parser import OverridesParser
-from omegaconf import OmegaConf
 
-from nemo_gym.cli.main import _eval_submit
 from nemo_gym.orchestration.api import SlurmComputeConfig, SubmitConfig
 from nemo_gym.orchestration.executors.connection import LocalConnection
 from nemo_gym.orchestration.executors.slurm import SlurmExecutor
@@ -308,37 +302,6 @@ def test_a_job_rendered_again_from_the_saved_record_still_re_reads_the_file(tmp_
 
     assert saved.compute["cluster"].env_file == str(env_file)
     assert (job_dir / "driver_keys").read_text().splitlines() == ["2 key-b"]
-
-
-# The run setting the configuration docs show for a key the driver resolves when it runs.
-_DEFERRED_RUN_SETTING = r"judge_api_key: '\${oc.env:INFERENCE_API_KEY}'"
-
-
-def test_the_documented_run_setting_reaches_the_driver_with_the_rotated_key(tmp_path, monkeypatch, capsys):
-    docs = Path(__file__).resolve().parents[3] / "fern/versions/latest/pages/orchestration/configuration.mdx"
-    assert _DEFERRED_RUN_SETTING in docs.read_text()
-    submit_config = tmp_path / "submit.yaml"
-    submit_config.write_text(
-        "services: {}\n"
-        "compute:\n  cluster:\n    type: slurm\n    account: acct\n"
-        "    forward_env: [INFERENCE_API_KEY]\n    env_file: /shared/team/keys.env\n"
-        "driver:\n  container: gym:latest\n  benchmarks:\n    my_benchmark:\n      run:\n"
-        f"        {_DEFERRED_RUN_SETTING}\n"
-        f"job:\n  output_path: {tmp_path}\n"
-    )
-    monkeypatch.setenv("INFERENCE_API_KEY", "submit-key")
-    args = argparse.Namespace(config=str(submit_config), dry_run=False, resolve_only=True, json=True, select=None)
-    _eval_submit(args, [])
-    config = SubmitConfig.model_validate(json.loads(capsys.readouterr().out))
-    bench = config.driver.benchmarks["my_benchmark"]
-    script = build_sbatch_script(config, "my_benchmark", bench, config.compute["cluster"], tmp_path)
-    (override,) = re.findall(r"'(\+judge_api_key=[^']*)'", script)
-    value = OverridesParser.create().parse_overrides([override])[0].value()
-
-    # The driver resolves it from the job's environment, which the env file refreshed when the job started.
-    monkeypatch.setenv("INFERENCE_API_KEY", "rotated-key")
-    resolved = OmegaConf.to_container(OmegaConf.create({"judge_api_key": value}), resolve=True)
-    assert resolved == {"judge_api_key": "rotated-key"}
 
 
 @needs_bash
