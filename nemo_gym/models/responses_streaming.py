@@ -105,8 +105,7 @@ def _tool_kept(tool: Any, *, drop_custom_tools: bool, drop_hosted_tools: bool) -
     tool_type = tool.get("type") if isinstance(tool, dict) else None
     if tool_type == "custom" and drop_custom_tools:
         LOG.warning(
-            "Dropping custom tool %r from a streaming /v1/responses request: the backend expresses "
-            "function tools only.",
+            "Dropping custom tool %r from a streaming /v1/responses request: drop_custom_tools is enabled.",
             tool.get("name"),
         )
         return False
@@ -209,8 +208,8 @@ def sanitize_streaming_responses_body(
     ``drop_hosted_tools`` drop valid tool specs the backend cannot honor (see ``_tool_kept``).
     ``hoist_carrier_custom_tools`` hoists ``custom`` (free-form) entries from an
     ``additional_tools`` carrier item into ``tools`` instead of dropping them; custom entries
-    already in ``tools`` are kept regardless. The serving side enables it when a bridge lowers
-    custom tools for the backend (``custom_tool_strategy=function_bridge``).
+    already in ``tools`` use the same explicit drop policies. The serving side enables it
+    for a Responses backend accepting custom tools or a function bridge that lowers them.
     """
     body = deepcopy(body)
     # The params model only admits `stream: false` (Gym responses are non-streaming internally);
@@ -277,7 +276,7 @@ def sanitize_streaming_responses_body(
             # Codex's code mode ships tools inside an `additional_tools` input item instead of the
             # `tools` param. Hoist what the serving side can express into `tools`: plain and
             # namespaced function tools always, plus custom (free-form) entries when
-            # `hoist_carrier_custom_tools` says a function bridge lowers them for the backend.
+            # `hoist_carrier_custom_tools` says the backend can receive them directly or through a bridge.
             # Anything else is dropped with a warning.
             if isinstance(item, dict) and item.get("type") == "additional_tools":
                 carrier_tools.extend(item.get("tools") or [])
@@ -310,9 +309,9 @@ def sanitize_streaming_responses_body(
             skipped = [t.get("name") for t in flat if not (isinstance(t, dict) and t.get("type") in carried_types)]
             if skipped:
                 LOG.warning(
-                    "Dropping tools %s from an additional_tools item; this backend carries function calls "
-                    "(and, under a function-bridge model server, custom tools) only. Configure the harness "
-                    "with an explicit unknown model name so it advertises classic function tools instead.",
+                    "Dropping tools %s from an additional_tools item; carrier tools must be function tools "
+                    "or custom tools supported by the model server. Configure the harness with supported tools "
+                    "or use a compatible model server.",
                     skipped,
                 )
             if usable:

@@ -632,18 +632,22 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
         pass
 
+    def _hoists_carrier_custom_tools(self) -> bool:
+        """Whether this backend can carry custom tools declared in additional_tools input items."""
+        return self.config.custom_tool_strategy == "function_bridge"
+
     def _sanitize_streaming_responses_body(self, body: dict) -> tuple[dict, NamespaceMap]:
         """Apply this server's tool policy while mapping a streaming body to the strict shape.
 
         Every ``/v1/responses`` dispatch that accepts the streaming wire dialect sanitizes
-        through here, so the config's ``drop_custom_tools``, ``drop_hosted_tools`` and
-        ``custom_tool_strategy`` settings reach the sanitizer on each of them.
+        through here, keeping the configured tool-drop policy and backend carrier
+        support consistent across dispatch implementations.
         """
         return sanitize_streaming_responses_body(
             body,
             drop_custom_tools=self.config.drop_custom_tools,
             drop_hosted_tools=self.config.drop_hosted_tools,
-            hoist_carrier_custom_tools=self.config.custom_tool_strategy == "function_bridge",
+            hoist_carrier_custom_tools=self._hoists_carrier_custom_tools(),
         )
 
     async def responses_dispatch(self, request: Request, body: dict = Body()):
