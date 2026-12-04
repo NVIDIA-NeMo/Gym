@@ -18,15 +18,18 @@ from resources_servers.vs_bench_reference.app import VSBenchReferenceConfig, VSB
 
 
 @contextmanager
-def episode_client(agent):
+def episode_client(agent, *, task_image=None):
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {
         "agent": {"responses_api_agents": {"vs_bench": {}}},
         "sandbox": {"docker": {"create": {"use_init": True}}},
     }
     agent.server_client.global_config_dict = client.global_config_dict
-    task_image = os.environ["VS_BENCH_TEST_TASK_IMAGE"]
-    author_root, author_python = agent.config.author_root, agent.config.author_python
+    if task_image is None:
+        task_image = os.environ["VS_BENCH_TEST_TASK_IMAGE"]
+        author_root, author_python = agent.config.author_root, agent.config.author_python
+    else:
+        author_root, author_python = None, None
     agent.config.author_root, agent.config.author_python = "/opt/vs-bench/author", "python3"
     resources = VSBenchReferenceServer(
         config=VSBenchReferenceConfig(

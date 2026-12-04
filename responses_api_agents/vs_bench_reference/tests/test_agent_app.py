@@ -19,12 +19,13 @@ from benchmarks.vs_bench.prepare import convert_row, validate_source
 from benchmarks.vs_bench.tests.session_http import episode_client, run_row
 from nemo_gym.client import ServerClient
 from responses_api_agents.vs_bench_reference.app import VSBenchAgentConfig, VSBenchReferenceAgent
+from responses_api_agents.vs_bench_reference.tests.fixture_image import build_task_image
 
 
 AUTHOR = Path(os.environ.get("VS_BENCH_TEST_UPSTREAM", "/nonexistent"))
 DATA = Path(os.environ.get("VS_BENCH_TEST_DATASET", "/nonexistent"))
 PYTHON = os.environ.get("VS_BENCH_TEST_AUTHOR_PYTHON", "")
-pytestmark = pytest.mark.skipif(
+requires_perception_assets = pytest.mark.skipif(
     not AUTHOR.is_dir()
     or not DATA.is_dir()
     or not Path(PYTHON).is_file()
@@ -51,10 +52,31 @@ def unavailable_policy():
             thread.join()
 
 
+@pytest.fixture(scope="session")
+def retry_task_image(tmp_path_factory):
+    if os.getenv("GITHUB_ACTIONS") == "true" or os.getenv("VS_BENCH_BUILD_TEST_IMAGE") == "1":
+        return build_task_image(tmp_path_factory.mktemp("vs-bench-task"))
+    existing = os.getenv("VS_BENCH_TEST_TASK_IMAGE")
+    if existing:
+        return existing
+    pytest.skip("Set VS_BENCH_BUILD_TEST_IMAGE=1 to provision the Docker test image locally")
+
+
 @pytest.mark.parametrize("max_errors", [2, 5])
-def test_gym_run_routes_author_calls_and_preserves_length_retry(unavailable_policy, max_errors):
-    validate_source(DATA, ("reasoning",), ("kuhn_poker",))
-    raw = next(pq.ParquetFile(DATA / "reasoning/kuhn_poker.parquet").iter_batches(batch_size=1)).to_pylist()[0]
+def test_gym_run_routes_author_calls_and_preserves_length_retry(unavailable_policy, retry_task_image, max_errors):
+    # One synthetic example keeps the transport test independent of the benchmark parquet release.
+    raw = {
+        "prompt": {
+            "system": "Play Kuhn Poker.",
+            "observation": "You hold the jack.",
+            "action": "Choose PASS or BET.",
+            "image_path": [
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf9sAAAAASUVORK5CYII="
+            ],
+        },
+        "next_action": [0],
+        "next_legal_actions": '{"0":"<PASS>","1":"<BET>"}',
+    }
     prepared = convert_row("reasoning", "kuhn_poker", 0, raw)
     prepared["responses_create_params"]["top_p"] = 0.75
     legal = json.loads(raw["next_legal_actions"])
@@ -102,14 +124,14 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry(unavailable_poli
         entrypoint="",
         name="vs_bench_reference",
         model_server={"type": "responses_api_models", "name": "policy_model"},
-        author_root=str(AUTHOR),
-        author_python=PYTHON,
+        author_root="/opt/vs-bench/author",
+        author_python="python3",
         max_response_tokens=16384,
         max_reasoning_tokens=32000,
         max_errors=max_errors,
     )
     agent = VSBenchReferenceAgent(config=config, server_client=client)
-    with episode_client(agent) as (http, _):
+    with episode_client(agent, task_image=retry_task_image) as (http, _):
         response = run_row(http, prepared)
         assert response.status_code == 200, response.text
         if max_errors == 2:
@@ -139,6 +161,7 @@ def test_gym_run_routes_author_calls_and_preserves_length_retry(unavailable_poli
     assert result["response"]["usage"] is None
 
 
+@requires_perception_assets
 def test_perception_agent_routes_unmodified_author_answer_to_scorer(monkeypatch):
     from resources_servers.vs_bench_reference.app import VSBenchReferenceServer
 

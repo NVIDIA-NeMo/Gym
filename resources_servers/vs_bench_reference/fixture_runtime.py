@@ -57,6 +57,20 @@ def verifier_paths() -> tuple[Path, Path]:
     return Path(source), Path(python)
 
 
+def download_author_source(build: Path) -> Path:
+    """Download and verify the pinned author archive before extracting it."""
+    archive = build / "source.tar.gz"
+    url = f"https://codeload.github.com/zelaix/VS-Bench/tar.gz/{AUTHOR_REVISION}"
+    with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as output:
+        shutil.copyfileobj(response, output)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != SOURCE_SHA256:
+        raise ValueError("VS-Bench author archive checksum mismatch")
+    with tarfile.open(archive) as source_tar:
+        source_tar.extractall(build, filter="data")
+    source = build / f"VS-Bench-{AUTHOR_REVISION}"
+    return source
+
+
 def prepare_verifier_runtime() -> tuple[Path, Path]:
     """Prepare once under a process lock; leave failed attempts without a ready receipt."""
     if "VS_BENCH_AUTHOR_ROOT" in os.environ or "VS_BENCH_AUTHOR_PYTHON" in os.environ:
@@ -71,15 +85,7 @@ def prepare_verifier_runtime() -> tuple[Path, Path]:
         if uv is None:
             raise RuntimeError("uv is required to prepare VS-Bench verifier fixtures")
         build = Path(tempfile.mkdtemp(prefix="build-", dir=cache))
-        archive = build / "source.tar.gz"
-        url = f"https://codeload.github.com/zelaix/VS-Bench/tar.gz/{AUTHOR_REVISION}"
-        with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as output:
-            shutil.copyfileobj(response, output)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != SOURCE_SHA256:
-            raise ValueError("VS-Bench author archive checksum mismatch")
-        with tarfile.open(archive) as source_tar:
-            source_tar.extractall(build, filter="data")
-        source = build / f"VS-Bench-{AUTHOR_REVISION}"
+        source = download_author_source(build)
         # Venv paths stay fixed: relocating them breaks executable shebangs.
         python = build / "venv/bin/python"
         env = {
