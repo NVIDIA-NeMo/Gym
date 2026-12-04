@@ -1880,11 +1880,14 @@ the check."""
                 if backend:
                     nested_terminal[name] = backend.get("name")
             block = entries.get("terminal_bench_2_1")
-            visual = next((entries[key] for key in ("visual_coding_opencode", "chartography") if key in entries), None)
+            visual_package = next(
+                (key for key in ("aga_visual_tasks", "visual_coding_opencode", "chartography") if key in entries), None
+            )
+            visual = entries.get(visual_package) if visual_package else None
             if isinstance(visual, DictConfig):
                 if visual.get("sandbox_provider"):
                     resources[name] = visual
-                    visual_profiles[name] = visual
+                    visual_profiles[name] = visual_package
                 else:
                     if visual.get("sandbox_network_access", "inherit") != "inherit":
                         raise ConfigError(f"{name}: restricted workspace egress requires sandbox_provider")
@@ -1938,7 +1941,11 @@ the check."""
                             existing.require_image = True
                     spec["workdir"] = resource.get("sandbox_workdir", "/workspace")
                     spec["network"] = resource.get("sandbox_network_access", "inherit")
-                    if spec["network"] == "model_only":
+                    if visual_profiles[name] == "aga_visual_tasks":
+                        spec["image"] = resource.get("sandbox_image") or spec.get("image")
+                        spec["network"] = "model_only"
+                        spec["model_server"] = resource.get("model_server", "policy_model")
+                    elif spec["network"] == "model_only":
                         model = (resource.get("sandbox_model_server") or {}).get("name")
                         if not model:
                             raise ConfigError(f"{name}: a model_only workspace needs sandbox_model_server")
@@ -1976,7 +1983,11 @@ the check."""
         for resource_name, resource in resources.items():
             with open_dict(resource):
                 if resource_name in visual_profiles:
-                    resource.workspace_enabled = True
+                    if visual_profiles[resource_name] == "aga_visual_tasks":
+                        resource.pop("sandbox_image", None)
+                        resource.pop("model_server", None)
+                    else:
+                        resource.workspace_enabled = True
                     for key in ("sandbox_workdir", "sandbox_model_server", "sandbox_network_access"):
                         resource.pop(key, None)
                 spec = resource.pop("sandbox_config", {})

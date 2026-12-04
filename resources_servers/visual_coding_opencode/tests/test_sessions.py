@@ -169,7 +169,7 @@ async def test_prepare_stages_images_once_and_preserves_the_restored_workspace(r
             },
         )
 
-    monkeypatch.setattr("resources_servers.visual_coding_opencode.app.borrow", connect)
+    monkeypatch.setattr("nemo_gym.server_runtime.workspace_inputs.borrow", connect)
     owner = AsyncSandbox({"local": {}})
     await owner.start(SandboxSpec(workdir=str(root)))
     try:

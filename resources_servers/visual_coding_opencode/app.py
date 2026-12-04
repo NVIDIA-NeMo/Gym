@@ -21,8 +21,7 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from pathlib import Path
 from typing import Annotated, Any, ClassVar, Optional
 
 from fastapi import Request
@@ -31,7 +30,6 @@ from pydantic import BeforeValidator, ConfigDict, Field, PrivateAttr
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, MediaFile, NeMoGymChatCompletion, TaskId, UnsupportedContentError
-from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
@@ -50,7 +48,7 @@ from nemo_gym.server_runtime import (
     ReverifyMode,
     SandboxGroupSpec,
     SimpleResourcesServer,
-    borrow,
+    WorkspaceInputs,
     observe_llm_judge_grading,
     reject_partial_typed_seed,
 )
@@ -196,8 +194,7 @@ class VisualCodingOpenCodeVerifyResponse(BaseVerifyResponse):
 class _ImageSession:
     episode_id: EpisodeId
     task_id: TaskId
-    files: dict[str, bytes]
-    prepared_access: SandboxAccess | None = None
+    inputs: WorkspaceInputs
 
 
 class VisualCodingOpenCodeServer(SimpleResourcesServer):
@@ -250,9 +247,7 @@ class VisualCodingOpenCodeServer(SimpleResourcesServer):
         if not self.config.workspace_enabled:
             return await super().seed_session(body, request=request)
         if not isinstance(body, ResourcesSeedSessionRequest):
-            raise ResourcesSeedRejectedError(
-                "A workspace requires a typed episode seed from the Environment Server"
-            )
+            raise ResourcesSeedRejectedError("A workspace requires a typed episode seed from the Environment Server")
         session_id = body.resources_session_id
         async with self._locks.locked(session_id):
             self._fences.raise_if_fenced(session_id)
@@ -261,7 +256,9 @@ class VisualCodingOpenCodeServer(SimpleResourcesServer):
                 raise ResourcesSessionConflictError("resources_session_id is already bound to another episode or task")
             if seeded is None:
                 self._sessions[session_id] = _ImageSession(
-                    episode_id=body.episode_id, task_id=body.task_id, files=self._input_image_files(body.task_data)
+                    episode_id=body.episode_id,
+                    task_id=body.task_id,
+                    inputs=WorkspaceInputs(self._input_image_files(body.task_data)),
                 )
             request.session[SESSION_ID_KEY] = session_id
             return ResourcesSeedSessionResponse(
@@ -277,19 +274,7 @@ class VisualCodingOpenCodeServer(SimpleResourcesServer):
             state = self._sessions.get(body.resources_session_id)
             if state is None or (state.episode_id, state.task_id) != (body.episode_id, body.task_id):
                 raise ResourcesSessionConflictError("No matching visual coding session")
-            if state.prepared_access == body.sandbox_access:
-                return
-            if state.prepared_access is not None and not body.restored:
-                raise ResourcesSessionConflictError("The image session is already bound to another workspace")
-            if state.files and not body.restored:
-                async with await borrow(body.sandbox_access) as workspace:
-                    with TemporaryDirectory() as temp:
-                        for name, data in state.files.items():
-                            staged = Path(temp) / name
-                            await asyncio.to_thread(staged.write_bytes, data)
-                            await workspace.upload(staged, str(PurePosixPath(body.sandbox_access.workdir) / name))
-            state.prepared_access = body.sandbox_access
-            state.files.clear()
+            await state.inputs.prepare(body.sandbox_access, restored=body.restored)
 
     async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
         """Release staged images and fence this session against a late seed."""
