@@ -169,6 +169,15 @@ _HTTP_ERROR_STATUS_MAX = 599
 _FAILED_OPERATION_OUTCOME = "failed"
 
 
+# The client errors an agent retries as a new model call with the same request (simple_agent's
+# ``max_model_retries``), besides every 5xx.
+_AGENT_RETRIED_CLIENT_STATUSES = frozenset({408, 425, 429})
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
 _COMPLETED_GRADE_OUTCOME = "completed"
 
 
@@ -248,7 +257,11 @@ def _observed_trial_operations(
         "observed_grading_attempt_errors": 0,
         "observed_grading_failed_operations": 0,
     }
-    recovered_policy = {"policy_recovered_attempts": 0, "policy_recovered_operations": 0}
+    recovered_policy = {
+        "policy_recovered_attempts": 0,
+        "policy_recovered_operations": 0,
+        "agent_retried_policy_attempts": 0,
+    }
     recovered_events = {}
     invalid_grades = []
     recorded_trials = []
@@ -411,6 +424,137 @@ def _observed_trial_operations(
                 recovered["judge_recovered_attempts"] += 1
                 recovered["judge_recovered_operations"] += 1
         return True
+
+    def finite_time(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    def agent_retried_attempt(call, answer, session):
+        """Decide whether a failed policy call is a retry the agent made of the request its answering call sent.
+
+        The failed call counts only when the evidence ties it to that answer: its ``client_session_id`` is the agent
+        invocation's id, as the answer's is; it went to the answer's model; the collector's fingerprint of its whole
+        request (``request_sha256``) is the answer's; and it is one failed operation with one recorded, retryable HTTP
+        error, all naming the same failure and attempt. Whether the answer itself succeeded is proven separately, by
+        the trajectory join. Returns ``(event_id, event, operation_id, attempt_id)``, otherwise None.
+        """
+        meta, answered = call["response_metadata"], answer["response_metadata"]
+        fingerprint = call.get("request_sha256")
+        if (
+            call.get("client_session_id") != session
+            or answer.get("client_session_id") != session
+            or not _is_sha256(fingerprint)
+            or answer.get("request_sha256") != fingerprint
+            or not isinstance(meta["model_ref"], dict)
+            or answered["model_ref"] != meta["model_ref"]
+        ):
+            return None
+        operations, report = meta["model_operations"], meta["failure_report"]
+        if not isinstance(operations, list) or len(operations) != 1 or not isinstance(report, dict):
+            return None
+        events = report.get("events")
+        if not isinstance(events, dict) or len(events) != 1 or report.get("omitted") is not False:
+            return None
+        operation, ((key, event),) = operations[0], events.items()
+        status = event.get("http_status") if isinstance(event, dict) else None
+        if (
+            not isinstance(operation, dict)
+            or type(status) is not int
+            or not (status in _AGENT_RETRIED_CLIENT_STATUSES or 500 <= status <= _HTTP_ERROR_STATUS_MAX)
+            or not exactly_one_attempt(operation, status)
+            or report.get("failure_id") not in (None, key)
+            or operation.get("failure_id") != key
+            or event.get("event_id") != key
+            or key in recovered_events
+            or event.get("attempt_id") != operation.get("final_attempt_id")
+            or event.get("operation_id") != operation.get("operation_id")
+            or not is_model_request_error(event, status)
+        ):
+            return None
+        op_id, attempt_id = operation.get("operation_id"), operation.get("final_attempt_id")
+        if not nonempty(call["model_call_id"]) or call["model_call_id"] in populations[0]:
+            return None
+        if not ids_not_used(op_id, attempt_id):
+            return None
+        return key, event, op_id, attempt_id
+
+    def agent_retried_policy_attempts(observed, calls):
+        """Find the failed policy calls the agent retried, each inside the turn whose answer retried it.
+
+        Only the row's one completed agent invocation can own such a retry. Each of its turns records one answering
+        call; a turn's retry window opens at the turn's start (and not before the previous answer completed) and
+        closes when its answer starts. Every captured call that no turn and no verifier references must lie in one
+        window, and a window's calls must run one after another and each be a retry of its answer
+        (``agent_retried_attempt``); otherwise no call of that window counts. Returns
+        ``(call, event_id, event, operation_id, attempt_id)`` per counted call: candidates only, which count once the
+        trajectory without them joins.
+        """
+        try:
+            invocations = observed.get("invocations")
+            if not isinstance(invocations, list) or len(invocations) != 1 or not isinstance(calls, list):
+                return []
+            invocation = invocations[0]
+            if not isinstance(invocation, dict) or invocation.get("status") != "completed":
+                return []
+            session, refs, turns = invocation.get("invocation_id"), invocation.get("model_calls"), observed["turns"]
+            if not nonempty(session) or not isinstance(refs, list) or not isinstance(turns, list):
+                return []
+            if not turns or len(turns) != len(refs):
+                return []
+            answers = []
+            for number, turn in enumerate(turns, 1):
+                if (
+                    not isinstance(turn, dict)
+                    or turn.get("invocation_id") != session
+                    or turn.get("turn_no") != number
+                    or not isinstance(turn.get("model_calls"), list)
+                    or len(turn["model_calls"]) != 1
+                ):
+                    return []
+                hit = [call for call in calls if matches(turn["model_calls"][0], call)]
+                if len(hit) != 1 or not matches(refs[number - 1], hit[0]):
+                    return []
+                answers.append((turn, hit[0]))
+            verifier_refs = [
+                ref
+                for item in observed.get("verifier_invocations") or []
+                if isinstance(item, dict)
+                for ref in item.get("model_calls") or []
+            ]
+            others = [
+                call
+                for call in calls
+                if not any(call is answer for _, answer in answers)
+                and not any(matches(ref, call) for ref in verifier_refs)
+            ]
+            joined, previous_end = [], None
+            for turn, answer in answers:
+                opened, closes = turn.get("timestamp"), answer.get("started_at")
+                if previous_end is not None and finite_time(opened):
+                    opened = max(opened, previous_end)
+                previous_end = answer.get("completed_at") if finite_time(answer.get("completed_at")) else float("inf")
+                if not finite_time(opened) or not finite_time(closes):
+                    continue
+                window = sorted(
+                    (
+                        call
+                        for call in others
+                        if finite_time(call.get("started_at")) and opened <= call["started_at"] < closes
+                    ),
+                    key=lambda call: call["started_at"],
+                )
+                found, last = [], opened
+                for call in window:
+                    attempt = agent_retried_attempt(call, answer, session)
+                    ended = call.get("completed_at")
+                    if attempt is None or not finite_time(ended) or not last <= call["started_at"] <= ended <= closes:
+                        found = []
+                        break
+                    found.append((call, *attempt))
+                    last = ended
+                joined.extend(found)
+            return joined
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return []
 
     def completed_once(call, *, judge=False, valid_grade=True, truncated=False):
         """One successful HTTP response with one completed physical attempt, ids unique in the run.
@@ -933,6 +1077,29 @@ def _observed_trial_operations(
             # Trajectory evidence: reported, never a coverage condition.
             if not trajectory_complete(row, observed, calls, artifact, truncated):
                 incomplete[_identity(row)] = _trajectory_kinds(observed) or ["operation_join_incomplete"]
+                # A failed policy call the agent itself retried with the same request is a recovered attempt when the
+                # trajectory without those calls joins: each answer completed once and the saved answer is the last.
+                # The row stays reported above, and its failure events stay in it.
+                retries = agent_retried_policy_attempts(observed, calls)
+                remaining = [call for call in calls if not any(call is retry[0] for retry in retries)]
+                # Retries that share an id with each other or with a registered call are ambiguous: none counts.
+                ids = [
+                    pair
+                    for failed, key, _, op_id, attempt_id in retries
+                    for pair in enumerate((failed["model_call_id"], key, op_id, attempt_id))
+                ]
+                if (
+                    retries
+                    and len(ids) == len(set(ids))
+                    and trajectory_complete(row, observed, remaining, artifact, truncated)
+                    and not any(is_already_registered(failed, key, *rest) for failed, key, _, *rest in retries)
+                ):
+                    for failed, key, event, op_id, attempt_id in retries:
+                        populations[0].add(failed["model_call_id"])
+                        populations[2].add(op_id)
+                        populations[4].add(attempt_id)
+                        recovered_events[key] = event
+                        recovered_policy["agent_retried_policy_attempts"] += 1
             # Every recorded model failure is accounted for: a failure is never hidden behind a graded answer.
             fresh = {key: value for key, value in recovered_events.items() if key not in prior_recovered_events}
             # A graded row whose rollout ended on the model's own failed request (its context limit, say) is a model
