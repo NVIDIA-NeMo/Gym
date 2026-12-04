@@ -1620,7 +1620,7 @@ the check."""
                 if classic.get("is_verifying_golden_patch") or classic.get("submitted_patch_grader"):
                     block = classic
                 elif pairings and all(
-                    (protocol == "legacy_agent" and agent == "opencode_sandboxed_agent")
+                    (protocol == "legacy_agent" and agent in {"opencode_sandboxed_agent", "prefix_pass_k_agent"})
                     or protocol in {"single_agent_turn", "single_agent_turn_legacy"}
                     for protocol, agent in pairings
                 ):
