@@ -23,6 +23,7 @@ from nemo_gym.config import (
     ResourcesServerRef,
 )
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.rollouts import enrich_run_result, read_rollout_timing
 from responses_api_agents.nemo_fabric_agent.app import (
     NeMoFabricAgent,
     NeMoFabricAgentConfig,
@@ -1215,7 +1216,7 @@ def test_relay_timing_keeps_subagent_call_identity_and_deduplicates_snapshots() 
     parent["subagent_trajectories"] = [_timed_relay_trajectory("subagent", 20.0, 21.0)]
     reply = _relay_observation_response([parent, _timed_relay_trajectory()])
     bundle = reply["ng_agent_observations"]
-    assert (bundle["schema_version"], bundle["source"]) == ("2.0", "nemo_relay")
+    assert (bundle["schema_version"], bundle["source"]) == ("2.0", "nemo_fabric")
     records = {r["invocation_id"]: r for r in bundle["records"]}
     assert set(records) == {"default", "subagent"}
     for owner, start, end in [("default", 10.125, 14.5), ("subagent", 20.0, 21.0)]:
@@ -1230,6 +1231,7 @@ def test_relay_timing_keeps_subagent_call_identity_and_deduplicates_snapshots() 
 @pytest.mark.parametrize(
     "start,end",
     [
+        (None, None),
         (None, 14.5),
         (10.0, None),
         (True, 14.5),
@@ -1287,3 +1289,87 @@ def test_relay_timing_ignores_scalar_metadata_without_losing_other_evidence(
         assert (timing["started_at"], timing["completed_at"]) == (10.125, 14.5)
     else:
         assert "ng_agent_observations" not in reply
+
+
+async def test_relay_timing_retains_reused_call_ids_through_collection() -> None:
+    trajectory = {"trajectory_id": "default", "session_id": "default", "steps": []}
+    for span_id, start, end in [("default-0", 10.0, 10.5), ("default-1", 11.0, 12.0)]:
+        step = _timed_relay_trajectory(start=start, end=end)["steps"][0]
+        step["extra"]["tool_ancestry"] = [{"function_id": span_id, "function_name": "bash"}]
+        trajectory["steps"].append(step)
+    reply = _relay_observation_response([trajectory])
+    records = reply["ng_agent_observations"]["records"]
+    assert sorted((r["span_id"], r["tool_call_id"], r["timings"][0]["started_at"]) for r in records) == [
+        ("default-0", "call_1", 10.0),
+        ("default-1", "call_1", 11.0),
+    ]
+    row = {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0}
+    await enrich_run_result(row, reply, capture_dirs=[], observability_enabled=True, trajectory_schema_version="2.0")
+    tools = reply["ng_trajectory"]["tool_calls"]
+    spans = {t["span_id"] for t in tools}
+    assert len(tools) == len(spans) == 2
+    assert read_rollout_timing(reply).tool_s == pytest.approx(1.5)
+    await enrich_run_result(row, reply, capture_dirs=[], observability_enabled=True, trajectory_schema_version="2.0")
+    assert {t["span_id"] for t in reply["ng_trajectory"]["tool_calls"]} == spans
+    assert read_rollout_timing(reply).tool_s == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("second_end", [14.5, 99.0])
+def test_relay_timing_deduplicates_only_the_same_execution(second_end: float) -> None:
+    first = _timed_relay_trajectory()
+    first["steps"][0]["extra"]["tool_ancestry"] = [{"function_id": "default"}]
+    second = _timed_relay_trajectory(end=second_end)
+    second["steps"][0]["extra"]["tool_ancestry"] = [{"function_id": "default"}]
+    reply = _relay_observation_response([first, second])
+    if second_end == 14.5:
+        (record,) = reply["ng_agent_observations"]["records"]
+        assert record["span_id"] == "default"
+    else:
+        assert "ng_agent_observations" not in reply
+
+
+@pytest.mark.parametrize("ancestry", [None, True, [], [{"function_id": "default"}, {}], [{"function_id": True}]])
+def test_relay_timing_does_not_guess_unpaired_execution_identity(ancestry: object) -> None:
+    trajectory = _timed_relay_trajectory()
+    trajectory["steps"][0]["extra"]["tool_ancestry"] = ancestry
+    (record,) = _relay_observation_response([trajectory])["ng_agent_observations"]["records"]
+    assert record.get("span_id") is None
+    assert record["tool_call_id"] == "call_1"
+    assert record["timings"][0]["started_at"] == 10.125
+
+
+@pytest.mark.parametrize(
+    "sessions,expected",
+    [
+        (("default", "default"), 1.5),
+        (("default", "default-other"), None),
+        ((None, None), None),
+        (("default", None), None),
+        ((True, True), None),
+    ],
+)
+async def test_relay_timing_aggregates_only_an_identified_shared_clock(
+    sessions: tuple[object, object], expected: float | None
+) -> None:
+    first = _timed_relay_trajectory(start=10.0, end=10.5)
+    second = _timed_relay_trajectory("default-subagent", start=11.0, end=12.0)
+    for trajectory, session_id in zip([first, second], sessions):
+        if session_id is not None:
+            trajectory["session_id"] = session_id
+    reply = _relay_observation_response([first, second])
+    serialized = dict(reply)
+    del serialized["ng_agent_observations"]
+    rebuilt = NeMoFabricAgentVerifyResponse.model_validate(serialized).model_dump(mode="json")
+    assert rebuilt["ng_agent_observations"] == reply["ng_agent_observations"]
+    await enrich_run_result(
+        {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0},
+        reply,
+        capture_dirs=[],
+        observability_enabled=True,
+        trajectory_schema_version="2.0",
+    )
+    measured = read_rollout_timing(reply).tool_s
+    if expected is None:
+        assert measured is None
+    else:
+        assert measured == pytest.approx(expected)

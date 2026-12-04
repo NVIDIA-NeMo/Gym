@@ -17,10 +17,13 @@ and mini-SWE-agent runs fail more often with it. Claude and Codex record through
 plain-HTTP model URL only on loopback, so give them an HTTPS or loopback model URL.
 
 Tool calls with Relay start and end timestamps also appear in `ng_agent_observations`
-as lifecycle timings with source `nemo_relay`. Each measurement must match a tool call
-in the same trajectory step; subagent trajectories retain separate invocation identities.
-Copied context, unmatched or invalid intervals, and conflicting measurements are omitted.
-Repeated identical measurements are emitted once. Runs without usable measurements omit
-`ng_agent_observations`; the full trajectories remain in `fabric_result.relay_atif`.
+in a bundle with source `nemo_fabric`, as lifecycle timings with `timing_source: nemo_relay`.
+Each measurement must match a tool call in the same trajectory step; subagent trajectories
+retain separate invocation identities.
+Paired Relay function IDs identify separate executions even when a tool-call ID repeats.
+Conflicting evidence for one execution, copied context, and unmatched or invalid intervals are omitted.
+Repeated identical measurements are emitted once. Timings from the same Relay session ID share
+a stable wall-clock domain; absent session IDs leave that domain unknown.
+Runs without usable measurements omit `ng_agent_observations`; the full trajectories remain in `fabric_result.relay_atif`.
 The `/run` output uses only the current Fabric result, replacing observations echoed by
 verifiers. Non-list `tool_invocations` metadata supplies no timing evidence.
