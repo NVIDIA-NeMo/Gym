@@ -18,12 +18,18 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from nemo_gym.client.server_client import ServerClient
+from nemo_gym.core.failure_kinds import FailureClass, FailureClassificationConfig
 from nemo_gym.core.failure_records import FailureBoundary
 from nemo_gym.core.failure_transport import FailureReportRow, observe_failure, report_for_current_request
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig, SimpleResponsesAPIModel
 from nemo_gym.rollouts.model_calls import merge_model_call_capture_into_record
-from nemo_gym.rollouts.rollout_recovery import captured_model_calls, is_server_fault_call
+from nemo_gym.rollouts.rollout_recovery import (
+    captured_model_calls,
+    is_infrastructure_agent_timeout,
+    is_server_fault_call,
+)
+from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.server_runtime.request_handling.request_context import install_request_context_isolation
 from nemo_gym.server_runtime.request_handling.trace_context import install_trace_context_path
 from nemo_gym.trajectory.model_call_record import ModelCallRecord
@@ -81,7 +87,8 @@ _FAILURES = {
     "client 422": lambda: _client_error(422),
     "timeout": lambda: TimeoutError("the backend did not answer"),
     "typed": _typed_failure,
-    "http exception": lambda: HTTPException(status_code=409, detail="refused"),
+    "http 409": lambda: HTTPException(status_code=409, detail="refused"),
+    "http 504": lambda: HTTPException(status_code=504, detail="timed out"),
 }
 
 
@@ -206,14 +213,32 @@ def test_a_failure_is_saved_alike_before_and_after_a_keepalive_event(
     assert _saved_call(late)["failure_report"]["failure_id"] == failure_id
 
 
+@pytest.mark.parametrize(
+    ("status", "category", "server_fault"), [(504, "timeout", True), (409, "client_error", False)]
+)
 @pytest.mark.parametrize("route", list(_REQUESTS))
-def test_a_late_http_exception_keeps_its_category_without_a_status_of_the_backend(tmp_path: Path, route: str) -> None:
-    early = _saved_call(_saved_row(tmp_path, route, "http exception", keepalive=False))
-    late = _saved_call(_saved_row(tmp_path, route, "http exception", keepalive=True, after_keepalive=True))
+def test_a_late_http_exception_keeps_its_category_without_a_status_of_the_backend(
+    tmp_path: Path, route: str, status: int, category: str, server_fault: bool
+) -> None:
+    early = _saved_row(tmp_path, route, f"http {status}", keepalive=False)
+    late = _saved_row(tmp_path, route, f"http {status}", keepalive=True, after_keepalive=True)
+    early_call, late_call = _saved_call(early), _saved_call(late)
 
-    assert late["error_category"] == early["error_category"] == "client_error"
-    # The status of an HTTPException is this server's own, which the early reply carried and the late stream cannot.
-    assert (early["status_code"], late["status_code"], late["upstream_status_code"]) == (409, 200, None)
+    assert late_call["error_category"] == early_call["error_category"] == category
+    # Recovery decides alike for both calls, also under a rule for this status.
+    by_status = FailureClassificationConfig(by_status_code={status: FailureClass.EVALUATION})
+    for row in (early, late):
+        [call] = captured_model_calls(row)
+        assert is_server_fault_call(call) is server_fault
+        assert is_infrastructure_agent_timeout(row | {"failure_kind": "agent_timeout"}) is server_fault
+        assert is_server_fault_call(call, classification=by_status)
+    # The status of an HTTPException is this server's own. The early reply carries it, and the late call saves it
+    # as ``local_status_code``, apart from the status of the backend.
+    assert (early_call["status_code"], early_call["local_status_code"]) == (status, None)
+    saved_statuses = (late_call["status_code"], late_call["upstream_status_code"], late_call["local_status_code"])
+    assert saved_statuses == (200, None, status)
+    [trajectory_call] = _build_trajectory_record(late, late).model_calls
+    assert trajectory_call.response_metadata.local_status_code == status
 
 
 @pytest.mark.parametrize("route", list(_REQUESTS))
