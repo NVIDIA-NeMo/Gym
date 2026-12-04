@@ -432,7 +432,6 @@ def e2e_rollout_collection():  # pragma: no cover
     write_resolved_config(requested_config, output_fpath)
 
     supervisor = ServerSupervisor()
-    supervisor.start(None)
 
     rch = RolloutCollectionHelper()
     rch._termination_requested = lambda: _terminated
@@ -459,9 +458,15 @@ def e2e_rollout_collection():  # pragma: no cover
     )
     if driver_path:
         _remove_health_reports(output_fpath)
-    _interrupt_on_sigterm()
     collection_completed = False
     interrupted = False
+    # Before the servers and the collector start, which take minutes; interrupted, start() stops what it started.
+    _interrupt_on_sigterm()
+    try:
+        supervisor.start(None)
+    except KeyboardInterrupt:
+        _exit_if_terminated()
+        raise
     try:
         record_deployed_harness_versions(requested_config, global_config_dict, output_fpath)
         if driver_path:
@@ -483,27 +488,32 @@ def e2e_rollout_collection():  # pragma: no cover
         mark_run_failed()
         raise
     finally:
-        # Before the server shutdown, so a run Slurm stops writes its summary within KillWait.
-        # A failed or interrupted run reports health too, so its failed and missing rollouts are counted.
+        # A SIGTERM during the health report or the shutdown still exits 143, after the shutdown.
         try:
-            # Health deferred with aggregation is not disabled: `gym eval aggregate` reports it.
-            if driver_path and not rollout_collection_config.disable_aggregation:
-                from nemo_gym.rollouts.rollout_health import capture_dirs_for_health
+            # Before the server shutdown, so a run Slurm stops writes its summary within KillWait.
+            # A failed or interrupted run reports health too, so its failed and missing rollouts are counted.
+            try:
+                # Health deferred with aggregation is not disabled: `gym eval aggregate` reports it.
+                if driver_path and not rollout_collection_config.disable_aggregation:
+                    from nemo_gym.rollouts.rollout_health import capture_dirs_for_health
 
-                if health_check_enabled:
-                    # The driver ran with the check disabled, so a built-in collector in it recorded "disabled".
-                    _remove_health_reports(output_fpath)
+                    if health_check_enabled:
+                        # The driver ran with the check disabled, so a built-in collector in it recorded "disabled".
+                        _remove_health_reports(output_fpath)
 
-                # The built-in collector reports under its run lock, before shutdown.
-                _health_check_collected_rollouts(
-                    output_fpath,
-                    rollout_collection_config,
-                    None if driver_path else rch._landed_keys,
-                    model_call_capture_dirs=capture_dirs_for_health(global_config_dict),
-                    disabled=not health_check_enabled,
-                )
-        finally:
-            supervisor.shutdown()
+                    # The built-in collector reports under its run lock, before shutdown.
+                    _health_check_collected_rollouts(
+                        output_fpath,
+                        rollout_collection_config,
+                        None if driver_path else rch._landed_keys,
+                        model_call_capture_dirs=capture_dirs_for_health(global_config_dict),
+                        disabled=not health_check_enabled,
+                    )
+            finally:
+                supervisor.shutdown()
+        except KeyboardInterrupt:
+            _exit_if_terminated()
+            raise
     _exit_if_terminated()
     try:
         _check_collection_completion(
@@ -1404,14 +1414,21 @@ def reverify_rollouts():  # pragma: no cover
     from nemo_gym.eval.rollout_reverification import RolloutReverificationConfig
 
     supervisor = ServerSupervisor()
-    supervisor.start(None)
+    # The servers and the collector run in their own sessions: without unwinding, a SIGTERM would leave them running.
+    _interrupt_on_sigterm()
     try:
-        global_config_dict = get_global_config_dict()
-        config = RolloutReverificationConfig.model_validate(global_config_dict)
-        # The judge-only recovery job's pass settles, refreshes the run and ends with a receipt; any other runs as before.
-        _reverify_with_receipt(global_config_dict, config)
-    finally:
-        supervisor.shutdown()  # stop the servers this command started
+        supervisor.start(None)
+        try:
+            global_config_dict = get_global_config_dict()
+            config = RolloutReverificationConfig.model_validate(global_config_dict)
+            # The judge-only recovery job's pass settles, refreshes the run and ends with a receipt; any other runs as
+            # before.
+            _reverify_with_receipt(global_config_dict, config)
+        finally:
+            supervisor.shutdown()  # stop the servers this command started
+    except KeyboardInterrupt:
+        _exit_if_terminated()
+        raise
 
 
 @exit_cleanly_on_config_error

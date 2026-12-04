@@ -281,7 +281,14 @@ def configure_telemetry_env(telemetry_config: Union[TelemetryConfig, None]) -> O
 
     for field, env_name in _OTLP_ENV_FIELD_MAP.items():
         value = getattr(telemetry_config, field, None)
-        if value is not None:
+        if value is None:
+            continue
+        # The local collector unsets a destination variable that holds only whitespace, so with one it must not hide
+        # the configured value. Elsewhere, and for the headers, an empty variable still overrides the block.
+        if telemetry_config.collector is not None and field != "otlp_headers":
+            if not os.environ.get(env_name, "").strip():
+                os.environ[env_name] = str(value)
+        else:
             os.environ.setdefault(env_name, str(value))
 
     if telemetry_config.service_name:
