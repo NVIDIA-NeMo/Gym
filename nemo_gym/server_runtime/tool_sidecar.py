@@ -15,19 +15,21 @@ This module is what the Environment Server needs; the Resources Server's side, a
 Resources Server, tool host and verifier play, are in ``nemo_gym.environment.tool_sidecar``.
 """
 
+import ipaddress
 import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
 from omegaconf import OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, PositiveFloat
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, JsonValue, PositiveFloat
 
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.api import AsyncSandbox
-from nemo_gym.sandbox.providers.base import SupportsSandboxSidecars
+from nemo_gym.sandbox.providers.base import SupportsSandboxSidecars, SupportsSandboxSidecarUpload
 from nemo_gym.server_runtime.attempt_sandbox import SandboxGroupSidecar, SandboxGroupSpec
 from nemo_gym.server_runtime.owned_sandboxes import check_network_rule
+from nemo_gym.utils.network_policy import reachable_host
 
 
 TOOL_STATE_IMPORTED_HEADER = "x-ng-tool-state-imported"
@@ -78,6 +80,8 @@ class ToolSidecarConfig(BaseModel):
                 f"sandbox provider {getattr(provider, 'name', type(provider).__name__)!r} cannot run the tool sidecar "
                 f"{self.name!r}: it runs no sidecars"
             )
+        if not isinstance(provider, SupportsSandboxSidecarUpload):
+            raise ValueError(f"tool sidecar {self.name!r} needs a provider that supports file upload into sidecars")
         sidecar = self.group_sidecar()
         check_network_rule(provider, sidecar.network)
         # The main container reaches the sidecar by its name only where the provider connects a group's members.
@@ -140,6 +144,28 @@ class ToolSidecarGrantError(ValueError):
     """A tool sidecar no retry can grant the agent: the attempt fails for good."""
 
 
+async def checked_tool_sidecar_host(sandbox: AsyncSandbox, sidecar: str, url: str) -> str:
+    """Check a tool grant against its sidecar. A shared loopback additionally needs a live provider binding."""
+    origin = AnyHttpUrl(url)
+    member = sandbox.sidecar(sidecar)
+    if origin != AnyHttpUrl(member.url(origin.port)):
+        raise ToolSidecarGrantError(f"The tool URL does not match the declared port of sandbox sidecar {sidecar!r}")
+    # Use the same normalized address that the HTTP grant carries to the borrowed agent.
+    canonical_url = str(origin)
+    try:
+        return reachable_host(canonical_url)
+    except ValueError as error:
+        host = urlsplit(canonical_url).hostname
+        # reachable_host also refuses wildcard addresses. Only a loopback address can be a shared tool origin.
+        if host and (host.lower().rstrip(".") == "localhost" or ipaddress.ip_address(host).is_loopback):
+            attested = await member.attested_tool_url()
+            if attested and AnyHttpUrl(attested) == origin:
+                return host
+        raise ToolSidecarGrantError(
+            f"The provider could not confirm the shared loopback tool endpoint for sandbox sidecar {sidecar!r}"
+        ) from error
+
+
 async def tool_sidecar_address(
     group: SandboxGroupSpec | None,
     sandbox: AsyncSandbox | None,
@@ -190,7 +216,7 @@ async def tool_sidecar_address(
     if sandbox is None:
         raise RuntimeError("the attempt's sandbox group is gone before its tool sidecar was checked")
     url = sandbox.sidecar(sidecar.name).url(port)
-    host = urlsplit(url).hostname or ""
+    host = await checked_tool_sidecar_host(sandbox, sidecar.name, url)
     if not await _reachable(sandbox, host, port):
         raise ToolSidecarGrantError(
             f"the main container has neither python3 nor bash to check that it reaches the tool sidecar at {url}; "

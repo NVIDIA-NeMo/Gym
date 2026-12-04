@@ -12,12 +12,14 @@ import io
 import json
 import shutil
 import socket
+import subprocess
+import sys
 import tarfile
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
-from unittest.mock import AsyncMock
+from unittest.mock import DEFAULT, AsyncMock, patch
 
 import aiohttp
 import pytest
@@ -223,8 +225,12 @@ async def test_the_tool_state_the_agents_calls_leave_in_the_sidecar_is_what_the_
         async with aiohttp.ClientSession(cookies=cookies) as agent:
             async with agent.post(f"http://127.0.0.1:{port}/pay", json={"value": 5}) as reply:
                 assert (reply.status, await reply.text()) == (200, "pay #1")
-            # Retrying after a tool call must preserve the first payment.
-            assert host.post("/prepare_sandbox", json=prepare).status_code == 200
+            # A temporarily missed readiness reply must preserve the process that holds the first payment.
+            pid_file = Path(tool_sidecar._ROOT, "host.pid")
+            original_pid = pid_file.read_text()
+            with patch.object(tool_sidecar, "_ready", side_effect=[False, DEFAULT], wraps=tool_sidecar._ready):
+                assert host.post("/prepare_sandbox", json=prepare).status_code == 200
+            assert pid_file.read_text() == original_pid
             async with agent.post(f"http://127.0.0.1:{port}/pay", json={"value": 7}) as reply:
                 assert (reply.status, await reply.text()) == (200, "pay #2")
 
@@ -353,6 +359,8 @@ class _SimulatedSidecar:
         for fragment, result in self.failing.items():
             if fragment in command:
                 return result
+        if command.endswith(f"test -f {tool_sidecar._ROOT}/host.pid"):
+            return SandboxExecResult(stdout="", stderr=None, return_code=1)
         if "--ready" in command:
             answered = self.ready.pop(0) if self.ready else True
             return SandboxExecResult(stdout="", stderr=None, return_code=0 if answered else 1)
@@ -544,6 +552,49 @@ def test_the_tool_hosts_runtime_holds_gyms_packages_and_the_servers_own() -> Non
     assert extra.requirements == (*tool_sidecar.TOOL_HOST_REQUIREMENTS, "regex")
     # A runtime with other packages is another runtime, so neither reuses the other's install.
     assert plain.directory != extra.directory
+
+
+@pytest.mark.with_downloads
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv builds the fresh tool runtime")
+def test_weather_tool_app_loads_with_only_the_declared_runtime_dependencies(tmp_path: Path) -> None:
+    from resources_servers.example_single_tool_call.app import SimpleWeatherResourcesServer
+
+    weather = SimpleWeatherResourcesServer(
+        config=_config().model_dump(), server_client=_server(_config()).server_client
+    )
+    runtime = weather.tool_host_runtime()
+    (tmp_path / "constraints.txt").write_text("\n".join(runtime.pins))
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("\n".join(["-c constraints.txt", *runtime.requirements]))
+    spec = weather.tool_host_spec() | {"resources_session_id": SESSION, "task_data": {}}
+    # Import the checkout's sources without putting the developer environment's packages on sys.path.
+    probe = (
+        "import json, sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+        "from nemo_gym.environment.tool_sidecar_host import build_app; "
+        "app = build_app(json.loads(sys.argv[2]), Path.cwd()); "
+        "assert '/get_weather' in {route.path for route in app.routes}"
+    )
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--isolated",
+            "--python",
+            sys.executable,
+            "--with-requirements",
+            str(requirements),
+            "python",
+            "-I",
+            "-c",
+            probe,
+            str(Path(__file__).resolve().parents[3]),
+            json.dumps(spec),
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=300,
+    )
 
 
 def test_a_server_that_signs_sessions_with_a_secret_cannot_serve_its_tools_from_a_sidecar() -> None:

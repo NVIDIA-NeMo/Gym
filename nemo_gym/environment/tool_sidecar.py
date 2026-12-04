@@ -83,6 +83,7 @@ TOOL_HOST_REQUIREMENTS = (
     "openai",
     "opentelemetry-sdk",
     "orjson",
+    "packaging",
     "pydot",
     "python-multipart",
     "requests",
@@ -93,7 +94,7 @@ TOOL_HOST_REQUIREMENTS = (
     "antlr4-python3-runtime @ https://files.pythonhosted.org/packages/3e/38/7859ff46355f76f8d19459005ca000b6e7012f2f1ca597746cbcd1fbfe5e/"
     "antlr4-python3-runtime-4.9.3.tar.gz#sha256=f224469b4168294902bb1efa80a8bf7855f24c99aef99cbefc1bcd3cce77881b",
 )
-_IMPORT_CHECK = "import aiohttp, fastapi, hydra, omegaconf, pydantic, uvicorn"
+_IMPORT_CHECK = "import aiohttp, fastapi, hydra, omegaconf, packaging.requirements, pydantic, uvicorn"
 # Where the tool host keeps its sources, startup spec, log and final snapshot in the sidecar, outside any working directory.
 _ROOT = "/tmp/nemo-gym-tool-sidecar"
 _HOST = f"{_ROOT}/tool_host/nemo_gym/environment/tool_sidecar_host.py"
@@ -256,7 +257,14 @@ class ToolSidecarResources:
         A tool host that already answers, from an earlier prepare of this group, is left as it is.
         """
         runtime = self.tool_host_runtime()
-        if await _ready(sidecar, runtime.python, config.port, body.resources_session_id):
+        shell = _SidecarShell(sidecar, provider_name)
+        # A lost readiness reply does not mean the process holding this attempt's tool state has stopped.
+        # Once a launch is recorded, the retry must reconcile that host without changing its spec or PID.
+        launched = await shell.exec(f"test -f {_ROOT}/host.pid", timeout_s=30)
+        if launched.error_type is not None or launched.return_code not in (0, 1):
+            _check(launched, "check for a previously launched tool host")
+        if launched.return_code == 0:
+            await _wait_for_tool_host(sidecar, shell, runtime.python, config, body.resources_session_id)
             return
         server_dir = Path(inspect.getfile(type(self))).resolve().parent
         root = server_dir.parents[1]
@@ -264,7 +272,6 @@ class ToolSidecarResources:
         sources = tuple(
             (str(root / source), target) for source, target in {own: own, **self.tool_sidecar_sources}.items()
         )
-        shell = _SidecarShell(sidecar, provider_name)
         install_deadline = asyncio.timeout(config.install_timeout_seconds)
         try:
             async with install_deadline:
@@ -308,18 +315,7 @@ class ToolSidecarResources:
             if not install_deadline.expired():
                 raise
             raise TimeoutError(f"Tool sidecar setup timed out after {config.install_timeout_seconds:g}s") from error
-        deadline = time.monotonic() + config.ready_timeout_seconds
-        while not await _ready(sidecar, runtime.python, config.port, body.resources_session_id):
-            alive = await shell.exec(f"kill -0 $(cat {_ROOT}/host.pid)", timeout_s=30)
-            if alive.error_type is not None:
-                raise RuntimeError(f"The tool host's process could not be checked: {alive.error_type}")
-            if alive.return_code != 0 or time.monotonic() > deadline:
-                log = await shell.exec(f"tail -c 4000 {_ROOT}/host.log", timeout_s=30)
-                state = (
-                    "exited" if alive.return_code != 0 else f"did not answer within {config.ready_timeout_seconds}s"
-                )
-                raise RuntimeError(f"The tool host {state}: {(log.stdout or '').strip()}")
-            await asyncio.sleep(0.5)
+        await _wait_for_tool_host(sidecar, shell, runtime.python, config, body.resources_session_id)
 
     # 3. Import: copy the tool state back. 4. Verify: grade only state copied back.
 
@@ -482,6 +478,21 @@ async def _ready(sidecar: AsyncSandboxSidecar, python: str, port: int, session_i
     if result.return_code == 65 and result.error_type is None:
         raise ResourcesSeedRejectedError((result.stderr or "The tool host rejected this prepare request").strip())
     return result.return_code == 0 and result.error_type is None
+
+
+async def _wait_for_tool_host(
+    sidecar: AsyncSandboxSidecar, shell: _SidecarShell, python: str, config: ToolSidecarConfig, session_id: str
+) -> None:
+    deadline = time.monotonic() + config.ready_timeout_seconds
+    while not await _ready(sidecar, python, config.port, session_id):
+        alive = await shell.exec(f"kill -0 $(cat {_ROOT}/host.pid)", timeout_s=30)
+        if alive.error_type is not None:
+            raise RuntimeError(f"The tool host's process could not be checked: {alive.error_type}")
+        if alive.return_code != 0 or time.monotonic() > deadline:
+            log = await shell.exec(f"tail -c 4000 {_ROOT}/host.log", timeout_s=30)
+            state = "exited" if alive.return_code != 0 else f"did not answer within {config.ready_timeout_seconds}s"
+            raise RuntimeError(f"The tool host {state}: {(log.stdout or '').strip()}")
+        await asyncio.sleep(0.5)
 
 
 async def _final_state(sidecar: AsyncSandboxSidecar, python: str, session_id: str) -> JsonValue:

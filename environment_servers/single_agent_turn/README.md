@@ -193,7 +193,7 @@ tools, in the sidecar) and the verifier (`/verify`, where the verifier mode says
 
 | Step | What it does |
 |------|------|
-| Grant | Grants the provider's address for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`. The agent sends the Resources session's cookies with each tool call. Providers with a shared loopback can use their local tool port. |
+| Grant | Grants the provider's address for the sidecar's tool port (`sidecar(name).url(port)`, `http://<name>:<port>` on OpenSandbox) as `direct_http`. The agent sends the Resources session's cookies with each tool call. A provider with a shared loopback can use its local tool port when it independently confirms the named tool sidecar's address from the live group. The agent checks that binding on its borrowed group before using the grant. |
 | Check | Probes that address from the main container before the agent is seeded, with `python3` or else `bash`; an agent image with neither fails the attempt for good. |
 | Import state | For a tool that exports state, after the agent closes and before `/verify`, asks the Resources Server to copy the session's tool state out of the sidecar (`/tool_sidecar/import_state`), so the grader reads the final state. It runs before the group stops, whatever the verifier mode, so a verifier that executes nothing keeps `none`. Verification before import returns HTTP 409. If the Resources Server loses the imported state after a worker restart, it returns HTTP 503 so Gym can retry the attempt. |
 

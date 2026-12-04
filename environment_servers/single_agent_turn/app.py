@@ -215,6 +215,7 @@ class SessionHandles(BaseModel):
     attempt_sandbox: AttemptSandbox | None = None
     # Where the agent was granted the Resources Server's tools in the group's tool sidecar, if it was.
     tool_sidecar_url: str | None = None
+    tool_sidecar_name: str | None = None
     collect_tool_sidecar_state: bool = True
 
     @classmethod
@@ -941,9 +942,9 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 transports=self.config.resources_tool_transports,
             )
             if handles.tool_sidecar_url and seed.sandbox_group:
-                handles.collect_tool_sidecar_state = any(
-                    member.collect_tool_state for member in seed.sandbox_group.sidecars if member.tools_port
-                )
+                [member] = [s for s in seed.sandbox_group.sidecars if s.tools_port]
+                handles.tool_sidecar_name = member.name
+                handles.collect_tool_sidecar_state = member.collect_tool_state
         except ToolSidecarGrantError as refusal:
             raise self._failure(stage="seed", failure_reason=str(refusal), terminal=True) from refusal
         except Exception as error:
@@ -1118,6 +1119,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     name=f"{self.config.resources_server.name}.direct_http",
                     required=True,
                     base_url=handles.tool_sidecar_url,
+                    sandbox_sidecar=handles.tool_sidecar_name,
                     cookies=handles.resources_cookies,
                 )
             )

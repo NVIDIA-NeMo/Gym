@@ -33,7 +33,7 @@ from nemo_gym.server_runtime.tool_sidecar import (
 )
 
 
-class _SidecarProvider:
+class _SidecarsWithoutUpload:
     """Runs sidecars and applies the rules OpenSandbox applies on a deployment that enforces egress."""
 
     name = "fake"
@@ -45,13 +45,15 @@ class _SidecarProvider:
     async def sidecar_exec(self, *args: Any, **kwargs: Any) -> Any:
         raise AssertionError("not called")
 
-    async def upload_sidecar_file(self, *args: Any, **kwargs: Any) -> None:
-        raise AssertionError("not called")
-
     async def download_sidecar_file(self, *args: Any, **kwargs: Any) -> None:
         raise AssertionError("not called")
 
     def sidecar_host(self, *args: Any, **kwargs: Any) -> str:
+        raise AssertionError("not called")
+
+
+class _SidecarProvider(_SidecarsWithoutUpload):
+    async def upload_sidecar_file(self, *args: Any, **kwargs: Any) -> None:
         raise AssertionError("not called")
 
 
@@ -65,6 +67,11 @@ class _NoSidecars:
 
 class _OpenEgressOnly(_SidecarProvider):
     capabilities = SandboxCapabilities(network_rules=frozenset({"inherit"}))
+
+
+def test_tool_host_installation_requires_file_upload() -> None:
+    with pytest.raises(ValueError, match="supports file upload"):
+        ToolSidecarConfig(image="tools:1").check_provider(_SidecarsWithoutUpload(), main_has_network_policy=True)
 
 
 def test_the_seed_declares_the_tool_sidecar_with_its_tools_port_as_the_one_port_the_agent_reaches() -> None:
@@ -166,13 +173,17 @@ class _AgentContainer:
         bin_dir.mkdir()
         (bin_dir / program).symlink_to(executable)
         self.authority = f"[{host}]" if ":" in host else host
+        self.tool_port: int | None = None
         self.env = {"PATH": str(bin_dir), "HTTP_PROXY": f"http://127.0.0.1:{_closed_port()}"}
         self.env["http_proxy"] = self.env["HTTP_PROXY"]
 
     def sidecar(self, name: str) -> Any:
         if name != "tools":
             raise KeyError(name)
-        return SimpleNamespace(url=lambda port: f"http://{self.authority}:{port}")
+        return SimpleNamespace(
+            url=lambda port: f"http://{self.authority}:{port}",
+            attested_tool_url=AsyncMock(return_value=f"http://{self.authority}:{self.tool_port}"),
+        )
 
     async def exec(self, command: str, *, cwd: str, timeout_s: float) -> SandboxExecResult:
         process = await asyncio.create_subprocess_exec(
@@ -206,6 +217,7 @@ async def test_agent_receives_the_reachable_tool_address_despite_its_proxy(
     agent = _AgentContainer(tmp_path / "bin", program, executable, host)
     other = SandboxGroupSidecar(name="db", image="db:1")
     with _ready_server(host) as port:
+        agent.tool_port = port
         tools = ToolSidecarConfig(image="tools:1", port=port).group_sidecar()
         group = _group(other, tools)
         address = await tool_sidecar_address(group, agent, **_GRANT)
@@ -215,6 +227,15 @@ async def test_agent_receives_the_reachable_tool_address_despite_its_proxy(
     # The same grant must fail once the tool host stops.
     with pytest.raises(RuntimeError, match="cannot reach the tool sidecar"):
         await tool_sidecar_address(group, agent, **_GRANT)
+
+
+async def test_a_loopback_tool_grant_must_match_the_live_service_port(tmp_path: Path) -> None:
+    agent = _AgentContainer(tmp_path / "bin", "python3", sys.executable, "127.0.0.1")
+    agent.tool_port = 9000
+    # The declared weather port is stale. The provider's current binding is independent of that declaration.
+    weather = ToolSidecarConfig(name="tools", image="weather:1", port=8000).group_sidecar()
+    with pytest.raises(ToolSidecarGrantError, match="could not confirm"):
+        await tool_sidecar_address(_group(weather), agent, **_GRANT)
 
 
 async def test_tools_in_process_need_no_sidecar_grant() -> None:

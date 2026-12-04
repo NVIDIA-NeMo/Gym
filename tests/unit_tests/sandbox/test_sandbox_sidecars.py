@@ -105,14 +105,16 @@ class SidecarProvider(PlainProvider):
         self.sidecar_calls.append(("download", handle.sandbox_id, sidecar, source_path, target_path))
         target_path.write_text(f"{sidecar}:{source_path}", encoding="utf-8")
 
+    def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
+        # This provider's sidecars share the sandbox's loopback.
+        return "127.0.0.1"
+
+
+class UploadingSidecarProvider(SidecarProvider):
     async def upload_sidecar_file(
         self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
     ) -> None:
         self.sidecar_calls.append(("upload", handle.sandbox_id, sidecar, source_path.read_text(), target_path))
-
-    def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
-        # This provider's sidecars share the sandbox's loopback.
-        return "127.0.0.1"
 
 
 _RECORDER = {
@@ -224,7 +226,7 @@ async def test_sidecar_requires_a_started_sandbox() -> None:
 
 
 async def test_sidecar_exec_and_file_transfers_delegate_to_provider(tmp_path: Path) -> None:
-    provider = SidecarProvider()
+    provider = UploadingSidecarProvider()
     sandbox = await AsyncSandbox(provider, SandboxSpec(image="task:1", sidecars=[_RECORDER])).start()
     sandbox_id = sandbox._require_handle().sandbox_id
     assert provider.created[0].sidecars[0].name == "recorder"
@@ -245,6 +247,18 @@ async def test_sidecar_exec_and_file_transfers_delegate_to_provider(tmp_path: Pa
     ]
     assert (tmp_path / "record.jsonl").read_text(encoding="utf-8") == "recorder:/var/log/record.jsonl"
     await sandbox.stop()
+
+
+async def test_provider_without_upload_still_executes_and_downloads(tmp_path: Path) -> None:
+    async with AsyncSandbox(SidecarProvider(), SandboxSpec(image="task:1", sidecars=[_RECORDER])) as sandbox:
+        await sandbox.start()
+        sidecar = sandbox.sidecar("recorder")
+        assert (await sidecar.exec("status", timeout_s=5)).return_code == 0
+        output = tmp_path / "record"
+        await sidecar.download("/record", output)
+        assert output.read_text() == "recorder:/record"
+        with pytest.raises(NotImplementedError, match="does not support file upload"):
+            await sidecar.upload(output, "/record")
 
 
 async def test_a_sidecar_url_is_where_the_sandbox_reaches_a_declared_port() -> None:

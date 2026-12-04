@@ -18,6 +18,7 @@ import threading
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import ClientConnectionError
@@ -41,8 +42,11 @@ from nemo_gym.sandbox.providers.base import (
 )
 from nemo_gym.server_runtime.base_resources_server import NG_SANDBOX_ACCESS_KEY
 from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
+from nemo_gym.server_runtime.sandbox_borrow import BorrowedSandbox
 from nemo_gym.server_runtime.tool_access import DirectHTTPToolAccess
 from nemo_gym.server_runtime.tool_sidecar import TOOL_HOST_READY_PATH, TOOL_STATE_IMPORTED_HEADER
+from responses_api_agents.simple_agent.app import SimpleAgent, SimpleAgentConfig
+from responses_api_agents.simple_agent.sandbox import SandboxLoop
 from tests.helpers.single_agent_turn import _environment_server, _request, _Response
 
 
@@ -412,14 +416,51 @@ class _SharedLoopbackProvider(_SidecarProvider):
     def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
         return "127.0.0.1"
 
+    async def attested_tool_sidecar_url(self, handle: SandboxHandle, sidecar: str) -> str | None:
+        box = self.boxes[handle.sandbox_id]
+        for member in box["spec"].sidecars:
+            if box["state"] == "running" and member.name == sidecar and member.ports:
+                return f"http://127.0.0.1:{member.ports[0]}"
+        return None
+
 
 async def test_stateless_sidecar_on_shared_loopback_is_granted_and_needs_no_snapshot(
     tool_host: _ToolHostStandIn,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider = _SharedLoopbackProvider()
     port = _port(tool_host)
     server, client = _sidecar_server(provider, port, collect_state=False)
+    agent = SimpleAgent(
+        config=SimpleAgentConfig(
+            host="127.0.0.1",
+            port=8080,
+            entrypoint="app.py",
+            name="agent",
+            model_server={"type": "responses_api_models", "name": "policy_model"},
+        ),
+        server_client=client,
+    )
 
+    async def borrow(access: SandboxAccess) -> BorrowedSandbox:
+        return await BorrowedSandbox.connect(access.connection.descriptor, provider=provider, owns_provider=False)
+
+    monkeypatch.setattr("responses_api_agents.simple_agent.app.borrow", borrow)
+    monkeypatch.setattr(
+        "responses_api_agents.simple_agent.app.sandbox_server_url", lambda *a, **kw: f"http://{MODEL_HOST}:8000"
+    )
+    monkeypatch.setattr(SandboxLoop, "install", AsyncMock())
+    post = client.post
+
+    async def seed_stock_agent(server_name: str, url_path: str, **kwargs: Any) -> Any:
+        if url_path == "/v1/agent_sessions":
+            state = await agent._seed_agent_session_state(AgentSeedSessionRequest.model_validate(kwargs["json"]))
+            assert state.sandbox_loop is not None
+            assert state.resources_cookies == {"session": "cookie-value"}
+            await state.sandbox_loop.close(timeout=5)
+        return await post(server_name, url_path, **kwargs)
+
+    object.__setattr__(client, "post", seed_stock_agent)
     result = await server.run_request(_request())
 
     assert result.failure is None, result.failure
@@ -427,10 +468,27 @@ async def test_stateless_sidecar_on_shared_loopback_is_granted_and_needs_no_snap
     assert TOOL_HOST_READY_PATH in tool_host.paths
     calls = {path: kwargs for _, path, kwargs in client.calls}
     [grant] = AgentSeedSessionRequest.model_validate(calls["/v1/agent_sessions"]["json"]).tool_accesses
+    assert grant.sandbox_sidecar == "tools"
     assert str(grant.base_url).rstrip("/") == f"http://127.0.0.1:{port}"
     assert "/tool_sidecar/import_state" not in calls
     assert "/verify" in calls
     assert not provider.running()
+
+
+async def test_shared_loopback_without_a_provider_binding_is_refused_before_probe_or_agent_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = _SidecarProvider()
+    monkeypatch.setattr(provider, "sidecar_host", lambda handle, sidecar: "127.0.0.1")
+    server, client = _sidecar_server(provider, 8000)
+
+    result = await server.run_request(_request())
+
+    assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+    assert "could not confirm" in result.failure.failure_reason
+    assert provider.probes == []
+    assert "/v1/agent_sessions" not in _paths(client)
+    assert provider.running() == []
 
 
 async def test_a_resources_server_that_cannot_prepare_the_sidecar_fails_the_attempt_before_the_probe(
