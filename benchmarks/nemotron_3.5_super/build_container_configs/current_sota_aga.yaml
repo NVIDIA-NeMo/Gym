@@ -19,7 +19,7 @@ shared_run_warmup_env_vars:
   UCX_NET_DEVICES: rdma_vf_rail0,rdma_vf_rail1,rdma_vf_rail2,rdma_vf_rail3
 
   SEGMENT: 1
-  SBATCH_CPU_QOS: normal
+  SBATCH_CPU_QOS: cpu-normal
   MOUNTS: /scratch:/scratch,${oc.env:PWD}:${oc.env:PWD},${oc.env:PWD}:/opt/Gym
 
   LOCAL_RIPGREP_BINARY_PATH: /scratch/fsw/portfolios/coreai/projects/coreai_dlalgo_nemogym/users/bxyu/pipeline/results/rg
