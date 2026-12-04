@@ -117,6 +117,7 @@ from nemo_gym.core.failure_kinds import (
     ENVIRONMENT_SERVER_FAILED,
     JUDGE_FAILED,
     JUDGE_FAILURE_KINDS,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     TRANSPORT_PEER_DROP,
@@ -2032,6 +2033,30 @@ def _credentials_rejected_stop(failures: Sequence[Mapping[str, Any]]) -> Incompl
         "with gym eval resubmit --recover.",
         retryable=False,
         failure_kind=PROVIDER_CREDENTIALS_REJECTED,
+    )
+
+
+def _sandbox_creates_unrecorded(row: Mapping[str, Any]) -> bool:
+    """Whether this result failed because its sandbox deployment takes no create requests up, by the failure's
+    explicit cause chain. Other saved events are observations a later attempt may have recovered from, so they never
+    count."""
+    report = FailureReportRow.report(row)
+    event = report.events.get(report.failure_id) if report.failure_id is not None else None
+    while event is not None:
+        if event.boundary == FailureBoundary.SANDBOX and event.failure_kind == PROVIDER_CREATE_UNRECORDED:
+            return True
+        event = report.events.get(event.cause_id) if event.cause_id is not None else None
+    return False
+
+
+def _sandbox_creates_unrecorded_stop() -> IncompleteEvaluationError:
+    """The end of a run whose sandbox deployment takes no create requests up: every later task would fail to start."""
+    return IncompleteEvaluationError(
+        f"EVAL STOPPED: the sandbox deployment recorded no sandbox for its recent create requests "
+        f"({PROVIDER_CREATE_UNRECORDED}), so every later task would fail to start too. Fix the deployment, then "
+        "continue with gym eval resubmit --recover, which runs those tasks again.",
+        retryable=False,
+        failure_kind=PROVIDER_CREATE_UNRECORDED,
     )
 
 
@@ -5254,6 +5279,8 @@ executions → not run again (left to recovery)
                     and server_violations[dispatch_name] == server_answers[dispatch_name]
                 ):
                     raise _protocol_violation_stop(dispatch_name, server_answers[dispatch_name])
+                if _sandbox_creates_unrecorded(result):
+                    raise _sandbox_creates_unrecorded_stop()
 
                 if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
                     batch_tracker.write_status(batch_completed_rows, batch_failure_rows)

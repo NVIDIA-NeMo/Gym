@@ -129,6 +129,7 @@ sandbox:
       request_timeout_s: 1200
       timeout_s: null
       fail_fast_on_pending: false
+      fail_fast_after_unrecorded_creates: 10
       connect_attempt_timeout_s: 1500
       skip_health_check: false
       retries: 10
@@ -161,6 +162,15 @@ Three create settings work against the task's `ready_timeout_s`:
   is deleted and retried like any other timeout, with the pending reason in the log, because `Pending` also
   covers a full cluster and an image still pulling. Set it to `true` to report it once instead, when every
   spec is known to be placeable and a pod still `Pending` at the ready timeout means a request above a limit.
+
+`create.fail_fast_after_unrecorded_creates` (`10` in the shipped config, `0`, off, in code) tells a deployment that
+has stopped creating sandboxes from one that is full. A create request that times out with no sandbox recorded for
+it was never taken up by the service, while a capacity wait leaves a `Pending` sandbox. After this many such
+requests on one deployment since it last created a sandbox, a failed create is reported at once as
+`provider_create_unrecorded` instead of retried, until a create succeeds. Each task's seed then fails within about one
+request timeout instead of its whole retry budget, and collection stops the run at the first such failure (see
+[evaluation resume](/main/evaluation/resume)). The count is per process and per deployment (protocol and domain), so
+two sandbox blocks that reach different pools through one domain share it.
 
 A `resource_requests` entry above the sandbox's limit is clamped to the limit with a warning; a spec that
 declares no `resources` is held to the SDK's default limits (1 CPU, 2048 MiB), since those are what the

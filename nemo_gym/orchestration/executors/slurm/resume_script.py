@@ -34,6 +34,7 @@ from nemo_gym.core.failure_kinds import (
     DRIVER_INSTALL_FAILED,
     ENVIRONMENT_PREPARE_FAILED,
     ENVIRONMENT_PROTOCOL_VIOLATION,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
     SERVER_SPINUP_TIMEOUT,
@@ -139,6 +140,10 @@ QUOTA_EXHAUSTED_REASON = (
 PROTOCOL_VIOLATION_REASON = (
     f"{ENVIRONMENT_PROTOCOL_VIOLATION}: an environment server answered with a reply the collector cannot use; "
     "the chain does not retry it; fix the server or the benchmark pairing, then gym eval submit again"
+)
+CREATE_UNRECORDED_REASON = (
+    f"{PROVIDER_CREATE_UNRECORDED}: the sandbox deployment recorded no sandbox for its recent create requests; "
+    "the chain does not retry it; fix the deployment, then continue with gym eval resubmit --recover"
 )
 RESUME_REFUSED_REASON = (
     f"{COLLECTION_RESUME_REFUSED}: the saved rollouts do not verify against this run's inputs and configuration; "
@@ -702,6 +707,8 @@ if [[ "$_prev_slurm_job_id" != "" ]]; then
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {quota_exhausted_reason}" ;;
         {environment_protocol_violation})
             _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {protocol_violation_reason}" ;;
+        {provider_create_unrecorded})
+            _gym_stop_incomplete "Previous job $_prev_slurm_job_id ended $_prev_state: {create_unrecorded_reason}" ;;
         {server_start_failed})
             # A server that did not start (its port taken, for instance) before the run saved anything: there is
             # nothing to resume, and the failure is the infrastructure's, so the segment starts the run again fresh,
@@ -1137,6 +1144,8 @@ def render_resume_prologue(resume: ResumeConfig, *, admission_command: str = "fa
         environment_protocol_violation=ENVIRONMENT_PROTOCOL_VIOLATION,
         protocol_violation_reason=PROTOCOL_VIOLATION_REASON,
         quota_exhausted_reason=QUOTA_EXHAUSTED_REASON,
+        provider_create_unrecorded=PROVIDER_CREATE_UNRECORDED,
+        create_unrecorded_reason=CREATE_UNRECORDED_REASON,
         export_receipt_missing_reason=EXPORT_RECEIPT_MISSING_REASON,
         receipt_artifacts=" ".join(f"{key}:{name}" for key, name in _RECEIPT_ARTIFACTS),
     )
