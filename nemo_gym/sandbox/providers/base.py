@@ -432,6 +432,23 @@ def provider_capabilities(provider: object, *, config: Mapping[str, Any] | None 
     return capabilities if isinstance(capabilities, SandboxCapabilities) else SandboxCapabilities()
 
 
+def check_network_rule(
+    provider: object, rule: NetworkRule, *, provider_config: Mapping[str, Any] | None = None
+) -> None:
+    """Refuse ``rule`` unless ``provider``, a provider or its class, can apply it when it creates a sandbox.
+
+    Raises:
+        ValueError: If it cannot, so no sandbox starts with open egress in place of the rule.
+    """
+    capabilities = provider_capabilities(provider, config=provider_config)
+    expressible = rule in capabilities.network_rules and (rule == "inherit" or hasattr(provider, "network_options"))
+    if not expressible:
+        name = getattr(provider, "name", None) or getattr(provider, "__name__", type(provider).__name__)
+        raise ValueError(
+            f"sandbox provider {name!r} cannot apply network {rule!r}; it applies {sorted(capabilities.network_rules)}"
+        )
+
+
 @dataclass(frozen=True)
 class SandboxSnapshotInfo:
     """One snapshot in a provider's listing.
