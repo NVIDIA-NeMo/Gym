@@ -9,12 +9,10 @@ output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-
 
 vllm:
   branch: bxyu/v0.32.0-nt4
-  commit: a172452830d49863bcc9b48a2dd86fbaf06714ec
   precompiled_wheel_sha: 5df63a7203cdb9328d824a27b682e77c7b9928be
 
 flashinfer:
   branch: bxyu/v0.7.0.post1-nt4
-  commit: aa92c1baf46f7d5f9fa024cbe3f91705fa6c36c0
 
 shared_run_warmup_env_vars:
   MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
