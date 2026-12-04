@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
+import gc
+import hashlib
 import json
+import os
 import sys
+import tracemalloc
 from asyncio import Future
 from copy import deepcopy
 from pathlib import Path
@@ -19,6 +24,7 @@ import nemo_gym.rollouts.rollout_health as health
 from nemo_gym.core.failure_kinds import VERIFIER_ERROR
 from nemo_gym.core.responses_api_types import NeMoGymChatCompletion, NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
+from nemo_gym.models.capture_format import opening_key
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.rollouts import trajectory_builder
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, RolloutCollectionHelper, _CompletedRollout
@@ -2459,6 +2465,362 @@ def test_an_overflow_after_an_answer_in_the_same_conversation_is_not_flagged(tmp
     [digest] = run_health_checks(rollout_path, workers=1).rollouts
 
     assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+
+
+def _referenced_overflow_fixture(tmp_path: Path, answered_opening: str, *, capture_format: str) -> Path:
+    """A rollout written with ``model_call_payloads: reference``: an answer, then a context overflow.
+
+    Its requests are only in the capture; the row names each one's capture line.
+    """
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    answered = _call(
+        model_call_id="first",
+        started_at=1.0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", answered_opening, "task"),
+    )
+    overflow = _call(
+        model_call_id="last",
+        call_index=1,
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", "You are an agent.", "task", "next step"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    store = CaptureStore(tmp_path / "model-calls", capture_format=capture_format)
+    for call in (answered, overflow):
+        store.record("0-0", {"model_call_id": call["model_call_id"], "request": call["request"]})
+    stored = deepcopy(_owned_attempts(answered, overflow))
+    stored["ng_trajectory"]["model_calls"] = [
+        {
+            **_trajectory_call(call),
+            "request": None,
+            "payload_ref": {
+                "capture_file": "0-0.capture.jsonl",
+                "call_index": index,
+                "model_call_id": call["model_call_id"],
+            },
+        }
+        for index, call in enumerate((answered, overflow))
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+    return rollout_path
+
+
+@pytest.mark.parametrize("capture_format", ["full", "delta"])
+def test_a_referenced_request_is_read_from_the_capture(tmp_path: Path, capture_format: str) -> None:
+    """With ``model_call_payloads: reference`` the checks compare conversations through the capture."""
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format=capture_format)
+
+    result = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"])
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+
+
+def test_a_referenced_request_of_another_conversation_still_flags_the_overflow(tmp_path: Path) -> None:
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You play the customer.", capture_format="delta")
+
+    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"]).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+
+
+@pytest.mark.parametrize("captures", ["not given", "deleted", "not readable"])
+def test_an_unreadable_referenced_request_leaves_its_check_unobserved(tmp_path: Path, captures: str) -> None:
+    """Without the capture the conversations cannot be compared: the check says nothing rather than guess."""
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    capture_dirs = [] if captures == "not given" else [tmp_path / "model-calls"]
+    if captures == "deleted":
+        (tmp_path / "model-calls" / "0-0.capture.jsonl").unlink()
+    if captures == "not readable":
+        _make_unreadable(tmp_path / "model-calls" / "0-0.capture.jsonl")
+
+    result = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=capture_dirs)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+    assert "check_execution_error" not in {finding.check for finding in digest.findings}
+    # `ended_on_error` counts what that check would flag; an unobserved check flags nothing, so it is left out.
+    assert digest.ended_on_error is False
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
+
+
+def test_a_referenced_line_that_now_holds_another_call_leaves_the_check_unobserved(tmp_path: Path) -> None:
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    store = CaptureStore(tmp_path / "model-calls", capture_format="delta")
+    store.delete("0-0")
+    for call_id in ("other-0", "other-1"):
+        store.record("0-0", {"model_call_id": call_id, "request": {"instructions": "You are an agent.", "input": []}})
+
+    [digest] = run_health_checks(rollout_path, workers=1, model_call_capture_dirs=[tmp_path / "model-calls"]).rollouts
+
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+
+
+def test_a_referenced_rollout_that_recovered_from_a_failure_needs_no_capture(tmp_path: Path) -> None:
+    """Only an overflow compares conversations: a chain that ended on success is judged without reading requests."""
+    failed = _call(model_call_id="first", started_at=1.0, model_ref=_POLICY_REF, **FAILED_ATTEMPTS["http_500"])
+    answered = _call(model_call_id="last", call_index=1, started_at=2.0, model_ref=_POLICY_REF)
+    stored = _owned_attempts(failed, answered)
+    stored["ng_trajectory"]["model_calls"] = [
+        {
+            **_trajectory_call(call),
+            "request": None,
+            "payload_ref": {
+                "capture_file": "0-0.capture.jsonl",
+                "call_index": index,
+                "model_call_id": call["model_call_id"],
+            },
+        }
+        for index, call in enumerate((failed, answered))
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert digest.ended_on_error is False
+
+
+def _make_unreadable(path: Path) -> None:
+    path.chmod(0)
+    if os.access(path, os.R_OK):
+        pytest.skip("this user reads files without read permission")
+
+
+def _referenced_call(call: dict, index: int) -> dict:
+    """A trajectory model call whose request the row only references, as ``model_call_payloads: reference`` writes."""
+    return {
+        **_trajectory_call(call),
+        "request": None,
+        "payload_ref": {
+            "capture_file": "0-0.capture.jsonl",
+            "call_index": index,
+            "model_call_id": call["model_call_id"],
+        },
+    }
+
+
+_SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
+
+
+def test_an_unavailable_comparison_keeps_another_models_failure(tmp_path: Path) -> None:
+    """The policy ended on an HTTP 500; the user simulator ended on an overflow whose conversations cannot be
+    compared without the capture. The 500 is conclusive on its own: it is reported and the rollout is unhealthy, and
+    only the check's coverage is incomplete."""
+    failed = _call(
+        model_call_id="policy",
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=None,
+        model_ref=_POLICY_REF,
+        **FAILED_ATTEMPTS["http_500"],
+    )
+    answered = _call(
+        model_call_id="simulator-answer",
+        call_index=1,
+        started_at=1.0,
+        model_ref=_SIMULATOR_REF,
+        request=_conversation("responses", "You play the customer.", "hi"),
+    )
+    overflow = _call(
+        model_call_id="simulator-overflow",
+        call_index=2,
+        started_at=3.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_SIMULATOR_REF,
+        request=_conversation("responses", "You play the customer.", "hi", "more"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    stored = deepcopy(_owned_attempts(failed, answered, overflow))
+    stored["ng_trajectory"]["model_calls"] = [
+        _trajectory_call(failed),
+        _referenced_call(answered, 1),
+        _referenced_call(overflow, 2),
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    ended = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
+    assert [finding.detail["model_ref"] for finding in ended] == ["responses_api_models/policy_model"]
+    assert digest.verdict == "unhealthy"
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+
+
+def test_an_unavailable_comparison_keeps_another_turns_hollow_finding(tmp_path: Path) -> None:
+    """Turn 1 ends on an overflow that only a comparison of referenced requests could excuse; turn 2 is empty
+    after an ordinary call. Turn 2 is hollow whatever the comparison says."""
+    answered = _call(
+        model_call_id="c0",
+        response_id="r0",
+        started_at=1.0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", "You are an agent.", "task"),
+    )
+    overflow = _call(
+        model_call_id="c1",
+        response_id="r1",
+        call_index=1,
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        request=_conversation("responses", "You are an agent.", "task", "next"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    empty = _call(model_call_id="c2", response_id="r2", call_index=2, started_at=3.0, tokens_out=0, response={})
+    record = _record(0, 0, answer=None, refs=[{"model_call_id": "c1"}], include_response_output=False)
+    second_turn = dict(record["ng_trajectory"]["turns"][0])
+    second_turn.update(turn_no=2, timestamp=2.0, model_calls=[{"model_call_id": "c2"}])
+    record["ng_trajectory"]["turns"].append(second_turn)
+    record["ng_trajectory"]["model_calls"] = [
+        _referenced_call(answered, 0),
+        _referenced_call(overflow, 1),
+        _trajectory_call(empty),
+    ]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    hollow = [finding.locator for finding in digest.findings if finding.check == "agent_turn_hollow"]
+    assert hollow == [{"turn": 2}]
+    assert digest.verdict == "unhealthy"
+    assert "agent_turn_hollow" in digest.unobserved
+
+
+def test_a_referenced_request_is_found_in_whichever_capture_dir_holds_its_call(tmp_path: Path) -> None:
+    """A resubmitted run's capture dirs can each hold ``0-0.capture.jsonl`` for other calls; the order they are
+    given in must not decide whether the row's call is found."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    rollout_path = _referenced_overflow_fixture(tmp_path, "You are an agent.", capture_format="delta")
+    other = CaptureStore(tmp_path / "other-run", capture_format="delta")
+    for call_id in ("other-0", "other-1"):
+        other.record("0-0", {"model_call_id": call_id, "request": _conversation("responses", "You play.", "x")})
+    orders = ([tmp_path / "other-run", tmp_path / "model-calls"], [tmp_path / "model-calls", tmp_path / "other-run"])
+
+    digests = [run_health_checks(rollout_path, workers=1, model_call_capture_dirs=dirs).rollouts[0] for dirs in orders]
+
+    for digest in digests:
+        assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+        assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert digests[0].verdict == digests[1].verdict and digests[0].findings == digests[1].findings
+
+
+def _screenshot(seed: int, size: int) -> str:
+    payload = hashlib.sha256(str(seed).encode()).digest() * (size // 32)
+    return "data:image/png;base64," + base64.b64encode(payload).decode()
+
+
+def _screenshot_session(directory: Path, calls: int) -> dict:
+    """A delta capture of one agent conversation that opens with a screenshot; each call adds a large tool output
+    and another screenshot. Returns the conversation's opening message."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    store = CaptureStore(directory, capture_format="delta")
+    opening = {"role": "user", "content": [{"type": "input_image", "image_url": _screenshot(0, 16_384)}]}
+    history: list = [opening]
+    for index in range(calls):
+        output = [
+            {"type": "input_text", "text": f"{index} " + "o" * 65_536},
+            {"type": "input_image", "image_url": _screenshot(index + 1, 16_384)},
+        ]
+        history = history + [{"type": "function_call_output", "call_id": f"t{index}", "output": output}]
+        store.record("0-0", {"model_call_id": f"c{index}", "model_ref": _POLICY_REF, "request": {"input": history}})
+    return opening
+
+
+def _traced_peak(function) -> tuple[int, object]:
+    gc.collect()
+    tracemalloc.start()
+    try:
+        value = function()
+        return tracemalloc.get_traced_memory()[1], value
+    finally:
+        tracemalloc.stop()
+
+
+def test_reading_a_referenced_opening_does_not_rebuild_other_histories(tmp_path: Path) -> None:
+    """The overflow comparison needs only each call's opening: whether the early or the late call is referenced,
+    memory does not grow with the histories and screenshots the capture holds."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+    from nemo_gym.rollouts.model_calls import iter_capture_requests
+
+    def heads(directory: Path, calls: int) -> tuple[int, object]:
+        read = health._referenced_conversation_heads([directory])
+        refs = [
+            {"capture_file": "0-0.capture.jsonl", "call_index": index, "model_call_id": f"c{index}"}
+            for index in (0, calls - 1)
+        ]
+        return _traced_peak(lambda: [read(ref) for ref in refs])
+
+    def rebuilt(directory: Path) -> int:
+        """The baseline: rebuilding every request, as the merge does when the row keeps its payloads."""
+        return _traced_peak(lambda: list(iter_capture_requests(CaptureStore(directory), "0-0")))[0]
+
+    opening = _screenshot_session(tmp_path / "short", 40)
+    assert _screenshot_session(tmp_path / "long", 80) == opening
+    short_peak, short_heads = heads(tmp_path / "short", 40)
+    long_peak, long_heads = heads(tmp_path / "long", 80)
+
+    key = opening_key({"input": [opening]})
+    assert short_heads == long_heads == [key, key]
+    # 40 more calls add about 3.3 MB of history and screenshots; their openings add well under 1% of that.
+    history_growth = rebuilt(tmp_path / "long") - rebuilt(tmp_path / "short")
+    assert history_growth > 3_000_000
+    assert long_peak - short_peak < history_growth / 100
+
+
+def test_reading_referenced_openings_keeps_none_of_the_first_messages(tmp_path: Path) -> None:
+    """Each call opens its own conversation with a large first message and a screenshot, under the same short
+    instructions, which are the opening the comparison uses. Scanning the capture keeps only a key per call."""
+    from nemo_gym.models.model_call_capture import CaptureStore
+
+    def capture(directory: Path, calls: int) -> None:
+        store = CaptureStore(directory, capture_format="delta")
+        for index in range(calls):
+            first = {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": f"{index} " + "m" * 131_072},
+                    {"type": "input_image", "image_url": _screenshot(index + 1, 16_384)},
+                ],
+            }
+            request = {"instructions": "agent", "input": [first]}
+            store.record("0-0", {"model_call_id": f"c{index}", "model_ref": _POLICY_REF, "request": request})
+
+    def heads(directory: Path, calls: int) -> tuple[int, object]:
+        read = health._referenced_conversation_heads([directory])
+        refs = [
+            {"capture_file": "0-0.capture.jsonl", "call_index": index, "model_call_id": f"c{index}"}
+            for index in (0, calls - 1)
+        ]
+        return _traced_peak(lambda: [read(ref) for ref in refs])
+
+    capture(tmp_path / "short", 160)
+    capture(tmp_path / "long", 320)
+    short_peak, short_heads = heads(tmp_path / "short", 160)
+    long_peak, long_heads = heads(tmp_path / "long", 320)
+
+    key = opening_key({"instructions": "agent"})
+    assert short_heads == long_heads == [key, key]
+    # The 160 more first messages hold over 23 MB; reading their openings adds only their keys.
+    assert long_peak - short_peak < 1_000_000
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])

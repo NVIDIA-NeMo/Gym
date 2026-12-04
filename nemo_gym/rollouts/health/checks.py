@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from typing import Any
 
 from nemo_gym.core.failure_kinds import VERIFIER_ERROR
 from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION
+from nemo_gym.models.capture_format import opening_key
 from nemo_gym.rollouts.health.timeouts import _timeout_events
 from nemo_gym.rollouts.health.types import (
     ROLLOUT_INDEX_KEY,
@@ -302,6 +304,25 @@ def _agent_steps(trajectory: dict[str, Any]) -> list[_AgentStep]:
     return steps
 
 
+class PayloadUnavailable(Exception):
+    """A check needs a request that the row only references (``payload_ref``), and no capture provides it.
+
+    ``findings`` are what the check concluded without that request: a check that judges each model or turn on its
+    own keeps the findings of those it could judge, and only its coverage is incomplete.
+    """
+
+    def __init__(self, message: str, *, findings: Sequence[Finding] = ()) -> None:
+        super().__init__(message)
+        self.findings = list(findings)
+
+
+# For the record being evaluated: the opening key (`_conversation_head`) of the request a ``payload_ref`` names, read
+# from the run's captures. It raises ``PayloadUnavailable`` when the line cannot be read; ``None`` without captures.
+REFERENCED_CONVERSATION_HEADS: ContextVar[Callable[[dict[str, Any]], Any] | None] = ContextVar(
+    "REFERENCED_CONVERSATION_HEADS", default=None
+)
+
+
 def _normalized_trajectory_calls(trajectory: dict[str, Any]) -> list[dict[str, Any]]:
     # The session each invocation belongs to: activations of one harness session share it.
     sessions = {
@@ -335,6 +356,7 @@ def _normalized_trajectory_calls(trajectory: dict[str, Any]) -> list[dict[str, A
                 "tokens_out": tokens.get("completion_tokens"),
                 "request": raw.get("request"),
                 "response": raw.get("response"),
+                "payload_ref": raw.get("payload_ref"),
                 "session": sessions.get(raw.get("client_session_id"), raw.get("client_session_id")),
             }
         )
@@ -643,18 +665,30 @@ def _agent_turn_hollow(
     # captured calls, every empty turn is still flagged.
     incomplete = _trajectory_has_any_gap(trajectory, _INCOMPLETE_MODEL_CALL_GAPS)
     chains = _model_chains(_normalized_trajectory_calls(trajectory))
-    return [
-        Finding(
-            check="agent_turn_hollow",
-            subject=subject,
-            locator=step.locator,
-            detail={"reason": "agent turn has no message or tool calls"},
+    findings = []
+    unavailable: PayloadUnavailable | None = None
+    for step, turn in zip(_agent_steps(trajectory), trajectory.get("turns") or [], strict=True):
+        if step.has_message or step.has_tool_calls:
+            continue
+        if not incomplete:
+            try:
+                if _turn_ended_on_context_overflow(turn, bindings, chains):
+                    continue
+            except PayloadUnavailable as error:
+                # This turn cannot be judged; the others still are.
+                unavailable = error
+                continue
+        findings.append(
+            Finding(
+                check="agent_turn_hollow",
+                subject=subject,
+                locator=step.locator,
+                detail={"reason": "agent turn has no message or tool calls"},
+            )
         )
-        for step, turn in zip(_agent_steps(trajectory), trajectory.get("turns") or [], strict=True)
-        if not step.has_message
-        and not step.has_tool_calls
-        and (incomplete or not _turn_ended_on_context_overflow(turn, bindings, chains))
-    ]
+    if unavailable is not None:
+        raise PayloadUnavailable(str(unavailable), findings=findings) from unavailable
+    return findings
 
 
 def _turn_ended_on_context_overflow(
@@ -799,22 +833,21 @@ def _model_chains(calls: Sequence[dict[str, Any]]) -> dict[Any, list[dict[str, A
     return chains
 
 
-def _conversation_head(call: dict[str, Any]) -> Any:
-    """How the conversation a call continues opens: its instructions, system prompt, or first message.
+def _conversation_head(call: dict[str, Any]) -> str | None:
+    """A key for how the conversation a call continues opens: its instructions, system prompt, or first message
+    (``opening_key``).
 
     Calls of one conversation share it; another conversation on the same model server, such as a user simulator's,
-    opens differently. A call whose request was not captured has none.
+    opens differently. A call whose request was not captured has none. A request the row only references is read
+    from its capture; when that is not possible, ``PayloadUnavailable`` leaves the asking check unobserved.
     """
     request = call.get("request")
-    if not isinstance(request, dict):
-        return None
-    for key in ("instructions", "system"):
-        if request.get(key):
-            return request[key]
-    items = request.get("messages", request.get("input"))
-    if isinstance(items, list):
-        return items[0] if items else None
-    return items or None
+    if request is None and call.get("payload_ref") is not None:
+        read_head = REFERENCED_CONVERSATION_HEADS.get()
+        if read_head is None:
+            raise PayloadUnavailable(f"request of model call {call.get('model_call_id')} is only referenced")
+        return read_head(call["payload_ref"])
+    return opening_key(request)
 
 
 def _same_conversation(call: dict[str, Any], other: dict[str, Any]) -> bool:
@@ -853,8 +886,12 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
         return False
     if all(call.get("started_at") is not None for call in chain):
         last = sorted(chain, key=lambda call: (call.get("started_at") or 0.0, call.get("call_index") or 0))[-1]
-        answered = any(_is_successful(call) and _same_conversation(call, last) for call in chain)
-        return _is_failed(last) and not (answered and _is_context_overflow_rejection(last))
+        if not _is_failed(last):
+            return False
+        if not _is_context_overflow_rejection(last):
+            return True
+        # Only an overflow needs the conversations compared, so referenced requests are read only then.
+        return not any(_is_successful(call) and _same_conversation(call, last) for call in chain)
     return len(failed) == len(chain)
 
 
@@ -916,18 +953,26 @@ def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record:
 
 
 def _failed_endings(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> list[bool]:
-    """For each model chain that ended on a failed call, whether the row's typed events account for that call."""
+    """For each model chain that ended on a failed call, whether the row's typed events account for that call.
+
+    A model whose conversations cannot be compared (a request the row only references, with no capture to read it
+    from) leaves ``rollout_ended_on_failed_model_call`` unobserved, so it is left out here too.
+    """
     timed_out = _has_model_outcome_timeout(record)
     agent_models = _agent_models(owned, calls, record)
-    return [
-        key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls)
-        for key, chain in _model_chains(calls).items()
-        if _chain_ended_on_failure(chain)
-    ]
+    endings = []
+    for key, chain in _model_chains(calls).items():
+        try:
+            if _chain_ended_on_failure(chain):
+                endings.append(key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls))
+        except PayloadUnavailable:
+            continue
+    return endings
 
 
 def _ended_on_failed_call(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> bool:
-    """Whether any model's own last call failed, other than one the row's typed events account for."""
+    """Whether any model's own last call failed, as ``rollout_ended_on_failed_model_call`` would flag it: other than
+    one the row's typed events account for, and leaving out a model whose conversations cannot be compared."""
     return not all(_failed_endings(calls, record, owned))
 
 
@@ -960,19 +1005,26 @@ def _rollout_ended_on_failed_model_call(
     model has answered earlier in the same conversation: that zero is the
     model's own result. A producer opts its agent's own endings out with typed
     events on the row (`_is_typed_model_outcome`, `_agent_models`,
-    `_in_agent_conversation`); a row without them is judged as before.
+    `_in_agent_conversation`); a row without them is judged as before. A model
+    whose conversations cannot be compared is not judged; the other models
+    still are.
     """
     findings = []
+    unavailable: PayloadUnavailable | None = None
     timed_out = _has_model_outcome_timeout(record)
     calls = _normalized_trajectory_calls(trajectory)
     owned = _bind_policy_call_views(trajectory, calls)[1]
     agent_models = _agent_models(owned, calls, record)
     for key, chain in _model_chains(calls).items():
-        if not _chain_ended_on_failure(chain):
+        try:
+            if not _chain_ended_on_failure(chain):
+                continue
+            if key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls):
+                continue
+        except PayloadUnavailable as error:
+            unavailable = error
             continue
         last = _last_call(chain)
-        if key in agent_models and _is_typed_model_outcome(chain, timed_out, owned.matched_calls):
-            continue
         findings.append(
             Finding(
                 check="rollout_ended_on_failed_model_call",
@@ -987,6 +1039,8 @@ def _rollout_ended_on_failed_model_call(
                 },
             )
         )
+    if unavailable is not None:
+        raise PayloadUnavailable(str(unavailable), findings=findings) from unavailable
     return findings
 
 
