@@ -24,7 +24,8 @@ path a model chose, such as an agent's call of the tool a model selected, goes w
 The token never enters the config, so the head server never serves it. A sandbox provider that passes its own
 environment on to the code it runs drops the variable (``nemo_gym.core.run_session_secrets``). Clients that run as other
 processes of the same user on the same host, such as rollout collection started in another terminal, read it from a
-file only that user can read (``run_token_file``).
+file only that user can read (``run_token_file``). Each such client keeps the token of the head server it loaded its
+config from.
 """
 
 import hmac

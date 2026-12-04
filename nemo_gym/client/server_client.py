@@ -17,7 +17,7 @@
 import json
 import logging
 from importlib import import_module
-from os import environ, getenv
+from os import getenv
 from typing import Any, Literal, Optional, Union, Unpack
 from urllib.parse import urlsplit
 
@@ -63,7 +63,7 @@ from nemo_gym.core.model_call_sampling import (
     parse_generation_path,
     with_model_sampling_segment,
 )
-from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER, read_run_token_file, run_token
+from nemo_gym.core.run_token import RUN_TOKEN_HEADER, read_run_token_file, run_token
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.telemetry.setup import is_trace_exporter_active
 from nemo_gym.utils.http_deadline import get_within_deadline
@@ -104,6 +104,10 @@ class ServerClient(BaseModel):
     # Resolved base URLs, cached by server name.
     _server_base_urls: dict[str, str] = PrivateAttr(default_factory=dict)
     _checkpoint_enabled: Optional[bool] = PrivateAttr(default=None)
+    # The token of the run whose head server this client loaded its config from, read from the file its launcher wrote
+    # (`load_from_global_config`). It stays with this client: a client of another run, or one built after this run
+    # restarted, reads its own. A token set in NEMO_GYM_RUN_TOKEN takes precedence.
+    _head_server_run_token: str | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any) -> None:
         # Validate the ``checkpoint:`` block once, when the client is built at startup, rather than on every request.
@@ -194,14 +198,12 @@ class ServerClient(BaseModel):
         global_config_dict_yaml = response.content.decode()
         global_config_dict = OmegaConf.create(json.loads(global_config_dict_yaml))
 
+        client = cls(head_server_config=head_server_config, global_config_dict=global_config_dict)
         # The launcher did not start this process, so its environment holds no run token unless the user set one. The
         # launcher keeps the token in a file that only its user can read on its host (nemo_gym.core.run_token).
         if run_token() is None:
-            token = read_run_token_file(head_server_host, head_server_config.port)
-            if token is not None:
-                environ[RUN_TOKEN_ENV] = token
-
-        return cls(head_server_config=head_server_config, global_config_dict=global_config_dict)
+            client._head_server_run_token = read_run_token_file(head_server_host, head_server_config.port)
+        return client
 
     async def request(
         self,
@@ -283,7 +285,7 @@ class ServerClient(BaseModel):
             # calls then carry it too.
             url_path = with_model_sampling_segment(url_path, current_model_sampling_segment())
 
-        token = run_token() if send_run_token else None
+        token = (run_token() or self._head_server_run_token) if send_run_token else None
         if token is not None:
             # A server of the run may answer its orchestration routes only for callers that send the run's token.
             kwargs["headers"] = {**(kwargs.get("headers") or {}), RUN_TOKEN_HEADER: token}
