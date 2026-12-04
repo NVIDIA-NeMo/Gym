@@ -38,10 +38,9 @@ DIRECT_RAY_COMPONENTS = {
         "harbor_agent",
         "harbor_agent_general",
         "osworld_agent",
-        "swe_agents",
     },
     "responses_api_models": {"local_vllm_model"},
-    "environment_servers": {"anyterminal", "mini_swe", "mini_swe_2"},
+    "environment_servers": {"anyterminal", "mini_swe", "mini_swe_2", "swe_agents"},
 }
 
 INHERITED_RAY_DECLARATIONS = {

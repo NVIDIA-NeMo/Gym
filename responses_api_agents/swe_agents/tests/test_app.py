@@ -18,7 +18,6 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from contextlib import ExitStack
@@ -28,25 +27,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import responses_api_agents.swe_agents.app as swe_app
-from nemo_gym.client import ServerClient
-from nemo_gym.config import CACHE_DIR_KEY_NAME, ConfigError, ModelServerRef
-from nemo_gym.config.config_types import OmegaConf
-from nemo_gym.core import (
-    AGENT_LIMIT,
-    AGENT_TIMEOUT,
-    MODEL_CONTEXT_LIMIT,
-    PROVIDER_OOM_KILLED,
-    PROVIDER_UNAVAILABLE,
-    NeMoGymResponse,
-    NeMoGymResponseCreateParamsNonStreaming,
-    model_sampling_context,
-    rollout_context,
-)
-from responses_api_agents.swe_agents.app import (
+import environment_servers.swe_agents.app as swe_app
+from environment_servers.swe_agents.app import (
     EVAL_TIMEOUT,
     ActiveContainerCommand,
-    AgentPromptOverride,
     BaseDatasetHarnessProcessor,
     ExecuteContainerCommandArgs,
     NVInternalDatasetProcessor,
@@ -58,8 +42,6 @@ from responses_api_agents.swe_agents.app import (
     SWEBenchMetrics,
     SweBenchMultilingualDatasetProcessor,
     SWEBenchVerifyResponse,
-    SWEBenchWrapper,
-    SWEBenchWrapperConfig,
     SWEBenchWrapperInstanceConfig,
     SWEBenchWrapperServerConfig,
     SWERebenchDatasetProcessor,
@@ -73,6 +55,27 @@ from responses_api_agents.swe_agents.app import (
     runner_ray_remote,
     update_and_read_metrics,
 )
+from environment_servers.swe_agents.app import (
+    SWETrialConfig as SWEBenchWrapperConfig,
+)
+from environment_servers.swe_agents.app import (
+    SWEWorkspaces as SWEBenchWrapper,
+)
+from nemo_gym.client import ServerClient
+from nemo_gym.config import CACHE_DIR_KEY_NAME, ModelServerRef
+from nemo_gym.config.config_types import OmegaConf
+from nemo_gym.core import (
+    AGENT_LIMIT,
+    AGENT_TIMEOUT,
+    MODEL_CONTEXT_LIMIT,
+    PROVIDER_OOM_KILLED,
+    PROVIDER_UNAVAILABLE,
+    NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    model_sampling_context,
+    rollout_context,
+)
+from responses_api_agents.swe_agents.models import AgentPromptOverride
 from responses_api_agents.swe_agents.opencode_replay import (
     build_replay_prefix_row,
     build_replay_subagent_manifest,
@@ -172,6 +175,8 @@ def _make_instance_config(tmpdir: str, **overrides) -> SWEBenchWrapperInstanceCo
     """Build a minimal SWEBenchWrapperInstanceConfig for testing."""
     persistent_dir = Path(tmpdir) / "persistent"
     persistent_dir.mkdir(parents=True, exist_ok=True)
+    (persistent_dir / "agent").mkdir(exist_ok=True)
+    (persistent_dir / "eval").mkdir(exist_ok=True)
     base_mounted_dir = Path("/trajectories_mount")
 
     defaults = dict(
@@ -231,9 +236,9 @@ def _make_instance_config(tmpdir: str, **overrides) -> SWEBenchWrapperInstanceCo
         eval_dir_in_openhands="evaluation/oh/test_run_123",
         openhands_config_file_path="/tmp/config_test.toml",
         agent_script_path=persistent_dir / "agent_script.sh",
-        final_eval_apptainer_spinup_timestamp_fpath=persistent_dir / "final_eval_ts",
+        final_eval_apptainer_spinup_timestamp_fpath=persistent_dir / "eval/final_eval_ts",
         final_eval_apptainer_spinup_timestamp_mounted_fpath=base_mounted_dir / "final_eval_ts",
-        generation_apptainer_spinup_timestamp_fpath=persistent_dir / "gen_ts",
+        generation_apptainer_spinup_timestamp_fpath=persistent_dir / "agent/gen_ts",
         generation_apptainer_spinup_timestamp_mounted_fpath=base_mounted_dir / "gen_ts",
         base_mounted_dir=base_mounted_dir,
         profiling_dir=persistent_dir / "profiling",
@@ -474,7 +479,7 @@ class TestBaseDatasetHarnessProcessor:
     def test_parent_dir(self) -> None:
         config = _minimal_server_config()
         processor = BaseDatasetHarnessProcessor(config=config)
-        assert processor.parent_dir == Path(swe_app.__file__).parent
+        assert processor.parent_dir == SWE_AGENTS_DIR
 
     def test_setup_root_defaults_to_install_cache_without_config(self) -> None:
         processor = BaseDatasetHarnessProcessor(config=_minimal_server_config())
@@ -1472,15 +1477,14 @@ class TestOpenCodeHarnessProcessor:
             # default SWE-bench dataset → /testbed
             assert "/testbed" in rendered
 
-    def test_get_run_command_search_path_targets_opencode_dir(self, _stub_model_server_lookup) -> None:
+    def test_get_run_command_search_path_targets_trial_output(self, _stub_model_server_lookup) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._opencode_config(tmpdir)
             config.persistent_dir.mkdir(parents=True, exist_ok=True)
             processor = OpenCodeHarnessProcessor(config=config)
             result = processor.get_run_command()
-            # gym globs `expected_file_pattern` post-run; must point under the
-            # opencode setup dir, not the openhands one.
-            assert str(config.opencode_setup_dir) in result.expected_file_pattern
+            # The owner reads the result from this attempt only.
+            assert str(config.harness_output) in result.expected_file_pattern
             assert "output.jsonl" in result.expected_file_pattern
 
     def test_get_run_command_requires_opencode_setup_dir(self, _stub_model_server_lookup) -> None:
@@ -1740,7 +1744,7 @@ class TestOpencodeMultiSessionCopy:
         return RunOpenHandsAgent(config=cfg)
 
     def _eval_dir(self, agent: RunOpenHandsAgent) -> Path:
-        eval_dir = Path(agent.config.opencode_setup_dir) / "opencode" / agent.config.eval_dir_in_openhands
+        eval_dir = agent.config.harness_output
         eval_dir.mkdir(parents=True, exist_ok=True)
         return eval_dir
 
@@ -1989,7 +1993,7 @@ class TestRunOpenHandsAgent:
         with tempfile.TemporaryDirectory() as tmpdir:
             agent = self._make_agent(tmpdir)
             # Create required dirs
-            eval_dir = Path(agent.config.openhands_setup_dir) / "OpenHands" / agent.config.eval_dir_in_openhands
+            eval_dir = agent.config.harness_output
             eval_dir.mkdir(parents=True, exist_ok=True)
             traj_root = agent.config.trajectories_root
             traj_root.mkdir(parents=True, exist_ok=True)
@@ -2000,7 +2004,7 @@ class TestRunOpenHandsAgent:
     def test_openhands_dir_copy_from_host_with_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             agent = self._make_agent(tmpdir)
-            eval_dir = Path(agent.config.openhands_setup_dir) / "OpenHands" / agent.config.eval_dir_in_openhands
+            eval_dir = agent.config.harness_output
             eval_dir.mkdir(parents=True, exist_ok=True)
             traj_root = agent.config.trajectories_root
             traj_root.mkdir(parents=True, exist_ok=True)
@@ -2017,7 +2021,7 @@ class TestRunOpenHandsAgent:
     def test_openhands_dir_copy_from_host_relative_output_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             agent = self._make_agent(tmpdir)
-            eval_dir = Path(agent.config.openhands_setup_dir) / "OpenHands" / agent.config.eval_dir_in_openhands
+            eval_dir = agent.config.harness_output
             eval_dir.mkdir(parents=True, exist_ok=True)
             traj_root = agent.config.trajectories_root
             traj_root.mkdir(parents=True, exist_ok=True)
@@ -2034,7 +2038,7 @@ class TestRunOpenHandsAgent:
     def test_openhands_dir_copy_no_output_file_found(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             agent = self._make_agent(tmpdir)
-            eval_dir = Path(agent.config.openhands_setup_dir) / "OpenHands" / agent.config.eval_dir_in_openhands
+            eval_dir = agent.config.harness_output
             eval_dir.mkdir(parents=True, exist_ok=True)
             traj_root = agent.config.trajectories_root
             traj_root.mkdir(parents=True, exist_ok=True)
@@ -2247,15 +2251,11 @@ class TestSWEBenchWrapper:
         assert wrapper._swe_bench_wrapper_server_config is not None
         assert wrapper._swe_bench_wrapper_server_config.run_session_id is not None
 
-    @pytest.mark.skipif(sys.platform != "linux", reason="the limit on one environment variable is Linux's")
-    def test_a_config_too_long_to_export_into_the_agent_container_stops_the_start(self, monkeypatch) -> None:
-        """The agent script exports the whole config as one variable; over the limit every rollout would score 0.0."""
-        # Linux refuses one environment variable over 32 memory pages.
-        page_size = os.sysconf("SC_PAGE_SIZE")
-        _create_wrapper(monkeypatch, tasks="a" * (31 * page_size))
-
-        with pytest.raises(ConfigError, match="too long for the environment variable"):
-            _create_wrapper(monkeypatch, tasks="a" * (32 * page_size))
+    def test_trial_receives_only_its_model_route(self, monkeypatch) -> None:
+        wrapper = _create_wrapper(monkeypatch, unrelated={"api_key": "other-provider-credential"}, tasks="a" * 150000)
+        route = wrapper._swe_bench_wrapper_server_config.ng_global_config_dict_str
+        assert "test-host" in route and "12345" in route
+        assert "other-provider-credential" not in route and "tasks:" not in route
 
     def test_resolve_absolute_path_none(self, monkeypatch) -> None:
         wrapper = _create_wrapper(monkeypatch)
@@ -2598,9 +2598,9 @@ class TestSWEBenchWrapperBuildApptainerCommand:
         oh = real / "OpenHands"
         expected = [
             f"--mount type=bind,src={oh},dst={oh},ro",
-            f"--mount type=bind,src={oh}/.eval_sessions,dst={oh}/.eval_sessions",
-            f"--mount type=bind,src={oh}/logs,dst={oh}/logs",
-            f"--mount type=bind,src={oh}/evaluation/oh,dst={oh}/evaluation/oh",
+            f"--mount type=bind,src={params.persistent_dir}/harness/.eval_sessions,dst={oh}/.eval_sessions",
+            f"--mount type=bind,src={params.persistent_dir}/harness/logs,dst={oh}/logs",
+            f"--mount type=bind,src={params.persistent_dir}/harness/evaluation/oh,dst={oh}/evaluation/oh",
             f"--mount type=bind,src={real}/miniforge3,dst={real}/miniforge3,ro",
         ]
         for mount in expected:
@@ -2979,9 +2979,8 @@ class TestSWEBenchWrapperSetupParams:
                 },
             )
 
-            monkeypatch.setattr(type(wrapper), "_token_id_capture_enabled", lambda self: True)
             with rollout_context("rollout-1"):
-                params, _ = wrapper._setup_params(body)
+                params, _ = wrapper._setup_params(body, capture_tokens=True)
 
             assert params.install_openhands_capture_overlay is True
             assert params.model_server_base_url.endswith("/ng-rollout/rollout-1/training-token-capture")
@@ -3008,7 +3007,6 @@ class TestSWEBenchWrapperSetupParams:
                     "instance_dict": json.dumps({"repo": "django/django"}),
                 },
             )
-            monkeypatch.setattr(type(wrapper), "_token_id_capture_enabled", lambda self: False)
             with rollout_context("rollout-1"), model_sampling_context(sampling):
                 params, _ = wrapper._setup_params(body)
 
@@ -3040,10 +3038,9 @@ class TestSWEBenchWrapperSetupParams:
                 },
             )
 
-            monkeypatch.setattr(type(wrapper), "_token_id_capture_enabled", lambda self: True)
             # No rollout_context: the request carries no rollout id.
             with pytest.raises(RuntimeError, match="no rollout id"):
-                wrapper._setup_params(body)
+                wrapper._setup_params(body, capture_tokens=True)
 
     def test_setup_params_nv_internal(self, monkeypatch) -> None:
         wrapper = _create_wrapper(monkeypatch)
@@ -3361,7 +3358,7 @@ class TestLoadRebenchLogParsers:
             agent_dir.mkdir()
             (agent_dir / "log_parsers.py").write_text("NAME_TO_PARSER = {'test': lambda x: {}}\n")
 
-            from responses_api_agents.swe_agents.app import _load_rebench_log_parsers
+            from environment_servers.swe_agents.app import _load_rebench_log_parsers
 
             mod = _load_rebench_log_parsers(rebench_dir)
             assert hasattr(mod, "NAME_TO_PARSER")
@@ -3374,7 +3371,7 @@ class TestLoadRebenchLogParsers:
             lib_agent_dir.mkdir(parents=True)
             (lib_agent_dir / "log_parsers.py").write_text("NAME_TO_PARSER = {'lib_test': lambda x: {}}\n")
 
-            from responses_api_agents.swe_agents.app import _load_rebench_log_parsers
+            from environment_servers.swe_agents.app import _load_rebench_log_parsers
 
             mod = _load_rebench_log_parsers(rebench_dir)
             assert "lib_test" in mod.NAME_TO_PARSER
@@ -3759,7 +3756,7 @@ class TestEvaluatorLaunchFailure:
                 }
             )
         )
-        report_path = tmp_path / "eval-output.json"
+        report_path = params.persistent_dir / "eval/report.json"
         report_path.write_text(json.dumps({"tests": [{"name": "test_regression", "status": "FAILED"}]}))
         eval_result = (
             str(report_path)
@@ -3856,3 +3853,41 @@ def test_masked_failure_names_the_first_matching_kind(metrics: dict, expected_ki
         kind, reason = masked_failure
         assert kind == expected_kind
         assert reason
+
+
+def test_swe_trial_separates_task_writes_from_grading_and_shared_installations(tmp_path, monkeypatch):
+    wrapper = _create_wrapper(monkeypatch)
+    params = _make_instance_config(str(tmp_path), agent_framework="opencode")
+    params.opencode_setup_dir = tmp_path / "runtime"
+    params.agent_script_path.write_text("echo work")
+    task = ExecuteContainerCommandArgs(command="true", expected_file_pattern="output.jsonl", mode="agent", timeout=5)
+    grader = task.model_copy(update={"mode": "eval"})
+    task_command = wrapper._build_apptainer_command(params, task)
+    grader_command = wrapper._build_apptainer_command(params, grader)
+
+    assert f"src={params.persistent_dir / 'agent'},dst=/trajectories_mount" in task_command
+    assert f"src={params.agent_script_path},dst=/trajectories_mount/{params.agent_script_path.name},ro" in task_command
+    assert f"src={params.harness_output.parent},dst=/opencode_setup/opencode/evaluation/oh" in task_command
+    assert f"src={params.persistent_dir},dst=" not in task_command
+    assert str(params.eval_private_dir) not in task_command
+    assert f"src={params.persistent_dir / 'eval'},dst=/trajectories_mount" in grader_command
+    assert f"src={params.persistent_dir / 'trajectories'},dst=/trajectories_mount/trajectories,ro" in grader_command
+
+
+@pytest.mark.asyncio
+async def test_second_swe_launch_failure_closes_the_started_task(tmp_path):
+    params = _make_instance_config(str(tmp_path))
+    runner = RunOpenHandsAgent(config=params)
+    task = MagicMock()
+    with (
+        patch.object(
+            runner,
+            "_start_container_command",
+            new_callable=AsyncMock,
+            side_effect=[task, OSError("grader unavailable")],
+        ),
+        patch.object(runner, "_kill_active_command", new_callable=AsyncMock) as stop,
+        pytest.raises(OSError, match="grader unavailable"),
+    ):
+        await runner.process_single_datapoint()
+    stop.assert_awaited_once_with(task)
