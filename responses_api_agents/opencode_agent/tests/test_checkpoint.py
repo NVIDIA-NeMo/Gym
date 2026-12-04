@@ -38,6 +38,7 @@ from nemo_gym.agents import (
     HarnessFixture,
     HarnessPauseResult,
     LaunchFinished,
+    RolloutStopRequest,
     SandboxSession,
     check_harness_checkpointing,
 )
@@ -828,6 +829,7 @@ async def _relaunch_after_a_stop(monkeypatch: pytest.MonkeyPatch, conversation: 
         interrupted_tool_call_ids=[],
         reprompted_conversation=False,
         adoption=None,
+        rollout_stop=None,
         session=session,
         persistent_directory="/s",
         runtime="/rt",
@@ -1746,8 +1748,10 @@ def _agent_and_stopped_launch(**state: Any) -> tuple[OpenCodeAgent, SimpleNamesp
         "inspect_conversation": AsyncMock(return_value=None),
         "set_conversation_aside": AsyncMock(),
         "execute": AsyncMock(),
-        # No rollout stop's marker is in the stopped launch's directory.
+        # No rollout stop was answered, and no stop's marker is in the stopped launch's directory.
+        "rollout_stop": None,
         "rollout_stop_requested": AsyncMock(return_value=False),
+        "keep_rollout_stop": AsyncMock(),
         "require_session": lambda: session,
         "reprompted_conversation": True,
         "harness_session_id": "ses_1",
@@ -1895,6 +1899,9 @@ async def test_a_launch_a_checkpoint_stopped_is_not_relaunched_after_a_rollout_s
     _assert_reported_as_a_timeout_of_the_stopped_launch(state, session)
     # A stop that names its reason is known without looking for its marker.
     assert state.rollout_stop_requested.await_count == (0 if named else 1)
+    # The sandbox session holds the stop for the reply.
+    expected = RolloutStopRequest(reason=named.get("expire_reason"), completed=named.get("expire_completed", False))
+    state.keep_rollout_stop.assert_awaited_once_with(expected, timeout=1)
 
 
 async def test_a_rollout_stop_while_a_checkpoint_stopped_a_launch_before_its_harness_started_fails_it() -> None:
@@ -1905,3 +1912,180 @@ async def test_a_rollout_stop_while_a_checkpoint_stopped_a_launch_before_its_har
         await agent._run_launches(state, MagicMock(), _fresh_payload, prompt="fix the bug", timeout=10, deadline=None)
     state.prepare_launch.assert_not_awaited()
     state.execute.assert_not_awaited()
+
+
+# -- rollout stops after a checkpoint stopped the launch -----------------------------------------------------------
+
+_STOP_TOKEN = "rollout-stop-token"
+_TASK_ENDED = {"reason": "task_ended", "completed": True}
+
+
+async def _until(condition: Callable[[], object], timeout: float = 60) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached in time"
+        await asyncio.sleep(0.05)
+
+
+@asynccontextmanager
+async def _a_launch_stopped_by_a_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Session ``s`` of rollout ``r``, whose first launch a checkpoint stopped because its pause was not confirmed.
+
+    The checkpoint is prepared and still holds the activation, parked with the stopped launch's receipt, until
+    ``resume()``. Yields the fixture, the agent, an HTTP client, the activation's request and ``resume``. Nothing the
+    session started is left running on exit.
+    """
+    import httpx
+
+    fixture = OpenCodeFixture(tmp_path, monkeypatch)
+    fixture.hold()
+    agent = fixture.make_agent(
+        {"checkpoint": {"enabled": True, "control_auth_token": _STOP_TOKEN, "state_dir": str(tmp_path / "state")}}
+    )
+    transport = httpx.ASGITransport(app=agent.setup_webserver())
+    async with httpx.AsyncClient(transport=transport, base_url="http://agent", timeout=120) as http:
+
+        async def control(operation: str) -> dict[str, Any]:
+            reply = await http.post(
+                f"/ng-control/v1/checkpoint/{operation}",
+                json={"checkpoint_id": "c1", "deadline_ts": time.time() + 120},
+                headers={"Authorization": f"Bearer {_STOP_TOKEN}"},
+            )
+            assert reply.status_code == 200, f"{operation}: {reply.text}"
+            return reply.json()
+
+        seeded = await http.post("/v1/agent_sessions", json=fixture.seed("s", 0))
+        assert seeded.status_code == 200, seeded.text
+        running = asyncio.create_task(
+            http.post("/ng-rollout/r/v1/responses", json=fixture.activation(), headers={AGENT_ACTIVATION_HEADER: "1"})
+        )
+        try:
+            await _until(lambda: fixture.started() == 1 and fixture.harness_pids())
+            fixture.break_next_pause(agent)
+            assert (await control("prepare"))["phase"] == "prepared"
+            await _until(lambda: not fixture.harness_pids())
+            yield SimpleNamespace(
+                fixture=fixture, agent=agent, http=http, running=running, resume=lambda: control("resume")
+            )
+        finally:
+            running.cancel()
+            await asyncio.wait({running}, timeout=10)
+            fixture.finish()
+            for supervisor in (tmp_path / "sessions").rglob("process_supervisor.sh"):
+                (supervisor.parent / "stop.request").touch()
+            for pid in {*fixture.provider.processes(), *fixture.harness_pids()}:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+
+
+async def _close_status(http: Any) -> str:
+    """Close session ``s``; the status of its root invocation."""
+    closed = await http.post(
+        "/v1/agent_sessions/close", json={"agent_session_id": "s", "episode_id": {"rollout_id": "r"}}
+    )
+    assert closed.status_code == 200, closed.text
+    [invocation] = [
+        record
+        for record in closed.json()["agent_observations"]["records"]
+        if record["kind"] == "agent_invocation" and record.get("parent_invocation_id") is None
+    ]
+    return invocation["status"]
+
+
+def _assert_the_reply_of_the_stopped_launch(reply: Any, status: str, marker: dict[str, Any]) -> None:
+    """The stopped launch's output is the reply, as at its time limit, with the stop's marker."""
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert (body["status"], body["error"]) == (status, None)
+    assert json.loads(body["metadata"]["ng_rollout_stop"]) == marker
+    assert body["metadata"]["harness_launches"] == "1"
+    texts = [
+        part["text"]
+        for item in body["output"]
+        if item["type"] == "message"
+        for part in item["content"]
+        if part["type"] == "output_text"
+    ]
+    assert texts == ["working"]
+
+
+@pytest.mark.parametrize(
+    "stop,status,marker",
+    [
+        (_TASK_ENDED, "completed", _TASK_ENDED),
+        ({"reason": "budget"}, "incomplete", {"reason": "budget"}),
+        (None, "incomplete", {"reason": None}),
+    ],
+    ids=["task-ended", "reason-only", "empty-body"],
+)
+async def test_a_rollout_stop_while_a_checkpoint_holds_the_launch_it_stopped_ends_the_run_with_that_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: dict | None, status: str, marker: dict
+) -> None:
+    async with _a_launch_stopped_by_a_checkpoint(tmp_path, monkeypatch) as held:
+        # The stopped launch's receipt is in, so the sandbox session by itself refuses a stop.
+        assert held.agent._session_records["s"].state.session.cleanup["stopped"] is True
+        answer = await held.http.post("/rollouts/r/stop", **({} if stop is None else {"json": stop}))
+        assert (answer.status_code, answer.json()) == (200, {"rollout_id": "r", "stopped": True})
+        await held.resume()
+        reply = await asyncio.wait_for(held.running, 60)
+        # A stop after the run ended changes nothing.
+        late = await held.http.post("/rollouts/r/stop", json={"reason": "late"})
+        assert late.json()["stopped"] is False
+        status_at_close = await _close_status(held.http)
+        launches = held.fixture.started()
+    # Not relaunched.
+    assert launches == 1
+    _assert_the_reply_of_the_stopped_launch(reply, status, marker)
+    assert status_at_close == status
+
+
+@pytest.mark.parametrize("when", ["before-rearm", "after-rearm", "while-staging"])
+async def test_a_rollout_stop_while_the_stopped_launch_is_relaunched_ends_the_run_with_that_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    async with _a_launch_stopped_by_a_checkpoint(tmp_path, monkeypatch) as held:
+        answers: list[bool] = []
+        executed: list[dict] = []
+        prepare = OpenCodeSandboxSession.prepare_launch
+        stage = OpenCodeSandboxSession.stage_activation
+        execute = OpenCodeSandboxSession.execute
+
+        async def stop() -> None:
+            answer = await held.agent.stop_rollout("r", RolloutStopRequest(**_TASK_ENDED))
+            answers.append(answer.stopped)
+            # A stop left untaken would let the relaunch run until it times out.
+            assert answer.stopped
+
+        async def prepare_launch(self: OpenCodeSandboxSession, launch: int, *, timeout: float) -> None:
+            # The relaunch is prepared once the checkpoint released the activation; preparing it rearms the session.
+            if when == "before-rearm":
+                await stop()
+            await prepare(self, launch, timeout=timeout)
+            if when == "after-rearm":
+                await stop()
+
+        async def stage_activation(self: OpenCodeSandboxSession, payload: dict, **kwargs: Any) -> Any:
+            if when == "while-staging":
+                await stop()
+            return await stage(self, payload, **kwargs)
+
+        async def counted_execute(self: OpenCodeSandboxSession, payload: dict, **kwargs: Any) -> str:
+            executed.append(payload)
+            return await execute(self, payload, **kwargs)
+
+        monkeypatch.setattr(OpenCodeSandboxSession, "prepare_launch", prepare_launch)
+        monkeypatch.setattr(OpenCodeSandboxSession, "stage_activation", stage_activation)
+        monkeypatch.setattr(OpenCodeSandboxSession, "execute", counted_execute)
+        await held.resume()
+        reply = await asyncio.wait_for(held.running, 60)
+        status_at_close = await _close_status(held.http)
+        launches = held.fixture.started()
+    assert answers == [True]
+    # OpenCode never started again. A stop that came while the relaunch staged its files kept its harness from
+    # starting; one that came before left nothing to stage.
+    assert launches == 1
+    assert len(executed) == (1 if when == "while-staging" else 0)
+    _assert_the_reply_of_the_stopped_launch(reply, "completed", _TASK_ENDED)
+    assert status_at_close == "completed"
