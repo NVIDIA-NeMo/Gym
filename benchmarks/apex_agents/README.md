@@ -60,7 +60,18 @@ then:
 gym eval prepare --benchmark apex_agents
 ```
 
-This writes `data/apex_agents_benchmark.jsonl` and fills `data/world_cache`. Both are gitignored.
+This writes `data/apex_agents_benchmark.jsonl` and fills `data/world_cache` and `data/task_files_cache`, all from
+one pinned dataset commit that each row records as `dataset_revision`. They are gitignored.
+
+Then build the Archipelago image once, from the repository root on a host with docker and apptainer:
+
+```bash
+python -m responses_api_agents.apex_agent.build_image
+```
+
+The agent runs every world in this image and the resources server converts documents in it, so the resources
+server does not start until it exists. The command does nothing when the image is already there; skip it when
+`apex_agents_image` names an image you already have.
 
 ## Running
 
@@ -70,5 +81,5 @@ gym eval run --benchmark apex_agents --model-type vllm_model \
     --output results/apex_agents_smoke.jsonl
 ```
 
-The agent needs Apptainer on the host and the Archipelago image; `responses_api_agents/apex_agent/README.md`
+The agent needs Apptainer on the host and the Archipelago image built above; `responses_api_agents/apex_agent/README.md`
 describes the image build and the sandbox options.

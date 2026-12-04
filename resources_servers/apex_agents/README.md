@@ -94,7 +94,9 @@ URI, which is passed to apptainer unchanged, or a bare OCI reference such as `re
 `docker://registry/name:tag`.
 
 The server checks the converter when it starts: if an image is configured and `apptainer` is not on `PATH`, or a
-local image file does not exist, startup fails with the reason. There are three ways out:
+local image file does not exist, startup fails with the reason. On a fresh checkout the default image does not exist
+yet; build it once with `python -m responses_api_agents.apex_agent.build_image` (see the agent README). Otherwise
+there are three ways out:
 
 - point `document_converter_image` at an image this host can run with apptainer;
 - set `allow_host_document_tools: true` (`apex_allow_host_document_tools=true`) to use LibreOffice/Poppler installed

@@ -274,11 +274,20 @@ class ApexResourcesServer(SimpleResourcesServer):
             self._document_converter_image(), allow_host_document_tools=self.config.allow_host_document_tools
         )
         if problem:
+            # The shipped default is the agent's Archipelago SIF, which a fresh checkout does not have yet. The agent
+            # would build it only on its first rollout, after this server must already be ready, so it is built
+            # once beforehand by the same pinned build.
+            build_hint = (
+                "On a fresh checkout, build the default image once with "
+                "`python -m responses_api_agents.apex_agent.build_image`. "
+                if problem.startswith("document converter image not found")
+                else ""
+            )
             raise RuntimeError(
-                f"Apex document converter is not usable: {problem}. Either point `document_converter_image` at an "
-                "image this host can run with apptainer, or set `allow_host_document_tools: true` to use "
-                "LibreOffice and Poppler installed on this host, or set `document_converter_image: null` to grade "
-                "Office and PDF files from their extracted text only"
+                f"Apex document converter is not usable: {problem}. {build_hint}Either point "
+                "`document_converter_image` at an image this host can run with apptainer, or set "
+                "`allow_host_document_tools: true` to use LibreOffice and Poppler installed on this host, or set "
+                "`document_converter_image: null` to grade Office and PDF files from their extracted text only"
             )
 
     async def _preflight_world_cache(self) -> None:

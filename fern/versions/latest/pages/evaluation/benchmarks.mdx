@@ -194,6 +194,8 @@ The dataset is gated. Accept the terms of [`mercor/apex-agents`](https://hugging
 
 ```bash
 gym eval prepare --benchmark apex_agents
+# Once per checkout, on a host with docker and apptainer: the pinned workplace image.
+python -m responses_api_agents.apex_agent.build_image
 
 gym eval run --benchmark apex_agents --model-type vllm_model \
   --model-url http://MODEL_HOST:8000/v1 --model MODEL_NAME \

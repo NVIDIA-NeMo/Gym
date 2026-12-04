@@ -752,8 +752,9 @@ async def test_the_server_refuses_to_start_with_a_converter_it_cannot_run(monkey
         await server._preflight_document_converter()
     message = str(missing_image.value)
     assert "image not found" in message and "archipelago.sif" in message
-    # One message, with the three ways out.
+    # One message, with the prebuild command for a fresh checkout and the three other ways out.
     for way_out in (
+        "`python -m responses_api_agents.apex_agent.build_image`",
         "`document_converter_image`",
         "`allow_host_document_tools: true`",
         "`document_converter_image: null`",
@@ -764,8 +765,10 @@ async def test_the_server_refuses_to_start_with_a_converter_it_cannot_run(monkey
     server.config.document_converter_image = "docker://registry.example/apex/archipelago:1.0"
     await server._preflight_document_converter()
     monkeypatch.setattr(which, lambda _executable: None)
-    with pytest.raises(RuntimeError, match="apptainer is not on PATH"):
+    with pytest.raises(RuntimeError, match="apptainer is not on PATH") as no_apptainer:
         await server._preflight_document_converter()
+    # The build command is offered only for a missing image, not when apptainer itself is missing.
+    assert "build_image" not in str(no_apptainer.value)
 
     # Host tools, allowed and installed, are a way out without apptainer.
     monkeypatch.setattr(which, lambda executable: f"/usr/bin/{executable}" if executable != "apptainer" else None)

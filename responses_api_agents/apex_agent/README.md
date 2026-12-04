@@ -48,8 +48,17 @@ trajectory. This is the same exposure the final snapshot has while `max_snapshot
 is scored 0 as `apex_agents:final_snapshot_too_large` without calling the grader. An initial snapshot over it is a
 dataset problem and stays a terminal `snapshot_too_large` failure.
 
-The Archipelago image is reused when present. If it is missing and automatic building is enabled, Gym exports the
-configured pinned Archipelago commit and builds the SIF once. The lightweight Stirrup runtime is pinned in
+The Archipelago image is reused when present. Build it once before the first run, from the repository root on a host
+with docker and apptainer:
+
+```bash
+python -m responses_api_agents.apex_agent.build_image
+```
+
+It exports the configured pinned Archipelago commit, builds the SIF at the configured `image` path, and does nothing
+when the image exists. The resources server converts documents in the same image and does not start without it, so
+on a fresh checkout this step comes before `gym env start` or `gym eval run`. If the image is still missing when a
+rollout starts and automatic building is enabled, the agent builds it the same way. The lightweight Stirrup runtime is pinned in
 `stirrup-requirements.txt`, built once inside that image, and cached under `deps/`; it does not vendor either source
 repository into Gym.
 
