@@ -1757,6 +1757,7 @@ the check."""
                 if resource.get("workspace_environment"):
                     continue
                 if not resource.get("sandbox_provider") and kind not in {
+                    "critpt_custom_grader",
                     "cvdp",
                     "deepcad",
                     "pdf_analyst_qa",
@@ -1767,6 +1768,10 @@ the check."""
                     continue
                 if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "prime_app.py":
+                    package, entrypoint = "partner_if_swe", "prime_app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "mock_tools_app.py":
+                    package, entrypoint = "partner_if_swe", "mock_tools_app.py"
                 elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
                     package, entrypoint = "gdp_pdf", "app.py"
                 elif kind in video_resources and resource.get("entrypoint") == "app.py":
@@ -1782,9 +1787,11 @@ the check."""
                 elif (
                     kind
                     in {
+                        "critpt_custom_grader",
                         "cvdp",
                         "enterpriseops_gym",
                         "gdpval",
+                        "litmus_agent",
                         "aa_briefcase_lite",
                         "job_bench",
                         "pdf_analyst_qa",
@@ -1819,6 +1826,12 @@ the check."""
                         & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
                     }
                     owner["legacy_resources_class"] = video_resources[kind]
+                if kind == "partner_if" and entrypoint == "mock_tools_app.py":
+                    public_keys = public | {"tasks_path"}
+                if kind == "litmus_agent":
+                    public_keys = public | {"code_exec_tool_name"}
+                if kind == "critpt_custom_grader":
+                    public_keys = public | {"answer_source"}
                 if kind == "swe_atlas_qa":
                     public_keys = public | {"sandbox_model_base_url"}
                 if kind == "opencode_search":
@@ -1833,6 +1846,12 @@ the check."""
                     for key in settings.keys() - public_keys:
                         resource.pop(key)
                     resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+                    if kind == "partner_if" and entrypoint == "mock_tools_app.py":
+                        resource.entrypoint = "mock_workspace_app.py"
+                    if kind == "litmus_agent":
+                        resource.entrypoint = "workspace_app.py"
+                    if kind == "critpt_custom_grader":
+                        resource.workspace_code_exec = settings.get("agentic_execution") is not None
 
     def _place_swe_pro_workspaces(self, config: DictConfig) -> None:
         """Host each Pro deployment's task allocation, patch capture and verifier retries on one Environment Server."""

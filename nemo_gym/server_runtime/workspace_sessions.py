@@ -41,6 +41,7 @@ async def forward_workspace_session(
         "verify",
         "close_session",
         "call_tool",
+        "code_exec",
         "finish",
         "abandon_task_finish",
         "web_search",
@@ -50,17 +51,21 @@ async def forward_workspace_session(
     *,
     prefix: str = "",
     tool_name: str | None = None,
+    raw_body: bool = False,
 ) -> Response:
     """Preserve the owner's session cookies, rollout attribution and verifier observations across the HTTP hop."""
     headers = {}
     if CHECKPOINT_CLOSE_FOLLOWS_HEADER in request.headers:
         headers[CHECKPOINT_CLOSE_FOLLOWS_HEADER] = request.headers[CHECKPOINT_CLOSE_FOLLOWS_HEADER]
     payload = {"json": body.model_dump(mode="json", exclude_unset=True) if isinstance(body, BaseModel) else body}
-    if operation in {"finish", "abandon_task_finish", "web_search", "fetch_web_page"}:
+    if operation in {"finish", "abandon_task_finish", "web_search", "fetch_web_page", "code_exec"}:
         payload["_resend_after_disconnect"] = False
-    if tool_name is not None:
+    if raw_body or (tool_name is not None and body is None):
         headers["Content-Type"] = request.headers.get("content-type", "application/json")
-        payload = {"params": {"tool_name": tool_name}, "data": await request.body(), "_resend_after_disconnect": False}
+        payload = {"data": await request.body(), "_resend_after_disconnect": False}
+    if tool_name is not None:
+        payload["params"] = {"tool_name": tool_name}
+        payload["_resend_after_disconnect"] = False
     upstream = await client.post(
         server_name=owner_name,
         url_path=f"{rollout_path_prefix(current_rollout_id())}{prefix}/{operation}",

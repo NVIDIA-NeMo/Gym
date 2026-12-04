@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from environment_servers.partner_if_swe import mock_tools_app as api
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import ServerClient
 from nemo_gym.sandbox import AsyncSandbox, SandboxEndpoint, SandboxExecResult, SandboxHandle, SandboxStatus
@@ -29,7 +30,6 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
     harvest_tools,
 )
-from resources_servers.partner_if import mock_tools_app as api
 from resources_servers.partner_if import tool_sandbox
 from resources_servers.partner_if.task_data import TaskData, ToolBackendBundle
 from resources_servers.partner_if.tests.test_configs import server_config
@@ -196,8 +196,8 @@ def sandboxed_row(bundle=None):
 def make_server(tmp_path, tasks=None, **config):
     tasks = tasks or [sandboxed_row()]
     (tmp_path / "tasks.jsonl").write_text("".join(json.dumps(task) + "\n" for task in tasks))
-    return api.MockToolsResourcesServer(
-        config=api.MockToolsServerConfig(
+    return api.MockToolWorkspaces(
+        config=api.MockToolWorkspaceConfig(
             host="127.0.0.1",
             port=8001,
             name="tools",
@@ -211,10 +211,50 @@ def make_server(tmp_path, tasks=None, **config):
     )
 
 
-def test_a_rollout_runs_its_rows_own_backend_in_a_fresh_sandbox_and_is_graded(tmp_path, provider, requests_sent):
+@pytest.fixture
+def published_tools(tmp_path, provider):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from resources_servers.partner_if.mock_workspace_app import MockToolInterface, MockToolInterfaceConfig
+
     task = sandboxed_row()
-    resource = make_server(tmp_path, [task])
-    client = TestClient(resource.setup_webserver())
+    owner = make_server(tmp_path, [task])
+    with TestClient(owner.setup_webserver()) as private:
+
+        async def forward(*, server_name, url_path, json, cookies, headers, **kwargs):
+            assert server_name == owner.config.name
+            if "params" in kwargs:
+                assert url_path == "/call_tool" and not kwargs["_resend_after_disconnect"]
+            private.cookies.clear()
+            result = private.post(url_path, json=json, headers=headers, cookies=cookies, params=kwargs.get("params"))
+            return SimpleNamespace(
+                status=result.status_code, headers=result.headers, read=AsyncMock(return_value=result.content)
+            )
+
+        relay = MagicMock(spec=ServerClient)
+        relay.post = forward
+        public = MockToolInterface(
+            config=MockToolInterfaceConfig(
+                host="127.0.0.1",
+                port=8002,
+                name="public",
+                entrypoint="mock_workspace_app.py",
+                tasks_path=tmp_path / "tasks.jsonl",
+                workspace_environment={"type": "environment_servers", "name": owner.config.name},
+            ),
+            server_client=relay,
+        )
+        with TestClient(public.setup_webserver()) as endpoint:
+            assert public.mcp_allowed_tools_for_session(task) == ["append", "lookup"]
+            yield endpoint
+
+
+def test_a_rollout_runs_its_rows_own_backend_in_a_fresh_sandbox_and_is_graded(
+    published_tools, provider, requests_sent
+):
+    task = sandboxed_row()
+    client = published_tools
     seed = seed_for(task)
     assert client.post("/seed_session", json=seed).status_code == 200
     assert client.post("/seed_session", json=seed).status_code == 200  # A repeated seed keeps its sandbox.
@@ -584,11 +624,16 @@ def test_the_sandboxed_example_config_starts_and_gym_validates_its_rows(monkeypa
     from nemo_gym.data import TaskDataValidator, load_task_data_schema
 
     monkeypatch.setattr(tool_sandbox, "get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}})
-    config = api.MockToolsServerConfig.model_validate(
+    from resources_servers.partner_if.mock_workspace_app import MockToolInterfaceConfig
+
+    published = MockToolInterfaceConfig.model_validate(
         server_config("mock_tools_sandboxed.yaml", "partner_if_mock_tools_sandboxed")
     )
+    config = api.MockToolWorkspaceConfig.model_validate(
+        server_config("mock_tools_sandboxed.yaml", published.workspace_environment.name)
+    )
     assert config.sandbox_config.network == "package_index" and config.backend is None
-    resource = api.MockToolsResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    resource = api.MockToolWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     assert resource.mcp_allowed_tools_for_session(
         seed_for(json.loads(EXAMPLE.read_text().splitlines()[0]))["task_data"]
     ) == ["append", "lookup"]

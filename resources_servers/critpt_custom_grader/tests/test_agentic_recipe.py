@@ -8,12 +8,12 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
+from environment_servers.critpt_custom_grader import app as adapter
 from environment_servers.single_agent_turn.app import SingleAgentTurnEnvironmentServerConfig
 from nemo_gym.config import BenchmarkDatasetConfig, GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.data import TrainDataProcessor, apply_prompt_to_row, load_prompt_config, normalize_task_fields
 from nemo_gym.environment import BenchmarkConfig
-from resources_servers.critpt_custom_grader import app as adapter
 from resources_servers.critpt_custom_grader.task_data import TaskData
 
 
@@ -48,10 +48,10 @@ def resolved_recipe(monkeypatch, *, with_model_settings=True):
 
 def test_agentic_recipe_routes_remote_tools_and_stateless_verification(monkeypatch):
     resolved = resolved_recipe(monkeypatch)
-    block = OmegaConf.to_container(
-        resolved["critpt_custom_grader"]["resources_servers"]["critpt_custom_grader"], resolve=True
-    )
-    config = adapter.CritPtCustomGraderConfig.model_validate({**block, "name": "critpt_custom_grader"})
+    published = resolved["critpt_custom_grader"]["resources_servers"]["critpt_custom_grader"]
+    owner = published.workspace_environment.name
+    block = OmegaConf.to_container(resolved[owner]["environment_servers"]["critpt_custom_grader"], resolve=True)
+    config = adapter.CritPtCustomGraderConfig.model_validate({**block, "name": owner})
     assert config.answer_source == "finish_tool"
     assert config.REVERIFY_MODE.value == "stateless"
     assert config.agentic_execution.command_timeout_s == 300
@@ -62,7 +62,7 @@ def test_agentic_recipe_routes_remote_tools_and_stateless_verification(monkeypat
     assert agent["context_overflow_recovery"] is True
     assert agent["agent_max_turns"] == 50
     assert agent["concurrency"] <= config.agentic_execution.max_sessions
-    dataset = BenchmarkDatasetConfig.model_validate(block["datasets"][0])
+    dataset = BenchmarkDatasetConfig.model_validate(published["datasets"][0])
     assert dataset.num_repeats == 5
     assert dataset.prompt_config is not None
     assert (ROOT.parents[1] / dataset.prompt_config).resolve() == ROOT / "prompts" / "agentic.yaml"

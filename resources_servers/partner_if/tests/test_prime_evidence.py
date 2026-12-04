@@ -9,6 +9,13 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
+from environment_servers.partner_if_swe.prime_app import (
+    TASK_PYTHON_DIRECTORY,
+    TASK_REQUIREMENTS_PATH,
+    PrimeIFConfig,
+    PrimeIFWorkspaces,
+    delivered_report_evidence,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId
 from nemo_gym.sandbox import SandboxExecResult
@@ -18,13 +25,6 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from resources_servers.partner_if.evidence import EvidenceUnavailable
-from resources_servers.partner_if.prime_app import (
-    TASK_PYTHON_DIRECTORY,
-    TASK_REQUIREMENTS_PATH,
-    PrimeIFConfig,
-    PrimeIFResourcesServer,
-    delivered_report_evidence,
-)
 
 
 LENDING = "nemo_gym.server_runtime.sandbox_lending"
@@ -150,7 +150,7 @@ def test_later_api_error_does_not_undo_delivered_report():
 
 
 def server(**overrides):
-    return PrimeIFResourcesServer(
+    return PrimeIFWorkspaces(
         config=PrimeIFConfig(
             name="prime_resources",
             host="127.0.0.1",
@@ -237,7 +237,7 @@ async def test_resource_verification_uses_shared_grading_and_masks_capture_error
     if kind == "absent":
         value.update(events=[], deliveries=[])
     text = "not JSON" if kind == "capture_error" else json.dumps(value)
-    with patch("resources_servers.partner_if.prime_app.read_text", AsyncMock(return_value=text)):
+    with patch("environment_servers.partner_if_swe.prime_app.read_text", AsyncMock(return_value=text)):
         result = await instance.verify(
             Request({"type": "http", "session": {"session_id": seeded.resources_session_id}}), body
         )
@@ -474,7 +474,7 @@ async def test_task_python_wheels_are_hash_bound_and_only_added_to_the_task_acce
     request = Request({"type": "http", "session": {}})
     with (
         patch(f"{LENDING}.AsyncSandbox", return_value=sandbox),
-        patch("resources_servers.partner_if.prime_app.upload_text", new_callable=AsyncMock) as upload,
+        patch("environment_servers.partner_if_swe.prime_app.upload_text", new_callable=AsyncMock) as upload,
     ):
         first = await instance.seed_session(request, body)
         assert await instance.seed_session(request, body) == first
@@ -500,7 +500,7 @@ async def test_failed_task_python_setup_releases_its_sandbox():
     ]
     with (
         patch(f"{LENDING}.AsyncSandbox", return_value=sandbox),
-        patch("resources_servers.partner_if.prime_app.upload_text", new_callable=AsyncMock),
+        patch("environment_servers.partner_if_swe.prime_app.upload_text", new_callable=AsyncMock),
     ):
         with pytest.raises(RuntimeError, match="Task Python setup failed"):
             await instance.seed_session(Request({"type": "http", "session": {}}), body)
@@ -648,7 +648,7 @@ async def test_verification_releases_the_sandbox_and_retains_bound_report_eviden
         sandbox.stop.side_effect = [RuntimeError("stop pending"), None]
     request = Request({"type": "http", "session": {"session_id": seeded.resources_session_id}})
     with patch(
-        "resources_servers.partner_if.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
+        "environment_servers.partner_if_swe.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
     ) as read:
         first = await instance.verify(request, body)
         assert first.reward == 1 and not first.mask_sample
@@ -680,7 +680,9 @@ async def test_retained_delivery_cannot_be_rebound_to_other_verification_inputs(
     seeded = verification_seed(body)
     await lend_for_test(instance, seeded, sandbox_for_test())
     request = Request({"type": "http", "session": {"session_id": seeded.resources_session_id}})
-    with patch("resources_servers.partner_if.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))):
+    with patch(
+        "environment_servers.partner_if_swe.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
+    ):
         assert (await instance.verify(request, body)).reward == 1
     changed = body.model_copy(deep=True)
     if changed_field == "contract":
@@ -703,7 +705,7 @@ async def test_grading_exception_releases_state_and_retains_delivery_for_retry()
     request = Request({"type": "http", "session": {"session_id": seeded.resources_session_id}})
     with (
         patch(
-            "resources_servers.partner_if.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
+            "environment_servers.partner_if_swe.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
         ) as read,
         patch.object(type(instance), "grade_response", AsyncMock(side_effect=RuntimeError("judge unavailable"))),
     ):
@@ -732,7 +734,7 @@ async def test_close_waits_for_in_flight_verification_before_releasing():
         return await original_grade(*args, **kwargs)
 
     with (
-        patch("resources_servers.partner_if.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))),
+        patch("environment_servers.partner_if_swe.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))),
         patch.object(type(instance), "grade_response", blocked_grade),
     ):
         verification = asyncio.create_task(instance.verify(request, body))
@@ -781,7 +783,7 @@ async def test_first_verification_cannot_replace_the_seeded_actors_input():
     changed = body.model_copy(deep=True)
     changed.responses_create_params.input = "A different task"
     with patch(
-        "resources_servers.partner_if.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
+        "environment_servers.partner_if_swe.prime_app.read_text", AsyncMock(return_value=json.dumps(capture()))
     ) as read:
         rejected = await instance.verify(request, changed)
         assert rejected.mask_sample and not rejected.evaluation_completed
