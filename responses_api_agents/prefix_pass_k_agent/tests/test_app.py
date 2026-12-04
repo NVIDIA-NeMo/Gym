@@ -33,7 +33,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from nemo_gym.sandbox.access import DirectSandboxConnection, SandboxAccess
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.server_utils import SESSION_ID_KEY
 
@@ -1036,7 +1036,7 @@ def test_two_pools_in_one_data_directory_each_load_their_own_prefixes(tmp_path):
     from collections import Counter
 
     from benchmarks.prefix_pass_k.prepare import write_rows
-    from nemo_gym.server_runtime.single_agent_turn_types import SingleAgentTurnTaskInput
+    from nemo_gym.server_runtime import SingleAgentTurnTaskInput
 
     def row(trial, command):
         return {
