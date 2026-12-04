@@ -68,7 +68,10 @@ def parse_answer(
     *,
     answer_format: AnswerFormat,
     expected_unit: str | None,
+    list_answer: bool = False,
 ) -> ParsedAnswer:
+    """Parse a response in the requested format; `list_answer` says a tagged answer holds a bracketed list."""
+
     stripped = response.strip()
     if not stripped:
         raise ValueError("answer is blank")
@@ -108,15 +111,19 @@ def parse_answer(
         value, unit = _split_unit(_without_sentence_period(stripped, expected_unit), expected_unit)
         return ParsedAnswer(value=value, unit=unit)
     if answer_format == "tagged":
+        # Exactly one reasoning element and one answer element, and nothing outside them.
+        no_tag = r"(?:(?!</?(?:REASONING|FINAL_ANSWER)>).)*"
         match = re.fullmatch(
-            r"<REASONING>.*?</REASONING>\s*<FINAL_ANSWER>(.*?)</FINAL_ANSWER>",
+            rf"<REASONING>{no_tag}</REASONING>\s*<FINAL_ANSWER>({no_tag})</FINAL_ANSWER>",
             stripped,
             flags=re.DOTALL,
         )
         if match is None:
-            raise ValueError("tagged answer does not contain the required XML elements")
-        value, unit = _split_unit(match.group(1), expected_unit)
-        return ParsedAnswer(value=value, unit=unit)
+            raise ValueError("tagged answer is not exactly a REASONING element followed by a FINAL_ANSWER element")
+        inner = parse_answer(
+            match.group(1), answer_format="bracket_list" if list_answer else "bare_value", expected_unit=expected_unit
+        )
+        return ParsedAnswer(value=inner.value)
     if answer_format == "value_with_citation":
         parts = stripped.rsplit(" — ", 1)
         if len(parts) != 2:

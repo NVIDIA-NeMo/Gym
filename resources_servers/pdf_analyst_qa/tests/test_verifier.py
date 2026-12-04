@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from resources_servers.pdf_analyst_qa.task_data import PdfAnalystQaTask
+from resources_servers.pdf_analyst_qa.tests.test_answer_formats import RENDERED, SHAPES
 from resources_servers.pdf_analyst_qa.verifiers.verifier import answer_is_equivalent, grade_task_answer
 
 
@@ -141,3 +142,68 @@ def test_compact_labels_and_ranks(candidate, semantic, compliant):
     grade = grade_task_answer(reference, candidate)
     assert grade["semantic_correct"] is semantic
     assert grade["format_compliant"] is compliant
+
+
+def with_slots(reference, shape, columns):
+    program = {
+        "nodes": [
+            {"parameters": {"compact_columns": {"a": columns}, "task": {"outputs": ["a"], "answer_shape": shape}}}
+        ]
+    }
+    return PdfAnalystQaTask.model_validate({**reference.model_dump(), "answer_program": program})
+
+
+@pytest.mark.parametrize(
+    "candidate,semantic,compliant",
+    [
+        ('<REASONING>r</REASONING><FINAL_ANSWER>[["001", 10.0]]</FINAL_ANSWER>', True, True),
+        ("<REASONING>r</REASONING><FINAL_ANSWER>[[1, 10]]</FINAL_ANSWER>", False, False),
+        ('[["001", 10]]', True, False),
+    ],
+)
+def test_tagged_lists_use_slot_grading(candidate, semantic, compliant):
+    # A scalar program has answer slots too, so only a list shape may route a tagged answer to the slot grader.
+    reference = with_slots(
+        task("tagged", '<REASONING></REASONING>\n<FINAL_ANSWER>[["001", 10]]</FINAL_ANSWER>'),
+        "ordered_list",
+        ["entity"],
+    )
+    grade = grade_task_answer(reference, candidate)
+    assert grade["semantic_correct"] is semantic
+    assert grade["format_compliant"] is compliant
+
+
+@pytest.mark.parametrize(
+    "candidate,semantic,compliant",
+    [
+        ("<REASONING>r</REASONING>\n<FINAL_ANSWER>174.0</FINAL_ANSWER>", True, True),
+        ("<REASONING>r</REASONING><FINAL_ANSWER>174 million dollars</FINAL_ANSWER>", True, False),
+        ("<REASONING>r</REASONING><FINAL_ANSWER>```\n174\n```</FINAL_ANSWER>", True, False),
+        ("Answer below.\n<REASONING>r</REASONING><FINAL_ANSWER>174</FINAL_ANSWER>", False, False),
+        ("<REASONING>r</REASONING><FINAL_ANSWER>174</FINAL_ANSWER>\nDone.", False, False),
+        ("<FINAL_ANSWER>174</FINAL_ANSWER>", True, False),
+        ("<REASONING>r</REASONING><FINAL_ANSWER>1</FINAL_ANSWER><FINAL_ANSWER>174</FINAL_ANSWER>", False, False),
+    ],
+)
+def test_tagged_scalars_need_the_two_tags_around_the_bare_value(candidate, semantic, compliant):
+    reference = with_slots(
+        task("tagged", "<REASONING></REASONING>\n<FINAL_ANSWER>174</FINAL_ANSWER>", units="millions of dollars"),
+        "scalar",
+        [],
+    )
+    grade = grade_task_answer(reference, candidate)
+    assert grade["format_compliant"] is compliant
+    assert grade["semantic_correct"] is semantic
+
+
+# Answer slot metadata as the task data writes it for each shape.
+SHAPE_SLOTS = {"scalar": ("scalar", []), "date": ("date_or_period", []), "list": ("ordered_list", ["entity"])}
+
+
+@pytest.mark.parametrize("shape,answer_format,rendered", RENDERED)
+def test_rendered_references_grade_themselves_correct(shape, answer_format, rendered):
+    # The server grades each reference against itself before an episode starts.
+    _value, unit = SHAPES[shape]
+    reference = with_slots(task(answer_format, rendered, units=unit), *SHAPE_SLOTS[shape])
+    grade = grade_task_answer(reference, rendered)
+    assert grade["semantic_correct"] and grade["format_compliant"]
