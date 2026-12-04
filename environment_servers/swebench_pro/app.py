@@ -60,6 +60,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
+    CHECKPOINT_CLOSE_FOLLOWS_HEADER,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
     ResourcesSeedRejectedError,
@@ -71,10 +72,9 @@ from nemo_gym.server_runtime import (
     RolloutContextMiddleware,
     SimpleServer,
     lost_session_verification,
+    observe_verifier,
 )
-from nemo_gym.server_runtime._checkpoint.steps import CHECKPOINT_CLOSE_FOLLOWS_HEADER
 from nemo_gym.server_runtime.base_resources_server import RESOURCES_SESSIONS
-from nemo_gym.server_runtime.verifier_observability import observe_verifier
 from nemo_gym.telemetry.endpoints import traced_verify_endpoint
 from nemo_gym.utils import explicit_causes, is_nemo_gym_fastapi_entrypoint
 from resources_servers.swebench_pro.image_cache import digest_hex, verify_local_image

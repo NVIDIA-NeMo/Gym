@@ -9,13 +9,13 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from environment_servers.swe_repository import r2e_gym as r2e_app
+from environment_servers.swe_repository import swe_gym as swe_app
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR
 from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime import ResourcesCloseSessionRequest, ResourcesSessionConflictError
-from resources_servers.r2e_gym import app as r2e_app
 from resources_servers.r2e_gym.tests import test_sessions as r2e_sessions
-from resources_servers.swe_gym import app as swe_app
 from resources_servers.swe_gym.tests import test_sessions as swe_sessions
 from resources_servers.swebench.patch_capture import CaptureCommandError
 
@@ -23,7 +23,7 @@ from resources_servers.swebench.patch_capture import CaptureCommandError
 @pytest.fixture(params=[(swe_app, swe_sessions, "SWEGym"), (r2e_app, r2e_sessions, "R2EGym")], ids=["swe", "r2e"])
 def consumer(request, monkeypatch):
     module, fixtures, prefix = request.param
-    server_type = getattr(module, f"{prefix}ResourcesServer")
+    server_type = getattr(module, f"{prefix}Workspaces")
     create_sandbox = server_type._create_sandbox
     server, sandboxes = fixtures._server(monkeypatch)
     return module, fixtures, server, sandboxes, create_sandbox

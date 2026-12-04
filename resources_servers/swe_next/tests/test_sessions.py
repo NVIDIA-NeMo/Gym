@@ -7,9 +7,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.swe_repository import swe_next as app
 from nemo_gym.client import ServerClient
 from nemo_gym.sandbox import SandboxExecResult
-from resources_servers.swe_next import app
 from resources_servers.swe_next.verification import VerificationResult
 from resources_servers.swebench.patch_capture import PatchCapture
 
@@ -42,7 +42,7 @@ def test_routes_capture_before_cleanup_and_mask_infrastructure(monkeypatch, tmp_
         assert base_commit == "seed-base" and workdir == "/testbed"
         return PatchCapture.static("agent patch", "worktree", "worktree")
 
-    monkeypatch.setattr(app.SWENextResourcesServer, "_create_sandbox", create)
+    monkeypatch.setattr(app.SWENextWorkspaces, "_create_sandbox", create)
     monkeypatch.setattr(app, "prepare_git_for_commits", AsyncMock())
     monkeypatch.setattr(app, "capture_model_patch", capture)
     grade = AsyncMock(
@@ -51,8 +51,8 @@ def test_routes_capture_before_cleanup_and_mask_infrastructure(monkeypatch, tmp_
         )
     )
     monkeypatch.setattr(app, "run_verification", grade)
-    server = app.SWENextResourcesServer(
-        config=app.SWENextResourcesServerConfig(
+    server = app.SWENextWorkspaces(
+        config=app.SWENextWorkspaceConfig(
             host="0.0.0.0",
             port=8080,
             entrypoint="",
@@ -169,9 +169,9 @@ def test_routes_execute_capture_and_grading(monkeypatch, tmp_path, typed, outcom
             verifier_files.append(files)
         return sandbox
 
-    monkeypatch.setattr(app.SWENextResourcesServer, "_create_sandbox", create)
-    server = app.SWENextResourcesServer(
-        config=app.SWENextResourcesServerConfig(
+    monkeypatch.setattr(app.SWENextWorkspaces, "_create_sandbox", create)
+    server = app.SWENextWorkspaces(
+        config=app.SWENextWorkspaceConfig(
             host="0.0.0.0",
             port=8080,
             entrypoint="",
@@ -255,9 +255,9 @@ def test_routes_execute_capture_and_grading(monkeypatch, tmp_path, typed, outcom
 )
 def test_partial_episode_seed_is_rejected_before_allocation(monkeypatch, partial):
     create = AsyncMock()
-    monkeypatch.setattr(app.SWENextResourcesServer, "_create_sandbox", create)
-    server = app.SWENextResourcesServer(
-        config=app.SWENextResourcesServerConfig(
+    monkeypatch.setattr(app.SWENextWorkspaces, "_create_sandbox", create)
+    server = app.SWENextWorkspaces(
+        config=app.SWENextWorkspaceConfig(
             host="0.0.0.0",
             port=8080,
             entrypoint="",

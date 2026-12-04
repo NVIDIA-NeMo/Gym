@@ -25,12 +25,12 @@ import pytest
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 
+from environment_servers.swe_repository import r2e_gym as r2e_gym_app
+from environment_servers.swe_repository.r2e_gym import R2EGymWorkspaceConfig, R2EGymWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, check_resources_session_contract
-from resources_servers.r2e_gym import app as r2e_gym_app
-from resources_servers.r2e_gym.app import R2EGymResourcesServer, R2EGymResourcesServerConfig
 from resources_servers.r2e_gym.verification import VerificationResult
 from resources_servers.swebench.patch_capture import PatchCapture
 
@@ -56,7 +56,7 @@ _VERIFY = _ROW | {"responses_create_params": {"input": "Fix it"}, "response": _R
 _BASE_COMMIT = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # pragma: allowlist secret
 
 
-def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[MagicMock]]:
+def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymWorkspaces, list[MagicMock]]:
     """A server whose sandboxes are fakes, with the agent's patch capture and the grading run stubbed."""
     sandboxes: list[MagicMock] = []
 
@@ -68,6 +68,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[Magic
                 return_code=0, stdout=f"{_BASE_COMMIT}\n" if command.endswith("rev-parse HEAD") else "", stderr=""
             )
         )
+        sandbox.sandbox_id = sandbox._handle.sandbox_id
         sandbox.serialize = AsyncMock(return_value={"sandbox_id": sandbox._handle.sandbox_id})
         sandbox.stop = AsyncMock()
         sandbox.initial_files = files or {}
@@ -78,7 +79,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[Magic
             self._verifier_sandboxes[verifier_session_id] = sandbox
         return sandbox
 
-    monkeypatch.setattr(R2EGymResourcesServer, "_create_sandbox", create_sandbox)
+    monkeypatch.setattr(R2EGymWorkspaces, "_create_sandbox", create_sandbox)
     monkeypatch.setattr(r2e_gym_app, "prepare_git_for_commits", AsyncMock())
     monkeypatch.setattr(
         r2e_gym_app,
@@ -88,7 +89,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[Magic
     monkeypatch.setattr(
         r2e_gym_app, "run_verification", AsyncMock(return_value=VerificationResult(True, True, True, {}, "ok"))
     )
-    config = R2EGymResourcesServerConfig(
+    config = R2EGymWorkspaceConfig(
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -97,7 +98,7 @@ def _server(monkeypatch: MonkeyPatch) -> tuple[R2EGymResourcesServer, list[Magic
         sandbox_config={},
         apply_anti_cheating=False,
     )
-    return R2EGymResourcesServer(config=config, server_client=MagicMock(spec=ServerClient)), sandboxes
+    return R2EGymWorkspaces(config=config, server_client=MagicMock(spec=ServerClient)), sandboxes
 
 
 def _seed(session_id: str = "resources-session") -> ResourcesSeedSessionRequest:
@@ -143,7 +144,11 @@ def test_agent_run_seed_still_returns_the_sandbox_handle(monkeypatch: MonkeyPatc
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         seeded = client.post("/seed_session", json=_ROW)
         assert seeded.status_code == 200, seeded.text
-        assert seeded.json() == {"sandbox_handle": "sb-1", "workdir": "/testbed"}
+        assert seeded.json() == {
+            "sandbox_handle": "sb-1",
+            "workdir": "/testbed",
+            "sandbox_descriptor": {"sandbox_id": "sb-1"},
+        }
         verified = client.post("/verify", json=_VERIFY)
         assert verified.status_code == 200, verified.text
         assert verified.json()["reward"] == 1.0
@@ -160,7 +165,7 @@ async def test_a_test_scrub_without_an_exit_status_says_why(monkeypatch: MonkeyP
     timed_out = SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type="timeout")
     monkeypatch.setattr(r2e_gym_app, "exec_idempotent", AsyncMock(return_value=timed_out))
     with pytest.raises(RuntimeError, match=r"could not remove hidden-test artifacts \(timeout\)"):
-        await R2EGymResourcesServer._hide_tests_from_agent(MagicMock(), MagicMock(), "task")
+        await R2EGymWorkspaces._hide_tests_from_agent(MagicMock(), MagicMock(), "task")
 
 
 class _LocalShell:
@@ -201,7 +206,7 @@ async def test_a_fix_the_agent_committed_is_captured(tmp_path: Path) -> None:
         _session_id_to_pristine_untracked={},
         config=SimpleNamespace(patch_capture_mode="worktree"),
     )
-    capture = await R2EGymResourcesServer._extract_model_patch(server, "rs", str(tmp_path))
+    capture = await R2EGymWorkspaces._extract_model_patch(server, "rs", str(tmp_path))
 
     assert "-bug" in capture.patch and "+fix" in capture.patch
 
@@ -209,7 +214,7 @@ async def test_a_fix_the_agent_committed_is_captured(tmp_path: Path) -> None:
 def test_a_failed_test_scrub_refuses_the_seed_and_stops_the_sandbox(monkeypatch: MonkeyPatch) -> None:
     server, sandboxes = _server(monkeypatch)
     monkeypatch.setattr(
-        R2EGymResourcesServer, "_hide_tests_from_agent", AsyncMock(side_effect=RuntimeError("scrub failed"))
+        R2EGymWorkspaces, "_hide_tests_from_agent", AsyncMock(side_effect=RuntimeError("scrub failed"))
     )
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         assert client.post("/seed_session", json=_seed().model_dump(mode="json")).status_code == 500

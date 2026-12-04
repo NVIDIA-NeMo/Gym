@@ -4,15 +4,23 @@
 """Forward benchmark session calls to their designated workspace Environment Server."""
 
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
-from fastapi import Request, Response
+from fastapi import FastAPI, Request, Response
 from pydantic import BaseModel
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient, rollout_path_prefix
+from nemo_gym.config import EnvironmentServerRef
 from nemo_gym.core import current_rollout_id
+from nemo_gym.server_runtime._checkpoint.control import CHECKPOINT_ROUTE_PREFIX
+from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.server_runtime._checkpoint.steps import CHECKPOINT_CLOSE_FOLLOWS_HEADER
-from nemo_gym.server_runtime.base_resources_server import ResourcesSeedSessionRequest, SimpleResourcesServer
+from nemo_gym.server_runtime.base_resources_server import (
+    BaseResourcesServerConfig,
+    ResourcesCloseSessionRequest,
+    ResourcesSeedSessionRequest,
+    SimpleResourcesServer,
+)
 
 
 class WorkspaceSessionResourcesServer(SimpleResourcesServer):
@@ -27,7 +35,7 @@ async def forward_workspace_session(
     owner_name: str,
     request: Request,
     operation: Literal["seed_session", "verify", "close_session"],
-    body: BaseModel | dict | None,
+    body: BaseModel | dict[str, Any] | None,
     *,
     prefix: str = "",
 ) -> Response:
@@ -49,3 +57,50 @@ async def forward_workspace_session(
     if upstream.status < 300 and isinstance(body, ResourcesSeedSessionRequest):
         request.session[SESSION_ID_KEY] = body.resources_session_id
     return response
+
+
+WORKSPACE_CHECKPOINT_PREFIX = "/task_workspaces/ng-control/v1/checkpoint"
+
+
+class CheckpointedWorkspaceResourcesConfig(BaseResourcesServerConfig):
+    workspace_environment: EnvironmentServerRef
+
+
+class CheckpointedWorkspaceResourcesServer(WorkspaceSessionResourcesServer):
+    """Forward repository trials and their authenticated checkpoint operations to the same session workers."""
+
+    config: CheckpointedWorkspaceResourcesConfig
+    routes_sessions_to_owner: ClassVar[bool] = False
+
+    def get_session_middleware_key(self) -> str:
+        # The owner still reads the cookie signed under the old Resources Server class and instance name.
+        return f"WorkspaceInterface___{self.config.name}"
+
+    def setup_resources_checkpoint(self, app: FastAPI) -> None:
+        if checkpoint_settings(getattr(self.server_client, "global_config_dict", None)) is None:
+            return
+
+        async def control(request: Request, operation: str) -> Response:
+            # Forward only the caller's bearer. The owner's existing control plane authenticates and validates it.
+            headers = {
+                key: request.headers[key] for key in ("authorization", "content-type") if key in request.headers
+            }
+            reply = await self.server_client.request(
+                server_name=self.config.workspace_environment.name,
+                url_path=f"{WORKSPACE_CHECKPOINT_PREFIX}/{operation}",
+                method=request.method,
+                headers=headers,
+                data=await request.body(),
+                _control=True,
+            )
+            return Response(await reply.read(), status_code=reply.status, media_type="application/json")
+
+        app.add_api_route(f"{CHECKPOINT_ROUTE_PREFIX}/{{operation}}", control, methods=["GET", "POST"])
+        app.state.nemo_gym_resources_checkpoint_installed = True
+
+    async def close_resources_session(
+        self, request: Request, body: ResourcesCloseSessionRequest | dict[str, Any]
+    ) -> Response:
+        return await forward_workspace_session(
+            self.server_client, self.config.workspace_environment.name, request, "close_session", body
+        )

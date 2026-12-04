@@ -1068,6 +1068,11 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         """
         return self.checkpoint_mode
 
+    @property
+    def checkpoint_owner_name(self) -> str:
+        """Stable instance name in checkpoint manifests, including after moving execution to another service."""
+        return self.config.name
+
     def setup_resources_checkpoint(self, app: FastAPI) -> None:
         # The declarations are class attributes nothing else checks: a typo would act as a mode of its own.
         for name, allowed in (("checkpoint_mode", CheckpointMode), ("checkpoint_verify", StepType)):
@@ -1114,7 +1119,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
             num_workers=self.config.num_workers or 1,
             auth_token=settings.control_auth_token,
             lease_grace_seconds=settings.lease_grace_seconds,
-            instance_name=self.config.name,
+            instance_name=self.checkpoint_owner_name,
         )
         # Innermost, so the session middleware has already resolved the cookie session ID.
         mcp_token_claims = self._mcp_token_claims if self.config.expose_tools_over_mcp else None

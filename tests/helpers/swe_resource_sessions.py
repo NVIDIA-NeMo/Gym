@@ -39,13 +39,13 @@ RESPONSE = {
 def check_swe_resource_episode(
     monkeypatch: MonkeyPatch, tmp_path: Path, module_name: str, prefix: str, scenario: str
 ) -> None:
-    app = importlib.import_module(f"resources_servers.{module_name}.app")
+    app = importlib.import_module(f"environment_servers.swe_repository.{module_name}")
     verification = importlib.import_module(f"resources_servers.{module_name}.verification")
-    row_file = Path(app.__file__).parent / "data/example.jsonl"
+    row_file = Path(verification.__file__).parent / "data/example.jsonl"
     row = json.loads(row_file.read_text().splitlines()[0])
     row = row.get("verifier_metadata", row)
-    server_type = getattr(app, prefix + "ResourcesServer")
-    config_type = getattr(app, prefix + "ResourcesServerConfig")
+    server_type = getattr(app, prefix + "Workspaces")
+    config_type = getattr(app, prefix + "WorkspaceConfig")
     sandboxes = []
     completed = scenario not in {"incomplete", "provider_error"}
     resolved = scenario not in {
@@ -189,11 +189,11 @@ def check_swe_resource_episode(
 
 
 async def check_swe_verifier_interruption(tmp_path: Path, module_name: str, prefix: str, error_type: str) -> None:
-    app = importlib.import_module(f"resources_servers.{module_name}.app")
+    app = importlib.import_module(f"environment_servers.swe_repository.{module_name}")
     verification = importlib.import_module(f"resources_servers.{module_name}.verification")
-    row = json.loads((Path(app.__file__).parent / "data/example.jsonl").read_text().splitlines()[0])
-    server = getattr(app, prefix + "ResourcesServer")(
-        config=getattr(app, prefix + "ResourcesServerConfig")(
+    row = json.loads((Path(verification.__file__).parent / "data/example.jsonl").read_text().splitlines()[0])
+    server = getattr(app, prefix + "Workspaces")(
+        config=getattr(app, prefix + "WorkspaceConfig")(
             host="0.0.0.0",
             port=8080,
             entrypoint="",
@@ -244,7 +244,8 @@ def check_swe_session_config(module_name: str) -> None:
     assert resources["allowed_agents"] == ["opencode_agent"]
     assert resources["datasets"][0]["taskset"] == module_name
     assert (root / resources["datasets"][0]["jsonl_fpath"]).is_file()
-    assert resources["verification_log_dir"] is None
+    owner = config[resources["workspace_environment"]["name"]]["environment_servers"]["swe_repository"]
+    assert owner["verification_log_dir"] is None
     assert agent["resources_server"] is None
     assert environment["resources_tool_transports"] == []
-    assert environment["default_episode_timeout_seconds"] <= resources["sandbox_config"]["ttl_s"]
+    assert environment["default_episode_timeout_seconds"] <= owner["sandbox_config"]["ttl_s"]

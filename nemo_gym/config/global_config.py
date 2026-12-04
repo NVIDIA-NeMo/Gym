@@ -1617,6 +1617,66 @@ the check."""
                         resource.pop(key, None)
                 resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
 
+    def _place_repository_workspaces(self, config: DictConfig) -> None:
+        """Move repository task and private grading sessions together, preserving their checkpoint identity."""
+        variants = {
+            "swe_gym",
+            "swe_next",
+            "swe_rebench",
+            "swe_internal_v1",
+            "scale_swe",
+            "r2e_gym",
+            "swemer_v1",
+            "swemer_v2",
+            "swemer_oml",
+            "swemer_ultra",
+        }
+        public = {
+            "host",
+            "port",
+            "entrypoint",
+            "name",
+            "domain",
+            "num_workers",
+            "uvicorn_reuse_port",
+            "datasets",
+            "allowed_agents",
+            "verified",
+            "description",
+            "session_close_retry_window_seconds",
+            "expose_tools_over_mcp",
+            "mcp_server_name",
+            "mcp_bearer_token",
+        }
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            for kind, resource in (instance.get("resources_servers") or {}).items():
+                if not resource.get("sandbox_provider"):
+                    continue
+                if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
+                    package, entrypoint = "partner_if_swe", "app.py"
+                elif kind in variants and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "swe_repository", f"{kind}.py"
+                else:
+                    continue
+                owner_name = f"{name}_workspace_environment"
+                if owner_name in config:
+                    raise ConfigError(f"{name}: workspace Environment Server name {owner_name!r} is already in use")
+                settings = OmegaConf.to_container(resource, resolve=False)
+                owner = {
+                    key: value
+                    for key, value in settings.items()
+                    if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
+                }
+                owner.update(entrypoint=entrypoint, resources_name=name)
+                with open_dict(config):
+                    config[owner_name] = {"environment_servers": {package: owner}}
+                with open_dict(resource):
+                    for key in settings.keys() - public:
+                        resource.pop(key)
+                    resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+
     def _place_swe_pro_workspaces(self, config: DictConfig) -> None:
         """Host each Pro deployment's task allocation, patch capture and verifier retries on one Environment Server."""
         for name, instance in list(config.items_ex(resolve=False)):
@@ -2341,6 +2401,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._place_session_harness_sandboxes(global_config_dict)
         self._place_terminal_bench_workspaces(global_config_dict)
         self._place_swe_pro_workspaces(global_config_dict)
+        self._place_repository_workspaces(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):
