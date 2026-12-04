@@ -378,6 +378,23 @@ HARNESSES = {
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"timeout": timeout, "execution_mode": "embedded"},
         },
+        scenario_settings={
+            # NOOA's TokenBudgetSummarizer compacts once a request's reported input passes the budget.
+            "context_compaction": lambda scenario: {
+                "harness_overrides": {"context_window": 32768, "agent_kwargs": {"summarize_above": 26000}},
+                "probe_overrides": {
+                    "responses": [
+                        *[
+                            {"kind": "tool", "input_tokens": 500, "output_tokens": 8}
+                            for _ in range(scenario.tool_steps - 1)
+                        ],
+                        {"kind": "tool", "input_tokens": 27000, "output_tokens": 8},
+                        {"kind": "summary", "input_tokens": 500, "output_tokens": 11},
+                        {"kind": "final", "input_tokens": 100, "output_tokens": 8},
+                    ]
+                },
+            }
+        },
     ),
     "miniswe_sandboxed": HarnessDefinition(
         agent="MiniSWESandboxedAgent",
