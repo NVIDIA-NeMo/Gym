@@ -60,6 +60,7 @@ from nemo_gym.models.capture_format import (
     CAPTURE_FORMAT_KEY,
     CaptureDecodeError,
     CaptureFormat,
+    CaptureOpeningReader,
     CaptureReader,
     DeltaCaptureWriter,
 )
@@ -138,6 +139,9 @@ def note_stream_failure(request: Request, failure: BaseException) -> None:
     request.state.nemo_gym_stream_failure = failure
 
 
+ModelCallPayloads = Literal["inline", "reference", "none"]
+
+
 class ModelCallCaptureConfig(BaseModel):
     """Run-wide model-call capture settings from Gym's global config."""
 
@@ -156,6 +160,9 @@ class ModelCallCaptureConfig(BaseModel):
     # How a capture file stores each call: ``full`` lines (the default), or ``delta`` lines that store only what
     # earlier calls of the rollout did not already hold. See ``nemo_gym/models/capture_format.py``.
     model_call_capture_format: CaptureFormat = "full"
+    # Where rollout rows keep each call's request: ``inline`` copies it (the default), ``reference`` names its
+    # capture line instead, ``none`` keeps call metadata only.
+    model_call_payloads: ModelCallPayloads = "inline"
 
     @model_validator(mode="after")
     def validate_capture_dir(self) -> "ModelCallCaptureConfig":
@@ -621,7 +628,9 @@ class CaptureStore:
                         yield line
                     return
                 finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    # A reader abandoned mid-file is finalized late, maybe after its file; closing it unlocks too.
+                    if not handle.closed:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         if not missing_ok:
             raise FileNotFoundError(f"The model-call capture of rollout {rollout_id} is unavailable: {path}")
 
@@ -646,7 +655,20 @@ class CaptureStore:
         and ``request_raw`` is dropped, so memory stays flat however long the conversation grew. Treat yielded
         exchanges as read-only: later calls of the same rollout can share their objects.
         """
-        reader = CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads)
+        return self._iter_decoded(rollout_id, CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads))
+
+    def iter_openings(self, rollout_id: str) -> Iterator[tuple[int, dict[str, Any] | None]]:
+        """``iter_available`` with each request replaced by ``{OPENING_KEY: opening_key(request)}``.
+
+        No history is rebuilt and no blob is read (``CaptureOpeningReader``), so memory grows with the number of
+        calls, not with what their requests hold. A line is ``None`` only when its opening cannot be read.
+        """
+        return self._iter_decoded(rollout_id, CaptureOpeningReader())
+
+    def _iter_decoded(
+        self, rollout_id: str, reader: CaptureReader | CaptureOpeningReader
+    ) -> Iterator[tuple[int, dict[str, Any] | None]]:
+        # Closed here, not by the garbage collector, when the caller stops early, so the lock is released at once.
         with closing(self._lines(rollout_id)) as lines:
             for capture_index, line in enumerate(lines):
                 try:
@@ -658,12 +680,11 @@ class CaptureStore:
                     yield capture_index, None
                     continue
                 try:
-                    yield capture_index, reader.decode(parsed)
+                    exchange = reader.decode(parsed)
                 except CaptureDecodeError:
-                    logger.debug(
-                        "Model-call capture line %d of rollout %s cannot be rebuilt.", capture_index, rollout_id
-                    )
-                    yield capture_index, None
+                    logger.debug("Capture line %d of rollout %s cannot be rebuilt.", capture_index, rollout_id)
+                    exchange = None
+                yield capture_index, exchange
 
     def read(self, rollout_id: str) -> list[dict[str, Any]]:
         """Every exchange of a rollout; raises on a line that cannot be read.
