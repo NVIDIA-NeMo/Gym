@@ -139,7 +139,10 @@ call ended it) has no stored usage, so the reply has none (see `model_call_usage
 below). A stop before OpenCode saved anything, or before its launch, answers with no output;
 a saved conversation that cannot be copied out of the sandbox fails the capture instead.
 With [partial-rollout checkpoints](#partial-rollout-checkpoints), a launch that a
-checkpoint stopped is not relaunched after a rollout stop: its output is the reply.
+checkpoint stopped is not relaunched after a rollout stop: its output is the reply. That
+holds for a stop that arrives once the launch has ended, while the checkpoint holds the
+activation or while the relaunch is prepared or stages its files; such a stop answers
+`"stopped": true`.
 
 `network_access: model_only` limits an agent-owned sandbox's egress to the model
 server's host; `model_and_tools` also allows the host of each MCP grant. Each

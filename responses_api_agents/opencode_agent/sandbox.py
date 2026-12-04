@@ -25,6 +25,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     NothingCapturedError,
     RestoredLaunch,
+    RolloutStopRequest,
     SandboxCommand,
     SandboxSession,
     exec_idempotent,
@@ -260,6 +261,13 @@ class OpenCodeSandboxSession(AgentSessionState):
     # Launches of the harness so far, and what each ended with, for the checkpoint and the reply's evidence.
     launch_count: int = 0
     launch_records: list[dict[str, JsonValue]] = field(default_factory=list)
+    # Whether the activation runs its launches (``OpenCodeAgent._run_launches``), which relaunch one a checkpoint
+    # stopped.
+    launching: bool = False
+    # The first rollout stop (POST /rollouts/{rollout_id}/stop) the activation answered, kept until it ends: the
+    # sandbox session refuses a stop once a checkpoint has stopped its launch, and forgets one when a relaunch
+    # rearms it.
+    rollout_stop: RolloutStopRequest | None = None
     # The activation this session completed, its reply, and the SHA-256 of the request that produced it. The reply
     # is given again to a caller that sends the same request again; a different one is a conflict.
     completed_activation: int = 0
@@ -315,6 +323,29 @@ class OpenCodeSandboxSession(AgentSessionState):
             LOG.warning("Could not check the stopped OpenCode launch for a rollout stop", exc_info=True)
             return False
         return result.return_code == 0 and not result.error_type and (result.stdout or "").strip() == "present"
+
+    @property
+    def holds_stopped_launch(self) -> bool:
+        """Whether the running activation's launch was ended by a checkpoint's stop and waits for its relaunch."""
+        receipt = self.session.cleanup if self.launching and self.session is not None else None
+        return receipt is not None and bool(receipt.get("stopped") or receipt.get("receipt_missing"))
+
+    async def keep_rollout_stop(self, stop: RolloutStopRequest, *, timeout: float) -> None:
+        """Have the sandbox session hold ``stop``, a rollout stop that ends the activation with a launch that ended.
+
+        The reply and the close read the stop from the session (``SimpleResponsesAPIAgent.report_rollout_stop``). A
+        session whose launch has ended refuses a stop, and rearming it for a relaunch forgets one: unless the stop
+        itself ended the launch, the session is rearmed for a launch that never starts, and the stop is requested
+        before that launch.
+        """
+        session = self.require_session()
+        if session.expired:
+            return
+        if session.cleanup is not None:
+            await session.begin_activation(
+                session_dir=f"{self.persistent_directory}/launch-{self.launch_count + 1}", timeout=timeout
+            )
+        await session.expire(timeout=timeout, reason=stop.reason, completed=stop.completed)
 
     async def prepare_launch(self, launch: int, *, timeout: float) -> None:
         """Rearm the supervisor in ``launch-K`` under the session root, keeping the conversation in the root."""

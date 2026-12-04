@@ -61,6 +61,8 @@ from nemo_gym.agents import (
     LaunchStopped,
     NotResumable,
     RestoredLaunch,
+    RolloutStopRequest,
+    RolloutStopResponse,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -519,7 +521,10 @@ def _pinned_copy(target: str) -> str:
 
 @dataclass(frozen=True)
 class _StoppedLaunch:
-    """What a launch a checkpoint stopped left on its session, for the reply when it cannot be relaunched in time."""
+    """What a launch a checkpoint stopped left on its session, for the reply when it is not relaunched.
+
+    It is not when a rollout stop arrives, or the budget runs out, before its relaunch has started its harness.
+    """
 
     receipt: CleanupReceipt
     artifacts: str | None
@@ -551,6 +556,27 @@ class _StoppedLaunch:
             when,
             state.launch_count,
         )
+        self._put_back(state)
+
+    async def report_stop(
+        self, state: "OpenCodeSandboxSession", stop: RolloutStopRequest, when: str, *, timeout: float
+    ) -> None:
+        """Put the stopped launch's output back as the reply to the rollout stop ``stop``, as at its time limit.
+
+        The sandbox session holds the stop for the reply and the close (``OpenCodeSandboxSession.keep_rollout_stop``).
+        """
+        LOG.warning(
+            "OpenCode session %s was stopped (POST /rollouts/{rollout_id}/stop) %s, after launch %d was stopped; "
+            "reporting that launch's output as at its time limit",
+            state.request.agent_session_id,
+            when,
+            state.launch_count,
+        )
+        await state.keep_rollout_stop(stop, timeout=timeout)
+        self._put_back(state)
+
+    def _put_back(self, state: "OpenCodeSandboxSession") -> None:
+        """Put the stopped launch's output back, under a receipt that says the harness ran out of time."""
         state.session.cleanup = {**self.receipt, "timed_out": True}
         state.session.artifacts = self.artifacts
         for name, value in self.state.items():
@@ -2532,6 +2558,30 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         # A session restored from a checkpoint has none until its replacement attempt re-binds it.
         return state.session if isinstance(state, OpenCodeSandboxSession) else None
 
+    async def stop_rollout(self, rollout_id: str, body: RolloutStopRequest | None = None) -> RolloutStopResponse:
+        """End the rollout's OpenCode run as at its time limit (``SimpleResponsesAPIAgent.stop_rollout``).
+
+        With partial-rollout checkpoints the activation also keeps the first stop until it ends, so that no launch
+        starts after it: the sandbox session refuses a stop once a checkpoint has stopped its launch, and forgets one
+        when a relaunch rearms it. A stop that arrives while a launch a checkpoint stopped waits for its relaunch is
+        answered as stopped, and the run ends with that launch (``_run_launches``).
+        """
+        reply = await super().stop_rollout(rollout_id, body)
+        record = self._open_rollout_record(rollout_id)
+        state = None if record is None else record.state
+        if not isinstance(state, OpenCodeSandboxSession) or not state.checkpointed or state.rollout_stop is not None:
+            return reply
+        if not reply.stopped and not state.holds_stopped_launch:
+            return reply
+        state.rollout_stop = body or RolloutStopRequest()
+        if not reply.stopped:
+            LOG.info(
+                "Rollout %s stop kept for its activation: a checkpoint stopped launch %d, which is not relaunched",
+                rollout_id,
+                state.launch_count,
+            )
+        return RolloutStopResponse(rollout_id=rollout_id, stopped=True)
+
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Return the user prompt, the system instructions and the prompt's media files."""
         # Sampling is applied to every OpenCode agent (see _session_response); other controls are rejected.
@@ -2920,15 +2970,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     # and OpenCode runs for what remains.
                     deadline = monotonic() + timeout
                 if state.checkpointed and activation is not None:
-                    await self._run_launches(
-                        state,
-                        activation,
-                        lambda: self._launch_payload(state, body, prompt=prompt, system=system),
-                        prompt=prompt,
-                        media=media,
-                        timeout=timeout,
-                        deadline=deadline,
-                    )
+                    state.launching = True
+                    try:
+                        await self._run_launches(
+                            state,
+                            activation,
+                            lambda: self._launch_payload(state, body, prompt=prompt, system=system),
+                            prompt=prompt,
+                            media=media,
+                            timeout=timeout,
+                            deadline=deadline,
+                        )
+                    finally:
+                        state.launching = False
                 else:
                     await state.execute(
                         self._launch_payload(state, body, prompt=prompt, system=system),
@@ -2996,8 +3050,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         attaches no media: the saved user message already holds the prompt's files. When a launch was stopped and the
         budget runs out before its relaunch has started its harness (before, while or after the relaunch is
         prepared, or while it stages its files), the reply is built from the stopped launch, as for a harness at its
-        deadline. A restored session whose launch survived the restore (``adoption``) takes that launch over first,
-        and relaunches only if the take-over fails.
+        deadline. So it is when a rollout stop (``stop_rollout``) reaches the activation then, which a relaunch would
+        forget; the reply then carries the stop. A restored session whose launch survived the restore (``adoption``)
+        takes that launch over first, and relaunches only if the take-over fails.
         """
         close_timeout = self.config.session_close_timeout_seconds
         clock = _PauseClock(activation)
@@ -3060,34 +3115,32 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     )
             else:
                 # What the stopped launch produced, kept until its relaunch has started its harness: preparing the
-                # relaunch clears it, and the reply is built from it if the budget runs out before then.
+                # relaunch clears it, and the reply is built from it if a rollout stop arrives or the budget runs out
+                # before then.
                 kept: _StoppedLaunch | None = None
                 if state.launch_count > 0:
                     stopped = state.session.cleanup
-                    if await self._stopped_by_rollout(state, timeout=close_timeout):
+                    if stopped is not None:
+                        kept = _StoppedLaunch.of(state, stopped)
+                    stop = await self._rollout_stop(state, timeout=close_timeout)
+                    if stop is not None:
                         # A relaunch would forget the stop: the run ends with the stopped launch, as at its deadline.
-                        if stopped is None:
+                        if kept is None:
                             raise RuntimeError(
                                 "OpenCode was stopped (POST /rollouts/{rollout_id}/stop) while a checkpoint stopped "
                                 "its launch before the harness started; it is not relaunched past the stop"
                             )
-                        LOG.warning(
-                            "OpenCode session %s was stopped (POST /rollouts/{rollout_id}/stop) while a checkpoint "
-                            "stopped launch %d; reporting that launch's output as at its time limit",
-                            state.request.agent_session_id,
-                            state.launch_count,
-                        )
-                        state.session.cleanup = {**stopped, "timed_out": True}
+                        await kept.report_stop(state, stop, "before its relaunch was prepared", timeout=close_timeout)
                         return
-                    if stopped is not None and deadline is not None:
-                        kept = _StoppedLaunch.of(state, stopped)
-                        if budget_left() < _MIN_RELAUNCH_BUDGET_S:
-                            kept.report_timeout(state, "before its relaunch was prepared")
-                            return
+                    if kept is not None and deadline is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
+                        kept.report_timeout(state, "before its relaunch was prepared")
+                        return
                     try:
                         # Preparing and reading the saved conversation run commands in the sandbox: they spend the
                         # activation's budget too.
-                        async with asyncio.timeout(None if kept is None else max(budget_left(), 0.0)) as budget:
+                        async with asyncio.timeout(
+                            None if kept is None or deadline is None else max(budget_left(), 0.0)
+                        ) as budget:
                             await state.prepare_launch(state.launch_count + 1, timeout=close_timeout)
                             launch_payload, interrupted = await self._relaunch_payload(state, payload, prompt=prompt)
                     except TimeoutError:
@@ -3097,7 +3150,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                             raise
                         kept.report_timeout(state, "while its relaunch was prepared")
                         return
-                    if kept is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
+                    if kept is not None and state.rollout_stop is not None:
+                        await kept.report_stop(
+                            state, state.rollout_stop, "while its relaunch was prepared", timeout=close_timeout
+                        )
+                        return
+                    if kept is not None and deadline is not None and budget_left() < _MIN_RELAUNCH_BUDGET_S:
                         kept.report_timeout(state, "once its relaunch was prepared")
                         return
                 else:
@@ -3128,6 +3186,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     state.launch_count -= 1
                     kept.report_timeout(state, "before its relaunch started")
                     return
+                except Exception:
+                    if kept is None or not state.session.expired_before_launch:
+                        raise
+                    # A rollout stop that arrived while the relaunch staged its files kept its harness from starting,
+                    # so the relaunch left nothing to capture.
+                    state.launch_count -= 1
+                    await kept.report_stop(
+                        state,
+                        state.rollout_stop or RolloutStopRequest(),
+                        "while its relaunch staged its files",
+                        timeout=close_timeout,
+                    )
+                    return
             receipt = state.session.cleanup or {}
             state.launch_records.append(
                 {
@@ -3153,16 +3224,22 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             )
 
     @staticmethod
-    async def _stopped_by_rollout(state: OpenCodeSandboxSession, *, timeout: float) -> bool:
-        """Whether a rollout stop (POST /rollouts/{rollout_id}/stop) reached the launch a checkpoint stopped.
+    async def _rollout_stop(state: OpenCodeSandboxSession, *, timeout: float) -> RolloutStopRequest | None:
+        """The rollout stop (POST /rollouts/{rollout_id}/stop) that ends the activation, once a launch was stopped.
 
-        The stop's reason and ``completed`` are on the session until a relaunch rearms it; a stop without either is
-        found by its marker in the stopped launch's directory.
+        The activation keeps every stop it answered (``stop_rollout``). One that only the sandbox session holds, such
+        as a stop that arrived while the session was seeded, is read from it: its reason and ``completed`` until a
+        relaunch rearms the session, and a stop without either from its marker in the stopped launch's directory.
         """
+        if state.rollout_stop is not None:
+            return state.rollout_stop
         session = state.require_session()
         if session.expire_completed or session.expire_reason is not None:
-            return True
-        return session.cleanup is not None and await state.rollout_stop_requested(timeout=timeout)
+            return RolloutStopRequest(reason=session.expire_reason, completed=session.expire_completed)
+        if session.cleanup is not None and await state.rollout_stop_requested(timeout=timeout):
+            return state.rollout_stop or RolloutStopRequest()
+        # A stop answered while the marker was looked for.
+        return state.rollout_stop
 
     async def _adopt_restored_launch(
         self,
