@@ -104,25 +104,50 @@ class TestApp:
     async def test_sanity(self) -> None:
         self._setup_server()
 
-    def test_code_mode_custom_tool_and_continuation(self) -> None:
+    @pytest.mark.parametrize("namespace", [None, "functions"])
+    @pytest.mark.parametrize(
+        "tool_output",
+        [
+            "42",
+            [
+                {"type": "input_text", "text": "Image result"},
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvLkAAAAASUVORK5CYII=",
+                },
+            ],
+        ],
+        ids=["text", "image-without-detail"],
+    )
+    def test_code_mode_custom_tool_and_continuation(
+        self,
+        namespace: str | None,
+        tool_output: str | list[dict[str, str]],
+    ) -> None:
         server = self._setup_server()
-        tool = {"type": "custom", "name": "exec", "format": {"type": "text"}}
+        grammar = {"type": "grammar", "syntax": "lark", "definition": "start: SOURCE\nSOURCE: /[\\s\\S]+/"}
+        tool = {"type": "custom", "name": "exec", "format": grammar}
+        flat_name = f"{namespace}__exec" if namespace else "exec"
+        tool_input = (
+            "text(42)"
+            if isinstance(tool_output, str)
+            else "image(await tools.view_image({path: '/default/image.png'}));"
+        )
         call = {
             "type": "custom_tool_call",
             "id": "ctc_1",
             "call_id": "call_1",
-            "name": "functions__exec",
-            "input": "await tools.apply_patch('synthetic patch')",
+            "name": flat_name,
+            "input": tool_input,
         }
         server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
         server._client.create_response = AsyncMock(return_value={**_response_data(), "output": [call]})
+        carried = {"type": "namespace", "name": namespace, "tools": [tool]} if namespace else tool
         body = {
-            "model": "openai/openai/synthetic",
             "stream": True,
-            "reasoning": {"effort": "xhigh"},
             "input": [
-                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "functions", "tools": [tool]}]},
-                {"type": "message", "role": "user", "content": "Edit a file."},
+                {"type": "additional_tools", "tools": [carried]},
+                {"type": "message", "role": "user", "content": "Use the tool."},
             ],
         }
         with TestClient(server.setup_webserver()) as client:
@@ -130,22 +155,21 @@ class TestApp:
             assert response.status_code == 200
             events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
             returned = events[-1]["response"]["output"][0]
-            assert (returned["namespace"], returned["name"], returned["input"]) == ("functions", "exec", call["input"])
-            forwarded = server._client.create_response.call_args.kwargs
-            assert forwarded["tools"] == [{**tool, "name": "functions__exec"}]
-            assert forwarded["reasoning"]["effort"] == "xhigh"
+            assert (returned.get("namespace"), returned["name"], returned["input"]) == (namespace, "exec", tool_input)
+            assert server._client.create_response.call_args.kwargs["tools"] == [{**tool, "name": flat_name}]
             body["input"].extend(
                 [
                     returned,
-                    {"type": "custom_tool_call_output", "call_id": "call_1", "output": "patched"},
+                    {"type": "custom_tool_call_output", "call_id": "call_1", "output": tool_output},
                 ]
             )
             assert client.post("/v1/responses", json=body).status_code == 200
         replay = server._client.create_response.call_args.kwargs["input"]
-        assert replay[-2]["name"] == "functions__exec" and "namespace" not in replay[-2]
-        assert replay[-1]["output"] == "patched"
+        assert replay[-2]["name"] == flat_name and replay[-2].get("namespace") is None
+        assert replay[-1]["type"] == "custom_tool_call_output"
+        assert replay[-1]["call_id"] == "call_1" and replay[-1]["output"] == tool_output
 
-    @pytest.mark.parametrize("drop_custom,drop_hosted", [(True, False), (False, True), (True, True)])
+    @pytest.mark.parametrize("drop_custom,drop_hosted", [(False, False), (True, False), (False, True), (True, True)])
     def test_code_mode_respects_explicit_tool_drop_policy(self, drop_custom: bool, drop_hosted: bool) -> None:
         server = self._setup_server(drop_custom_tools=drop_custom, drop_hosted_tools=drop_hosted)
         server._client = MagicMock(spec=NeMoGymAsyncOpenAI)
