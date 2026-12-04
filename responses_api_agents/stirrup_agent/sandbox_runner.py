@@ -233,8 +233,10 @@ def task_tool(
         return ToolResult(content=await text, metadata=ToolUseCountMetadata())
 
     if web is not None and name == web_settings.search_tool:
+        spec = {**spec, "description": web_settings.search_description}
         return local_tool(spec, SearchArguments, lambda call: reply(web.search(call.query)))
     if web is not None and name == web_settings.fetch_tool:
+        spec = {**spec, "description": web_settings.fetch_description}
         return local_tool(spec, FetchArguments, lambda call: reply(web.fetch(call.url)))
     return remote_tool(spec, client)
 

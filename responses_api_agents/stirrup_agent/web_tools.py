@@ -49,6 +49,9 @@ class WebToolsSettings(BaseModel):
     timeout_s: float = Field(default=180, gt=0)
     search_tool: str = "web_search"
     fetch_tool: str = "fetch_web_page"
+    # What the model reads for each tool the runner answers, in place of the row's own description.
+    search_description: str = "Search the web. Returns top results with content snippets."
+    fetch_description: str = "Fetch and extract the main text content from a web page."
 
 
 class SearchArguments(BaseModel):

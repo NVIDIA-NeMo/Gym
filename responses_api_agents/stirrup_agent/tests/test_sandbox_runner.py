@@ -394,6 +394,25 @@ def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_p
     assert seen == [("/search", None, None), ("/contents", None, None)]
 
 
+def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, resources):
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done"}))])
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(
+        base_url="http://search.test", search_description="Look things up."
+    ).model_dump()
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    tools = {t["function"]["name"]: t["function"] for t in model.requests[0]["tools"]}
+    rows = {t["name"]: t for t in _TOOLS}
+    assert tools["web_search"]["description"] == "Look things up."
+    assert tools["fetch_web_page"]["description"] == WebToolsSettings(base_url="").fetch_description
+    assert tools["web_search"]["parameters"] == rows["web_search"]["parameters"]
+    assert tools["finish"]["description"] == rows["finish"]["description"]
+
+
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):
     transports = []
     real_transport = httpx.AsyncHTTPTransport

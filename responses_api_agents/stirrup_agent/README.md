@@ -88,6 +88,9 @@ With `web_tools` set, the runner answers the request's `web_search` and `fetch_w
 endpoint that adds the key itself, such as a search proxy the sandbox can reach. A `base_url` that is a path, such as
 `/exa`, is a route of the resources server behind the session's tool access, called with its cookies.
 
+The model reads `search_description` and `fetch_description` for these two tools, which name no provider, instead of the
+description in the request. Names and parameters stay as the request has them.
+
 Search sends `numResults` (5), `type` (`auto`), highlights and `exclude_domains`. Page fetch asks for at most
 `max_characters` of text. `exclude_domains`, `blocked_patterns` and `blocked_url_substrings` refuse a query or URL, and
 search drops the results that match. `exclusions_fpath` adds the rules of an exclusion file in the format of
