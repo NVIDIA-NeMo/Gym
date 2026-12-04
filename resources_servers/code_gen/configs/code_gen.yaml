@@ -83,9 +83,5 @@ code_gen_environment_server:
         provider: sandbox
         # Covers the default episode and cleanup timeouts.
         ttl_s: 25200
-        # Keep the CPU count in sync with code_gen's sandbox_config.resources for the grading thread limit.
-        resources:
-          cpu: 1
-          memory_mib: 6144
-        metadata:
-          benchmark: code-gen
+        resources: ${code_gen.resources_servers.code_gen.sandbox_config.resources}
+        metadata: ${code_gen.resources_servers.code_gen.sandbox_config.metadata}

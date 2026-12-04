@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -247,6 +248,28 @@ class TestHeldSandbox:
         assert provider.download_calls[0][1] == f"{call_dir}/result.json"
         # Its owner stops it: one sandbox, never created or closed by the grade.
         assert len(provider.created_specs) == 1 and provider.closed == []
+
+    async def test_cancelling_the_runner_leaves_the_borrowed_sandbox_running(self) -> None:
+        running = asyncio.Event()
+
+        class BlockingRunner(_VerificationProvider):
+            async def exec(self, handle: SandboxHandle, command: str, **kwargs: object) -> SandboxExecResult:
+                if "sandbox_runner.py request.json" in command:
+                    running.set()
+                    await asyncio.Future()
+                return await super().exec(handle, command, **kwargs)
+
+        provider = BlockingRunner()
+        sandbox = await _held(provider)
+        try:
+            grade = asyncio.create_task(_run_in(sandbox))
+            await asyncio.wait_for(running.wait(), timeout=5)
+            grade.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await grade
+            assert provider.closed == []
+        finally:
+            await sandbox.stop()
 
     async def test_each_call_gets_its_own_work_dir(self) -> None:
         provider = _VerificationProvider()

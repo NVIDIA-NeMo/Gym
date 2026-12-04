@@ -35,10 +35,15 @@ from starlette.datastructures import Headers
 from typing_extensions import Self
 
 from nemo_gym.client.http_client import format_exception_with_response_body
-from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest, BaseRunServerInstanceConfig
+from nemo_gym.config.config_types import (
+    AggregateMetrics,
+    AggregateMetricsRequest,
+    BaseRunServerInstanceConfig,
+    ConfigError,
+)
 from nemo_gym.core.episode_context import rollout_context
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId
-from nemo_gym.core.failure_kinds import EPISODE_FAILED, SESSION_RELEASE_FAILED, FailureStage
+from nemo_gym.core.failure_kinds import EPISODE_FAILED, PROVIDER_SETUP_FAILED, SESSION_RELEASE_FAILED, FailureStage
 from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, FailureReport
 from nemo_gym.core.failure_transport import reply_failure_report, report_for_current_request
 from nemo_gym.core.model_call_sampling import MODEL_SAMPLING_NULL, encode_model_sampling
@@ -46,7 +51,7 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
-from nemo_gym.sandbox.providers.base import SandboxSpec, SupportsSandboxSidecars
+from nemo_gym.sandbox.providers.base import SandboxProviderOptionTypeError, SandboxSpec, SupportsSandboxSidecars
 from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
 from nemo_gym.server_runtime._checkpoint.errors import ControlError
@@ -310,6 +315,7 @@ def dependency_failure(
     *,
     stage: FailureStage,
     terminal: bool | None = None,
+    failure_kind: str | None = None,
     name_error_type: bool = False,
     **fields: Any,
 ) -> NgFailureEvent:
@@ -333,6 +339,7 @@ def dependency_failure(
         operation="episode",
         failure_reason=failure_reason[:2000],
         terminal=not is_retryable_dependency_error(error) if terminal is None else terminal,
+        failure_kind=failure_kind,
         evidence=fields,
     )
     # The dependency's error is this failure's explicit cause, whether or not the caller writes ``from``.
@@ -793,6 +800,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         key: str,
         lent: SandboxAccess | None = None,
         group: SandboxGroupSpec | None = None,
+        verifier_group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
         resources_server: str = "the Resources Server",
     ) -> AttemptSandbox | None:
@@ -815,6 +823,16 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         if settings is None:
             raise TypeError(f"{type(self).__name__} has no AttemptSandboxEnvironmentServerConfig")
         config = settings.sandbox_config or settings.verifier_sandbox
+        if verifier_group is not None and (
+            verifier_mode != "separate"
+            or not verifier_group.image
+            or not verifier_group.workdir
+            or verifier_group.sidecars
+            or verifier_group.prepare
+        ):
+            raise self._attempt_sandbox_refusal(
+                "verifier_group requires verifier_mode 'separate', an image and workdir, and no sidecars or prepare"
+            )
         if settings.verifier_sandbox is not None and (
             verifier_mode != "separate" or lent is not None or (group and (group.sidecars or group.prepare))
         ):
@@ -840,7 +858,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     "sandbox_provider and sandbox_config to start a group; nothing falls back to a host"
                 )
             return None
-        declared = group or SandboxGroupSpec()
+        declared = (verifier_group if settings.verifier_sandbox is not None else None) or group or SandboxGroupSpec()
         image, workdir = declared.image or config.image, declared.workdir or config.workdir
         if image is None or workdir is None:
             missing = " or ".join(name for name, value in (("image", image), ("workdir", workdir)) if value is None)
@@ -879,6 +897,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             key=key,
             verifier_mode=verifier_mode,
             group=group,
+            verifier_group=verifier_group,
             image=image,
             workdir=workdir,
         )
@@ -890,6 +909,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         key: str,
         lent: SandboxAccess | None = None,
         group: SandboxGroupSpec | None = None,
+        verifier_group: SandboxGroupSpec | None = None,
         verifier_mode: VerifierMode = "none",
         resources_server: str = "the Resources Server",
         prepare: Callable[[SandboxAccess], Awaitable[None]] | None = None,
@@ -911,6 +931,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             key=key,
             lent=lent,
             group=group,
+            verifier_group=verifier_group,
             verifier_mode=verifier_mode,
             resources_server=resources_server,
         )
@@ -943,9 +964,15 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             return None
         if attempt.verifier_mode == "shared":
             return await self.attempt_sandbox_access(attempt, stage="verification", **evidence)
-        await self.release_attempt_sandbox(attempt.key)
         if attempt.verifier_mode == "none":
+            await self.release_attempt_sandbox(attempt.key)
             return None
+        try:
+            await self.sandboxes.stop(attempt.key)
+        except Exception as error:
+            raise dependency_failure(
+                error, stage="verification", terminal=False, name_error_type=True, **evidence
+            ) from error
         return await self.start_attempt_sandbox(request, attempt, stage="verification", for_verifier=True, **evidence)
 
     async def start_attempt_sandbox(
@@ -970,8 +997,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         created before anyone borrows it, since not every provider creates it. Register ``stop_attempt_sandbox`` in
         the episode's cleanup first, so a cancelled start still stops what it created. ``prepare`` runs when the seed
         declared ``prepare``: it asks the Resources Server to prepare the task through the access. There is no host
-        fallback: a group that cannot start or be described fails the attempt as a retryable infrastructure failure at
-        ``stage``, with ``evidence`` kept, and records no reward; a failed prepare is retried when the Resources
+        fallback. Invalid configuration or a missing dependency fails the attempt permanently. Provisioning failures
+        preserve the turn evidence and can be retried. A failed prepare is retried when the Resources
         Server's error is.
         """
         settings = self._attempt_sandbox_settings()
@@ -979,6 +1006,15 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         config = (settings.verifier_sandbox if for_verifier else None) or settings.sandbox_config
         assert config is not None  # The plan has a configuration for the group being started.
         group = attempt.group or SandboxGroupSpec()
+        image, workdir = attempt.image, attempt.workdir
+        if for_verifier and attempt.verifier_group is not None:
+            group = attempt.verifier_group
+            assert group.image and group.workdir  # Checked at seed.
+            image, workdir = group.image, group.workdir
+            if settings.sandbox_config is not None:
+                # A separately declared grader receives only its own environment and files. Agent provider options
+                # can include mounts or runtime settings specific to the harness.
+                config = config.model_copy(update={"env": {}, "provider_options": {}})
         key = attempt.verifier_key if for_verifier else attempt.key
         if for_verifier:
             # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
@@ -986,16 +1022,16 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 config.model_dump()
                 | {"network": "no_network", "model_server": None, "tool_servers": [], "allowed_hosts": []}
             )
-        provider = self.sandboxes.provider
         try:
+            provider = self.sandboxes.provider
             sidecars = tuple(
                 sidecar.spec(provider_options=provider.network_options(sidecar.network, sidecar.egress_hosts, {}))
                 for sidecar in ([] if for_verifier else group.sidecars)
             )
             spec = self.sandboxes.spec(
                 config,
-                image=attempt.image,
-                workdir=attempt.workdir,
+                image=image,
+                workdir=workdir,
                 metadata={
                     "task_id": request.task.task_id.task_id[:_LABEL_LIMIT],
                     "rollout_id": request.episode_id.capture_key[:_LABEL_LIMIT],
@@ -1006,16 +1042,23 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             sandbox = await self.sandboxes.create(key, spec)
             # Every borrower runs its commands in the working directory, and a provider need not create the one it
             # starts a sandbox with; where it does, this is a no-op.
-            made = await sandbox.exec(f"mkdir -p {shlex.quote(attempt.workdir)}", cwd="/")
+            made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
             if made.error_type is not None or made.return_code != 0:
                 output = (made.stderr or made.stdout or "").strip()[:500]
                 raise RuntimeError(
-                    f"the working directory {attempt.workdir!r} could not be created "
+                    f"the working directory {workdir!r} could not be created "
                     f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
                 )
-            access = await self.sandboxes.access(key, workdir=attempt.workdir)
+            access = await self.sandboxes.access(key, workdir=workdir)
         except Exception as error:
-            raise dependency_failure(error, stage=stage, terminal=False, name_error_type=True, **evidence) from error
+            raise dependency_failure(
+                error,
+                stage=stage,
+                terminal=isinstance(error, (ConfigError, ValueError, ImportError, SandboxProviderOptionTypeError)),
+                failure_kind=error.failure_kind if isinstance(error, NgFailureEvent) else PROVIDER_SETUP_FAILED,
+                name_error_type=True,
+                **evidence,
+            ) from error
         if prepare is not None and group.prepare and not for_verifier:
             try:
                 await prepare(access)
@@ -1040,9 +1083,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         """Stop the attempt's groups, the agent's and a separate verifier's; a no-op for one never started, so cleanup
         may repeat it.
 
-        It never builds the provider, so an episode whose Resources Server lent the sandbox builds none here. Each
-        group's stop is tried even when the other's fails: a separate verifier's group starts after a failed stop of
-        the agent's, and must not outlive it.
+        It never builds the provider, so an episode whose Resources Server lent the sandbox builds none here.
         """
         owned = self._owned_sandboxes.get(self._primary_sandbox_provider_field)
         if owned is not None:

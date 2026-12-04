@@ -672,7 +672,7 @@ async def test_recovered_checkpoint_skips_environment_verification(monkeypatch, 
         s.files[r.directory + "/result.json"] = final
     instance, run = agent(monkeypatch)
     run.side_effect = r.run
-    environment, client = _environment(instance, monkeypatch)
+    environment, client = _environment(instance)
     response = await environment.run_request(_request())
     assert response.failure.stage == "agent"
     assert response.result is None

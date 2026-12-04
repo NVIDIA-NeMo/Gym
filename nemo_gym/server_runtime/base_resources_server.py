@@ -150,7 +150,9 @@ def normalize_tool_name(name: str, server_name: Optional[str] = None) -> str:
 
 
 # Tool names that would collide with the resources server's own endpoints if advertised over MCP.
-RESERVED_MCP_TOOL_NAMES = frozenset({"verify", "seed_session", "close_session", "aggregate_metrics", "mcp"})
+RESERVED_MCP_TOOL_NAMES = frozenset(
+    {"verify", "seed_session", "prepare_sandbox", "close_session", "aggregate_metrics", "mcp"}
+)
 
 
 class ReverifyMode(str, Enum):
@@ -412,6 +414,7 @@ class ResourcesSeedSessionResponse(BaseModel):
     # What the attempt's sandbox group holds; the Environment Server starts it. A seed declares a group or lends a
     # sandbox (sandbox_access), never both.
     sandbox_group: SandboxGroupSpec | None = None
+    verifier_group: SandboxGroupSpec | None = None
     # Where /verify runs (VerifierMode); "none", the default, keeps it in the Resources Server with no sandbox.
     verifier_mode: VerifierMode = "none"
 
@@ -430,7 +433,9 @@ class ResourcesSeedSessionResponse(BaseModel):
             result.pop("observation", None)
         if self.sandbox_group is None:
             result.pop("sandbox_group", None)
-        if self.verifier_mode == "none":
+        if self.verifier_group is None:
+            result.pop("verifier_group", None)
+        if self.verifier_mode == "none" and "verifier_mode" not in self.model_fields_set:
             result.pop("verifier_mode", None)
         return result
 
@@ -1254,6 +1259,10 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         """
         return None
 
+    def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec | None:
+        """Optional distinct image, workdir and inputs for a separate verifier. Its group always has no network."""
+        return None
+
     def sandbox_declaration(self, body: ResourcesSeedSessionRequest) -> dict[str, Any]:
         """The seed reply's sandbox fields: ``sandbox_group``'s declaration, with ``prepare`` set when the class
         overrides ``prepare_sandbox``, and the class's ``verifier_mode``.
@@ -1266,7 +1275,12 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         group = self.sandbox_group(body)
         if self._prepares_sandbox():
             group = (group or SandboxGroupSpec()).model_copy(update={"prepare": True})
-        return {"sandbox_group": group, "verifier_mode": self.verifier_mode}
+        declaration: dict[str, Any] = {"sandbox_group": group}
+        if self.verifier_mode != "none":
+            declaration["verifier_mode"] = self.verifier_mode
+        if (verifier := self.verifier_group(body)) is not None:
+            declaration["verifier_group"] = verifier
+        return declaration
 
     def _seed_endpoint_with_verifier_mode(self) -> Callable[..., Any]:
         """The overridden ``seed_session`` as ``/seed_session`` serves it: a typed seed's reply that sets no

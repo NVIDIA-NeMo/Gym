@@ -17,6 +17,7 @@ from pydantic import BaseModel, ValidationError
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId, MaterializedTask, TaskId
+from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import (
@@ -175,6 +176,33 @@ def test_an_overridden_seed_keeps_a_mode_its_reply_sets_and_a_server_without_one
 
     assert explicit["verifier_mode"] == "shared"
     assert "verifier_mode" not in undeclared
+
+
+@pytest.mark.parametrize("dump_reply", [False, True], ids=["typed", "dict"])
+def test_seed_preserves_an_explicit_none_over_the_class_verifier_mode(dump_reply: bool) -> None:
+    class ExplicitNone(_CodeVerifier):
+        async def seed_session(
+            self, body: ResourcesSeedSessionRequest
+        ) -> ResourcesSeedSessionResponse | dict[str, Any]:
+            reply = ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id, verifier_mode="none")
+            return reply.model_dump(mode="json") if dump_reply else reply
+
+    response = _resources(ExplicitNone).post("/seed_session", json=SEED)
+
+    assert response.status_code == 200
+    assert response.json()["verifier_mode"] == "none"
+
+
+def test_resources_can_declare_a_grader_image_without_replacing_the_agent_group() -> None:
+    class MathVerifier(_CodeVerifier):
+        def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+            return SandboxGroupSpec(image="math:1", workdir="/grade")
+
+    reply = _resources(MathVerifier).post("/seed_session", json=SEED)
+    assert reply.status_code == 200
+    seed = ResourcesSeedSessionResponse.model_validate(reply.json())
+    assert seed.sandbox_group.image == "python:3.13-slim"
+    assert (seed.verifier_group.image, seed.verifier_group.workdir) == ("math:1", "/grade")
 
 
 def test_a_server_that_prepares_the_group_declares_it_and_serves_the_prepare_route() -> None:
@@ -599,22 +627,19 @@ class _StuckProvider(_Provider):
         await super().close(handle)
 
 
-async def test_a_separate_verifiers_group_stops_even_while_the_agents_group_fails_to_stop() -> None:
+async def test_a_separate_verifier_waits_for_a_confirmed_agent_group_stop() -> None:
     provider = _StuckProvider()
     server = _server(provider)
-
     attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
-    # The agent's group fails to stop when it is released for the verifier; the verifier's group starts anyway.
-    lent = await server.verifier_sandbox_access(_request(), attempt)
-    assert lent.connection.descriptor["sandbox_id"] == "sb-2"
-    assert provider.running() == ["sb-1", "sb-2"]
 
-    # Released after /verify and stopped in cleanup: the agent's failed stop never keeps the verifier's running.
-    await server.release_attempt_sandbox(attempt.key)
-    assert provider.running() == ["sb-1"]
-    with pytest.raises(RuntimeError, match="provider close failed"):
-        await server.stop_attempt_sandbox(attempt.key)
-    assert provider.running() == ["sb-1"]
+    with pytest.raises(NgFailureEvent) as error:
+        await server.verifier_sandbox_access(_request(), attempt, partial_response="kept")
+
+    assert _refusal(error) == ("verification", False)
+    assert "provider close failed" in error.value.failure_reason
+    assert error.value.episode_evidence == {"partial_response": "kept"}
+    assert list(provider.boxes) == provider.running() == ["sb-1"]
+
     provider.stuck = ""
     await server.stop_attempt_sandbox(attempt.key)
     assert provider.running() == []
@@ -639,6 +664,25 @@ async def test_the_working_directory_is_created_before_anyone_borrows_the_group(
 
     # From the root, since a provider that does not create it cannot run a command in it either.
     assert provider.commands == [("mkdir -p '/task dir'", "/")]
+
+
+@pytest.mark.parametrize("cause", [ValueError("invalid network option"), ImportError("missing provider dependency")])
+async def test_invalid_verifier_spec_is_terminal_and_retains_the_agent_turn(cause: Exception, monkeypatch) -> None:
+    provider = _Provider()
+    server = _server(provider)
+    attempt, _ = await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="separate")
+
+    def invalid_spec(*args, **kwargs):
+        raise cause
+
+    monkeypatch.setattr(server.sandboxes, "spec", invalid_spec)
+    with pytest.raises(NgFailureEvent) as error:
+        await server.verifier_sandbox_access(_request(), attempt, partial_response="kept")
+
+    assert _refusal(error) == ("verification", True)
+    assert error.value.__cause__ is cause
+    assert error.value.episode_evidence == {"partial_response": "kept"}
+    assert not provider.running()
 
 
 async def test_a_working_directory_that_cannot_be_created_fails_the_attempt_for_a_retry() -> None:
@@ -683,6 +727,7 @@ async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_
 
     # An infrastructure failure: retried, never scored, and the evidence of the turn is kept.
     assert _refusal(error) == ("verification", False)
+    assert error.value.failure_kind == PROVIDER_SETUP_FAILED
     assert "SandboxCreateError: provider unreachable" in error.value.failure_reason
     assert error.value.episode_evidence == {"partial_response": "kept"}
     assert provider.running() == []

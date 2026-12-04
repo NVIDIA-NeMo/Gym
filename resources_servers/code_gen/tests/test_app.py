@@ -46,8 +46,6 @@ from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR, NeMoGymResponse
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxSpec
 from nemo_gym.server_runtime import (
     NG_SANDBOX_ACCESS_KEY,
-    ResourcesSeedSessionRequest,
-    SandboxGroupSpec,
     verifier_observability,
 )
 from nemo_gym.trajectory import VerifierInvocation
@@ -586,15 +584,6 @@ class TestLentSandboxVerify:
     def _lent_request(self, code: str = "n=int(input())\nprint(n*n)") -> CompCodingVerifyRequest:
         body = _verify_request(code).model_dump(mode="json") | {NG_SANDBOX_ACCESS_KEY: _ACCESS}
         return CompCodingVerifyRequest.model_validate(body)
-
-    def test_the_seed_declares_a_separate_verifier_from_the_server_image(self) -> None:
-        # The Environment Server starts a fresh group for the verifier alone, from this server's own image, right
-        # before /verify; a grade writes under /tmp.
-        declaration = _make_server().sandbox_declaration(MagicMock(spec=ResourcesSeedSessionRequest))
-        assert declaration == {
-            "sandbox_group": SandboxGroupSpec(image="code-gen-verifier:test", workdir="/tmp"),
-            "verifier_mode": "separate",
-        }
 
     def test_shipped_pairing_allocates_only_the_grader(self) -> None:
         recipe = OmegaConf.load(Path(__file__).resolve().parents[1] / "configs/code_gen.yaml")

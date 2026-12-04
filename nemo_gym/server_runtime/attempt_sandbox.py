@@ -163,6 +163,7 @@ class AttemptSandbox(BaseModel):
     key: str
     verifier_mode: VerifierMode = "none"
     group: SandboxGroupSpec | None = None
+    verifier_group: SandboxGroupSpec | None = None
     image: str
     workdir: str
 

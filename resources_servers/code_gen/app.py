@@ -139,7 +139,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     checkpoint_verify = "replay"
     ray_enabled = False
     # The verifier runs the candidate's code, so its tests always run in a sandbox: a fresh group with no network that
-    # the Environment Server starts right before /verify, from the image sandbox_group() declares, and lends it; or,
+    # the Environment Server starts right before /verify, from the image verifier_group() declares, and lends it; or,
     # for a caller that lends none, such as a re-verification, a fresh sandbox of this server's own.
     verifier_mode: ClassVar[VerifierMode] = "separate"
     config: CompCodingResourcesServerConfig
@@ -151,7 +151,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         # first instead of sharing the sandbox's CPU with it, which would turn per-test time limits into failures.
         self._lent_sandbox_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 
-    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+    def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's group starts from this server's own image, and a grade writes under its working directory."""
         return SandboxGroupSpec(image=self.config.sandbox_config.image, workdir=posixpath.dirname(DEFAULT_WORK_DIR))
 

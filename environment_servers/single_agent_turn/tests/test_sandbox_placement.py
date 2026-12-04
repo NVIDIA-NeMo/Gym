@@ -8,19 +8,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from environment_servers.single_agent_turn.tests.test_app import _SEARCH, _search_environment_server
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import MODEL_HOST, _lending_server
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import _Provider as _ModelOnlyProvider
 from nemo_gym.agents import AGENT_OWNED_SANDBOX_ID_HEADER, AgentSeedSessionRequest
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, PREPARE_SANDBOX_PATH, ResourcesPrepareSandboxRequest
-from tests.helpers.single_agent_turn import _environment_server, _request, _Response, _sandbox_access
+from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response, _sandbox_access
 
 
 AGENT_PATH = "/ng-rollout/rollout-a2/v1/responses"
 FUNCTION_TOOL = {"type": "function", "name": "run_python", "parameters": {}, "strict": True}
-CODE_INTERPRETER = {"type": "code_interpreter", "container": {"type": "auto"}}
 
 
 class _Provider(_ModelOnlyProvider):
@@ -67,7 +66,7 @@ def _with_tools(request: Any) -> Any:
 
 def _bind_agent(client: Any, agent_type: str = "simple_agent", **settings: Any) -> None:
     agents = client.global_config_dict.agent.responses_api_agents
-    config = agents.pop("test")
+    config = agents.pop(next(iter(agents)))
     config.update(settings)
     agents[agent_type] = config
 
@@ -208,54 +207,14 @@ async def test_a_pure_model_task_can_run_without_a_sandbox() -> None:
     assert server._owned_sandboxes == {}
 
 
-@pytest.mark.parametrize(
-    "tool, execute_tools",
-    [(FUNCTION_TOOL, True), (CODE_INTERPRETER, True), (CODE_INTERPRETER, False)],
-    ids=["executable function", "hosted code", "hosted code with function execution disabled"],
-)
-async def test_a_row_with_executable_tools_requires_a_sandbox(tool: dict, execute_tools: bool) -> None:
-    server, client = _environment_server()
-    _bind_agent(client, execute_tools=execute_tools)
-    request = _request()
-    request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming.model_validate(
-        {"input": "task", "tools": [tool]}
-    )
-
-    result = await server.run_request(request)
-
-    _assert_refused_before_agent(result, client)
-    assert _paths(client) == ["/seed_session", "/close_session"]
-    assert server._owned_sandboxes == {}
-
-
-@pytest.mark.parametrize(
-    "agent_type, settings",
-    [
-        ("langchain_deepagents_agent", {"entrypoint": "app.py", "tool_profile": "tavily_search"}),
-        ("langchain_deepagents_agent", {"entrypoint": "reasoning_search_agent.py"}),
-        ("agentic_mme_agent", {"entrypoint": "app.py"}),
-        ("agentvista_agent", {"entrypoint": "app.py"}),
-    ],
-    ids=["Tavily search", "Tavily compatibility entrypoint", "Agentic-MME image tools", "AgentVista search tools"],
-)
-async def test_an_agents_builtin_host_tools_require_a_sandbox(agent_type: str, settings: dict[str, str]) -> None:
-    server, client = _environment_server()
-    _bind_agent(client, agent_type, **settings)
-
-    result = await server.run_request(_request())
-
-    _assert_refused_before_agent(result, client)
-    assert _paths(client) == ["/seed_session", "/close_session"]
-
-
-@pytest.mark.parametrize("source", ["none", "environment", "resources"])
-async def test_embedded_nooa_is_refused_even_when_a_sandbox_is_available(source: str) -> None:
+@pytest.mark.parametrize("source", ["environment", "resources"])
+async def test_embedded_nooa_refuses_a_lent_sandbox(source: str) -> None:
     provider = _Provider()
     server, client = _lending_server(provider) if source == "environment" else _environment_server()
     if source == "resources":
         client.responses[0] = _seed_reply(sandbox_access=_sandbox_access("task-sandbox"))
     # An omitted execution_mode selects embedded CodeAct.
-    _bind_agent(client, "nooa_agent", nooa={} if source == "none" else {"execution_mode": "embedded"})
+    _bind_agent(client, "nooa_agent", nooa={})
 
     result = await server.run_request(_request())
 
@@ -278,72 +237,6 @@ async def test_sandboxed_nooa_receives_the_resources_sandbox() -> None:
     assert AGENT_PATH in _paths(client)
 
 
-@pytest.mark.parametrize("transport", ["direct_http", "mcp"])
-async def test_a_resources_tool_grant_requires_a_sandbox_even_without_row_tools(transport: str) -> None:
-    server, client = _environment_server(resources_tool_transports=[transport])
-    client.responses[0] = _seed_reply(resources_tools={"server_name": "resources", "headers": {}})
-
-    result = await server.run_request(_request())
-
-    _assert_refused_before_agent(result, client)
-    assert _paths(client) == ["/seed_session", "/close_session"]
-
-
-@pytest.mark.parametrize("sandbox_id", ["sb-1", None], ids=["isolated harness", "no confirmation"])
-@pytest.mark.parametrize("external_tools", [True, False], ids=["resource grant and row tools", "builtin tools only"])
-async def test_agent_owned_sandbox_must_be_identified_at_seed_before_using_tools(
-    sandbox_id: str | None, external_tools: bool
-) -> None:
-    server, client = _environment_server(resources_tool_transports=["direct_http"] if external_tools else [])
-    _bind_agent(client, "codex_agent", sandbox_provider="harness_provider")
-    if sandbox_id:
-        client.responses[1].headers[AGENT_OWNED_SANDBOX_ID_HEADER] = sandbox_id
-    else:
-        # Without the receipt, cleanup follows the seed immediately.
-        client.responses.pop(2)
-
-    result = await server.run_request(_with_tools(_request()) if external_tools else _request())
-
-    assert _agent_seed(client).sandbox_access is None
-    assert "/v1/agent_sessions/close" in _paths(client)
-    assert server._owned_sandboxes == {}
-    if sandbox_id:
-        assert result.failure is None, result.failure
-        assert AGENT_PATH in _paths(client)
-        assert result.result.reward == 1.0
-    else:
-        assert result.result is None
-        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
-        assert "seed did not identify an isolated sandbox" in result.failure.failure_reason
-        assert AGENT_PATH not in _paths(client)
-        assert "/verify" not in _paths(client)
-
-
-async def test_a_static_agent_tool_grant_requires_a_sandbox_even_without_row_tools() -> None:
-    server, client = _environment_server()
-    _bind_agent(
-        client,
-        tool_accesses=[{"kind": "direct_http", "name": "search", "required": True, "base_url": "http://search:8000"}],
-    )
-
-    result = await server.run_request(_request())
-
-    _assert_refused_before_agent(result, client)
-    assert _paths(client) == ["/seed_session", "/close_session"]
-
-
-async def test_a_tool_server_grant_requires_a_sandbox_even_without_row_tools() -> None:
-    server, client = _search_environment_server(agent_tool_servers=[_SEARCH])
-    client.responses[0] = _seed_reply()
-
-    result = await server.run_request(_request())
-
-    _assert_refused_before_agent(result, client)
-    for server_name, path, _ in client.calls:
-        if path == "/seed_session":
-            assert any(name == server_name and p == "/close_session" for name, p, _ in client.calls)
-
-
 async def test_a_resources_lent_sandbox_reaches_the_agent_for_a_tool_task() -> None:
     server, client = _environment_server(resources_tool_transports=["direct_http"])
     access = _sandbox_access("task-sandbox")
@@ -357,33 +250,6 @@ async def test_a_resources_lent_sandbox_reaches_the_agent_for_a_tool_task() -> N
     assert [grant.name for grant in seed.tool_accesses] == ["resources.direct_http"]
     assert AGENT_PATH in _paths(client)
     assert result.result.reward == 1.0
-    assert server._owned_sandboxes == {}
-
-
-@pytest.mark.parametrize(
-    "tool",
-    [
-        FUNCTION_TOOL,
-        {"type": "custom", "name": "edit"},
-        {"type": "namespace", "name": "coding", "description": "Coding tools", "tools": [FUNCTION_TOOL]},
-    ],
-    ids=["function", "custom", "namespace"],
-)
-async def test_simple_agent_can_predict_tool_calls_without_a_sandbox(tool: dict) -> None:
-    server, client = _environment_server()
-    _bind_agent(client, execute_tools=False)
-    request = _request()
-    request.task.task_input.responses_create_params = NeMoGymResponseCreateParamsNonStreaming.model_validate(
-        {"input": "task", "tools": [tool]}
-    )
-
-    result = await server.run_request(request)
-
-    assert result.failure is None, result.failure
-    assert _agent_seed(client).sandbox_access is None
-    activation = next(kwargs["json"] for _, path, kwargs in client.calls if path == AGENT_PATH)
-    assert [schema["name"] for schema in activation["tools"]] == [tool["name"]]
-    assert _agent_seed(client).tool_accesses == []
     assert server._owned_sandboxes == {}
 
 
@@ -480,7 +346,7 @@ async def test_a_group_no_attempt_can_start_is_refused_at_seed_before_the_agents
     assert provider.boxes == {}
 
 
-def _verifier_only_server(provider: _Provider) -> tuple[Any, Any]:
+def _verifier_only_server(provider: _Provider | None) -> tuple[Any, Any]:
     server, client = _lending_server(
         provider,
         sandbox_provider=None,
@@ -529,17 +395,47 @@ async def test_verifier_only_refuses_incompatible_resources_before_agent_seed(se
     assert provider.boxes == {}
 
 
-async def test_verifier_only_provider_failure_never_dispatches_host_verification() -> None:
+@pytest.mark.parametrize("stage", ["seed", "verification"])
+async def test_invalid_e2b_provider_option_is_terminal(stage: str) -> None:
+    if stage == "seed":
+        server, client = _lending_server(None)
+        config = server.config.sandbox_config
+    else:
+        server, client = _verifier_only_server(None)
+        config = server.config.verifier_sandbox
+    client.global_config_dict["attempt_sandboxes"] = {"e2b": {}}
+    config.provider_options = {"resource_requests": 123}
+
+    result = await server.run_request(_request())
+
+    assert result.result is None
+    assert (result.failure.stage, result.failure.terminal, result.failure.failure_kind) == (
+        stage,
+        True,
+        PROVIDER_SETUP_FAILED,
+    )
+    assert "resource_requests" in result.failure.failure_reason
+    assert "/verify" not in _paths(client)
+    if stage == "seed":
+        assert AGENT_PATH not in _paths(client)
+    else:
+        assert result.failure.partial_response == _agent_response()
+
+
+@pytest.mark.parametrize(
+    "cause", [SandboxCreateError("grader unavailable"), TimeoutError("provider timed out"), TypeError("bad response")]
+)
+async def test_verifier_only_provider_failure_never_dispatches_host_verification(cause: Exception) -> None:
     provider = _Provider()
     server, client = _verifier_only_server(provider)
-    provider.fail_create = SandboxCreateError("grader unavailable")
+    provider.fail_create = cause
 
     result = await server.run_request(_request())
 
     assert _agent_seed(client).sandbox_access is None
     assert result.result is None
     assert (result.failure.stage, result.failure.terminal) == ("verification", False)
-    assert "grader unavailable" in result.failure.failure_reason
+    assert str(cause) in result.failure.failure_reason
     assert "/verify" not in _paths(client)
     assert provider.running() == []
 
@@ -561,3 +457,57 @@ def test_verifier_only_cannot_disable_a_configured_agent_sandbox() -> None:
             sandbox_config=None,
             verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200, "network": "inherit"},
         )
+
+
+@pytest.mark.parametrize("agent", ["opencode_agent", "pi_agent"])
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_agent_owned_group_requires_an_id_before_activation_then_lends_only_the_grader(
+    agent: str, acknowledged: bool
+) -> None:
+    provider = _Provider()
+    server, client = _lending_server(
+        provider,
+        sandbox_config=None,
+        sandbox_provider=None,
+        require_agent_owned_sandbox=True,
+        verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200},
+    )
+    _bind_agent(client, agent, sandbox_provider="science")
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate", verifier_group={"image": "grader:1", "workdir": "/grade"}
+    )
+    if acknowledged:
+        client.responses[1].headers[AGENT_OWNED_SANDBOX_ID_HEADER] = "science-container"
+    else:
+        client.responses.pop(2)
+    result = await server.run_request(_with_tools(_request()))
+    assert _agent_seed(client).sandbox_access is None
+    if acknowledged:
+        assert result.failure is None, result.failure
+        assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
+        assert provider.rules == [("no_network", [])]
+    else:
+        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
+        assert AGENT_PATH not in _paths(client)
+        assert "/verify" not in _paths(client)
+        assert provider.boxes == {}
+
+
+async def test_a_dedicated_verifier_image_gets_its_own_inputs_and_workdir() -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider)
+    client.responses[0] = _seed_reply(
+        verifier_mode="separate",
+        sandbox_group={"image": "agent:1", "workdir": "/agent", "env": {"AGENT_ONLY": "1"}},
+        verifier_group={"image": "grader:2", "workdir": "/grade", "env": {"GRADE_ONLY": "1"}},
+    )
+    result = await server.run_request(_request())
+    assert result.failure is None, result.failure
+    agent = provider.boxes["sb-1"]["spec"]
+    grader = provider.boxes["sb-2"]["spec"]
+    assert (agent.image, agent.workdir, agent.env) == ("agent:1", "/agent", {"AGENT_ONLY": "1"})
+    assert (grader.image, grader.workdir, grader.env) == ("grader:2", "/grade", {"GRADE_ONLY": "1"})
+    assert _agent_seed(client).sandbox_access.workdir == "/agent"
+    assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
+    assert provider.rules == [("model_only", [MODEL_HOST]), ("no_network", [])]
+    assert provider.running() == []

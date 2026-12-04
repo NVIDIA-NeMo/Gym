@@ -283,3 +283,6 @@ environments/hello_*/compose-images.json.lock
 environments/hello_*/built-images.json
 environments/hello_*/built-images.json.lock
 environments/hello_*/manifest.toml
+
+# Toolathlon-Verified: the clone of the upstream repository
+/resources_servers/toolathlon_verified/.toolathlon/

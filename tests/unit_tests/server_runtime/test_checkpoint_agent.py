@@ -15,7 +15,6 @@ from fastapi import Body, FastAPI
 from pydantic import JsonValue
 
 from nemo_gym.agents.base_responses_api_agent import (
-    AGENT_OWNED_SANDBOX_ID_HEADER,
     AgentCloseSessionResponse,
     AgentSeedSessionRequest,
     AgentSessionState,
@@ -1350,8 +1349,7 @@ class _EpisodeClient(ServerClient):
             self.session_key = body["agent_session_id"]
             async with self.agent.seeding(body["agent_session_id"], episode_id):
                 self.agent.open_session(body["agent_session_id"], episode_id, seed=True)
-            headers = {AGENT_OWNED_SANDBOX_ID_HEADER: self.session_key} if self.mcp_grant else {}
-            return _EpisodeReply({"agent_session_id": body["agent_session_id"]}, headers, {"agent": "a"})
+            return _EpisodeReply({"agent_session_id": body["agent_session_id"]}, {}, {"agent": "a"})
         if url_path == "/v1/agent_sessions/close":
             await self.agent.close_session(body["agent_session_id"])
             return _EpisodeReply({"agent_session_id": body["agent_session_id"]}, {}, {})
@@ -1433,9 +1431,6 @@ async def test_an_episode_the_environment_reports_as_a_restart_does_not_hold_up_
             "policy": {"responses_api_models": {"test": {}}},
         }
     )
-    if source == "mcp_grant":
-        # Model an agent-owned sandbox: the MCP token cannot be rebound through a resources restore.
-        global_config.agent.responses_api_agents.test.sandbox_provider = "test_sandbox"
     episode_client = _EpisodeClient(
         head_server_config=BaseServerConfig(host="head", port=1),
         global_config_dict=global_config,

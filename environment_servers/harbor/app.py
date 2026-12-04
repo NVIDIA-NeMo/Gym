@@ -98,6 +98,7 @@ from nemo_gym.agents import (
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
@@ -1393,9 +1394,13 @@ class HarborEnvironmentServer(
                 partial_response=agent_response,
                 agent_observations=handle.observations,
                 trajectory=handle.trajectory,
-                failure_kind=MODEL_REQUEST_REJECTED
-                if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
-                else None,
+                failure_kind=(
+                    failure_kinds.PROVIDER_CREDENTIALS_REJECTED
+                    if agent_outcome_credentials_rejected(agent_response)
+                    else MODEL_REQUEST_REJECTED
+                    if cause is not None and cause.failure_kind == MODEL_REQUEST_REJECTED
+                    else None
+                ),
             )
 
     async def _require_turn_continuation(self) -> None:

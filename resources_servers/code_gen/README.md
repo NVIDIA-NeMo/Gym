@@ -69,11 +69,13 @@ with `verifier_sandbox`. Put the provider in `verifier_sandbox.provider` and the
 TTL in the same block. The stock Simple Agent calls the model from the Agent Server process. Use tool-free
 rows and omit tool grants and agent context. The Environment Server starts one group immediately before
 `/verify` and stops it after grading. The provider must be able to lend the group and enforce the verifier's
-fixed `no_network` policy.
+fixed `no_network` policy. Docker, OpenSandbox, and E2B advertise this policy. The shipped pairing rejects
+providers that cannot enforce it, including Enroot, Apptainer, and bwrap.
 The group starts even for an empty response that would score zero. A provider startup failure at this point
 makes the episode retryable. With checkpointing enabled, an unfinished episode with a planned group replays from
 its input after a crash. Verification retries use the resources session cookie to reach the same worker and
-serialize grades in the same lent sandbox. Direct callers must preserve that cookie for multi-worker deployments.
+serialize grades in the same lent sandbox. `unit_tests_time_taken` includes time spent waiting for an earlier
+grade on that sandbox. Direct callers must preserve that cookie for multi-worker deployments.
 
 **Migration from Ray:** the Ray execution backend and dependency have been removed. Existing
 `app.py` configurations must supply a sandbox provider and image; there is no local-worker fallback.
