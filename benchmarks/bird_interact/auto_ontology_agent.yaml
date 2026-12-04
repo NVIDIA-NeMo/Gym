@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # BIRD-Interact Lite in c-Interact with Auto Ontology's ReAct agent in place of simple_agent. The agent runs Auto
-# Ontology's own loop, prompts and tools in a sandbox of its own each episode, with the release's databases and Auto
-# Ontology's catalog of them (auto_ontology/), asks the simulated user through the server's ask_user, and submits
-# through its submit_sql. See README.md, "Auto Ontology".
+# Ontology's own loop, prompts and tools in the sandbox bird_interact lends each episode, with the release's databases
+# and Auto Ontology's catalog of them (auto_ontology/), asks the simulated user through the server's ask_user, and
+# submits through its submit_sql. See README.md, "Auto Ontology".
 #
 #   benchmarks/bird_interact/auto_ontology/build_image.sh lite <models env>
 #   gym eval prepare --config benchmarks/bird_interact/auto_ontology_agent.yaml ++auto_ontology_api_key=<key>
@@ -45,3 +45,12 @@ bird_interact_c_interact:
         name: auto_ontology_agent
       # A turn is one Auto Ontology episode, with the user's answers: as long as the agent lets an episode run.
       activation_timeout_seconds: 1800
+      # bird_interact starts the agent's sandbox from the catalog image, lends it to the agent at seed and stops it
+      # when the episode ends. Docker cannot apply model_and_tools, so the sandbox keeps the provider's host
+      # network (inherit).
+      agent_sandbox_provider: auto_ontology_sandbox
+      agent_sandbox:
+        image: ${auto_ontology_image}
+        workdir: /tmp/nemo-gym-auto-ontology
+        network: inherit
+        ttl_s: 7200
