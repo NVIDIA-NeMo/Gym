@@ -77,6 +77,7 @@ if TYPE_CHECKING:
         ParkingActivation,
         run_with_checkpoint_pauses,
     )
+    from nemo_gym.agents.utils.runtime_archive import runtime_archive_dir, unpack_runtime_archive
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
@@ -202,11 +203,13 @@ _PUBLIC_API = {
     "restrict_sandbox_network": "utils.sandbox_network",
     "restricted_network_policy": "agent_tools",
     "run_with_checkpoint_pauses": "utils.run_with_checkpoint_pauses",
+    "runtime_archive_dir": "utils.runtime_archive",
     "sandbox_server_url": "agent_tools",
     "seed_mcp_servers": "agent_tools",
     "shell_assignments": "utils.sandbox_session",
     "stage_skills": "skills",
     "stop_and_confirm_cleanup": "utils.supervisor_client",
+    "unpack_runtime_archive": "utils.runtime_archive",
     "verification_failure_fields": "agent_tools",
     "verify_agent_response": "agent_tools",
 }

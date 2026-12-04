@@ -548,6 +548,15 @@ Task-image Python is not required. Setup checks that the directory reports `code
 instead of installing, and refuses the seed with a 422 when it does not. `sandbox_runtime_dir` applies to a borrowed
 sandbox too: it is checked there in the same way, and a borrowed sandbox is never stopped.
 
+A sandbox that cannot download the runtime but can read a shared mount can unpack the runtime from an archive. Set
+`sandbox_runtime_archive` to a `.tar.gz` of the directory that `install_codex_runtime.sh` fills, for example
+`tar -czf runtime.tar.gz -C <dir> .`, and `sandbox_runtime_archive_sha256` to its SHA-256. Setup copies the archive,
+checks the SHA-256 of the copy, and unpacks the copy once into `sandbox_runtime_dir`, by default
+`/tmp/nemo-gym-codex-runtime-<first 16 characters of the SHA-256>`. Then the same version check runs. Unlike a
+directory on an object store mount, the archive keeps the file modes and symbolic links of the runtime. Another
+SHA-256 refuses the seed with a 422. A missing archive gives a retryable seed failure instead, because a mount can
+show a new file late. The sandbox needs `sha256sum`, `tar` and `gzip`.
+
 Under `model_only`, a required MCP grant is refused at seed with a 422, since the policy would block its host; under
 `model_and_tools`, a grant at an address the sandbox cannot reach, such as loopback, refuses the seed. A borrowed
 sandbox relies on its owner's network policy. The policy is only as strong as the OpenSandbox server's egress mode:
