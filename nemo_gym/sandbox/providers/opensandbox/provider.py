@@ -80,6 +80,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxExecArgvUnsupportedError,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxPtySession,
     SandboxPtySpec,
     SandboxResources,
@@ -1137,7 +1138,7 @@ class OpenSandboxProviderOptions:
         if options is None:
             return cls()
         if not isinstance(options, Mapping):
-            raise TypeError("OpenSandbox provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider_options must be a mapping")
 
         allowed = set(cls.__dataclass_fields__)
         unknown = set(options) - allowed
@@ -1149,32 +1150,34 @@ class OpenSandboxProviderOptions:
 
         platform = options.get("platform")
         if platform is not None and not isinstance(platform, Mapping):
-            raise TypeError("OpenSandbox provider option 'platform' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'platform' must be a mapping")
         image_auth = options.get("image_auth")
         if image_auth is not None and not isinstance(image_auth, Mapping):
-            raise TypeError("OpenSandbox provider option 'image_auth' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'image_auth' must be a mapping")
         network_policy = options.get("network_policy")
         if network_policy is not None and not isinstance(network_policy, Mapping):
-            raise TypeError("OpenSandbox provider option 'network_policy' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'network_policy' must be a mapping")
         snapshot_id = options.get("snapshot_id")
         if snapshot_id is not None and not isinstance(snapshot_id, str):
-            raise TypeError("OpenSandbox provider option 'snapshot_id' must be a string")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'snapshot_id' must be a string")
         volumes = options.get("volumes") or ()
         if not isinstance(volumes, (list, tuple)) or not all(isinstance(volume, Mapping) for volume in volumes):
-            raise TypeError("OpenSandbox provider option 'volumes' must be a list of mappings")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'volumes' must be a list of mappings")
         skip_health_check = options.get("skip_health_check")
         if skip_health_check is not None and not isinstance(skip_health_check, bool):
-            raise TypeError("OpenSandbox provider option 'skip_health_check' must be a bool")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'skip_health_check' must be a bool")
         extensions = options.get("extensions", {})
         if not isinstance(extensions, Mapping):
-            raise TypeError("OpenSandbox provider option 'extensions' must be a mapping")
+            raise SandboxProviderOptionTypeError("OpenSandbox provider option 'extensions' must be a mapping")
         resource_requests = options.get("resource_requests")
         if (
             resource_requests is not None
             and resource_requests != "limits"
             and not isinstance(resource_requests, Mapping)
         ):
-            raise TypeError("OpenSandbox provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "OpenSandbox provider option 'resource_requests' must be a mapping or 'limits'"
+            )
 
         return cls(
             image_auth=dict(image_auth) if image_auth is not None else None,

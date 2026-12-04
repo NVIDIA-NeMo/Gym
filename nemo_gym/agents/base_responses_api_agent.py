@@ -28,7 +28,7 @@ from functools import wraps
 from time import monotonic
 from types import UnionType
 from typing import Any, Awaitable, Callable, ClassVar, Optional, Union, get_args, get_origin
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from warnings import warn
 
 from aiohttp import ClientResponseError
@@ -97,6 +97,8 @@ from nemo_gym.core.responses_api_types import (
 from nemo_gym.core.typed_exceptions import agent_route_failure, find_boundary_failure
 from nemo_gym.metrics.reward_profile import AggregateMetricsMixin, compute_aggregate_metrics
 from nemo_gym.sandbox.access import SandboxAccess
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.providers.registry import builtin_provider_name
 from nemo_gym.server_runtime._checkpoint.agent import (
     ActivationOutOfOrderError,
     AgentSessionParticipant,
@@ -161,6 +163,8 @@ AGENT_ACTIVATION_HEADER = "x-ng-agent-activation"
 # the activation's index reaches the episode's limit; and it keeps one record of the episode's invocation, which each
 # step extends, as when it runs its own loop.
 AGENT_EPISODE_STEP_LIMIT_HEADER = "x-ng-agent-episode-step-limit"
+# A seed response identifies the isolated sandbox this agent started for its supervised harness.
+AGENT_OWNED_SANDBOX_ID_HEADER = "x-ng-agent-owned-sandbox-id"
 # Bounds the sandbox command that asks a running harness's supervisor to end it.
 ROLLOUT_STOP_TIMEOUT_SECONDS = 60.0
 # Response metadata that marks a run POST /rollouts/{rollout_id}/stop ended: a JSON object with the caller's
@@ -1121,6 +1125,21 @@ class SimpleResponsesAPIAgent(BaseResponsesAPIAgent, AggregateMetricsMixin, Simp
                 record.restored = False
             if participant is not None and self.rebinds_tool_accesses and response is not None:
                 response.headers[CHECKPOINT_REBINDS_TOOL_ACCESSES_HEADER] = "1"
+            if response is not None and body.sandbox_access is None:
+                session = self._rollout_sandbox_session(record.state)
+                if session is None and self.calls_model_from_sandbox:
+                    # BrowseComp and other sandbox harnesses keep this controller on their seeded state
+                    # without implementing rollout stops. Its live provider handle also identifies their sandbox.
+                    session = getattr(record.state, "session", None)
+                if isinstance(session, SandboxSession) and session.owns_sandbox:
+                    sandbox = session.sandbox
+                    if (
+                        isinstance(sandbox, AsyncSandbox)
+                        and not session.sandbox_stopped
+                        and sandbox.sandbox_id
+                        and builtin_provider_name(sandbox.provider) not in (None, "local")
+                    ):
+                        response.headers[AGENT_OWNED_SANDBOX_ID_HEADER] = quote(sandbox.sandbox_id, safe="")
             request.session[AGENT_SESSION_COOKIE_KEY] = body.agent_session_id
             return AgentSeedSessionResponse(
                 agent_session_id=body.agent_session_id,
