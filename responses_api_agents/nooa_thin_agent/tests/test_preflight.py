@@ -134,6 +134,18 @@ def _downconvert_all(bodies: list[dict]) -> list:
     return converted
 
 
+def _atom_policy(tmp_path) -> dict:
+    """The benchmark-policy arguments the worker gives AtomHarness; without them the episode is refused."""
+    from nooa_atom.benchmark_policy import POLICY
+
+    return {
+        "benchmark_policy": POLICY,
+        "experimental_done_reflection": False,
+        "benchmark_allow_session_titles": False,
+        "benchmark_policy_path": str(tmp_path / "result.json.atom-policy.json"),
+    }
+
+
 def _roles(chat) -> list[str]:
     return [m["role"] if isinstance(m, dict) else m.role for m in chat.messages]
 
@@ -162,10 +174,16 @@ def test_atom_requests_downconvert_to_chat_completions(tmp_path, monkeypatch):
     bodies, episode = asyncio.run(
         _harness_requests(
             lambda llm: atom_gym.AtomHarness(
-                llm, turn_method="handle_batch", workdir=str(workdir), sessions_dir=str(tmp_path / "sessions")
+                llm,
+                turn_method="handle_batch",
+                workdir=str(workdir),
+                sessions_dir=str(tmp_path / "sessions"),
+                **_atom_policy(tmp_path),
             ),
             lambda agent: agent.solve("Create hello.txt containing 'hello gym', then finish."),
             ATOM_SCRIPT,
+            policy_required=True,
+            policy_path=tmp_path / "result.json.atom-policy.json",
         )
     )
     converted = _downconvert_all(bodies)
@@ -222,10 +240,16 @@ def test_atom_show_images_downconvert_to_chat_completions(tmp_path, monkeypatch,
     bodies, _ = asyncio.run(
         _harness_requests(
             lambda llm: atom_gym.AtomHarness(
-                llm, turn_method="handle_batch", workdir=str(workdir), sessions_dir=str(tmp_path / "sessions")
+                llm,
+                turn_method="handle_batch",
+                workdir=str(workdir),
+                sessions_dir=str(tmp_path / "sessions"),
+                **_atom_policy(tmp_path),
             ),
             lambda agent: agent.solve("Show the image, then finish."),
             IMAGE_SCRIPT,
+            policy_required=True,
+            policy_path=tmp_path / "result.json.atom-policy.json",
             media_inputs=media_inputs,
         )
     )

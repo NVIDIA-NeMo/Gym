@@ -420,7 +420,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 else None,
             }
             await upload_text(state.sandbox, path=inputs, text=json.dumps(payload))
-            return SandboxCommand(argv=[python, "-I", "-m", "nooa_bench.gym_worker", inputs, result], python=python)
+            return SandboxCommand(argv=[python, "-I", "-m", "nooa_bench.gym_worker", inputs, result])
 
         async def collect() -> GymEpisode:
             # A worker stopped at its budget checkpoints the episode it has (stop reason
