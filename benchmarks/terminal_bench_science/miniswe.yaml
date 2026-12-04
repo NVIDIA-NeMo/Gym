@@ -3,7 +3,7 @@
 # server owns each task sandbox, its Compose group and the separate no-network verifier, and lends the sandbox to
 # mini_swe_agent's agent session; each row carries the official instruction and the task's own agent budget.
 # The run refuses while preparation skips a task, so exclude the three unsupported Compose tasks (README.md, "Run").
-# The relay preset is miniswe_legacy_agent.yaml. See README.md, "Profile".
+# The relay preset is resources_server/miniswe_legacy_agent.yaml. See README.md, "Profile".
 harbor_target: terminal_bench_science
 config_paths:
 - responses_api_agents/mini_swe_agent/configs/mini_swe_agent_sandboxed.yaml
