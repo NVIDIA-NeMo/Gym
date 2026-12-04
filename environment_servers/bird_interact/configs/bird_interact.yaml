@@ -70,7 +70,7 @@ bird_interact_c_interact:
         type: responses_api_models
         name: user_model
       sandbox_provider: sandbox
-      sandbox_config:
+      database_sandbox:
         ttl_s: 7200
         resources:
           cpu: 1
@@ -99,7 +99,7 @@ bird_interact_a_interact:
         type: responses_api_models
         name: user_model
       sandbox_provider: sandbox
-      sandbox_config:
+      database_sandbox:
         ttl_s: 7200
         resources:
           cpu: 1

@@ -48,7 +48,7 @@ bird_interact_c_interact:
     bird_interact:
       database_engine: postgresql
       database_dir: benchmarks/bird_interact/data/${bird_interact_release}/databases
-      sandbox_config:
+      database_sandbox:
         image: ${bird_interact_image}
 
 bird_interact_a_interact:
@@ -56,5 +56,5 @@ bird_interact_a_interact:
     bird_interact:
       database_engine: postgresql
       database_dir: benchmarks/bird_interact/data/${bird_interact_release}/databases
-      sandbox_config:
+      database_sandbox:
         image: ${bird_interact_image}

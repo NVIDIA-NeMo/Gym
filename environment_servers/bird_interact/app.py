@@ -5,7 +5,9 @@
 
 Each episode's database lives in its own sandbox, which the episode starts and stops. The agent's SQL and the grading
 run there (``grading.py``); the agent never gets the sandbox itself. The agent reaches the user and the grader through
-tools that this server serves for the episode, over direct HTTP, MCP or both.
+tools that this server serves for the episode, over direct HTTP, MCP or both. With ``sandbox_config`` set, each
+episode starts one sandbox group instead: a container for the agent's harness, lent to the agent at seed, and the
+database as its sidecar, which offers the container no port.
 
 c-Interact follows the BIRD-Interact ADK: the agent has ``ask_user`` and ``submit_sql``, and the server opens each of
 its turns as the ADK's orchestrator does: phase 1, a debug turn when phase 1 fails, the follow-up question as phase 2,
@@ -14,15 +16,17 @@ tools, each charged in BIRD-COIN.
 """
 
 import asyncio
+import dataclasses
 import json
 import logging
 import posixpath
 import shlex
 import tempfile
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from pydantic import (
@@ -98,8 +102,18 @@ from nemo_gym.core import (
     NgFailureEvent,
 )
 from nemo_gym.metrics import compute_aggregate_metrics
-from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    AsyncSandboxSidecar,
+    SandboxAccess,
+    SandboxConfig,
+    SandboxExecResult,
+    SandboxSidecarSpec,
+    SandboxSpec,
+    SupportsSandboxSidecars,
+)
 from nemo_gym.server_runtime import (
+    AttemptSandboxConfig,
     BaseEnvironmentServerWithTools,
     BaseEnvironmentServerWithToolsConfig,
     CleanupContext,
@@ -145,6 +159,8 @@ _BASE_COIN_BUDGET = 6.0
 # The ADK's c-Interact agent has no BIRD-COIN budget, so the reply to its submission reads 0.
 _C_INTERACT_BUDGET = 0
 _SQLITE_IMAGE = "python:3.12-slim"
+# The database's sidecar in a sandbox group.
+_DATABASE_SIDECAR = "database"
 DatabaseEngine = Literal["sqlite", "postgresql"]
 
 A_INTERACT_INSTRUCTIONS = """You are a data analyst who writes {dialect} queries for a user. The user's request can be \
@@ -163,11 +179,13 @@ class PhaseReward(BaseModel):
     after_debug: float
 
 
-class BirdInteractSandboxConfig(BaseModel):
-    """The episode's sandbox. The runner is uploaded at the start.
+class DatabaseSandboxConfig(BaseModel):
+    """The episode's database sandbox. The runner is uploaded at the start.
 
     For SQLite the image needs only ``python3`` (default ``python:3.12-slim``), and the database is uploaded too. For
     PostgreSQL the image holds the release's databases as ``<db>_template``; ``benchmarks/bird_interact`` builds it.
+    As the sidecar of a sandbox group (``sandbox_config``), only ``image`` and ``resources`` apply: the sidecar has
+    the group's lifetime and no network.
     """
 
     image: str | None = None
@@ -205,7 +223,17 @@ class BirdInteractEnvironmentServerConfig(BaseEnvironmentServerWithToolsConfig):
         )
     )
     user_model: ModelServerRef
-    sandbox_config: BirdInteractSandboxConfig = Field(default_factory=BirdInteractSandboxConfig)
+    database_sandbox: DatabaseSandboxConfig = Field(default_factory=DatabaseSandboxConfig)
+    sandbox_config: AttemptSandboxConfig | None = Field(
+        default=None,
+        description=(
+            "The agent's container, with an image and a workdir. Set, each episode starts one sandbox group on "
+            "sandbox_provider: this container, which the agent borrows from its seed, and the database as its "
+            "sidecar, which offers the container no port and has no network. The provider must start sidecars and "
+            "lend sandboxes (OpenSandbox). Unset, the database runs in a sandbox of its own and the agent is lent "
+            "none."
+        ),
+    )
     # A command that fails for infrastructure reasons runs again on a fresh sandbox this many times.
     inconclusive_verification_retries: NonNegativeInt = 1
     # Bounds each statement, as the ADK's 60 seconds do.
@@ -235,11 +263,30 @@ class BirdInteractEnvironmentServerConfig(BaseEnvironmentServerWithToolsConfig):
 
     @model_validator(mode="after")
     def postgresql_names_its_image(self) -> Self:
-        if self.database_engine == "postgresql" and self.sandbox_config.image is None:
+        if self.database_engine == "postgresql" and self.database_sandbox.image is None:
             raise ValueError(
-                "database_engine postgresql needs sandbox_config.image: an image that holds the release's "
+                "database_engine postgresql needs database_sandbox.image: an image that holds the release's "
                 "databases, such as one built from benchmarks/bird_interact/Dockerfile"
             )
+        return self
+
+    @model_validator(mode="after")
+    def agent_container_is_complete(self) -> Self:
+        sandbox = self.sandbox_config
+        if sandbox is None:
+            return self
+        if not isinstance(self.sandbox_provider, str):
+            raise ValueError("sandbox_config needs sandbox_provider to name a provider block: the agent borrows by it")
+        if not (sandbox.image and sandbox.workdir):
+            raise ValueError("sandbox_config needs an image and a workdir")
+        if self.default_episode_timeout_seconds is not None:
+            # The provider must not reclaim the agent's sandbox while the episode or its cleanup runs.
+            lifetime = self.default_episode_timeout_seconds + self.cleanup_timeout_seconds
+            if sandbox.ttl_s <= lifetime:
+                raise ValueError(
+                    f"sandbox_config.ttl_s ({sandbox.ttl_s}) must exceed default_episode_timeout_seconds plus "
+                    f"cleanup_timeout_seconds ({lifetime})"
+                )
         return self
 
 
@@ -302,9 +349,23 @@ class _EpisodeSandbox:
     root: str = ""
     # The episode's database: a SQLite file in root, or a PostgreSQL database in the image's server.
     database: str = ""
+    # In a sandbox group, the database's sidecar, where the commands run; None when the database is the sandbox itself.
+    sidecar: AsyncSandboxSidecar | None = None
 
     def path(self, name: str) -> str:
         return posixpath.join(self.root, name)
+
+    async def upload(self, local: Path, remote: str) -> None:
+        if self.sidecar is None:
+            await self.sandbox.upload(local, remote)
+        else:
+            await self.sidecar.upload(local, remote)
+
+    async def exec(self, argv: list[str], *, timeout_s: float) -> SandboxExecResult:
+        """Run ``argv``: through the shell as one quoted line in a sandbox, as an argument list in a sidecar."""
+        if self.sidecar is None:
+            return await self.sandbox.exec(shlex.join(argv), timeout_s=timeout_s)
+        return await self.sidecar.exec(*argv, timeout_s=timeout_s)
 
 
 @dataclass(frozen=True)
@@ -336,6 +397,8 @@ class BirdInteractEpisode:
     task: BirdInteractTask
     files: _DatabaseFiles
     sandbox: _EpisodeSandbox
+    # The access the agent borrows its container with, in a sandbox group; None without one.
+    agent_sandbox: SandboxAccess | None
     # c-Interact: the question budget (the ADK's max_turn, which its texts call clarification turns).
     question_budget: int | None
     # a-Interact: the BIRD-COIN budget.
@@ -668,12 +731,27 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
     config: BirdInteractEnvironmentServerConfig
     request_model = BirdInteractRequest
     response_model = BirdInteractResponse
+    # The sandbox group starts through self.sandboxes, which applies the container's network rule.
+    owned_sandbox_blocks: ClassVar[Mapping[str, str]] = MappingProxyType({"sandbox_config": "sandbox_provider"})
     _files: dict[str, _DatabaseFiles] = PrivateAttr(default_factory=dict)
     _queries: asyncio.Semaphore = PrivateAttr()
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._queries = asyncio.Semaphore(self.config.max_concurrent_queries)
+
+    def check_sandbox_provider(self) -> None:
+        """With a sandbox group, also refuse at startup a provider that cannot lend the agent's container, start the
+        database's sidecar or keep that sidecar off the network."""
+        super().check_sandbox_provider()
+        if self.config.sandbox_config is None:
+            return
+        self.sandboxes.check_provider(configs=[SandboxConfig(network="no_network")], lends=True)
+        if not isinstance(self.sandboxes.provider, SupportsSandboxSidecars):
+            raise ValueError(
+                f"{self.config.name}: sandbox_config starts the database as a sidecar, which provider "
+                f"{type(self.sandboxes.provider).__name__} cannot start"
+            )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest) -> AggregateMetrics:
         metrics = compute_aggregate_metrics(body.verify_responses)
@@ -706,7 +784,10 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         try:
             # c-Interact's later turns send only the new message, so the agent must resume its session.
             await agent.seed(
-                cleanup, tool_accesses=served.tool_accesses, continuation=self.config.mode == "c_interact"
+                cleanup,
+                tool_accesses=served.tool_accesses,
+                sandbox_access=episode.agent_sandbox,
+                continuation=self.config.mode == "c_interact",
             )
             stop_reason = await self._converse(episode, agent)
             # Each submission was graded in its turn; the agent's session closes before the episode's result is built.
@@ -787,7 +868,10 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         files = self._database_files(task.selected_database)
         source = self._sandbox_source(task)
         try:
-            sandbox = await self._start_sandbox(request, cleanup, task, source)
+            if self.config.sandbox_config is None:
+                sandbox, agent_sandbox = await self._start_sandbox(request, cleanup, task, source), None
+            else:
+                sandbox, agent_sandbox = await self._start_group(request, cleanup, task, source)
         except Exception as error:
             raise _failure(error, stage="seed", terminal=False, name_error_type=True) from error
         question_budget, coin_budget = None, None
@@ -805,6 +889,7 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
             task=task,
             files=files,
             sandbox=sandbox,
+            agent_sandbox=agent_sandbox,
             question_budget=question_budget,
             coin_budget=coin_budget,
         )
@@ -993,8 +1078,10 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         sandbox failure: the call fails, and a submission cut off so counts as a failed attempt, as a slow one does.
         """
         # Each attempt takes one of the server's query slots; starting a fresh sandbox does not, so an outage does
-        # not hold every other episode's queries.
-        for _ in range(self.config.inconclusive_verification_retries):
+        # not hold every other episode's queries. A sidecar is not replaced: it ends only with its group, the agent's
+        # container included, so a failure there is final and masks the sample.
+        retries = self.config.inconclusive_verification_retries if episode.sandbox.sidecar is None else 0
+        for _ in range(retries):
             try:
                 async with self._queries:
                     return await self._run_command(episode.sandbox, command, request)
@@ -1017,44 +1104,94 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
         ``source`` is the SQLite database to upload; PostgreSQL's database is in the image. The episode's cleanup
         stops the sandbox, and a failed setup stops it at once (see ``start_episode_sandbox``).
         """
-        sandbox_config = self.config.sandbox_config
+        database = self.config.database_sandbox
         spec = SandboxSpec(
-            image=sandbox_config.image or _SQLITE_IMAGE,
-            ttl_s=sandbox_config.ttl_s,
-            ready_timeout_s=sandbox_config.ready_timeout_s,
-            metadata=sandbox_config.metadata | {"instance_id": task.instance_id[:63]},
-            resources=sandbox_config.resources,
-            provider_options=dict(sandbox_config.provider_options),
+            image=database.image or _SQLITE_IMAGE,
+            ttl_s=database.ttl_s,
+            ready_timeout_s=database.ready_timeout_s,
+            metadata=database.metadata | {"instance_id": task.instance_id[:63]},
+            resources=database.resources,
+            provider_options=dict(database.provider_options),
         )
         handle: _EpisodeSandbox | None = None
 
         async def setup(sandbox: AsyncSandbox) -> None:
             nonlocal handle
             handle = _EpisodeSandbox(sandbox)
-            # The sandbox's working directory: the container's own, or a fresh host directory for the local provider.
-            result = await sandbox.exec("pwd", timeout_s=60)
-            if result.error_type is not None or result.return_code != 0 or not (result.stdout or "").strip():
-                raise SandboxCommandError(f"pwd failed in the sandbox: {result.error_type or result.return_code}")
-            handle.root = posixpath.join((result.stdout or "").strip(), "bird_interact")
-            await sandbox.upload(_SANDBOX_RUNNER, handle.path(_SANDBOX_RUNNER.name))
-            setup_request: dict[str, Any] = {
-                "preprocess_sql": task.preprocess_sql,
-                "applied_sql": list(applied_sql),
-                "timeout_seconds": self.config.sql_timeout_seconds,
-                # Only a-Interact has the execute tool, which runs on a working copy.
-                "explore": self.config.mode == "a_interact",
-            }
-            if source is None:
-                handle.database = f"{task.selected_database}_template"
-            else:
-                handle.database = handle.path("episode.sqlite")
-                await sandbox.upload(source, handle.path(source.name))
-                setup_request["source"] = handle.path(source.name)
-            await self._run_command(handle, "setup", setup_request)
+            await self._set_up(handle, task, source, applied_sql)
 
         await self.start_episode_sandbox(request, cleanup, spec, setup, name="database sandbox")
         assert handle is not None  # setup ran
         return handle
+
+    async def _start_group(
+        self, request: BirdInteractRequest, cleanup: CleanupContext, task: BirdInteractTask, source: Path | None
+    ) -> tuple[_EpisodeSandbox, SandboxAccess]:
+        """Start the episode's sandbox group: the agent's container, and the task's database as its sidecar.
+
+        Returns the database's handle, set up as ``_start_sandbox`` sets one up, and the access the agent borrows the
+        container with. The sidecar offers the container no port and has no network. The stop is
+        registered first, so the episode's cleanup stops even a group whose start is cancelled, and before the agent's
+        close, so it runs after that close.
+        """
+        config = self.config.sandbox_config
+        assert config is not None and config.image and config.workdir  # checked by the config
+        key = f"{request.episode_id.capture_key}/{uuid4().hex}"
+
+        async def stop() -> None:
+            await self.sandboxes.stop(key)
+
+        cleanup.register_cleanup("sandbox group", stop)
+        provider = self.sandboxes.provider
+        database = SandboxSidecarSpec(
+            name=_DATABASE_SIDECAR,
+            image=self.config.database_sandbox.image or _SQLITE_IMAGE,
+            resources=dict(self.config.database_sandbox.resources),
+            # Startup checked that the provider applies no_network.
+            provider_options=provider.network_options("no_network", [], {}),  # type: ignore[attr-defined]
+        )
+        spec = self.sandboxes.spec(
+            config,
+            image=config.image,
+            workdir=config.workdir,
+            metadata={"instance_id": task.instance_id[:63], "rollout_id": request.episode_id.capture_key[:63]},
+        )
+        sandbox = await self.sandboxes.create(key, dataclasses.replace(spec, sidecars=(database,)))
+        # Not every provider creates the spec's working directory, and the agent runs its commands there.
+        made = await sandbox.exec(f"mkdir -p {shlex.quote(config.workdir)}", cwd="/", timeout_s=60)
+        if made.error_type is not None or made.return_code != 0:
+            raise SandboxCommandError(
+                f"The agent's workdir {config.workdir!r} could not be created: "
+                f"{made.error_type or made.return_code}: {(made.stderr or made.stdout or '')[-500:]}"
+            )
+        handle = _EpisodeSandbox(sandbox, sidecar=sandbox.sidecar(_DATABASE_SIDECAR))
+        await self._set_up(handle, task, source)
+        return handle, await self.sandboxes.access(key, workdir=config.workdir)
+
+    async def _set_up(
+        self, handle: _EpisodeSandbox, task: BirdInteractTask, source: Path | None, applied_sql: Sequence[str] = ()
+    ) -> None:
+        """Upload the runner, and for SQLite the database, then set up the episode's database in ``handle``."""
+        # The working directory: the container's own, or a fresh host directory for the local provider.
+        result = await handle.exec(["pwd"], timeout_s=60)
+        if result.error_type is not None or result.return_code != 0 or not (result.stdout or "").strip():
+            raise SandboxCommandError(f"pwd failed in the sandbox: {result.error_type or result.return_code}")
+        handle.root = posixpath.join((result.stdout or "").strip(), "bird_interact")
+        await handle.upload(_SANDBOX_RUNNER, handle.path(_SANDBOX_RUNNER.name))
+        setup_request: dict[str, Any] = {
+            "preprocess_sql": task.preprocess_sql,
+            "applied_sql": list(applied_sql),
+            "timeout_seconds": self.config.sql_timeout_seconds,
+            # Only a-Interact has the execute tool, which runs on a working copy.
+            "explore": self.config.mode == "a_interact",
+        }
+        if source is None:
+            handle.database = f"{task.selected_database}_template"
+        else:
+            handle.database = handle.path("episode.sqlite")
+            await handle.upload(source, handle.path(source.name))
+            setup_request["source"] = handle.path(source.name)
+        await self._run_command(handle, "setup", setup_request)
 
     async def _run_command(self, handle: _EpisodeSandbox, command: str, request: dict[str, Any]) -> dict[str, Any]:
         """Run ``grading.py <command>`` in the sandbox and return its JSON result."""
@@ -1066,10 +1203,10 @@ class BirdInteractEnvironmentServer(BaseEnvironmentServerWithTools[BirdInteractR
                 local.write_text(
                     json.dumps(request | {"engine": self.config.database_engine, "database": handle.database})
                 )
-                await handle.sandbox.upload(local, handle.path(name))
+                await handle.upload(local, handle.path(name))
             queries = _command_query_budget(command, request)
-            result = await handle.sandbox.exec(
-                shlex.join(["python3", handle.path(_SANDBOX_RUNNER.name), command, handle.path(name)]),
+            result = await handle.exec(
+                ["python3", handle.path(_SANDBOX_RUNNER.name), command, handle.path(name)],
                 timeout_s=queries * self.config.sql_timeout_seconds + _SANDBOX_COMMAND_SLACK_SECONDS,
             )
         except Exception as error:
