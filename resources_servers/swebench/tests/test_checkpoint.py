@@ -22,7 +22,6 @@ from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest
 from resources_servers.swebench.app import SwebenchResourcesServer, SwebenchResourcesServerConfig
 from resources_servers.swebench.testing.checkpoint_conformance import (
-    FakeSandboxProvider,
     FakeSnapshotProvider,
     check_sandbox_session_checkpoints,
     checkpointing_config,
@@ -82,9 +81,7 @@ class _Swebench(SwebenchResourcesServer):
 def offline(monkeypatch: MonkeyPatch) -> AsyncMock:
     """No Gym config, no multilingual patches, grading sandboxes on a provider of their own, and a grading that
     resolves every patch it is given."""
-    graders = FakeSandboxProvider()
     monkeypatch.setattr("resources_servers.swebench.app.get_global_config_dict", lambda: {})
-    monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_config", lambda *_: graders)
     monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_metadata", lambda *_: {})
     monkeypatch.setattr("resources_servers.swebench.app.patch_swebench_multilingual_sandbox", AsyncMock())
     grading = AsyncMock(return_value={"resolved": True, "completed": True})
@@ -109,6 +106,11 @@ def make_server(provider: Any, global_config: dict, **config: Any) -> _Swebench:
         ),
         server_client=client,
     )
+    if not server.config.private_patch_grader:
+        from resources_servers.swebench.tests.grading_client import connect_patch_grader
+        from resources_servers.swebench.tests.test_app import make_sandbox
+
+        connect_patch_grader(server, make_sandbox)
     server.provider = provider
     return server
 

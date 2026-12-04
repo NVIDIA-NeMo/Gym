@@ -49,6 +49,7 @@ from resources_servers.swebench.swebench_patches import (
     run_instance,
 )
 from resources_servers.swebench.task_data import TaskData
+from resources_servers.swebench.tests.grading_client import connect_patch_grader
 
 
 def make_sandbox(
@@ -178,7 +179,6 @@ class TestApp:
         sandbox = MagicMock()
         sandbox.start_with_setup = AsyncMock(side_effect=lambda spec, setup: sandbox)
         monkeypatch.setattr("resources_servers.swebench.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_config", lambda *_: MagicMock())
         monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_metadata", lambda *_: {})
         monkeypatch.setattr("resources_servers.swebench.app.AsyncSandbox", MagicMock(return_value=sandbox))
         monkeypatch.setattr("resources_servers.swebench.app.patch_swebench_multilingual_sandbox", AsyncMock())
@@ -197,7 +197,8 @@ class TestApp:
                 is_verifying_golden_patch=True,
             )
             server = SwebenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
-            await server._create_sandbox(test_spec)
+            monkeypatch.setattr(SwebenchResourcesServer, "new_task_sandbox", MagicMock(return_value=sandbox))
+            await server._create_sandbox(test_spec, task_session_id="task")
             return sandbox.start_with_setup.await_args.args[0]
 
         # Floored to whole cores; explicit sandbox_config.env keys win over the derived caps.
@@ -318,7 +319,7 @@ class TestApp:
         assert observation.outcome == "sandbox_error"
         assert observation.error_type == "RuntimeError"
 
-    async def test_cleanup_error_is_fail_open_and_observed(self) -> None:
+    async def test_harness_cleanup_leaves_the_borrowed_grader_running(self) -> None:
         sandbox = make_sandbox(stop_error=RuntimeError("stop failed"))
         container = DockerContainer(id="run-id", instance_id="instance-id")
         container._inner_container = sandbox
@@ -326,8 +327,8 @@ class TestApp:
         await container.cleanup()
         observation = container.observation(wall_time_s=2.0, evaluation_completed=True)
 
-        assert observation.outcome == "sandbox_error"
-        assert observation.error_type == "RuntimeError"
+        sandbox.stop.assert_not_awaited()
+        assert observation.outcome == "completed" and observation.error_type is None
 
 
 class TestMultilingualMavenSettings:
@@ -434,6 +435,7 @@ class TestVerdictMasking:
             _, prepare = reference_inputs(VERIFY_BODY)
             server._reference_workspaces["sid"] = SandboxAccess.model_validate(prepare["sandbox_access"])
         if not golden:
+            connect_patch_grader(server, make_sandbox)
             # The agent's sandbox is gone: extracting the patch raises.
             server._session_id_to_sandbox["sid"] = make_sandbox(exec_error=RuntimeError("sandbox lost"))
         response = await server.verify(
@@ -604,12 +606,13 @@ class TestImageAssets:
         )
         request = SimpleNamespace(session={SESSION_ID_KEY: "sid"})
 
+        connect_patch_grader(server, make_sandbox)
         await server.seed_session(request, SWEBenchSeedSessionRequest.model_validate(CHART_ROW))
         await server.verify(request, SWEBenchVerifyRequest.model_validate(CHART_ROW))
 
-        seed_call, verify_call = create.await_args_list
-        assert "test_assets" not in seed_call.kwargs
-        assert [asset.content for asset in verify_call.kwargs["test_assets"]] == [PNG_A, PNG_B]
+        assert "test_assets" not in create.await_args.kwargs
+        grading_input = SWEBenchVerifyRequest.model_validate(server.server_client.post.await_args.kwargs["json"])
+        assert [asset.content for asset in grading_input.test_assets()] == [PNG_A, PNG_B]
 
     async def test_the_verifier_sandbox_setup_uploads_each_test_asset(self, monkeypatch: MonkeyPatch) -> None:
         sandbox = MagicMock()
@@ -625,7 +628,6 @@ class TestImageAssets:
         sandbox.start_with_setup = AsyncMock(side_effect=start_with_setup)
         sandbox.upload = AsyncMock(side_effect=upload)
         monkeypatch.setattr("resources_servers.swebench.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_config", lambda *_: MagicMock())
         monkeypatch.setattr("resources_servers.swebench.app.resolve_provider_metadata", lambda *_: {})
         monkeypatch.setattr("resources_servers.swebench.app.AsyncSandbox", MagicMock(return_value=sandbox))
         monkeypatch.setattr("resources_servers.swebench.app.patch_swebench_multilingual_sandbox", AsyncMock())
@@ -634,12 +636,10 @@ class TestImageAssets:
         )
         server = make_server()
 
-        await server._create_sandbox(test_spec)
+        await server._prepare_image(sandbox, test_spec, ())
         assert uploaded == {}
 
-        await server._create_sandbox(
-            test_spec, test_assets=SWEBenchVerifyRequest.model_validate(CHART_ROW).test_assets()
-        )
+        await server._prepare_image(sandbox, test_spec, SWEBenchVerifyRequest.model_validate(CHART_ROW).test_assets())
         assert uploaded == {
             "/tmp/nemo-gym-swebench-test-asset-0": PNG_A,
             "/tmp/nemo-gym-swebench-test-asset-1": PNG_B,

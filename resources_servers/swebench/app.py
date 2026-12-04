@@ -32,8 +32,8 @@ from swebench.harness.run_evaluation import make_test_spec
 from swebench.harness.test_spec.test_spec import LATEST, TestSpec
 
 from docker.models.containers import ExecResult
-from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import get_global_config_dict
+from nemo_gym.client import SESSION_ID_KEY, get_response_json, raise_for_status
+from nemo_gym.config import EnvironmentServerRef, get_global_config_dict
 from nemo_gym.core import (
     SESSION_LOST,
     VERIFIER_ERROR,
@@ -48,7 +48,6 @@ from nemo_gym.sandbox import (
     SandboxResources,
     SandboxSpec,
     cpu_cap_env,
-    resolve_provider_config,
     resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
@@ -114,6 +113,9 @@ def restore_test_assets_from_staging(test_spec: TestSpec, assets: Sequence[SWEBe
 
 class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServerConfig):
     is_verifying_golden_patch: bool = False
+    submitted_patch_grader: bool = False
+    grading_environment_server: EnvironmentServerRef | None = None
+
     apply_anti_cheating: bool = True
     # Write the Maven Central mirror to ~/.m2/settings.xml in the eval sandbox. Turn off for providers
     # that mount their own read-only settings.xml, e.g. one that already mirrors Maven Central.
@@ -134,8 +136,12 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
 
     clear_swebench_debug_logs: bool = True
 
+    @property
+    def private_patch_grader(self) -> bool:
+        return self.is_verifying_golden_patch or self.submitted_patch_grader
+
     def model_post_init(self, context: Any, /) -> None:
-        if not self.is_verifying_golden_patch and not self.sandbox_provider:
+        if not self.private_patch_grader and not self.sandbox_provider:
             raise ValueError("A checkpointed SWE-bench task deployment requires sandbox_provider")
         if self.is_verifying_golden_patch and self.clear_swebench_debug_logs:
             print("Turning off logs clear since `is_verifying_golden_patch=true`")
@@ -218,7 +224,8 @@ def resolved_without_openlayers_rendering_only(tasks: list[list[dict[str, Any]]]
 
 
 class SWEBenchVerifyRequest(SWEBenchInstanceRequest, BaseVerifyRequest):
-    pass
+    # Set by the task service when it sends a captured patch to its independent grading episode.
+    capture_failed: bool = Field(default=False, exclude=True)
 
 
 class SWEBenchVerifyResponse(BaseVerifyResponse):
@@ -251,7 +258,6 @@ class DockerContainer(BaseModel):
     instance_id: str
 
     _inner_container: AsyncSandbox
-    _borrowed: bool = False
     _eval_return_code: Optional[int] = None
     _sandbox_error_type: Optional[str] = None
 
@@ -333,14 +339,7 @@ class DockerContainer(BaseModel):
             raise
 
     async def cleanup(self) -> None:
-        if self._borrowed:
-            # The Environment Server closes the verifier after collecting its result.
-            return
-        try:
-            await self._inner_container.stop()
-        except Exception as exc:
-            self._sandbox_error_type = self._sandbox_error_type or type(exc).__name__
-            print("Failed to stop verification sandbox", format_exc(), file=sys.stderr)
+        """Complete the harness cleanup hook. The Environment Server releases the workspace after verify returns."""
 
     def observation(self, *, wall_time_s: float, evaluation_completed: bool) -> SandboxObservation:
         handle = self._inner_container._handle
@@ -408,8 +407,8 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
     checkpoint_verify: ClassVar[StepType] = "replay"
 
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
-        # Golden-patch grading seeds no episode sessions, so it has nothing to checkpoint.
-        if self.config.is_verifying_golden_patch:
+        # Its caller can replay a grading episode from the captured or reference patch.
+        if self.config.private_patch_grader:
             return "restart_only"
         return super().checkpoint_mode_in_effect()
 
@@ -418,6 +417,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
 
         self._session_id_to_seed_head: Dict[str, str] = dict()
         self._reference_workspaces: dict[str, SandboxAccess] = {}
+        self._grading_started: dict[str, float] = {}
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
         return resolved_without_openlayers_rendering_only(tasks)
@@ -429,15 +429,11 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         self,
         test_spec: TestSpec | RowTestSpec,
         *,
-        test_assets: Sequence[SWEBenchTestAsset] = (),
-        task_session_id: str | None = None,
-        verifier_session_id: str | None = None,
+        task_session_id: str,
     ) -> AsyncSandbox:
-        """Start a sandbox from the instance image. ``test_assets`` are uploaded for the evaluation script only: the
-        agent's sandbox must not hold the hidden tests' reference files."""
+        """Start a checkpointed task sandbox without the verifier's hidden test assets."""
         # TODO @bxyu-nvidia: Refactor this after Hemil's swap from Python dataclass to Pydantic BaseModel
         global_config_dict = get_global_config_dict()
-        resolved_sandbox_provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
         provider_default_metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config_dict)
         resources = dict(self.config.sandbox_config.get("resources", {}))
 
@@ -467,16 +463,9 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
             entrypoint=None,
             provider_options=self.config.sandbox_config.get("provider_options", {}),
         )
-        if task_session_id is not None:
-            # On the provider every task sandbox shares, and registered for the session and its checkpoints.
-            eval_sandbox = self.new_task_sandbox(task_session_id, eval_sandbox_spec)
-        else:
-            eval_sandbox = AsyncSandbox(resolved_sandbox_provider)
-        if verifier_session_id is not None:
-            self._verifier_sandboxes[verifier_session_id] = eval_sandbox
-
+        eval_sandbox = self.new_task_sandbox(task_session_id, eval_sandbox_spec)
         await eval_sandbox.start_with_setup(
-            eval_sandbox_spec, lambda sandbox: self._prepare_image(sandbox, test_spec, test_assets)
+            eval_sandbox_spec, lambda sandbox: self._prepare_image(sandbox, test_spec, ())
         )
         return eval_sandbox
 
@@ -542,7 +531,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         An episode seed returns ``sandbox_access`` with the serialized task sandbox and the image's working
         directory; an agent-run seed returns the sandbox handle.
         """
-        if self.config.is_verifying_golden_patch:
+        if self.config.private_patch_grader:
             if not isinstance(body, ResourcesSeedSessionRequest):
                 raise HTTPException(422, "Reference grading requires an Environment Server episode")
             return await self._seed_reference(request, body)
@@ -588,7 +577,8 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                         prepare=True,
                     ),
                 )
-                self._open_task_sessions[session_id] = monotonic() + self._session_lifetime_s()
+                self._grading_started[session_id] = monotonic()
+                self._open_task_sessions[session_id] = self._grading_started[session_id] + self._session_lifetime_s()
             request.session[SESSION_ID_KEY] = session_id
             return record.response
 
@@ -596,7 +586,7 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         """Bind the private reference grader before receiving its verification call."""
         async with self._locked_task_session(body.resources_session_id) as record:
             if (
-                not self.config.is_verifying_golden_patch
+                not self.config.private_patch_grader
                 or record.seed is None
                 or (record.seed.episode_id, record.seed.task_id, record.seed.task_data)
                 != (body.episode_id, body.task_id, body.task_data)
@@ -646,6 +636,7 @@ Stderr:
     def _forget_task_sandbox_state(self, session_id: str) -> None:
         self._session_id_to_seed_head.pop(session_id, None)
         self._reference_workspaces.pop(session_id, None)
+        self._grading_started.pop(session_id, None)
 
     def _export_task_sandbox_state(self, session_id: str) -> dict[str, JsonValue]:
         # The commit a restored session's patch is captured against.
@@ -660,7 +651,7 @@ Stderr:
         """Grade the resources-owned sandbox, reusing the patch and verdict on an episode session's retries."""
 
         async def grade() -> SWEBenchVerifyResponse:
-            if not self.config.is_verifying_golden_patch:
+            if not self.config.private_patch_grader:
                 return await self._verify(request, body)
             access = self._reference_workspaces.get(request.session[SESSION_ID_KEY])
             if access is None:
@@ -675,8 +666,23 @@ Stderr:
             body,
             verify=grade,
             lost_response=lambda reason, failure_kind: _lost_session_response(body, reason, failure_kind=failure_kind),
-            allow_seedless=self.config.is_verifying_golden_patch,
+            allow_seedless=self.config.private_patch_grader,
         )
+
+    async def _grade_captured_patch(
+        self, body: SWEBenchVerifyRequest, model_patch: str, *, patch_extraction_failed: bool
+    ) -> SWEBenchVerifyResponse:
+        """Grade the immutable capture in a private episode. A retry creates a fresh grader."""
+        environment = self.config.grading_environment_server
+        if environment is None:
+            raise RuntimeError("SWE-bench patch grading requires grading_environment_server")
+        reply = await self.server_client.post(
+            server_name=environment.name,
+            url_path="/reverify",
+            json=body.model_dump(mode="json") | {"patch": model_patch, "capture_failed": patch_extraction_failed},
+        )
+        await raise_for_status(reply)
+        return SWEBenchVerifyResponse.model_validate(await get_response_json(reply))
 
     async def _verify(
         self, request: Request, body: SWEBenchVerifyRequest, *, grader: AsyncSandbox | None = None
@@ -684,7 +690,7 @@ Stderr:
         session_id = request.session[SESSION_ID_KEY]
         test_spec = self._make_test_spec(body)
         patch_extraction_failed = False
-        if self.config.is_verifying_golden_patch:
+        if self.config.private_patch_grader:
             model_patch = body.patch
         else:
 
@@ -717,15 +723,12 @@ Stderr:
             # A failed stop of an episode session retains the handle and captured patch for a retry.
             await self.stop_task_sandbox_after_capture(session_id)
 
-        verifier_sandbox_lifecycle_started_at = monotonic()
         if grader is None:
-            eval_sandbox = await self._create_sandbox(
-                test_spec, test_assets=body.test_assets(), verifier_session_id=session_id
-            )
-            self._verifier_sandboxes[session_id] = eval_sandbox
-        else:
-            eval_sandbox = grader
-            await self._prepare_image(grader, test_spec, body.test_assets())
+            return await self._grade_captured_patch(body, model_patch, patch_extraction_failed=patch_extraction_failed)
+        patch_extraction_failed = self.config.submitted_patch_grader and body.capture_failed
+        verifier_sandbox_lifecycle_started_at = self._grading_started.get(session_id, monotonic())
+        eval_sandbox = grader
+        await self._prepare_image(grader, test_spec, body.test_assets())
         eval_sandbox_start_time_taken = monotonic() - verifier_sandbox_lifecycle_started_at
 
         # One run id per grading: run_instance returns a report.json it finds in the run's log directory, so a verify
@@ -733,7 +736,6 @@ Stderr:
         run_id = f"{session_id}-{uuid4().hex[:8]}"
         mock_container = DockerContainer(id=run_id, instance_id=test_spec.instance_id)
         mock_container._inner_container = eval_sandbox
-        mock_container._borrowed = grader is not None
 
         # Res has 2 keys: completed (whether evaluation completed or not), resolved (whether the issue is resolved)
         start_time = time()

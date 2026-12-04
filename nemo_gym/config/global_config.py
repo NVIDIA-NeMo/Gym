@@ -1544,6 +1544,47 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def _place_swe_patch_graders(self, config: DictConfig) -> None:
+        """Give each SWE deployment an independent workspace and session for grading captured patches."""
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            resource = (instance.get("resources_servers") or {}).get("swebench")
+            if not isinstance(resource, DictConfig) or not resource.get("entrypoint"):
+                continue
+            if (
+                resource.get("is_verifying_golden_patch")
+                or resource.get("submitted_patch_grader")
+                or resource.get("grading_environment_server")
+            ):
+                continue
+            if not resource.get("sandbox_provider"):
+                continue
+            grading_resources = f"{name}_patch_grader"
+            grading_environment = f"{name}_patch_environment"
+            if grading_resources in config or grading_environment in config:
+                raise ConfigError(f"{name}: configure grading_environment_server to use an existing patch grader")
+            # The grader inherits the resolved evaluation recipe. Dataset and runtime bindings belong to
+            # the task service. The two independently deployed servers must never share a worker port.
+            grader = deepcopy(resource)
+            with open_dict(grader):
+                for key in ("datasets", "allowed_agents", "host", "port", "sandbox_checkpoint"):
+                    grader.pop(key, None)
+                grader.submitted_patch_grader = True
+                grader.num_workers = 1  # The prepare and verify calls use one cookie-bound session.
+            with open_dict(config):
+                config[grading_resources] = {"resources_servers": {"swebench": grader}}
+                config[grading_environment] = {
+                    "environment_servers": {
+                        "legacy_agent": {
+                            "entrypoint": "app.py",
+                            "resources_server": {"type": "resources_servers", "name": grading_resources},
+                        }
+                    }
+                }
+            with open_dict(resource):
+                resource.grading_environment_server = {"type": "environment_servers", "name": grading_environment}
+
     def _place_task_sandboxes(self, config: DictConfig) -> None:
         """Bind each task image recipe to its Environment Server after composition and CLI overrides."""
         agents = {agent.name: agent.server_config for agent in self._agent_instances(config)}
@@ -1562,7 +1603,7 @@ the check."""
             if (
                 block is None
                 and (classic := entries.get("swebench")) is not None
-                and classic.get("is_verifying_golden_patch")
+                and (classic.get("is_verifying_golden_patch") or classic.get("submitted_patch_grader"))
             ):
                 block = classic
             if isinstance(block, DictConfig) and block.get("sandbox_provider"):
@@ -2157,6 +2198,7 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
+        self._place_swe_patch_graders(global_config_dict)
         self._place_task_sandboxes(global_config_dict)
         self._place_session_harness_sandboxes(global_config_dict)
 

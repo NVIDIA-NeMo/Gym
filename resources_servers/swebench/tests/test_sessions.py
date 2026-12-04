@@ -25,6 +25,7 @@ from nemo_gym.server_runtime import (
     ResourcesSessionConflictError,
 )
 from resources_servers.swebench import app as mod
+from resources_servers.swebench.tests.grading_client import connect_patch_grader
 from resources_servers.swebench.tests.test_app import VERIFY_BODY
 
 
@@ -81,20 +82,18 @@ def session_server(monkeypatch: pytest.MonkeyPatch):
         return_value=SimpleNamespace(repo="repo", base_commit="base", instance_id="task")
     )
 
-    verifiers = [verifier]
-
-    async def create(test_spec, *, test_assets=(), task_session_id=None, verifier_session_id=None):
-        if verifier_session_id is not None and verifiers[-1].provider.closed:
-            # A retry gets a new verifier, as a real create does, on the same provider so the test counts its stops.
-            verifiers.append(_sandbox(provider=verifier.provider))
-        sandbox = verifiers[-1] if verifier_session_id is not None else task
-        if task_session_id is not None:
-            server._session_id_to_sandbox[task_session_id] = sandbox
-        if verifier_session_id is not None:
-            server._verifier_sandboxes[verifier_session_id] = sandbox
-        return sandbox
+    async def create(test_spec, *, task_session_id):
+        server._session_id_to_sandbox[task_session_id] = task
+        return task
 
     server._create_sandbox = AsyncMock(side_effect=create)
+
+    def workspace():
+        return _sandbox(provider=verifier.provider) if verifier.provider.closed else verifier
+
+    private_grader = connect_patch_grader(server, workspace)
+    private_grader._make_test_spec = server._make_test_spec
+    private_grader._prepare_image = AsyncMock()
     grader = AsyncMock(return_value={"completed": True, "resolved": True})
     monkeypatch.setattr(mod, "run_instance", grader)
     return server, task, verifier, grader
@@ -415,7 +414,7 @@ async def test_verifier_failure_releases_verifier_and_can_retry_saved_patch(sess
     await server.close_resources_session(_request(), _close())
 
 
-async def test_close_waits_for_verification_and_keeps_failed_verifier_teardown(session_server):
+async def test_close_waits_for_the_grading_episode_to_release_its_workspace(session_server):
     server, _, verifier, grader = session_server
     await server.seed_session(_request(), _seed())
     started = asyncio.Event()
@@ -427,7 +426,6 @@ async def test_close_waits_for_verification_and_keeps_failed_verifier_teardown(s
         return {"completed": True, "resolved": True}
 
     grader.side_effect = grade
-    verifier.provider.on_close.side_effect = [RuntimeError("stop failed"), RuntimeError("stop still failed"), None]
     async with asyncio.timeout(2):
         verification = asyncio.create_task(
             server.verify(_request(), mod.SWEBenchVerifyRequest.model_validate(VERIFY_BODY))
@@ -438,12 +436,9 @@ async def test_close_waits_for_verification_and_keeps_failed_verifier_teardown(s
         assert not close.done()
         finish.set()
         assert (await verification).reward == 1
-        with pytest.raises(RuntimeError, match="stop still failed"):
-            await close
-    assert server._verifier_sandboxes["session"] is verifier
-    assert server._task_session_fences.get("session") is None
-    await server.close_resources_session(_request(), _close())
-    assert not server._verifier_sandboxes
+        await close
+    verifier.provider.on_close.assert_awaited_once()
+    assert not server._task_sessions
 
 
 async def test_shutdown_stops_abandoned_task_and_retains_failure(session_server):
@@ -495,7 +490,6 @@ def _start_through_the_real_create_sandbox(server, monkeypatch: pytest.MonkeyPat
         repo="repo", base_commit="base", instance_id="task", instance_image_key="image:key"
     )
     monkeypatch.setattr(mod, "get_global_config_dict", lambda: {})
-    monkeypatch.setattr(mod, "resolve_provider_config", lambda *_: MagicMock())
     monkeypatch.setattr(mod, "resolve_provider_metadata", lambda *_: {})
     monkeypatch.setattr(mod, "AsyncSandbox", MagicMock(return_value=box))
 
@@ -602,21 +596,18 @@ async def test_task_sandbox_that_fails_to_start_stays_owned_for_a_close_retry(se
     assert not server._session_id_to_sandbox and not server._task_sessions
 
 
-async def test_verifier_sandbox_that_fails_to_start_is_stopped(session_server, monkeypatch):
+async def test_grader_allocation_failure_retries_the_captured_patch(session_server):
     server, task, _, grader = session_server
     await server.seed_session(_request(), _seed())
-    box = _sandbox()
-    box.start_with_setup = AsyncMock(side_effect=RuntimeError("verifier create failed"))
-    _start_through_the_real_create_sandbox(server, monkeypatch, box)
+    submit = server.server_client.post.side_effect
+    server.server_client.post.side_effect = RuntimeError("verifier create failed")
     body = mod.SWEBenchVerifyRequest.model_validate(VERIFY_BODY)
     with pytest.raises(RuntimeError, match="verifier create failed"):
         await server.verify(_request(), body)
-    box.provider.on_close.assert_awaited_once()
-    assert not server._verifier_sandboxes
     grader.assert_not_awaited()
-    # The patch was saved before the task sandbox stopped, so the retry grades it without a task sandbox.
+    # The patch was saved before the task sandbox stopped, so a fresh grading episode can retry it.
     task.provider.on_close.assert_awaited_once()
-    server._create_sandbox = AsyncMock(side_effect=lambda *a, **k: _sandbox())
+    server.server_client.post.side_effect = submit
     result = await server.verify(_request(), body)
     assert result.reward == 1 and result.model_patch == PATCH
 
@@ -659,9 +650,9 @@ async def test_episode_seed_withholds_the_test_assets_from_the_task_sandbox_and_
     await server.seed_session(_request(), seed)
     await server.verify(_request(), mod.SWEBenchVerifyRequest.model_validate(CHART_ROW))
 
-    seed_call, verify_call = server._create_sandbox.await_args_list
-    assert "test_assets" not in seed_call.kwargs
-    assert [asset.content for asset in verify_call.kwargs["test_assets"]] == [PNG_A, PNG_B]
+    assert "test_assets" not in server._create_sandbox.await_args.kwargs
+    grading_input = mod.SWEBenchVerifyRequest.model_validate(server.server_client.post.await_args.kwargs["json"])
+    assert [asset.content for asset in grading_input.test_assets()] == [PNG_A, PNG_B]
 
 
 EXAMPLE_ROWS = [
