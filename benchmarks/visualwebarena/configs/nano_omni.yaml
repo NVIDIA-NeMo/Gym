@@ -11,3 +11,8 @@ policy_model:
     vllm_model:
       chat_template_kwargs:
         truncate_history_thinking: false
+
+visualwebarena_benchmark_agent:
+  responses_api_agents:
+    web_agent:
+      nano_omni_stop_at_step_budget: true
