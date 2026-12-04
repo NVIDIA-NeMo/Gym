@@ -101,6 +101,14 @@ name, a sandbox with glibc older than 2.28 (no attempt can change the image), an
 `inherit` for a borrowed sandbox, whose network belongs to its owner. `SandboxAccess.env` is applied to every bash
 command.
 
+### Model server sidecar
+
+For an agent session that borrows a Harbor task sandbox, `model_sidecar` serves the policy model from a sidecar of
+that sandbox. Set it on the Harbor server and on the agent to the same mapping. Mini-SWE calls the model at the
+provider's task-local address and waits for the model listener before activation.
+[Sandboxes](../../fern/versions/latest/pages/infrastructure/sandbox/index.mdx#model-server-sidecar) has the
+requirements and an owner and agent example.
+
 ### Installation
 
 The runtime is installed at seed, before the activation, with

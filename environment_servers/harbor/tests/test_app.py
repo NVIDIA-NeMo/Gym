@@ -4306,6 +4306,7 @@ def test_server_config_holds_only_deployment_settings():
         "agent_outcome_policy",
         "tasksets",
         "sandbox_provider",
+        "model_sidecar",
         "sandbox_ready_timeout_s",
         "sandbox_ttl_slack_s",
         "sandbox_provider_options",

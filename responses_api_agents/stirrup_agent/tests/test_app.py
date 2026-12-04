@@ -131,7 +131,11 @@ async def _run_episode(config, body, report=None, *, execute_error=None, artifac
     state = SimpleNamespace(
         request=SimpleNamespace(episode_id=EpisodeId(rollout_id="rollout", attempt=0)),
         session=SimpleNamespace(
-            workdir="/root", stop_request_path="/tmp/stop-requested", artifacts=artifacts, expired=False
+            workdir="/root",
+            stop_request_path="/tmp/stop-requested",
+            artifacts=artifacts,
+            expired=False,
+            model_sidecar=None,
         ),
         tool_access=DirectHTTPToolAccess(name="tools", required=True, base_url="http://resources:8000"),
         resources_cookies={},
@@ -470,6 +474,7 @@ class TestApp:
                 expired=True,
                 expire_reason="task_ended",
                 expire_completed=completed,
+                model_sidecar=None,
             ),
             tool_access=None,
             resources_cookies={},

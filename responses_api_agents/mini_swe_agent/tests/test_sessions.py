@@ -12,18 +12,21 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
     ROLLOUT_STOP_METADATA_KEY,
+    AgentCloseSessionRequest,
     AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionSetupError,
+    ModelSidecarConfig,
     SandboxSession,
     check_agent_seed_rejected,
 )
+from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.data.tasks.harbor import HarborMCPServer
@@ -1228,3 +1231,121 @@ async def test_a_network_policy_the_provider_cannot_enforce_closes_the_provider(
         await agent._seed_agent_session_state(seed(sandbox_access=None))
     sandbox.provider.aclose.assert_awaited_once()
     sandbox.box.start.assert_not_awaited()
+
+
+async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent, sandbox, monkeypatch):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    events = []
+    sandbox.box.disconnect = AsyncMock(side_effect=lambda **kwargs: events.append("disconnect"))
+    sidecar = SimpleNamespace(
+        base_url="http://gym-model:19001/ng-rollout/rollout/v1",
+        local_url=lambda url: sidecar.base_url,
+        shutdown=AsyncMock(side_effect=lambda: events.append("shutdown")),
+    )
+    bootstrap = AsyncMock(return_value=sidecar)
+    monkeypatch.setattr(app_module, "start_model_sidecar", bootstrap)
+    host_url = MagicMock(return_value="http://host.invalid/ng-rollout/episode/v1")
+    monkeypatch.setattr(MiniSWEAgent, "resolve_model_base_url", host_url)
+
+    state = await agent._seed_agent_session_state(seed())
+    bootstrap.assert_awaited_once()
+    assert bootstrap.await_args.args[0] is sandbox.box
+    assert bootstrap.await_args.kwargs["rollout_id"] == state.request.episode_id.capture_key
+    kwargs = agent._activation_payload(state, body(), timeout=60)["config"]["model"]["model_kwargs"]
+    assert kwargs["api_base"] == sidecar.base_url
+    assert kwargs["extra_headers"]["x-session-id"] == state.request.episode_id.capture_key
+    await asyncio.gather(state.close(10), state.close(10))
+    assert events == ["shutdown", "disconnect"]
+
+
+@pytest.mark.parametrize("skip_capture", [False, True])
+async def test_sidecar_rejects_training_token_capture_before_seed(agent, sandbox, skip_capture):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    from nemo_gym.core import skip_token_capture_context
+
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True, "all_agents": True}}
+    with skip_token_capture_context(skip_capture):
+        with pytest.raises(AgentSeedRejectedError, match="cannot export training-token capture"):
+            await agent._seed_agent_session_state(seed())
+
+
+async def test_failed_sidecar_shutdown_is_reported_with_its_type_and_keeps_the_outcome(agent, sandbox, monkeypatch):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
+    )
+    sandbox.box.disconnect = AsyncMock()
+    sidecar = ModelSidecar(
+        "http://gym-model:19001",
+        19000,
+        "rollout",
+        AsyncMock(side_effect=ModelSidecarError("Model sidecar shutdown failed (1)")),
+    )
+    monkeypatch.setattr(app_module, "start_model_sidecar", AsyncMock(return_value=sidecar))
+    state = await agent._seed_agent_session_state(seed())
+
+    response = await agent._close_agent_session_state(state)
+
+    # The harness ended cleanly, so the lost stop is an observation gap and cleanup stays confirmed.
+    assert response.cleanup_confirmed is True
+    gap = state.session.model_sidecar_gap()
+    assert gap.detail == "ModelSidecarError: Model sidecar shutdown failed (1)"
+    assert [g.code for g in response.agent_observations.gaps].count("model_sidecar_shutdown_failed") == 1
+    assert sidecar._stop.await_count == 1
+    sandbox.box.disconnect.assert_awaited_once()
+
+
+class UnreadyModelSidecar:
+    """A model sidecar whose server never reports ready, and whose stop request arrives or is lost."""
+
+    def __init__(self, *, delivered: bool) -> None:
+        self.delivered = delivered
+        self.stop_requests = 0
+        self.stopped = asyncio.Event()
+
+    def url(self, port: int) -> str:
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local_path, remote_path) -> None:
+        pass
+
+    async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SimpleNamespace:
+        if on_stdout is not None:
+            # The model server, silent until a stop reaches it.
+            await self.stopped.wait()
+        elif "stop" in argv[2]:
+            self.stop_requests += 1
+            if not self.delivered:
+                return SimpleNamespace(stdout=None, stderr="stop request lost", return_code=-1, error_type="sandbox")
+            self.stopped.set()
+        return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["stop-lost", "stop-delivered"])
+async def test_a_sidecar_that_never_gets_ready_is_stopped_once_by_the_failed_seed(
+    agent, sandbox, monkeypatch, delivered
+):
+    agent.config.model_sidecar = ModelSidecarConfig(
+        image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+    )
+    resolved = {"policy_model": {"responses_api_models": {"vllm_model": {"model": "served-model"}}}}
+    monkeypatch.setattr(app_module, "get_global_config_dict", lambda: resolved)
+    sidecar = UnreadyModelSidecar(delivered=delivered)
+    sandbox.box.sidecar = lambda name: sidecar
+    sandbox.box.disconnect = AsyncMock()
+    request, body = Request({"type": "http", "session": {}}), seed()
+
+    with pytest.raises(TimeoutError):
+        await agent.seed_agent_session(request, body)
+    closed = await agent.close_agent_session(
+        request, AgentCloseSessionRequest(agent_session_id=body.agent_session_id, episode_id=body.episode_id)
+    )
+
+    # The failed start's stop is the sidecar's one shutdown, and the close releases the sandbox once.
+    assert sidecar.stop_requests == 1
+    sandbox.box.disconnect.assert_awaited_once()
+    # Delivered or lost, the stop leaves nothing to report beyond the seed's own error.
+    assert closed.cleanup_confirmed is None and closed.agent_observations is None
