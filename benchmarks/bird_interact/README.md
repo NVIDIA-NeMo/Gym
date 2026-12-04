@@ -98,8 +98,13 @@ gym eval run --benchmark bird_interact --model-type vllm_model --split benchmark
 `auto_ontology_agent.yaml` (Lite) and `full_auto_ontology_agent.yaml` (Full) run c-Interact with
 [Auto Ontology](https://github.com/NVIDIA/auto-ontology)'s ReAct agent in place of `simple_agent`, on the
 [`auto_ontology_agent`](../../responses_api_agents/auto_ontology_agent/README.md) Agent Server. For each episode,
-`bird_interact` starts a sandbox from the catalog image (`agent_sandbox`): the release's databases and Auto Ontology's
-catalog of them. It lends the sandbox to the agent at seed and stops it when the episode ends.
+`bird_interact` starts a sandbox group: the agent's container from the catalog image, with the release's databases and
+Auto Ontology's catalog of them, and the task's database as the container's sidecar, which the container cannot reach.
+It lends the container to the agent at seed and stops the group when the episode ends. The group needs OpenSandbox and
+the embedding endpoint's host in `sandbox_config.allowed_hosts` (see `environment_servers/bird_interact/README.md`,
+"Sandbox group"). On Docker, add `++bird_interact_c_interact.environment_servers.bird_interact.sandbox_config=null`
+(`bird_interact_a_interact` for a-Interact): the database then runs in a sandbox of its own, and the agent starts its
+own sandbox from the catalog image.
 Each turn runs one Auto Ontology episode there, with Auto Ontology's prompts and tools (`retrieve`, `run_sql`,
 `submit`) and the server's `ask_user`. The query that Auto Ontology accepts goes to the server's `submit_sql`, which
 grades it as it grades the query of any agent.
