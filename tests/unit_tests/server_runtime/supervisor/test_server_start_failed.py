@@ -253,21 +253,30 @@ def test_a_retried_start_keeps_the_process_telemetry_exporting(
     assert gym_metrics.ROLLOUT_COMPLETED_INSTRUMENT in exported_metric_names
 
 
-@pytest.mark.parametrize("fresh_port_found", [True, False], ids=["second_bind_failed", "no_fresh_port"])
+@pytest.mark.parametrize("give_up", ["second_bind_failed", "no_server_to_move", "port_search_exhausted"])
 def test_a_start_that_gives_up_still_exports_its_telemetry(
-    taken_port: dict, exported_metric_names: list[str], fresh_port_found: bool
+    taken_port: dict, exported_metric_names: list[str], monkeypatch: pytest.MonkeyPatch, give_up: str
 ) -> None:
-    supervisor, _ports = _supervisor_whose_server_binds(taken_port, failures=2)
+    supervisor, ports = _supervisor_whose_server_binds(taken_port, failures=2)
     del supervisor.shutdown
-    if not fresh_port_found:
+    if give_up == "no_server_to_move":
         supervisor._move_to_a_fresh_port = MagicMock(return_value=False)
+    elif give_up == "port_search_exhausted":
+
+        def exhausted(**kwargs) -> int:
+            raise RuntimeError("Unable to find an open port")
+
+        monkeypatch.setattr(env_module, "_find_open_port_using_range", exhausted)
     gym_metrics.record_rollout_completed("success", dispatch_name="judge")
 
+    # The start gives up with the bind failure itself, also when no fresh port was left.
     with pytest.raises(ServerStartFailedError):
         supervisor.start(None)
 
     # Callers reach no shutdown() of their own after a failed start.
     assert gym_metrics.ROLLOUT_COMPLETED_INSTRUMENT in exported_metric_names
+    if give_up == "port_search_exhausted":
+        assert ports == [21001]
 
 
 def test_a_head_server_that_died_ends_the_wait_with_a_typed_failure(monkeypatch: pytest.MonkeyPatch) -> None:
