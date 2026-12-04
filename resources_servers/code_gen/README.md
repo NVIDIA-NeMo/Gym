@@ -74,9 +74,9 @@ providers that cannot enforce it, including Enroot, Apptainer, and bwrap.
 The group starts even for an empty response that would score zero. A provider startup failure at this point
 makes the episode retryable. With checkpointing enabled, an unfinished episode with a planned group replays from
 its input after a crash. Verification retries must preserve the resources session cookie to reach the same worker.
-For a lent sandbox, a retry waits for the original grade or reuses its result within
-`session_close_retry_window_seconds` of completion (300 seconds by default). Cancelling an HTTP request
-leaves that grade running. `unit_tests_time_taken` includes borrowing and any wait on the original grade.
+For a lent sandbox, a retry waits for the original grade or reuses its result until the owner closes the
+resources session. A late request for a closed or missing session is masked. Cancelling an HTTP request
+leaves the original grade running. `unit_tests_time_taken` includes borrowing and any wait on the original grade.
 
 **Migration from Ray:** the Ray execution backend and dependency have been removed. Existing
 `app.py` configurations must supply a sandbox provider and image; there is no local-worker fallback.

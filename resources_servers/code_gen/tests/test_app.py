@@ -21,6 +21,7 @@ import shutil
 import sys
 import zlib
 from pathlib import Path
+from time import sleep
 from typing import Generator
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,6 +33,7 @@ from app import (
     CompCodingVerifyRequest,
     CompCodingVerifyResponse,
 )
+from fastapi import Request
 from fastapi.testclient import TestClient
 from lcb_integration.testing_util import MockStdinWithBuffer
 from omegaconf import OmegaConf
@@ -39,13 +41,16 @@ from pydantic import ValidationError
 from task_data import TaskData
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
-from nemo_gym.client import ServerClient
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
 from nemo_gym.config.global_config import scoped_global_config_dict
 from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR, NeMoGymResponse
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess, SandboxSpec
 from nemo_gym.server_runtime import (
+    CHECKPOINT_CLOSE_FOLLOWS_HEADER,
     NG_SANDBOX_ACCESS_KEY,
+    BaseSeedSessionRequest,
+    ResourcesSeedSessionRequest,
     verifier_observability,
 )
 from nemo_gym.trajectory import VerifierInvocation
@@ -581,6 +586,22 @@ class _LentSandbox:
 class TestLentSandboxVerify:
     """The tests run in the sandbox the Environment Server lends /verify, never in one this server starts."""
 
+    @staticmethod
+    def _seed() -> dict:
+        return {
+            "resources_session_id": "resources-1",
+            "episode_id": {"rollout_id": "rollout-1"},
+            "task_id": {"taskset": "coding", "task_id": "square"},
+            "task_data": {},
+        }
+
+    @pytest.fixture
+    async def loan(self) -> tuple[CompCodingResourcesServer, Request]:
+        server = _make_server()
+        http = Request({"type": "http", "session": {}})
+        await server.seed_session(ResourcesSeedSessionRequest.model_validate(self._seed()), request=http)
+        return server, http
+
     def _lent_request(self, code: str = "n=int(input())\nprint(n*n)") -> CompCodingVerifyRequest:
         body = _verify_request(code).model_dump(mode="json") | {NG_SANDBOX_ACCESS_KEY: _ACCESS}
         return CompCodingVerifyRequest.model_validate(body)
@@ -604,7 +625,7 @@ class TestLentSandboxVerify:
         shutil.which("docker") is None or not os.environ.get("CODE_GEN_SANDBOX_IMAGE"),
         reason="needs Docker and the code_gen verifier image",
     )
-    async def test_docker_grades_a_solution_in_the_lent_sandbox(self) -> None:
+    async def test_docker_grades_a_solution_in_the_lent_sandbox(self, loan) -> None:
         image = os.environ["CODE_GEN_SANDBOX_IMAGE"]
         root = Path(__file__).resolve().parents[3]
         config = OmegaConf.load(root / "nemo_gym/sandbox/providers/docker/configs/docker.yaml")
@@ -617,16 +638,17 @@ class TestLentSandboxVerify:
                 ),
                 workdir="/tmp",
             )
-            server = _make_server(sandbox_config={"image": image})
+            server, http = loan
+            server.config.sandbox_config.image = image
             with scoped_global_config_dict(config):
                 for solution, expected in [("n = int(input())\nprint(n*n)", 1), ("print(0)", 0)]:
                     request = _verify_request(solution)
                     request.ng_sandbox_access = access
-                    grade = await server.verify(request)
+                    grade = await server.verify(request, http)
                     assert grade.reward == expected and not grade.mask_sample
             assert (await owner.exec("true")).return_code == 0
 
-    async def test_grades_in_the_borrowed_sandbox_and_releases_it(self, monkeypatch) -> None:
+    async def test_grades_in_the_borrowed_sandbox_and_releases_it(self, monkeypatch, loan) -> None:
         lent = _LentSandbox()
         borrowed, calls = [], []
 
@@ -640,7 +662,8 @@ class TestLentSandboxVerify:
 
         monkeypatch.setattr(code_gen_app, "borrow", _borrow)
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
-        res = await _make_server().verify(self._lent_request())
+        server, http = loan
+        res = await server.verify(self._lent_request(), http)
 
         assert res.reward == 1.0 and not res.mask_sample
         assert borrowed == [SandboxAccess.model_validate(_ACCESS)]
@@ -649,7 +672,7 @@ class TestLentSandboxVerify:
         assert lent.disconnected == 1
         assert NG_SANDBOX_ACCESS_KEY not in res.model_dump()
 
-    async def test_an_assertion_task_with_limits_grades_in_the_borrowed_sandbox(self, monkeypatch) -> None:
+    async def test_an_assertion_task_with_limits_grades_in_the_borrowed_sandbox(self, monkeypatch, loan) -> None:
         # A task's own format and limits apply in the lent sandbox as in a fresh one.
         lent = _LentSandbox()
         calls = []
@@ -671,7 +694,8 @@ class TestLentSandboxVerify:
         request.verifier_metadata["unit_tests"] = {"type": "assertions", "tests": ["assert f(1) == 1"]}
         request.verifier_metadata["resource_limits"] = {"time_limit_s": 2, "memory_limit_mb": 256}
 
-        res = await _make_server().verify(request)
+        server, http = loan
+        res = await server.verify(request, http)
 
         assert res.reward == 1.0 and not res.mask_sample
         [(generation, tests, kwargs)] = calls
@@ -680,7 +704,7 @@ class TestLentSandboxVerify:
         assert (kwargs["time_limit_s"], kwargs["memory_limit_mb"]) == (2, 256)
         assert lent.disconnected == 1
 
-    async def test_a_grade_in_a_lent_sandbox_does_not_wait_for_num_processes(self, monkeypatch) -> None:
+    async def test_a_grade_in_a_lent_sandbox_does_not_wait_for_num_processes(self, monkeypatch, loan) -> None:
         async def _borrow(access):
             return _LentSandbox()
 
@@ -689,16 +713,16 @@ class TestLentSandboxVerify:
 
         monkeypatch.setattr(code_gen_app, "borrow", _borrow)
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
-        server = _make_server()
+        server, http = loan
         # num_processes is 1, and a fresh-sandbox grade holds the only slot.
         await server._semaphore.acquire()
         try:
-            res = await asyncio.wait_for(server.verify(self._lent_request()), timeout=5)
+            res = await asyncio.wait_for(server.verify(self._lent_request(), http), timeout=5)
         finally:
             server._semaphore.release()
         assert res.reward == 1.0
 
-    async def test_a_retry_waits_for_the_original_grade_after_disconnect(self, monkeypatch) -> None:
+    async def test_a_retry_waits_for_the_original_grade_after_disconnect(self, monkeypatch, loan) -> None:
         started, finish = asyncio.Event(), asyncio.Event()
         lent = _LentSandbox()
         calls = 0
@@ -712,22 +736,53 @@ class TestLentSandboxVerify:
 
         monkeypatch.setattr(code_gen_app, "borrow", AsyncMock(return_value=lent))
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", grade)
-        server, request = _make_server(), self._lent_request()
-        first = asyncio.create_task(server.verify(request))
+        server, http = loan
+        request = self._lent_request()
+        first = asyncio.create_task(server.verify(request, http))
         await asyncio.wait_for(started.wait(), timeout=5)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        retry = asyncio.create_task(server.verify(request))
+        retry = asyncio.create_task(server.verify(request, http))
         finish.set()
         assert (await retry).reward == 1
-        assert (await server.verify(request)).reward == 1
+        assert (await server.verify(request, http)).reward == 1
         assert calls == lent.disconnected == 1
 
-        different = await server.verify(self._lent_request("print(0)"))
+        different = await server.verify(self._lent_request("print(0)"), http)
         assert different.reward == 0 and not different.mask_sample and calls == 2
 
-    async def test_a_runner_failure_still_releases_the_borrowed_client(self, monkeypatch) -> None:
+    async def test_legacy_seed_without_a_loan_finishes_at_verify(self, monkeypatch) -> None:
+        server = _make_server()
+        session_id = "legacy-cookie"
+        http = Request({"type": "http", "session": {SESSION_ID_KEY: session_id}})
+        await server.seed_session(BaseSeedSessionRequest(), request=http)
+        server._sandbox_target = ({"local": {}}, {})
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", AsyncMock(return_value=([True], None)))
+        assert (await server.verify(_verify_request("print(9)"), http)).reward == 1
+        assert not server.has_session_state(session_id)
+
+    def test_delayed_http_retry_reuses_grade_until_owner_closes_session(self, monkeypatch) -> None:
+        window = 0.01
+        server = _make_server(session_close_retry_window_seconds=window)
+        grader = AsyncMock(side_effect=[([True], None), ([False], None)])
+        monkeypatch.setattr(code_gen_app, "borrow", AsyncMock(return_value=_LentSandbox()))
+        monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", grader)
+        seed = self._seed()
+        body = self._lent_request().model_dump(mode="json") | {NG_SANDBOX_ACCESS_KEY: _ACCESS}
+        with TestClient(server.setup_webserver()) as client:
+            headers = {CHECKPOINT_CLOSE_FOLLOWS_HEADER: "1"}
+            client.post("/seed_session", json=seed).raise_for_status()
+            assert client.post("/verify", json=body, headers=headers).json()["reward"] == 1
+            sleep(2 * window)
+            retried = client.post("/verify", json=body, headers=headers).json()
+            assert retried["reward"] == 1 and not retried["mask_sample"]
+            close = {key: seed[key] for key in ("episode_id", "resources_session_id")}
+            client.post("/close_session", json=close).raise_for_status()
+            assert client.post("/verify", json=body, headers=headers).json()["mask_sample"]
+        grader.assert_awaited_once()
+
+    async def test_a_runner_failure_still_releases_the_borrowed_client(self, monkeypatch, loan) -> None:
         lent = _LentSandbox()
 
         async def _borrow(access):
@@ -738,12 +793,13 @@ class TestLentSandboxVerify:
 
         monkeypatch.setattr(code_gen_app, "borrow", _borrow)
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _failing)
-        res = await _make_server().verify(self._lent_request())
+        server, http = loan
+        res = await server.verify(self._lent_request(), http)
 
         assert res.mask_sample is True and res.failure_kind == VERIFIER_ERROR
         assert lent.disconnected == 1
 
-    async def test_a_failed_release_keeps_the_grade(self, monkeypatch, caplog) -> None:
+    async def test_a_failed_release_keeps_the_grade(self, monkeypatch, caplog, loan) -> None:
         lent = _LentSandbox(disconnect_error=TimeoutError())
 
         async def _borrow(access):
@@ -754,22 +810,26 @@ class TestLentSandboxVerify:
 
         monkeypatch.setattr(code_gen_app, "borrow", _borrow)
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _passing)
-        res = await _make_server().verify(self._lent_request())
+        server, http = loan
+        res = await server.verify(self._lent_request(), http)
 
         assert res.reward == 1.0 and not res.mask_sample
         assert lent.disconnected == 1
         assert "could not release its client" in caplog.text
 
     @pytest.mark.parametrize("error", [ImportError("no provider SDK"), ValueError("no provider block 'sandbox'")])
-    async def test_a_deployment_error_fails_the_request_instead_of_masking_every_sample(self, monkeypatch, error):
+    async def test_a_deployment_error_fails_the_request_instead_of_masking_every_sample(
+        self, monkeypatch, error, loan
+    ):
         async def _borrow(access):
             raise error
 
         monkeypatch.setattr(code_gen_app, "borrow", _borrow)
+        server, http = loan
         with pytest.raises(type(error)):
-            await _make_server().verify(self._lent_request())
+            await server.verify(self._lent_request(), http)
 
-    async def test_a_failed_borrow_masks_the_sample(self, monkeypatch) -> None:
+    async def test_a_failed_borrow_masks_the_sample(self, monkeypatch, loan) -> None:
         async def _borrow(access):
             raise RuntimeError("provider 'docker' cannot reconnect")
 
@@ -778,7 +838,8 @@ class TestLentSandboxVerify:
 
         monkeypatch.setattr(code_gen_app, "borrow", _borrow)
         monkeypatch.setattr(code_gen_app, "check_correctness_in_sandbox", _never)
-        res = await _make_server().verify(self._lent_request())
+        server, http = loan
+        res = await server.verify(self._lent_request(), http)
 
         assert res.mask_sample is True and res.failure_kind == PROVIDER_UNAVAILABLE
         assert "cannot reconnect" in res.failure_reason

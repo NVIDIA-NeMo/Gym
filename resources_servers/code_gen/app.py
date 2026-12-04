@@ -28,6 +28,7 @@ from time import time
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
 from weakref import WeakValueDictionary
 
+from fastapi import Request
 from lcb_integration.extraction_utils import LMStyle, extract_code
 from pydantic import BaseModel, Field, model_validator
 from sandbox_execution import (
@@ -38,6 +39,7 @@ from sandbox_execution import (
 )
 from task_data import AssertionTests, ResourceLimits
 
+from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import PROVIDER_UNAVAILABLE
 from nemo_gym.metrics import (
@@ -50,6 +52,7 @@ from nemo_gym.sandbox import SandboxAccess, resolve_provider_config, resolve_pro
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
+    BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
     ResourcesSeedSessionRequest,
@@ -58,6 +61,7 @@ from nemo_gym.server_runtime import (
     SimpleResourcesServer,
     VerifierMode,
     borrow,
+    lost_session_verification,
     observe_programmatic_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -135,6 +139,7 @@ class CompCodingVerifyResponse(BaseVerifyResponse):
 # Server
 # ----------------------------
 GradeResult = tuple[list[bool | int], dict[str, Any] | None]
+LentGrades = dict[tuple[str, bytes], asyncio.Task[GradeResult]]
 
 
 class CompCodingResourcesServer(SimpleResourcesServer):
@@ -152,8 +157,21 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     def model_post_init(self, context):
         self._semaphore: Semaphore = Semaphore(value=self.config.num_processes)
         self._sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = None
-        self._lent_grades: dict[tuple[str, bytes], asyncio.Task[GradeResult]] = {}
+        self._lent_grades: dict[str, LentGrades] = {}
         self._lent_sandbox_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    def has_session_state(self, session_id: str) -> bool:
+        return session_id in self._lent_grades
+
+    async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
+        self._lent_grades[session_id] = {}
+
+    async def release_session_state(self, session_id: str) -> None:
+        grades = self._lent_grades.get(session_id)
+        if grades:
+            # A disconnected caller can leave a grade running. Drain it before the owner closes the loan.
+            await asyncio.shield(asyncio.gather(*grades.values(), return_exceptions=True))
+        self._lent_grades.pop(session_id, None)
 
     def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's group starts from this server's own image, and a grade writes under its working directory."""
@@ -230,7 +248,34 @@ class CompCodingResourcesServer(SimpleResourcesServer):
 
         return key
 
-    async def verify(self, body: CompCodingVerifyRequest) -> CompCodingVerifyResponse:
+    async def verify(self, body: CompCodingVerifyRequest, request: Request = None) -> CompCodingVerifyResponse:
+        session_id = request.session[SESSION_ID_KEY] if request is not None else None
+        if body.ng_sandbox_access is None:
+            # Standalone re-verification needs no session. A legacy cookie seed ends with its fresh-sandbox verify.
+            if (
+                session_id is not None
+                and self.has_session_state(session_id)
+                and self.session_identity(session_id) is None
+            ):
+                async with self.verifying(session_id) as verification:
+                    if not verification.is_lost:
+                        verification.retain(None)
+                    return await self._verify(body)
+            return await self._verify(body)
+
+        if session_id is not None:
+            queued_at = time()  # Include any wait for another verification on this session.
+            async with self.session_lock(session_id):
+                grades = self._lent_grades.get(session_id)
+                if grades is not None:
+                    return await self._verify(body, grades=grades, session_wait=time() - queued_at)
+        return CompCodingVerifyResponse(
+            **(body.model_dump() | lost_session_verification("code_gen verifier session is closed or missing"))
+        )
+
+    async def _verify(
+        self, body: CompCodingVerifyRequest, *, grades: LentGrades | None = None, session_wait: float = 0.0
+    ) -> CompCodingVerifyResponse:
         model_out = body.response.output_text
         difficulty = (body.verifier_metadata or {}).get("difficulty")
 
@@ -313,15 +358,13 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             ```
             """
 
-            # Measured from here: a fresh sandbox's slot is held, and a grade in a lent sandbox includes borrowing the
-            # sandbox and waiting for an earlier grade in it.
             start_time = time()
 
             grade = self._grader(
                 code, tests, timeout=timeout, memory_limit_mb=memory_limit_mb, task_limits=task_limits
             )
             try:
-                result, metadata = await self._run_tests(body, grade)
+                result, metadata = await self._run_tests(body, grade, grades=grades)
             except SandboxVerificationError as e:
                 # The environment failed, not the policy: exclude the sample rather than score it.
                 LOG.warning("code_gen sandbox verification failed (%s): %s", e.failure_kind, e)
@@ -337,7 +380,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                     limits=limits,
                 )
 
-            unit_tests_time_taken = time() - start_time
+            unit_tests_time_taken = time() - start_time + session_wait
 
         def _grade() -> CompCodingVerifyResponse:
             has_violation = self._has_reasoning_format_violation(body.response)
@@ -395,7 +438,11 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         )
 
     async def _run_tests(
-        self, body: CompCodingVerifyRequest, grade: Callable[..., Awaitable[GradeResult]]
+        self,
+        body: CompCodingVerifyRequest,
+        grade: Callable[..., Awaitable[GradeResult]],
+        *,
+        grades: LentGrades | None,
     ) -> GradeResult:
         access = body.ng_sandbox_access
         if access is None:
@@ -407,7 +454,8 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         sandbox_id = json.dumps(access.connection.model_dump(mode="json"), sort_keys=True)
         inputs = json.dumps([body.response.output_text, body.verifier_metadata], sort_keys=True)
         key = (sandbox_id, hashlib.sha256(inputs.encode()).digest())
-        task = self._lent_grades.get(key)
+        assert grades is not None  # The owner seeded this session before lending its sandbox.
+        task = grades.get(key)
         if task is None:
 
             async def run() -> GradeResult:
@@ -416,14 +464,11 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                     return await self._run_tests_in_lent_sandbox(access, grade)
 
             task = asyncio.create_task(run())
-            self._lent_grades[key] = task
+            grades[key] = task
 
             def finished(done: asyncio.Task[GradeResult]) -> None:
                 if not done.cancelled():
                     done.exception()  # Observe failures even if all HTTP callers disconnected.
-                done.get_loop().call_later(
-                    self.config.session_close_retry_window_seconds, self._lent_grades.pop, key, None
-                )
 
             task.add_done_callback(finished)
         return await asyncio.shield(task)
