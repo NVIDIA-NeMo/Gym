@@ -1727,7 +1727,9 @@ the check."""
             if not isinstance(instance, DictConfig):
                 continue
             for kind, resource in (instance.get("resources_servers") or {}).items():
-                if not resource.get("sandbox_provider"):
+                if resource.get("workspace_environment"):
+                    continue
+                if not resource.get("sandbox_provider") and kind != "vision2code":
                     continue
                 if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
@@ -1735,7 +1737,9 @@ the check."""
                     package, entrypoint = "gdp_pdf", "app.py"
                 elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "opencode_search", "app.py"
-                elif kind in {"job_bench", "workspace_bench"} and resource.get("entrypoint") == "app.py":
+                elif (
+                    kind in {"job_bench", "workspace_bench", "vision2code"} and resource.get("entrypoint") == "app.py"
+                ):
                     package, entrypoint = kind, "app.py"
                 elif kind in variants and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "swe_repository", f"{kind}.py"
@@ -1750,7 +1754,7 @@ the check."""
                     for key, value in settings.items()
                     if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
                 }
-                public_keys = public
+                public_keys = public | {"preparation"} if kind == "vision2code" else public
                 if kind == "opencode_search":
                     cache_keys = {key for key in settings if key.startswith("exa_")}
                     public_keys = public | cache_keys
