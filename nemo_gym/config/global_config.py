@@ -1731,6 +1731,8 @@ the check."""
                     continue
                 if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
+                elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
+                    package, entrypoint = "gdp_pdf", "app.py"
                 elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "opencode_search", "app.py"
                 elif kind in {"job_bench", "workspace_bench"} and resource.get("entrypoint") == "app.py":
