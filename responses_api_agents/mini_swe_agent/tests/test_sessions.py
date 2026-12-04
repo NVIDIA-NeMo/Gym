@@ -232,7 +232,6 @@ async def test_a_borrowed_seed_connects_installs_and_reads_the_task_tools(agent,
 
 
 async def test_an_environment_workspace_serves_the_episodes_mcp_grants(agent, sandbox) -> None:
-
     state = await asyncio.wait_for(
         agent._seed_agent_session_state(seed(tool_accesses=[mcp_grant(required=True)])), timeout=5
     )
