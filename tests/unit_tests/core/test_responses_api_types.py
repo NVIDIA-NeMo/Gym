@@ -1036,15 +1036,62 @@ class TestNeMoGymChatCompletionSchemas:
 
         assert params.model_dump(exclude_unset=True)["messages"][2] == tool_message
 
+    @pytest.mark.parametrize("url", ["file:///clips/segment.mp4", "data:video/mp4;base64,YWJj"])
+    def test_tool_video_urls_survive_request_and_trajectory_validation(self, url: str) -> None:
+        part = {"type": "video_url", "video_url": {"url": url}}
+        tool = {"role": "tool", "tool_call_id": "clip", "content": [part]}
+        assert NeMoGymChatCompletionCreateParamsNonStreaming(messages=[tool]).messages == [tool]
+
+        image = {"type": "image_url", "image_url": {"url": "file:///frames/one.jpg", "detail": "high"}}
+        result = {"call_id": "clip", "type": "function_call_output", "output": [part, image]}
+        canonical = [
+            {"type": "input_video", "video_url": url},
+            {"type": "input_image", "image_url": "file:///frames/one.jpg", "detail": "high"},
+        ]
+        assert NeMoGymResponseCreateParamsNonStreaming(input=[result]).input[0].output == canonical
+        for extra in ({}, {"id": "result", "status": "completed"}):
+            response = NeMoGymResponse.model_validate(_response_with_output([{**result, **extra}]))
+            assert response.model_dump(mode="json", exclude_unset=True)["output"][0]["output"] == canonical
+
+    @pytest.mark.parametrize("source", [None, "", "  ", {}, {"url": ""}, {"url": 5}])
+    def test_tool_video_requires_a_url_in_both_apis(self, source: object) -> None:
+        with pytest.raises(ValidationError, match="non-empty URL"):
+            NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[
+                    {"role": "tool", "tool_call_id": "clip", "content": [{"type": "video_url", "video_url": source}]}
+                ]
+            )
+        part = {"type": "input_video", "video_url": source}
+        result = {"type": "function_call_output", "call_id": "clip", "output": [part]}
+        with pytest.raises(ValidationError, match="non-empty URL"):
+            NeMoGymResponseCreateParamsNonStreaming(input=[result])
+        with pytest.raises(ValidationError, match="non-empty URL"):
+            NeMoGymResponse.model_validate(_response_with_output([{**result, "id": "result", "status": "completed"}]))
+
+    @pytest.mark.parametrize("sources", [{}, {"video": "file:///a.mp4", "video_url": "file:///b.mp4"}])
+    def test_tool_video_requires_exactly_one_source(self, sources: dict) -> None:
+        part = {"type": "input_video", **sources}
+        with pytest.raises(ValidationError, match="exactly one"):
+            NeMoGymResponseCreateParamsNonStreaming(
+                input=[{"type": "function_call_output", "call_id": "a", "output": [part]}]
+            )
+
     @pytest.mark.parametrize(
-        "part",
-        [
-            {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}},
-            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,YWJj"}},
-        ],
-        ids=["audio", "video"],
+        "url",
+        ["data:video/mp4;base64,", "data:image/png;base64,YWJj", "data:video/mp4,YWJj", "file://clip.mp4", "file:///"],
     )
-    def test_tool_message_refuses_other_media_parts(self, part: dict) -> None:
+    def test_tool_video_rejects_malformed_data_and_file_urls(self, url: str) -> None:
+        with pytest.raises(ValidationError, match="tool video"):
+            NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[
+                    {"role": "tool", "tool_call_id": "clip", "content": [{"type": "video_url", "video_url": url}]}
+                ]
+            )
+        with pytest.raises(ValidationError, match="tool video"):
+            NeMoGymFunctionCallOutput(call_id="clip", output=[{"type": "input_video", "video_url": url}])
+
+    def test_tool_message_refuses_audio_parts(self) -> None:
+        part = {"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}}
         tool_message = {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "x"}, part]}
 
         with pytest.raises(ValidationError):

@@ -395,6 +395,48 @@ def read_instruction(path: Path) -> str:
     return "\n".join(lines)
 
 
+def _verifier_network_from_its_environment(path: Path, config: HarborTaskConfig) -> HarborTaskConfig:
+    """``config`` with a restriction on ``[verifier.environment]`` resolved into ``[verifier]``, as Harbor resolves it.
+
+    A ``[verifier.environment]`` makes verification separate. Harbor starts a separate verifier's sandbox under the
+    baseline of ``[verifier.environment]`` and switches to an explicit ``[verifier]`` policy only around grading
+    (``resolve_trial_network_plan``, ``Trial._phase_network_policy``); so ``allow_internet = false`` there alone leaves
+    the verifier without network throughout. Gym applies one policy for the verifier sandbox's whole lifetime, image
+    startup and health checks included: the ``[verifier]`` one, as the sandbox's egress policy at its creation (refused
+    at seed on a provider that cannot enforce one), reported as ``verifier_network``. So the environment's restriction
+    becomes the ``[verifier]`` policy when ``[verifier]`` names none, and the environment is left public. An explicit
+    ``[verifier]`` policy is kept only when it is the environment's (the same mode and ``allowed_hosts`` as written, so
+    Harbor makes no switch either); one Harbor would switch to around grading is refused rather than applied from the
+    sandbox's creation.
+
+    Each table's ``allowed_hosts`` is checked against its own ``network_mode`` first, so hosts on a ``[verifier]``
+    without an allowlist are refused rather than overwritten by the inherited policy. A multi-step task's steps resolve
+    their own verifier environments, so its ``[verifier.environment]`` is kept as written and a restriction there is
+    refused below.
+    """
+    verifier = config.verifier
+    environment = verifier.environment
+    if config.steps or environment is None or environment.network_mode == "public":
+        return config
+    for name, table in (("verifier", verifier), ("verifier.environment", environment)):
+        if table.allowed_hosts and table.network_mode != "allowlist":
+            raise HarborTaskError(f"{path}: [{name}] allowed_hosts is only valid when network_mode='allowlist'")
+    baseline = (environment.network_mode, list(environment.allowed_hosts or []))
+    explicit = (verifier.network_mode, list(verifier.allowed_hosts or []))
+    if verifier.network_mode is not None and explicit != baseline:
+        raise HarborTaskError(
+            f"{path}: the [verifier] network policy (network_mode={explicit[0]!r}, allowed_hosts={explicit[1]}) "
+            f"differs from the restricted [verifier.environment] one (network_mode={baseline[0]!r}, "
+            f"allowed_hosts={baseline[1]}). Harbor starts the separate verifier under [verifier.environment]'s policy "
+            "and switches to [verifier]'s only around grading; Gym applies one policy for the verifier sandbox's whole "
+            "lifetime, so a [verifier] policy that needs that switch is not supported (leave [verifier].network_mode "
+            "unset to inherit the environment's, or set the same policy)"
+        )
+    inherited = {"network_mode": environment.network_mode, "allowed_hosts": environment.allowed_hosts}
+    public = environment.model_copy(update={"network_mode": "public", "allowed_hosts": None})
+    return config.model_copy(update={"verifier": verifier.model_copy(update={**inherited, "environment": public})})
+
+
 def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[str, Any] | None = None) -> HarborTask:
     """Read ``path`` as one task. Raises :class:`HarborTaskError` when it is not one.
 
@@ -433,6 +475,7 @@ def load_task(path: Path, *, root: Path | None = None, image_configs: Mapping[st
         config = apply_dataset_config(config, path.name, dataset)
     except ValueError as exc:
         raise HarborTaskError(str(exc)) from exc
+    config = _verifier_network_from_its_environment(path, config)
 
     phases = {"environment": config.environment, "agent": config.agent, "verifier": config.verifier}
     if config.verifier.environment is not None:

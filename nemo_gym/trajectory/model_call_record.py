@@ -254,6 +254,8 @@ class ModelCallRecord(BaseModel):
     upstream_attempted: Optional[bool] = None
     response_source: Optional[Literal["upstream", "local"]] = None
     upstream_status_code: Optional[int] = None
+    # The status of a failure that the model server raised itself and reported in a stream.
+    local_status_code: Optional[int] = None
     local_response_reason: Optional[str] = None
     failure_report: FailureReport | None = None
     model_operations: list[ModelOperationObservation] | None = None
@@ -347,6 +349,7 @@ def build_model_call_record(exchange: dict[str, Any], *, call_index: int) -> Mod
         upstream_attempted=exchange.get("upstream_attempted"),
         response_source=exchange.get("response_source"),
         upstream_status_code=exchange.get("upstream_status_code"),
+        local_status_code=exchange.get("local_status_code"),
         local_response_reason=exchange.get("local_response_reason"),
         failure_report=exchange.get("failure_report"),
         model_operations=exchange.get("model_operations"),

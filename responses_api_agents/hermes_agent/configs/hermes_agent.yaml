@@ -2,6 +2,8 @@ hermes_agent:
   responses_api_agents:
     hermes_agent:
       entrypoint: app.py
+      hermes_version: null
+      hermes_repo: null
       resources_server: null
       model_server:
         type: responses_api_models
