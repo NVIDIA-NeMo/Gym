@@ -102,7 +102,7 @@ class TestClassConstants:
 
 
 class TestParseVerdict:
-    """Verdict parser mirrors Skills' PhysicsMetrics.is_correct_judgement."""
+    """Verdict parser: the last [Correct] or [Incorrect] token is the verdict."""
 
     def test_correct_yields_true(self) -> None:
         assert PhysicsJudgeResourcesServer._parse_verdict("Judgement: [Correct]") is True
@@ -118,9 +118,16 @@ class TestParseVerdict:
         assert PhysicsJudgeResourcesServer._parse_verdict("[INCORRECT]") is False
 
     def test_correct_takes_precedence_over_incorrect(self) -> None:
-        # Skills checks `\[correct\]` first; if found, returns True even if
-        # the text also contains [incorrect].
+        # The last verdict token wins, so a judge that changes its mind to [Correct] passes.
         assert PhysicsJudgeResourcesServer._parse_verdict("First [Incorrect], but actually [Correct]") is True
+
+    def test_earlier_correct_does_not_override_final_incorrect(self) -> None:
+        text = "It would be [Correct] if the units matched, but they do not. [Incorrect]"
+        assert PhysicsJudgeResourcesServer._parse_verdict(text) is False
+
+    def test_restated_instruction_does_not_count_as_a_verdict(self) -> None:
+        text = "I must respond with either [Correct] or [Incorrect]. The output gives 3 m/s, not 5 m/s.\n[Incorrect]"
+        assert PhysicsJudgeResourcesServer._parse_verdict(text) is False
 
     def test_unparseable_yields_false(self) -> None:
         # Default-to-False, matching Skills' is_correct_judgement(return_none=False).

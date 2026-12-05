@@ -109,11 +109,11 @@ class PhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
     JUDGE_EQUAL_LABEL: ClassVar[str] = "[Correct]"
     JUDGE_NOT_EQUAL_LABEL: ClassVar[str] = "[Incorrect]"
 
-    # Skills' PhysicsMetrics.is_correct_judgement matches `\[correct\]`
-    # case-insensitively; only when absent does it check `\[incorrect\]`,
-    # and the unparseable-default is also False — so the equal-side regex
-    # alone determines the verdict.
-    _RE_EQUAL: ClassVar[re.Pattern] = re.compile(r"\[correct\]", re.IGNORECASE)
+    # Either verdict token, case-insensitive (Skills uses re.IGNORECASE). The
+    # judge's last token is its verdict: a reply that restates the instruction
+    # ("respond with [Correct] or [Incorrect]") or weighs both before deciding
+    # mentions [Correct] on the way to [Incorrect].
+    _RE_VERDICT: ClassVar[re.Pattern] = re.compile(r"\[(correct|incorrect)\]", re.IGNORECASE)
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
@@ -243,14 +243,15 @@ class PhysicsJudgeResourcesServer(LibraryJudgeMathResourcesServer):
 
     @classmethod
     def _parse_verdict(cls, text: str) -> bool:
-        """Return True if the text contains a `[Correct]` verdict, False otherwise.
+        """Return True if the judge's last verdict token is `[Correct]`, False otherwise.
 
-        Mirrors Skills' ``PhysicsMetrics.is_correct_judgement``: ``\\[correct\\]``
-        is checked first (case-insensitive); only when it is absent does the
-        ``\\[incorrect\\]`` check matter — and that branch, plus the
-        unparseable-default branch, both return False.
+        Skills' ``PhysicsMetrics.is_correct_judgement`` returns True when
+        ``[correct]`` appears anywhere, so a reply ending in ``[Incorrect]`` that
+        mentions ``[Correct]`` earlier scored as correct. A reply with neither
+        token stays False, as in Skills.
         """
-        return cls._RE_EQUAL.search(text) is not None
+        verdicts = cls._RE_VERDICT.findall(text)
+        return bool(verdicts) and verdicts[-1].lower() == "correct"
 
     # Override compute_metrics to layer Tier-2 per-domain breakdown on top of
     # math_with_judge's Tier-1 pass@k. _math_score_fn and get_key_metrics are
