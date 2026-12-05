@@ -29,8 +29,14 @@ from time import monotonic
 from traceback import format_exc
 from typing import Annotated, Any
 
-from fastapi import Request
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+from fastapi import Header, Request
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef, get_first_server_config_dict, get_global_config_dict
@@ -40,8 +46,8 @@ from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
     SESSION_LOST,
     VERIFIER_ERROR,
+    VERIFIER_TIMEOUT,
     FailureBoundary,
-    FailureClass,
     FailureReport,
     FailureReportRow,
     NgFailureEvent,
@@ -49,13 +55,13 @@ from nemo_gym.core import (
     RequestFailureLog,
     SandboxFailureDetails,
     StageOutcomePolicyConfig,
-    StagePolicyConfig,
+    VerifierTimeoutDetails,
     choose_stage_outcome,
     current_verifier_invocation_id,
     failure_kinds,
+    failure_report_for,
     observe_failure,
 )
-from nemo_gym.core.outcome_policy import declare_action_kind
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -64,6 +70,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
+    VERIFIER_TIMEOUT_RETRIES_HEADER,
     BaseResourcesServerConfig,
     BaseSeedSessionRequest,
     BaseSeedSessionResponse,
@@ -116,58 +123,6 @@ _MAX_FAILURE_REASON_CHARS = 2000
 _NO_VERDICT_FILE = "Verifier did not produce /logs/verifier/reward.json"
 
 
-# The failure kind of a model patch whose tests the in-sandbox timeout stopped at the task's limit (see
-# ``_verifier_command``).
-TEST_DEADLINE = "deepswe:test_deadline"
-
-
-declare_action_kind(TEST_DEADLINE)
-
-
-def _default_outcome_policy() -> StageOutcomePolicyConfig:
-    """The shared defaults, plus a confirmed test deadline classified as the model's."""
-    return StageOutcomePolicyConfig(
-        classification={"by_stage": {"verification": {"by_failure_kind": {TEST_DEADLINE: FailureClass.MODEL}}}}
-    )
-
-
-def _with_deadline_default(override: object) -> object:
-    """Add this server's boundary default for a confirmed test deadline: it counts as a zero.
-
-    The default is only a default. A rule the deployment wrote for the deadline itself wins, and so does an explicit
-    ``fail`` as the verification stage's default action or for the model's class, which leaves the deadline ungraded.
-    A ``retry`` there is the shared default for inconclusive attempts; a confirmed deadline is never run again, so it
-    does not apply to it.
-    """
-    if isinstance(override, StageOutcomePolicyConfig):
-        override = override.model_dump(exclude_unset=True)
-    if not isinstance(override, dict):
-        return override
-    stages = override.get("by_stage", {})
-    rules = stages.get("verification", {}) if isinstance(stages, dict) else {}
-    if isinstance(rules, StagePolicyConfig):
-        rules = rules.model_dump(exclude_unset=True)
-    if not isinstance(rules, dict):
-        return override
-    kinds = rules.get("by_failure_kind", {})
-    classes = rules.get("by_failure_class", {})
-    if (
-        TEST_DEADLINE in kinds
-        or rules.get("default_action") == OutcomeAction.FAIL
-        or classes.get(FailureClass.MODEL) == OutcomeAction.FAIL
-    ):
-        return override
-    default_rule = {
-        "verification": {**rules, "by_failure_kind": {**kinds, TEST_DEADLINE: OutcomeAction.COUNT_AS_ZERO}}
-    }
-    return {**override, "by_stage": {**stages, **default_rule}}
-
-
-def _overlay_on_defaults(override: object) -> object:
-    """An override on this server's own defaults: the shared ones, the deadline's classification and its zero."""
-    return StageOutcomePolicyConfig.overlay(_default_outcome_policy(), _with_deadline_default(override))
-
-
 class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE = ReverifyMode.UNSUPPORTED
 
@@ -176,9 +131,7 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     is_verifying_golden_patch: bool = False
     task_cpu_multiplier: float = Field(default=2.0, gt=0)
     task_memory_multiplier: float = Field(default=2.0, gt=0)
-    outcome_policy: StageOutcomePolicyConfig = Field(
-        default_factory=lambda: StageOutcomePolicyConfig.model_validate(_overlay_on_defaults({}))
-    )
+    outcome_policy: StageOutcomePolicyConfig = Field(default_factory=StageOutcomePolicyConfig)
 
     sandbox_provider: str
     sandbox_config: dict[str, Any]
@@ -192,17 +145,10 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     logs_dir: Path = Path("resources_servers/deepswe/logs")
     clear_verifier_logs: bool = False
     include_model_patch_in_response: bool = True
-    # A verifier attempt that produced no verdict (no reward.json, or a sandbox that could not be created or run) is
-    # run again on a fresh sandbox with the same collected patch, at most this many more times. A malformed verdict,
-    # a reported command deadline and a conclusive result are not run again; a patch that breaks the
-    # test script leaves no verdict every time, so after the bound the outcome stays masked as before.
+    # Extra attempts on fresh sandboxes for the same patch when verification is inconclusive or policy retries a
+    # confirmed deadline. A malformed verdict ends verification. A patch that leaves no verdict stays masked
+    # after the last attempt.
     inconclusive_verification_retries: int = Field(default=2, ge=0)
-
-    @field_validator("outcome_policy", mode="before")
-    @classmethod
-    def keep_untouched_default_rules(cls, value: object) -> object:
-        """A partial override changes only the rules it names; the others keep this server's defaults."""
-        return _overlay_on_defaults(value)
 
     @field_validator("outcome_policy")
     @classmethod
@@ -215,19 +161,9 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
         }
         for stage, allowed in supported.items():
             rules = policy.by_stage.get(stage, policy.default_policy)
-            kind_rules = dict(rules.by_failure_kind)
-            if stage == "verification":
-                # The deadline's rule: its zero is counted, never retried. The other rules also decide
-                # inconclusive attempts, so they cannot count a zero.
-                deadline = kind_rules.pop(TEST_DEADLINE, None)
-                if deadline not in (None, OutcomeAction.COUNT_AS_ZERO, OutcomeAction.FAIL):
-                    raise ValueError(
-                        f"DeepSWE verification by_failure_kind.{TEST_DEADLINE} supports only count_as_zero, fail: "
-                        "a confirmed test deadline is never run again"
-                    )
             actions = {
                 rules.default_action,
-                *kind_rules.values(),
+                *rules.by_failure_kind.values(),
                 *rules.by_status_code.values(),
                 *rules.by_failure_class.values(),
             }
@@ -306,7 +242,7 @@ class VerifierResult(BaseModel):
     apply_failed: bool = False
     verifier_exit_code: int | None = None
     verifier_error: str | None = None
-    # The test command's limit in seconds when the tests did not finish within it on the model's patch (scored 0).
+    # Set only when the model patch reaches the in-sandbox test limit without a verdict.
     verifier_timeout_s: float | None = None
     test_output: str | None = None
     f2p_total: int = 0
@@ -377,8 +313,8 @@ def _inconclusive_reason(result: VerifierResult, error: Exception | None) -> str
     """Why a verifier attempt produced no verdict that a fresh sandbox could still produce, or None.
 
     A sandbox that could not be created or run, and a verifier that left no reward.json, are run again. A malformed
-    verdict and a confirmed command deadline are not run again. An unclassified TimeoutError is still an unknown
-    infrastructure outcome and can be retried; it does not prove that the verifier exhausted its command budget.
+    verdict produces no retry reason here. Confirmed test timeouts use the caller's retry budget. An unclassified
+    TimeoutError is an unknown infrastructure outcome and can be retried.
     """
     if isinstance(error, NgFailureEvent) and error.failure_kind == failure_kinds.PROVIDER_COMMAND_TIMEOUT:
         return None
@@ -716,10 +652,8 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                     verifier_error=f"Tests did not finish within {limit_s:g}s on the golden patch",
                     test_output=combined_output,
                 )
-            # The tests did not finish on the model's patch within the task's limit, so the task is not resolved: a
-            # patch that hangs the tests scores 0 like one that fails them.
             return VerifierResult(
-                evaluation_completed=True,
+                evaluation_completed=False,
                 reward=0.0,
                 verifier_exit_code=return_code,
                 verifier_timeout_s=limit_s,
@@ -907,7 +841,12 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             session_id
         ) is not None
 
-    async def verify(self, request: Request, body: DeepSWEVerifyRequest) -> DeepSWEVerifyResponse:
+    async def verify(
+        self,
+        request: Request,
+        body: DeepSWEVerifyRequest,
+        timeout_retries: Annotated[int, Header(alias=VERIFIER_TIMEOUT_RETRIES_HEADER, ge=0)] = 0,
+    ) -> DeepSWEVerifyResponse:
         """Grade the committed patch of the session's agent sandbox, or the task's golden patch.
 
         An episode session is verified once: an identical retry replays the verdict, and a verify after close or
@@ -915,11 +854,11 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         """
         session_id = request.session.get(SESSION_ID_KEY)
         if self.config.is_verifying_golden_patch or session_id is None or not self._is_episode_session(session_id):
-            return await self._verify(request, body)
+            return await self._verify(request, body, timeout_retries)
         return await self.verify_task_sandbox_session(
             request,
             body,
-            verify=lambda: self._verify(request, body),
+            verify=lambda: self._verify(request, body, timeout_retries),
             lost_response=lambda reason, failure_kind: self._lost_session_response(body, reason, failure_kind),
         )
 
@@ -942,7 +881,9 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
             | lost_session_verification(reason, failure_kind=failure_kind)
         )
 
-    async def _verify(self, request: Request, body: DeepSWEVerifyRequest) -> DeepSWEVerifyResponse:
+    async def _verify(
+        self, request: Request, body: DeepSWEVerifyRequest, timeout_retries: int
+    ) -> DeepSWEVerifyResponse:
         task = _resolve_task(body, self._task_store)
         current_task_id = task_id(task)
         current_task_image = task_image(task)
@@ -1103,6 +1044,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         verification_time_s = 0.0
         verification_attempts = 0
         verification_failure_action = None
+        verifier_failure_fields = {}
         inconclusive_attempts: list[str] = []
         result = VerifierResult(evaluation_completed=False, reward=0.0, verifier_error=patch_error)
         # One verification operation, however many attempts it takes; outside a verifier invocation it gets its own id.
@@ -1134,6 +1076,35 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 finally:
                     if sandbox is not None:
                         await self._stop_sandbox(sandbox, task_id=current_task_id, phase="verifier")
+                if result.verifier_timeout_s is not None:
+                    reason = f"Tests did not finish within {result.verifier_timeout_s:g}s on the model's patch"
+                    failure = NgFailureEvent(
+                        boundary=FailureBoundary.RESOURCES_SERVER,
+                        failure_kind=VERIFIER_TIMEOUT,
+                        failure_reason=reason,
+                        operation="verify",
+                        operation_id=operation_id,
+                        attempt_id=f"{operation_id}:{attempt}",
+                        stage="verification",
+                        details=VerifierTimeoutDetails(
+                            limit="verifier_timeout_s",
+                            enforcer="deepswe",
+                            configured_s=result.verifier_timeout_s,
+                        ),
+                    )
+                    observe_failure(failure)
+                    if timeout_retries and attempt < attempts:
+                        timeout_retries -= 1
+                        inconclusive_attempts.append(reason)
+                        continue
+                    failure_kind = VERIFIER_TIMEOUT
+                    result.verifier_error = reason
+                    if agent_oom_observation is None:
+                        report = failure_report_for(failure)
+                        if body.failure_report is not None:
+                            report = report.merged(body.failure_report)
+                        verifier_failure_fields["failure_report"] = report
+                    break
                 reason = _inconclusive_reason(result, attempt_error)
                 decision = None
                 if reason is not None:
@@ -1186,31 +1157,11 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                     file=sys.stderr,
                 )
 
-        test_deadline = result.verifier_timeout_s is not None
-        if test_deadline:
-            # The tests were stopped at the task's limit on the model's patch (``_run_verifier``). The verification
-            # policy decides, and its default for this kind counts the zero; ``fail`` leaves the result ungraded and
-            # masked. A confirmed deadline is never run again (the validator refuses ``retry`` for it).
-            decision = choose_stage_outcome(
-                failure_kind=TEST_DEADLINE, http_status=None, stage="verification", config=self.config.outcome_policy
-            )
-            counts_as_zero = decision.action == OutcomeAction.COUNT_AS_ZERO
-            verification_failure_action = decision.action
-            failure_outcome_attribution = decision.attribution
-            failure_kind = TEST_DEADLINE
-            result = result.model_copy(
-                update={
-                    "evaluation_completed": counts_as_zero,
-                    "verifier_error": f"Tests did not finish within {result.verifier_timeout_s:g}s on the model's patch",
-                }
-            )
-
         if self.config.clear_verifier_logs:
             rmtree(str(log_dir), ignore_errors=True)
             log_dir = ""
 
-        reports_failure = test_deadline or not result.evaluation_completed
-        if reports_failure and agent_oom_observation is None:
+        if not result.evaluation_completed and result.verifier_timeout_s is None and agent_oom_observation is None:
             # A lost session or failed patch collection happens before verification. Keep that
             # boundary and its cause distinct from an inconclusive verifier result.
             failure = NgFailureEvent(
@@ -1265,10 +1216,11 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 "failure_outcome_attribution": failure_outcome_attribution,
                 "failure_kind": PROVIDER_OOM_KILLED
                 if agent_oom_observation is not None
-                else (failure_kind if reports_failure else None),
-                "failure_reason": result.verifier_error if reports_failure else None,
+                else (failure_kind if not result.evaluation_completed else None),
+                "failure_reason": result.verifier_error if not result.evaluation_completed else None,
             }
             | agent_failure_fields
+            | verifier_failure_fields
             | (lost_session_verification(patch_error) if failure_kind == SESSION_LOST else {})
         )
 

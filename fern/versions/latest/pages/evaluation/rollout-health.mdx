@@ -32,7 +32,7 @@ metrics, model servers, or agent behavior. It writes two additional report files
 ## When Health Checks Run
 
 <Note>
-For runs with a recovery manifest, health checks inspect only the selected completed attempts. Older successes
+For runs with a recovery manifest, record-level checks inspect the selected completed attempts. Older successes
 superseded by another attempt do not count as additional samples, even if the newer attempt failed or has no saved
 outcome. Checks read the selected records from their original files without requiring an exported projection.
 Run-level failure and timeout accounting still includes the source history. This applies to standalone checks,
@@ -136,6 +136,7 @@ Check IDs identify both the evidence being evaluated and the condition detected.
 | `rollout_missing_agent_turns` | Rollout | Agent turns are observable, but no turn contains any of the following: (1) non-empty answer or reasoning content, (2) a tool call, or (3) a model-call reference. When the record carries `sandbox_resource_limit` (the provider ended the sandbox for exceeding a resource limit), the finding is still reported and its `detail.expected_absence` is `sandbox_resource_limit:<resource>`. |
 | `rollout_tool_call_failed` | Rollout | One or more tool outputs in `ng_trajectory.tool_calls` open with the text a harness returns when a tool could not run at all: today `ripgrep execution failed` from OpenCode's built-in `grep` and `glob`, counted only for those tools. A call the trajectory records with status `completed` is not counted, since a command that succeeded can print the same text (for example when it reads a log). A marked output is also not counted when another call to the same tools in the rollout returned a non-empty output without the marker: OpenCode returns the same text when a search names a path that does not exist, and a search that returned results shows the tool runs. One finding per rollout; `detail.count` is the number of such outputs. The finding changes no reward and no retry decision, and the gate logic is unchanged, but it marks the rollout unhealthy, so it counts toward `--max-unhealthy-fraction` when that criterion is set. |
 | `rollout_verifier_error` | Rollout | The selected rollout record has `failure_kind=verifier_error`. The finding includes the failure kind and up to 200 characters of the recorded failure reason when available. A masked reward stays excluded from scoring metrics, and the rollout counts as unhealthy in the health report. |
+| `rollout_verifier_timeout_exhausted` | Rollout | A managed run exhausted its rollout retry budget on a selected, ungraded verifier timeout with an applied `retry` decision. The selected failure contributes one unhealthy verdict. Only landed records count toward `artifacts.records`, task repeats and record-level checks, so a run can have one unhealthy verdict and zero landed records. |
 | `rollout_scored_despite_failure` | Rollout | The saved failure events (`_ng_failure_events`) include one with operation `scored_despite_failure`, which a server records where it swallows a failure and goes on to return a normal result: an agent whose harness crashed and is scored zero, a judge that did not answer and fell back to a default reward, a step limit that ended the run. One finding per rollout; `detail.count` is the number of such events, `detail.failure_kinds` counts them by kind and `detail.first_failure_reason` is the first reason. Other saved events, such as the attempts of a model call that a retry recovered, are not counted. The finding changes no reward and no retry decision, but it marks the rollout unhealthy, so it counts toward `--max-unhealthy-fraction` when that criterion is set; `--health-check-ignore rollout_scored_despite_failure` leaves it out. |
 | `rollout_ended_on_failed_model_call` | Rollout | A model's own last call in the rollout has an HTTP error status, an error category, or response status `failed`, `error`, or `cancelled`. A last call the upstream rejected because the context was full (an upstream `400` recorded with `error_category` or `local_response_reason` `context_length_exceeded`) produces no finding: the rollout ended on the model's own context overflow, which is scored like any other answer. This holds only once the model has answered earlier in the same conversation: a successful call to the same model whose request opens the same way, with the same `instructions`, `system` prompt, or first item of `messages` or `input` (a plain-text `input` as a whole), and that no captured session tells apart: calls of two different sessions are two conversations, while activations of one harness session are one. A success in another conversation, such as a user simulator served by the same model server, does not count, and a call whose request was not captured belongs to no conversation. An overflow before any such answer means the request never fit the deployment (a prompt or output budget too large for it), and is flagged like any other failed call. Read from the captured calls directly rather than through a reference, because a failed call carries no response ID to be referenced by. Judged per model and in `started_at` order, so a call to a different model landing later does not mask the failure, and a failure the client retried successfully produces no finding. One finding per model. When a chain mixes failures and successes and carries no timestamps it cannot be ordered, and no finding is produced; a chain of only failures is flagged either way. |
 | `rollout_token_count_mismatch` | Rollout | Both top-level rollout token totals and a complete set of invocation- or turn-owned policy-model-call token counts are available, but the prompt-token total or completion-token total differs from the corresponding call-level sum. |
@@ -350,8 +351,9 @@ as a number of calls.
 - `expected`: rollouts in the inventory.
 - `completed`: expected rollouts with a saved result. Without an inventory, every rollout with a saved result.
 - `scored`: completed rollouts with a numeric reward that are not masked, as `measured` in the run's coverage report. A
-  failure that a policy settles as a scored zero counts in `failed`, not here. Null when the rollouts were not read and
-  the run has no manifest.
+  landed, unmasked zero counts here. A selected failure that contributes a zero through failure accounting counts
+  in `failed`. For rollout files without a manifest, all records for an identity must be scored for it to count once.
+  The count is null when the rollouts were not read and the run has no manifest.
 - `failed`: selected failures from the run manifest and saved history, as `total`, `final`, `not_final` and `by_class`. Intentional omissions are excluded; exhausted retry budgets count as final. For legacy runs without a manifest, this uses the last sidecar failure for each rollout that did not later land. `final` failures are ones a resume does not retry; `not_final` ones are still retryable. The split is by retry eligibility only and does not say whether the model or the infrastructure caused a failure. Null when there is no sidecar.
 - `missing`: for a run with a manifest, reserved executions with no outcome. Legacy runs use owed rollouts with neither a record nor a failure row.
 - `not_started`: tasks with no reserved execution in a managed run.
@@ -376,18 +378,19 @@ Scope of this section:
 - Coverage is partial. Only the components listed below record timeout evidence. A rollout stopped by any other
   limit, or by a component that records none of these fields, is counted in `failed_without_signal` if it failed, and
   not at all if it landed.
-- It counts final outcomes. A rollout that timed out and then landed on a retry counts by its landed row, so the
-  earlier timed-out attempt is not counted.
-- Saved observability that keeps every failure event of a rollout, including attempts followed by a successful retry,
-  is follow-up work. These counts report final outcomes only and do not need to match it.
+- `timed_out` counts final records with a timeout signal. A timeout followed by a successful retry counts as
+  zero here when the final record has no timeout signal.
+- `events` sums the distinct typed event IDs on each timed-out final record.
+- `observed_events` counts distinct confirmed deadline event IDs across final rows and the earlier attempts in
+  the failure sidecars. One event observed at several boundaries contributes once. Legacy flags carry no event ID.
 
 A rollout counts as timed out on one of two kinds of evidence:
 
-1. `typed`: a timeout record in the row's `timeouts` list. The component that enforces a limit attaches it to the
-   row; the operation records in `ng_trajectory` have no field for it. Each record has `event_id`, `limit`,
-   `enforcer`, `evidence` (`internal` or `external`), `configured_s`, `elapsed_s` and `fired_at`. A record listed
-   twice counts once by its `event_id`. An entry that is not a valid record is not evidence and is counted in
-   `invalid_events`. A typed record wins over a legacy signal.
+1. `typed`: a valid entry in the final row’s `timeouts` list, or a confirmed `verifier_timeout` event in the
+   selected failure chain in `_ng_failure_events`. When the row selects no failure, its `failure_kind` can
+   match a recorded verifier timeout. The Remote and Simple agents write `timeouts` lists. The reader deduplicates
+   both representations by event ID. Malformed `timeouts` entries on final records count in `invalid_events`.
+   Typed evidence takes precedence over a legacy signal.
 2. `legacy`: a field that a Gym component sets today when its own deadline fires. `by_limit` names it:
 
    | Signal | Set by |
@@ -412,6 +415,7 @@ How long a rollout took never makes it count as timed out. A failed rollout with
   "by_limit": {"default_episode_timeout_seconds": 8, "_ng_failure_class=timeout_exceeded": 4},
   "by_enforcer": {"gym.environment_server": 8},
   "events": 8,
+  "observed_events": 9,
   "invalid_events": 0,
   "failed_without_signal": 3,
   "elapsed_s": {"p50": 1790.2, "p95": 1801.4},
@@ -453,8 +457,8 @@ A run stopped by SIGTERM gets a provisional summary: the run accounting in `run.
 
 ### `rollout_verdicts.jsonl`
 
-The per-rollout report contains one row for every non-empty input line and is sorted by `_ng_task_index` and
-`_ng_rollout_index`:
+The per-rollout report contains one row per inspected rollout record, plus one row for each selected failure
+flagged by `rollout_verifier_timeout_exhausted`. Rows are sorted by task index, rollout index and then stage index:
 
 ```json
 {

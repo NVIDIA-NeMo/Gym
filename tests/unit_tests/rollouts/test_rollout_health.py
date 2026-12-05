@@ -330,8 +330,8 @@ def test_all_registered_semantic_checks_fire_on_synthetic_artifacts(tmp_path: Pa
     result = run_health_checks(rollout_path, workers=2)
 
     assert set(result.summary["run"]["issues"]) == {spec.id for spec in CHECK_REGISTRY}
-    # Run-scope checks judge the run accounting, not records; TestRunExcessiveFailuresCheck covers them.
-    record_checks = [spec for spec in CHECK_REGISTRY if spec.evaluation_scope != health.CheckScope.RUN]
+    # These synthetic rows have no managed retry history or run-level accounting.
+    record_checks = [spec for spec in CHECK_REGISTRY if health.CheckInput.RUN_ACCOUNTING not in spec.reads]
     assert all(result.summary["run"]["issues"][spec.id] > 0 for spec in record_checks if spec.id not in RUNNER_CHECKS)
     assert all(result.summary["run"]["issues"][check_id] == 0 for check_id in RUNNER_CHECKS)
     assert result.summary["tasks"]["0"]["flags"] == ["task_consistently_unhealthy"]
@@ -1114,6 +1114,23 @@ def test_duplicate_rollout_identity_counts_once_at_task_scope(tmp_path: Path) ->
     assert ignored.summary["run"]["verdicts"] == {"healthy": 2, "unhealthy": 0, "unobserved": 0}
     assert ignored.summary["run"]["issues"]["rollout_duplicate_identity"] == 0
     assert ignored.summary["tasks"]["7"]["repeats"] == 1
+
+
+@pytest.mark.parametrize(
+    "masks,expected_scored",
+    [((False, True), 0), ((True, False), 0), ((False, False), 1)],
+)
+def test_duplicate_rollout_counts_as_scored_only_if_all_records_are_scored(
+    tmp_path: Path, masks: tuple[bool, bool], expected_scored: int
+) -> None:
+    rows = [(_record(0, 0) | {"reward": 0.0, "mask_sample": mask}, [_call()]) for mask in masks]
+    rollout_path = _write_fixture(tmp_path, rows)
+    _inventory(tmp_path, 1)
+
+    artifacts = run_health_checks(rollout_path, workers=1).summary["run"]["artifacts"]
+
+    assert artifacts["completed"] == 1
+    assert artifacts["scored"] == expected_scored
 
 
 def test_duplicate_rollout_identity_is_scoped_to_stage(tmp_path: Path) -> None:

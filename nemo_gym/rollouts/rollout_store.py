@@ -730,6 +730,10 @@ class RolloutStore:
         """Whether this rollout's outcome is final and measured where it succeeded (``RolloutRecords.settled``)."""
         return self._state.settled(logical_rollout_id(row))
 
+    def retry_budget_exhausted(self, row: dict) -> bool:
+        """Whether the selected failure has spent this rollout's saved retry allowance."""
+        return self._state.retry_budget_exhausted(logical_rollout_id(row), self.attempt_cap)
+
     def selected(self, disposition: str) -> list[dict]:
         """Load selected payloads; use selected_records for metadata-only access."""
         return self._state.selected(disposition)

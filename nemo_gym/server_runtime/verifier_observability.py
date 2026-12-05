@@ -229,21 +229,27 @@ def observe_verifier(
             try:
                 result = await verify_fn(*args, **kwargs)
             except Exception as error:
-                invocation.status = "incomplete" if isinstance(error, TimeoutError) else "failed"
-                invocation.failure_kind = TRANSPORT_TIMEOUT if isinstance(error, TimeoutError) else VERIFIER_ERROR
-                # The reply below is an HTTP error, not a raised one, so record the failure for this request's
-                # failure report; its operation_id joins it to the VerifierInvocation. Recorded by type only.
-                failure = NgFailureEvent(
-                    boundary=FailureBoundary.RESOURCES_SERVER,
-                    failure_kind=invocation.failure_kind,
-                    failure_reason=f"Verification failed: {type(error).__name__}",
-                    operation="verify",
-                    operation_id=invocation.invocation_id,
-                    stage="verification",
-                    http_status=error.status_code if isinstance(error, HTTPException) else 500,
-                    exception_type=type(error).__name__,
-                )
-                failure.__cause__ = error
+                if isinstance(error, NgFailureEvent) and error.event.is_verifier_timeout:
+                    # Preserve the selected producer event and its deadline across the HTTP boundary.
+                    failure = error
+                    invocation.status = "incomplete"
+                    invocation.failure_kind = failure.failure_kind
+                else:
+                    invocation.status = "incomplete" if isinstance(error, TimeoutError) else "failed"
+                    invocation.failure_kind = TRANSPORT_TIMEOUT if isinstance(error, TimeoutError) else VERIFIER_ERROR
+                    # The reply below is an HTTP error, not a raised one, so record the failure for this request's
+                    # failure report; its operation_id joins it to the VerifierInvocation. Recorded by type only.
+                    failure = NgFailureEvent(
+                        boundary=FailureBoundary.RESOURCES_SERVER,
+                        failure_kind=invocation.failure_kind,
+                        failure_reason=f"Verification failed: {type(error).__name__}",
+                        operation="verify",
+                        operation_id=invocation.invocation_id,
+                        stage="verification",
+                        http_status=error.status_code if isinstance(error, HTTPException) else 500,
+                        exception_type=type(error).__name__,
+                    )
+                    failure.__cause__ = error
                 observe_failure(failure)
                 if isinstance(error, HTTPException):
                     result = JSONResponse(

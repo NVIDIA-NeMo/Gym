@@ -296,11 +296,17 @@ def _replay_refusal(
         has_unclassified_execution_failure,
         is_infrastructure_agent_timeout,
         keeps_partial_response,
+        retries_verifier_timeout,
     )
 
     # An agent timeout whose window held a server-side fault kept no answer or grade of the model's: it runs again.
     infrastructure = is_infrastructure_agent_timeout(row, classification=classification)
-    if not infrastructure and (has_saved_generation(row) or _saved_answer(row) or keeps_partial_response(row)):
+    verifier_retry = retries_verifier_timeout(row)
+    if (
+        not infrastructure
+        and not verifier_retry
+        and (has_saved_generation(row) or _saved_answer(row) or keeps_partial_response(row))
+    ):
         return "the row kept an answer that a rerun would replace"
     if not infrastructure and has_recorded_grade(row):
         return "the verifier recorded a grade that a rerun would replace"
@@ -310,7 +316,7 @@ def _replay_refusal(
     if chain is None:
         # A legacy row may carry observations without selecting one; they are not its causal failure.
         return "its selected failure event is missing" if row.get(FAILURE_ID) is not None else None
-    if any(
+    if not verifier_retry and any(
         boundary == FailureBoundary.RESOURCES_SERVER and operation == "verify" for boundary, operation, *_ in chain
     ):
         return "verification failed after the agent answered"
