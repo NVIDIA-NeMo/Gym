@@ -57,7 +57,7 @@ from uuid import uuid4
 
 from aiohttp import ClientResponseError
 from fastapi import Body, FastAPI, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveFloat, model_validator
 
 from environment_servers.harbor.entrypoint import (
     ENTRYPOINT_FAILED_KIND,
@@ -88,7 +88,6 @@ from environment_servers.harbor.verifier import (
 from nemo_gym import RESULTS_DIR
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
-    AGENT_OUTCOME_METADATA_KEY,
     AgentCloseSessionRequest,
     AgentCloseSessionResponse,
     AgentContinuationRequirements,
@@ -100,6 +99,7 @@ from nemo_gym.agents import (
     OutcomeAction,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
+    reported_agent_outcome,
 )
 from nemo_gym.client import get_response_json, raise_boundary_failure, raise_for_status
 from nemo_gym.config import (
@@ -2165,11 +2165,8 @@ class HarborEnvironmentServer(
 def _reported_cause(response: NeMoGymResponse) -> AgentOutcome | None:
     """The registered cause a failed response's harness reported (``ng_agent_outcome``), or ``None`` when it
     reported none, an ``unknown`` one, or malformed metadata."""
-    try:
-        outcome = AgentOutcome.model_validate_json((response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY) or "")
-    except ValidationError:
-        return None
-    return outcome if failure_kinds.is_registered(outcome.failure_kind) else None
+    outcome = reported_agent_outcome(response)
+    return outcome if outcome is not None and failure_kinds.is_registered(outcome.failure_kind) else None
 
 
 def _opensandbox_message(exc: Exception) -> str | None:

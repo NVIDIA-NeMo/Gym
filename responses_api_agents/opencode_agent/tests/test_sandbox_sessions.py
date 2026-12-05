@@ -1954,6 +1954,8 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
                 {"reason": "max_output_tokens"} if kind == "length" else None
             )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
+            # Only a context overflow states a cause in an incomplete reply.
+            assert "ng_agent_outcome" not in result.json()["metadata"]
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
         invocation = next(
@@ -3012,6 +3014,7 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
         assert response.output
         assert response.usage.total_tokens > 0
         assert agent.classify_outcome(assistant).failure_kind == "model_context_limit"
+        assert json.loads(response.metadata["ng_agent_outcome"]) == {"failure_kind": "model_context_limit"}
         assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     closed = await agent.close_agent_session(request, AgentCloseSessionRequest(**close_body(session_id)))
     root = next(r for r in closed.agent_observations.records if r.kind == "agent_invocation")
