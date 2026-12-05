@@ -48,6 +48,7 @@ from nemo_gym.core.failure_kinds import (
     PROVIDER_COMMAND_OUTCOME_UNKNOWN,
     PROVIDER_CREATE_PENDING,
     PROVIDER_CREATE_TIMEOUT,
+    PROVIDER_CREATE_UNRECORDED,
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
     PROVIDER_REQUEST_FAILED,
@@ -5946,6 +5947,130 @@ async def test_orphan_reap_failures_never_hide_the_create_timeout(
     assert gone.killed == ["gone"]
 
 
+def script_creates(monkeypatch: pytest.MonkeyPatch, outcomes: list[str], service: FakeLifecycleService) -> list[str]:
+    """Answer each create request with the next outcome: ``created``, or the SDK's read timeout after which the
+    service holds ``nothing`` for the request or a ``pending`` sandbox; ``nothing`` past the end. Returns the
+    outcomes used, in order."""
+    from opensandbox.exceptions import SandboxInternalException
+
+    install_lifecycle(monkeypatch, service)
+    used: list[str] = []
+
+    class ScriptedSandbox(FakeSandbox):
+        @classmethod
+        async def create(cls, **kwargs: Any) -> "FakeSandbox":
+            outcome = outcomes[len(used)] if len(used) < len(outcomes) else "nothing"
+            used.append(outcome)
+            if outcome == "created":
+                return cls("created")
+            service.sandboxes = [orphan("left-behind", dict(kwargs["metadata"]))] if outcome == "pending" else []
+            read_timeout = httpx.ReadTimeout("Timeout on reading data from socket")
+            raise SandboxInternalException("Network connectivity error: read", cause=read_timeout)
+
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (ScriptedSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    monkeypatch.setattr(opensandbox_provider, "_UNRECORDED_CREATES", {})
+    return used
+
+
+def provider_on(domain: str, **create: Any) -> opensandbox_provider.OpenSandboxProvider:
+    return opensandbox_provider.OpenSandboxProvider(
+        connection={"domain": domain},
+        create={"retries": 5, "retry_delay_s": 0, "retry_max_delay_s": 0, **create},
+        operations={"retries": 0},
+        probe={"command": None},
+    )
+
+
+async def test_creates_fail_fast_once_the_deployment_records_none_of_them(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Create requests time out and the service holds no sandbox for them: it is not taking creates up. From the
+    limit on, a failed create is reported at once as provider_create_unrecorded, by any provider of that deployment,
+    until a create succeeds."""
+    used = script_creates(monkeypatch, ["nothing"] * 3 + ["created"], FakeLifecycleService([]))
+    spec = SandboxSpec(image="image:tag", ready_timeout_s=1200)
+
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        with raises_failure(PROVIDER_CREATE_UNRECORDED, match="no sandbox for 2 timed-out create requests") as caught:
+            await provider_on("gpu.example", fail_fast_after_unrecorded_creates=2).create(spec)
+    assert len(used) == 2  # not the 6 attempts create.retries allows
+    assert caught.value.__cause__.failure_kind == PROVIDER_CREATE_TIMEOUT  # the attempt's own failure
+    assert "SDK's request timeout" in str(caught.value)
+    assert any("recorded no sandbox for 2 timed-out create requests" in r.getMessage() for r in caplog.records)
+
+    # Each sandbox has a provider of its own; the next one's first failure is reported at once.
+    with raises_failure(PROVIDER_CREATE_UNRECORDED):
+        await provider_on("gpu.example", fail_fast_after_unrecorded_creates=2).create(spec)
+    assert len(used) == 3
+
+    # A created sandbox ends it: a failed create is retried again and counted from zero.
+    assert (
+        await provider_on("gpu.example", fail_fast_after_unrecorded_creates=2).create(spec)
+    ).sandbox_id == "created"
+    with raises_failure(PROVIDER_CREATE_UNRECORDED):
+        await provider_on("gpu.example", fail_fast_after_unrecorded_creates=2).create(spec)
+    assert len(used) == 6
+
+    # Another deployment keeps its whole retry budget, and a create that spends it reports its own failure.
+    with raises_failure(PROVIDER_CREATE_TIMEOUT):
+        await provider_on("cpu.example", fail_fast_after_unrecorded_creates=3, retries=1).create(spec)
+    assert len(used) == 8
+
+
+async def test_a_create_waiting_to_retry_sends_no_request_once_the_deployment_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A create waiting out its backoff when another create's failure reaches the limit is reported at once."""
+    import tenacity.wait
+
+    monkeypatch.setattr(tenacity.wait.random, "uniform", lambda low, high: high)  # every backoff is its longest
+    used = script_creates(monkeypatch, [], FakeLifecycleService([]))
+    spec = SandboxSpec(image="image:tag", ready_timeout_s=1200)
+    waiting = provider_on(
+        "gpu.example", fail_fast_after_unrecorded_creates=2, retry_delay_s=0.5, retry_max_delay_s=0.5
+    )
+
+    async def after_the_first_request() -> Any:
+        while not used:
+            await asyncio.sleep(0)
+        return await provider_on("gpu.example", fail_fast_after_unrecorded_creates=2).create(spec)
+
+    first, second = await asyncio.gather(waiting.create(spec), after_the_first_request(), return_exceptions=True)
+
+    assert isinstance(first, NgFailureEvent) and first.failure_kind == PROVIDER_CREATE_UNRECORDED
+    assert isinstance(second, NgFailureEvent) and second.failure_kind == PROVIDER_CREATE_UNRECORDED
+    assert first.__cause__.failure_kind == PROVIDER_CREATE_TIMEOUT
+    assert len(used) == 2  # the waiting create sent no second request
+
+
+@pytest.mark.parametrize("left", ["pending", "unknown"])
+async def test_only_a_create_the_service_never_recorded_counts(monkeypatch: pytest.MonkeyPatch, left: str) -> None:
+    """A capacity wait leaves a Pending sandbox, and a failed lookup says nothing of what the service holds: neither
+    is evidence that the deployment stopped taking creates, so every retry still runs."""
+    from opensandbox.exceptions import SandboxApiException
+
+    service = FakeLifecycleService([])
+    if left == "unknown":
+        service.list_sandboxes = AsyncMock(side_effect=SandboxApiException("list failed", status_code=500))
+    used = script_creates(monkeypatch, ["pending" if left == "pending" else "nothing"] * 3, service)
+
+    with raises_failure(PROVIDER_CREATE_PENDING if left == "pending" else PROVIDER_CREATE_TIMEOUT):
+        await provider_on("gpu.example", fail_fast_after_unrecorded_creates=1, retries=2).create(
+            SandboxSpec(image="image:tag", ready_timeout_s=1200)
+        )
+    assert len(used) == 3
+    assert opensandbox_provider._UNRECORDED_CREATES == {}
+
+
+def test_a_negative_unrecorded_create_limit_is_refused() -> None:
+    with pytest.raises(ValueError, match="fail_fast_after_unrecorded_creates must be >= 0"):
+        opensandbox_provider.OpenSandboxProvider(create={"fail_fast_after_unrecorded_creates": -1})
+
+
 async def test_cancelled_create_request_reaps_its_orphan(
     fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6047,7 +6172,7 @@ async def test_orphan_reap_retries_share_original_deadline(monkeypatch):
     # deadline. Real asyncio cancellation must interrupt it before a third call.
     with monkeypatch.context() as clock, RequestFailureLog.capture() as log:
         clock.setattr(loop, "time", lambda: real_time() + elapsed)
-        assert await asyncio.wait_for(provider._reap_orphaned_create({"attempt": "owned"}, "attempt"), 90) == []
+        assert await asyncio.wait_for(provider._reap_orphaned_create({"attempt": "owned"}, "attempt"), 90) is None
     assert waits == [40, 40]
     assert backoff_cancelled.is_set()
     assert service.list_sandboxes.await_count == 2
@@ -6065,7 +6190,8 @@ async def test_orphan_delete_permission_and_missing_semantics(monkeypatch, statu
     provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 3, "retry_delay_s": 0})
     with RequestFailureLog.capture() as log:
         result = await provider._reap_orphaned_create({"attempt": "owned"}, "attempt")
-    assert [item["id"] for item in result] == (["owned-id"] if status == 404 else [])
+    # A refused delete leaves what the service holds unknown.
+    assert (None if result is None else [item["id"] for item in result]) == (["owned-id"] if status == 404 else None)
     service.kill_sandbox.assert_awaited_once()
     assert any(event.http_status == status for event in log.report.events.values()) is (status != 404)
 
