@@ -209,9 +209,9 @@ class ScaleLiveBackend(MCPAtlasBackend):
             capabilities = provider_capabilities(get_provider_class("opensandbox"), config=provider["opensandbox"])
             if not config.sandbox_development_mode and set(capabilities.network_rules) <= {"inherit"}:
                 raise ValueError(
-                    "MCP-Atlas scoring on OpenSandbox requires a deployment that enforces network policies: set "
-                    "networking.enforces_network_policy: true on the provider once that is verified, or "
-                    "sandbox_development_mode=true for runs that must not produce scores"
+                    "MCP-Atlas scoring on OpenSandbox requires a deployment that enforces network policies: the "
+                    "provider sets networking.enforces_network_policy: false. Score on a deployment that enforces "
+                    "them, or set sandbox_development_mode=true for runs that must not produce scores"
                 )
             policy = config.sandbox_options.get("network_policy")
             if not isinstance(policy, dict) or policy.get("defaultAction") != "deny":

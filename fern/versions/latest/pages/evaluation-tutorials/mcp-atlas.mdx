@@ -36,10 +36,10 @@ secret configuration, and use the OCI image `ghcr.io/scaleapi/mcp-atlas:1.2.7` o
 rewrite. Follow the [resources-server setup](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/mcp_atlas/README.md#setup)
 to validate image architecture, user permissions and filesystem access on the deployment.
 
-Supply an operator-reviewed YAML overlay that declares the deployment's enforcement,
-`sandbox.opensandbox.networking.enforces_network_policy: true`, and sets
-`mcp_atlas_sandbox_options.network_policy` with explicit `defaultAction: deny`. Without the declaration the
-server refuses to start for scoring, before any sandbox is allocated; make it only after the checks below. The server rejects fields the installed OpenSandbox SDK drops or changes,
+Supply an operator-reviewed YAML overlay that sets `mcp_atlas_sandbox_options.network_policy` with explicit
+`defaultAction: deny`. The provider declares the deployment's enforcement by default
+(`sandbox.opensandbox.networking.enforces_network_policy: true`); set it to `false` for a deployment that
+fails the checks below, and the server then refuses to start for scoring, before any sandbox is allocated. The server rejects fields the installed OpenSandbox SDK drops or changes,
 including unsupported port restrictions. Allow only the task-service and bootstrap endpoints actually
 needed on the deployment; cached tools may start without package downloads. The deployed boundary must
 protect peer, host, provider and NeMo Gym destinations.
