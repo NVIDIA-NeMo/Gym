@@ -92,3 +92,69 @@ def test_submit_allows_resumable_on_supporting_executor(monkeypatch: MonkeyPatch
     submit_module.submit(config)
 
     assert _ResumableStubExecutor.last_run_config is config
+
+
+@pytest.mark.parametrize(
+    "value,found",
+    [
+        ("${oc.env:VAR}", "VAR"),
+        ("${oc.env: VAR }", "VAR"),
+        ("${oc.env:'VAR'}", "VAR"),
+        ("${oc.env:VAR,fallback}", "VAR"),
+        ("${oc.env:VAR,'{}'}", "VAR"),
+        ("${oc.env:VAR,${oc.env:OTHER}}", "VAR"),
+        ("\\${oc.env:VAR}", None),
+        ("lit:${oc.env:VAR}", None),
+        ("http://${oc.env:VAR}:8000", None),
+        ("${oc.env:VAR}${oc.env:OTHER}", None),
+        ("${oc.decode:VAR}", None),
+    ],
+)
+def test_only_a_whole_unescaped_env_reference_is_resolved_on_the_submitting_machine(value, found):
+    values = submit_module.host_resolved_values({"driver": {"benchmarks": {"b": {"run": {"x": value}}}}})
+
+    assert [entry.variable for entry in values] == ([found] if found else [])
+
+
+@pytest.mark.parametrize(
+    "key,variable,secret",
+    [
+        ("judge.api_key", "VAR", True),
+        ("judge.endpoint", "JUDGE_API_KEY", True),
+        ("hf_token", "VAR", True),
+        ("max_tokens", "MAX_RESPONSE_TOKENS", False),
+        ("data_root", "DATA_ROOT", False),
+    ],
+)
+def test_a_host_resolved_value_is_secret_by_its_key_or_its_variable(key, variable, secret):
+    [value] = submit_module.host_resolved_values({"run": {key: f"${{oc.env:{variable}}}"}})
+
+    assert value.secret is secret
+
+
+def test_a_value_counts_when_the_submitted_config_uses_it():
+    raw = {
+        "_judge": {"key": "${oc.env:JUDGE}", "unused": "${oc.env:UNUSED_KEY}"},
+        "_plain": {"root": "${oc.env:ROOT}"},
+        "driver": {
+            "benchmarks": {
+                "kept": {
+                    "run": {"judge.api_key": "${_judge.key}", "data": "${_plain}", "escaped": "\\${_judge.unused}"}
+                },
+                "left_out": {"run": {"judge.api_key": "${oc.env:LEFT_OUT_KEY}", "own": "${_judge.unused}"}},
+            }
+        },
+    }
+
+    values = submit_module.host_resolved_values(raw, selected={"kept"})
+
+    assert [(value.path, value.variable, value.secret) for value in values] == [
+        (("_judge", "key"), "JUDGE", True),
+        (("_plain", "root"), "ROOT", False),
+    ]
+    assert {value.variable for value in submit_module.host_resolved_values(raw)} == {
+        "JUDGE",
+        "ROOT",
+        "LEFT_OUT_KEY",
+        "UNUSED_KEY",
+    }

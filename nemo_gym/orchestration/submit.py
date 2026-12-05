@@ -21,10 +21,14 @@ import re
 import shlex
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from omegaconf.errors import GrammarParseError
+from omegaconf.grammar.gen.OmegaConfGrammarParser import OmegaConfGrammarParser
+from omegaconf.grammar_parser import parse
 from pydantic import ValidationError
 
+from nemo_gym.config.secret_utils import looks_like_credential_key
 from nemo_gym.eval.recovery.budgets import OperatorBudget
 from nemo_gym.eval.recovery.decision import (
     ACKNOWLEDGE_JUDGE_JOBS_FLAGS,
@@ -75,6 +79,92 @@ _EXECUTORS = {
 }
 # A record names its executor as a string, so a resubmit dispatches on that.
 _EXECUTORS_BY_NAME = {executor.name: executor for executor in _EXECUTORS.values()}
+
+# A variable named like a secret: KEY, TOKEN, SECRET or PASSWORD as a word of its name.
+_SECRET_VARIABLE = re.compile(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)(?:_|$)")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# An unescaped `${node.path}`: the value at that path lands wherever it is used.
+_NODE_REFERENCE = re.compile(r"(?<!\\)\$\{\s*([A-Za-z_][\w.-]*)\s*\}")
+
+
+class HostResolvedValue(NamedTuple):
+    """A value of a submit config that `gym eval submit` reads from this machine's environment."""
+
+    path: tuple[str, ...]
+    variable: str
+    # Its key, its parent's key, the key of a value that uses it, or the variable is named like a credential.
+    secret: bool
+
+
+def _env_variable(value: str) -> str | None:
+    """VAR when `value` is one unescaped `${oc.env:VAR}`, with or without a default. Parsed, never evaluated."""
+    if "${" not in value:
+        return None
+    try:
+        text = parse(value).getChild(0)
+    except GrammarParseError:
+        return None
+    if text.getChildCount() != 1 or not isinstance(text.getChild(0), OmegaConfGrammarParser.InterpolationContext):
+        return None
+    resolver = text.getChild(0).getChild(0)
+    if (
+        not isinstance(resolver, OmegaConfGrammarParser.InterpolationResolverContext)
+        or resolver.getChild(1).getText() != "oc.env"
+        or not isinstance(resolver.getChild(3), OmegaConfGrammarParser.SequenceContext)
+    ):
+        return None
+    name = resolver.getChild(3).getChild(0).getText().strip().strip("'\"")
+    return name if _ENV_NAME.fullmatch(name) else None
+
+
+def _string_leaves(node: object, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _string_leaves(value, (*path, str(key)))
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            yield from _string_leaves(item, (*path, str(index)))
+    elif isinstance(node, str):
+        yield path, node
+
+
+def _named_like_credential(path: tuple[str, ...]) -> bool:
+    return any(looks_like_credential_key(part) for key in path[-2:] for part in key.split("."))
+
+
+def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> list[HostResolvedValue]:
+    """Each whole `${oc.env:VAR}` of an unresolved submit config whose value submit would write into the run's record.
+
+    That is one in the submitted part of the config, or one that part uses through an unescaped `${node.path}`: a
+    scratch namespace (a root key starting with `_`) or a benchmark left out by `selected` counts only when used.
+    """
+    leaves = dict(_string_leaves(raw))
+    by_name = {".".join(path): path for path in leaves}
+
+    def submitted(path: tuple[str, ...]) -> bool:
+        if path[0].startswith("_"):
+            return False
+        left_out = selected is not None and path[:2] == ("driver", "benchmarks") and path[2:3]
+        return not (left_out and path[2] not in selected)
+
+    reached: dict[tuple[str, ...], bool] = {}
+    pending = [(path, _named_like_credential(path)) for path in leaves if submitted(path)]
+    while pending:
+        path, credential = pending.pop()
+        if path in reached and (reached[path] or not credential):
+            continue
+        reached[path] = credential
+        for name in _NODE_REFERENCE.findall(leaves[path]):
+            pending += [
+                (target, credential or _named_like_credential(target))
+                for dotted, target in by_name.items()
+                if dotted == name or dotted.startswith(f"{name}.")
+            ]
+    return [
+        HostResolvedValue(path, variable, credential or bool(_SECRET_VARIABLE.search(variable)))
+        for path, credential in sorted(reached.items())
+        if (variable := _env_variable(leaves[path])) is not None
+    ]
 
 
 @experimental
