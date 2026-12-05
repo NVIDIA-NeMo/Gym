@@ -23,7 +23,7 @@ from responses_api_agents.nooa_agent.tests.test_gym_llm import model_response
         (NOOATerminationReason.LOOP_DETECTED, "loop_detected", "incomplete"),
         (NOOATerminationReason.INVALID_POLICY_OUTPUT, "invalid_policy_output", "incomplete"),
         (NOOATerminationReason.MODEL_REJECTED, "model_rejected", "failed"),
-        (NOOATerminationReason.TIMEOUT_EXCEEDED, "timeout_exceeded", "incomplete"),
+        (NOOATerminationReason.TIMEOUT_EXCEEDED, "timeout_exceeded", "failed"),
         (NOOATerminationReason.CANCELLED, "cancelled", "cancelled"),
         (NOOATerminationReason.INFRASTRUCTURE_ERROR, "infrastructure_error", "failed"),
     ],
