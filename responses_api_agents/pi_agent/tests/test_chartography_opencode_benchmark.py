@@ -12,9 +12,9 @@ from unittest.mock import MagicMock
 
 from omegaconf import OmegaConf
 
-from nemo_gym.client.server_client import ServerClient
-from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.client import ServerClient
+from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.pi_agent.app import PiAgent, PiAgentConfig
 
 
