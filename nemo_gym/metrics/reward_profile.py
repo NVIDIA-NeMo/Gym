@@ -701,9 +701,8 @@ def compute_pass_majority_metrics(
                 if majority_values:
                     metrics[f"majority@{k}/{name}"] = 100.0 * sum(majority_values) / len(majority_values)
 
-    # --- per_sample_aggregate and variance statistics ---
-    # per_sample_aggregate[score_name][i] = pass@1 using only rollout i across all tasks
-    per_sample_agg: Dict[str, List[float]] = {name: [] for name in score_names}
+    # Keep missing repeat positions so variance uses only the first k repeats.
+    per_repeat_averages: dict[str, list[float | None]] = {name: [] for name in score_names}
 
     for run_idx in range(max_k):
         for name in score_names:
@@ -712,18 +711,20 @@ def compute_pass_majority_metrics(
                 for task_scores in all_score_dicts
                 if run_idx < len(task_scores) and name in task_scores[run_idx]
             ]
-            if run_scores:
-                per_sample_agg[name].append(100.0 * sum(run_scores) / len(run_scores))
+            per_repeat_averages[name].append(100.0 * sum(run_scores) / len(run_scores) if run_scores else None)
 
     # Remove empty entries
-    per_sample_agg = {k: v for k, v in per_sample_agg.items() if v}
-    metrics["per_sample_aggregate"] = per_sample_agg
+    metrics["per_sample_aggregate"] = {
+        name: non_empty
+        for name, averages in per_repeat_averages.items()
+        if (non_empty := [average for average in averages if average is not None])
+    }
 
     # Variance statistics for pass@1[avg-of-k]
     if max_k > 1:
         for k in range(2, max_k + 1):
             for name in score_names:
-                run_averages = per_sample_agg.get(name, [])[:k]
+                run_averages = [average for average in per_repeat_averages[name][:k] if average is not None]
                 if len(run_averages) >= 2:
                     mean_val = sum(run_averages) / len(run_averages)
                     variance = sum((x - mean_val) ** 2 for x in run_averages) / (len(run_averages) - 1)
