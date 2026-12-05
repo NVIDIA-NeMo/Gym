@@ -151,3 +151,50 @@ async def test_overlay_run_lines_under_a_no_network_agent_phase_fail_the_seed_lo
 
     assert response.result is None and response.failure is not None
     assert response.failure.stage == "seed" and "Dockerfile overlay failed" in response.failure.failure_reason
+
+
+IN_TASK_IMAGE_NO_NETWORK_TOML = """
+schema_version = "1.4"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 120.0
+
+[environment]
+docker_image = "org/agent:1"
+cpus = 1
+network_mode = "no-network"
+"""
+
+
+async def test_a_verifier_in_the_task_image_keeps_the_environment_no_network_policy(tmp_path, monkeypatch):
+    """Harbor's verifier environment is then a copy of `[environment]`, so the verifier keeps its restriction."""
+    server, task, _, _ = make_server(tmp_path, monkeypatch, AgentSandbox())
+    (task.path / "task.toml").write_text(IN_TASK_IMAGE_NO_NETWORK_TOML)
+    task = load_task(task.path)
+    assert task.config.verifier.environment is None and task.verifier_image is None
+    assert task.config.verifier.network_mode is None and task.config.agent.network_mode is None
+    monkeypatch.setattr(
+        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+    )
+    deny_all = {"defaultAction": "deny", "egress": []}
+    assert server._sandbox_spec(task, "/app").provider_options["network_policy"] == deny_all
+    specs: list[SandboxSpec] = []
+
+    async def start_with_pull_retries(task, *, key, what, make, start):
+        class Starter:
+            async def start(self, spec):
+                specs.append(spec)
+
+        await start(Starter())
+        return FakeSandbox()
+
+    monkeypatch.setattr(server, "_start_with_pull_retries", start_with_pull_retries)
+    await server._create_verifier_sandbox(task, episode_key="e1")
+    (spec,) = specs
+    assert spec.image == "org/agent:1"
+    # The verifier runs the agent's submission in a copy of [environment]: it keeps that no-network baseline.
+    assert spec.provider_options.get("network_policy") == deny_all, spec.provider_options
