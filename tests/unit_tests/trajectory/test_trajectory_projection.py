@@ -6,7 +6,11 @@ from copy import deepcopy
 import pytest
 
 from nemo_gym.trajectory.trajectory_format import project_bundle_v1, project_trajectory_v1
-from nemo_gym.trajectory.trajectory_record import TrajectoryRecord
+from nemo_gym.trajectory.trajectory_record import (
+    AgentObservationBundle,
+    ContextCompactionObservation,
+    TrajectoryRecord,
+)
 
 
 def test_opencode_projection_preserves_v1_artifact_source_without_relabeling_boundary():
@@ -152,6 +156,28 @@ def test_existing_v1_record_without_native_metadata_keeps_all_reference_ids():
         tool.pop("span_id")
         tool.pop("native_tool_call_id")
     assert project_trajectory_v1(raw) == raw
+
+
+def test_v1_projection_omits_v2_compaction_provenance():
+    legacy = ContextCompactionObservation(invocation_id="root", summary="retained").model_dump(mode="json")
+    assert "compaction_response_id" not in legacy
+    assert "summary_source_message_id" not in legacy
+    compaction = ContextCompactionObservation(
+        invocation_id="root",
+        summary="retained",
+        compaction_response_id="helper-response",
+        summary_source_message_id="earlier-message",
+    ).model_dump(mode="json")
+    assert compaction["compaction_response_id"] == "helper-response"
+    assert compaction["summary_source_message_id"] == "earlier-message"
+    bundle = {"schema_version": "2.0", "source": "codex", "records": [compaction]}
+    assert project_bundle_v1(bundle)["records"] == [legacy]
+    assert AgentObservationBundle.model_validate(bundle).model_dump(mode="json")["records"] == [compaction]
+    with pytest.raises(ValueError, match="v2 observation fields require schema_version 2.0"):
+        AgentObservationBundle.model_validate(bundle | {"schema_version": "1.0"})
+    del bundle["schema_version"]
+    with pytest.raises(ValueError, match="v2 observation fields require schema_version 2.0"):
+        AgentObservationBundle.model_validate(bundle)
 
 
 @pytest.mark.parametrize("pairs", [[("A", "B"), ("B", "C")], [("A", "B"), ("B", "A")]])

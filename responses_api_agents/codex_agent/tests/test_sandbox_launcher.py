@@ -99,9 +99,26 @@ def test_forwarder_retries_only_429_and_retains_every_attempt(tmp_path, statuses
 
 
 @pytest.mark.parametrize(
-    "damage", [None, "policy", "prompt_only", "failed", "missing_id", "duplicate", "oversize", "truncated"]
+    "case",
+    [
+        None,
+        "policy",
+        "prompt_only",
+        "failed",
+        "missing_id",
+        "duplicate",
+        "oversize",
+        "truncated",
+        "history",
+        "child_history",
+        "post_turn",
+        "unattributed",
+        "missing_source_id",
+        "tool_call",
+    ],
 )
-def test_forwarder_retains_only_completed_compaction_identity_without_changing_stream(tmp_path, damage):
+def test_forwarder_retains_only_completed_compaction_identity_without_changing_stream(tmp_path, case):
+    from_history = case in {"history", "child_history", "post_turn", "unattributed", "missing_source_id", "tool_call"}
     response = {
         "id": "helper-id",
         "status": "completed",
@@ -109,18 +126,22 @@ def test_forwarder_retains_only_completed_compaction_identity_without_changing_s
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Summary café"}]}
         ],
     }
-    if damage == "missing_id":
+    if from_history:
+        response["output"] = [{"type": "reasoning", "id": "helper-reasoning"}]
+    if case == "tool_call":
+        response["output"].append({"type": "function_call", "name": "tool"})
+    if case == "missing_id":
         del response["id"]
-    if damage == "failed":
+    if case == "failed":
         response["status"] = "failed"
     event = json.dumps({"type": "response.completed", "response": response}, ensure_ascii=False).encode()
     wire = b": keepalive\r\n\r\nevent: response.completed\r\ndata: " + event + b"\r\n\r\n"
-    if damage == "truncated":
+    if case == "truncated":
         wire = wire.rstrip(b"\r\n")
-    if damage == "duplicate":
+    if case == "duplicate":
         wire += wire
     # A comment frame larger than the launcher's 8 MiB evidence cap; the stream must still arrive whole.
-    padding = b": " + b"x" * (8 * 1024 * 1024) + b"\n\n" if damage == "oversize" else b""
+    padding = b": " + b"x" * (8 * 1024 * 1024) + b"\n\n" if case == "oversize" else b""
 
     class Upstream(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -138,23 +159,45 @@ def test_forwarder_retains_only_completed_compaction_identity_without_changing_s
 
     prompt = (
         "You are performing a CONTEXT CHECKPOINT COMPACTION."
-        if damage in {"policy", "prompt_only"}
+        if case in {"policy", "prompt_only"}
         else "Summarize the current conversation using a different prompt."
     )
     payload = {"input": [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]}
-    if damage != "prompt_only":
-        payload["client_metadata"] = {
-            "x-codex-turn-metadata": json.dumps({"request_kind": "turn" if damage == "policy" else "compaction"})
-        }
+    if case != "prompt_only":
+        turn = {"request_kind": "turn" if case == "policy" else "compaction"}
+        if from_history:
+            source = {
+                "type": "message",
+                "id": "prior-message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Prior café"}],
+            }
+            if case == "missing_source_id":
+                del source["id"]
+            payload["input"].insert(0, source)
+            turn["compaction"] = {"phase": "post_turn" if case == "post_turn" else "mid_turn"}
+        payload["client_metadata"] = {"x-codex-turn-metadata": json.dumps(turn)}
+        if from_history and case != "unattributed":
+            payload["client_metadata"].update(
+                session_id="session", thread_id="child" if case == "child_history" else "session"
+            )
     attempts_path = tmp_path / "attempts.jsonl"
     with upstream_server(Upstream) as upstream, rate_limit_proxy(upstream, attempts_path, timeout=10) as proxy:
         with urlopen(Request(f"{proxy}/responses", data=json.dumps(payload).encode())) as forwarded:
             assert forwarded.read() == padding + wire
     [attempt] = [json.loads(line) for line in attempts_path.read_text().splitlines()]
     assert attempt["status"] == 200
-    assert attempt.get("compaction_response") == (
-        {"response_id": "helper-id", "summary": "Summary café"} if damage is None else None
-    )
+    expected = None
+    if case is None:
+        expected = {"response_id": "helper-id", "summary": "Summary café"}
+    elif case in {"history", "child_history"}:
+        expected = {
+            "response_id": "helper-id",
+            "summary": "Prior café",
+            "summary_source_message_id": "prior-message",
+            "invocation_id": "invocation.child" if case == "child_history" else "invocation",
+        }
+    assert attempt.get("compaction_response") == expected
 
 
 @pytest.mark.parametrize(

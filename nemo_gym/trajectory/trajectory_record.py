@@ -504,6 +504,16 @@ class ContextCompactionObservation(ObservationModel):
     )
     outcome: Literal["completed", "failed", "aborted", "unknown"] = "unknown"
     summary: Optional[str] = None
+    compaction_response_id: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The compaction model response ID reported by the harness.",
+    )
+    summary_source_message_id: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The ID of an earlier assistant message reused as the compaction summary.",
+    )
     first_kept_item_id: Optional[str] = None
     before_model_call: Optional[ModelCallRef] = Field(
         default=None,
