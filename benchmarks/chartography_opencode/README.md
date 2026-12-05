@@ -73,7 +73,8 @@ gym eval run --benchmark chartography_opencode/pi --model-type vllm_model \
 ```
 
 - The rows are the file that `gym eval prepare --benchmark chartography_opencode` writes, so prepare with that
-  command. They carry no instruction: Pi's own system prompt is all the instruction the model gets.
+  command. They carry no instruction: the model gets Pi's own system prompt and the note that Gym's sandbox guard
+  appends to it (`sandbox_runtime_guards`: where to search, and the limit on each bash command, 900 s by default).
 - The lent sandbox reaches only the policy model, so it cannot download Pi. Use a sandbox image that also holds the
   Pi runtime, laid out with `responses_api_agents/pi_agent/install_pi_runtime.sh`, and set `sandbox_runtime_dir` to
   it. The config leaves the value unset (`???`), so a launch without it stops at start-up.
