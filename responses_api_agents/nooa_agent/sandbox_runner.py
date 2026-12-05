@@ -19,6 +19,7 @@ from responses_api_agents.nooa_agent.config import NOOAInvocationConfig
 from responses_api_agents.nooa_agent.result import is_transient_infrastructure_error, set_response_lifecycle
 from responses_api_agents.nooa_agent.runner import NOOARunFailure, NOOARunRequest, NOOARunResult
 from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxCheckpoint, SandboxInput, SandboxResult
+from responses_api_agents.nooa_agent.task_tools import TaskToolSetupError
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
 
@@ -191,6 +192,9 @@ class SandboxNOOARunner:
                 if published is not None and published.error is not None and published.error.kind == "transient":
                     # Likewise a dependency outage the worker published stays that outage.
                     raise ConnectionError(published.error.message)
+                if published is not None and published.error is not None and published.error.kind == "setup":
+                    # And a task MCP server the worker refused before any model call stays that refusal.
+                    raise TaskToolSetupError(published.error.message)
                 evidence = published or self.checkpoint
                 # A worker stopped by the supervisor's SIGTERM publishes its work as a cancelled result. A fatal
                 # error in that result is the run's own failure.
@@ -225,6 +229,9 @@ class SandboxNOOARunner:
                 detail = self.artifact.error.message
                 if self.artifact.error.kind == "transient":
                     raise ConnectionError(detail)
+                if self.artifact.error.kind == "setup":
+                    # A task MCP server the worker can never give the agent: the run is refused, not repeated.
+                    raise TaskToolSetupError(detail)
                 if self.artifact.error.kind == "fatal":
                     # The worker's own report that its run ended in an error that is not a dependency outage.
                     raise NOOAWorkerFailure(detail, failure_kind=AGENT_RUN_ERROR)

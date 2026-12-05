@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from time import perf_counter, time
@@ -176,8 +176,8 @@ class GymTraceHooks:
             self._on_progress()
 
     @contextmanager
-    def resource_call(self, name: str, arguments: dict[str, Any]) -> Iterator[TrajectoryToolCall]:
-        event = self._start_tool(name, arguments, f"resource-{uuid4().hex}")
+    def _nested_call(self, kind: str, name: str, arguments: dict[str, Any]) -> Iterator[TrajectoryToolCall]:
+        event = self._start_tool(name, arguments, f"{kind}-{uuid4().hex}")
         try:
             yield event.observation
         except BaseException as error:
@@ -185,6 +185,13 @@ class GymTraceHooks:
             raise
         else:
             self._finish_tool(event, None)
+
+    def resource_call(self, name: str, arguments: dict[str, Any]) -> AbstractContextManager[TrajectoryToolCall]:
+        return self._nested_call("resource", name, arguments)
+
+    def task_tool_call(self, name: str, arguments: dict[str, Any]) -> AbstractContextManager[TrajectoryToolCall]:
+        """Record one call to a task MCP server, made by the code of the enclosing cell."""
+        return self._nested_call("task-tool", name, arguments)
 
     def before_code_execution(self, *, code: str, execution_id: str, **kwargs: Any) -> _ToolCall:
         return self._start_tool("execute_python", {"code": code}, str(kwargs.get("tool_call_id") or execution_id))
