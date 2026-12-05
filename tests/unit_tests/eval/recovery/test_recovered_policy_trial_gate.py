@@ -198,7 +198,8 @@ def test_a_rollout_that_ended_on_a_failed_policy_request_and_scored_zero_is_a_se
     )
     task = gate_summary_from_collected(decision, collected, max_unhealthy_fraction=None)
     assert not any(e.startswith("response/trial health") for e in task["errors"]), task["errors"]
-    assert task["failures"]["trial_failures"]["by_cause"]["request"] == {"count": 1, "rate": 1.0}
+    assert task["failures"]["trial_failures"]["by_cause"]["context_limit"] == {"count": 1, "rate": 1.0}
+    assert task["failures"]["trial_failures"]["by_cause"]["request"] == {"count": 0, "rate": 0.0}
     events = _policy_call(collected)["response_metadata"]["failure_report"]["events"]
     events["request-failure-1"]["failure_kind"] = "model_transport_error"
     passed, reason = trial_health(_decide(collected), collected)
