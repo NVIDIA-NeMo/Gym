@@ -25,6 +25,14 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
   result.
 - **`AtomPhases`** splits the task text at `separator` (default `\n---PHASE---\n`). A later session starts with an
   empty conversation and sees only what earlier sessions left in the workspace. It runs without a benchmark policy.
+  - Phases are numbered from 0. With `sessions_dir` set, session `k` keeps its records in
+    `<sessions_dir>/phase-<k>`; without it they go to a temporary folder that is removed after the rollout.
+  - `between_phases_tool: <name>` names an environment tool that the harness itself calls, as
+    `<name>(completed_phase=k)`, after session `k` has closed and before session `k+1` starts. The model never
+    sees that tool. Use it to change the workspace between sessions, for example what the next session finds in
+    `AGENTS.md`. Atom re-reads `AGENTS.md` whenever the file changes, so a change made while a session runs is
+    visible to that session.
+  - Gym's result describes the last session: its response id, output items and conversation.
 
 ## Execution modes
 
@@ -33,7 +41,12 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
 | `embedded` | In the agent server's process | Through Gym's sandbox `exec` |
 | `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on NOOA's private runtime | Locally in the sandbox |
 
-Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`).
+Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`). Both need a
+sandbox for the task workspace; for a run on one machine, configure Gym's local provider with the workspace as its
+working directory.
+
+Sampling settings (temperature, output limit, reasoning) are not agent settings on this path: they belong to the
+policy model server.
 
 In sandboxed mode Gym's shared `SandboxPythonRuntime` builds the runtime on the agent server host for the sandbox's
 architecture and C library, and installs it at seed: a pinned CPython plus the NOOA packages this server runs. The
@@ -47,7 +60,12 @@ A resources server's tools reach the agent as direct HTTP tool grants. The worke
 method per tool:
 
 - a tool-calling agent such as `ShellAgent` gets them as function tools;
-- a code-writing agent such as Atom calls them from its cells: `await self.gym.<tool>(...)`.
+- a code-writing agent such as Atom calls them from its cells: `await self.gym.<tool>(...)`. Atom is told about
+  them in an `environment_tools` context block that lists each tool's signature and description.
+
+The tool schemas come from the task row's `responses_create_params.tools`. The agent accepts at most one direct HTTP
+tool grant per rollout, so the tools must come from one resources server, and the environment server needs
+`resources_tool_transports: ["direct_http"]`.
 
 Under Atom's benchmark policy the receipt names the tools. A tool that cannot be bound is refused, never dropped.
 
@@ -78,6 +96,10 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
   uv pip install --python .venv-host/bin/python --no-deps \
       -e <labs-OO-Agents>/packages/nooa-bench -e <labs-OO-Agents>/packages/nooa-atom
   ```
+
+  Those two are enough for embedded mode when the checkout is on the pinned NOOA commit. For sandboxed mode with the
+  built runtime, install all four NOOA packages from the one checkout (add the repository root and
+  `packages/nooa-cli`): a runtime cannot mix a `nooa` pinned to a commit with a local `nooa-bench`.
 
 ## Checks
 
