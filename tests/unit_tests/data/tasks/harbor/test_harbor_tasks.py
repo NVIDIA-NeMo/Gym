@@ -4692,6 +4692,7 @@ class TestTrainingMetadata:
         [
             {"defaults": {"num_repeats": 4}},
             {"domain": "coding"},
+            {"name": "ds_v2"},
             {"verified": True},
             {"allowed_agents": ["hermes_agent"]},
             {"license": "MIT"},
@@ -4713,6 +4714,23 @@ class TestTrainingMetadata:
         )
         assert shaping.shapes_tasks and task_digest("f" * 64, shaping, "a") != "f" * 64
         assert task_digest("f" * 64, with_repeats, "a") == task_digest("f" * 64, shaping, "a")
+
+    def test_explicit_dataset_identity_preserves_task_routing(self, tmp_path):
+        from nemo_gym.data.tasks.harbor.dataset_config import GymDatasetConfig
+
+        folder = tmp_path / "ds"
+        write_task(folder / "a")
+        (folder / "dataset.toml").write_text('[gym]\nname = "ds_v2"\n')
+        for target in (folder, folder / "a"):
+            prepared = prepare_target(str(target), output_root=tmp_path / "out" / target.name)
+            assert prepared.taskset == target.name
+            assert prepared.task_source == "ds_v2"
+            row = json.loads(prepared.rows_path.read_text().splitlines()[0])
+            assert row[TASK_SOURCE_KEY] == "ds_v2"
+            assert row["task_id"] == {"taskset": target.name, "task_id": "a"}
+            entry = dataset_entry(prepared.taskset, prepared.rows_path, prepared.dataset)
+            assert entry["name"] == "ds_v2"
+        assert dataset_entry("ds", tmp_path / "rows.jsonl", GymDatasetConfig())["name"] == "ds"
 
     def test_prepare_refuses_a_harness_the_dataset_does_not_admit(self, tmp_path):
         folder = tmp_path / "ds"

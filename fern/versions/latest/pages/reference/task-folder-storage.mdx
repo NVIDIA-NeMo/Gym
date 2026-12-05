@@ -20,6 +20,11 @@ it was pulled into), or the task folder for a single task. `results/harbor/` is 
 `gym` from; `+harbor_output_root=DIR` on `gym eval run` puts the taskset's folder under `DIR` instead (a parameterized
 dataset then also renders under `DIR`, not where `gym dataset validate` renders it).
 
+An optional `[gym] name` in `dataset.toml` sets the dataset identity in generated `datasets` entries and rollout
+`task_source`. Use it when a versioned dataset keeps a stable entry folder, for example
+`name = "terminal_bench_4_1"` in `environments/harbor/terminal_bench_4/dataset.toml`. It changes no task routing,
+output directory or executable task digest. Without it, the existing folder-based labels apply.
+
 ## Pulled datasets
 
 Pulled datasets live in the **datasets folder**: `environments/harbor/` in the Gym checkout, or under the working
