@@ -504,7 +504,8 @@ def test_cicd_main_wires_preflight_cpu_and_gpu_workflows() -> None:
     jobs = _cicd_main_jobs()
     base_ref = "${{ needs.pre-flight.outputs.base_ref }}"
     assert jobs["unit_tests"]["with"]["base-ref"] == base_ref
-    assert jobs["harness_conformance"]["with"]["base-ref"] == (
+    select = next(step for step in jobs["classify_changes"]["steps"] if step.get("id") == "conformance")
+    assert select["env"]["BASE_REF"] == (
         "${{ github.event.merge_group.base_sha || "
         "(github.ref == 'refs/heads/main' && github.event.before) || needs.pre-flight.outputs.base_ref }}"
     )
@@ -568,8 +569,8 @@ def test_cicd_summary_accepts_only_expected_docs_only_skips() -> None:
     workflow = CICD_MAIN_WORKFLOW.read_text()
 
     assert (
-        "needs: [pre-flight, classify_changes, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]"
-        in workflow
+        "needs: [pre-flight, classify_changes, harness_conformance, component_locks, unit_tests, "
+        "container_build, gpu_e2e_tests, provider_e2e_tests]" in workflow
     )
     assert "if: always() && !cancelled()" in workflow
     assert '"$PREFLIGHT_RESULT" != "success"' in workflow

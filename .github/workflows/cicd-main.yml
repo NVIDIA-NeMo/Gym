@@ -68,6 +68,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.revision.outputs.sha }}
+      harnesses: ${{ steps.conformance.outputs.harnesses }}
+      harness_matrix: ${{ steps.conformance.outputs.matrix }}
+      required_harnesses: ${{ steps.conformance.outputs.required_harnesses }}
       docs_only: ${{ steps.changes.outputs.docs_only }}
       # Single source of truth for "is this a periodic/on-demand run" -
       # referenced by container_build/gpu_e2e_tests/provider_e2e_tests and
@@ -125,6 +128,16 @@ jobs:
           base-ref: ${{ needs.pre-flight.outputs.base_ref }}
           head-sha: ${{ steps.revision.outputs.sha }}
 
+      - name: Select affected harnesses
+        id: conformance
+        env:
+          BASE_REF: ${{ github.event.merge_group.base_sha || (github.ref == 'refs/heads/main' && github.event.before) || needs.pre-flight.outputs.base_ref }}
+          # A push to main passes the commit before the push, which is compared directly.
+          COMPARE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'commit' || 'branch' }}
+        run: |
+          case "$GITHUB_EVENT_NAME" in schedule|workflow_dispatch) BASE_REF='' ;; esac
+          python3 -m scripts.harness_conformance.ci select --base "$BASE_REF" --compare "$COMPARE"
+
   component_locks:
     name: Component locks
     needs: [pre-flight, classify_changes]
@@ -143,7 +156,7 @@ jobs:
 
   # Conformance is published separately as an optional check.
   harness_conformance:
-    name: Harness conformance (non-blocking)
+    name: Harness conformance
     needs: [pre-flight, classify_changes]
     uses: ./.github/workflows/harness-conformance.yml
     permissions:
@@ -152,9 +165,8 @@ jobs:
       checks: write
     with:
       checkout-ref: ${{ needs.classify_changes.outputs.sha }}
-      # Queue groups and main pushes can contain more than one commit.
-      # PR mirrors retain the full branch diff against the PR's base branch.
-      base-ref: ${{ github.event.merge_group.base_sha || (github.ref == 'refs/heads/main' && github.event.before) || needs.pre-flight.outputs.base_ref }}
+      harnesses: ${{ needs.classify_changes.outputs.harnesses }}
+      matrix: ${{ needs.classify_changes.outputs.harness_matrix }}
 
   # Compliance is published separately as an optional check. It is not part of the schedule;
   # a manual dispatch of this workflow checks every component.
@@ -372,10 +384,25 @@ jobs:
           retention-days: 7
 
   Nemo_CICD_Test:
-    needs: [pre-flight, classify_changes, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]
+    needs: [pre-flight, classify_changes, harness_conformance, component_locks, unit_tests, container_build, gpu_e2e_tests, provider_e2e_tests]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        if: needs.classify_changes.outputs.required_harnesses != '[]'
+        with:
+          ref: ${{ needs.classify_changes.outputs.sha }}
+          persist-credentials: false
+      - name: Require P0 for affected mandatory harnesses
+        if: needs.classify_changes.outputs.required_harnesses != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ needs.classify_changes.outputs.sha }}
+          SELECTED_HARNESSES: ${{ needs.classify_changes.outputs.required_harnesses }}
+        run: python3 -m scripts.harness_conformance.checks --required
       - name: Check test results
         shell: bash -e -u -o pipefail {0}
         env:

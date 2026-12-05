@@ -211,6 +211,8 @@ def main() -> None:
         print(f"Selected harnesses: {harnesses}")
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as handle:
             handle.write(f"harnesses={json.dumps(harnesses)}\n")
+            required = [name for name in harnesses if name in {"simple", "hermes", "nooa"}]
+            handle.write(f"required_harnesses={json.dumps(required)}\n")
             matrix = {
                 "include": [
                     {
