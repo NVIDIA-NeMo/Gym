@@ -462,6 +462,9 @@ def test_the_resources_server_is_the_relay_presets_but_for_its_episode_settings(
         "episode_sandbox_env",
         "plugin_log_path",
         "required_plugin_markers",
+        # The lent sandbox reaches the model and the search tools only.
+        "sandbox_network_access",
+        "sandbox_model_server",
     }
     # The same sandbox, alive long enough for the episode.
     assert ours["sandbox_config"] == theirs["sandbox_config"] | {"ttl_s": ours["sandbox_config"]["ttl_s"]}
