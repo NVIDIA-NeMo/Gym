@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import argparse
 import copy
 import json
 import os
@@ -24,7 +25,7 @@ from pathlib import Path
 random.seed(42)
 
 
-# SFT_DATA_FILE_PATH="/lustre/fsw/portfolios/llmservice/users/rgala/repos/research-scratch/11_12_search/data/12_14_postprocessed_exa_search_tool_sft_1395samples_with_think_and_tools.jsonl"
+# SFT_DATA_FILE_PATH="data/source.jsonl"
 QUERY_TEMPLATE = """
 {Question}
 
@@ -295,16 +296,36 @@ def write_train_validation_samples(rl_samples, output_data_folder, train_file_na
             file.write(json.dumps(rl_sample) + "\n")
 
 
-if __name__ == "__main__":
-    INPUT_DIR = Path(
-        "/lustre/fsw/portfolios/llmservice/users/rgala/repos/abhibha-browsecomp"
-        "/nemo-gym/resources_servers/tavily_search/data/benchmark/browsecomp"
-    )
-    OUTPUT_DIR = Path(
-        "/lustre/fsw/portfolios/llmservice/users/rgala/repos/browsecomp-integration-finsih"
-        "/resources_servers/tavily_search/data/benchmark/browsecomp"
-    )
+def _validate_input_output_paths(input_paths: list[Path], output_paths: list[Path]) -> None:
+    """Reject any output path that aliases a source file before writing begins."""
+    for input_path in input_paths:
+        for output_path in output_paths:
+            same_path = input_path.resolve() == output_path.resolve()
+            same_file = input_path.exists() and output_path.exists() and os.path.samefile(input_path, output_path)
+            if same_path or same_file:
+                raise ValueError(
+                    f"input and output paths refer to the same file; refusing to overwrite source data: "
+                    f"{input_path} -> {output_path}"
+                )
 
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Convert BrowseComp JSONL files for the Tavily Search environment")
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=Path("/path/to/browsecomp_source"),
+        help="Directory containing the source JSONL files",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "benchmark/browsecomp",
+        help="Directory where converted JSONL files are written",
+    )
+    args = parser.parse_args()
+    input_dir = args.input_dir
+    output_dir = args.output_dir
     SOURCE_FILES = [
         "browsecomp_test_set.jsonl",
         "browsecomp_n_10.jsonl",
@@ -317,10 +338,16 @@ if __name__ == "__main__":
         "browsecomp_n_1200.jsonl",
     ]
 
-    for filename in SOURCE_FILES:
-        input_path = INPUT_DIR / filename
-        output_path = OUTPUT_DIR / filename
+    input_paths = [input_dir / filename for filename in SOURCE_FILES]
+    output_paths = [output_dir / filename for filename in SOURCE_FILES]
+    try:
+        _validate_input_output_paths(input_paths, output_paths)
+    except ValueError as error:
+        parser.error(str(error))
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for input_path, output_path in zip(input_paths, output_paths, strict=True):
         print(f"\n{'=' * 60}")
-        print(f"Processing: {filename}")
+        print(f"Processing: {input_path.name}")
         print(f"{'=' * 60}")
         add_tools_to_dataset(input_path, output_path)
