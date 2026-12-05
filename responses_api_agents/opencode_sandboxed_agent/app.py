@@ -601,6 +601,10 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     require_opencode_runtime: bool = False
     execution_failure_reward_zero: bool = False
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
+    cache_prompt_date: bool = Field(
+        default=False,
+        description="Keep OpenCode's first rendered environment date for the runtime, including subagent calls.",
+    )
     network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
     tool_servers: List[ResourcesServerRef] = Field(default_factory=list)
     artifacts_dir: Optional[str] = None
@@ -1140,6 +1144,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 raise FileNotFoundError(f"opencode plugin not found: {local}")
             uploads.append((local, f"/tmp/nemo-gym-plugin-{name}"))
         policy_plugins = []
+        if self.config.cache_prompt_date:
+            policy_plugins.append("cached-date.js")
         if self.config.output_token_policy == "remaining_context":
             policy_plugins.append("remaining-context.js")
         if self.config.tool_servers:
