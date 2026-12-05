@@ -2545,6 +2545,41 @@ def test_network_access_with_borrowed_sandbox_is_rejected_before_connecting(setu
         factory.connect.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("env", "rejected"),
+    [
+        ({"HOME": "/task-home", "OPENAI_BASE_URL": "http://model.invalid"}, ["OPENAI_BASE_URL"]),
+        ({"OPENCODE_CONFIG_DIR": "/config-dir-value"}, ["OPENCODE_CONFIG_DIR"]),
+        ({"NEMO_GYM_SUPERVISOR": "supervisor-value"}, ["NEMO_GYM_SUPERVISOR"]),
+        ({"HOME": "/task-home", "NOT A NAME": "task-value"}, ["NOT A NAME"]),
+        ({"TASK_TOKEN": "secret\0token"}, ["TASK_TOKEN"]),
+    ],
+    ids=["allowed_and_reserved", "opencode", "nemo_gym", "invalid_name", "nul_value"],
+)
+def test_sandbox_access_env_that_opencode_cannot_take_is_rejected_before_connecting(setup, env, rejected):
+    agent, sandbox = setup
+    request = seed()
+    request.sandbox_access.env = env
+    module = "responses_api_agents.opencode_agent.app"
+    with (
+        patch(f"{module}.create_provider") as create_provider,
+        patch(f"{module}.AsyncSandbox") as factory,
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        factory.connect = AsyncMock(return_value=sandbox)
+        refused = client.post("/v1/agent_sessions", json=request.model_dump(mode="json"))
+    # An input another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500 at activation.
+    assert refused.status_code == 422, refused.text
+    # The refusal names only the rejected entries, and no part of a value.
+    detail = refused.json()["detail"]
+    assert detail.endswith(f": {rejected}")
+    assert not any(part in detail for value in env.values() for part in value.split("\0"))
+    create_provider.assert_not_called()
+    factory.connect.assert_not_awaited()
+    sandbox.exec.assert_not_awaited()
+    assert request.agent_session_id not in agent._session_records
+
+
 def test_network_access_and_explicit_policy_conflict_is_a_terminal_seed_refusal(setup):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"

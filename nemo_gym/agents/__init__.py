@@ -77,6 +77,7 @@ if TYPE_CHECKING:
         ParkingActivation,
         run_with_checkpoint_pauses,
     )
+    from nemo_gym.agents.utils.sandbox_env import check_sandbox_access_env
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
@@ -183,6 +184,7 @@ _PUBLIC_API = {
     "check_agent_seed_rejected": "testing.agent_session_conformance",
     "check_harness_checkpointing": "testing.checkpoint_conformance",
     "check_restored": "utils.supervisor_client",
+    "check_sandbox_access_env": "utils.sandbox_env",
     "confirmed_policy_response_timeout": "agent_outcome",
     "queued_policy_response_timeout": "agent_outcome",
     "report_rejected_request": "agent_outcome",
