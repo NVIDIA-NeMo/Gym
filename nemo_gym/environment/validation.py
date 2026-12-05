@@ -36,6 +36,7 @@ from nemo_gym.config.global_config import (
     taskset_environment_server_name,
     translate_interpolation_error,
 )
+from nemo_gym.core.environment_manifest import ManifestError, validate_manifest_location
 from nemo_gym.core.episode_types import MaterializedTask, is_materialized_task_row
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
 from nemo_gym.environment.manifest import (
@@ -982,31 +983,21 @@ def _write_manifest_atomically(path: Path, manifest: EnvironmentManifest) -> Non
 
 
 def _validate_manifest_location(manifest_path: Path, manifest: EnvironmentManifest) -> None:
+    try:
+        validate_manifest_location(manifest_path, manifest)
+    except ManifestError as error:
+        raise EnvironmentValidationError(str(error)) from error
     catalog_directory = _catalog_directory(manifest_path)
     catalog_name = (
         manifest_path.parent.relative_to(catalog_directory).as_posix()
         if catalog_directory is not None
         else manifest_path.parent.name
     )
-    if manifest.name != catalog_name:
-        raise EnvironmentValidationError(
-            f"Manifest identity name '{manifest.name}' does not match its catalog path '{catalog_name}'."
-        )
     other_folder = folder_in_other_catalog_tree(catalog_directory, catalog_name) if catalog_directory else None
     if other_folder is not None:
         raise EnvironmentValidationError(
             f"Name '{catalog_name}' is also used by {other_folder}. A top-level folder name is used in only one of "
             "benchmarks/ and environments/, so rename one of the two folders."
-        )
-
-    catalog_kind = catalog_directory.name if catalog_directory is not None else None
-    expected_kind = {
-        "environments": EnvironmentKind.ENVIRONMENT,
-        "benchmarks": EnvironmentKind.BENCHMARK,
-    }.get(catalog_kind)
-    if expected_kind is not None and manifest.kind != expected_kind:
-        raise EnvironmentValidationError(
-            f"Manifest kind '{manifest.kind.value}' does not match its location under '{catalog_kind}/'."
         )
 
 

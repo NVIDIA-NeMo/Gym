@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from nemo_gym.artifacts.rollout_rows import is_no_generation_placeholder
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.secret_utils import is_credential_name, mask_url_passwords
+from nemo_gym.core.evaluation_contract import EvaluationContract, resolve_evaluation_contract
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
@@ -1382,6 +1383,9 @@ class RunManifest(BaseModel):
 
     schema_version: Literal[2] = 2
     selection_policy: Literal["latest_allocated"] = "latest_allocated"
+    evaluation_contracts: dict[str, EvaluationContract] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     # Controller-owned execution numbers. Reserving a number is not a failure.
     next_attempt: dict[str, Annotated[int, Field(ge=1, strict=True)]] = Field(default_factory=dict)
     max_rollout_attempts: Annotated[int, Field(ge=1, strict=True)] | None = None
@@ -1397,6 +1401,12 @@ class RunManifest(BaseModel):
 
     @classmethod
     def create(cls, source: Path, rows: list[dict], config: dict, global_config: dict) -> "RunManifest":
+        from nemo_gym.rollouts.rollout_records import logical_rollout_id
+
+        contract = resolve_evaluation_contract(global_config)
+        evaluation_contracts = {
+            logical_rollout_id(row): contract for row in rows if contract is not None and contract.owns(row)
+        }
         identity = _configuration_identity(config, global_config, rows)
         config_digest = _digest(_without_null_defaults(identity))
         legacy = _legacy_config_digests(identity, config)
@@ -1409,6 +1419,7 @@ class RunManifest(BaseModel):
             legacy = {_digest(_without_null_defaults(earlier)): ()} | _legacy_config_digests(earlier, config) | legacy
         _LEGACY_CONFIG_DIGESTS[config_digest] = _LEGACY_CONFIG_DIGESTS.get(config_digest, {}) | legacy
         manifest = cls(
+            evaluation_contracts=evaluation_contracts,
             max_rollout_attempts=_get_max_rollout_attempts(),
             run_id=uuid4().hex,
             retry_terminal_timeouts=config.get("retry_terminal_timeouts", False),
@@ -1477,6 +1488,12 @@ def validate_resume(
     else:
         try:
             saved = RunManifest.model_validate_json(path.read_bytes())
+            for contract in saved.evaluation_contracts.values():
+                contract.validate_sources()
+            if (saved.evaluation_contracts or (current is not None and current.evaluation_contracts)) and (
+                current is None or saved.evaluation_contracts != current.evaluation_contracts
+            ):
+                raise ConfigError("Saved and current evaluation score contracts differ; unsafe resume cannot override")
             with materialized_path.open(encoding="utf-8") as file:
                 saved_rows = [json.loads(line) for line in file if line.strip()]
         except (ValidationError, ValueError, OSError) as error:

@@ -132,6 +132,7 @@ if TYPE_CHECKING:
         TypedToolset,
         episode_tool,
     )
+    from nemo_gym.server_runtime.evaluation_contract import ScoreContractMiddleware, worker_score_contract
     from nemo_gym.server_runtime.mcp_auto_exposure import (
         TOKEN_HEADER,
         MCPTool,
@@ -256,6 +257,7 @@ _PUBLIC_API = {
     "ResourcesTaskStateRelease": "base_resources_server",
     "ResourcesVerification": "base_resources_server",
     "ResourcesVerifyRequest": "base_resources_server",
+    "ScoreContractMiddleware": "evaluation_contract",
     "RestoreRequest": "_checkpoint.control",
     "RestoredAgentSession": "_checkpoint.agent",
     "ReverifyMode": "base_resources_server",
@@ -314,6 +316,7 @@ _PUBLIC_API = {
     "seed_verify_step_type": "_checkpoint.steps",
     "task_digest": "_checkpoint.environment",
     "write_participant_state": "_checkpoint.store",
+    "worker_score_contract": "evaluation_contract",
 }
 __getattr__, __dir__ = lazy_exports(__name__, _PUBLIC_API)
 __all__ = sorted(_PUBLIC_API)

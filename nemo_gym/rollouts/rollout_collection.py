@@ -109,6 +109,13 @@ from nemo_gym.core.episode_context import (
     skips_token_capture,
 )
 from nemo_gym.core.episode_types import EpisodeId, TaskId, is_materialized_task_row
+from nemo_gym.core.evaluation_contract import (
+    EvaluationContract,
+    contract_for_row,
+    resolve_evaluation_contract,
+    validate_score_mode,
+)
+from nemo_gym.core.evaluation_score import is_evaluation_score
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     CANCELLED,
@@ -1369,6 +1376,8 @@ def _shard_record(
     record names the shard's run, as collection stamps its own, so the Store checks it against the shard's manifest.
     """
     row, result = completed.row, completed.result
+    if isinstance(result, dict):
+        validate_score_mode(result, contract_for_row(global_config, row))
     if isinstance(result, dict) and result.get(NG_NO_PERSIST_KEY):
         record = dict(result)
         for key in _SHARD_IDENTITY_KEYS:
@@ -2927,6 +2936,7 @@ def _record_rollout_health(
     ignored_checks: frozenset[str],
     dispatch_span_context: Optional["SpanContext"] = None,
     capture_dirs: Sequence[Path] = (),
+    score_contract: EvaluationContract | None = None,
 ) -> None:
     """Evaluate the trajectory health checks on a finished rollout and count the verdict and flagged checks.
 
@@ -2937,7 +2947,7 @@ def _record_rollout_health(
     from nemo_gym.rollouts.rollout_health import evaluate_record
 
     try:
-        digest = evaluate_record(result, ignored_checks, capture_dirs=capture_dirs)
+        digest = evaluate_record(result, ignored_checks, capture_dirs=capture_dirs, score_contract=score_contract)
         checks = sorted({finding.check for finding in digest.findings})
         record_rollout_health(digest.verdict, outcome=outcome, flagged_checks=checks)
         if dispatch_span_context is not None:
@@ -3057,9 +3067,25 @@ def _failure_outcome(row: Dict, failure: Dict, stage: str) -> RolloutFailureReco
     )
 
 
-def _normalize_rollout_outcome(row: Dict, result: Any) -> Dict | RolloutFailureRecord:
+def _evaluation_bindings(stores) -> dict[tuple[str, str], EvaluationContract]:
+    return {
+        (store.manifest.run_id, identity): contract
+        for store in stores
+        for identity, contract in store.manifest.evaluation_contracts.items()
+    }
+
+
+def _normalize_rollout_outcome(
+    row: Dict, result: Any, *, score_contract: EvaluationContract | None = None
+) -> Dict | RolloutFailureRecord:
     if not isinstance(result, dict):
         raise InvalidRolloutResult("Agent /run must return a JSON object.")
+    if score_contract is not None and not score_contract.owns(row):
+        raise InvalidRolloutResult("Evaluation score contract does not own this input route")
+    try:
+        validate_score_mode(result, score_contract)
+    except ConfigError as error:
+        raise InvalidRolloutResult(str(error)) from error
     native = _materialized_taskset(row) is not None
     if not native:
         _sanitize_legacy_result(result)
@@ -3075,7 +3101,11 @@ def _normalize_rollout_outcome(row: Dict, result: Any) -> Dict | RolloutFailureR
         if native:
             # Native result schemas belong to the Environment Server. A completed
             # episode may have no score or Responses API generation at all.
-            if "reward" in result and (type(result["reward"]) not in (int, float) or not isfinite(result["reward"])):
+            if (
+                "reward" in result
+                and not is_evaluation_score(result["reward"])
+                and (type(result["reward"]) not in (int, float) or not isfinite(result["reward"]))
+            ):
                 raise InvalidRolloutResult("An episode reward, when present, must be finite.")
             return result
         # Older producers' execute_only completion intentionally skips verification.
@@ -3083,7 +3113,9 @@ def _normalize_rollout_outcome(row: Dict, result: Any) -> Dict | RolloutFailureR
         # a present score still has to be valid, and empty/malformed bodies fail.
         unscored = result.get("execute_only") is True and "reward" not in result
         if not isinstance(result.get("response"), dict) or (
-            not unscored and (type(result.get("reward")) not in (int, float) or not isfinite(result["reward"]))
+            not unscored
+            and not is_evaluation_score(result.get("reward"))
+            and (type(result.get("reward")) not in (int, float) or not isfinite(result["reward"]))
         ):
             raise InvalidRolloutResult(
                 "Completed results require a response object and a finite reward, unless execute_only is true."
@@ -4663,6 +4695,10 @@ executions → not run again (left to recovery)
             if environment_server_client is not None
             else get_global_config_dict()
         )
+        if resolve_evaluation_contract(global_config) is not None and (
+            config.count_failure_classes_as_zero or config.count_missing_rollouts_as_zero
+        ):
+            raise ConfigError("Evaluation-only runs cannot count failures or missing outcomes as zero")
 
         batch_tracker = None
         batch_agent_refs: Dict[Tuple[int, int], Dict] = {}
@@ -5334,7 +5370,7 @@ executions → not run again (left to recovery)
                     agent_name_to_dropped[agent_name].update({"failed" if disposition == "failure" else "omitted": 1})
                 elif result.get(MASK_SAMPLE_KEY):
                     agent_name_to_scored[agent_name].update({"masked": 1})
-                elif "reward" in result:
+                elif "reward" in result and not is_evaluation_score(result["reward"]):
                     agent_name_to_scored[agent_name].update({"reward": float(result.get("reward") or 0.0), "count": 1})
 
                 current_pct = 100 * completed_count / len(input_rows)
@@ -5642,6 +5678,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         *,
         labels: Optional[Mapping[str, str]] = None,
         timeout_s: Optional[float] = None,
+        evaluation_bindings: Mapping[tuple[str, str], EvaluationContract] | None = None,
     ) -> Tuple[List[Dict], Optional[Exception]]:
         """Call /aggregate_metrics on the environment server each rollout ran through.
 
@@ -5659,6 +5696,19 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         """
         if not results:
             return [], None
+
+        bindings = evaluation_bindings or {}
+        store = getattr(self, "_store", None)
+        if store is not None:
+            bindings = {**bindings, **_evaluation_bindings([store])}
+        bound_runs = {run_id for run_id, _ in bindings}
+        for result in results:
+            contract = (
+                bindings.get((result.get(RUN_ID_KEY), logical_rollout_id(result)))
+                if result.get(RUN_ID_KEY) in bound_runs
+                else None
+            )
+            validate_score_mode(result, contract)
 
         server_client = self.setup_server_client()
         global_config_dict = server_client.global_config_dict
@@ -5796,6 +5846,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         output_fpath: Path,
         *,
         raise_on_error: bool = True,
+        evaluation_bindings: Mapping[tuple[str, str], EvaluationContract] | None = None,
         export: bool = True,
         timeout_s: Optional[float] = None,
     ) -> Optional[Path]:
@@ -5816,7 +5867,12 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         if not results:
             return None
 
-        all_agent_metrics, first_error = await self._aggregate_entries(results, rows, timeout_s=timeout_s)
+        all_agent_metrics, first_error = await self._aggregate_entries(
+            results,
+            rows,
+            timeout_s=timeout_s,
+            **({"evaluation_bindings": evaluation_bindings} if evaluation_bindings else {}),
+        )
 
         if export:
             export_metrics(flatten_aggregate_metrics(all_agent_metrics))
@@ -5943,7 +5999,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             # A persisted result may carry no reward (an execute-only or reward-less result): it is valid and
             # stays in the output and the run-wide aggregate, but it is not a scored rollout, so the agent is
             # not announced as scored. A reward of zero is a score.
-            if any(type(result.get("reward")) not in (int, float) for result in results):
+            if any(
+                type(result.get("reward")) not in (int, float) and not is_evaluation_score(result.get("reward"))
+                for result in results
+            ):
                 logger.info("Agent '%s' has a rollout without a reward, so it gets no completion file.", agent_name)
                 return None
             # The failures the run's policy counts as zero enter the score as they do at the end of the run
@@ -5965,8 +6024,13 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             # depend on that order. Sort the same way here, so this entry never rests on the order of the store.
             rows.sort(key=_rollout_order_key)
 
+            evaluation_bindings = _evaluation_bindings([store])
             entries, _ = await self._aggregate_entries(
-                rows, rows, labels=self._agent_complete_labels(samples), timeout_s=AGENT_COMPLETE_AGGREGATION_TIMEOUT_S
+                rows,
+                rows,
+                labels=self._agent_complete_labels(samples),
+                timeout_s=AGENT_COMPLETE_AGGREGATION_TIMEOUT_S,
+                **({"evaluation_bindings": evaluation_bindings} if evaluation_bindings else {}),
             )
             if len(entries) != 1:
                 raise RuntimeError(
@@ -6474,7 +6538,9 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     outcome = result
                     if typed_outcomes or validate_results:
                         stage = "result"
-                        outcome = _normalize_rollout_outcome(row, result)
+                        outcome = _normalize_rollout_outcome(
+                            row, result, score_contract=contract_for_row(server_client.global_config_dict, row)
+                        )
                     # Normalization sanitizes legacy fields before diagnostics
                     # can copy them back into the persisted failure envelope.
                     verification_response = _judge_failure_response(result)
@@ -7265,6 +7331,11 @@ class RolloutAggregationHelper(BaseModel):
                 shard_digests[shard_path] = (f.tell(), digest.hexdigest())
         print(f"Loaded {len(results)} rollout record(s) from {len(input_paths)} shard(s)")
 
+        if any(history.manifest.evaluation_contracts for history in histories) and (
+            config.count_failure_classes_as_zero or config.count_missing_rollouts_as_zero
+        ):
+            raise ConfigError("Evaluation-only aggregation cannot count failures or missing outcomes as zero")
+
         # Sort for deterministic aggregation ordering (matches run_from_config's post-collection sort)
         results.sort(key=lambda r: (r.get(TASK_INDEX_KEY_NAME), r.get(ROLLOUT_INDEX_KEY_NAME)))
 
@@ -7411,11 +7482,13 @@ class RolloutAggregationHelper(BaseModel):
             print(f"Counting {len(missing)} materialized rollout(s) with no row as scored zeros")
         scored = sorted(results + counted, key=_rollout_order_key)
         incomplete = incomplete_run_export_error(output_fpath) is not None
+        evaluation_bindings = _evaluation_bindings(histories)
         aggregate_metrics_fpath = await helper._call_aggregate_metrics(
             scored,
             scored,
             output_fpath,
             raise_on_error=False,
+            **({"evaluation_bindings": evaluation_bindings} if evaluation_bindings else {}),
             # A strict run that is still incomplete, re-aggregated after its saved answers were graded again, is not
             # exported and its optional aggregate cannot hang the caller, as at collection.
             export=not incomplete,
@@ -7450,9 +7523,14 @@ class RolloutAggregationHelper(BaseModel):
         components = [history.coverage() for history in histories]
         inventory_known = not legacy_paths
         masked_rollouts = sum(
-            bool(row.get(MASK_SAMPLE_KEY)) and type(row.get("reward")) in (int, float) for row in results
+            bool(row.get(MASK_SAMPLE_KEY))
+            and (type(row.get("reward")) in (int, float) or is_evaluation_score(row.get("reward")))
+            for row in results
         )
-        unscored_rollouts = sum(type(row.get("reward")) not in (int, float) for row in results)
+        unscored_rollouts = sum(
+            type(row.get("reward")) not in (int, float) and not is_evaluation_score(row.get("reward"))
+            for row in results
+        )
         scored_rollouts = len(results) - unscored_rollouts + len(counted)
         completion = {
             "schema_version": 1,

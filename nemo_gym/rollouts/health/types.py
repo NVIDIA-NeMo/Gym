@@ -19,6 +19,7 @@ from nemo_gym.config.global_config import (
     ROLLOUT_INDEX_KEY_NAME,
     TASK_INDEX_KEY_NAME,
 )
+from nemo_gym.core.evaluation_contract import EvaluationContract
 from nemo_gym.rollouts.health.timeouts import RolloutTiming
 
 
@@ -206,6 +207,7 @@ class _LineSlice:
     file_identity: tuple[int, int]
     expected_identity: tuple[str | None, str, int] | None = None
     legacy_attempt_index: int | None = None
+    score_contract: EvaluationContract | None = None
 
 
 @dataclass(frozen=True, slots=True)
