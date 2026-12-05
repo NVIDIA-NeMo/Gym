@@ -116,6 +116,7 @@ if TYPE_CHECKING:
         stamp_lineage,
     )
     from nemo_gym.models.token_capture.sink import (
+        FRAGMENT_ROOT_HEADER,
         NG_CAPTURE_FIELD,
         NG_COMMIT_COORDS_FIELD,
         CaptureContext,
@@ -151,6 +152,7 @@ _PUBLIC_API = {
     "ConformanceError": "conformance",
     "ConformanceWarning": "conformance",
     "ENGINE_REFUSED_CALL_REASON": "records",
+    "FRAGMENT_ROOT_HEADER": "sink",
     "EngineRefusalRecord": "records",
     "FileLineageStore": "lineage",
     "InMemoryLineageStore": "lineage",
