@@ -103,6 +103,30 @@ _NOOA_THIN_ATOM = {
     },
 }
 
+# Atom with no shell of its own in the task: every command goes through the environment's HTTP tool.
+_NOOA_THIN_ATOM_TOOLS = {
+    **_NOOA_THIN_ATOM,
+    "probe": ".nooa_thin:AtomToolProbe",
+    "session": {"tool_transports": ["direct_http"]},
+    "task_overrides": {
+        "responses_create_params": {
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "bash",
+                    "strict": False,
+                    "description": "Run a shell command.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"command": {"type": "string"}},
+                        "required": ["command"],
+                    },
+                }
+            ]
+        }
+    },
+}
+
 HARNESSES = {
     "simple": HarnessDefinition(
         agent="SimpleAgent",
@@ -390,10 +414,12 @@ HARNESSES = {
     "nooa_thin": HarnessDefinition(
         agent="NOOAThinAgent",
         runtime_metadata={"execution_mode": "embedded"},
-        # NOOA_THIN_CONFORMANCE_AGENT=atom runs Atom instead of the shell agent, with the same adapter.
+        # NOOA_THIN_CONFORMANCE_AGENT=atom (or atom_tools) runs Atom instead of the shell agent, with the same adapter.
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"timeout": timeout, "execution_mode": "embedded"},
-            **(_NOOA_THIN_ATOM if os.environ.get("NOOA_THIN_CONFORMANCE_AGENT") == "atom" else {}),
+            **{"atom": _NOOA_THIN_ATOM, "atom_tools": _NOOA_THIN_ATOM_TOOLS}.get(
+                os.environ.get("NOOA_THIN_CONFORMANCE_AGENT", ""), {}
+            ),
         },
         scenario_settings={
             # NOOA's TokenBudgetSummarizer compacts once a request's reported input passes the budget.

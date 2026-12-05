@@ -386,7 +386,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             "shell_timeout_seconds": self.config.shell_timeout_seconds,
             "workdir": state.workdir,
             "cookies": state.model_cookies,
-            "tools": [t.model_dump(mode="json", exclude_none=True) for t in body.tools or []],
+            "tools": _tool_schemas(body),
             "tool_access": {
                 "base_url": str(state.tool_access.base_url),
                 "headers": dict(state.tool_access.headers),
@@ -486,7 +486,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 "output": output,
                 "status": status,
                 "error": error,
-                "tools": [t.model_dump(mode="json") for t in body.tools or []],
+                "tools": _tool_schemas(body),
                 "tool_choice": body.tool_choice,
                 "parallel_tool_calls": body.parallel_tool_calls,
                 "usage": usage.model_dump() if usage is not None else None,
@@ -575,6 +575,14 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         return AgentObservationBundle(
             schema_version="2.0", source="nooa", records=[*invocations.values(), *tools, *compactions], gaps=gaps
         )
+
+
+def _tool_schemas(body: NeMoGymResponseCreateParamsNonStreaming) -> list[dict[str, Any]]:
+    """The request's tool schemas as plain JSON objects; a request carries them as dicts or models."""
+    return [
+        tool if isinstance(tool, dict) else tool.model_dump(mode="json", exclude_none=True)
+        for tool in body.tools or []
+    ]
 
 
 if __name__ == "__main__":
