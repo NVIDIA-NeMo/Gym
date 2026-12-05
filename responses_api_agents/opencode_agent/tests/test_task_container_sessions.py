@@ -255,6 +255,8 @@ def test_failed_run_is_graded_only_while_its_sandbox_runs(setup, tmp_path, case,
         capture_observations(sandbox, tmp_path)
     response, _, closed = run_session(agent, sandbox)
     assert response.status_code == status_code, response.text
+    if status_code == 200:
+        assert response.json()["metrics"]["opencode_finished"] is False
     if case == "reported":
         body = response.json()
         assert body["status"] == "failed"

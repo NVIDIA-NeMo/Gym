@@ -106,6 +106,82 @@ async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them()
     assert client.calls[2][1] == f"/ng-rollout/rollout-a2/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
 
 
+@pytest.mark.parametrize("finished", [True, False, None])
+@pytest.mark.parametrize("skip_verification", [False, True])
+async def test_agent_completion_metric_is_returned_at_top_level(
+    finished: bool | None, skip_verification: bool
+) -> None:
+    environment, client = _environment_server()
+    response = _agent_response().model_copy(
+        update={"metrics": {"opencode_finished": finished} if finished is not None else None}
+    )
+    client.responses[2] = _Response(response.model_dump(mode="json"))
+    if skip_verification:
+        environment.config.skip_verification = True
+        del client.responses[4]
+    else:
+        verified = orjson.loads(client.responses[4].body)
+        verified.update(response=response.model_dump(mode="json"), reward=0.0)
+        client.responses[4] = _Response(verified)
+
+    result = await environment.run_request(_request())
+
+    assert result.failure is None
+    record = result.result.model_dump(mode="json")
+    assert record["reward"] == 0.0
+    if finished is None:
+        assert "opencode_finished" not in record
+    else:
+        assert record["opencode_finished"] is finished
+        assert record["response"]["metrics"]["opencode_finished"] is finished
+        metrics = compute_aggregate_metrics([record])
+        assert metrics.agent_metrics["mean/opencode_finished"] == float(finished)
+
+
+async def test_agent_metrics_cannot_replace_verifier_fields_or_internal_metadata() -> None:
+    environment, client = _environment_server()
+    response = NeMoGymResponse.model_validate(
+        _agent_response().model_dump()
+        | {
+            "metrics": {
+                "reward": 999,
+                "mask_sample": True,
+                "opencode_finished": True,
+                "benchmark_field": 123,
+                "agent_ref": 1,
+                "agent_name": 2,
+                "_ng_task_index": 99,
+                "details": {"finished": True},
+                "label": "completed",
+                "missing": None,
+                "total_tokens": 999,
+            },
+            "usage": {
+                "input_tokens": 4,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 2,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 6,
+            },
+        }
+    )
+    client.responses[2] = _Response(response.model_dump(mode="json"))
+    verified = orjson.loads(client.responses[4].body)
+    verified.update(response=response.model_dump(mode="json"), opencode_finished=False)
+    client.responses[4] = _Response(verified)
+
+    result = await environment.run_request(_request())
+
+    assert result.failure is None
+    record = result.result.model_dump(mode="json")
+    assert record["reward"] == 1.0
+    assert record["mask_sample"] is False
+    assert record["benchmark_field"] == "preserved"
+    assert record["opencode_finished"] is False
+    for name in ("agent_ref", "agent_name", "_ng_task_index", "details", "label", "missing", "total_tokens"):
+        assert name not in record
+
+
 async def test_single_agent_turn_with_direct_resources_tools() -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http"])
     result = await environment_server.run_request(_request())

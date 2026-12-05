@@ -707,6 +707,7 @@ def test_http_session_flow_runs_opencode_in_borrowed_sandbox(setup, output_budge
         assert result.status_code == 200, result.text
         body = result.json()
         assert body["status"] == "completed"
+        assert body["metrics"]["opencode_finished"] is True
         assert [item["type"] for item in body["output"]] == [
             "reasoning",
             "function_call",
@@ -1890,6 +1891,7 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             assert "model rejected request" in result.json()["detail"]
         else:
             assert result.json()["status"] == "incomplete"
+            assert result.json()["metrics"]["opencode_finished"] is False
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
@@ -2056,6 +2058,7 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
         else:
             assert result.status_code == 200
             assert result.json()["status"] == expected
+            assert result.json()["metrics"]["opencode_finished"] is (expected == "completed")
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
@@ -2941,6 +2944,7 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
     else:
         response = await task
         assert response.status == "incomplete"
+        assert response.metrics["opencode_finished"] is False
         assert response.error is None
         assert response.output
         assert response.usage.total_tokens > 0

@@ -74,6 +74,27 @@ def _make_verify_responses(tasks, rollouts_per_task, reward_fn=None):
 
 class TestAggregateMetricsRoute:
     @pytest.mark.asyncio
+    async def test_completion_metric_is_independent_of_reward(self) -> None:
+        responses = _make_verify_responses(tasks=1, rollouts_per_task=3, reward_fn=lambda t, r: 0.0)
+        responses[0]["opencode_finished"] = True
+        responses[1]["opencode_finished"] = False
+        # A response without the metric is unknown, not an incomplete OpenCode run.
+        responses[2]["response"] = {"metrics": None}
+        original = deepcopy(responses)
+
+        result = await _make_server().aggregate_metrics(AggregateMetricsRequest(verify_responses=responses))
+
+        assert result.agent_metrics["mean/opencode_finished"] == pytest.approx(0.5)
+        assert result.key_metrics["mean/opencode_finished"] == pytest.approx(0.5)
+        assert result.group_level_metrics[0]["mean/opencode_finished"] == pytest.approx(0.5)
+        assert result.agent_metrics["mean/reward"] == 0.0
+        profiler = RewardProfiler()
+        assert profiler.rollout_info_from_result(responses[0])["opencode_finished"] == 1
+        assert profiler.rollout_info_from_result(responses[1])["opencode_finished"] == 0
+        assert "opencode_finished" not in profiler.rollout_info_from_result(responses[2])
+        assert responses == original
+
+    @pytest.mark.asyncio
     async def test_basic_route(self) -> None:
         server = _make_server()
         responses = _make_verify_responses(tasks=2, rollouts_per_task=4)

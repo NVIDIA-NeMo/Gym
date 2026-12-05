@@ -2791,6 +2791,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             output=output or [],
             usage=usage,
             status=outcome.status,
+            metrics={
+                "opencode_finished": outcome.status == "completed" and not error_message and graded_error is None
+            },
             error={"code": "server_error", "message": error_message} if error_message is not None else None,
             incomplete_details=IncompleteDetails(reason=outcome.incomplete_reason)
             if state.is_continuation and outcome.incomplete_reason

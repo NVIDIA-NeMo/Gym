@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+import math
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
 from uuid import uuid4
@@ -432,6 +433,25 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             stage = "return"
 
         # Every path ends here, at the return stage.
+        # Agent metrics share the flat result's reporting path with verifier metrics.
+        # Preserve verifier fields and reserve identities and response usage for their owners.
+        response_usage = verification.response.usage
+        reserved = (
+            type(verification).model_fields.keys()
+            | (verification.model_extra or {}).keys()
+            | (response_usage.model_dump().keys() if response_usage is not None else set())
+            | {"agent_ref", "agent_name"}
+        )
+        verification = verification.model_copy(
+            update={
+                key: value
+                for key, value in (verification.response.metrics or {}).items()
+                if key not in reserved
+                and not key.startswith("_")
+                and isinstance(value, (bool, int, float))
+                and math.isfinite(value)
+            }
+        )
         # Record the result so a restore never runs a state-changing verification twice,
         # and park before the final cleanup, so a replacement restored here does not end before resume.
         await self.checkpoint_boundary(

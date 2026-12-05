@@ -5724,6 +5724,44 @@ class TestRolloutCollection:
             assert "Rollouts missing from the score: 1 of 3 materialized" in printed
             assert "Metrics cover: 2 of 3 rollouts" in printed
 
+    async def test_progress_prints_agent_completion_rate(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        empty_global_config: MagicMock,
+    ) -> None:
+        input_fpath = tmp_path / "input.jsonl"
+        input_fpath.write_bytes(
+            b"\n".join(
+                orjson.dumps(
+                    {"responses_create_params": {"input": []}, "agent_ref": {"name": "my_agent"}, "finished": finished}
+                )
+                for finished in (True, False)
+            )
+            + b"\n"
+        )
+
+        async def post(server_name: str, url_path: str, json, **kwargs):
+            if url_path == "/run":
+                return FakeResponse(200, {"reward": 0.0, "opencode_finished": json["finished"], "response": {}})
+            assert url_path == "/aggregate_metrics"
+            return FakeResponse(200, compute_aggregate_metrics(json.verify_responses).model_dump())
+
+        install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+        await RolloutCollectionHelper().run_from_config(
+            RolloutCollectionConfig(
+                input_jsonl_fpath=str(input_fpath),
+                output_jsonl_fpath=str(tmp_path / "output.jsonl"),
+                disable_health_check=True,
+            )
+        )
+
+        printed = capsys.readouterr().out
+        assert "Finished 2 / 2 rollouts (100%)" in printed
+        assert '"opencode_finished": 0.5' in printed
+        assert '"reward": 0.0' in printed
+
     async def test_run_from_config_resume_progress_counts_only_dispatched_rollouts(
         self,
         tmp_path: Path,

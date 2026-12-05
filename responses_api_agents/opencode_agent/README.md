@@ -6,6 +6,13 @@ sandbox; without one, requests run locally. Invalid or closed sessions fail.
 Episodes use an Environment Server; the default agent `/run` returns HTTP 422.
 Direct local `/v1/responses` remains available without a Resources binding.
 
+Sandbox-session responses report `metrics.opencode_finished`: true for a successful terminal assistant result,
+false for timeouts, context/output limits, and failed runs. `single_agent_turn` also places it beside `reward` in
+the rollout result, so progress prints include its running average and aggregate metrics expose
+`mean/opencode_finished` (0–1). This measures harness completion independently of benchmark reward and requires
+no token capture. Failed attempts without a result remain in failure counts, and masked results stay out of
+the final scored aggregate.
+
 The agent runs OpenCode 1.19.6 by default. `opencode_version: "2.3.2"` selects OpenCode 2 through the same
 adapter; see [OpenCode 2](#opencode-2) for what differs.
 
