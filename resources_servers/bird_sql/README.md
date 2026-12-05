@@ -102,8 +102,8 @@ grader in every dialect and by the Spark and PostgreSQL loaders. The databases c
 sit on read-only storage, even a WAL-mode one such as `card_games.sqlite` without its
 `-wal`/`-shm` files. A model query that writes, or that attaches another database, scores as
 a pred error. The databases must not change while the server runs. One whose `-wal` or
-`-journal` file still holds changes cannot be read: the Spark and PostgreSQL loaders fail at
-startup, and the grader masks its rows as `gold_execution_error`.
+`-journal` file is not empty cannot be read: the Spark and PostgreSQL loaders fail when they
+load it, and the grader masks its rows as `gold_execution_error`.
 
 ## Verification flow
 

@@ -1019,6 +1019,15 @@ class TestReadOnlyDatabase:
             writer.close()
         assert execute_sqlite(opened, "SELECT x FROM t") == [(1,)]  # closing the last connection checkpointed it
 
+    def test_a_leftover_rollback_journal_is_refused(self, tiny_db):
+        # An immutable read skips the rollback a hot journal needs, so it could see a half-written transaction.
+        journal = Path(f"{tiny_db}-journal")
+        journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + bytes(504))
+        with pytest.raises(sqlite3.OperationalError, match="checkpoint the database first"):
+            connect_sqlite_readonly(tiny_db)
+        journal.unlink()
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
+
 
 requires_spark = pytest.mark.skipif(
     importlib.util.find_spec("pyspark") is None
