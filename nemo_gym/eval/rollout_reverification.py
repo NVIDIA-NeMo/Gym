@@ -1574,20 +1574,23 @@ def due_judge_failures(output: Path) -> List[str]:
     if store is None or store.manifest.legacy_import or store.manifest.max_rollout_attempts is None:
         return []
     cap = store.manifest.max_rollout_attempts
+    # Saved rows are read one at a time: this runs after every collection, whose results are often not retained.
     return sorted(
         {
             logical_rollout_id(row)
-            for row in store.failures()
+            for row in store.iter_failures()
             if _is_judge_failure(row) and store._state.failure_count(logical_rollout_id(row)) < cap
         }
-        | {logical_rollout_id(row) for row in store.selected("success") if _reverifiable_saved_result(row)}
+        | {logical_rollout_id(row) for row in store.iter_selected("success") if _reverifiable_saved_result(row)}
     )
 
 
 def _settled_count(output: Path) -> int:
     """How many selected results of the run a re-judgment settled."""
     store = RolloutStore.read(output, import_legacy=False)
-    return sum(REJUDGE_OPERATION_ID_KEY in row for row in store.selected("success")) if store is not None else 0
+    if store is None:
+        return 0
+    return sum(REJUDGE_OPERATION_ID_KEY in row for row in store.iter_selected("success"))
 
 
 async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path) -> int:
