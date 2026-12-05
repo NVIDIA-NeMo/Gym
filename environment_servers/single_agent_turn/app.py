@@ -1406,23 +1406,41 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         observations: AgentObservationBundle | None,
         trajectory: TrajectoryRecord | None = None,
     ) -> SingleAgentTurnResult:
-        verifier_invocations = None
-        sandbox_field = {}
-        # The attempt's sandbox group, lent to the verifier now that the agent has closed (NG_SANDBOX_ACCESS_KEY): the
-        # one the agent borrowed (shared), or one started now for the verifier alone (separate).
-        access = await self.verifier_sandbox_access(
+        async with self.verifier_checkout(
             request,
             handles.attempt_sandbox,
             partial_response=agent_response,
             agent_observations=observations,
             trajectory=trajectory,
-        )
+        ) as (access, use):
+            result = await self._post_verify(
+                request, handles, agent_response, observations, trajectory, access, pooled=use is not None
+            )
+            if use is not None:
+                use.reusable = not result.mask_sample
+            return result
+
+    async def _post_verify(
+        self,
+        request: SingleAgentTurnRequest,
+        handles: "SessionHandles",
+        agent_response: NeMoGymResponse,
+        observations: AgentObservationBundle | None,
+        trajectory: TrajectoryRecord | None,
+        access: SandboxAccess | None,
+        *,
+        pooled: bool,
+    ) -> SingleAgentTurnResult:
+        verifier_invocations = None
+        sandbox_field = {}
         if access is not None:
             sandbox_field = {NG_SANDBOX_ACCESS_KEY: access.model_dump(mode="json")}
         try:
             verify_http_response = await self.server_client.post(
                 server_name=self.config.resources_server.name,
                 url_path="/verify",
+                # After a disconnect the first borrower might still be running. Retire that container before retry.
+                _resend_after_disconnect=not pooled,
                 # The session cookie identifies the episode.
                 json=self._verify_body(request, agent_response)
                 | verification_failure_fields(agent_response)

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the bridge's typed boundary against the original HTTP graders."""
 
+import shutil
 from unittest.mock import MagicMock
 
 import httpx
@@ -11,6 +12,7 @@ from fastapi import FastAPI
 from nemo_gym.client import ServerClient
 from nemo_gym.core import NeMoGymResponse
 from resources_servers.aga_visual_tasks.app import Verify
+from resources_servers.aga_visual_tasks.verifier_fixture import fixture_grading_body
 from resources_servers.math_with_judge.app import (
     LibraryJudgeMathResourcesServer,
     LibraryJudgeMathResourcesServerConfig,
@@ -23,6 +25,8 @@ from resources_servers.string_match.app import StringMatchResourcesServer, Strin
 @pytest.mark.parametrize("grader", ["math", "mcqa", "string"])
 @pytest.mark.parametrize("correct", [True, False])
 async def test_private_grader_fields_survive_bridge_http(grader, correct):
+    if grader == "math" and not shutil.which("docker"):
+        pytest.skip("symbolic grading requires Docker")
     answer = "A" if grader == "mcqa" else "4"
     output = answer if correct else "9"
     response = NeMoGymResponse(
@@ -82,7 +86,8 @@ async def test_private_grader_fields_survive_bridge_http(grader, correct):
     app = FastAPI()
     app.post("/verify")(server.verify)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://grader") as http:
-        reply = await http.post("/verify", json=forwarded)
+        async with fixture_grading_body(grader, forwarded) as payload:
+            reply = await http.post("/verify", json=payload)
         if grader != "mcqa":
             missing = dict(forwarded)
             missing.pop("expected_answer")

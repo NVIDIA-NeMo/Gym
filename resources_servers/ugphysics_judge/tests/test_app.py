@@ -35,17 +35,22 @@ from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from pytest import approx, fixture
+from pytest import MonkeyPatch, approx, fixture, mark
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    PROVIDER_UNAVAILABLE,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputItem,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
+from nemo_gym.sandbox import SandboxAccess
+from resources_servers.math_with_judge.app import InconclusiveCheck, LibraryJudgeMathResourcesServer
+from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
+from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 from resources_servers.ugphysics_judge.app import (
     UGPhysicsJudgeResourcesServer,
     UGPhysicsJudgeResourcesServerConfig,
@@ -128,6 +133,7 @@ class TestParseJudgement:
 # ---------------------------------------------------------------------------
 
 
+@mark.usefixtures("math_verifier_session")
 class TestServer:
     @fixture
     def config(self) -> UGPhysicsJudgeResourcesServerConfig:
@@ -161,6 +167,7 @@ class TestServer:
         # \boxed{8} matches expected_answer="8".
         gen_text = "Compute: 3 + 5 = \\boxed{8}"
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("symbolic_match", _msg(gen_text))),
             question="What is 3 + 5?",
@@ -199,6 +206,7 @@ class TestServer:
         # Symbolic miss: expected="2", generation has \boxed{3}.
         gen_text = "Wrong: \\boxed{3}"
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg(gen_text))),
             question="What is 1+1?",
@@ -246,6 +254,7 @@ class TestServer:
         )
         server_mock.post = AsyncMock(return_value=post_mock)
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg("\\boxed{42}"))),
             question="Q",
@@ -271,6 +280,7 @@ class TestServer:
         )
         server_mock.post = AsyncMock(return_value=post_mock)
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg("\\boxed{99}"))),
             question="Q",
@@ -292,6 +302,7 @@ class TestServer:
         server_mock = MagicMock(spec=ServerClient)
         server = UGPhysicsJudgeResourcesServer(config=cfg, server_client=server_mock)
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=NeMoGymResponse(**_make_response("gen", _msg("\\boxed{99}"))),
             question="Q",
@@ -445,6 +456,7 @@ class TestServer:
         )
 
         request = UGPhysicsJudgeVerifyRequest(
+            ng_sandbox_access=TEST_VERIFIER_ACCESS,
             responses_create_params=deepcopy(model_create_params),
             response=response,
             question="3+5?",
@@ -605,3 +617,81 @@ class TestServer:
         )
         assert equal is False
         assert verdict is None
+
+
+_LENT_ACCESS = SandboxAccess.model_validate(
+    {"connection": {"provider_config_ref": "sandbox", "descriptor": {"id": "lent"}}, "workdir": "/workspace"}
+)
+
+
+class TestLentSandbox:
+    # math_with_judge declares verifier_mode separate; this verify calls _verify_answer itself, so it must run the
+    # Math-Verify check in the lent sandbox, and mask the sample when that sandbox cannot run it.
+    @fixture
+    def server(self) -> UGPhysicsJudgeResourcesServer:
+        config = UGPhysicsJudgeResourcesServerConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="",
+            judge_model_server=ModelServerRef(type="responses_api_models", name="ugphysics_judge_model"),
+            judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        )
+        return UGPhysicsJudgeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @staticmethod
+    def _request() -> UGPhysicsJudgeVerifyRequest:
+        return UGPhysicsJudgeVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(**_make_response("lent", _msg("Compute: 3 + 5 = \\boxed{8}"))),
+            question="What is 3 + 5?",
+            expected_answer="8",
+            solution="3+5=8",
+            subject="ClassicalMechanics",
+            ng_sandbox_access=_LENT_ACCESS,
+        )
+
+    async def test_the_check_runs_in_the_lent_sandbox(
+        self, server: UGPhysicsJudgeResourcesServer, monkeypatch: MonkeyPatch
+    ) -> None:
+        checked = []
+
+        async def check_in_lent_sandbox(self, access, expected_answer, generated_answer):
+            checked.append((access, expected_answer))
+            return 1.0, "8"
+
+        monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_in_lent_sandbox)
+
+        result = await server.verify(self._request())
+
+        assert checked == [(_LENT_ACCESS, "8")]
+        assert result.reward == approx(1.0)
+        assert result.extracted_verdict == "TRUE"
+
+    def test_a_request_without_a_loan_is_refused_before_grading(self, server: UGPhysicsJudgeResourcesServer) -> None:
+        # This verify calls _verify_answer itself, so it must refuse as math_with_judge's does: HTTP 422 for the
+        # missing field, with nothing graded, while no own_verifier_sandbox is configured.
+        from fastapi.testclient import TestClient
+
+        row = self._request().model_dump(mode="json")
+        assert "ng_sandbox_access" not in row
+
+        response = TestClient(server.setup_webserver(), raise_server_exceptions=False).post("/verify", json=row)
+
+        assert response.status_code == 422
+        assert any(error["loc"] == ["body", "ng_sandbox_access"] for error in response.json()["detail"])
+
+    async def test_a_sandbox_that_cannot_check_masks_the_sample(
+        self, server: UGPhysicsJudgeResourcesServer, monkeypatch: MonkeyPatch
+    ) -> None:
+        async def check_in_lent_sandbox(self, access, expected_answer, generated_answer):
+            raise InconclusiveCheck(PROVIDER_UNAVAILABLE, "the sandbox is gone")
+
+        monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_verify_answer_in_lent_sandbox", check_in_lent_sandbox)
+
+        result = await server.verify(self._request())
+
+        assert result.mask_sample
+        assert result.failure_kind == PROVIDER_UNAVAILABLE
+        assert result.reward == 0.0
+        assert result.subject == "ClassicalMechanics"

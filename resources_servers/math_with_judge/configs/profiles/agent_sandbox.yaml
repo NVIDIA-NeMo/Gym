@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+config_paths:
+- nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+# Set this only on deployments that enforce the OpenSandbox allowlist at the packet level.
+sandbox:
+  opensandbox:
+    networking:
+      enforces_network_policy: ${oc.decode:${oc.env:OPENSANDBOX_ENFORCES_NETWORK_POLICY,false}}
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models]
+head_server:
+  host: 127.0.0.1
+
+math_harness_sandbox:
+  image: ${oc.env:MATH_HARNESS_SANDBOX_IMAGE}
+  workdir: /workspace
+  network: model_only
+  model_server: policy_model
+  ttl_s: 25200
+  resources:
+    cpu: 2
+    memory_mib: 8192

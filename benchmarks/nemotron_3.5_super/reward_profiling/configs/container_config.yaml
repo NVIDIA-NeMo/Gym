@@ -1,4 +1,5 @@
 config_paths:
+- nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
 - resources_servers/single_step_tool_use_with_argument_comparison/configs/swe_pivot_single_step_tool_use_with_argument_comparison.yaml
 - resources_servers/single_step_tool_use_with_argument_comparison/configs/search_pivot_single_step_tool_use_with_argument_comparison.yaml
@@ -101,6 +102,10 @@ ns_tools:
           type: resources_servers
           name: equivalence_llm_judge
       disable_session_restore: true
+sandbox:
+  opensandbox:
+    connection:
+      api_key: build-only
 policy_base_url: dummy
 policy_api_key: dummy
 policy_model_name: dummy

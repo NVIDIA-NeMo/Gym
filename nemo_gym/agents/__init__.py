@@ -79,7 +79,12 @@ if TYPE_CHECKING:
     )
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
-    from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
+    from nemo_gym.agents.utils.sandbox_python import (
+        SandboxPlatform,
+        SandboxPythonRuntime,
+        SandboxRuntimeInstallError,
+        probe_sandbox_platform,
+    )
     from nemo_gym.agents.utils.sandbox_session import (
         HARNESS_COMMAND_NOT_STARTED,
         HARNESS_RUNNER_FAILED,
@@ -173,6 +178,7 @@ _PUBLIC_API = {
     "SandboxNetworkAccess": "utils.sandbox_network",
     "SandboxPlatform": "utils.sandbox_python",
     "SandboxPythonRuntime": "utils.sandbox_python",
+    "SandboxRuntimeInstallError": "utils.sandbox_python",
     "SandboxSession": "utils.sandbox_session",
     "SandboxSessionCheckpoint": "utils.sandbox_session",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",

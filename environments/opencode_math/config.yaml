@@ -1,3 +1,6 @@
+config_paths:
+  - resources_servers/math_with_judge/configs/profiles/agent_sandbox.yaml
+
 math_with_judge:
   resources_servers:
     math_with_judge:
@@ -15,13 +18,19 @@ math_with_judge:
 opencode_math_agent:
   responses_api_agents:
     opencode_agent:
-      entrypoint: legacy_app.py
+      entrypoint: app.py
       resources_server:
         type: resources_servers
         name: math_with_judge
+      model_server:
+        type: responses_api_models
+        name: policy_model
       concurrency: 8
       command: opencode
-      model: nvinf/nvidia/qwen/qwen3-5-397b-a17b
+      model: ${policy_model_name}
+      opencode_version: 1.17.11
+      sandbox_executable_path: /usr/local/bin/opencode
+      sandbox_executable_sha256: 0254a429cd0e6cf0ba53fc01672cf98e4a8dc728f7fa94be88f1e4b3645e6ded  # pragma: allowlist secret
       thinking: false
       setup_timeout: 900
       timeout: 900
@@ -33,14 +42,6 @@ opencode_math_agent:
           bash: allow
           edit: allow
           webfetch: allow
-        provider:
-          nvinf:
-            npm: "@ai-sdk/openai-compatible"
-            options:
-              baseURL: ${policy_base_url}
-              apiKey: ${policy_api_key}
-            models:
-              nvidia/qwen/qwen3-5-397b-a17b: {}
       datasets:
       - name: example
         type: example
@@ -56,8 +57,13 @@ opencode_math_agent:
 
 opencode_math_environment_server:
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
       entrypoint: app.py
       agent_server:
         type: responses_api_agents
         name: opencode_math_agent
+      resources_server:
+        type: resources_servers
+        name: math_with_judge
+      sandbox_provider: sandbox
+      sandbox_config: ${math_harness_sandbox}

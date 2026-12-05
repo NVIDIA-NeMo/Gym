@@ -6,7 +6,12 @@
 # USAGE:
 #   gym env start --resources-server ns_tools \
 #   --resources-server math_with_judge \
+#   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
 #   --model-type vllm_model
+
+# The sandboxed Simple Agent calls these services. Keep the head server and agent on loopback.
+use_absolute_ip: true
+absolute_ip_server_types: [responses_api_models, resources_servers]
 
 ns_tools:
   resources_servers:
@@ -15,6 +20,12 @@ ns_tools:
       
       # Default verifier for samples without explicit verifier_type
       default_verifier: math_with_judge
+      delegated_verifier_sandbox:
+        targets: [math_with_judge]
+        provider: sandbox
+        image: python:3.13-slim
+        ttl_s: 3600
+        resources: {memory_mib: 6144}
       
       # Map of verifier names to server references
       # Add more verifiers here as needed (e.g., xlam_fc, mcqa)
@@ -75,3 +86,12 @@ ns_tools_environment_server:
         name: ns_tools_simple_agent
       resources_tool_transports:
       - direct_http
+      # The Simple Agent calls the policy model and ns_tools from its own per-attempt container.
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: python:3.13-slim
+        workdir: /workspace
+        ttl_s: 25200
+        network: model_and_tools
+        model_server: policy_model
+        tool_servers: [ns_tools]

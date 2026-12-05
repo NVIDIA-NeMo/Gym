@@ -20,6 +20,9 @@ sandbox:
   default_metadata:
     sandbox-api: opensandbox-sdk
   opensandbox:
+    networking:
+      # Opt in only on deployments that enforce allowlists at the packet level.
+      enforces_network_policy: ${oc.decode:${oc.env:OPENSANDBOX_ENFORCES_NETWORK_POLICY,false}}
     connection:
       # May include the scheme (https://host): it then sets `protocol` and takes precedence over it.
       domain: ${oc.env:OPENSANDBOX_DOMAIN,opensandbox-server.opensandbox-system.svc.cluster.local}

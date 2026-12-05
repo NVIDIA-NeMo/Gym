@@ -18,7 +18,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nemo_gym.agents.utils import sandbox_python
-from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
+from nemo_gym.agents.utils.sandbox_python import (
+    SandboxPlatform,
+    SandboxPythonRuntime,
+    SandboxRuntimeInstallError,
+    probe_sandbox_platform,
+)
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.providers.local import LocalProvider
@@ -111,8 +116,10 @@ async def test_probe_prefers_glibc_over_an_optional_musl_loader(getconf, ldd, mu
 async def test_the_probe_rejects_platforms_without_a_runtime(stdout: str, return_code: int, match: str) -> None:
     sandbox = _ProbedSandbox(SandboxExecResult(stdout=stdout, stderr="", return_code=return_code))
 
-    with pytest.raises(RuntimeError, match=match):
+    with pytest.raises(SandboxRuntimeInstallError, match=match) as error:
         await probe_sandbox_platform(sandbox)
+    # A platform without a runtime reports no exit status; a probe that failed reports its own.
+    assert (error.value.return_code, error.value.error_type) == (return_code or None, None)
 
 
 @pytest.mark.parametrize(
@@ -131,7 +138,7 @@ def test_wheels_never_need_a_newer_glibc_than_the_sandbox_has(platform: SandboxP
 
 
 def test_a_glibc_older_than_the_python_build_needs_is_rejected() -> None:
-    with pytest.raises(RuntimeError, match="glibc 2.12"):
+    with pytest.raises(SandboxRuntimeInstallError, match="glibc 2.12"):
         SandboxPlatform("x86_64", "gnu", 12).wheel_platform
 
 
@@ -300,7 +307,7 @@ async def test_the_host_build_requires_uv(host, monkeypatch) -> None:
     monkeypatch.setattr(sandbox_python.shutil, "which", lambda name: None)
     runtime = SandboxPythonRuntime(harness="stirrup", requirements=("stirrup==0.1.12",), import_check="import x")
 
-    with pytest.raises(RuntimeError, match="requires uv on the Agent Server host"):
+    with pytest.raises(RuntimeError, match="requires uv on the host of the server that builds it"):
         await runtime._site_packages_archive(SandboxPlatform("x86_64", "gnu", 35))
 
 
@@ -396,9 +403,8 @@ def python_build(monkeypatch, tmp_path):
     return build
 
 
-async def test_the_python_build_is_downloaded_once_and_checked_on_every_use(python_build) -> None:
+async def test_the_python_build_is_downloaded_once_and_checked_before_reuse(python_build, monkeypatch) -> None:
     platform = SandboxPlatform("x86_64", "gnu", 35)
-
     path = await sandbox_python._python_archive(platform)
 
     assert path.read_bytes() == python_build.body
@@ -407,7 +413,7 @@ async def test_the_python_build_is_downloaded_once_and_checked_on_every_use(pyth
         "https://github.com/astral-sh/python-build-standalone/releases/download/20260805/"
         "cpython-3.13.14%2B20260805-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
     ]
-    path.write_bytes(b"replaced")
+    monkeypatch.setattr(sandbox_python, "_sha256", lambda _: "unexpected-digest")
     with pytest.raises(RuntimeError, match="does not match its pinned checksum"):
         await sandbox_python._python_archive(platform)
 
@@ -537,6 +543,29 @@ def _runtime(task, import_check: str = "import fake_harness") -> _Runtime:
     return _Runtime(
         harness="fake", requirements=("fake-harness==1",), import_check=import_check, root=str(task.root / "rt")
     )
+
+
+@pytest.mark.sandbox
+async def test_a_platform_the_caller_probed_is_not_probed_again(task) -> None:
+    runtime = _runtime(task)
+
+    await runtime.install(task.sandbox, timeout_s=60, platform=SandboxPlatform("x86_64", "gnu"))
+
+    sandbox_python.probe_sandbox_platform.assert_not_awaited()
+    assert await runtime.is_installed(task.sandbox)
+
+
+@pytest.mark.sandbox
+async def test_a_fresh_install_imports_the_harness_once(task) -> None:
+    # Each check imports the whole harness stack, which for Math-Verify is about a second.
+    checks = task.root / "checks"
+    runtime = _runtime(
+        task, import_check=f"import fake_harness, pathlib; pathlib.Path({str(checks)!r}).open('a').write('x')"
+    )
+
+    await runtime.install(task.sandbox, timeout_s=60)
+
+    assert checks.read_text() == "x"
 
 
 @pytest.mark.sandbox
@@ -801,8 +830,11 @@ async def test_a_failed_remote_installer_removes_setup_and_preserves_the_runtime
 
     with monkeypatch.context() as patch:
         patch.setattr(task.sandbox, "exec", failed)
-        with pytest.raises(RuntimeError, match=f"failed with {return_code}: installer did not start"):
+        with pytest.raises(
+            SandboxRuntimeInstallError, match=f"failed with {return_code}: installer did not start"
+        ) as error:
             await runtime.install(task.sandbox, timeout_s=60)
+        assert (error.value.return_code, error.value.error_type) == (return_code, None)
 
     assert sorted(os.listdir(runtime.directory)) == ["home", "python"]
     assert accepted.exists()
@@ -849,8 +881,9 @@ async def test_a_remote_installer_keeps_its_setup_when_exec_outcome_is_unknown(t
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(install, timeout=0.1)
         else:
-            with pytest.raises(RuntimeError, match=f"failed with {error_type}"):
+            with pytest.raises(SandboxRuntimeInstallError, match=f"failed with {error_type}") as error:
                 await install
+            assert error.value.error_type == error_type
         assert checking.exists()
         assert remote is not None and not remote.done()
         (setup,) = Path(runtime.directory).glob(".setup-*")

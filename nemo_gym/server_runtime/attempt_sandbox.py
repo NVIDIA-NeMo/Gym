@@ -56,7 +56,7 @@ class VerifierSandboxConfig(AttemptSandboxConfig):
 
 # Where /verify runs, as the Resources Server declares it at seed; the words are Harbor's verifier modes.
 # "none": in the Resources Server, lent no sandbox. "shared": in the group the agent borrowed, after the agent closes.
-# "separate": in a fresh group of its own, started right before /verify with no_network, after any agent group stops.
+# "separate": in a group reserved for offline grading, lent right before /verify, after any agent group stops.
 VerifierMode = Literal["none", "shared", "separate"]
 
 
@@ -133,6 +133,9 @@ class SandboxGroupSpec(BaseModel):
     files: dict[str, str] = Field(default_factory=dict)
     sidecars: list[SandboxGroupSidecar] = Field(default_factory=list)
     prepare: bool = False
+
+    # A verifier explicitly opts into sequential reuse of its offline group. Agent groups are always per attempt.
+    max_verifier_uses: int = Field(default=1, ge=1, exclude_if=lambda value: value == 1)
 
     @field_validator("sidecars")
     @classmethod

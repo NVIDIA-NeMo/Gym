@@ -88,6 +88,19 @@ _MANYLINUX_LEVELS = (40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 28, 17)
 _BUILDS: dict[Path, asyncio.Task[None]] = {}
 
 
+class SandboxRuntimeInstallError(RuntimeError):
+    """The sandbox could not take the runtime: its platform has none, or a command of the probe or install failed.
+
+    ``error_type`` is set when the sandbox did not run the command to the end, a transport failure. Otherwise
+    ``return_code`` is the command's exit status, or None when the sandbox's platform has no runtime.
+    """
+
+    def __init__(self, message: str, *, return_code: int | None = None, error_type: str | None = None) -> None:
+        super().__init__(message)
+        self.return_code = return_code
+        self.error_type = error_type
+
+
 @dataclass(frozen=True)
 class SandboxPlatform:
     """The sandbox's CPU architecture and C library, which select the Python build and the wheels."""
@@ -105,7 +118,9 @@ class SandboxPlatform:
         minor = 17 if self.glibc_minor is None else self.glibc_minor
         level = next((level for level in _MANYLINUX_LEVELS if level <= minor), None)
         if level is None:
-            raise RuntimeError(f"The sandbox's glibc 2.{minor} is older than 2.17, which the sandbox Python needs")
+            raise SandboxRuntimeInstallError(
+                f"The sandbox's glibc 2.{minor} is older than 2.17, which the sandbox Python needs"
+            )
         return f"{self.arch}-manylinux_2_{level}"
 
 
@@ -114,13 +129,15 @@ async def probe_sandbox_platform(sandbox: AsyncSandbox) -> SandboxPlatform:
     result = await sandbox.exec(_PLATFORM_PROBE, cwd="/", timeout_s=30)
     lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
     if result.return_code != 0 or result.error_type is not None or len(lines) < 3:
-        raise RuntimeError(
-            f"Could not determine the sandbox platform: {result.error_type or result.stderr or result.stdout}"
+        raise SandboxRuntimeInstallError(
+            f"Could not determine the sandbox platform: {result.error_type or result.stderr or result.stdout}",
+            return_code=result.return_code,
+            error_type=result.error_type,
         )
     system, machine, libc = lines[:3]
     arch = _MACHINES.get(machine)
     if system != "Linux" or arch is None:
-        raise RuntimeError(f"No sandbox Python runtime is available for {system} on {machine}")
+        raise SandboxRuntimeInstallError(f"No sandbox Python runtime is available for {system} on {machine}")
     if libc == "musl":
         return SandboxPlatform(arch=arch, libc="musl")
     versions = re.findall(r"\b2\.(\d+)\b", libc)
@@ -218,7 +235,7 @@ async def _python_archive(platform: SandboxPlatform, *, version: str = PYTHON_VE
             partial.unlink(missing_ok=True)
 
     await _cached(path, download)
-    # The cache outlives this process, so check the bytes that are about to be uploaded.
+    # The cache outlives this process, so verify the archive bytes before supplying it for upload.
     if await asyncio.to_thread(_sha256, path) != expected:
         raise RuntimeError(f"Cached Python build {path} does not match its pinned checksum; delete it to retry")
     return path
@@ -322,23 +339,31 @@ class SandboxPythonRuntime:
         )
         return check.return_code == 0 and check.error_type is None
 
-    async def install(self, sandbox: AsyncSandbox, *, timeout_s: float) -> None:
+    async def install(
+        self, sandbox: AsyncSandbox, *, timeout_s: float, platform: SandboxPlatform | None = None
+    ) -> None:
         """Build the runtime for the sandbox's platform on this host if needed, then upload and publish it.
 
-        ``timeout_s`` bounds the whole installation, including a build that another seed started. Raises
-        ``RuntimeError`` when the platform is unsupported, the host build or download fails, or the runtime fails
-        its import check in the sandbox, and ``TimeoutError`` when ``timeout_s`` runs out.
+        ``platform`` is the sandbox's, if the caller has probed it already. ``timeout_s`` bounds the whole
+        installation, including a build that another seed started. Raises ``SandboxRuntimeInstallError``, a
+        ``RuntimeError``, when the platform is unsupported or a command in the sandbox fails, such as the runtime's
+        import check; its ``error_type`` names a transport failure, and otherwise ``return_code`` is the command's exit
+        status. Raises ``RuntimeError`` when the host build or download fails, and ``TimeoutError`` when ``timeout_s``
+        runs out.
         """
         try:
             async with asyncio.timeout(timeout_s):
-                platform = await probe_sandbox_platform(sandbox)
+                if platform is None:
+                    platform = await probe_sandbox_platform(sandbox)
                 python_archive, site_packages_archive = await self.archives(platform)
                 setup = f"{self.directory}/.setup-{uuid4().hex}"
                 try:
                     prepared = await sandbox.exec(f"mkdir -p {shlex.quote(setup)}", cwd="/", timeout_s=30)
                     if prepared.return_code != 0 or prepared.error_type is not None:
-                        raise RuntimeError(
-                            prepared.stderr or prepared.stdout or f"Could not create {setup} in the sandbox"
+                        raise SandboxRuntimeInstallError(
+                            prepared.stderr or prepared.stdout or f"Could not create {setup} in the sandbox",
+                            return_code=prepared.return_code,
+                            error_type=prepared.error_type,
                         )
                     await sandbox.upload(python_archive, f"{setup}/python.tar.gz")
                     await sandbox.upload(site_packages_archive, f"{setup}/site-packages.tar.gz")
@@ -365,9 +390,11 @@ class SandboxPythonRuntime:
                 f"Installing the {self.harness} Python runtime took longer than {timeout_s} s"
             ) from error
         if result.return_code != 0 or result.error_type is not None:
-            raise RuntimeError(
+            raise SandboxRuntimeInstallError(
                 f"Installing the {self.harness} Python runtime failed with {result.error_type or result.return_code}: "
-                f"{(result.stderr or '')[-2000:]}{(result.stdout or '')[-2000:]}"
+                f"{(result.stderr or '')[-2000:]}{(result.stdout or '')[-2000:]}",
+                return_code=result.return_code,
+                error_type=result.error_type,
             )
 
     async def archives(self, platform: SandboxPlatform) -> tuple[Path, Path]:
@@ -386,7 +413,9 @@ class SandboxPythonRuntime:
     async def _build_site_packages(self, platform: SandboxPlatform, destination: Path) -> None:
         uv = shutil.which("uv")
         if uv is None:
-            raise RuntimeError("Building a sandbox Python runtime requires uv on the Agent Server host")
+            raise RuntimeError(
+                "Building a sandbox Python runtime requires uv on the host of the server that builds it"
+            )
         LOG.info("Building the %s sandbox runtime for %s into %s", self.harness, platform.wheel_platform, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         scratch = Path(tempfile.mkdtemp(prefix=".build-", dir=destination.parent))

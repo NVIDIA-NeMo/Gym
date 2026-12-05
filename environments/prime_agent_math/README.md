@@ -2,6 +2,8 @@
 
 Runs math tasks with Prime Agent and verifies boxed answers with `math-verify`.
 
+Set up the [agent sandbox image and Math-Verify grader](../../resources_servers/math_with_judge/configs/profiles/README.md) before starting the environment.
+
 ```bash
 gym env start --environment prime_agent_math --model-type openai_model
 
