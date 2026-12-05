@@ -20,6 +20,9 @@ WORKDIR /app
 RUN chown node:node /app
 USER node
 
+# overrides: motion-dom/motion-utils keep motion's internals in lockstep; sharp is pinned to 0.35.5 so the
+# copies colorthief and ndarray-pixels pull in (both still declare ^0.33) match next's. Drop it once they
+# require >=0.35, and move it with any next bump that wants a newer sharp.
 COPY --chown=node:node <<'EOF' /app/package.json
 {
   "name": "ui-next",
@@ -33,7 +36,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "@dnd-kit/utilities": "3.2.2",
     "@emotion/react": "11.14.0",
     "@emotion/styled": "11.14.1",
-    "@faker-js/faker": "9.9.0",
+    "@faker-js/faker": "10.6.0",
     "@fontsource-variable/manrope": "5.2.8",
     "@fontsource-variable/montserrat": "5.2.8",
     "@fontsource/poppins": "5.2.7",
@@ -85,15 +88,15 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "@tiptap/react": "3.0.9",
     "@tiptap/starter-kit": "3.0.9",
     "@types/node": "24.1.0",
-    "@types/react": "19.1.17",
-    "@types/react-dom": "19.1.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
     "@use-gesture/react": "10.3.1",
     "@xyflow/react": "12.8.6",
     "antd": "5.26.7",
     "aos": "2.3.4",
     "apexcharts": "5.3.6",
     "autoprefixer": "10.4.27",
-    "axios": "1.11.0",
+    "axios": "1.21.1",
     "browser-image-compression": "2.0.2",
     "canvas-confetti": "1.9.4",
     "canvg": "4.0.3",
@@ -125,22 +128,22 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "html2canvas": "1.4.1",
     "html2canvas-pro": "1.5.11",
     "jotai": "2.12.5",
-    "jspdf": "3.0.4",
-    "jspdf-autotable": "5.0.8",
+    "jspdf": "4.2.1",
+    "jspdf-autotable": "5.0.9",
     "jszip": "3.10.2",
     "leaflet": "1.9.4",
-    "lodash": "4.17.23",
+    "lodash": "4.18.1",
     "lorem-ipsum": "2.0.10",
     "lucide-react": "0.534.0",
     "marked": "16.1.2",
-    "mathjs": "14.6.0",
+    "mathjs": "14.9.1",
     "matter-js": "0.20.0",
     "moment": "2.30.1",
     "monaco-editor": "0.52.2",
     "motion": "12.23.28",
     "motion-dom": "12.23.28",
     "nanoid": "5.1.16",
-    "next": "15.4.11",
+    "next": "15.5.29",
     "next-themes": "0.4.6",
     "ogl": "1.0.11",
     "openmeteo": "1.2.3",
@@ -149,7 +152,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "postcss": "8.5.30",
     "postprocessing": "6.37.8",
     "qrcode": "1.5.4",
-    "react": "19.1.9",
+    "react": "19.3.1",
     "react-apexcharts": "1.7.0",
     "react-chartjs-2": "5.3.1",
     "react-circular-progressbar": "2.2.0",
@@ -161,7 +164,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "react-dnd": "16.0.1",
     "react-dnd-html5-backend": "16.0.1",
     "react-dnd-touch-backend": "16.0.1",
-    "react-dom": "19.1.9",
+    "react-dom": "19.3.1",
     "react-dropzone": "14.3.8",
     "react-fast-marquee": "1.6.5",
     "react-feather": "2.0.10",
@@ -201,7 +204,7 @@ COPY --chown=node:node <<'EOF' /app/package.json
     "sonner": "2.0.8",
     "styled-components": "6.1.19",
     "sweetalert2": "11.22.5",
-    "swiper": "11.2.10",
+    "swiper": "14.4.0",
     "swr": "2.3.8",
     "tailwind-merge": "3.3.1",
     "tailwindcss": "3.4.19",
@@ -220,13 +223,15 @@ COPY --chown=node:node <<'EOF' /app/package.json
   },
   "overrides": {
     "motion-dom": "12.23.28",
-    "motion-utils": "12.23.28"
+    "motion-utils": "12.23.28",
+    "sharp": "0.35.5"
   }
 }
 EOF
 
 # The committed lockfile (docker/<stack>/package-lock.json, named context `stack_lock`) pins every transitive
-# dependency; npm ci installs exactly that tree.
+# dependency; npm ci installs exactly that tree. Regenerate it after editing the manifest above with
+# docker/regen_locks.sh, which also checks the lock root still mirrors the manifest.
 COPY --chown=node:node --from=stack_lock package-lock.json /app/package-lock.json
 RUN npm ci --legacy-peer-deps --no-audit --no-fund --loglevel=error \
     && npm cache clean --force
