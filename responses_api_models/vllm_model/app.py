@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from threading import Lock
 from time import monotonic, time, time_ns
 from typing import Any, Awaitable, Callable, ClassVar, Dict, List, Literal, Optional, Union, get_args
+from urllib.parse import urlparse
 
 from aiohttp.client_exceptions import ClientConnectionError, ClientResponseError
 from fastapi import FastAPI, HTTPException, Request
@@ -94,6 +95,7 @@ from nemo_gym.models.token_capture import (
 )
 from nemo_gym.models.token_capture.records import ModelRef
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.web import resolve_task_image_url
 from responses_api_models.vllm_model.tar_audio import TarAudioReader, resolve_archive_path, validate_relative_path
 
 
@@ -949,6 +951,14 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # ``data:audio/<fmt>;base64,...`` URI at request time — keeps the JSONL
     # small without depending on vLLM's ``--allowed-local-media-path``.
     audio_root: Optional[str] = None
+    # When set, an image part (``input_image``; ``image_url`` once converted to Chat Completions) whose URL is a file
+    # path, with no URL scheme, is read from under this root and inlined as a ``data:image/...;base64`` URI at request
+    # time, in place among the message's other parts (``nemo_gym.web.resolve_task_image_url``: a path that resolves
+    # outside the root, a non-image file or one above ``image_max_bytes`` is refused). Unset: image URLs pass through
+    # unchanged. Lets a prepared dataset keep its images as files (e.g. a ``--benchmark-media`` archive) instead of
+    # repeating base64 in every row and artifact.
+    image_root: str | None = None
+    image_max_bytes: int = Field(default=64 * 1024 * 1024, gt=0)
     # Preserve the existing audio-first order by default. VoiceBench's legacy
     # client uses text first, which some audio model chat templates distinguish.
     audio_content_order: Literal["before_text", "after_text"] = "before_text"
@@ -1870,6 +1880,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             body_dict.setdefault("priority", turn_priority(body_dict["messages"]))
 
         self._splice_audio_from_metadata(body_dict, metadata)
+        self._inline_image_file_references(body_dict)
 
         self._apply_sampling_overrides(body_dict, api="chat")
         if self.config.translate_none_reasoning_effort:
@@ -1957,6 +1968,29 @@ class VLLMModel(SimpleResponsesAPIModel):
         chat_completion_dict["choices"][0]["message"].update(
             {field: result[field] for field in TOKEN_METADATA_FIELDS.intersection(result)}
         )
+
+    def _inline_image_file_references(self, body_dict: dict[str, Any]) -> None:
+        """Inline every ``image_url`` part whose URL is a file path, when ``image_root`` is set (see the config)."""
+        if not self.config.image_root:
+            return
+        for message in body_dict.get("messages") or []:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "image_url":
+                    continue
+                image_url = part.get("image_url")
+                url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                if not isinstance(url, str) or not url or urlparse(url).scheme:
+                    continue
+                inlined = resolve_task_image_url(
+                    url, image_root=self.config.image_root, max_bytes=self.config.image_max_bytes
+                )
+                if isinstance(image_url, dict):
+                    image_url["url"] = inlined
+                else:
+                    part["image_url"] = {"url": inlined}
 
     def _splice_audio_from_metadata(self, body_dict: Dict[str, Any], metadata: Dict[str, Any]) -> None:
         """Move audio metadata into content blocks on the most recent user message."""

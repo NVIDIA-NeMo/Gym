@@ -3,6 +3,7 @@
 
 """Select input rows by the task id each row carries."""
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 
@@ -52,6 +53,73 @@ def select_task_rows(rows: Sequence[Mapping[str, JsonValue]], task_ids: Sequence
     selected = set(task_ids)
     _require_repeated_rows_to_be_identical(rows, _first_row_of_each_task(rows), selected)
     return [index for index, row in enumerate(rows) if row_task_id(row) in selected]
+
+
+def sample_tasks(rows: Sequence[Mapping[str, JsonValue]], *, count: int, seed: int) -> list[str]:
+    """The ids of ``count`` of the input's tasks, in input order, chosen by a seeded hash of each id.
+
+    Tasks are ranked by ``sha256(json([seed, task_id]))`` and the first ``count`` kept, so the sample depends only on
+    the seed and the ids, not on row order, and a larger count with the same seed contains the smaller sample.
+    """
+    task_ids = _task_ids_in_input_order(rows)
+    if not 1 <= count <= len(task_ids):
+        raise ConfigError(f"Cannot sample {count} tasks from {len(task_ids)}")
+    kept = set(sorted(task_ids, key=lambda task_id: _sample_rank(seed, task_id))[:count])
+    return [task_id for task_id in task_ids if task_id in kept]
+
+
+def shard_tasks(rows: Sequence[Mapping[str, JsonValue]], *, index: int, count: int) -> list[str]:
+    """The ids of shard ``index`` (1-based) of ``count``: the input's tasks, in input order, cut into ``count``
+    contiguous parts whose sizes differ by at most one. The shards of one input are disjoint and cover every task."""
+    task_ids = _task_ids_in_input_order(rows)
+    if not 1 <= index <= count:
+        raise ConfigError(f"A shard index runs from 1 to the shard count; got {index}/{count}")
+    if count > len(task_ids):
+        raise ConfigError(f"Cannot split {len(task_ids)} tasks into {count} shards")
+    return [task_id for position, task_id in enumerate(task_ids) if position * count // len(task_ids) == index - 1]
+
+
+def parse_task_shard(text: str) -> tuple[int, int]:
+    """A shard written ``INDEX/COUNT`` (``2/8``), with INDEX from 1 to COUNT, as (index, count)."""
+    index, sep, count = str(text).partition("/")
+    try:
+        parts = (int(index), int(count)) if sep else None
+    except ValueError:
+        parts = None
+    if parts is None or not 1 <= parts[0] <= parts[1]:
+        raise ConfigError(f"A shard is INDEX/COUNT with INDEX from 1 to COUNT, e.g. 2/8; got {text!r}")
+    return parts
+
+
+def selected_task_ids(
+    rows: Sequence[Mapping[str, JsonValue]],
+    task_ids: Sequence[str] | None = None,
+    *,
+    sample: tuple[int, int] | None = None,
+    shard: tuple[int, int] | None = None,
+) -> list[str] | None:
+    """The ids of the tasks a run of ``rows`` selects, in input order: ``task_ids``, then a seeded ``sample``
+    (count, seed) of them, then one ``shard`` (index, count). None when nothing is selected: every task runs."""
+    if task_ids is None and sample is None and shard is None:
+        return None
+    if task_ids is not None:
+        rows = [rows[index] for index in select_task_rows(rows, task_ids)]
+    kept = _task_ids_in_input_order(rows)
+    if sample is not None:
+        kept = sample_tasks(rows, count=sample[0], seed=sample[1])
+    if shard is not None:
+        kept_set = set(kept)
+        kept = shard_tasks([row for row in rows if row_task_id(row) in kept_set], index=shard[0], count=shard[1])
+    return kept
+
+
+def _task_ids_in_input_order(rows: Sequence[Mapping[str, JsonValue]]) -> list[str]:
+    _require_task_id_in_every_row(rows)
+    return list(_first_row_of_each_task(rows))
+
+
+def _sample_rank(seed: int, task_id: str) -> str:
+    return hashlib.sha256(json.dumps([seed, task_id], separators=(",", ":")).encode()).hexdigest()
 
 
 def _require_task_id_in_every_row(rows: Sequence[Mapping[str, JsonValue]]) -> None:

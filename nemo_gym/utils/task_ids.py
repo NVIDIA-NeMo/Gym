@@ -28,10 +28,16 @@ from nemo_gym.config.config_types import ConfigError, ConfigPathNotFoundError
 
 
 class TaskSelection(NamedTuple):
-    """The ids a run selects, as strings, and where they came from: ``task_ids`` or the id file's path."""
+    """The ids a run selects, as strings, and where they came from: ``task_ids`` or the id file's path.
+
+    ``sample`` (count, seed) and ``shard`` (index, count) are set when the run kept a seeded sample or one shard of
+    those tasks (``task_sample``, ``task_shard``); ``task_ids`` are then the tasks that remain.
+    """
 
     task_ids: list[str]
     source: str
+    sample: tuple[int, int] | None = None
+    shard: tuple[int, int] | None = None
 
 
 def task_ids_digest(task_ids: Sequence[str]) -> str:
@@ -86,13 +92,28 @@ def task_selection(task_ids: Any, task_ids_fpath: str | None) -> TaskSelection |
 def task_selection_record(selection: TaskSelection, rows: int) -> dict[str, Any]:
     """What ``rollouts_task_selection.json`` holds: the source, the counts, the sorted ids and their digest."""
     unique_ids = sorted(set(selection.task_ids))
-    return {
-        "source": selection.source,
+    record: dict[str, Any] = {
+        "source": selection_source(selection),
         "tasks": len(unique_ids),
         "rows": rows,
         "task_ids_sha256": task_ids_digest(unique_ids),
         "task_ids": unique_ids,
     }
+    if selection.sample is not None:
+        record["sample"] = {"count": selection.sample[0], "seed": selection.sample[1]}
+    if selection.shard is not None:
+        record["shard"] = {"index": selection.shard[0], "count": selection.shard[1]}
+    return record
+
+
+def selection_source(selection: TaskSelection) -> str:
+    """Where the selection came from, naming a sample and a shard: ``ids.txt, sample 50 (seed 7), shard 2/8``."""
+    parts = [selection.source]
+    if selection.sample is not None:
+        parts.append(f"sample {selection.sample[0]} (seed {selection.sample[1]})")
+    if selection.shard is not None:
+        parts.append(f"shard {selection.shard[0]}/{selection.shard[1]}")
+    return ", ".join(parts)
 
 
 def read_task_selection_record(path: Path) -> dict[str, Any] | None:
