@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_gym.server_utils import ServerClient
 from resources_servers.cuagym import app as cuagym_app
@@ -20,7 +22,6 @@ from resources_servers.cuagym.episode_code import (
     app_url,
     parse_reward,
     placeholder_values,
-    run_code,
     substitute,
 )
 from resources_servers.cuagym.hub_apps import APP_DIRS, PLACEHOLDER_MAP
@@ -75,25 +76,25 @@ def test_substitute_rejects_unresolved_placeholders() -> None:
         substitute(code, sid="sid-123", hub_base_url=HUB, base_port=8000)
 
 
-def test_run_code_executes_source_from_stdin(tmp_path: Path) -> None:
-    result = run_code("import sys\nprint('REWARD: 0.5')\n", timeout_seconds=30)
+def test_run_code_delivers_source_to_sandbox(tmp_path: Path, run_program) -> None:
+    result = run_program("import sys\nprint('REWARD: 0.5')\n", timeout_seconds=30)
     assert result.returncode == 0
     assert parse_reward(result.stdout) == 0.5
-    # No files are involved in sid handoff or execution.
+    # No task files are written to the caller's working directory.
     assert list(tmp_path.iterdir()) == []
 
 
-def test_run_code_does_not_leak_server_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_code_does_not_leak_server_environment(monkeypatch: pytest.MonkeyPatch, run_program) -> None:
     monkeypatch.setenv("NEMO_GYM_CONFIG_DICT", '{"policy_api_key": "super-secret"}')
     monkeypatch.setenv("SOME_CLUSTER_TOKEN", "also-secret")
     probe = "import os\nprint('LEAK' if 'NEMO_GYM_CONFIG_DICT' in os.environ or 'SOME_CLUSTER_TOKEN' in os.environ else 'CLEAN')\n"
-    result = run_code(probe, timeout_seconds=30)
+    result = run_program(probe, timeout_seconds=30)
     assert "CLEAN" in result.stdout, result.stdout
 
 
-def test_run_code_runs_in_scratch_directory() -> None:
+def test_run_code_runs_in_scratch_directory(run_program) -> None:
     probe = "import os, pathlib\nopen('side_effect.txt', 'w').write('x')\nprint(os.getcwd())\n"
-    result = run_code(probe, timeout_seconds=30)
+    result = run_program(probe, timeout_seconds=30)
     assert result.returncode == 0
     cwd = result.stdout.strip().splitlines()[-1]
     # The scratch dir is removed with the run, so relative writes cannot
@@ -101,9 +102,9 @@ def test_run_code_runs_in_scratch_directory() -> None:
     assert not Path(cwd).exists()
 
 
-def test_run_code_passes_extra_env() -> None:
+def test_run_code_passes_extra_env(run_program) -> None:
     probe = "import os\nprint(os.environ.get('CUA_GYM_AGENT_ANSWER', ''))\n"
-    result = run_code(probe, timeout_seconds=30, extra_env={"CUA_GYM_AGENT_ANSWER": "hello"})
+    result = run_program(probe, timeout_seconds=30, extra_env={"CUA_GYM_AGENT_ANSWER": "hello"})
     assert "hello" in result.stdout
 
 
@@ -251,6 +252,7 @@ def test_evaluate_applies_terminate_reward_after_timeout(
 
     assert result["reward"] == 0.1
     assert "timed out" in result["evaluator_details"]["message"]
+    assert "timed out" in result["evaluator_details"]["verifier_error"]
     assert "terminate reward bonus applied" in result["evaluator_details"]["message"]
 
 
@@ -401,6 +403,9 @@ def test_spread_gen_places_browser_actors_round_robin(monkeypatch: pytest.Monkey
     options = MagicMock(return_value=actor_builder)
     monkeypatch.setattr(cuagym_app.CuaGymBrowserWorker, "options", options)
 
+    monkeypatch.setattr(type(server), "_episode_program_sandbox", lambda self: {"provider": {}, "spec": None})
+    monkeypatch.setattr(type(server), "_browser_sandbox", lambda self: {"provider": {}, "spec": None})
+
     assert [server._create_worker() for _ in range(3)] == ["worker-1", "worker-2", "worker-3"]
     strategies = [call.kwargs["scheduling_strategy"] for call in options.call_args_list]
     assert [strategy.node_id for strategy in strategies] == [node_1, node_2, node_1]
@@ -450,8 +455,8 @@ def test_timeout_config_must_fit_inside_browser_budgets() -> None:
         CuaGymResourcesServerConfig.model_validate({**base, "terminate_properly_reward": 1.1})
 
 
-def test_run_code_reports_failures() -> None:
-    result = run_code("raise RuntimeError('boom')\n", timeout_seconds=30)
+def test_run_code_reports_failures(run_program) -> None:
+    result = run_program("raise RuntimeError('boom')\n", timeout_seconds=30)
     assert result.returncode != 0
     assert "boom" in result.stderr
 
@@ -524,3 +529,134 @@ def test_example_rows_are_self_contained() -> None:
             assert "launch_gui" not in code and "google-chrome" not in code
             compile(code, "<row-code>", "exec")
         assert "REWARD:" in info.eval_reward_code
+
+
+@pytest.mark.parametrize(
+    "config_name", [None, "cuagym", "cuagym_cc_authority", "cuagym_cc_authority_n2k2", "cuagym_cc_authority_n2k4"]
+)
+@pytest.mark.parametrize("normalize_override", [None, False])
+def test_configured_keyboard_behavior_reaches_browser_worker(
+    config_name: str | None, normalize_override: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = {}
+    if config_name is not None:
+        path = Path(__file__).resolve().parents[1] / "configs" / f"{config_name}.yaml"
+        loaded = OmegaConf.load(path)
+        values = OmegaConf.to_container(loaded.cuagym_resources_server.resources_servers.cuagym, resolve=True)
+    values.update(host="127.0.0.1", port=8080, name="cuagym", entrypoint="app.py")
+    if normalize_override is not None:
+        values["normalize_key_names"] = normalize_override
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.config = CuaGymResourcesServerConfig.model_validate(values)
+    worker.config.post_action_screenshot_delay_seconds = 0
+    worker.context = MagicMock(pages=[MagicMock(url="http://example.test")])
+    worker.page = worker.context.pages[0]
+    worker.page.bring_to_front = AsyncMock()
+    worker.task = MagicMock()
+    worker.typer = None
+    worker.pyautogui = MagicMock()
+    worker._internals_scope = None
+    worker._blocked_in_history = False
+    worker._screenshot = MagicMock(return_value=b"png")
+    worker.loop = asyncio.new_event_loop()
+
+    async def context(page) -> dict:
+        return {"current_tab_id": 0, "tab_count": 1, "tabs": []}
+
+    monkeypatch.setattr(cuagym_browser_worker, "tab_context", context)
+    try:
+        result = worker.step(
+            {
+                "name": "computer",
+                "call_id": "keyboard",
+                "arguments": {"actions": [{"action": "key_press", "keys": ["Command", "Return"]}]},
+            }
+        )
+    finally:
+        worker.loop.close()
+    assert result["tool_error"] is None
+    assert result["screenshot"] == b"png"
+    worker.pyautogui.hotkey.assert_called_once_with(
+        *(["Command", "Return"] if normalize_override is False else ["ctrl", "enter"])
+    )
+    worker.page.bring_to_front.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"actions": [{"action": "key_press", "keys": ["enter"]}]}, {"actions": [{"action": "wait", "duration": 0}]}],
+)
+def test_every_observation_checks_navigation_without_typed_url(arguments, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.config = CuaGymResourcesServerConfig(
+        host="127.0.0.1", port=8080, name="cuagym", entrypoint="app.py", post_action_screenshot_delay_seconds=0
+    )
+    worker.context = MagicMock(pages=[MagicMock(url="file:///etc/passwd")])
+    worker.page = worker.context.pages[0]
+    worker.task = MagicMock()
+    worker.pyautogui = MagicMock()
+    worker.typer = None
+    worker._internals_scope = object()
+    events = []
+    worker._leave_blocked_pages = MagicMock(side_effect=lambda: events.append("guard") or "blocked navigation")
+    worker._screenshot = MagicMock(side_effect=lambda: events.append("capture") or b"safe png")
+    worker.loop = asyncio.new_event_loop()
+
+    async def context(page) -> dict:
+        return {}
+
+    monkeypatch.setattr(cuagym_browser_worker, "tab_context", context)
+    try:
+        result = worker.step({"name": "computer", "call_id": "later-call", "arguments": arguments})
+    finally:
+        worker.loop.close()
+    assert events == ["guard", "capture"]
+    assert result["function_output"] == "blocked navigation"
+    assert result["screenshot"] == b"safe png"
+
+
+def test_navigation_check_failure_never_returns_an_observation(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.config = CuaGymResourcesServerConfig(
+        host="127.0.0.1", port=8080, name="cuagym", entrypoint="app.py", post_action_screenshot_delay_seconds=0
+    )
+    worker.context = MagicMock(pages=[MagicMock(url="http://example.test")])
+    worker.page = worker.context.pages[0]
+    worker.task = MagicMock()
+    worker.pyautogui = MagicMock()
+    worker.typer = None
+    worker._internals_scope = object()
+    worker._leave_blocked_pages = MagicMock(side_effect=RuntimeError("driver unavailable"))
+    worker._screenshot = MagicMock()
+    with pytest.raises(RuntimeError, match="navigation check failed"):
+        worker.step(
+            {
+                "name": "computer",
+                "call_id": "failed-guard",
+                "arguments": {"actions": [{"action": "key_press", "keys": ["enter"]}]},
+            }
+        )
+    worker._screenshot.assert_not_called()
+
+
+def test_capture_boundary_refuses_a_document_still_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker_class = cuagym_browser_worker.CuaGymBrowserWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.context = MagicMock(pages=[MagicMock(url="file:///etc/passwd")])
+    worker._internals_scope = object()
+    worker._leave_blocked_pages = MagicMock()
+    worker.loop = asyncio.new_event_loop()
+    blocked = AsyncMock(return_value="file URL")
+    monkeypatch.setattr(cuagym_browser_worker, "_page_block_reason", blocked)
+    capture = MagicMock()
+    monkeypatch.setattr(cuagym_browser_worker.ImageGrab, "grab", capture)
+    try:
+        with pytest.raises(RuntimeError, match="Refusing to capture"):
+            worker._screenshot()
+    finally:
+        worker.loop.close()
+    worker._leave_blocked_pages.assert_called_once_with()
+    capture.assert_not_called()
