@@ -45,6 +45,7 @@ from nemo_gym.server_runtime import (
 from nemo_gym.trajectory import NG_AGENT_SANDBOX_OBSERVATION_KEY, SandboxObservation
 from resources_servers.deepswe.app import (
     TEST_DEADLINE,
+    TEST_MEMORY_LIMIT,
     DeepSWEResourcesServer,
     DeepSWEResourcesServerConfig,
     DeepSWESeedSessionRequest,
@@ -1477,11 +1478,172 @@ def test_a_verification_policy_cannot_retry_a_deadline_or_count_other_zeros(
 
 def test_the_deadline_is_classified_as_the_models_and_a_classification_override_keeps_that(task_assets: Path) -> None:
     kinds = _config(task_assets).outcome_policy.classification.by_stage["verification"].by_failure_kind
-    assert kinds == {TEST_DEADLINE: FailureClass.MODEL}
+    assert kinds == {TEST_DEADLINE: FailureClass.MODEL, TEST_MEMORY_LIMIT: FailureClass.MODEL}
     other = _config(
         task_assets, classification={"by_stage": {"verification": {"by_failure_kind": {"custom:kind": "model"}}}}
     ).outcome_policy.classification.by_stage["verification"]
-    assert other.by_failure_kind == {TEST_DEADLINE: FailureClass.MODEL, "custom:kind": FailureClass.MODEL}
+    assert other.by_failure_kind == {
+        TEST_DEADLINE: FailureClass.MODEL,
+        TEST_MEMORY_LIMIT: FailureClass.MODEL,
+        "custom:kind": FailureClass.MODEL,
+    }
+
+
+def _memory_kill() -> NgFailureEvent:
+    return _sandbox_failure(PROVIDER_OOM_KILLED, "Sandbox was OOM-killed; lifecycle status confirms the report")
+
+
+_COUNT_MEMORY_LIMIT = {"by_failure_kind": {TEST_MEMORY_LIMIT: "count_as_zero"}}
+
+
+def _memory_limit_server(task_assets: Path, monkeypatch: MonkeyPatch, *, verifier_results, policy=None, **overrides):
+    return _rollout_server(
+        task_assets,
+        monkeypatch,
+        verifier_results=verifier_results,
+        outcome_policy=_config(task_assets, verification_policy=policy or _COUNT_MEMORY_LIMIT).outcome_policy,
+        **overrides,
+    )
+
+
+async def test_a_rule_counts_tests_that_exhaust_the_sandbox_memory_on_every_attempt_as_a_zero(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    kills = [_memory_kill() for _ in range(3)]
+    server, created = _memory_limit_server(task_assets, monkeypatch, verifier_results=kills)
+
+    response, log = await _verify(server)
+
+    assert response.evaluation_completed is True and response.mask_sample is False
+    assert (response.reward, response.verification_attempts) == (0.0, 3)
+    assert len(response.inconclusive_attempts) == 2
+    assert response.failure_kind == TEST_MEMORY_LIMIT
+    assert response.failure_reason == (
+        "Tests exhausted the verifier sandbox's memory on the model's patch in all 3 attempt(s)"
+    )
+    assert response.failure_outcome_action == OutcomeAction.COUNT_AS_ZERO
+    assert response.failure_outcome_attribution == FailureClass.MODEL
+    # The last kill is the cause of the reported failure; the two attempts that were run again are observed too.
+    final = [event for event in log.report.events.values() if event.failure_kind == TEST_MEMORY_LIMIT]
+    assert [(event.stage, event.cause_id) for event in final] == [("verification", kills[-1].event_id)]
+    for sandbox in created:
+        sandbox.stop.assert_awaited_once()
+    row = json.loads(response.model_dump_json())
+    assert is_policy_counted_zero(row) and applied_failure_class(row) == FailureClass.MODEL
+    assert row["mask_sample"] is False and row["evaluation_completed"] is True and row["reward"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [None, {"by_failure_kind": {TEST_MEMORY_LIMIT: "fail"}}, {"by_failure_class": {"model": "count_as_zero"}}],
+    ids=["no-rule", "kind-rule-fail", "class-rule-is-refused"],
+)
+async def test_without_its_own_counting_rule_a_memory_kill_on_every_attempt_stays_an_ungraded_evaluation_fault(
+    task_assets: Path, monkeypatch: MonkeyPatch, policy: dict | None
+) -> None:
+    if policy and "by_failure_class" in policy:
+        with pytest.raises(ValueError, match="verification policy supports only fail, retry"):
+            _config(task_assets, verification_policy=policy)
+        return
+    config = _config(task_assets, verification_policy=policy) if policy else _config(task_assets)
+    server, _ = _rollout_server(
+        task_assets,
+        monkeypatch,
+        verifier_results=[_memory_kill() for _ in range(3)],
+        outcome_policy=config.outcome_policy,
+    )
+
+    response, _ = await _verify(server)
+
+    assert response.verification_attempts == 3
+    assert response.evaluation_completed is False and response.mask_sample is True
+    assert response.failure_outcome_action == OutcomeAction.FAIL
+    assert response.failure_outcome_attribution == "evaluation"
+    assert response.failure_kind != TEST_MEMORY_LIMIT
+
+
+async def test_one_memory_kill_is_counted_when_no_attempt_is_run_again(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, _ = _memory_limit_server(
+        task_assets, monkeypatch, verifier_results=[_memory_kill()], inconclusive_verification_retries=0
+    )
+
+    response, _ = await _verify(server)
+
+    assert response.failure_kind == TEST_MEMORY_LIMIT and response.verification_attempts == 1
+    assert response.evaluation_completed is True and response.mask_sample is False
+
+
+@pytest.mark.parametrize(
+    "attempts",
+    [
+        lambda: [_memory_kill(), _memory_kill(), _inconclusive()],
+        lambda: [_inconclusive(), _memory_kill(), _memory_kill()],
+        lambda: [
+            _memory_kill(),
+            _memory_kill(),
+            _sandbox_failure(failure_kinds.PROVIDER_UNAVAILABLE, "Sandbox is unavailable"),
+        ],
+    ],
+    ids=["no-verdict-last", "no-verdict-first", "unavailable-last"],
+)
+async def test_attempts_that_were_not_all_memory_kills_stay_ungraded_under_the_counting_rule(
+    task_assets: Path, monkeypatch: MonkeyPatch, attempts
+) -> None:
+    server, _ = _memory_limit_server(task_assets, monkeypatch, verifier_results=attempts())
+
+    response, _ = await _verify(server)
+
+    assert response.verification_attempts == 3
+    assert response.evaluation_completed is False and response.mask_sample is True
+    assert response.failure_outcome_action == OutcomeAction.FAIL
+    assert response.failure_kind != TEST_MEMORY_LIMIT
+
+
+async def test_a_verdict_after_a_memory_kill_counts(task_assets: Path, monkeypatch: MonkeyPatch) -> None:
+    server, _ = _memory_limit_server(
+        task_assets,
+        monkeypatch,
+        verifier_results=[_memory_kill(), VerifierResult(evaluation_completed=True, reward=1.0)],
+    )
+
+    response, _ = await _verify(server)
+
+    assert (response.reward, response.evaluation_completed, response.mask_sample) == (1.0, True, False)
+    assert response.failure_kind is None and response.failure_outcome_action is None
+
+
+async def test_a_verifier_sandbox_that_is_never_assigned_says_nothing_about_the_tests(
+    task_assets: Path, monkeypatch: MonkeyPatch
+) -> None:
+    server, _ = _memory_limit_server(
+        task_assets, monkeypatch, verifier_results=[], sandboxes=[_memory_kill() for _ in range(3)]
+    )
+
+    response, _ = await _verify(server)
+
+    assert response.verification_attempts == 3 and server._run_verifier.await_count == 0
+    assert response.evaluation_completed is False and response.mask_sample is True
+    assert response.failure_kind != TEST_MEMORY_LIMIT
+
+
+def test_the_counting_rule_for_the_memory_limit_leaves_the_stages_other_rules_as_they_are(task_assets: Path) -> None:
+    policy = _config(task_assets, verification_policy=_COUNT_MEMORY_LIMIT).outcome_policy
+
+    def decide(kind: str):
+        chosen = choose_stage_outcome(failure_kind=kind, http_status=None, stage="verification", config=policy)
+        return chosen.action, chosen.attribution
+
+    assert decide(TEST_MEMORY_LIMIT) == (OutcomeAction.COUNT_AS_ZERO, FailureClass.MODEL)
+    assert decide(TEST_DEADLINE) == (OutcomeAction.COUNT_AS_ZERO, FailureClass.MODEL)
+    assert decide(PROVIDER_OOM_KILLED)[0] == OutcomeAction.RETRY
+
+
+@pytest.mark.parametrize("action", ["retry", "verify"])
+def test_a_verification_policy_cannot_retry_a_confirmed_memory_limit(task_assets: Path, action: str) -> None:
+    with pytest.raises(ValueError, match="a test memory limit is confirmed only once its attempts are spent"):
+        _config(task_assets, verification_policy={"by_failure_kind": {TEST_MEMORY_LIMIT: action}})
 
 
 @pytest.mark.parametrize("status", [(1, None), (124, "timeout"), (2, None)])
