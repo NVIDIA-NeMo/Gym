@@ -159,6 +159,7 @@ from responses_api_agents.opencode_agent.runtime import (
     UNRESTRICTED_IMAGE_ATTACHMENT,
     OpenCodeReleaseUnavailable,
     apply_observability_patch,
+    argv_prompt,
     command_failure_reason,
     opencode_major,
     published_release_digests,
@@ -363,15 +364,6 @@ def _extract_instruction(body_input) -> tuple[str, Optional[str]]:
             break
 
     return user_message, system_message
-
-
-def argv_prompt(text: str) -> str:
-    """The message `opencode run` builds from its message arguments when the text is one argv word.
-
-    OpenCode 1.17 wraps each argument that contains a space in double quotes (escaping inner ones)
-    before joining them, so a model whose launcher passes the instruction as an argument sees it quoted.
-    """
-    return '"' + text.replace('"', '\\"') + '"' if " " in text else text
 
 
 def _sandbox_prepare_command(
