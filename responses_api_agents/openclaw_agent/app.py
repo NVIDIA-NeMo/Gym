@@ -25,7 +25,7 @@ import shlex
 import shutil
 import signal
 from asyncio import Semaphore
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import time
 from typing import Any, Callable, ClassVar, Optional
@@ -51,10 +51,12 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    MCPToolNaming,
     SandboxCommand,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
     shell_assignments,
@@ -517,6 +519,41 @@ fi
     return bootstrap + f"{check_paths} && mkdir -p {shlex.join([state + '/media', state + '/agents/main/agent'])}"
 
 
+# OpenClaw's bounds on a model-facing MCP tool name: the server part, and the whole name.
+_MCP_SERVER_NAME_MAX_CHARS = 30
+_MCP_TOOL_NAME_MAX_CHARS = 64
+
+
+def _openclaw_mcp_server_names(server_names: Sequence[str]) -> dict[str, str]:
+    """Map each granted MCP server name to the name OpenClaw gives it in a model-facing tool name.
+
+    OpenClaw replaces every character outside ``[A-Za-z0-9_-]`` with "-", puts "mcp-" before a name that does not
+    start with a letter, keeps 30 characters, and numbers a name that an earlier server already took, ignoring
+    case ("-2", "-3", ...): sanitizeServerName in OpenClaw 2026.6.11's agent-bundle-mcp-names. `server_names` is
+    in the order of the session's ``mcp.servers`` entries.
+    """
+    used: set[str] = set()
+    names = {}
+    for server in server_names:
+        base = re.sub(r"[^A-Za-z0-9_-]", "-", server.strip()) or "mcp"
+        base = (base if base[0].isascii() and base[0].isalpha() else f"mcp-{base}")[:_MCP_SERVER_NAME_MAX_CHARS]
+        candidate, n = base, 2
+        while candidate.lower() in used:
+            suffix = f"-{n}"
+            candidate = base[: max(1, _MCP_SERVER_NAME_MAX_CHARS - len(suffix))] + suffix
+            n += 1
+        used.add(candidate.lower())
+        names[server] = candidate
+    return names
+
+
+# OpenClaw names an MCP tool ``<server>__<tool>``. It cuts a tool name to fit 64 characters with its server name
+# and may then number it; such a name cannot be told from a shorter tool's, so it is not resolved. A tool name keeps
+# OpenClaw's replacement of characters outside ``[A-Za-z0-9_-]``.
+OPENCLAW_MCP_NAMING = MCPToolNaming(
+    separator="__", written_servers=_openclaw_mcp_server_names, max_length=_MCP_TOOL_NAME_MAX_CHARS
+)
+
 # One ``openclaw mcp probe`` per MCP grant: CLI startup, connection and tool listing.
 _MCP_PROBE_TIMEOUT_SECONDS = 120
 
@@ -833,6 +870,8 @@ class OpenClawAgentVerifyResponse(BaseVerifyResponse):
 
 class OpenClawAgent(SimpleResponsesAPIAgent):
     """Runs the OpenClaw CLI (openclaw agent --local --json)"""
+
+    mcp_tool_naming = OPENCLAW_MCP_NAMING
 
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read pinned assistant errors or the CLI's typed context-overflow envelope; tested on 2026.11.5."""
@@ -1279,6 +1318,8 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
         response = await self._collect_sandbox_response(
             state, body, prompt=prompt, system=system, capture_correlated=True
         )
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        record_mcp_tool_identities(response, OPENCLAW_MCP_NAMING, mcp_servers)
         if media and (
             response.status == "completed"
             or (response.status == "incomplete" and not (state.session.cleanup or {}).get("timed_out"))

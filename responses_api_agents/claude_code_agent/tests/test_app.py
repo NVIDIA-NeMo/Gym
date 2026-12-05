@@ -34,9 +34,11 @@ from nemo_gym.config import SKILLS_REF_KEY_NAME
 from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymFunctionCallOutput,
+    NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseFunctionToolCall,
     NeMoGymResponseOutputMessage,
+    recorded_mcp_tool_identities,
     skip_token_capture_context,
 )
 from nemo_gym.models import AnthropicConverter
@@ -783,6 +785,50 @@ class TestRolloutMCPConfig:
         assert server["url"] == "http://127.0.0.1:8123/mcp"
         assert server["headers"]["X-NeMo-Gym-Session-Token"] == "tok"
         assert not Path(captured["mcp_config"]).exists()
+
+    def test_run_records_gym_mcp_tools_for_verification(self) -> None:
+        """Claude Code writes "." in a server name as "_"; verify gets the name the server is configured under."""
+        agent = _make_agent(resources_server=ResourcesServerRef(type="resources_servers", name="weather"))
+        agent.server_client.global_config_dict = {
+            "weather": {"resources_servers": {"weather": {"host": "127.0.0.1", "port": 8123}}}
+        }
+        agent.server_client._build_server_base_url.side_effect = lambda cfg: f"http://{cfg['host']}:{cfg['port']}"
+        verified: dict = {}
+
+        async def fake_post(server_name, url_path, json=None, cookies=None):
+            if url_path == "/seed_session":
+                return FakeAioHTTPResponse({"mcp": {"server_name": "weather.v1", "headers": {"X-Token": "tok"}}})
+            verified["response"] = NeMoGymResponse.model_validate(json["response"])
+            return FakeAioHTTPResponse(json | {"reward": 1.0})
+
+        async def fake_run_claude_code(instruction, system_prompt=None, mcp_config=None, **kwargs):
+            calls = ["mcp__weather_v1__get_weather", "mcp__static__get_weather", "Bash"]
+            content = [
+                {"type": "tool_use", "id": f"t{index}", "name": name, "input": {}} for index, name in enumerate(calls)
+            ]
+            results = [{"type": "tool_result", "tool_use_id": call["id"], "content": "ok"} for call in content]
+            events = [_event("assistant", message={"content": content}), _event("user", message={"content": results})]
+            events.append(_event("assistant", message={"content": [{"type": "text", "text": "Sunny."}]}))
+            return _output(*events), "claude-sonnet-4-6", {"status": "completed"}
+
+        agent.server_client.post.side_effect = fake_post
+        object.__setattr__(agent, "_run_claude_code", fake_run_claude_code)
+        request = MagicMock(spec=Request)
+        request.cookies = {}
+        body = ClaudeCodeAgentRunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="use the weather tool")
+        )
+
+        result = asyncio.run(agent.run(request, body))
+
+        calls = ["mcp__weather_v1__get_weather", "mcp__static__get_weather", "Bash"]
+        for response in (verified["response"], result.response):
+            # The names are the model's own, in what is verified and in what is stored.
+            assert [item.name for item in response.output if item.type == "function_call"] == calls
+            # Claude Code's own tools, and servers Gym did not configure, are not recorded.
+            assert recorded_mcp_tool_identities(response) == {
+                "mcp__weather_v1__get_weather": ("weather.v1", "get_weather")
+            }
 
     def test_run_threads_session_cookie_seed_to_verify(self, tmp_path: Path) -> None:
         agent = _make_agent(resources_server=ResourcesServerRef(type="resources_servers", name="example_mcp_weather"))

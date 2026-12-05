@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         SimpleResponsesAPIAgent,
         assert_model_url_reachable_from_sandbox,
     )
+    from nemo_gym.agents.mcp_tool_names import MCPToolIdentity, MCPToolNaming, record_mcp_tool_identities
     from nemo_gym.agents.skills import stage_skills
     from nemo_gym.agents.testing.agent_session_conformance import check_agent_seed_rejected
     from nemo_gym.agents.testing.checkpoint_conformance import HarnessFixture, check_harness_checkpointing
@@ -175,6 +176,8 @@ _PUBLIC_API = {
     "SandboxPythonRuntime": "utils.sandbox_python",
     "SandboxSession": "utils.sandbox_session",
     "SandboxSessionCheckpoint": "utils.sandbox_session",
+    "MCPToolIdentity": "mcp_tool_names",
+    "MCPToolNaming": "mcp_tool_names",
     "SimpleResponsesAPIAgent": "base_responses_api_agent",
     "abandon_launch": "utils.supervisor_client",
     "agent_outcome_credentials_rejected": "agent_outcome",
@@ -200,6 +203,7 @@ _PUBLIC_API = {
     "resolve_agent_context_artifact": "utils.agent_context",
     "resolve_agent_timeout": "utils.task_timeout",
     "restrict_sandbox_network": "utils.sandbox_network",
+    "record_mcp_tool_identities": "mcp_tool_names",
     "restricted_network_policy": "agent_tools",
     "run_with_checkpoint_pauses": "utils.run_with_checkpoint_pauses",
     "sandbox_server_url": "agent_tools",

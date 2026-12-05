@@ -44,18 +44,19 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessageForTraining,
     NeMoGymResponseReasoningItem,
     TaskId,
+    recorded_mcp_tool_identities,
 )
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
 from responses_api_agents.hermes_agent import runtime
 from responses_api_agents.hermes_agent.app import (
+    HERMES_MCP_NAMING,
     HermesAgent,
     HermesAgentConfig,
     HermesAgentRunRequest,
     ModelServerRef,
     ResourcesServerRef,
-    _gym_mcp_tool_name,
     _split_input_to_user_and_history,
     _trajectory_to_output_items,
 )
@@ -98,16 +99,23 @@ def _mcp_access(name: str, *, required: bool = True) -> MCPToolAccess:
     )
 
 
-def test_gym_mcp_tool_name_maps_hermes_names_of_granted_servers() -> None:
-    assert _gym_mcp_tool_name("mcp__weather__get_weather", ["weather"]) == "mcp__weather__get_weather"
-    # Hermes replaced "-" and "." in the server name; the granted name is restored.
-    assert _gym_mcp_tool_name("mcp__my_store_v1__append", ["my-store.v1"]) == "mcp__my-store.v1__append"
+def test_hermes_mcp_naming_resolves_names_of_granted_servers() -> None:
+    resolve = HERMES_MCP_NAMING.resolve
+    assert resolve("mcp__weather__get_weather", ["weather"]) == ("weather", "get_weather")
+    # Hermes replaced "-" and "." in the server name; the granted name is the one resolved.
+    assert resolve("mcp__my_store_v1__append", ["my-store.v1"]) == ("my-store.v1", "append")
     # A granted name that extends another does not lose its tools to the shorter one.
-    assert _gym_mcp_tool_name("mcp__store_b__append", ["store", "store_b"]) == "mcp__store_b__append"
-    assert _gym_mcp_tool_name("mcp__store__append", ["store", "store_b"]) == "mcp__store__append"
+    assert resolve("mcp__store_b__append", ["store", "store_b"]) == ("store_b", "append")
+    assert resolve("mcp__store__append", ["store", "store_b"]) == ("store", "append")
+    # Two grants Hermes writes alike cannot be told apart, in either order.
+    assert resolve("mcp__a_b__append", ["a.b", "a-b"]) is None
+    assert resolve("mcp__a_b__append", ["a-b", "a.b"]) is None
     # Built-in tools and servers that were not granted are left alone.
-    assert _gym_mcp_tool_name("terminal", ["weather"]) == "terminal"
-    assert _gym_mcp_tool_name("mcp__other__get", ["weather"]) == "mcp__other__get"
+    assert resolve("terminal", ["weather"]) is None
+    assert resolve("mcp__other__get", ["weather"]) is None
+    # Hermes shortens a longer name to 64 characters with a hash suffix: its tool part is not the tool's name.
+    assert resolve("mcp__weather__" + "t" * 49, ["weather"]) == ("weather", "t" * 49)
+    assert resolve("mcp__weather__" + "t" * 41 + "_0a1b2c3d", ["weather"]) is None
 
 
 class TestSanity:
@@ -578,10 +586,14 @@ class TestSanity:
             "headers": {"X-NeMo-Gym-Session-Token": "token-weather-v1.0"},
             "tools": {"resources": False, "prompts": False},
         }
-        # Verifiers see Gym's MCP naming, not Hermes'.
+        # The response keeps Hermes' name and records the granted server and tool it stands for.
         assert [item.name for item in response.output if item.type == "function_call"] == [
-            "mcp__weather-v1.0__get_weather"
+            "mcp__weather_v1_0__get_weather"
         ]
+        assert recorded_mcp_tool_identities(response) == {
+            "mcp__weather_v1_0__get_weather": ("weather-v1.0", "get_weather")
+        }
+        assert response.metadata["harness_execution"] == "sandbox"
 
     async def test_provider_timeout_without_output_confirms_cleanup_and_fails(self, monkeypatch) -> None:
         class _Sandbox:

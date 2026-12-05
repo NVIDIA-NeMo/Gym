@@ -59,6 +59,7 @@ from nemo_gym.agents import (
     CleanupReceipt,
     LaunchFinished,
     LaunchStopped,
+    MCPToolNaming,
     NotResumable,
     RestoredLaunch,
     SandboxNetworkAccess,
@@ -69,6 +70,7 @@ from nemo_gym.agents import (
     exec_idempotent,
     is_harness_termination_failure,
     observe_sandbox_oom,
+    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
     run_with_checkpoint_pauses,
@@ -315,6 +317,7 @@ def _restored_trajectory(saved: Mapping[str, Any], rollout_id: str) -> Trajector
 # OpenCode keys each MCP tool `<grant>_<tool>`, with every character outside this class of either part written as `_`
 # (McpCatalog.toolName in OpenCode 1.17.11), and a tool under a key already taken replaces the earlier one silently.
 _OPENCODE_TOOL_KEY_UNSAFE = re.compile(r"[^a-zA-Z0-9_-]")
+OPENCODE_MCP_NAMING = MCPToolNaming(separator="_", unsafe=_OPENCODE_TOOL_KEY_UNSAFE.pattern)
 
 
 def _colliding_mcp_grants(names: Sequence[str]) -> tuple[str, str] | None:
@@ -1009,6 +1012,8 @@ class OpenCodeAgentVerifyResponse(BaseVerifyResponse):
 
 class OpenCodeAgent(SimpleResponsesAPIAgent):
     """Run OpenCode locally or in a borrowed or agent-owned sandbox session."""
+
+    mcp_tool_naming = OPENCODE_MCP_NAMING
 
     @staticmethod
     def _reported_model_error(
@@ -3706,6 +3711,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             error_message=reported_message,
             graded_error=graded_error,
         )
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        record_mcp_tool_identities(response, OPENCODE_MCP_NAMING, mcp_servers)
         step_limit = opencode2_reached_step_limit if self._opencode2 else reached_step_limit
         if step_limit(export, _build_step_limit(self.config.opencode_config)):
             # The environment decides whether an answer given at or after the step limit is scored.

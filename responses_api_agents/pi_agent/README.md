@@ -159,8 +159,8 @@ Pi provides its own sandbox tools. It can also use the Resources server's tools 
   offers is left out and recorded as an `mcp_server_skipped` gap, and two required grants that offer the same listed
   tool fail setup.
   Without usable MCP grants the setting has no effect.
-- Responses name MCP calls `mcp__<grant name>__<tool name>`; a Resources server's `/verify` strips its own
-  grant's prefix. Observations and model calls keep the names the model saw.
+- Responses keep the names the model called (`<grant name>_<tool name>`) and record the grant and tool
+  behind each in their metadata; a Resources server's `/verify` reads that record and scores the tool's own name.
 - The grant's headers are readable inside the sandbox, including by the model's tools. For a Resources
   server grant that is the episode's session token, which gives access only to that episode's tools.
 

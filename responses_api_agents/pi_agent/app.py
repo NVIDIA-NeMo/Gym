@@ -47,9 +47,11 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    MCPToolNaming,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
+    record_mcp_tool_identities,
     resolve_agent_timeout,
     restrict_sandbox_network,
 )
@@ -197,16 +199,9 @@ def _was_still_working(events: list[tuple[float, dict[str, Any]]]) -> bool:
     return called_tools or recovering or last.get("stopReason") not in ("stop", "length")
 
 
-def _gym_mcp_tool_name(name: str, server_names: list[str]) -> str:
-    """Rename gym_mcp.mjs' ``<server>_<tool>`` to Gym's ``mcp__<server>__<tool>``, which Gym strips before verify.
-
-    `server_names` must not hold a name that starts with another one and ``_`` (`_mcp_grant_problems` leaves such
-    grants out), so at most one name matches.
-    """
-    for server in server_names:
-        if name.startswith(f"{server}_"):
-            return f"mcp__{server}__{name[len(server) + 1 :]}"
-    return name
+# gym_mcp.mjs names each tool `<grant>_<tool>`; `_mcp_grant_problems` leaves out grants whose tools' names could
+# not be told apart.
+PI_MCP_NAMING = MCPToolNaming(separator="_")
 
 
 def _mcp_grant_problems(accesses: list[ToolAccess]) -> dict[str, str]:
@@ -837,6 +832,8 @@ class PiAgentVerifyResponse(BaseVerifyResponse):
 class PiAgent(SimpleResponsesAPIAgent):
     """Runs the pi CLI (pi --print --mode json --no-session)"""
 
+    mcp_tool_naming = PI_MCP_NAMING
+
     def classify_outcome(self, native_result: Mapping[str, Any]) -> AgentOutcome:
         """Read the pinned Pi's terminal assistant error, such as `400: {...}`, `HTTP 503: ...` or `Connection error.`.
 
@@ -1462,13 +1459,7 @@ class PiAgent(SimpleResponsesAPIAgent):
             created_at=int(time()),
             model=self.config.model,
             object="response",
-            # Verifiers see Gym's MCP naming; the model's own names stay in the observations and model calls.
-            output=[
-                item.model_copy(update={"name": _gym_mcp_tool_name(item.name, list(mcp_servers))})
-                if getattr(item, "type", None) == "function_call"
-                else item
-                for item in output
-            ],
+            output=output,
             status=status,
             error={"code": "server_error", "message": error} if error else None,
             tool_choice=body.tool_choice,
@@ -1496,6 +1487,8 @@ class PiAgent(SimpleResponsesAPIAgent):
                 ),
             },
         )
+        # The response keeps the model's names; verification reads the MCP tools they stand for from its metadata.
+        record_mcp_tool_identities(response, PI_MCP_NAMING, mcp_servers)
         conversation_input = [NeMoGymEasyInputMessage(role="system", content=system)] if system else []
         conversation_input.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         try:

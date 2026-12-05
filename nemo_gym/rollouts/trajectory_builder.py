@@ -32,6 +32,7 @@ from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
 from nemo_gym.core.episode_types import TaskId, is_materialized_task_row
 from nemo_gym.core.failure_records import FailureEvent
 from nemo_gym.core.failure_transport import FailureReportRow
+from nemo_gym.core.mcp_tool_identities import recorded_mcp_tool_identities, unresolved_mcp_tool_names
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.trajectory.tool_timing import normalize_tool_calls, tool_snapshot_advances, tool_snapshot_output
 from nemo_gym.trajectory.trajectory_format import project_result_v1, project_trajectory_v1, validate_failure_events
@@ -560,6 +561,17 @@ def _build_trajectory_record(
         failure_events=failure_events,
         observation_gaps=observation_gaps,
         observation_invocations=observed_invocations,
+    )
+    # The agent adapter recorded which MCP server and tool each emitted name stands for; every tool attempt
+    # under that name carries them, so a reader need not know the harness's naming.
+    mcp_tool_identities = recorded_mcp_tool_identities(result.get("response"))
+    for tool in tools if mcp_tool_identities else []:
+        if tool.mcp_tool is None and tool.tool_name in mcp_tool_identities:
+            tool.mcp_server, tool.mcp_tool = mcp_tool_identities[tool.tool_name]
+    # A call under such a name is not found by a verifier that checks for the tool's own name.
+    gaps.extend(
+        ObservationGap(code="mcp_tool_name_unresolved", detail=name)
+        for name in unresolved_mcp_tool_names(result.get("response"))
     )
     # A retained invocation may precede the bundle's newer tool snapshot. Keep its
     # typed result coherent with the accepted attempt without replacing unrelated

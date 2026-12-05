@@ -1344,6 +1344,17 @@ def test_verify_normalizes_mcp_namespaced_tool_names():
     assert echoed == emitted
 
 
+def test_startup_warns_of_tool_names_a_harness_may_cut(caplog):
+    """A harness that cuts a long mcp__<server>__<tool> hides the tool's own name from verifiers."""
+    long_name = "a_resources_server_with_a_rather_long_name_for_its_tools"
+    with caplog.at_level(logging.WARNING):
+        for name in ("store", long_name):
+            server = _server(Store, name=name)
+            maybe_auto_expose(server, server.setup_webserver())
+    warnings = [record.getMessage() for record in caplog.records if "mcp_server_name" in record.getMessage()]
+    assert len(warnings) == 1 and repr(long_name) in warnings[0] and "64 characters" in warnings[0]
+
+
 def test_litmus_pattern_reregistered_verify_is_still_normalized():
     """Servers that strip and re-register /verify (litmus_agent pattern) get the install-time wrap
     on their own handler: it sees bare names, and the response restores the emitted ones."""
