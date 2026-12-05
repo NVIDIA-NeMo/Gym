@@ -116,7 +116,9 @@ def test_an_episode_session_grades_the_run_the_agent_handed_over(server, graded)
     assert client.post("/close_session", json=_close("s1")).status_code == 200
     assert client.get("/world").status_code == 404
     assert client.post("/submission", json=submission).status_code == 404
-    assert "s1" not in server._sessions
+    after_close = client.post("/verify", json=_verify_body()).json()
+    assert after_close["mask_sample"] and after_close["failure_kind"] == "session_lost"
+    assert len(graded) == 1
 
 
 def test_an_ending_the_policy_caused_scores_zero_without_grading(server, graded) -> None:
@@ -168,17 +170,6 @@ def test_a_verify_without_a_hand_over_is_masked_not_a_zero(server, graded) -> No
     assert graded == []
     assert row["mask_sample"] is True and row["reward"] == 0.0
     assert "snapshot is missing" in row["failure_reason"]
-
-
-def test_a_verify_after_close_is_masked_as_a_lost_session(server, graded) -> None:
-    client = TestClient(server.setup_webserver())
-    client.post("/seed_session", json=_seed("s5").model_dump(mode="json"))
-    client.post("/close_session", json=_close("s5"))
-
-    row = client.post("/verify", json=_verify_body()).json()
-
-    assert row["mask_sample"] is True and row["failure_kind"] == "session_lost"
-    assert graded == []
 
 
 def test_bad_task_data_is_refused_and_leaves_nothing(server) -> None:

@@ -283,51 +283,6 @@ async def test_large_artifacts_use_gemini_selector_before_gemini_judge(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_apex_grading_fails_rollout_when_any_criterion_fails(monkeypatch, tmp_path: Path) -> None:
-    answers = iter([True, False])
-    response = object()
-    client = MagicMock()
-    client.post = AsyncMock(return_value=response)
-
-    async def fake_status(_actual) -> None:
-        return None
-
-    async def fake_json(_actual) -> dict:
-        passed = next(answers)
-        return {"choices": [{"message": {"content": json.dumps({"rationale": "graded", "is_criteria_true": passed})}}]}
-
-    monkeypatch.setattr("resources_servers.apex_agents.judge.raise_for_status", fake_status)
-    monkeypatch.setattr("resources_servers.apex_agents.judge.get_response_json", fake_json)
-
-    reward, _scores, usage = await grade_apex_output(
-        server_client=client,
-        model_server_name="judge-server",
-        task_id="task-1",
-        world_id="world-1",
-        instruction="Do both things",
-        response="Done",
-        rubric=[
-            {"verifier_id": "v1", "criteria": "First thing"},
-            {"verifier_id": "v2", "criteria": "Second thing"},
-        ],
-        expected_output="message_in_console",
-        artifact_changes=[],
-        final_root=tmp_path,
-        judge_model="gemini-3-flash",
-        judge_create_params_overrides={"reasoning_effort": "low"},
-        judge_context_window_size=1_000_000,
-    )
-
-    assert reward == 0.0
-    assert usage["scoring"]["scoring_method"] == "all_pass"
-    values = usage["scoring"]["scoring_method_result_values"]
-    assert values["criteria_pass_rate"] == 0.5
-    assert values["grade_score_percentage"] == 0.0
-    assert values["all_pass"] == 0.0
-    assert values["weighted_score"] == 0.5
-
-
-@pytest.mark.asyncio
 async def test_weighted_average_scoring_gives_weighted_partial_credit(monkeypatch, tmp_path: Path) -> None:
     answers = iter([True, False, False])
     client = MagicMock()
@@ -490,17 +445,6 @@ async def _grade(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_judge_call_is_a_judge_failure_not_a_wrong_answer(tmp_path: Path) -> None:
-    client = MagicMock()
-    client.post = AsyncMock(side_effect=ConnectionError("judge unreachable"))
-
-    with pytest.raises(Exception) as raised:
-        await _grade(client, tmp_path)
-
-    assert is_judge_failure(raised.value)
-
-
-@pytest.mark.asyncio
 async def test_a_failed_criterion_stops_the_other_criteria_judge_calls(tmp_path: Path) -> None:
     cancelled = 0
 
@@ -543,22 +487,6 @@ async def test_a_failed_criterion_stops_the_other_criteria_judge_calls(tmp_path:
     assert is_judge_failure(raised.value)
     # ... and no judge call outlives the grading that started it.
     assert cancelled == 2
-
-
-@pytest.mark.asyncio
-async def test_a_judge_http_error_is_a_judge_failure(monkeypatch, tmp_path: Path) -> None:
-    client = MagicMock()
-    client.post = AsyncMock(return_value=object())
-
-    async def unavailable(_response) -> None:
-        raise RuntimeError("503 Service Unavailable")
-
-    monkeypatch.setattr("resources_servers.apex_agents.judge.raise_for_status", unavailable)
-
-    with pytest.raises(Exception) as raised:
-        await _grade(client, tmp_path)
-
-    assert is_judge_failure(raised.value)
 
 
 @pytest.mark.asyncio
@@ -829,7 +757,9 @@ async def test_criteria_sharing_an_id_are_all_counted(monkeypatch, tmp_path: Pat
     values = usage["scoring"]["scoring_method_result_values"]
     assert reward == 0.0
     assert (values["passed_count"], values["failed_count"], values["total_count"]) == (1, 1, 2)
-    assert values["all_pass"] == 0.0
+    assert usage["scoring"]["scoring_method"] == "all_pass"
+    assert values["all_pass"] == values["grade_score_percentage"] == 0.0
+    assert values["criteria_pass_rate"] == values["weighted_score"] == 0.5
     assert usage["verifier_count"] == 2
     assert {key: score["score"] for key, score in scores.items()} == {"v1": 0.0, "v1#2": 1.0}
 

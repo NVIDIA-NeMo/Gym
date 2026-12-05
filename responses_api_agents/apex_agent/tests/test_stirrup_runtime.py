@@ -160,24 +160,6 @@ def test_mcp_call_arguments_omit_optional_nulls() -> None:
     assert result == {"query": "tariffs"}
 
 
-def test_world_restore_and_snapshot_preserve_subsystems(monkeypatch, tmp_path: Path) -> None:
-    filesystem = tmp_path / "filesystem"
-    apps = tmp_path / ".apps_data"
-    monkeypatch.setattr(stirrup_runtime, "FILESYSTEM_ROOT", filesystem)
-    monkeypatch.setattr(stirrup_runtime, "APPS_DATA_ROOT", apps)
-    world = tmp_path / "world.zip"
-    with zipfile.ZipFile(world, "w") as archive:
-        archive.writestr("filesystem/input.txt", "input")
-        archive.writestr(".apps_data/mail/state.json", "{}")
-
-    stirrup_runtime.populate_world(world, tmp_path / "scratch")
-    manifest = stirrup_runtime.write_snapshot(tmp_path / "snapshot.zip")
-
-    assert (filesystem / "input.txt").read_text() == "input"
-    assert (apps / "mail/state.json").read_text() == "{}"
-    assert manifest == ["filesystem/input.txt", ".apps_data/mail/state.json"]
-
-
 def test_task_files_overlay_world_before_initial_snapshot(monkeypatch, tmp_path: Path) -> None:
     filesystem = tmp_path / "filesystem"
     apps = tmp_path / ".apps_data"
@@ -186,6 +168,7 @@ def test_task_files_overlay_world_before_initial_snapshot(monkeypatch, tmp_path:
     world = tmp_path / "world.zip"
     with zipfile.ZipFile(world, "w") as archive:
         archive.writestr("filesystem/shared.txt", "world")
+        archive.writestr("filesystem/input.txt", "input")
         archive.writestr(".apps_data/mail/state.json", "{}")
     task_files = tmp_path / "task_files.zip"
     with zipfile.ZipFile(task_files, "w") as archive:
@@ -194,12 +177,22 @@ def test_task_files_overlay_world_before_initial_snapshot(monkeypatch, tmp_path:
 
     stirrup_runtime.populate_world(world, tmp_path / "scratch")
     stirrup_runtime.overlay_task_files(task_files, tmp_path / "scratch")
-    manifest = stirrup_runtime.write_snapshot(tmp_path / "snapshot.zip")
+    snapshot = tmp_path / "snapshot.zip"
+    manifest = stirrup_runtime.write_snapshot(snapshot)
 
-    assert (filesystem / "source.docx").read_text() == "task input"
-    assert (filesystem / "shared.txt").read_text() == "task override"
-    assert (apps / "mail/state.json").read_text() == "{}"
-    assert "filesystem/source.docx" in manifest
+    with zipfile.ZipFile(snapshot) as archive:
+        expected_paths = {
+            "filesystem/input.txt",
+            "filesystem/shared.txt",
+            "filesystem/source.docx",
+            ".apps_data/mail/state.json",
+        }
+        archived_files = {entry.filename for entry in archive.infolist() if not entry.is_dir()}
+        assert set(manifest) == archived_files == expected_paths
+        assert archive.read("filesystem/input.txt") == b"input"
+        assert archive.read("filesystem/shared.txt") == b"task override"
+        assert archive.read("filesystem/source.docx") == b"task input"
+        assert archive.read(".apps_data/mail/state.json") == b"{}"
 
 
 def test_gateway_config_runs_packaged_servers_and_offline_edgar(monkeypatch, tmp_path: Path) -> None:

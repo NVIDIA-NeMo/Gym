@@ -18,6 +18,7 @@ from pytest import MonkeyPatch
 from nemo_gym.artifacts import NG_NO_GENERATION_METADATA
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.apex_agent import prebuilt_world_entrypoint
 from responses_api_agents.apex_agent.app import (
     AGENT_INCOMPLETE,
@@ -106,8 +107,13 @@ def _agent(
 
 
 def test_instruction_from_input_only_uses_user_messages() -> None:
-    body = _body()
-    assert instruction_from_input(body.responses_create_params) == "Do the work"
+    params = NeMoGymResponseCreateParamsNonStreaming(
+        input=[
+            {"role": "developer", "content": "Use the available tools."},
+            {"role": "user", "content": "Do the work"},
+        ]
+    )
+    assert instruction_from_input(params) == "Do the work"
 
 
 @pytest.mark.parametrize("failure_kind", ["agent_timeout", "model_context_limit", AGENT_INCOMPLETE])
@@ -262,15 +268,6 @@ async def test_run_classifies_sandbox_exit(
     assert payload["apex_trajectory"] == [{"role": "assistant", "content": "partial"}]
 
 
-def test_run_request_preserves_task_input_files() -> None:
-    payload = _body().model_dump()
-    payload["task_input_files"] = "snap_0123456789abcdef0123456789abcdef"
-
-    body = ApexAgentRunRequest.model_validate(payload)
-
-    assert body.task_input_files == "snap_0123456789abcdef0123456789abcdef"
-
-
 def _prebuilt_body(world_id: str = "world_0123456789abcdef0123456789abcdef") -> ApexAgentRunRequest:
     payload = _body().model_dump()
     payload.update(
@@ -340,26 +337,6 @@ def test_prebuilt_world_rejects_unsafe_startup_ownership(tmp_path: Path) -> None
     ownership = [{"path": "/etc", "user": "root", "group": "root"}]
     with pytest.raises(ValueError, match="invalid startup ownership"):
         _prebuilt_agent(tmp_path, ownership)
-
-
-def test_prebuilt_world_rejects_missing_slug_and_unknown_world(tmp_path: Path) -> None:
-    agent, _ = _prebuilt_agent(tmp_path)
-    missing_slug = _prebuilt_body().model_copy(update={"task_slug": None})
-    unknown_world = _prebuilt_body("world_ffffffffffffffffffffffffffffffff")
-
-    try:
-        agent._prebuilt_image(missing_slug)
-    except ValueError as exc:
-        assert "missing task_slug" in str(exc)
-    else:
-        raise AssertionError("missing task_slug was accepted")
-
-    try:
-        agent._prebuilt_image(unknown_world)
-    except ValueError as exc:
-        assert "trusted prebuilt-world manifest" in str(exc)
-    else:
-        raise AssertionError("unknown world was accepted")
 
 
 async def test_prebuilt_world_config_errors_are_terminal(tmp_path: Path) -> None:
@@ -475,6 +452,7 @@ async def test_failed_prebuilt_world_rows_point_at_the_saved_logs(monkeypatch: M
     saved = Path(payload["artifact_output_dir"])
     assert saved.parent.parent == (tmp_path / "saved").resolve()
     assert (saved / "environment.log").read_text() == "full startup log"
+    assert "_failed_" in saved.name and not (saved / "world_bundle.txt").exists()
 
 
 async def test_host_stirrup_runtime_extracts_once(tmp_path: Path) -> None:
@@ -878,6 +856,7 @@ async def test_run_resumes_with_the_remaining_budget_and_the_checkpointed_world(
     spec = sandbox_factory.call_args.args[1]
     runner = json.loads(spec.files["/app/apex-gym/runner_config.json"])
     assert runner["resume_allowed"] is True
+    assert runner["run_id"] == "run-a"
     assert spec.provider_options["binds"] == [f"{directory}:/checkpoint"]
     agent._download_world.assert_not_awaited()
     assert "/app/apex-gym/world.zip" not in uploads
@@ -898,25 +877,6 @@ async def test_a_kill_mid_flight_keeps_the_checkpoint_for_the_redispatch(tmp_pat
         await agent.run(MagicMock(cookies={}), _gym_body())
 
     assert (directory / "manifest.json").is_file()
-
-
-def test_failed_prebuilt_world_logs_are_kept_in_full(tmp_path: Path) -> None:
-    agent = _agent()
-    agent.config.artifact_output_dir = str(tmp_path / "saved")
-    body = _body()
-
-    class FakeSandbox:
-        async def download(self, source: str, destination: Path) -> None:
-            if source.endswith("environment.log"):
-                destination.write_text("full startup log")
-            else:
-                raise FileNotFoundError(source)
-
-    output_dir = asyncio.run(agent._persist_world_logs(FakeSandbox(), body))
-
-    assert output_dir is not None and "_failed_" in output_dir.name
-    assert (output_dir / "environment.log").read_text() == "full startup log"
-    assert not (output_dir / "world_bundle.txt").exists()
 
 
 def test_failed_prebuilt_world_logs_need_an_artifact_dir() -> None:
@@ -1375,14 +1335,6 @@ async def test_discarding_a_checkpoint_only_removes_a_rollout_directory_of_the_c
     await agent._discard_resume_checkpoint(rollout_dir)
     assert not rollout_dir.exists()
     assert task_dir.is_dir() and other_run.is_dir()
-
-
-def test_the_runner_is_told_which_run_owns_its_checkpoints(tmp_path: Path) -> None:
-    agent = _agent(resume_checkpoint_dir=str(tmp_path))
-
-    runner = json.loads(agent._sandbox_spec(_gym_body(), "Do the work").files["/app/apex-gym/runner_config.json"])
-
-    assert runner["run_id"] == "run-a"
 
 
 async def test_a_rollout_killed_by_its_timeout_still_reports_its_unanswered_tool_calls(

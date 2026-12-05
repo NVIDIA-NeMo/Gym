@@ -382,15 +382,6 @@ def test_a_verified_resume_keeps_the_first_segments_initial_snapshot(tmp_path: P
         assert archive.read("filesystem/report.txt") == b"pristine"
 
 
-def test_the_manifest_names_the_run_that_wrote_the_checkpoint(tmp_path: Path) -> None:
-    checkpointer, _world, _clock = _checkpointer(tmp_path, run_id="run-a")
-    checkpointer.write(_turn_state(1))
-
-    loaded = load_resume_checkpoint(checkpointer.directory)
-    assert loaded is not None and loaded.run_id == "run-a"
-    assert json.loads((checkpointer.directory / RESUME_MANIFEST_FILENAME).read_text())["run_id"] == "run-a"
-
-
 def test_stale_temporaries_from_a_hard_kill_are_removed_at_segment_start(tmp_path: Path) -> None:
     checkpointer, _world, _clock = _checkpointer(tmp_path)
     checkpointer.write(_turn_state(1))

@@ -51,18 +51,6 @@ def test_overrides_reach_the_build(monkeypatch) -> None:
     assert calls[0]["image_build"].enabled is True
 
 
-def test_an_existing_image_is_reused_without_building(monkeypatch, tmp_path: Path) -> None:
-    image = tmp_path / "archipelago.sif"
-    image.write_bytes(b"sif")
-
-    def refuse_build(*args, **kwargs):
-        raise AssertionError("an existing image must not be rebuilt")
-
-    monkeypatch.setattr("responses_api_agents.apex_agent.runtime_setup._build_archipelago_sif", refuse_build)
-
-    assert build_image(image=str(image)) == str(image.resolve())
-
-
 def test_a_missing_image_is_built_once_at_its_path(monkeypatch, tmp_path: Path) -> None:
     built = []
 

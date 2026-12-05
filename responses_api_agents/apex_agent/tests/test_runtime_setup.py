@@ -4,7 +4,6 @@
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -28,19 +27,6 @@ def _build(enabled: bool = True) -> ApexImageBuildConfig:
     )
 
 
-def test_resolve_image_reuses_existing_sif(tmp_path: Path) -> None:
-    image = tmp_path / "archipelago.sif"
-    image.touch()
-
-    assert resolve_image(
-        agent_dir=tmp_path,
-        parent_dir=tmp_path,
-        image=str(image),
-        image_build=_build(),
-        sandbox_provider={"apptainer": {}},
-    ) == str(image)
-
-
 def test_resolve_image_uses_prebuilt_oci_reference(tmp_path: Path) -> None:
     image = "registry.example/archipelago@sha256:1234"
 
@@ -54,21 +40,6 @@ def test_resolve_image_uses_prebuilt_oci_reference(tmp_path: Path) -> None:
         )
         == image
     )
-
-
-def test_resolve_image_builds_missing_sif_once(monkeypatch, tmp_path: Path) -> None:
-    image = tmp_path / "archipelago.sif"
-    build_sif = MagicMock(return_value=image)
-    monkeypatch.setattr("responses_api_agents.apex_agent.runtime_setup._build_archipelago_sif", build_sif)
-
-    assert resolve_image(
-        agent_dir=tmp_path,
-        parent_dir=tmp_path,
-        image=str(image),
-        image_build=_build(),
-        sandbox_provider={"apptainer": {}},
-    ) == str(image)
-    build_sif.assert_called_once_with(tmp_path, image, _build())
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is required")

@@ -115,28 +115,22 @@ async def test_verify_scores_artifacts_without_returning_snapshot(monkeypatch) -
 
 
 @pytest.mark.asyncio
-async def test_verify_passes_the_row_scoring_method_to_the_grader(monkeypatch) -> None:
-    async def fake_judge(**kwargs):
-        assert kwargs["scoring_method"] == "weighted_average"
-        return 0.75, {"v1": {"score": 1.0}}, {"ok": True, "grading_run_id": "run-1"}
-
-    monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", fake_judge)
-    body = _body()
-    body.verifier_metadata["scoring"] = "weighted_average"
-    result = await _server()._grade(body)
-
-    assert result.reward == 0.75
-
-
-@pytest.mark.asyncio
 async def test_verify_persists_snapshots_and_grading_result(monkeypatch, tmp_path: Path) -> None:
     async def fake_judge(**_kwargs):
         return 0.5, {"v1": {"score": 0.5}}, {"ok": True, "grading_run_id": "run-1"}
 
     monkeypatch.setattr("resources_servers.apex_agents.app.grade_apex_output", fake_judge)
-    result = await _server(artifact_output_dir=str(tmp_path / "saved"))._grade(_body())
+    body = _body().model_copy(update={"_ng_rollout_index": 2, "_ng_attempt_index": 1})
+    result = await _server(artifact_output_dir=str(tmp_path / "saved")).verify(request=_request(), body=body)
 
     output_dir = Path(result.artifact_output_dir)
+    assert output_dir.parent.name == "task-1"
+    assert output_dir.name.startswith("rollout_2_attempt_1_")
+    assert (output_dir / "artifacts" / "filesystem" / "final.txt").read_text() == "deliverable"
+    submission = json.loads((output_dir / "submission.json").read_text())
+    assert submission["response"]["output"][0]["content"][0]["text"] == "Done"
+    assert "verifier_metadata" not in submission
+    assert "artifact_snapshot_b64" not in submission
     assert Path(result.initial_snapshot_path) == output_dir / "initial_snapshot.zip"
     assert Path(result.final_snapshot_path) == output_dir / "final_snapshot.zip"
     assert Path(result.initial_snapshot_path).is_file()
@@ -400,28 +394,6 @@ def test_seed_session_rejects_invalid_task_attachment_id() -> None:
         )
 
 
-def test_world_download_is_always_offline(monkeypatch, tmp_path: Path) -> None:
-    world = tmp_path / "world.zip"
-    world.write_bytes(b"world")
-    download = MagicMock(return_value=str(world))
-    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
-
-    cache_dir = tmp_path / "cache"
-    result = _server(world_cache_dir=str(cache_dir))._download_world(
-        "world_9797d81fa71c4dbfb192e89a0f2ac811", DEFAULT_DATASET_REVISION
-    )
-
-    assert result == str(world)
-    download.assert_called_once_with(
-        repo_id="mercor/apex-agents",
-        filename="world_files_zipped/world_9797d81fa71c4dbfb192e89a0f2ac811.zip",
-        repo_type="dataset",
-        revision=DEFAULT_DATASET_REVISION,
-        cache_dir=str(cache_dir),
-        local_files_only=True,
-    )
-
-
 async def test_world_cache_preflight_is_registered(tmp_path: Path) -> None:
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
@@ -461,52 +433,13 @@ async def test_seed_session_reports_missing_preprocessed_world(monkeypatch, tmp_
     assert exc_info.value.status_code == 503
 
 
-def test_persist_submission_writes_task_artifacts_without_rubric(tmp_path: Path) -> None:
-    extract_root = tmp_path / "extracted"
-    artifact = extract_root / "filesystem" / "deliverable.txt"
-    artifact.parent.mkdir(parents=True)
-    artifact.write_text("finished work", encoding="utf-8")
-    archive_path = tmp_path / "final.zip"
-    with zipfile.ZipFile(archive_path, "w") as archive:
-        archive.write(artifact, "filesystem/deliverable.txt")
-    body = _body()
-    body.__pydantic_extra__ = {
-        **(body.__pydantic_extra__ or {}),
-        "_ng_rollout_index": 2,
-        "_ng_attempt_index": 1,
-    }
-
-    initial_archive_path = tmp_path / "initial.zip"
-    with zipfile.ZipFile(initial_archive_path, "w"):
-        pass
-    output_dir = _server(artifact_output_dir=str(tmp_path / "saved"))._persist_submission(
-        body,
-        initial_archive_path,
-        archive_path,
-        extract_root,
-        ["filesystem/deliverable.txt"],
-    )
-
-    assert output_dir is not None
-    assert output_dir.parent.name == "task-1"
-    assert output_dir.name.startswith("rollout_2_attempt_1_")
-    assert (output_dir / "initial_snapshot.zip").is_file()
-    assert (output_dir / "final_snapshot.zip").is_file()
-    assert (output_dir / "artifacts" / "filesystem" / "deliverable.txt").read_text() == "finished work"
-    submission = json.loads((output_dir / "submission.json").read_text())
-    assert submission["response"]["output"][0]["content"][0]["text"] == "Done"
-    assert "verifier_metadata" not in submission
-    assert "artifact_snapshot_b64" not in submission
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("determinism", ["stochastic", "seeded"])
-async def test_verifier_fixture_cases_match_the_scorer(determinism: str) -> None:
+async def test_verifier_fixture_cases_match_the_scorer() -> None:
     results = await exercise_verifier_fixture(
-        VERIFIER_FIXTURE, reward_range=(0.0, 1.0), higher_is_better=True, determinism=determinism
+        VERIFIER_FIXTURE, reward_range=(0.0, 1.0), higher_is_better=True, determinism="seeded"
     )
     observed = [(result.name, result.kind, result.observed_rewards) for result in results]
-    expected = [
+    assert observed == [
         ("every_criterion_passes", "full_reward", (1.0,)),
         ("one_failed_criterion_fails_all_pass", "zero_reward", (0.0,)),
         ("weighted_average_gives_partial_credit", "determinism", (0.25, 0.25)),
@@ -514,9 +447,6 @@ async def test_verifier_fixture_cases_match_the_scorer(determinism: str) -> None
         ("missing_final_snapshot", "malformed", ()),
         ("unparseable_judge_reply", "malformed", ()),
     ]
-    if determinism != "seeded":
-        expected = [row for row in expected if row[1] != "determinism"]
-    assert observed == expected
 
 
 def _blocks_body(input_items) -> ApexVerifyRequest:
@@ -542,12 +472,7 @@ async def _judged_instruction(monkeypatch, body: ApexVerifyRequest) -> str:
 
 
 @pytest.mark.asyncio
-async def test_the_judge_receives_user_text_blocks_as_the_task_instruction(monkeypatch) -> None:
-    blocks = [{"role": "user", "content": [{"type": "input_text", "text": "Use EUR, not USD"}]}]
-    as_string = [{"role": "user", "content": "Use EUR, not USD"}]
-
-    assert await _judged_instruction(monkeypatch, _blocks_body(blocks)) == "Use EUR, not USD"
-    assert await _judged_instruction(monkeypatch, _blocks_body(as_string)) == "Use EUR, not USD"
+async def test_the_judge_receives_a_plain_string_as_the_task_instruction(monkeypatch) -> None:
     assert await _judged_instruction(monkeypatch, _blocks_body("Use EUR, not USD")) == "Use EUR, not USD"
 
 

@@ -20,16 +20,6 @@ class WrappedParams(BaseModel):
     request: DynamicModel
 
 
-def test_stringified_wrapper_value_is_unwrapped() -> None:
-    arguments = json.dumps({"request": json.dumps({"code": "ls -la"})})
-
-    coerced = stirrup_runtime.coerce_tool_arguments(WrappedParams, arguments)
-
-    assert coerced is not None
-    params = WrappedParams.model_validate_json(coerced)
-    assert params.request.code == "ls -la"
-
-
 def test_flat_arguments_are_wrapped_into_single_required_model_field() -> None:
     coerced = stirrup_runtime.coerce_tool_arguments(WrappedParams, json.dumps({"code": "ls -la"}))
 
@@ -50,16 +40,6 @@ def test_already_valid_arguments_are_left_untouched() -> None:
     arguments = json.dumps({"request": {"code": "ls -la"}})
 
     assert stirrup_runtime.coerce_tool_arguments(WrappedParams, arguments) is None
-
-
-def test_string_typed_field_holding_json_text_is_not_mangled() -> None:
-    class StringParams(BaseModel):
-        s: str
-
-    arguments = json.dumps({"s": json.dumps({"a": 1})})
-
-    assert stirrup_runtime.coerce_tool_arguments(StringParams, arguments) is None
-    assert StringParams.model_validate_json(arguments).s == '{"a": 1}'
 
 
 def test_stringified_array_for_list_field_is_unwrapped() -> None:

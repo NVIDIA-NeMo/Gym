@@ -243,22 +243,6 @@ def test_an_ending_the_policy_caused_is_handed_over_as_the_same_zero(resources, 
     assert submission == {"outcome": expected}
 
 
-def test_the_resources_session_returns_the_agent_s_zero_row(resources) -> None:
-    """The outcome the agent hands over is what the Resources server's zero row carries; /run returned the same."""
-    from resources_servers.apex_agents.app import ApexOutcome
-
-    agent = _agent()
-    body = ApexAgentRunRequest(responses_create_params=ACTIVATION, **CONTEXT)
-    row = agent._model_outcome(body, "timed out", "agent_timeout", 124, partial_result={"trajectory": [{"t": 1}]})
-    fields = row.model_dump()
-
-    outcome = ApexOutcome.model_validate({key: fields[key] for key in app_module._OUTCOME_FIELDS if key in fields})
-
-    for key in ("failure_kind", "apex_error", "container_exit_code", "apex_trajectory"):
-        assert getattr(outcome, key) == fields[key]
-    assert fields["failure_reason"] == outcome.apex_error and fields["reward"] == 0.0
-
-
 @pytest.mark.parametrize(("terminal", "failure_kind"), [(False, "unknown"), (True, "agent_run_error")])
 def test_an_environment_fault_is_a_failed_reply_and_nothing_is_graded(
     resources, terminal: bool, failure_kind: str

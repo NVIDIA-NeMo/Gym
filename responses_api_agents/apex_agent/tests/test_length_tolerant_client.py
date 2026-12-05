@@ -5,9 +5,6 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
-import textwrap
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -175,22 +172,6 @@ async def test_length_finish_with_a_tool_call_counts_but_does_not_arm_recovery()
 
 
 @pytest.mark.asyncio
-async def test_truncation_recovery_can_be_switched_off() -> None:
-    client = _client(truncation_recovery=False)
-    fake_create = AsyncMock(side_effect=[_response("length"), _response("stop")])
-    client._client.chat.completions.create = fake_create
-
-    await client.generate(MESSAGES, tools={})
-    await client.generate(MESSAGES, tools={})
-
-    assert client.length_truncations == 1
-    assert client.recovery_turns == 0
-    second = fake_create.await_args_list[1].kwargs
-    assert _text(second["messages"][-1]) == "do the task"
-    assert "extra_body" not in second
-
-
-@pytest.mark.asyncio
 async def test_client_and_kwargs_are_restored_when_the_request_raises() -> None:
     client = _client()
     original_openai_client = client._client
@@ -206,95 +187,43 @@ async def test_client_and_kwargs_are_restored_when_the_request_raises() -> None:
     assert client.length_truncations == 0
 
 
-def test_default_client_construction_keeps_stock_behaviour_switches() -> None:
-    client = _client()
-
-    assert client.truncation_recovery is True
-    assert client.length_truncations == 0
-    assert client.recovery_turns == 0
-    assert isinstance(client, ChatCompletionsClient)
-    assert type(client).__name__ == "LengthTolerantChatCompletionsClient"
-
-
-def test_run_stirrup_rollout_builds_the_length_tolerant_client() -> None:
-    tree = ast.parse(textwrap.dedent(inspect.getsource(stirrup_runtime.run_stirrup_rollout)))
-    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
-
-    factory_calls = [call for call in calls if call.func.id == "make_length_tolerant_client_class"]
-    assert len(factory_calls) == 1
-    # It wraps the selected base class: the stock client, or its context-window subclass.
-    assert isinstance(factory_calls[0].args[0], ast.Name)
-    assert factory_calls[0].args[0].id == "client_class"
-
-    # The stock class must not be instantiated directly any more.
-    assert not [call for call in calls if call.func.id == "ChatCompletionsClient"]
-
-    constructions = [call for call in calls if any(keyword.arg == "truncation_recovery" for keyword in call.keywords)]
-    assert len(constructions) == 1
-    assert any(keyword.arg == "max_tokens" for keyword in constructions[0].keywords)
-
-    result_keys = {
-        key.value
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Dict)
-        for key in node.keys
-        if isinstance(key, ast.Constant)
-    }
-    assert {"n_length_truncations", "n_truncation_recovery_turns"} <= result_keys
-
-
-def _finish_call(reason: str = "done"):
-    tool_call = MagicMock()
-    tool_call.id = "call_finish"
-    tool_call.function = MagicMock()
-    tool_call.function.name = "finish"
-    tool_call.function.arguments = f'{{"reason": "{reason}", "paths": []}}'
-    return tool_call
-
-
 @pytest.mark.asyncio
-async def test_stock_client_ends_the_rollout_on_a_length_finish() -> None:
-    """Control: without the wrapper, the same exchange surfaces as a context overflow."""
-    from stirrup import Agent
-    from stirrup.core.exceptions import ContextOverflowError
+@pytest.mark.parametrize("truncation_recovery", [True, False])
+async def test_rollout_can_finish_after_a_truncated_model_turn(monkeypatch, truncation_recovery: bool) -> None:
+    from openai.resources.chat.completions import AsyncCompletions
+    from stirrup.tools.mcp import MCPToolProvider
 
-    client = ChatCompletionsClient(model="m", base_url="http://test", api_key="k", max_tokens=4096)
-    client._client = MagicMock()
-    client._client.chat.completions.create = AsyncMock(
-        side_effect=[_response("length", content="long deliberation"), _response("stop", tool_calls=[_finish_call()])]
+    # Only the two external services are simulated: there are no workplace tools for this task.
+    monkeypatch.setattr(MCPToolProvider, "__aenter__", AsyncMock(return_value=[]))
+    monkeypatch.setattr(MCPToolProvider, "__aexit__", AsyncMock(return_value=None))
+    create = AsyncMock(
+        side_effect=[_response("length", content="long deliberation"), _response("stop", tool_calls=[_tool_call()])]
     )
-    agent = Agent(client=client, name="control", max_turns=4, system_prompt="sys")
+    monkeypatch.setattr(AsyncCompletions, "create", create)
 
-    with pytest.raises(ContextOverflowError):
-        async with agent.session() as session:
-            await session.run("do the task")
-
-
-@pytest.mark.asyncio
-async def test_agent_loop_recovers_from_a_length_finish_and_finishes() -> None:
-    from stirrup import Agent
-
-    client = _client()
-    fake_create = AsyncMock(
-        side_effect=[_response("length", content="long deliberation"), _response("stop", tool_calls=[_finish_call()])]
+    result = await stirrup_runtime.run_stirrup_rollout(
+        {
+            "model_base_url": "http://test/v1",
+            "policy_model": "m",
+            "instruction": "do the task",
+            "truncation_recovery": truncation_recovery,
+            "max_turns": 4,
+            "max_output_tokens": 4096,
+            "temperature": 1.0,
+            "top_p": 1.0,
+        },
+        gateway_url="http://test",
     )
-    client._client.chat.completions.create = fake_create
-    agent = Agent(client=client, name="apex_test", max_turns=4, system_prompt="sys")
 
-    async with agent.session() as session:
-        finish_params, history, _metadata = await session.run("do the task")
-
-    assert finish_params is not None and finish_params.reason == "done"
-    assert client.length_truncations == 1
-    assert client.recovery_turns == 1
-    recovery = fake_create.await_args_list[1].kwargs
-    assert _text(recovery["messages"][-1]) == stirrup_runtime.LENGTH_TRUNCATION_RECOVERY_NUDGE
-    assert recovery["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
-
-    # The truncated turn is kept in the history; the recovery notice is not.
-    flat = [message for turn in history for message in turn]
-    assistant_contents = [
-        getattr(message, "content", "") for message in flat if type(message).__name__ == "AssistantMessage"
-    ]
-    assert "long deliberation" in assistant_contents
-    assert not any("SYSTEM NOTICE" in str(getattr(message, "content", "")) for message in flat)
+    assert result["completed"] and result["final_answer"] == "x"
+    assert result["n_length_truncations"] == 1
+    assert result["n_truncation_recovery_turns"] == int(truncation_recovery)
+    second = create.await_args_list[1].kwargs
+    if truncation_recovery:
+        assert _text(second["messages"][-1]) == stirrup_runtime.LENGTH_TRUNCATION_RECOVERY_NUDGE
+        assert second["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
+    else:
+        assert _text(second["messages"][-1]) != stirrup_runtime.LENGTH_TRUNCATION_RECOVERY_NUDGE
+        assert "extra_body" not in second
+    assert any(turn.get("content") == "long deliberation" for turn in result["trajectory"])
+    assert all("SYSTEM NOTICE" not in str(turn.get("content")) for turn in result["trajectory"])

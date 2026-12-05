@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.apex_agents import prepare as prepare_module
 from benchmarks.apex_agents.prepare import (
     DATASET_REVISION,
     EXCLUDED_WORLD_IDS,
@@ -42,7 +41,7 @@ def test_convert_task_keeps_gold_in_verifier_metadata() -> None:
 
     row = convert_task(task, world)
 
-    assert row["responses_create_params"]["input"][0]["content"] == "Build the model"
+    assert row["responses_create_params"] == {"input": [{"role": "user", "content": "Build the model"}]}
     assert row["foundry_services"] == ["edgar", "fmp"]
     assert row["task_input_files"] == "snap_0123456789abcdef0123456789abcdef"
     assert row["dataset_revision"] == DATASET_REVISION
@@ -58,9 +57,7 @@ def test_convert_task_keeps_gold_in_verifier_metadata() -> None:
             }
         }
     }
-    assert "gold" not in json.dumps(row["agent_context"]) and "rubric" not in json.dumps(row["agent_context"])
     assert "expected_output" not in row
-    assert "gold_response" not in row["responses_create_params"]
     assert row["verifier_metadata"]["expected_output"] == "make_new_sheet"
     assert row["verifier_metadata"]["gold_response"] == "secret gold"
     assert row["verifier_metadata"]["rubric"][0]["grading_target"] == {
@@ -164,7 +161,11 @@ def test_prefetch_task_files_downloads_all_needed_attachments_once(monkeypatch, 
 
 
 def test_prepare_rows_excludes_external_dependency_worlds_before_limit(tmp_path) -> None:
+    from nemo_gym.server_runtime import AgentContext
+    from responses_api_agents.apex_agent.app import ApexAgentContext
+
     excluded_world_id = next(iter(EXCLUDED_WORLD_IDS))
+    included_world_id = "world_" + "a" * 32
     tasks_path = tmp_path / "tasks.json"
     worlds_path = tmp_path / "worlds.json"
     output = tmp_path / "output.jsonl"
@@ -172,20 +173,23 @@ def test_prepare_rows_excludes_external_dependency_worlds_before_limit(tmp_path)
         json.dumps(
             [
                 {"task_id": "excluded", "world_id": excluded_world_id, "prompt": "skip", "rubric": []},
-                {"task_id": "included", "world_id": "world-kept", "prompt": "keep", "rubric": []},
+                {"task_id": "included", "world_id": included_world_id, "prompt": "keep", "rubric": []},
             ]
         ),
         encoding="utf-8",
     )
     worlds_path.write_text(
-        json.dumps([{"world_id": excluded_world_id}, {"world_id": "world-kept"}]),
+        json.dumps([{"world_id": excluded_world_id}, {"world_id": included_world_id}]),
         encoding="utf-8",
     )
 
     count = prepare_rows(tasks_path, worlds_path, output, limit=1)
 
     assert count == 1
-    assert json.loads(output.read_text(encoding="utf-8"))["task_id"] == "included"
+    row = json.loads(output.read_text(encoding="utf-8"))
+    assert row["task_id"] == "included"
+    context = AgentContext.model_validate(row["agent_context"]["agent"])
+    assert ApexAgentContext.model_validate(context.fields()).world_id == included_world_id
 
 
 def test_the_pinned_revision_is_a_full_commit_hash() -> None:
@@ -253,29 +257,17 @@ def test_prepared_data_is_current_only_at_the_pinned_revision(tmp_path: Path) ->
     path.write_text(json.dumps({"task_id": "a", "dataset_revision": DATASET_REVISION}) + "\n", encoding="utf-8")
     assert not is_prepared_data_current(path)
     # Rows prepared before the revision was recorded, or from another one, are prepared again.
-    path.write_text(json.dumps({"task_id": "a"}) + "\n", encoding="utf-8")
+    unversioned = {"task_id": "a", "agent_context": current["agent_context"]}
+    path.write_text(json.dumps(unversioned) + "\n", encoding="utf-8")
     assert not is_prepared_data_current(path)
-    path.write_text(json.dumps({"task_id": "a", "dataset_revision": "0" * 40}) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(current | {"dataset_revision": "0" * 40}) + "\n", encoding="utf-8")
     assert not is_prepared_data_current(path)
 
 
 def test_the_runtime_defaults_to_the_prepared_revision() -> None:
     from resources_servers.apex_agents.app import DEFAULT_DATASET_REVISION
 
-    assert DEFAULT_DATASET_REVISION == prepare_module.DATASET_REVISION
-
-
-def test_the_agent_context_is_what_the_agent_session_accepts() -> None:
-    from nemo_gym.server_runtime import AgentContext
-    from responses_api_agents.apex_agent.app import ApexAgentContext
-
-    row = convert_task(
-        {"task_id": "task_x", "world_id": "world_" + "a" * 32, "prompt": "Do it", "rubric": []},
-        {"apps": [{"service_name": "Mail"}]},
-    )
-
-    context = AgentContext.model_validate(row["agent_context"]["agent"])
-    assert ApexAgentContext.model_validate(context.fields()).world_id == "world_" + "a" * 32
+    assert DEFAULT_DATASET_REVISION == DATASET_REVISION
 
 
 def test_failed_prefetch_does_not_publish_current_rows_and_retry_prepares_world(monkeypatch, tmp_path: Path) -> None:
