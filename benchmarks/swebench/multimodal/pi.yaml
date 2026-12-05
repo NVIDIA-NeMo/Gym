@@ -40,6 +40,8 @@ swebench_multimodal_pi_agent:
       timeout: 10800
       # Also send the model the images Pi reads in the repository when a row's prompt has none.
       image_input: true
+      # Pi runs this many episodes at once (stock 8); the Environment Server below admits no more than that.
+      concurrency: 32
 
 swebench_multimodal_pi:
   _inherit_from: single_agent_turn
@@ -52,3 +54,8 @@ swebench_multimodal_pi:
         type: responses_api_agents
         name: swebench_multimodal_pi_agent
       resources_tool_transports: []
+      # An episode admitted beyond Pi's concurrency waits for Pi with its sandbox started and its deadline running,
+      # and ends ungraded at the deadline. So admit no more episodes than Pi runs; the rest queue here, before their
+      # sandbox starts, for up to a day.
+      max_concurrent_episodes: ${swebench_multimodal_pi_agent.responses_api_agents.pi_agent.concurrency}
+      queue_timeout_seconds: 86400
