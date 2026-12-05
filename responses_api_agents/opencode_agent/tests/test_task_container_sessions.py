@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -14,7 +15,13 @@ import pytest
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
-from nemo_gym.agents import AgentOutcome, AgentSeedSessionRequest, OutcomeAction, agent_outcome_policy
+from nemo_gym.agents import (
+    REQUEST_GZIP_SCRIPT,
+    AgentOutcome,
+    AgentSeedSessionRequest,
+    OutcomeAction,
+    agent_outcome_policy,
+)
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.sandbox import SandboxStatus
 from responses_api_agents.opencode_agent.app import _REMAINING_CONTEXT_PLUGIN as REMAINING_CONTEXT_PLUGIN
@@ -105,24 +112,97 @@ def test_default_request_settings_keep_the_declared_limits(setup):
     assert not any(path.endswith(REMAINING_CONTEXT_PLUGIN) for path in sandbox.files)
 
 
+@pytest.mark.parametrize(
+    "plugin",
+    [{"output_token_policy": "remaining_context"}, {"gzip_requests_enabled": True}],
+    ids=["remaining", "gzip"],
+)
+@pytest.mark.parametrize(
+    ("settings", "provider"),
+    [({}, "nemo_gym"), ({"opencode_provider_id": "custom"}, "custom")],
+    ids=["default", "configured"],
+)
+def test_gym_plugins_are_told_the_session_provider(setup, plugin, settings, provider):
+    agent, sandbox = setup
+    configure_task_container(agent, **plugin, **settings)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    assert payload["env"]["NEMO_GYM_OPENCODE_PROVIDER_ID"] == provider
+    assert json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])["model"] == f"{provider}/deepseek-flash"
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
-def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only():
+@pytest.mark.parametrize("provider", [None, "custom"], ids=["default", "configured"])
+def test_gzip_plugin_compresses_the_session_providers_requests(tmp_path, provider):
+    # Both the direct model server URL and the model relay's, as in a launch on a sandbox that keeps processes.
+    script = """
+import assert from 'node:assert/strict';
+import { gunzipSync } from 'node:zlib';
+const { RequestGzip } = await import(process.argv[1]);
+const provider = process.argv[2];
+const body = Buffer.from(JSON.stringify({ input: 'x'.repeat(8192) }));
+for (const baseURL of ['http://model.example:9000/v1', 'http://127.0.0.1:18431/v1']) {
+  let observed;
+  const options = { baseURL, fetch: async (input, init) => { observed = new Request(input, init); return new Response(); } };
+  await (await RequestGzip()).config({ model: `${provider}/m`, provider: { [provider]: { options } } });
+  await options.fetch(`${baseURL}/chat/completions`, { method: 'POST', body });
+  assert.equal(observed.url, `${baseURL}/chat/completions`);
+  assert.equal(observed.headers.get('content-encoding'), 'gzip');
+  assert.deepEqual(gunzipSync(Buffer.from(await observed.arrayBuffer())), body);
+}
+"""
+    for source in (REQUEST_GZIP_SCRIPT, PACKAGE / "request_gzip_plugin.mjs"):
+        shutil.copyfile(source, tmp_path / source.name)
+    env = {name: value for name, value in os.environ.items() if name != "NEMO_GYM_OPENCODE_PROVIDER_ID"}
+    if provider is not None:
+        env["NEMO_GYM_OPENCODE_PROVIDER_ID"] = provider
+    completed = subprocess.run(
+        [
+            shutil.which("node"),
+            "--input-type=module",
+            "-e",
+            script,
+            (tmp_path / "request_gzip_plugin.mjs").as_uri(),
+            provider or "nemo_gym",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to execute the OpenCode plugin")
+@pytest.mark.parametrize("provider", [None, "custom"], ids=["default", "configured"])
+def test_remaining_context_plugin_drops_max_tokens_for_the_session_provider_only(provider):
     script = """
 import assert from 'node:assert/strict';
 const { RemainingContext } = await import(process.argv[1]);
 const hooks = await RemainingContext();
-for (const [providerID, kept] of [['nemo_gym', false], ['other', true]]) {
+for (const providerID of ['nemo_gym', 'custom', 'other']) {
   const output = { maxOutputTokens: 32000, temperature: 1 };
   await hooks['chat.params']({ model: { providerID } }, output);
-  assert.equal('maxOutputTokens' in output, kept);
+  assert.equal('maxOutputTokens' in output, providerID !== process.argv[2]);
   assert.equal(output.temperature, 1);
 }
 """
+    env = {name: value for name, value in os.environ.items() if name != "NEMO_GYM_OPENCODE_PROVIDER_ID"}
+    if provider is not None:
+        env["NEMO_GYM_OPENCODE_PROVIDER_ID"] = provider
     completed = subprocess.run(
-        [shutil.which("node"), "--input-type=module", "-e", script, (PACKAGE / REMAINING_CONTEXT_PLUGIN).as_uri()],
+        [
+            shutil.which("node"),
+            "--input-type=module",
+            "-e",
+            script,
+            (PACKAGE / REMAINING_CONTEXT_PLUGIN).as_uri(),
+            provider or "nemo_gym",
+        ],
         capture_output=True,
         text=True,
         timeout=30,
+        env=env,
     )
     assert completed.returncode == 0, completed.stderr
 
