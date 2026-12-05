@@ -105,6 +105,11 @@ class SidecarProvider(PlainProvider):
         self.sidecar_calls.append(("download", handle.sandbox_id, sidecar, source_path, target_path))
         target_path.write_text(f"{sidecar}:{source_path}", encoding="utf-8")
 
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        self.sidecar_calls.append(("upload", handle.sandbox_id, sidecar, source_path, target_path))
+
     def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
         # This provider's sidecars share the sandbox's loopback.
         return "127.0.0.1"
@@ -236,6 +241,19 @@ async def test_sidecar_exec_and_download_delegate_to_provider(tmp_path: Path) ->
         ("download", sandbox_id, "recorder", "/var/log/record.jsonl", tmp_path / "record.jsonl"),
     ]
     assert (tmp_path / "record.jsonl").read_text(encoding="utf-8") == "recorder:/var/log/record.jsonl"
+    await sandbox.stop()
+
+
+async def test_sidecar_upload_delegates_to_provider(tmp_path: Path) -> None:
+    provider = SidecarProvider()
+    sandbox = await AsyncSandbox(provider, SandboxSpec(image="task:1", sidecars=[_RECORDER])).start()
+    source = tmp_path / "request.json"
+    source.write_text("{}", encoding="utf-8")
+
+    await sandbox.sidecar("recorder").upload(str(source), "/in/request.json")
+
+    sandbox_id = sandbox._require_handle().sandbox_id
+    assert provider.sidecar_calls == [("upload", sandbox_id, "recorder", source, "/in/request.json")]
     await sandbox.stop()
 
 
