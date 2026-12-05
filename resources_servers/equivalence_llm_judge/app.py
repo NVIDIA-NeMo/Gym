@@ -146,12 +146,12 @@ def _parse_judge_verdict(
 
 class LLMJudgeResourcesServerConfig(BaseResourcesServerConfig):
     """Configuration for the LLM judge server.
-
     - judge_model_server: target model server to use as the judge.
     - judge_responses_create_params: base create params; input will be set per request.
     - judge_system_message: optional custom system message for the judge.
-    - judge_prompt_template: optional custom prompt template. Supported placeholders:
-        {question}, {expected_answer}, {generated_answer}
+    - judge_prompt_template_fpath: path to the judge prompt template file.
+      Defaults to "prompt_templates/equivalence_llm_judge.txt".
+      Supported placeholders: {question}, {expected_answer}, {generated_answer}
     - judge_equal_label / judge_not_equal_label: labels the judge must output.
     """
 
@@ -228,6 +228,24 @@ class LLMJudgeResourcesServerConfig(BaseResourcesServerConfig):
     # [NEW] Reward when full generation check succeeds after first pass fails.
     # Default is 0.5 (partial credit).
     reward_if_full_generation_succeeds: float = 0.5
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unknown_judge_fields(cls, data: Any) -> Any:
+        """Reject unknown judge fields before Pydantic silently ignores them."""
+        if not isinstance(data, dict):
+            return data
+
+        unknown_fields = sorted(
+            field
+            for field in data
+            if isinstance(field, str) and field.startswith("judge_") and field not in cls.model_fields
+        )
+
+        if unknown_fields:
+            raise ValueError("Unknown judge configuration fields: " + ", ".join(unknown_fields))
+
+        return data
 
     @model_validator(mode="after")
     def _labels_stay_distinct_when_case_is_ignored(self) -> LLMJudgeResourcesServerConfig:
