@@ -1951,6 +1951,300 @@ class TestAgentSelector:
             main()
         assert "Did you mean `hermes_agent`?" in capsys.readouterr().err
 
+    _PROFILE = "claude_code_agent/profiles/benchmark"
+
+    # What each harness's benchmark profile leaves for the caller to supply (`???`).
+    _PROFILE_SETTINGS = {
+        "claude_code_agent": {"sandbox_config.image": "ubuntu:24.04"},
+        "codex_agent": {"sandbox_config.image": "ubuntu:24.04", "sandbox_runtime_dir": "/opt/codex"},
+    }
+
+    def _profile_overrides(self, composed: str, harness: str) -> list[str]:
+        settings = f"++{composed}.responses_api_agents.{harness}"
+        return [f"{settings}.{key}={value}" for key, value in self._PROFILE_SETTINGS[harness].items()]
+
+    @pytest.mark.parametrize("harness", ["claude_code_agent", "codex_agent"])
+    @pytest.mark.parametrize(
+        ("benchmark", "stem", "resources_server"),
+        [
+            ("gpqa", "gpqa_mcqa", "gpqa_mcqa_resources_server"),
+            ("aime25", "aime25_math_with_judge", "aime25_math_with_judge_resources_server"),
+            ("gsm8k", "gsm8k_math_with_judge", "gsm8k_math_with_judge_resources_server"),
+        ],
+    )
+    def test_session_harness_runs_a_benchmark_wired_to_another_agent(
+        self, monkeypatch: MonkeyPatch, benchmark: str, stem: str, resources_server: str, harness: str
+    ) -> None:
+        """`--benchmark B --agent-type H/profiles/benchmark --sandbox docker` composes H onto B's agent."""
+        composed = f"{stem}_{harness}"
+        resolved = self._resolve(
+            monkeypatch,
+            *[
+                "eval",
+                "run",
+                "--benchmark",
+                benchmark,
+                "--agent-type",
+                f"{harness}/profiles/benchmark",
+                "--sandbox",
+                "docker",
+            ],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides(composed, harness),
+        )
+
+        agents = {agent.name: agent for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        # The harness replaces the benchmark's agent: neither that agent nor an unrouted harness instance is left.
+        assert {name: agent.agent_type for name, agent in agents.items()} == {composed: harness}
+        settings = agents[composed].server_config
+        assert settings.resources_server.name == resources_server
+        assert [dataset.name for dataset in settings.datasets] == [benchmark]
+        assert settings.sandbox_provider == "sandbox"
+        # The benchmark's own environment server runs the episode, now with the harness.
+        environment = resolved[f"{stem}_environment_server"].environment_servers.single_agent_turn_legacy
+        assert environment.agent_server.name == composed
+        assert environment.resources_server.name == resources_server
+        # `--sandbox` replaces the provider the profile loads: a sandbox block holds exactly one.
+        assert set(resolved.sandbox) - {"default_metadata"} == {"docker"}
+        assert "_selected_agent_config" not in resolved and "_selected_sandbox_config" not in resolved
+
+    def test_session_harness_profile_keeps_its_own_sandbox_provider_without_the_flag(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        composed = "gpqa_mcqa_claude_code_agent"
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides(composed, "claude_code_agent"),
+        )
+        assert set(resolved.sandbox) - {"default_metadata"} == {"opensandbox"}
+
+    @pytest.mark.parametrize(
+        "workload",
+        [
+            # The documented swap: the benchmark's own configs already load this provider.
+            ["--benchmark", "gpqa", "--agent-type", "claude_code_agent/profiles/benchmark"],
+        ],
+    )
+    def test_sandbox_naming_the_provider_the_workload_already_uses_changes_nothing(
+        self, monkeypatch: MonkeyPatch, workload: list[str]
+    ) -> None:
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        argv = ["eval", "run", *workload, "--model-type", "vllm_model"]
+        if "gpqa" in workload:
+            argv += self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent")
+        without = self._resolve(monkeypatch, *argv)
+        selected = self._resolve(monkeypatch, *argv, "--sandbox", "opensandbox")
+        assert OmegaConf.to_container(selected, resolve=False) == OmegaConf.to_container(without, resolve=False)
+
+    def test_sandbox_replaces_the_provider_and_keeps_the_blocks_other_settings(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        tuning = tmp_path / "tuning.yaml"
+        tuning.write_text("sandbox:\n  volume_sources:\n    data: /mnt/data\n  opensandbox:\n    create: {}\n")
+        composed = "gpqa_mcqa_claude_code_agent"
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--config", str(tuning), "--model-type", "vllm_model"],
+            *self._profile_overrides(composed, "claude_code_agent"),
+        )
+        assert set(resolved.sandbox) == {"default_metadata", "volume_sources", "docker"}
+        assert resolved.sandbox.volume_sources.data == "/mnt/data"
+
+    def test_sandbox_keeps_a_config_files_settings_for_the_selected_provider(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A config that tunes the selected provider does not make the block count as already using it: the
+        profile's provider still goes, and the tuning wins over the provider's defaults."""
+        tuning = tmp_path / "tuning.yaml"
+        tuning.write_text("sandbox:\n  docker:\n    create:\n      use_init: false\n")
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--config", str(tuning), "--model-type", "vllm_model"],
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+        )
+        assert set(resolved.sandbox) - {"default_metadata"} == {"docker"}
+        assert resolved.sandbox.docker.create.use_init is False
+        assert resolved.sandbox.docker.create.keepalive_shell == "/bin/sh"
+
+    def test_sandbox_replaces_a_provider_whose_settings_are_an_interpolation_into_another_file(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The replaced provider's value is removed without resolving it against the one file that holds it."""
+        (tmp_path / "a.yaml").write_text("my_opensandbox:\n  connection:\n    domain: example.invalid\n")
+        (tmp_path / "b.yaml").write_text("sandbox:\n  opensandbox: ${my_opensandbox}\n")
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--config", str(tmp_path / "a.yaml"), "--config", str(tmp_path / "b.yaml")],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+        )
+        assert set(resolved.sandbox) - {"default_metadata"} == {"docker"}
+        (warning,) = [message for message in warnings if message.startswith("--sandbox replaced")]
+        assert warning.endswith("no longer apply: sandbox.opensandbox")
+
+    def test_sandbox_keeps_an_interpolation_a_config_file_gives_for_the_selected_provider(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        (tmp_path / "a.yaml").write_text("docker_init: false\n")
+        (tmp_path / "b.yaml").write_text("sandbox:\n  docker:\n    create:\n      use_init: ${docker_init}\n")
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--config", str(tmp_path / "a.yaml"), "--config", str(tmp_path / "b.yaml")],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+        )
+        assert (
+            OmegaConf.to_container(resolved.sandbox, resolve=False)["docker"]["create"]["use_init"] == "${docker_init}"
+        )
+        assert resolved.sandbox.docker.create.use_init is False
+
+    def test_sandbox_reads_an_empty_value_for_the_selected_provider_as_no_settings(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        (tmp_path / "empty.yaml").write_text("sandbox:\n  docker:\n")
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--config", str(tmp_path / "empty.yaml"), "--model-type", "vllm_model"],
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+        )
+        assert resolved.sandbox.docker.create.keepalive_shell == "/bin/sh"
+
+    def test_sandbox_drops_a_provider_the_registry_does_not_list(self, monkeypatch: MonkeyPatch) -> None:
+        """Every key but the block's settings keys is a provider, as the sandbox layer reads the block."""
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+            "++sandbox.my_runtime_provider.setting=1",
+        )
+        assert set(resolved.sandbox) - set(gc.SANDBOX_BLOCK_SETTINGS_KEYS) == {"docker"}
+        (warning,) = [message for message in warnings if "--sandbox selected" in message]
+        assert "sandbox.my_runtime_provider" in warning
+
+    def test_sandbox_block_settings_keys_match_the_sandbox_layer(self) -> None:
+        from nemo_gym.sandbox.config import SANDBOX_BLOCK_RESERVED_KEYS
+
+        assert gc.SANDBOX_BLOCK_SETTINGS_KEYS == SANDBOX_BLOCK_RESERVED_KEYS
+
+    def test_sandbox_naming_the_provider_in_use_still_drops_another_one_set_on_the_command_line(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "opensandbox"],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+            "++sandbox.docker.create.use_init=false",
+        )
+        assert set(resolved.sandbox) - {"default_metadata"} == {"opensandbox"}
+        (warning,) = [message for message in warnings if "--sandbox selected" in message]
+        assert "sandbox.docker" in warning
+
+    def test_sandbox_without_a_target_selects_the_provider_config(self, monkeypatch: MonkeyPatch) -> None:
+        _, overrides = _dispatch_for(monkeypatch, ["eval", "run", "--benchmark", "gpqa", "--sandbox", "docker"])
+        (token,) = [override for override in overrides if override.startswith("+_selected_sandbox_config=")]
+        assert token.endswith("nemo_gym/sandbox/providers/docker/configs/docker.yaml'")
+
+    def test_sandbox_without_a_target_refuses_a_provider_that_does_not_exist(
+        self, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
+        monkeypatch.setattr(
+            sys, "argv", ["gym", "eval", "run", "--benchmark", "gpqa", "--sandbox", "no_such_provider"]
+        )
+        with pytest.raises(SystemExit):
+            main()
+        assert "No sandbox provider config found" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("command", [["env", "start"], ["env", "validate"], ["env", "prefetch"]])
+    def test_sandbox_resolves_the_same_config_on_commands_that_collect_no_rollouts(
+        self, monkeypatch: MonkeyPatch, command: list[str]
+    ) -> None:
+        """Starting the servers and then collecting from them needs both commands to resolve one provider."""
+        selection = ["--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"]
+        selection += [
+            "--model-type",
+            "vllm_model",
+            *self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent"),
+        ]
+        resolved = self._resolve(monkeypatch, *command, *selection)
+        assert set(resolved.sandbox) - {"default_metadata"} == {"docker"}
+        assert OmegaConf.to_container(resolved.sandbox, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, "eval", "run", *selection).sandbox, resolve=False
+        )
+
+    def test_sandbox_on_a_command_that_collects_no_rollouts_refuses_a_provider_that_does_not_exist(
+        self, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
+        monkeypatch.setattr(
+            sys, "argv", ["gym", "env", "start", "--benchmark", "gpqa", "--sandbox", "no_such_provider"]
+        )
+        with pytest.raises(SystemExit):
+            main()
+        assert "No sandbox provider config found" in capsys.readouterr().err
+
+    def test_sandbox_is_ignored_with_no_serve(self, monkeypatch: MonkeyPatch) -> None:
+        """The servers already running chose their provider, so the flag adds nothing to the run."""
+        warnings: list[str] = []
+        monkeypatch.setattr(cli_main.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["eval", "run", "--no-serve", "--benchmark", "gpqa"]
+        _, with_flag = _dispatch_for(monkeypatch, [*argv, "--sandbox", "docker"])
+        _, without = _dispatch_for(monkeypatch, argv)
+        assert with_flag == without
+        assert warnings == ["--sandbox is ignored with --no-serve: the servers already running chose their provider."]
+
+    @pytest.mark.parametrize(
+        "selection", [[], ["--agent", "gpqa_mcqa_simple_agent"], ["--agent-type", "simple_agent"]]
+    )
+    def test_sandbox_is_ignored_when_the_agent_selection_loads_no_sandbox_block(
+        self, monkeypatch: MonkeyPatch, selection: list[str]
+    ) -> None:
+        """The benchmark runs as its configs wrote it, as when the flag was not read for such a run."""
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model", *selection]
+        with_flag = self._resolve(monkeypatch, *argv, "--sandbox", "docker")
+        ignored = [message for message in warnings if message.startswith("--sandbox is ignored")]
+        assert len(ignored) == 1
+        assert OmegaConf.to_container(with_flag, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, *argv), resolve=False
+        )
+
+    def test_sandbox_wins_over_another_provider_set_on_the_command_line(self, monkeypatch: MonkeyPatch) -> None:
+        composed = "gpqa_mcqa_claude_code_agent"
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        resolved = self._resolve(
+            monkeypatch,
+            *["eval", "run", "--benchmark", "gpqa", "--agent-type", self._PROFILE, "--sandbox", "docker"],
+            *["--model-type", "vllm_model"],
+            *self._profile_overrides(composed, "claude_code_agent"),
+            "++sandbox.opensandbox.connection.domain=example.invalid",
+            "++sandbox.docker.create.use_init=false",
+        )
+        # One provider is left, so an agent can resolve the block; a setting for the selected provider is kept.
+        assert set(resolved.sandbox) - {"default_metadata"} == {"docker"}
+        assert resolved.sandbox.docker.create.use_init is False
+        (warning,) = [message for message in warnings if "--sandbox selected" in message]
+        assert "sandbox.opensandbox" in warning
+
 
 class TestDidYouMean:
     """difflib-backed "did you mean?" hints for mistyped commands, flags, and component names (proposal UX 4)."""

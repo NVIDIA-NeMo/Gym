@@ -973,6 +973,19 @@ def _eval_run(args: argparse.Namespace, overrides: list[str]) -> None:
             f"{path} sets `harbor_target` ({harbor_target!r}); run it with `--benchmark <name>`, which composes its "
             f"Harbor environment server, or as `gym eval run {harbor_target} --agent <harness>`"
         )
+    if sandbox := getattr(args, "sandbox", None):
+        # No task TARGET consumed it: the run composes its servers from configs, where the provider is the one an
+        # agent creates its own sandboxes with, such as a session agent that `--agent-type` composes.
+        if args.no_serve:
+            logger.warning("--sandbox is ignored with --no-serve: the servers already running chose their provider.")
+        else:
+            from nemo_gym.data.tasks.harbor.prepare import resolve_sandbox_config
+
+            try:
+                sandbox_config = resolve_sandbox_config(sandbox)
+            except ValueError as exc:
+                args._parser.error(str(exc))
+            overrides = [*overrides, f"+_selected_sandbox_config={_hydra_quote(str(sandbox_config))}"]
     target = "nemo_gym.cli.eval:collect_rollouts" if args.no_serve else "nemo_gym.cli.eval:e2e_rollout_collection"
     dispatch(target, overrides)
 
@@ -1024,8 +1037,34 @@ SANDBOX = Flag(
     register=lambda p: p.add_argument(
         "--sandbox",
         metavar="PROVIDER",
-        help="Sandbox provider for task containers (e.g. opensandbox, docker). Used with a task TARGET.",
+        help=(
+            "Sandbox provider (e.g. opensandbox, docker): for the task containers of a task TARGET, or for the "
+            "sandboxes an agent creates when the run composes a --benchmark, --environment or --config."
+        ),
     ),
+)
+
+
+def _translate_sandbox(args: argparse.Namespace) -> list[str]:
+    """`--sandbox PROVIDER` on a command that starts servers without collecting rollouts: the provider config
+    the parser puts in place of the provider an agent selection loads, as `gym eval run --sandbox` does."""
+    name = getattr(args, "sandbox", None)
+    if not name:
+        return []
+    from nemo_gym.data.tasks.harbor.prepare import resolve_sandbox_config
+
+    return [f"+_selected_sandbox_config={_hydra_quote(str(resolve_sandbox_config(name)))}"]
+
+
+# `--sandbox` on commands that start servers without collecting rollouts, so they resolve the config that
+# `gym eval run` with the same flags resolves.
+SANDBOX_SELECTOR = Flag(
+    register=lambda p: p.add_argument(
+        "--sandbox",
+        metavar="PROVIDER",
+        help="Sandbox provider (e.g. opensandbox, docker) for the sandboxes the selected agent creates.",
+    ),
+    translate_to_hydra=_translate_sandbox,
 )
 
 EXCLUDE_TASKS = Flag(
@@ -1541,6 +1580,7 @@ COMMANDS = {
             RESOURCES_SERVER_CONFIG,
             MODEL_TYPE,
             AGENT_TYPE,
+            SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
             SEARCH_DIR,
             MODEL,
@@ -1597,6 +1637,7 @@ COMMANDS = {
             RESOURCES_SERVER_CONFIG,
             MODEL_TYPE,
             AGENT_TYPE,
+            SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
             SEARCH_DIR,
             MODEL,
@@ -1614,6 +1655,7 @@ COMMANDS = {
             RESOURCES_SERVER_CONFIG,
             MODEL_TYPE,
             AGENT_TYPE,
+            SANDBOX_SELECTOR,
             ALLOW_UNSUPPORTED_PAIRING,
             SEARCH_DIR,
         ),
