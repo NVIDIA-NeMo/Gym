@@ -147,6 +147,8 @@ _PLUGIN_MARKER = "[nemo-gym-plugin] "
 _PLUGIN_SENTINEL = "[nemo-gym-plugin] loaded sentinel"
 # The variable the receipts plugin (opencode_bundle/nemo_gym_receipts.js) takes the plugin log's path from.
 _PLUGIN_LOG_ENV = "NEMO_GYM_PLUGIN_LOG"
+# Exa's MCP endpoint, which the OpenCode plugins call unless NEMO_GYM_EXA_BASE_URL names another.
+_EXA_MCP_URL = "https://mcp.exa.ai/mcp"
 # The failure kinds of an episode that verify scores 0, without a judge call, for its plugin log (see
 # _plugin_log_fault): no file at plugin_log_path; a path the read does not open (a symbolic link, not a regular file,
 # a file it cannot read) or a file longer than _PLUGIN_LOG_MAX_BYTES; and a file read whole that lacks the sentinel's
@@ -352,7 +354,7 @@ class SearchResourcesServerConfig(BaseResourcesServerConfig):
     # feature, not a tuning detail.
     exa_cache_fuzzy_threshold: float = 0.8
     # Upstream, overridable so a run can be pinned to a frozen mirror.
-    exa_upstream_url: str = "https://mcp.exa.ai/mcp"
+    exa_upstream_url: str = _EXA_MCP_URL
 
     # STATELESS: a verify for a session this server holds no sandbox, earlier verify, seed under way or close for, sent
     # without the close-follows header that an Environment Server sends with an episode's verify, such as gym eval
@@ -383,6 +385,15 @@ class SearchResourcesServerConfig(BaseResourcesServerConfig):
     # server's /mcp proxy, and this server must then have a sandbox-reachable host; set the variable here to choose
     # another address.
     episode_sandbox_env: Dict[str, str] = Field(default_factory=dict)
+    # Egress of the lent sandbox. model_and_tools reaches only sandbox_model_server's host and the search endpoint the
+    # OpenCode websearch and webfetch tools call: the lent sandbox's NEMO_GYM_EXA_BASE_URL (this server's /mcp proxy
+    # with exa_cache_root set), else mcp.exa.ai. The model's shell then has no internet, and the web is reached only
+    # through those tools, which the search guard filters. It needs a provider that enforces network policies.
+    # sandbox_allowed_hosts are further hosts it allows, such as api.exa.ai for a run that sets
+    # OPENCODE_WEBSEARCH_TYPE. inherit keeps the provider's network.
+    sandbox_network_access: Literal["inherit", "model_and_tools"] = "inherit"
+    sandbox_model_server: Optional[ModelServerRef] = None
+    sandbox_allowed_hosts: List[str] = Field(default_factory=list)
     # Where the receipts plugin (opencode_bundle/nemo_gym_receipts.js) copies the OpenCode plugins' lines in the lent
     # sandbox; it also sets NEMO_GYM_PLUGIN_LOG there. An episode's verify reads it before the sandbox stops, and masks
     # a run that ended on its budget as the relay does. The model's tools can reach this file: it lies outside
@@ -744,12 +755,21 @@ class SearchResourcesServer(SimpleResourcesServer):
             self._episode_files = {
                 path: _episode_file(source) for path, source in self.config.episode_sandbox_files.items()
             }
+            lent_config = self._lent_sandbox_config()
+            restricted = self.config.sandbox_network_access == "model_and_tools"
+            model_server = self.config.sandbox_model_server
             self._lent_sandboxes = LentSandboxes(
                 self.config.sandbox_provider,
-                self._lent_sandbox_config(),
+                lent_config,
                 image=self.config.sandbox_image,
                 workdir=self.config.sandbox_workdir,
+                # The search endpoint is one more allowed host, not a tool server: it may be Exa's own.
+                network_access="model_only" if restricted else "inherit",
+                model_server=model_server.name if model_server is not None else None,
+                allowed_hosts=self._search_hosts(lent_config.env) if restricted else (),
             )
+        elif self.config.sandbox_network_access != "inherit":
+            raise ValueError("sandbox_network_access applies to a lent sandbox; set sandbox_workdir")
 
     def _lent_sandbox_config(self) -> SandboxConfig:
         """sandbox_config as LentSandboxes takes it, so a lent sandbox matches an agent run's but for its workdir and
@@ -772,6 +792,14 @@ class SearchResourcesServer(SimpleResourcesServer):
         return config.model_copy(
             update={"env": env, "metadata": config.metadata | {"nemo_gym_agent": self.config.name}}
         )
+
+    def _search_hosts(self, env: Dict[str, str]) -> List[str]:
+        """The hosts a lent sandbox's search and fetch tools call, then sandbox_allowed_hosts."""
+        url = env.get("NEMO_GYM_EXA_BASE_URL") or _EXA_MCP_URL
+        try:
+            return [reachable_host(url), *self.config.sandbox_allowed_hosts]
+        except ValueError as error:
+            raise ValueError(f"A lent sandbox cannot reach its search endpoint {url}: {error}") from error
 
     def _episode_env(self) -> Dict[str, str]:
         """episode_sandbox_env without its empty values, plus what the plugins need from this server's settings."""

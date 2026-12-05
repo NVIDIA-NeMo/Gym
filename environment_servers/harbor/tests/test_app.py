@@ -4320,6 +4320,7 @@ def test_server_config_holds_only_deployment_settings():
         "harness_setup_allowance_s",
         "step_setup_timeout_s",
         "image_pull_retries",
+        "keep_task_internet",
         "separate_verifier_for_artifacts",
         "task_mcp_grants",
         "turn_sessions",
@@ -5990,6 +5991,17 @@ class TestVerifierNetwork:
         sidecar = server._sidecar_spec(task, main, {"image": "org/db:1"})
         # The sidecar's policy is its own, built for its block: it is not main's options copied over.
         assert sidecar.provider_options.get("network_policy") == policy == main.provider_options.get("network_policy")
+
+    def test_without_keep_task_internet_a_public_task_runs_on_the_providers_default_rule(self, tmp_path, monkeypatch):
+        server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML, keep_task_internet=False)
+        assert task.config.environment.network_mode == "public"
+        main = server._sandbox_spec(task, "/app")
+        # No allow policy: the provider applies its default rule to the agent's sandbox and to each service.
+        assert "network_policy" not in main.provider_options
+        assert "network_policy" not in server._sidecar_spec(task, main, {"image": "org/db:1"}).provider_options
+        # The verifier's phase is its own.
+        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
+        assert verifier.provider_options == {"network_policy": PUBLIC_NETWORK}
 
     def test_a_null_configured_policy_is_unset_for_a_public_phase(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)

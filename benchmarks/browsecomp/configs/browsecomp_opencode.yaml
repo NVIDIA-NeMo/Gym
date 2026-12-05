@@ -39,6 +39,15 @@ search_browsecomp_resources_server:
       allowed_agents: [opencode_agent]
       # The seed creates it. opencode_agent refuses /, the working directory of the relay agent's runs.
       sandbox_workdir: /workspace
+      # The lent sandbox reaches only the policy model and the search endpoint (this server's /mcp proxy with the
+      # search cache on, else mcp.exa.ai), so the web is reached only through OpenCode's websearch and webfetch tools,
+      # which the search guard filters; the model's shell has no internet. A run that sets OPENCODE_WEBSEARCH_TYPE
+      # adds api.exa.ai to sandbox_allowed_hosts. A provider that does not enforce network policies, such as Docker,
+      # needs sandbox_network_access: inherit.
+      sandbox_network_access: model_and_tools
+      sandbox_model_server:
+        type: responses_api_models
+        name: policy_model
       sandbox_config:
         # Verify stops the lent sandbox before the judge grades, and after an episode timeout the cleanup stops it, so
         # above the episode deadline below plus that cleanup.

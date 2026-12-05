@@ -354,6 +354,10 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     sandbox_ttl_slack_s: float = Field(default=900, ge=0)
     sandbox_provider_options: dict[str, Any] = Field(default_factory=dict)
     sandbox_metadata: dict[str, str] = Field(default_factory=dict)
+    # Whether the agent's sandbox, and each Compose service beside it, keeps the public internet its task declares
+    # where the provider denies egress by default. Off leaves them on the provider's default rule, so a run takes
+    # the internet from every task, as a training run does. A verifier keeps the network of its own phase.
+    keep_task_internet: bool = True
     # Replaces the task's declared cpus, memory_mb and storage_mb when set (keys: cpu, memory_mib, disk_gib).
     # Used to run a benchmark at fixed resources, for example to compare against another server.
     sandbox_resources_override: dict[str, Any] | None = None
