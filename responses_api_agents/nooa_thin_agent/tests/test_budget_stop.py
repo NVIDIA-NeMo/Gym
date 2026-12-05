@@ -3,7 +3,7 @@
 """A worker stopped at its time budget by Gym's real process supervisor is graded, not dropped.
 
 The chain under test, with the real pieces at every step except the model server and the
-sandbox transport: process_supervisor (SIGTERM at the budget, TERM grace, SIGKILL) ->
+sandbox transport: process_supervisor.sh (SIGTERM at the budget, TERM grace, SIGKILL) ->
 nooa_bench.gym_worker (checkpoints result.json) -> NOOAThinAgent._execute (collect validates
 the result against the supervisor's receipt, _response grades it incomplete) ->
 single_agent_turn's outcome policy (VERIFY). The negatives: a stop with no grace, a
@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import os
+import shutil
 import signal
 import socket
 import sys
@@ -32,7 +33,13 @@ from nooa_bench.gym import GymEpisode
 from test_app import _Sandbox, _seed_request
 
 from environment_servers.single_agent_turn.app import OutcomeAction, agent_outcome_policy
-from nemo_gym.agent_utils import process_supervisor
+from nemo_gym.agents.utils.supervisor_client import (
+    CLEANUP_RECEIPT_FILE,
+    SUPERVISOR_FILE,
+    SUPERVISOR_SCRIPT,
+    parse_cleanup_receipt,
+    supervised_launch_command,
+)
 from nemo_gym.config_types import ModelServerRef
 from nemo_gym.openai_utils import NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.nooa_thin_agent import app as app_module
@@ -149,30 +156,23 @@ class _Supervised:
 async def _supervised_worker(
     tmp_path: Path, port: int, *, budget: float, grace: float, agent: str = "nooa_bench.gym:ShellAgent"
 ) -> _Supervised:
-    """Run the worker under the real supervisor CLI with a budget it cannot meet."""
+    """Run the worker under Gym's real supervisor, launched as the agent server launches it."""
     inputs, result = _write_input(tmp_path, port, agent)
-    receipt = tmp_path / "receipt.json"
-    started_at = time.time()
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        process_supervisor.__file__,
-        "--timeout",
-        str(budget),
-        "--cleanup-timeout",
-        str(grace),
-        "--receipt",
-        str(receipt),
-        "--",
-        sys.executable,
-        "-m",
-        "nooa_bench.gym_worker",
-        str(inputs),
-        str(result),
-        env=_worker_env(),
+    session_dir = tmp_path / "session"
+    session_dir.mkdir()
+    shutil.copy(SUPERVISOR_SCRIPT, session_dir / SUPERVISOR_FILE)
+    command = supervised_launch_command(
+        session_dir=str(session_dir),
+        command=[sys.executable, "-m", "nooa_bench.gym_worker", str(inputs), str(result)],
+        timeout=budget,
+        cleanup_timeout=grace,
     )
+    started_at = time.time()
+    process = await asyncio.create_subprocess_exec("bash", "-c", command, env=_worker_env(), cwd=tmp_path)
     async with asyncio.timeout(budget + 4 * grace + 60):
         code = await process.wait()
-    return _Supervised(json.loads(receipt.read_text()), code, started_at, time.time(), result)
+    receipt = parse_cleanup_receipt(json.loads((session_dir / CLEANUP_RECEIPT_FILE).read_text()))
+    return _Supervised(dict(receipt), code, started_at, time.time(), result)
 
 
 @dataclass

@@ -127,6 +127,20 @@ _NOOA_THIN_ATOM_TOOLS = {
     },
 }
 
+
+def _nooa_thin_settings(timeout: float) -> dict:
+    """Base settings for the thin NOOA agent; two environment variables choose the agent and the mode."""
+    from omegaconf import OmegaConf
+
+    agent = {"atom": _NOOA_THIN_ATOM, "atom_tools": _NOOA_THIN_ATOM_TOOLS}.get(
+        os.environ.get("NOOA_THIN_CONFORMANCE_AGENT", ""), {}
+    )
+    # NOOA_THIN_CONFORMANCE_MODE=sandboxed runs NOOA's worker in the task sandbox, under Gym's supervisor.
+    mode = os.environ.get("NOOA_THIN_CONFORMANCE_MODE", "embedded")
+    merged = OmegaConf.merge(agent, {"harness_overrides": {"timeout": timeout, "execution_mode": mode}})
+    return OmegaConf.to_container(merged)
+
+
 HARNESSES = {
     "simple": HarnessDefinition(
         agent="SimpleAgent",
@@ -415,12 +429,7 @@ HARNESSES = {
         agent="NOOAThinAgent",
         runtime_metadata={"execution_mode": "embedded"},
         # NOOA_THIN_CONFORMANCE_AGENT=atom (or atom_tools) runs Atom instead of the shell agent, with the same adapter.
-        base_settings=lambda directory, timeout: {
-            "harness_overrides": {"timeout": timeout, "execution_mode": "embedded"},
-            **{"atom": _NOOA_THIN_ATOM, "atom_tools": _NOOA_THIN_ATOM_TOOLS}.get(
-                os.environ.get("NOOA_THIN_CONFORMANCE_AGENT", ""), {}
-            ),
-        },
+        base_settings=lambda directory, timeout: _nooa_thin_settings(timeout),
         scenario_settings={
             # NOOA's TokenBudgetSummarizer compacts once a request's reported input passes the budget.
             "context_compaction": lambda scenario: {

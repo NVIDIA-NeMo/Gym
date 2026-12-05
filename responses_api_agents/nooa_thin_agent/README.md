@@ -73,20 +73,21 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
 ## Checks
 
 ```bash
-# unit tests
-.venv-host/bin/python -m pytest responses_api_agents/nooa_thin_agent/tests \
-    --ignore=responses_api_agents/nooa_thin_agent/tests/test_budget_stop.py
+# unit tests (test_budget_stop.py runs the worker under Gym's real process supervisor; Linux only, about 90 s)
+.venv-host/bin/python -m pytest responses_api_agents/nooa_thin_agent/tests
 
 # conformance, from the repository root; use a new output directory each time
 .venv-host/bin/python -m scripts.run_harness_conformance --harness nooa_thin --gate-tier P1 --output <new dir>
 NOOA_THIN_CONFORMANCE_AGENT=atom        ...   # Atom
 NOOA_THIN_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP tool
+NOOA_THIN_CONFORMANCE_MODE=sandboxed    ...   # NOOA's worker in the task sandbox, under Gym's supervisor
 ```
 
-Each of the three passes all nine scenarios at gate P1 in embedded mode.
+Each of the three agents passes all nine scenarios at gate P1 in both modes (690 checks per run). In the suite the
+sandbox is Gym's local provider, so sandboxed mode there uses the host's Python, not a staged runtime.
 
 ## Not done yet
 
-- Conformance in `sandboxed` mode, and `tests/test_budget_stop.py`, which predates Gym's shell process supervisor.
+- A run in a remote sandbox with a staged runtime (`runtime.py`), for glibc and musl task images.
 - The result file stores every request body, so it grows with the square of the rollout's length.
 - A cluster comparison against `nooa_agent`, and a check that training capture (token ids) is complete.
