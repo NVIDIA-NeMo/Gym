@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import httpx  # noqa: E402
 from openai import APIStatusError  # noqa: E402
 from openai.types.responses import FunctionToolParam  # noqa: E402
+from PIL import Image  # noqa: E402
 from pydantic import BaseModel, ConfigDict, create_model  # noqa: E402
 from stirrup.core.exceptions import ContextOverflowError  # noqa: E402
 from stirrup.core.models import (  # noqa: E402
@@ -39,7 +40,7 @@ from stirrup.core.models import (  # noqa: E402
     ToolResult,
     ToolUseCountMetadata,
 )
-from stirrup.tools.code_backends.base import CodeExecToolProvider, CommandResult  # noqa: E402
+from stirrup.tools.code_backends.base import CodeExecToolProvider, CommandResult, ViewImageParams  # noqa: E402
 
 
 if TYPE_CHECKING:
@@ -190,6 +191,65 @@ class TaskTools(ToolProvider):
 
     async def __aenter__(self) -> list[Tool]:
         return self._tools
+
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        pass
+
+
+VIEW_IMAGE_DESCRIPTION = "View an image file (PNG, JPEG, GIF, WebP, BMP or TIFF) in the workspace."
+# What reading a file the model named and decoding it can raise: the file system's errors, Stirrup's check of the
+# file's type (a ValueError), and Pillow's errors for data it cannot decode (OSError, SyntaxError for a damaged PNG,
+# and DecompressionBombError past its pixel limit).
+_UNVIEWABLE = (OSError, SyntaxError, ValueError, Image.DecompressionBombError)
+
+
+def _unviewable(path: str, error: Exception) -> str:
+    """The answer to a ``view_image`` call whose file cannot be shown: what went wrong, in a sentence."""
+    if isinstance(error, FileNotFoundError):
+        return f"Image `{path}` not found."
+    if isinstance(error, IsADirectoryError):
+        return f"`{path}` is a directory, not an image file."
+    if isinstance(error, OSError) and error.strerror:
+        # The file system refused the read: permission denied, a file in the path used as a directory, ...
+        return f"Image `{path}` cannot be read: {error.strerror}."
+    if isinstance(error, Image.DecompressionBombError):
+        return f"Image `{path}` is too large to view."
+    if isinstance(error, ValueError):
+        return f"`{path}` is not an image file in a supported format (PNG, JPEG, GIF, WebP, BMP or TIFF)."
+    return f"Image `{path}` cannot be decoded: the file is damaged."
+
+
+class WorkspaceImages(ToolProvider):
+    """The ``view_image`` tool: the model looks at an image file in the working directory.
+
+    The call answers with the file's pixels as an image block (``LocalShell.view_image``), which Stirrup's agent sends
+    to the model in a user message after the tool's text answer (``text_only_tool_responses``), re-encoded as a PNG of
+    at most one megapixel (``ImageContentBlock.to_base64_url``), as Stirrup's own ``view_image`` tool does. A file that
+    cannot be shown (missing, a directory, unreadable, not an image, or an image whose data does not decode) is a
+    failed call whose message says why in a sentence, and no image reaches the model. The call encodes the image once,
+    as each later request does, so data that does not decode fails the call and not the request. Other errors, and a
+    cancellation, end the run.
+    """
+
+    def __init__(self, shell: LocalShell) -> None:
+        self._shell = shell
+
+    async def __aenter__(self) -> Tool:
+        shell = self._shell
+
+        async def executor(params: ViewImageParams) -> ToolResult[ToolUseCountMetadata]:
+            try:
+                image = await shell.view_image(params.path)
+                image.to_base64_url()
+            except _UNVIEWABLE as error:
+                answer = _unviewable(params.path, error)
+                return ToolResult(content=answer, success=False, metadata=ToolUseCountMetadata())
+            answer = f"Viewing image at path: {params.path}"
+            return ToolResult(content=[answer, image], metadata=ToolUseCountMetadata())
+
+        return Tool(
+            name="view_image", description=VIEW_IMAGE_DESCRIPTION, parameters=ViewImageParams, executor=executor
+        )
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         pass
@@ -417,6 +477,7 @@ async def run(payload: dict[str, Any], scratch: Path, observer: Observer) -> dic
             max_turns=payload["max_turns"],
             tools=[
                 *([shell] if payload["code_exec"] else []),
+                *([WorkspaceImages(shell)] if payload.get("view_image") else []),
                 TaskTools([tool for tool in task_tools if tool.name not in (finish_names or [])]),
             ],
             finish_tool=[tool for tool in task_tools if tool.name in finish_names] if finish_names else None,
