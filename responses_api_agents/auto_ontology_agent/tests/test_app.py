@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import io
 import json
+import urllib.error
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -18,6 +21,7 @@ from fastapi import HTTPException, Response
 
 from nemo_gym.agents import (
     AGENT_OWNED_SANDBOX_ID_HEADER,
+    AgentContinuationRequirements,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
     AgentSessionSetupError,
@@ -38,10 +42,12 @@ from nemo_gym.sandbox import (
     get_provider_class,
 )
 from responses_api_agents.auto_ontology_agent import app as agent_app
+from responses_api_agents.auto_ontology_agent import episode_runner
 from responses_api_agents.auto_ontology_agent.app import (
     SANDBOX_RUNNER,
     AutoOntologyAgent,
     AutoOntologyAgentConfig,
+    AutoOntologyEpisodeError,
     AutoOntologySessionState,
     answer_message,
 )
@@ -49,6 +55,10 @@ from responses_api_agents.auto_ontology_agent.episode_runner import (
     MODEL_SERVER_API_KEY,
     episode_environment,
     model_failure,
+)
+from responses_api_agents.auto_ontology_agent.tests.adk_texts import (
+    C_INTERACT_INSTRUCTION,
+    PHASE_1_MESSAGE,
 )
 
 
@@ -295,7 +305,9 @@ class _FakeSession:
         self.session_dir = "/tmp/auto-ontology-sessions/s1"
         self.sandbox = AsyncMock()
         # `test -f` on the result file.
-        self.sandbox.exec.return_value = SandboxExecResult(stdout="", stderr="", return_code=0 if result else 1)
+        self.sandbox.exec.return_value = SandboxExecResult(
+            stdout="", stderr="", return_code=0 if result is not None else 1
+        )
         self.cleanup = cleanup
         self.result = result
         self.uploads: dict[str, str] = {}
@@ -391,6 +403,15 @@ async def test_the_activation_runs_one_episode_and_answers_with_its_query(activa
             "POSTGRES_PORT": "34567",
         },
     }
+
+
+async def test_an_episode_that_raised_fails_the_activation_with_its_error(activate) -> None:  # noqa: ANN001
+    agent = _agent()
+    activate(agent, _FakeSession({"error": "KeyError: 'No source database 'alien''"}))
+    body = NeMoGymResponseCreateParamsNonStreaming(input="ignored: the agent writes its own prompts")
+
+    with pytest.raises(AutoOntologyEpisodeError, match="No source database"):
+        await agent.responses(_request(), body)
 
 
 async def test_a_different_second_activation_is_refused(activate) -> None:  # noqa: ANN001
@@ -544,3 +565,565 @@ def test_the_episode_runs_on_the_policy_whatever_the_settings_say(tmp_path) -> N
         "REASONING_MODEL": "openai/policy",
         "REASONING_API_KEY": MODEL_SERVER_API_KEY,
     }
+
+
+# ----- c-Interact ----- #
+
+C_INTERACT_GRANT = {
+    "kind": "direct_http",
+    "name": "bird_interact",
+    "required": True,
+    "base_url": "http://127.0.0.1:7000/episodes/e1/tools",
+    "headers": {"Authorization": "Bearer episode-token"},
+}
+INSTRUCTION = C_INTERACT_INSTRUCTION.format(
+    db_name="gym_members",
+    db_schema="CREATE TABLE members (id integer);",
+    external_kg=json.dumps([{"id": 1, "knowledge": "Active", "description": "Visited this year."}], indent=2),
+    max_turn=5,
+)
+PHASE_1 = PHASE_1_MESSAGE.format(amb_user_query="Show the active members.", max_turn=5)
+ASK_USER = {
+    "type": "function",
+    "name": "ask_user",
+    "description": "Ask the user a clarification question about their query.",
+    "parameters": {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]},
+    "strict": True,
+}
+SUBMIT_SQL = {**ASK_USER, "name": "submit_sql", "description": "Submit your final SQL query for evaluation."}
+
+
+def _c_interact_seed(**kwargs: Any) -> AgentSeedSessionRequest:
+    return AgentSeedSessionRequest(
+        agent_session_id="session",
+        episode_id=EpisodeId(rollout_id="rollout"),
+        task_id=TaskId(taskset="bird_interact:c_interact", task_id="gym_members_1"),
+        continuation=AgentContinuationRequirements(),
+        **{"tool_accesses": [C_INTERACT_GRANT], **kwargs},
+    )
+
+
+def _first_turn() -> NeMoGymResponseCreateParamsNonStreaming:
+    return NeMoGymResponseCreateParamsNonStreaming(
+        input=[{"role": "system", "content": INSTRUCTION}, {"role": "user", "content": PHASE_1}],
+        tools=[ASK_USER, SUBMIT_SQL],
+    )
+
+
+def _turn(message: str) -> NeMoGymResponseCreateParamsNonStreaming:
+    return NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": message}])
+
+
+def test_a_c_interact_seed_with_a_task_context_is_refused() -> None:
+    seed = _c_interact_seed(agent_context={"values": TASK})
+    assert "reads its task from each turn" in check_agent_seed_rejected(_agent().setup_webserver(), seed)
+
+
+def test_a_c_interact_seed_without_a_direct_http_grant_is_refused() -> None:
+    seed = _c_interact_seed(tool_accesses=[])
+    assert "needs one direct HTTP grant" in check_agent_seed_rejected(_agent().setup_webserver(), seed)
+
+
+def test_a_c_interact_seed_with_a_required_mcp_grant_is_refused() -> None:
+    mcp = {
+        "kind": "mcp",
+        "name": "bird_interact_mcp",
+        "required": True,
+        "connection": {"transport": "streamable_http", "url": "http://127.0.0.1:7000/mcp"},
+    }
+    seed = _c_interact_seed(tool_accesses=[C_INTERACT_GRANT, mcp])
+    assert "direct HTTP only" in check_agent_seed_rejected(_agent().setup_webserver(), seed)
+
+
+async def test_a_c_interact_seed_keeps_the_grant_and_lives_for_four_turns(sandbox: AsyncMock) -> None:
+    state = await _agent()._seed_agent_session_state(_c_interact_seed())
+
+    assert state.task is None
+    assert str(state.tool_access.base_url) == C_INTERACT_GRANT["base_url"]
+    [spec] = sandbox.start.await_args.args
+    assert spec.ttl_s == 300 + 4 * 1800 + 2 * 60
+
+
+async def test_a_c_interact_seed_in_a_lent_sandbox_keeps_the_grant_and_its_owner_stops_the_sandbox(
+    sandbox: AsyncMock, staged: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BIRD-Interact's Environment Server lends the sandbox of a multi-turn session, as single_agent_turn does."""
+    borrowed: list[SandboxAccess] = []
+
+    async def borrow(access: SandboxAccess) -> AsyncMock:
+        borrowed.append(access)
+        return sandbox
+
+    monkeypatch.setattr(agent_app, "borrow", borrow)
+    create_provider = MagicMock()
+    monkeypatch.setattr(agent_app, "create_provider", create_provider)
+    agent = _agent()
+
+    state = await agent._seed_agent_session_state(_c_interact_seed(sandbox_access=LENT))
+
+    # The session is c-Interact's, with its grant, in the lent sandbox: the agent starts none of its own.
+    assert state.task is None
+    assert str(state.tool_access.base_url) == C_INTERACT_GRANT["base_url"]
+    assert borrowed == [LENT]
+    create_provider.assert_not_called()
+    sandbox.start.assert_not_awaited()
+    assert "run_episode(" in staged[SANDBOX_RUNNER]
+    [start] = sandbox.exec.await_args_list
+    assert start.args == ("/opt/bird-catalog/start-catalog",)
+    assert not state.session.owns_sandbox
+
+    closed = await agent._close_agent_session_state(state)
+
+    sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    assert closed.cleanup_confirmed is True
+
+
+class _TurnSession(_FakeSession):
+    """A sandbox session that runs each turn in its own directory, collecting the next of ``results``."""
+
+    def __init__(self, results: list[dict[str, Any]], staged: dict[str, str]) -> None:
+        super().__init__({})
+        self.root = "/tmp/auto-ontology-sessions/s1"
+        self.results = results
+        self.staged = staged
+        self.turn_dirs: list[str] = []
+
+    @property
+    def root_dir(self) -> str:
+        return self.root
+
+    async def begin_activation(self, *, session_dir: str, timeout: float) -> None:
+        self.session_dir = session_dir
+        self.turn_dirs.append(session_dir)
+        self.staged[f"{session_dir}/result.json"] = json.dumps(self.results[len(self.turn_dirs) - 1])
+
+    cleanup_confirmed = True
+
+    async def close(self, *, timeout: float) -> None:
+        pass
+
+
+def _c_interact_state(agent: AutoOntologyAgent, session: _TurnSession) -> AutoOntologySessionState:
+    seed = _c_interact_seed()
+    return AutoOntologySessionState(
+        request=seed,
+        task=None,
+        session=session,  # type: ignore[arg-type]
+        catalog_port=34567,
+        tool_access=agent.effective_tool_accesses(seed)[0],
+    )
+
+
+async def test_c_interact_turns_ask_the_user_submit_through_the_server_and_remember(
+    monkeypatch: pytest.MonkeyPatch, staged: dict[str, str]
+) -> None:
+    monkeypatch.setattr(AutoOntologyAgent, "resolve_model_base_url", lambda *args, **kwargs: MODEL_URL)
+    agent = _agent()
+    session = _TurnSession(
+        [
+            {
+                "sql": "SELECT id FROM members WHERE visits > 0",
+                "reason": "submitted",
+                "tool_calls": 4,
+                "environment_tool_calls": [
+                    # Refused by the server, so not asked: it neither answers nor spends a question.
+                    {
+                        "name": "ask_user",
+                        "arguments": {"question": ""},
+                        "error": "The tool call failed with HTTP 422: question is empty",
+                        "refused": True,
+                    },
+                    {
+                        "name": "ask_user",
+                        "arguments": {"question": "What makes a member active?"},
+                        "reply": "A visit this year.\n\n[SYSTEM NOTE: Clarification turns remaining: 4/5]",
+                    },
+                ],
+                "submit_reply": "SQL failed Phase 1. Your SQL is not correct.\nBudget remaining: 0 bird-coins",
+            },
+            {"sql": None, "reason": "budget_exhausted", "tool_calls": 30, "environment_tool_calls": []},
+        ],
+        staged,
+    )
+    state = _c_interact_state(agent, session)
+
+    first = await agent._activate_agent_session_state(state, _first_turn(), activation_id=1)
+
+    task = json.loads(staged[f"{session.root}/turn-1/task.json"])
+    assert task["question"] == "Show the active members."
+    assert task["database"] == "gym_members"
+    assert task["evidence"] == "Knowledge the user shared:\n- Active: Visited this year."
+    assert "You may ask 5 more questions" in task["custom_prompts"]
+    endpoint = {"headers": {"Authorization": "Bearer episode-token"}, "cookies": {}}
+    assert task["tools"] == [
+        {
+            "definition": {
+                "type": "function",
+                "function": {k: ASK_USER[k] for k in ("name", "description", "parameters")},
+            },
+            "url": f"{C_INTERACT_GRANT['base_url']}/ask_user",
+            **endpoint,
+        }
+    ]
+    assert task["submit"] == {"url": f"{C_INTERACT_GRANT['base_url']}/submit_sql", **endpoint}
+    assert first.output_text.startswith("```sql\nSELECT id FROM members WHERE visits > 0\n```\n\nSQL failed Phase 1.")
+
+    second = await agent._activate_agent_session_state(
+        state,
+        _turn("Your SQL is not correct. You have one more chance. Please fix and call submit_sql."),
+        activation_id=2,
+    )
+
+    assert session.turn_dirs == [f"{session.root}/turn-1", f"{session.root}/turn-2"]
+    task = json.loads(staged[f"{session.root}/turn-2/task.json"])
+    assert task["question"] == "Show the active members."
+    assert "Q: What makes a member active?\nA: A visit this year.\n\n" in task["evidence"]
+    assert "Your last query for this request:\nSELECT id FROM members WHERE visits > 0\n" in task["evidence"]
+    assert "You may ask 4 more questions" in task["custom_prompts"]
+    assert second.output_text == "Auto Ontology submitted no query (budget_exhausted)."
+
+    closed = await agent._close_agent_session_state(state)
+
+    # The server does not see the model calls: the trajectory says its turns are unavailable, rather than none taken.
+    assert [gap.code for gap in closed.trajectory.gaps] == ["turns_unavailable"]
+    invocations = closed.trajectory.invocations
+    assert [(i.invocation_id, i.activation_id, i.status, i.stop_reason) for i in invocations] == [
+        ("root", 1, "completed", "submitted"),
+        ("activation-2", 2, "completed", "budget_exhausted"),
+    ]
+    assert invocations[0].conversation[0].content == PHASE_1
+    assert all(invocation.duration_ms is not None for invocation in invocations)
+
+
+async def test_a_c_interact_turn_whose_model_call_failed_fails_for_the_outcome_policy(
+    monkeypatch: pytest.MonkeyPatch, staged: dict[str, str]
+) -> None:
+    monkeypatch.setattr(AutoOntologyAgent, "resolve_model_base_url", lambda *args, **kwargs: MODEL_URL)
+    agent = _agent()
+    failure = {"status_code": 429, "no_reply": False, "error": "RateLimitError: 429"}
+    result = {"sql": None, "reason": "model_error", "environment_tool_calls": [], "model_failure": failure}
+    state = _c_interact_state(agent, _TurnSession([result], staged))
+
+    reply = await agent._activate_agent_session_state(state, _first_turn(), activation_id=1)
+
+    assert reply.status == "failed"
+    assert agent_outcome_policy(reply) == OutcomeAction.RETRY
+    closed = await agent._close_agent_session_state(state)
+    [invocation] = closed.trajectory.invocations
+    assert (invocation.status, invocation.stop_reason) == ("failed", "model_error")
+
+
+def test_a_first_turn_without_the_instruction_is_refused() -> None:
+    agent = _agent()
+    state = _c_interact_state(agent, _TurnSession([], {}))
+
+    with pytest.raises(HTTPException) as refused:
+        agent._validate_agent_activation(state, _turn(PHASE_1))
+    assert refused.value.status_code == 422
+
+
+def test_a_first_turn_without_ask_user_is_refused() -> None:
+    agent = _agent()
+    state = _c_interact_state(agent, _TurnSession([], {}))
+    body = _first_turn().model_copy(update={"tools": [SUBMIT_SQL]})
+
+    with pytest.raises(HTTPException, match="declares no ask_user"):
+        agent._validate_agent_activation(state, body)
+
+
+def test_settings_can_name_the_episodes_catalog_port(tmp_path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("CONNECTION_STRINGS=postgresql://root@localhost:${POSTGRES_PORT}/gym_members\n")
+
+    environment = episode_environment(
+        {
+            "model_base_url": MODEL_URL,
+            "model": "openai/policy",
+            "env_file": str(env_file),
+            "environment": {"POSTGRES_PORT": "34567"},
+        }
+    )
+
+    assert environment["CONNECTION_STRINGS"] == "postgresql://root@localhost:34567/gym_members"
+
+
+@pytest.mark.parametrize(
+    ("body", "text"), [(b'"A visit this year."', "A visit this year."), (b'{"a": 1}', '{"a": 1}')]
+)
+def test_a_tool_reply_is_a_json_strings_text_or_the_json(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, text: str
+) -> None:
+    sent = {}
+
+    class Reply:
+        def __enter__(self) -> "Reply":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def read(self) -> bytes:
+            return body
+
+    def urlopen(request, timeout):  # noqa: ANN001, ANN202
+        sent.update(url=request.full_url, data=request.data, headers=dict(request.header_items()))
+        return Reply()
+
+    monkeypatch.setattr(episode_runner.urllib.request, "urlopen", urlopen)
+
+    reply = episode_runner.call_tool(
+        {"url": "http://env/ask_user", "headers": {"Authorization": "Bearer t"}, "cookies": {"s": "1"}},
+        {"question": "What is active?"},
+    )
+
+    assert reply == text
+    assert sent["url"] == "http://env/ask_user"
+    assert json.loads(sent["data"]) == {"question": "What is active?"}
+    assert sent["headers"]["Authorization"] == "Bearer t"
+    assert sent["headers"]["Cookie"] == "s=1"
+
+
+@pytest.mark.parametrize(
+    ("error", "refused"),
+    [
+        (urllib.error.HTTPError("http://env/ask_user", 422, "Unprocessable", {}, io.BytesIO(b"no question")), True),
+        (
+            urllib.error.HTTPError("http://env/submit_sql", 500, "Internal Server Error", {}, io.BytesIO(b"boom")),
+            False,
+        ),
+        (urllib.error.URLError("connection refused"), False),
+        (TimeoutError("timed out"), False),
+        # Refusals the model cannot correct: the episode's token, its grant, the tool, the episode.
+        *[
+            (urllib.error.HTTPError("http://env/ask_user", code, "Refused", {}, io.BytesIO(b"no")), False)
+            for code in (401, 403, 404, 410)
+        ],
+    ],
+)
+def test_a_tool_call_the_server_does_not_answer_raises(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, refused: bool
+) -> None:
+    def urlopen(request, timeout):  # noqa: ANN001, ANN202
+        raise error
+
+    monkeypatch.setattr(episode_runner.urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(episode_runner.ToolCallError) as failed:
+        episode_runner.call_tool({"url": "http://env/submit_sql"}, {"sql": "SELECT 1"})
+    # A 422 refused the arguments; anything else is a call the model cannot make work.
+    assert failed.value.refused is refused
+
+
+class _BrokenBody(io.BytesIO):
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def read(self, *args: object) -> bytes:
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error", [http.client.IncompleteRead(b"Service Unav", 20), ConnectionResetError("reset by peer"), TimeoutError()]
+)
+def test_a_failed_call_whose_body_does_not_arrive_is_still_unanswered(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A 503 whose body is cut short must not escape as a raw error the loop would read as tool feedback."""
+    ask, calls = _ask_user(
+        monkeypatch, urllib.error.HTTPError("http://env/ask_user", 503, "Unavailable", {}, _BrokenBody(error))
+    )
+
+    with pytest.raises(episode_runner.ToolCallError) as failed:
+        ask("What is active?")
+    assert failed.value.refused is False
+    assert calls[0]["refused"] is False and calls[0]["error"].startswith(
+        "The tool call failed with HTTP 503: (no body"
+    )
+
+
+ASK_TOOL = {"definition": {"type": "function", "function": {"name": "ask_user"}}, "url": "http://env/ask_user"}
+
+
+def _ask_user(monkeypatch: pytest.MonkeyPatch, error: Exception) -> tuple[Any, list[dict[str, Any]]]:
+    def urlopen(request, timeout):  # noqa: ANN001, ANN202
+        raise error
+
+    monkeypatch.setattr(episode_runner.urllib.request, "urlopen", urlopen)
+    calls: list[dict[str, Any]] = []
+    return episode_runner.ask_user({"tools": [ASK_TOOL]}, calls), calls
+
+
+def test_a_refused_question_replies_with_the_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    ask, calls = _ask_user(
+        monkeypatch, urllib.error.HTTPError("http://env/ask_user", 422, "Unprocessable", {}, io.BytesIO(b"empty"))
+    )
+
+    assert ask("") == "The tool call failed with HTTP 422: empty"
+    assert calls == [
+        {
+            "name": "ask_user",
+            "arguments": {"question": ""},
+            "error": "The tool call failed with HTTP 422: empty",
+            "refused": True,
+        }
+    ]
+
+
+def test_an_unanswered_question_fails_the_episode_after_the_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    ask, calls = _ask_user(monkeypatch, urllib.error.URLError("connection refused"))
+
+    # Auto Ontology's loop catches what ask_user raises; run() raises the recorded failure once the loop returns.
+    with pytest.raises(episode_runner.ToolCallError):
+        ask("What is active?")
+    assert calls[0]["refused"] is False and "connection refused" in calls[0]["error"]
+
+
+@pytest.mark.parametrize(
+    "error", [http.client.IncompleteRead(b'"A vis', 20), ConnectionResetError("reset by peer")], ids=type
+)
+def test_a_reply_cut_short_fails_the_episode_after_the_loop(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
+    """The server answered 200 and may have counted the question, but its reply did not arrive whole."""
+
+    class Reply:
+        def __enter__(self) -> "Reply":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def read(self) -> bytes:
+            raise error
+
+    monkeypatch.setattr(episode_runner.urllib.request, "urlopen", lambda request, timeout: Reply())
+    calls: list[dict[str, Any]] = []
+    ask = episode_runner.ask_user({"tools": [ASK_TOOL]}, calls)
+
+    with pytest.raises(episode_runner.ToolCallError):
+        ask("What is active?")
+    # Recorded as a call that got no reply, which run() raises once the loop returns, so the question is not repeated.
+    assert calls == [
+        {
+            "name": "ask_user",
+            "arguments": {"question": "What is active?"},
+            "error": f"The tool call failed: {type(error).__name__}: {error}",
+            "refused": False,
+        }
+    ]
+
+
+def _auto_ontology_stub(monkeypatch: pytest.MonkeyPatch, run_episode: Any) -> None:
+    """The Auto Ontology modules run() imports, which the agent's own environment does not install."""
+    import sys
+
+    connector = SimpleNamespace(database_name="crypto", dialect="postgres")
+    modules = {
+        "auto_ontology": {},
+        "auto_ontology.connectors": {"get_connectors": lambda: [connector]},
+        "auto_ontology.retrieval": {},
+        "auto_ontology.retrieval.text_to_sql": {},
+        "auto_ontology.retrieval.text_to_sql.react.loop": {
+            "run_episode": run_episode,
+            "invoke_with_retry": lambda *args, **kwargs: None,
+        },
+        "auto_ontology.retrieval.text_to_sql.react.context": {
+            "ToolContext": lambda **fields: SimpleNamespace(**fields)
+        },
+        "auto_ontology.retrieval.text_to_sql.react.run_sql": {"connector_for": lambda context: context.connectors[0]},
+        "auto_ontology.utils": {},
+        "auto_ontology.utils.llm_invoke": {"get_llm_client": lambda: "llm"},
+    }
+    stubs = {name: SimpleNamespace(**attributes) for name, attributes in modules.items()}
+    stubs["auto_ontology.retrieval.text_to_sql.react"] = SimpleNamespace(
+        loop=stubs["auto_ontology.retrieval.text_to_sql.react.loop"]
+    )
+    for name, module in stubs.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    # run() sets Auto Ontology's settings in the environment of the sandbox's process; keep the test's own.
+    monkeypatch.setattr(episode_runner.os, "environ", dict(episode_runner.os.environ))
+    episode_runner.os.environ.pop("TEXT_TO_SQL_REACT_ASK_USER", None)
+
+
+def _episode_result(
+    question: str,
+    evidence: str | None = None,
+    dialect: str | None = None,
+    mode: str = "sql",
+    custom_prompts: str | None = None,
+    sql_examples: list[dict[str, str]] | None = None,
+    value_anchors: list[dict[str, str]] | None = None,
+    shorten_answer: bool = False,
+) -> Any:
+    """An episode that ends without a query, taking only the options of Auto Ontology's run_episode."""
+    return SimpleNamespace(submission=None, reason="answered", tool_calls=1, trajectory=[])
+
+
+def _task(**fields: Any) -> dict[str, Any]:
+    return {
+        "question": "Which coins?",
+        "database": "crypto",
+        "model_base_url": "http://model/v1",
+        "model": "m",
+        **fields,
+    }
+
+
+def test_an_episode_whose_user_can_be_asked_gets_auto_ontologys_ask_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = iter([b'"Only active ones."', b'"Done."'])
+
+    class Reply:
+        def __enter__(self) -> "Reply":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def read(self) -> bytes:
+            return next(replies)
+
+    monkeypatch.setattr(episode_runner.urllib.request, "urlopen", lambda request, timeout: Reply())
+    seen: dict[str, Any] = {}
+
+    def run_episode(llm: Any, context: Any, **options: Any) -> Any:
+        # Auto Ontology reads the setting when the episode starts.
+        seen["setting"] = episode_runner.os.environ.get("TEXT_TO_SQL_REACT_ASK_USER")
+        seen["reply"] = context.ask_user("Active coins only?")
+        return _episode_result(**options)
+
+    _auto_ontology_stub(monkeypatch, run_episode)
+
+    result = episode_runner.run(_task(tools=[ASK_TOOL]))
+
+    assert seen["setting"] == "true"
+    assert seen["reply"] == "Only active ones."
+    assert result["environment_tool_calls"] == [
+        {"name": "ask_user", "arguments": {"question": "Active coins only?"}, "reply": "Only active ones."}
+    ]
+
+
+def test_an_episode_with_no_user_to_ask_gets_no_ask_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def run_episode(llm: Any, context: Any, **options: Any) -> Any:
+        seen["ask_user"] = context.ask_user
+        seen["setting"] = episode_runner.os.environ.get("TEXT_TO_SQL_REACT_ASK_USER")
+        return _episode_result(**options)
+
+    _auto_ontology_stub(monkeypatch, run_episode)
+
+    episode_runner.run(_task())
+
+    assert seen == {"ask_user": None, "setting": None}
+
+
+def test_an_episode_that_raises_writes_its_error(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:  # noqa: ANN001
+    def run(task: dict[str, Any]) -> dict[str, Any]:
+        raise KeyError(f"No source database {task['database']!r}")
+
+    monkeypatch.setattr(episode_runner, "run", run)
+    task, result = tmp_path / "task.json", tmp_path / "result.json"
+    task.write_text(json.dumps({"database": "alien"}))
+
+    assert episode_runner.main([str(task), str(result)]) == 1
+    assert json.loads(result.read_text()) == {"error": "KeyError: \"No source database 'alien'\""}
