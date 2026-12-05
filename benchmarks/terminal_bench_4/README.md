@@ -91,7 +91,7 @@ to be ready; on this path they are deployment settings too, under
 with a process kill, the agent's own memory blowup is graded; with a whole-sandbox
 kill (the deployment's default without the label), the row is lost and rerun.
 
-Select tasks with `--only-tasks` and `--exclude-tasks`. `--agent-type` runs
+Select tasks with `--only-tasks` and `--exclude-tasks`. `--agent` runs
 another harness on the same tasks with its own shipped limits, not the Artificial
 Analysis settings: `hermes_agent`, for example, keeps 30 turns and a
 21,600-second runner, below the tasks' 28,800-second agent budget. Only the

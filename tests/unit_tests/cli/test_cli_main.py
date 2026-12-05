@@ -31,7 +31,10 @@ import nemo_gym.config.global_config as gc
 import nemo_gym.server_runtime.supervisor.server_supervisor
 from nemo_gym import NEMO_GYM_EXTRA_ROOTS_ENV_VAR_NAME, WORKING_DIR
 from nemo_gym.cli.main import main
-from nemo_gym.config.config_types import AgentCompositionError
+from nemo_gym.config.config_types import (
+    AgentCompositionError,
+    ConfigMissingValuesError,
+)
 from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME
 from nemo_gym.environment.assets import asset_config_path
 
@@ -1850,7 +1853,18 @@ class TestAgentSelector:
                 "codex_agent",
                 "enterpriseops_gym_stirrup_agent (stirrup_agent)",
             ),
+            # A benchmark profile is composed only onto an agent that an environment server runs through agent
+            # sessions: a relayed agent owns the episode in its own /run.
+            (["eval", "run", "--benchmark", "critpt"], "claude_code_agent", "critpt_benchmark_agent (critpt_agent)"),
+            # ... and only where an agent is bound to a resources server for the profile to take the place of.
+            (
+                ["eval", "run", "--benchmark", "biomnibench_da"],
+                "claude_code_agent",
+                "biomnibench_da (harbor_agent_general)",
+            ),
+            # Naming a session harness composes nothing, whether or not it ships a benchmark profile.
             (["eval", "run", "--benchmark", "gpqa"], "hermes_agent", "gpqa_mcqa_simple_agent (simple_agent)"),
+            (["eval", "run", "--benchmark", "gpqa"], "droid_agent", "gpqa_mcqa_simple_agent (simple_agent)"),
             # Selecting one benchmark's harness does not run it on the other.
             (
                 ["eval", "run", "--benchmark", "gpqa", "--benchmark", "swebench/pro/opencode"],
@@ -1866,7 +1880,7 @@ class TestAgentSelector:
         with pytest.raises(AgentCompositionError) as error:
             self._resolve(monkeypatch, *workload, "--agent-type", selector, "--model-type", "vllm_model")
         message = str(error.value)
-        assert message.startswith(f"--agent-type loaded {selector} ({selector}), but these tasks")
+        assert message.startswith(f"--agent loaded {selector} ({selector}), but these tasks")
         (listed,) = [line for line in message.splitlines() if line.startswith("  - ")]
         assert listed.endswith(f"runs {running}") or listed.endswith(f"runs on {running}")
 
@@ -1922,34 +1936,6 @@ class TestAgentSelector:
         }
         assert running in instances
         assert "_selected_agent_config" not in resolved
-
-    def test_printed_rebinding_runs_the_selected_agent(self, monkeypatch: MonkeyPatch) -> None:
-        argv = ["eval", "run", "--benchmark", "swebench/pro/opencode", "--agent-type", "codex_agent"]
-        argv += ["--model-type", "vllm_model", "--allow-unsupported-pairing"]
-        with pytest.raises(AgentCompositionError) as error:
-            self._resolve(monkeypatch, *argv)
-        (rebinding,) = [line.strip() for line in str(error.value).splitlines() if line.startswith("  ++")]
-
-        resolved = self._resolve(monkeypatch, *argv, rebinding)
-        route = resolved.swebench_pro_opencode_single_agent_turn.environment_servers.single_agent_turn
-        assert route.agent_server.name == "codex_agent"
-        assert list(resolved.codex_agent.responses_api_agents) == ["codex_agent"]
-
-    def test_agent_type_is_rejected_with_no_serve(self, monkeypatch: MonkeyPatch, capsys) -> None:
-        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
-        monkeypatch.setattr(sys, "argv", ["gym", "eval", "run", "--no-serve", "--agent-type", "hermes_agent"])
-
-        with pytest.raises(SystemExit):
-            cli_main.main()
-
-        assert "cannot be combined with `--no-serve`" in capsys.readouterr().err
-
-    def test_unknown_name_suggests_a_close_one(self, monkeypatch: MonkeyPatch, capsys) -> None:
-        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
-        monkeypatch.setattr(sys, "argv", ["gym", "env", "start", "--agent-type", "hermes_agnt"])
-        with pytest.raises(SystemExit):
-            main()
-        assert "Did you mean `hermes_agent`?" in capsys.readouterr().err
 
     _PROFILE = "claude_code_agent/profiles/benchmark"
 
@@ -2020,6 +2006,418 @@ class TestAgentSelector:
             *self._profile_overrides(composed, "claude_code_agent"),
         )
         assert set(resolved.sandbox) - {"default_metadata"} == {"opensandbox"}
+
+    def test_harness_named_without_its_profile_is_refused_with_the_selection_that_runs_it(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """Nothing is composed for the plain name: the refusal names the profile, and selecting it composes."""
+        composed = "gpqa_mcqa_claude_code_agent"
+        argv = ["eval", "run", "--benchmark", "gpqa", "--sandbox", "docker", "--model-type", "vllm_model"]
+        argv += self._profile_overrides(composed, "claude_code_agent")
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv, "--agent-type", "claude_code_agent")
+        message = str(error.value)
+        assert "Did you mean `--agent claude_code_agent/profiles/benchmark`?" in message
+
+        resolved = self._resolve(monkeypatch, *argv, "--agent-type", "claude_code_agent/profiles/benchmark")
+        agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        assert agents == {composed: "claude_code_agent"}
+
+    def test_agent_naming_an_instance_of_the_loaded_configs_collects_from_it(self, monkeypatch: MonkeyPatch) -> None:
+        """As before: the name is the run's `agent_name`, and nothing else about the config changes."""
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        named = self._resolve(monkeypatch, *argv, "--agent", "gpqa_mcqa_simple_agent")
+        assert named.pop("agent_name") == "gpqa_mcqa_simple_agent"
+        assert OmegaConf.to_container(named, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, *argv), resolve=False
+        )
+
+    @pytest.mark.parametrize(
+        ("workload", "agent", "overrides"),
+        [
+            (["--benchmark", "gpqa"], "non_executing_simple_agent", []),
+            (["--benchmark", "terminal_bench_2_1/opencode_legacy_agent"], "terminus_2_sandboxed_agent", []),
+            (
+                ["--benchmark", "gpqa", "--sandbox", "docker"],
+                "claude_code_agent/profiles/benchmark",
+                ["++gpqa_mcqa_claude_code_agent.responses_api_agents.claude_code_agent.sandbox_config.image=x"],
+            ),
+        ],
+    )
+    def test_agent_naming_an_agent_to_run_selects_it_as_agent_type_does(
+        self, monkeypatch: MonkeyPatch, workload: list[str], agent: str, overrides: list[str]
+    ) -> None:
+        argv = ["eval", "run", *workload, "--model-type", "vllm_model", *overrides]
+        by_agent = self._resolve(monkeypatch, *argv, "--agent", agent)
+        by_agent_type = self._resolve(monkeypatch, *argv, "--agent-type", agent)
+        assert "agent_name" not in by_agent
+        assert OmegaConf.to_container(by_agent, resolve=False) == OmegaConf.to_container(by_agent_type, resolve=False)
+        for leftover in ("_agent", "_agent_type_config", "_selected_agent_config"):
+            assert leftover not in by_agent
+
+    def test_agent_naming_a_session_agent_selects_its_benchmark_profile(self, monkeypatch: MonkeyPatch) -> None:
+        """The plain name runs the agent: it resolves exactly as the profile spelled out does."""
+        argv = ["eval", "run", "--benchmark", "gpqa", "--sandbox", "docker", "--model-type", "vllm_model"]
+        argv += ["++gpqa_mcqa_claude_code_agent.responses_api_agents.claude_code_agent.sandbox_config.image=img"]
+        named = self._resolve(monkeypatch, *argv, "--agent", "claude_code_agent")
+        spelled_out = self._resolve(monkeypatch, *argv, "--agent", "claude_code_agent/profiles/benchmark")
+        assert OmegaConf.to_container(named, resolve=False) == OmegaConf.to_container(spelled_out, resolve=False)
+        agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(named)}
+        assert agents == {"gpqa_mcqa_claude_code_agent": "claude_code_agent"}
+
+    def test_agent_type_naming_a_session_agent_is_still_refused_with_the_selection_that_runs_it(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        argv = ["eval", "run", "--benchmark", "gpqa", "--sandbox", "docker", "--model-type", "vllm_model"]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv, "--agent-type", "claude_code_agent")
+        message = str(error.value)
+        assert message.startswith("--agent loaded claude_code_agent (claude_code_agent), but these tasks")
+        assert "Did you mean `--agent claude_code_agent/profiles/benchmark`?" in message
+        assert "The selected agent is none of these" not in message
+
+    @pytest.mark.parametrize(
+        ("agent", "reason"),
+        [
+            ("openhands_agent", "openhands_agent ships no benchmark profile"),
+            ("tau2", "The selected agent is none of these, so nothing in this run would use it."),
+        ],
+    )
+    def test_agent_that_cannot_be_swapped_in_by_name_is_refused_in_plain_words(
+        self, monkeypatch: MonkeyPatch, agent: str, reason: str
+    ) -> None:
+        """A sandboxed agent with no benchmark profile, and an agent that carries its own tasks."""
+        argv = ["env", "validate", "--benchmark", "gpqa", "--model-type", "vllm_model", "--agent", agent]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv)
+        message = str(error.value)
+        assert reason in message
+        assert "Drop --agent to run the benchmark's own agent" in message
+
+    @pytest.mark.parametrize(
+        ("benchmark", "reason"),
+        [
+            ("critpt", "through the agent's own /run"),
+            ("swebench/pro/opencode", "creates the task's sandbox and lends it"),
+        ],
+    )
+    def test_agent_naming_a_session_agent_is_refused_where_its_profile_would_not_run_in_a_sandbox(
+        self, monkeypatch: MonkeyPatch, benchmark: str, reason: str
+    ) -> None:
+        """The profile spelled out composes onto such a workload; the plain name asks for the agent and is refused."""
+        argv = ["eval", "run", "--benchmark", benchmark, "--model-type", "vllm_model"]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv, "--agent", "claude_code_agent")
+        message = " ".join(str(error.value).split())
+        assert message.startswith("--agent claude_code_agent cannot run these tasks.")
+        assert reason in message
+
+    def test_agent_naming_a_config_block_that_inheritance_consumes_is_not_an_instance(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The benchmark's Claude Code agent inherits from the block named `claude_code_agent`, which is gone once
+        the config is merged. The name selects the agent the run already binds, so nothing is routed to a name the
+        servers do not have."""
+        argv = ["eval", "run", "--config", "benchmarks/legal_agent_bench/config_claude_code.yaml"]
+        argv += ["--model-type", "vllm_model", "++default_host=127.0.0.1"]
+        named = self._resolve(monkeypatch, *argv, "--agent", "claude_code_agent")
+        assert "agent_name" not in named
+        instances = {agent.name for agent in gc.GlobalConfigDictParser()._agent_instances(named)}
+        assert "claude_code_agent" not in instances
+
+    def test_agent_naming_neither_an_instance_nor_an_agent_resolves_as_before_with_advice(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A run whose rows an environment server routes never used the name, so it still resolves; the command
+        that starts the servers says what the name is close to."""
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        named = self._resolve(monkeypatch, *argv, "--agent", "gpqa_mcqa_simple_agnt")
+        advice = gc.GlobalConfigDictParser().unknown_agent_name_advice(named)
+        assert named.pop("agent_name") == "gpqa_mcqa_simple_agnt"
+        assert OmegaConf.to_container(named, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, *argv), resolve=False
+        )
+        assert advice.startswith("agent_name 'gpqa_mcqa_simple_agnt' names no agent instance of this config")
+        assert "Agent instances: gpqa_mcqa_simple_agent." in advice
+        assert "Did you mean `gpqa_mcqa_simple_agent`" in advice
+
+    def test_agent_naming_an_instance_that_a_loaded_config_composes_collects_from_it(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A `--config` that loads an unbound agent composes it onto the benchmark's agent under a new name. That
+        name is an instance of the run, and the name it replaces is reported as routing reports it."""
+        template = "responses_api_agents/non_executing_simple_agent/configs/non_executing_simple_agent.yaml"
+        argv = ["eval", "run", "--benchmark", "aime24", "--config", template, "--model-type", "vllm_model"]
+        composed = "aime24_math_with_judge_non_executing_simple_agent"
+        named = self._resolve(monkeypatch, *argv, "--agent", composed)
+        assert named.agent_name == composed
+        assert composed in {agent.name for agent in gc.GlobalConfigDictParser()._agent_instances(named)}
+        assert gc.GlobalConfigDictParser().unknown_agent_name_advice(named) is None
+        assert OmegaConf.to_container(named, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, *argv, f"+agent_name={composed}"), resolve=False
+        )
+
+        with pytest.raises(AgentCompositionError, match="Routing names agent instances that no longer exist"):
+            self._resolve(monkeypatch, *argv, "--agent", "aime24_math_with_judge_simple_agent")
+
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [
+            # Decided by the configs the run loads, so the parser gets the name and the config it would load.
+            (["eval", "run", "--benchmark", "gpqa", "--agent", "hermes_agent"], {"+_agent='hermes_agent'"}),
+            # A bare override that argparse reads as the TARGET does not make the name a task-folder agent.
+            (["eval", "run", "--agent", "hermes_agent", "+limit=1"], {"+_agent='hermes_agent'"}),
+            # Not decided from the configs: servers already running, a task TARGET, and next to --agent-type.
+            (["eval", "run", "--no-serve", "--agent", "some_instance"], {"+agent_name=some_instance"}),
+            (["eval", "run", "--agent-type", "hermes_agent", "--agent", "an_instance"], {"+agent_name=an_instance"}),
+        ],
+    )
+    def test_agent_flag_translation(self, monkeypatch: MonkeyPatch, argv: list[str], expected: set[str]) -> None:
+        _, overrides = _dispatch_for(monkeypatch, argv)
+        selection = {token for token in overrides if token.startswith(("+_agent=", "+agent_name="))}
+        assert selection == expected
+        if "+_agent='hermes_agent'" in expected:
+            (config,) = [token for token in overrides if token.startswith("+_agent_type_config=")]
+            assert config.endswith("responses_api_agents/hermes_agent/configs/hermes_agent.yaml'")
+
+    @pytest.mark.parametrize(
+        "command", [["env", "start"], ["env", "validate"], ["env", "prefetch"], ["env", "resolve"]]
+    )
+    def test_agent_resolves_the_same_config_on_commands_that_collect_no_rollouts(
+        self, monkeypatch: MonkeyPatch, command: list[str]
+    ) -> None:
+        """Starting the servers and then collecting from them needs both commands to select the same agent."""
+        selection = ["--benchmark", "gpqa", "--model-type", "vllm_model", "--agent", "claude_code_agent"]
+        selection += self._profile_overrides("gpqa_mcqa_claude_code_agent", "claude_code_agent")
+        resolved = self._resolve(monkeypatch, *command, *selection)
+        collected = self._resolve(monkeypatch, "eval", "run", *selection)
+        agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        assert agents == {"gpqa_mcqa_claude_code_agent": "claude_code_agent"}
+        assert agents == {
+            agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(collected)
+        }
+        assert "agent_name" not in resolved
+
+    @pytest.mark.parametrize(
+        "command", [["env", "start"], ["env", "validate"], ["env", "prefetch"], ["env", "resolve"]]
+    )
+    def test_agent_naming_a_workload_instance_changes_nothing_on_commands_that_collect_no_rollouts(
+        self, monkeypatch: MonkeyPatch, command: list[str]
+    ) -> None:
+        """The workload already has the instance and there is nothing to collect from, so the servers start as
+        the configs wrote them, even when an agent of the same name ships."""
+        argv = [*command, "--environment", "example_single_tool_call", "--model-type", "vllm_model"]
+        by_agent = self._resolve(monkeypatch, *argv, "--agent", "example_single_tool_call_simple_agent")
+        assert "agent_name" not in by_agent
+        assert OmegaConf.to_container(by_agent, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, *argv), resolve=False
+        )
+
+    @pytest.mark.parametrize("command", [["eval", "run"], ["env", "start"]])
+    def test_agent_naming_the_agent_a_workload_already_runs_keeps_its_instance(
+        self, monkeypatch: MonkeyPatch, command: list[str]
+    ) -> None:
+        """GPQA runs simple_agent with its own settings; naming simple_agent does not swap in the shipped
+        defaults, which `--agent-type simple_agent` does."""
+        argv = [*command, "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        unchanged = self._resolve(monkeypatch, *argv)
+        named = self._resolve(monkeypatch, *argv, "--agent", "simple_agent")
+        assert "agent_name" not in named
+        assert OmegaConf.to_container(named, resolve=False) == OmegaConf.to_container(unchanged, resolve=False)
+        replaced = self._resolve(monkeypatch, *argv, "--agent-type", "simple_agent")
+        assert OmegaConf.to_container(replaced, resolve=False) != OmegaConf.to_container(unchanged, resolve=False)
+
+    def test_agent_naming_a_mistyped_flavor_is_an_error(
+        self, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        """NAME/FLAVOR cannot be an instance name, so it is not kept as one."""
+        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
+        argv = ["gym", "eval", "run", "--benchmark", "aime24", "--agent", "langgraph_agent/reflexion_agent"]
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit):
+            main()
+        error = capsys.readouterr().err
+        assert "reflection_agent" in error
+        # The message names the flag that was typed.
+        assert "--agent langgraph_agent/reflexion_agent" in " ".join(error.split())
+
+    def test_agent_takes_an_env_yaml_override_addressed_to_the_composed_instance(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The missing-value error tells the user to give the value in env.yaml, so env.yaml can hold it: the
+        block is applied to the composed agent, as the same override on the command line is."""
+        composed = "gpqa_mcqa_claude_code_agent"
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text(
+            f"{composed}:\n  responses_api_agents:\n    claude_code_agent:\n"
+            "      sandbox_config:\n        image: ubuntu:24.04\n"
+        )
+        argv = ["eval", "run", "--benchmark", "gpqa", "--agent", "claude_code_agent", "--model-type", "vllm_model"]
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        resolved = gc.GlobalConfigDictParser().parse(
+            gc.GlobalConfigDictParserConfig(
+                initial_global_config_dict=DictConfig(
+                    {
+                        "policy_base_url": "https://example.invalid/v1",
+                        "policy_api_key": "test-placeholder",
+                        "policy_model_name": "test-model",
+                        "anthropic_api_key": "test-placeholder",
+                    }
+                ),
+                dotenv_path=dotenv,
+                offline=True,
+            )
+        )
+        agent = resolved[composed].responses_api_agents.claude_code_agent
+        assert agent.sandbox_config.image == "ubuntu:24.04"
+        assert agent.resources_server.name == "gpqa_mcqa_resources_server"
+
+    def test_env_yaml_block_for_the_benchmarks_own_agent_still_tunes_it_under_a_selection(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Composition reuses the instance's name when the selected agent is the benchmark's own type; an
+        env.yaml block for that instance is a setting of the benchmark, not an override held for composition."""
+        dotenv = tmp_path / "env.yaml"
+        dotenv.write_text("gpqa_mcqa_simple_agent:\n  responses_api_agents:\n    simple_agent:\n      max_steps: 7\n")
+        argv = ["eval", "run", "--benchmark", "gpqa", "--agent-type", "simple_agent", "--model-type", "vllm_model"]
+        _, hydra_overrides = _dispatch_for(monkeypatch, argv)
+        monkeypatch.setattr(sys, "argv", ["gym", *hydra_overrides])
+        resolved = gc.GlobalConfigDictParser().parse(
+            gc.GlobalConfigDictParserConfig(
+                initial_global_config_dict=DictConfig(
+                    {
+                        "policy_base_url": "https://example.invalid/v1",
+                        "policy_api_key": "test-placeholder",
+                        "policy_model_name": "test-model",
+                    }
+                ),
+                dotenv_path=dotenv,
+                offline=True,
+            )
+        )
+        agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        assert agents == {"gpqa_mcqa_simple_agent": "simple_agent"}
+
+    def test_agent_type_warning_names_the_selection_that_loads_the_same_config(self, monkeypatch: MonkeyPatch) -> None:
+        """`--agent NAME` keeps a workload that already runs NAME, so it is not the same selection."""
+        warnings: list[str] = []
+        monkeypatch.setattr(cli_main.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        old = self._resolve(monkeypatch, *argv, "--agent-type", "simple_agent")
+        (warning,) = [message for message in warnings if message.startswith("--agent-type is being replaced")]
+        assert "`--agent simple_agent/simple_agent` loads the same config" in warning
+        same = self._resolve(monkeypatch, *argv, "--agent", "simple_agent/simple_agent")
+        assert OmegaConf.to_container(old, resolve=False) == OmegaConf.to_container(same, resolve=False)
+
+    def test_env_resolve_takes_the_model_flags_of_env_start(self, monkeypatch: MonkeyPatch) -> None:
+        selection = ["--benchmark", "gpqa", "--model-type", "vllm_model", "--model", "served-model"]
+        selection += ["--model-url", "https://example.invalid/v1", "--model-api-key", "test-placeholder"]
+        _, resolve_overrides = _dispatch_for(monkeypatch, ["env", "resolve", *selection])
+        _, start_overrides = _dispatch_for(monkeypatch, ["env", "start", *selection])
+        assert resolve_overrides == start_overrides
+
+    def test_agent_resolves_a_workload_that_inherits_from_the_agents_own_block(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """As `--agent-type` does: the block to inherit from arrives with the selected agent's config."""
+        workload = tmp_path / "workload.yaml"
+        workload.write_text(
+            """\
+my_resources_server:
+  resources_servers:
+    mcqa:
+      entrypoint: app.py
+      domain: knowledge
+      verified: false
+      description: d
+      value: v
+my_agent:
+  _inherit_from: simple_agent
+  responses_api_agents:
+    simple_agent:
+      resources_server:
+        type: resources_servers
+        name: my_resources_server
+      model_server:
+        type: responses_api_models
+        name: policy_model
+"""
+        )
+        argv = ["eval", "run", "--config", str(workload), "--model-type", "vllm_model"]
+        by_agent = self._resolve(monkeypatch, *argv, "--agent", "simple_agent")
+        by_agent_type = self._resolve(monkeypatch, *argv, "--agent-type", "simple_agent")
+        assert OmegaConf.to_container(by_agent, resolve=False) == OmegaConf.to_container(by_agent_type, resolve=False)
+
+    def test_advice_for_an_agent_folder_that_ships_no_config_of_its_name(self, monkeypatch: MonkeyPatch) -> None:
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        advice = gc.GlobalConfigDictParser().unknown_agent_name_advice(
+            self._resolve(monkeypatch, *argv, "--agent", "swe_agents")
+        )
+        assert "`swe_agents` is an agent folder that ships no config of that name" in advice
+        assert "pass `--agent swe_agents` on its own" not in advice
+
+    def test_agent_on_a_command_that_collects_no_rollouts_must_name_an_agent_or_an_instance(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        argv = ["env", "start", "--benchmark", "gpqa", "--model-type", "vllm_model", "--agent", "hermes_agnet"]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv)
+        message = str(error.value)
+        assert message.startswith("--agent hermes_agnet names neither an agent to run")
+        assert "gpqa_mcqa_simple_agent" in message
+
+    def test_overrides_for_the_agents_own_block_do_not_make_its_name_an_instance(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """Only a config file defines an instance: settings given for the block the profile is composed from are
+        overrides, so the name still selects the agent."""
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model", "--agent", "claude_code_agent"]
+        argv += ["++claude_code_agent.responses_api_agents.claude_code_agent.sandbox_config.image=img"]
+        resolved = self._resolve(monkeypatch, *argv)
+        agents = {agent.name: agent.agent_type for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        assert agents == {"gpqa_mcqa_claude_code_agent": "claude_code_agent"}
+        assert "agent_name" not in resolved
+
+    def test_agent_name_set_directly_gets_advice_when_it_names_no_instance(self, monkeypatch: MonkeyPatch) -> None:
+        argv = ["eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        advice = gc.GlobalConfigDictParser().unknown_agent_name_advice
+
+        message = advice(self._resolve(monkeypatch, *argv, "+agent_name=claude_code_agent"))
+        assert message.startswith("agent_name 'claude_code_agent' names no agent instance of this config")
+        assert "pass `--agent claude_code_agent` on its own" in message
+        assert advice(self._resolve(monkeypatch, *argv, "+agent_name=gpqa_mcqa_simple_agent")) is None
+        assert advice(self._resolve(monkeypatch, *argv)) is None
+
+    def test_starting_the_servers_warns_about_an_agent_name_that_names_no_instance(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """`gym eval run` says so before it prepares data or starts a server, and does not refuse the run."""
+        resolved = self._resolve(
+            monkeypatch, "eval", "run", "--benchmark", "gpqa", "--model-type", "vllm_model", "--agent", "gpqa_agnt"
+        )
+        warnings: list[str] = []
+        monkeypatch.setattr(cli_eval, "get_global_config_dict", lambda: resolved)
+        monkeypatch.setattr(cli_eval.logger, "warning", lambda message, *args: warnings.append(message))
+
+        class Reached(Exception):
+            pass
+
+        def stop(*args: object, **kwargs: object) -> None:
+            raise Reached
+
+        monkeypatch.setattr("nemo_gym.rollouts.rollout_collection.E2ERolloutCollectionConfig.model_validate", stop)
+        with pytest.raises(Reached):
+            cli_eval.e2e_rollout_collection()
+        (warning,) = warnings
+        assert warning.startswith("agent_name 'gpqa_agnt' names no agent instance of this config")
+
+    def test_resolving_a_config_accepts_an_agent_name_it_does_not_define(self, monkeypatch: MonkeyPatch) -> None:
+        """Collection from servers already running may name an instance the command's own config lacks, such as
+        one composed when those servers were started, so resolving the config does not check the name."""
+        argv = ["eval", "run", "--no-serve", "--benchmark", "gpqa", "--model-type", "vllm_model"]
+        resolved = self._resolve(monkeypatch, *argv, "--agent", "gpqa_mcqa_hermes_agent")
+        assert resolved.agent_name == "gpqa_mcqa_hermes_agent"
 
     @pytest.mark.parametrize(
         "workload",
@@ -2172,7 +2570,9 @@ class TestAgentSelector:
             main()
         assert "No sandbox provider config found" in capsys.readouterr().err
 
-    @pytest.mark.parametrize("command", [["env", "start"], ["env", "validate"], ["env", "prefetch"]])
+    @pytest.mark.parametrize(
+        "command", [["env", "start"], ["env", "validate"], ["env", "prefetch"], ["env", "resolve"]]
+    )
     def test_sandbox_resolves_the_same_config_on_commands_that_collect_no_rollouts(
         self, monkeypatch: MonkeyPatch, command: list[str]
     ) -> None:
@@ -2210,9 +2610,7 @@ class TestAgentSelector:
         assert with_flag == without
         assert warnings == ["--sandbox is ignored with --no-serve: the servers already running chose their provider."]
 
-    @pytest.mark.parametrize(
-        "selection", [[], ["--agent", "gpqa_mcqa_simple_agent"], ["--agent-type", "simple_agent"]]
-    )
+    @pytest.mark.parametrize("selection", [[], ["--agent", "gpqa_mcqa_simple_agent"], ["--agent", "simple_agent"]])
     def test_sandbox_is_ignored_when_the_agent_selection_loads_no_sandbox_block(
         self, monkeypatch: MonkeyPatch, selection: list[str]
     ) -> None:
@@ -2226,6 +2624,71 @@ class TestAgentSelector:
         assert OmegaConf.to_container(with_flag, resolve=False) == OmegaConf.to_container(
             self._resolve(monkeypatch, *argv), resolve=False
         )
+
+    @pytest.mark.parametrize(
+        ("benchmark", "composed"),
+        [
+            ("hle/opencode", "hle_claude_code_agent"),
+            ("apex_shortlist/pi", "apex_shortlist_claude_code_agent"),
+        ],
+    )
+    def test_printed_override_reaches_an_agent_composed_from_an_inherited_one(
+        self, monkeypatch: MonkeyPatch, benchmark: str, composed: str
+    ) -> None:
+        """A benchmark whose agent inherits its implementation composes under the name the missing-value error
+        prints, and the override the error prints sets the value on that instance."""
+        argv = ["eval", "run", "--benchmark", benchmark, "--agent-type", self._PROFILE, "--sandbox", "docker"]
+        argv += ["--model-type", "vllm_model"]
+        with pytest.raises(ConfigMissingValuesError) as error:
+            self._resolve(monkeypatch, *argv)
+        (printed,) = [line.strip() for line in str(error.value).splitlines() if line.startswith("  ++")]
+        assert printed == f"++{composed}.responses_api_agents.claude_code_agent.sandbox_config.image=<value>"
+
+        resolved = self._resolve(monkeypatch, *argv, printed.replace("<value>", "ubuntu:24.04"))
+        agents = {agent.name: agent for agent in gc.GlobalConfigDictParser()._agent_instances(resolved)}
+        assert agents[composed].agent_type == "claude_code_agent"
+        assert agents[composed].server_config.sandbox_config.image == "ubuntu:24.04"
+        # An environment server of the benchmark runs the composed instance.
+        bound = {
+            reference.name
+            for instance in resolved.values()
+            if isinstance(instance, DictConfig) and "environment_servers" in instance
+            for server in instance.environment_servers.values()
+            for reference in gc.environment_server_agent_refs(server)
+        }
+        assert composed in bound
+
+    @pytest.mark.parametrize(
+        ("benchmark", "harness", "reason"),
+        [
+            # The resources server names its provider in `sandbox_provider` ...
+            ("swebench/pro/opencode", "claude_code_agent", "creates the task's sandbox and lends it to the agent"),
+            # ... or lends through `sandbox_provider_ref`.
+            (
+                "terminal_bench_science/codex",
+                "claude_code_agent",
+                "terminal_bench_science_codex_resources_server creates the task's sandbox and lends it",
+            ),
+            ("critpt", "claude_code_agent", "reaches critpt_benchmark_agent through the agent's own /run"),
+            ("biomnibench_da", "claude_code_agent", "the workload has none: its agent owns its environment"),
+            ("gpqa", "droid_agent", "droid_agent ships no benchmark profile"),
+            # Its environment servers order a multi-turn episode with a user simulator.
+            ("bird_interact", "claude_code_agent", "ordered by bird_interact_a_interact (bird_interact)"),
+        ],
+    )
+    def test_refusal_says_why_the_benchmark_profile_was_not_composed(
+        self, monkeypatch: MonkeyPatch, benchmark: str, harness: str, reason: str
+    ) -> None:
+        for name in ("JUDGE_BASE_URL", "JUDGE_API_KEY", "JUDGE_MODEL", "OPENAI_API_KEY"):
+            monkeypatch.setenv(name, "unused")
+        argv = ["eval", "run", "--benchmark", benchmark, "--agent-type", harness, "--model-type", "vllm_model"]
+        argv += [f"++user_model_{key}=unused" for key in ("base_url", "api_key", "name")]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv)
+        message = str(error.value)
+        assert message.startswith(f"--agent loaded {harness} ({harness}), but these tasks")
+        assert reason in message
+        assert "Did you mean" not in message
 
     @pytest.mark.parametrize(
         "selection",
@@ -2321,6 +2784,34 @@ class TestAgentSelector:
         assert resolved.sandbox.docker.create.use_init is False
         (warning,) = [message for message in warnings if "--sandbox selected" in message]
         assert "sandbox.opensandbox" in warning
+
+    def test_printed_rebinding_runs_the_selected_agent(self, monkeypatch: MonkeyPatch) -> None:
+        argv = ["eval", "run", "--benchmark", "swebench/pro/opencode", "--agent-type", "codex_agent"]
+        argv += ["--model-type", "vllm_model", "--allow-unsupported-pairing"]
+        with pytest.raises(AgentCompositionError) as error:
+            self._resolve(monkeypatch, *argv)
+        (rebinding,) = [line.strip() for line in str(error.value).splitlines() if line.startswith("  ++")]
+
+        resolved = self._resolve(monkeypatch, *argv, rebinding)
+        route = resolved.swebench_pro_opencode_single_agent_turn.environment_servers.single_agent_turn
+        assert route.agent_server.name == "codex_agent"
+        assert list(resolved.codex_agent.responses_api_agents) == ["codex_agent"]
+
+    def test_agent_type_is_rejected_with_no_serve(self, monkeypatch: MonkeyPatch, capsys) -> None:
+        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
+        monkeypatch.setattr(sys, "argv", ["gym", "eval", "run", "--no-serve", "--agent-type", "hermes_agent"])
+
+        with pytest.raises(SystemExit):
+            cli_main.main()
+
+        assert "cannot be combined with `--no-serve`" in capsys.readouterr().err
+
+    def test_unknown_name_suggests_a_close_one(self, monkeypatch: MonkeyPatch, capsys) -> None:
+        monkeypatch.setattr(cli_main, "dispatch", lambda target, overrides: None)
+        monkeypatch.setattr(sys, "argv", ["gym", "env", "start", "--agent-type", "hermes_agnt"])
+        with pytest.raises(SystemExit):
+            main()
+        assert "Did you mean `hermes_agent`?" in capsys.readouterr().err
 
 
 class TestDidYouMean:

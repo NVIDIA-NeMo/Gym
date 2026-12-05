@@ -3119,7 +3119,7 @@ class TestIgnoredAgentTypeSelection:
         with raises(AgentCompositionError) as error:
             self._check(self._taskset_config())
         message = str(error.value)
-        assert message.startswith("--agent-type loaded codex_agent (codex_agent), but these tasks")
+        assert message.startswith("--agent loaded codex_agent (codex_agent), but these tasks")
         listing = [line for line in message.splitlines() if line.startswith("  - ")]
         assert listing == [
             "  - taskset 'pro:benchmark' of pro_resources_server routes to pro_episode, which runs pro_agent "

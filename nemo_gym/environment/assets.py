@@ -21,6 +21,8 @@ ASSETS = {
     "resources-server": ("resources_servers", "configs", None),
     "model-type": ("responses_api_models", "configs", None),
     "agent-type": ("responses_api_agents", "configs", None),
+    # The same lookup as `agent-type`, reported under the flag the user typed.
+    "agent": ("responses_api_agents", "configs", None),
 }
 
 

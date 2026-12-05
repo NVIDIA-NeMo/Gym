@@ -386,6 +386,10 @@ def e2e_rollout_collection():  # pragma: no cover
     )
 
     global_config_dict = get_global_config_dict()
+    # This command starts the servers, so an agent name that is none of this config's instances is worth a word
+    # before they start.
+    if advice := GlobalConfigDictParser().unknown_agent_name_advice(global_config_dict):
+        logger.warning(advice)
 
     # Ensure we have the right config first thing
     e2e_rollout_collection_config = E2ERolloutCollectionConfig.model_validate(global_config_dict)
@@ -1754,8 +1758,9 @@ def _benchmark_agent(
     so its harness settings apply. ``--agent-type NAME[/FLAVOR]`` runs that harness's shipped config instead,
     without the benchmark's harness settings but with its other settings (``benchmark_settings``, such as the
     episode bound and the keys they interpolate); the dataset's ``allowed_agents`` still decides at prepare whether
-    it may run the tasks. ``--agent`` names the harness of a task TARGET and is refused, so it never silently loses
-    to the benchmark's. Sets ``args.target`` to the benchmark's target, which the run prepares and reports.
+    it may run the tasks. ``--agent NAME`` selects the same way, unless it names the benchmark's own agent
+    instance, which is the default. Sets ``args.target`` to the benchmark's target, which the run prepares and
+    reports.
 
     Preparation reads the ``builds:``, sandbox, Compose overlay and pairing settings before the run config exists,
     so its overrides load the benchmark config first, below every ``--config`` overlay and command-line override;
@@ -1763,18 +1768,23 @@ def _benchmark_agent(
     """
     from nemo_gym.environment.assets import asset_config_path
 
-    if getattr(args, "agent", None):
+    agent_type = getattr(args, "agent_type", None)
+    named = getattr(args, "agent", None)
+    if named and agent_type:
         raise ValueError(
-            f"`--benchmark` runs the Harbor target {benchmark.target!r} with the benchmark's harness; "
-            "pass `--agent-type <harness>` to run another one"
+            f"`--benchmark` runs the Harbor target {benchmark.target!r} with one agent; pass `--agent {agent_type}` "
+            "alone to select it"
         )
+    if named and named != benchmark.agent.instance_name:
+        agent_type = named
     args.target = benchmark.target
     loaded = {benchmark.config_path}
-    agent_type = getattr(args, "agent_type", None)
+    # The tokens the flags added for a run that composes its servers; this run builds its own config.
+    selection_tokens = ("+_selected_agent_config=", "+_agent=", "+_agent_type_config=")
+    overrides = [token for token in overrides if not token.startswith(selection_tokens)]
     if agent_type:
         agent = replace(resolve_agent(agent_type), benchmark_settings=benchmark.agent.benchmark_settings)
         loaded.add(Path(asset_config_path("agent-type", agent_type)).resolve())
-        overrides = [token for token in overrides if not token.startswith("+_selected_agent_config=")]
     else:
         agent = benchmark.agent
     collection = _without_config_paths(overrides, loaded)

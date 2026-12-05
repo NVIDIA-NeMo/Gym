@@ -330,7 +330,7 @@ Compose group and the separate verifier, and lends the sandbox to
 [`mini_swe_agent`](../../responses_api_agents/mini_swe_agent/README.md#agent-sessions)'s agent
 session; each row carries the official instruction and the task's own agent budget. Model calls
 go through Gym's model server and are captured; token IDs and logprobs are not (see the agent's
-README). `--agent-type` runs another harness on the same tasks, with that harness's own shipped
+README). `--agent` runs another harness on the same tasks, with that harness's own shipped
 limits; only the episode bound and the server settings below carry over. Only `mini_swe_agent`
 has been run on this entry, so other harnesses are unproven here.
 
