@@ -579,6 +579,23 @@ def _redacted_error_repr(error: ClientResponseError) -> str:
     )
 
 
+def fold_nonleading_system_messages(messages: list[dict]) -> list[dict]:
+    """Re-role system/developer messages that appear after the leading system block as ``user`` (in place).
+
+    The leading run of system/developer messages is left alone; every later one becomes a user message
+    with identical content. See ``VLLMModelConfig.fold_nonleading_system_messages``.
+    """
+    leading = True
+    for message in messages:
+        role = message.get("role")
+        if leading and role in ("system", "developer"):
+            continue
+        leading = False
+        if role in ("system", "developer"):
+            message["role"] = "user"
+    return messages
+
+
 ReasoningFieldMode = Literal["both", "reasoning", "reasoning_content"]
 
 
@@ -742,6 +759,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Serve reasoning_content separately on the Chat Completions route.
     separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
+    # Turn system/developer messages that come after the leading system block into user messages.
+    # Some harnesses inject such messages mid-conversation (e.g. Claude Code appends background-task
+    # notices as role=system after tool turns), and chat templates that only admit a system message at
+    # the start reject the whole request. Only the role changes; the text stays in chronological position.
+    fold_nonleading_system_messages: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
         default=False,
@@ -946,6 +968,7 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
         if self.is_responses_native:
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
+                "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
                 "translate_none_reasoning_effort",
                 "inline_tool_output_images",
@@ -1734,6 +1757,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             for message_dict in body_dict["messages"]:
                 if message_dict.get("role") == "developer":
                     message_dict["role"] = "system"
+        if self.config.fold_nonleading_system_messages:
+            fold_nonleading_system_messages(body_dict["messages"])
 
         body_dict["model"] = self.config.model
 
