@@ -406,6 +406,8 @@ Adapter configurations extend `BaseResponsesAPIAgentConfig`. Adapters that imple
 | `tool_servers` | Resources servers whose MCP tools each episode grants, such as a search server. The Environment Server seeds them unless it sets its own list. |
 | `token_id_capture` | Enable for opaque external harnesses whose output has no token IDs, when collecting training data. |
 
+A configuration class that refuses unknown keys has to accept the keys that Gym itself reads from the block, such as `resources_server`: see [Reserved Keys of a Server Block](/main/reference/configuration#reserved-keys-of-a-server-block).
+
 The Environment Server (`single_agent_turn`) binds the pair with `resources_server`, `agent_server`, `resources_tool_transports`, and `tool_servers`. Its base configuration also sets `max_concurrent_episodes`, `queue_timeout_seconds`, and the episode and cleanup timeouts.
 
 The episode timeout, `default_episode_timeout_seconds`, covers the whole episode: Resources Server seed, runtime installation, the harness run, agent close, and verification. Set it above the harness's own run timeout plus those budgets, or the deadline fires before verification. The task sandbox has its own lifetime: SWE-bench Pro and Terminal Bench 2.1 set `sandbox_config.ttl_s: 18000`, and OpenSandbox does not renew a sandbox by default. A harness that is still running when the sandbox expires fails the episode, so raise `ttl_s` in the benchmark declaration for runs that can last longer. Set `max_concurrent_episodes` and `queue_timeout_seconds` to admit episodes at the rate the agent can run them. Admission waits before the deadline starts; without it, every row starts its sandbox at once and waits inside its own deadline.
