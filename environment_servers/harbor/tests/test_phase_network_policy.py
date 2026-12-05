@@ -121,7 +121,8 @@ async def test_a_public_verifier_in_the_task_image_is_not_given_the_agent_phase_
     (spec,) = specs
     assert spec.image == "org/agent:1"
     assert server._verifier_network_policy(task) is None  # the verifier phase is public
-    assert "network_policy" not in spec.provider_options, spec.provider_options
+    # It keeps that internet where the provider denies egress by default, never the agent phase's deny-all.
+    assert spec.provider_options["network_policy"] == {"defaultAction": "allow", "egress": []}, spec.provider_options
 
 
 OVERLAY_SEPARATE_TOML = TASK_TOML.replace(

@@ -5,6 +5,7 @@
 import asyncio
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -36,7 +37,7 @@ from responses_api_agents.claude_code_agent.tests.test_sandbox import agent, res
 RESULT = json.dumps({"type": "result", "subtype": "success", "is_error": False, "usage": {"input_tokens": 1}})
 
 
-def sandbox_session():
+def sandbox_session(runtime_info=None):
     """A sandbox session before its activation."""
     return adapter.ClaudeCodeSandboxSession(
         request=seed(),
@@ -47,19 +48,31 @@ def sandbox_session():
             cleanup={"timed_out": False, "return_code": 0, "cleanup_confirmed": True},
             artifacts=None,
         ),
+        runtime_info=runtime_info,
     )
 
 
-async def launch(monkeypatch, instance, prompt="Fix the code", result=RESULT, *, state=None, transcripts=None):
+async def launch(
+    monkeypatch,
+    instance,
+    prompt="Fix the code",
+    result=RESULT,
+    metadata=None,
+    runtime_info=None,
+    *,
+    state=None,
+    transcripts=None,
+):
     """Run one sandbox activation with a stubbed execution; return the runner input and response.
 
     The execution returns ``result`` as the CLI's events and ``transcripts`` as the archive of its native
-    transcripts. A ``state`` from ``sandbox_session`` holds the activation's observations afterwards.
+    transcripts. A ``state`` from ``sandbox_session`` holds the activation's observations afterwards. Without a
+    ``state``, the session is built with ``runtime_info``.
     """
-    state = state or sandbox_session()
+    state = state or sandbox_session(runtime_info)
     execute = AsyncMock(return_value=adapter.ClaudeCodeArtifacts(result, transcripts))
     monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "execute", execute)
-    body = NeMoGymResponseCreateParamsNonStreaming(input=prompt)
+    body = NeMoGymResponseCreateParamsNonStreaming(input=prompt, metadata=metadata)
     response = await instance._sandbox_response(state, body, prompt=prompt, system=None)
     return execute.await_args.args[0], response
 
@@ -177,7 +190,7 @@ async def test_turn_that_ended_at_the_output_cap_is_incomplete(monkeypatch):
     _, response = await launch(monkeypatch, instance, result=OUTPUT_LIMIT_RESULT, state=state, transcripts=transcripts)
     assert response.status == "incomplete"
     assert response.incomplete_details.reason == "max_output_tokens"
-    assert response.error is None and response.metadata is None
+    assert response.error is None and AGENT_OUTCOME_METADATA_KEY not in response.metadata
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
     # Every request of that turn got a response, so the turn is no transport error.
     _, metadata = app.parse_stream_json(OUTPUT_LIMIT_RESULT)
@@ -376,8 +389,26 @@ async def test_turn_that_failed_otherwise_states_no_cause(monkeypatch, result):
     instance = agent(anthropic_base_url="https://model.example")
     _, response = await launch(monkeypatch, instance, result=result)
     assert response.status == "failed"
-    assert response.metadata is None and response.error is None
+    assert AGENT_OUTCOME_METADATA_KEY not in response.metadata and response.error is None
     assert agent_outcome_policy(response) == OutcomeAction.VERIFY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "enforced"), [(None, "7200.0"), ("90", "90.0"), ("86400", "7200.0")])
+async def test_response_states_the_enforced_timeout_the_version_and_the_runner(monkeypatch, requested, enforced):
+    instance = agent(anthropic_base_url="https://model.example", timeout=7200)
+    metadata = {"agent_timeout_sec": requested} if requested else None
+    runner = adapter.HarnessProcessInfo(hostname="worker", pid=7)
+
+    _, response = await launch(monkeypatch, instance, metadata=metadata, runtime_info=runner)
+
+    assert response.metadata == {
+        "harness_execution": "sandbox",
+        "harness_hostname": "worker",
+        "harness_pid": "7",
+        "claude_code_version": instance.config.claude_code_version,
+        "agent_timeout_sec": enforced,
+    }
 
 
 def run_runner(tmp_path, prompt=None):
@@ -550,3 +581,184 @@ async def test_harbor_dependency_step_runs_first_and_a_failed_install_fails_setu
     else:
         assert all(call.args[0] != script for call in calls)
     assert install.await_count == int(not failed)
+
+
+def collecting_session(tmp_path, monkeypatch, *, logs_dir, failing=(), slow=(), cancel_s=0.0):
+    """A session whose directory and commands are local, so that ``collect_artifacts`` copies real files.
+
+    The session directory holds the transcript of one session and of one of its subagents. A command runs as a
+    process of ``sandbox.processes``, which goes on when the wait for it is cancelled, as with a provider that ends
+    only its client. A command that holds a word of ``failing`` ends with exit code 1. One that holds a word of
+    ``slow`` does not end, and takes ``cancel_s`` seconds to end when it is cancelled, as a provider that ends its
+    command first does.
+    """
+    session_dir = tmp_path / "session"
+    subagents = session_dir / "config" / "projects" / "-app" / "session-1" / "subagents"
+    subagents.mkdir(parents=True)
+    (subagents.parents[1] / "session-1.jsonl").write_text('{"type":"user"}\n')
+    (subagents / "agent-1.jsonl").write_text('{"type":"assistant"}\n')
+    commands, processes = [], []
+
+    async def run(command, **kwargs):
+        commands.append(command)
+        if any(word in command for word in slow):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(cancel_s)
+                raise
+        if any(word in command for word in failing):
+            return result(code=1)
+        process = await asyncio.create_subprocess_exec("bash", "-c", command, stdout=subprocess.PIPE)
+        processes.append(process)
+        stdout, _ = await process.communicate()
+        return result(stdout.decode(), code=process.returncode)
+
+    async def download(source, target):
+        shutil.copyfile(source, target)
+
+    sandbox = SimpleNamespace(exec=run, download=download, processes=processes)
+    state = adapter.ClaudeCodeSandboxSession(
+        request=seed(),
+        runtime="/runtime",
+        session=SimpleNamespace(session_dir=str(session_dir), sandbox=sandbox),
+        logs_dir=logs_dir,
+    )
+    files = {"events.jsonl": RESULT + "\n", "stderr.log": "", "runtime.json": '{"hostname":"worker","pid":1}'}
+    monkeypatch.setattr(adapter.ClaudeCodeSandboxSession, "read_text", AsyncMock(side_effect=files.__getitem__))
+    return state, commands
+
+
+# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host, unless a test
+# puts a stand-in for it first on PATH.
+requires_timeout = pytest.mark.skipif(shutil.which("timeout") is None, reason="timeout is required")
+
+
+@requires_timeout
+@pytest.mark.asyncio
+async def test_transcripts_are_copied_to_the_logs_dir_after_the_artifacts(tmp_path, monkeypatch):
+    logs = tmp_path / "logs" / "agent"
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs))
+    artifacts = await state.collect_artifacts()
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    copied = logs / "sessions" / "projects" / "-app"
+    assert (copied / "session-1.jsonl").read_text() == '{"type":"user"}\n'
+    assert (copied / "session-1" / "subagents" / "agent-1.jsonl").read_text() == '{"type":"assistant"}\n'
+    # The copy is the last command, after the archive of the transcripts that the agent server reads.
+    assert ["tar -czf" in command for command in commands] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_failed_copy_keeps_the_artifacts(tmp_path, monkeypatch):
+    logs = tmp_path / "logs"
+    state, _ = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), failing=("cp -R",))
+    artifacts = await state.collect_artifacts()
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    assert not logs.exists()
+
+
+@pytest.mark.asyncio
+async def test_copy_that_does_not_end_keeps_the_artifacts(tmp_path, monkeypatch, caplog):
+    logs = tmp_path / "logs"
+    # The cancelled copy takes longer to end than the capture budget has left.
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(logs), slow=("cp -R",), cancel_s=3)
+    monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
+    monkeypatch.setattr(adapter, "_COPY_RESERVE_S", 0.2)
+    state.capture_budget_s = 3
+    # SandboxSession cancels a collection that outlasts the close timeout, which is the capture budget.
+    async with asyncio.timeout(state.capture_budget_s):
+        artifacts = await state.collect_artifacts()
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    assert "cp -R" in commands[-1] and not logs.exists()
+    assert [record.getMessage() for record in caplog.records if record.name == adapter.LOG.name] == [
+        "Claude Code transcripts not copied: no result within 1.2s"
+    ]
+
+
+# A timeout(1) that signals only the process that it starts, as BusyBox's does, and uutils' with -s KILL.
+CHILD_ONLY_TIMEOUT = """#!/bin/sh
+[ "$1" = -s ] && { signal=$2; shift 2; }
+limit=$1; shift
+"$@" & child=$!
+(sleep "$limit"; kill -s "${signal:-TERM}" "$child") >/dev/null 2>&1 & watcher=$!
+wait "$child"; status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"""
+
+
+@requires_timeout
+@pytest.mark.asyncio
+@pytest.mark.parametrize("implementation", ["host", "child_only"])
+@pytest.mark.parametrize("tool", ["mkdir", "cp"])
+async def test_copy_ends_in_the_sandbox_at_its_limit(tmp_path, monkeypatch, tool, implementation):
+    # A mkdir or a cp that is still running at the limit, and that would write after it.
+    late, pid = tmp_path / "late", tmp_path / "pid"
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / tool).write_text(f'#!/bin/sh\necho $$ > "{pid}"\nsleep 3\ntouch "{late}"\n')
+    if implementation == "child_only":
+        (tools / "timeout").write_text(CHILD_ONLY_TIMEOUT)
+    for path in tools.iterdir():
+        path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(tmp_path / "logs"))
+    monkeypatch.setattr(adapter, "_COPY_TIMEOUT_S", 1)
+    artifacts = await state.collect_artifacts()
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    # The copy's command has ended in the sandbox when the capture returns, and it wrote nothing after its limit.
+    assert "cp -R" in commands[-1] and len(state.session.sandbox.processes) == len(commands)
+    assert all(process.returncode is not None for process in state.session.sandbox.processes)
+    # The slow tool ends at the limit, or, when the limit missed it, after its late write.
+    for _ in range(80):
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        await asyncio.sleep(0.05)
+    assert not late.exists()
+
+
+@pytest.mark.asyncio
+async def test_no_copy_starts_without_capture_time(tmp_path, monkeypatch):
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=str(tmp_path / "logs"))
+    state.capture_budget_s = 0
+    artifacts = await state.collect_artifacts()
+    assert artifacts.events == RESULT + "\n" and artifacts.transcripts
+    assert len(commands) == 1 and "tar -czf" in commands[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through", ["execute", "close"])
+async def test_capture_budget_is_the_close_timeout(through):
+    session = SimpleNamespace(execute=AsyncMock(), close=AsyncMock(), closing=False, artifacts=None)
+    state = adapter.ClaudeCodeSandboxSession(request=seed(), runtime="/runtime", session=session)
+    if through == "execute":
+        await state.execute({}, timeout=600, close_timeout=45)
+    else:
+        await state.close(timeout=45)
+    assert state.capture_budget_s == 45
+
+
+@pytest.mark.asyncio
+async def test_transcripts_are_not_copied_without_a_logs_dir(tmp_path, monkeypatch):
+    state, commands = collecting_session(tmp_path, monkeypatch, logs_dir=None)
+    await state.collect_artifacts()
+    assert len(commands) == 1 and "tar -czf" in commands[0]
+
+
+@pytest.mark.asyncio
+async def test_session_takes_the_logs_dir_of_the_configuration(monkeypatch):
+    remote = SimpleNamespace(sandbox_id="sandbox-actual", exec=AsyncMock(return_value=result()), upload=AsyncMock())
+    monkeypatch.setattr(app.AsyncSandbox, "connect", AsyncMock(return_value=remote))
+    monkeypatch.setattr(app, "create_provider", lambda config: object())
+    monkeypatch.setattr(app, "install_sandbox_runtime", AsyncMock())
+    assert (await agent()._seed_agent_session_state(seed())).logs_dir is None
+    state = await agent(sandbox_logs_dir="/logs/agent/")._seed_agent_session_state(seed())
+    assert state.logs_dir == "/logs/agent"
+
+
+@pytest.mark.parametrize("value", ["/", "relative", "/logs/../tmp"])
+def test_sandbox_logs_dir_must_be_an_absolute_directory_other_than_root(value):
+    with pytest.raises(ValidationError, match="sandbox_logs_dir must be an absolute sandbox directory"):
+        app.ClaudeCodeAgentConfig(name="claude", host="h", port=1, entrypoint="app.py", sandbox_logs_dir=value)
