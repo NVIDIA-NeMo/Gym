@@ -127,6 +127,7 @@ from responses_api_agents.opencode_agent.artifacts import (
     parse_opencode_session,
 )
 from responses_api_agents.opencode_agent.continuation import (
+    CONTEXT_OVERFLOW_ERROR,
     OpenCodeRunOutcome,
     classify_opencode_run,
     opencode_error_event_error,
@@ -166,6 +167,7 @@ from responses_api_agents.opencode_agent.runtime import (
 from responses_api_agents.opencode_agent.sandbox import (
     MODEL_RELAY_SCRIPT,
     RELAY_STATUS_FILE,
+    STABLE_DATE_RECEIPT_FILE,
     OpenCodeSandboxSession,
     UnparsableConversationError,
     cli_environment,
@@ -196,10 +198,13 @@ _RESTORED_CHECK_ATTEMPTS = 3
 _RESTORED_CHECK_RETRY_DELAY_S = 2.0
 # A relaunch needs at least this much of the activation's budget; with less, the stopped launch is the last.
 _MIN_RELAUNCH_BUDGET_S = 1.0
-_CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
+# Sandbox-session plugin that keeps each OpenCode session's system-prompt date across launches under token capture,
+# and the store it keeps the dates in, in the session root.
+_STABLE_DATE_PLUGIN = "stable_date.mjs"
+_STABLE_DATES_FILE = "stable-dates.json"
 # A lost connection in an error OpenCode could not classify itself.
 _CONNECTION_ERROR = re.compile(
     r"ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|socket hang up|other side closed|"
@@ -940,8 +945,9 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Sandbox sessions: sent as chat `reasoning_effort` on every request (the model's reasoningEffort
     # option), e.g. "max". None sends none.
     reasoning_effort: Optional[str] = None
-    # Sandbox sessions: the assistant-message field that replays each turn's reasoning to the model.
-    interleaved_reasoning_field: str = "reasoning_content"
+    # The assistant-message field in which OpenCode replays each turn's reasoning. None sets no field: Gym's
+    # vllm_model serves reasoning inline in content, so OpenCode would replay that field empty.
+    interleaved_reasoning_field: Optional[str] = "reasoning_content"
     # Sandbox sessions: "remaining_context" sends no max_tokens, so the endpoint chooses the output
     # budget from the context left; "fixed" caps every call at max_output_tokens.
     output_token_policy: Literal["fixed", "remaining_context"] = "fixed"
@@ -1021,7 +1027,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         accepts exit 0 too. A launch that ``reprompted`` a saved conversation ran ``reprompt_opencode.sh``, which
         exits 0 once the server answered.
         """
-        finishes = {_API_ERROR: None, _CONTEXT_OVERFLOW_ERROR: "error"}
+        finishes = {_API_ERROR: None, CONTEXT_OVERFLOW_ERROR: "error"}
         error = native_result.get("error") or {}
         name = error.get("name")
         if _model_request_status(error) is not None:
@@ -1032,7 +1038,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (
                 cleanup["return_code"] == 0
                 if reprompted
-                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == _CONTEXT_OVERFLOW_ERROR)
+                else cleanup["return_code"] == 1 or (cleanup["return_code"] == 0 and name == CONTEXT_OVERFLOW_ERROR)
             )
             and not cleanup["timed_out"]
             and not cleanup["error"]
@@ -1052,7 +1058,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         the Environment Server still decides whether to retry the episode.
         """
         error = native_result.get("error") or {}
-        if error.get("name") == _CONTEXT_OVERFLOW_ERROR:
+        if error.get("name") == CONTEXT_OVERFLOW_ERROR:
             return AgentOutcome(failure_kind=MODEL_CONTEXT_LIMIT)
         status = _model_request_status(error)
         if status is not None:
@@ -1082,6 +1088,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
     def _opencode2(self) -> bool:
         """Whether ``opencode_version`` selects OpenCode 2, whose interfaces the ``opencode2`` package covers."""
         return _is_opencode2(self.config.opencode_version)
+
+    def _stable_date_enabled(self) -> bool:
+        """Whether sandbox sessions load ``stable_date.mjs``: OpenCode 1 with token capture configured."""
+        return not self._opencode2 and self._token_id_capture_configured()
 
     async def _ensure_local_runtime(self) -> str | None:
         """Install the local runtime once; for OpenCode 2, return the pinned release binary to run."""
@@ -1159,7 +1169,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 {"baseURL": self._resolve_model_base_url(rollout_id), "apiKey": "EMPTY"}  # pragma: allowlist secret
             )
             model = nemo.setdefault("models", {}).get(self.config.model, {})
-            model.setdefault("interleaved", {"field": "reasoning_content"})
+            if self.config.interleaved_reasoning_field is not None:
+                model.setdefault("interleaved", {"field": "reasoning_content"})
             self._deep_merge(
                 model,
                 {
@@ -1360,7 +1371,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         native_result = last_assistant_message(db_path)
         cleanup = {"return_code": return_code, "timed_out": False, "error": None}
         if self._reported_model_error(native_result, cleanup):
-            if native_result["error"]["name"] == _CONTEXT_OVERFLOW_ERROR:
+            if native_result["error"]["name"] == CONTEXT_OVERFLOW_ERROR:
                 return _LocalRunFailure("incomplete", "context_limit", None, native_result)
             return _LocalRunFailure(
                 "failed", "provider_error", _provider_error_message(native_result["error"]), native_result
@@ -1997,7 +2008,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 name
                 for name, value in (
                     ("reasoning_effort", self.config.reasoning_effort is not None),
-                    ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
+                    (
+                        "interleaved_reasoning_field",
+                        self.config.interleaved_reasoning_field not in ("reasoning_content", None),
+                    ),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
                     ("declare_model_limits", not self.config.declare_model_limits),
                     ("argv_prompt_quoting", self.config.argv_prompt_quoting),
@@ -2466,6 +2480,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 )
             if self._model_call_capture_enabled():
                 await sandbox.upload(ASSISTANT_MESSAGE_PLUGIN_SOURCE, f"{directory}/{ASSISTANT_MESSAGE_PLUGIN_FILE}")
+            if self._stable_date_enabled():
+                await sandbox.upload(
+                    Path(__file__).with_name(_STABLE_DATE_PLUGIN), f"{directory}/{_STABLE_DATE_PLUGIN}"
+                )
         if checkpointed:
             await sandbox.upload(REPROMPT_SCRIPT, f"{directory}/{REPROMPT_SCRIPT.name}")
         if model_relay:
@@ -3253,7 +3271,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
         # The Gym model server substitutes its own model; the ID OpenCode sends selects its model-family prompts.
         model_id = self.config.sandbox_model_id
-        model: dict[str, Any] = {"interleaved": {"field": self.config.interleaved_reasoning_field}}
+        model: dict[str, Any] = {}
+        if self.config.interleaved_reasoning_field is not None:
+            model["interleaved"] = {"field": self.config.interleaved_reasoning_field}
         if model_id != "dummy_model":
             model["reasoning"] = self.config.thinking
         if self.config.declare_model_limits:
@@ -3326,6 +3346,14 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.output_token_policy == "remaining_context":
             # Uploaded once at seed into the session root, which every activation shares.
             config["plugin"].append((Path(state.persistent_directory) / _REMAINING_CONTEXT_PLUGIN).as_uri())
+        stable_date_env = {}
+        if self._stable_date_enabled():
+            config["plugin"].append((Path(state.persistent_directory) / _STABLE_DATE_PLUGIN).as_uri())
+            # The store is shared by every launch of the session; the receipt is this launch's own.
+            stable_date_env = {
+                "NEMO_GYM_OPENCODE_STABLE_DATES": f"{state.persistent_directory}/{_STABLE_DATES_FILE}",
+                "NEMO_GYM_OPENCODE_STABLE_DATE_RECEIPT": f"{state.session.session_dir}/{STABLE_DATE_RECEIPT_FILE}",
+            }
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
         command = [f"{state.runtime}/opencode", "run", "--format", "json", "--title", "NeMo Gym"]
@@ -3368,6 +3396,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             "env": {
                 **_private_directories(state.persistent_directory),
                 **({"NEMO_GYM_OPENCODE_ACTIVATION_ID": state.invocation_prefix} if state.is_continuation else {}),
+                **stable_date_env,
                 "OPENCODE_CONFIG_CONTENT": serialize(launch_config),
                 **_OPENCODE_ISOLATION,
                 "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": str(self.config.max_output_tokens),
@@ -3554,7 +3583,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and failure is None
             and self._reported_model_error(native_result, result, reprompted=state.reprompted_conversation)
         )
-        context_limit = reported_error and (native_result.get("error") or {}).get("name") == _CONTEXT_OVERFLOW_ERROR
+        context_limit = reported_error and (native_result.get("error") or {}).get("name") == CONTEXT_OVERFLOW_ERROR
         runtime = state.runtime_info
         if runtime is None:
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
@@ -3582,6 +3611,18 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             and (model_called or outcome.status == "completed")
         ):
             error, mcp_failed = mcp_unconfirmed, True
+        # Under token capture, a model call in a launch where stable_date.mjs did not load (no receipt) may have sent
+        # another date than the session's earlier calls: never graded, and the error unless the run failed otherwise.
+        date_unconfirmed = False
+        if self._stable_date_enabled() and model_called and not isinstance(failure, asyncio.CancelledError):
+            try:
+                confirmed = json.loads(await state.read_text(STABLE_DATE_RECEIPT_FILE))
+            except Exception:
+                LOG.warning("OpenCode stable date receipt unavailable", exc_info=True)
+                confirmed = None
+            date_unconfirmed = not isinstance(confirmed, dict)
+            if date_unconfirmed and not (error or failure or reported_error):
+                error = "OpenCode did not confirm the stable system prompt date"
         if context_limit:
             outcome = OpenCodeRunOutcome(status="incomplete")
         graded_error = None
@@ -3600,8 +3641,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 # A timed-out continuation can carry the endpoint failure only in an error event on stdout, with
                 # none on the exported message: the endpoint check reads both.
                 model_errors=(native_result.get("error"), opencode_error_event_error(state.activation_log)),
-                # Required tools never confirmed are a setup failure whatever else ended the run.
+                # Required tools or a stable date never confirmed are a setup failure whatever else ended the run.
                 mcp_failed=mcp_failed or bool(mcp_unconfirmed),
+                date_unconfirmed=date_unconfirmed,
                 answered=model_called,
             )
             if graded_error is not None:
@@ -3725,16 +3767,17 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         result: Optional[dict[str, Any]],
         model_errors: tuple[object, ...],
         mcp_failed: bool,
+        date_unconfirmed: bool,
         answered: bool,
     ) -> Optional[str]:
         """Describe a failed OpenCode run that Resources can still grade, or return None.
 
         The supervisor's confirmed cleanup means OpenCode ended. A setup failure (the runner did not start
-        OpenCode, required Gym MCP tools did not connect or were never confirmed, or OpenCode ended before
-        any model step ran, ``answered``, short of its time limit), a transient model-endpoint failure in any
-        of ``model_errors`` (the last assistant message's error and the first error event on stdout), or a
-        sandbox that no longer runs or answers keeps the run an execution error, so the episode is retried
-        rather than graded.
+        OpenCode, required Gym MCP tools did not connect or were never confirmed, the stable system prompt date
+        was never confirmed (``date_unconfirmed``), or OpenCode ended before any model step ran, ``answered``,
+        short of its time limit), a transient model-endpoint failure in any of ``model_errors`` (the last assistant
+        message's error and the first error event on stdout), or a sandbox that no longer runs or answers keeps
+        the run an execution error, so the episode is retried rather than graded.
         """
         if result is None or result["error"]:
             return None
@@ -3742,6 +3785,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         detail = f"exit {return_code}: {error}"
         if (
             mcp_failed
+            or date_unconfirmed
             or (not answered and not result["timed_out"])
             or return_code == HARNESS_RUNNER_FAILED
             or return_code in HARNESS_COMMAND_NOT_STARTED
