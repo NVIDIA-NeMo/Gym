@@ -374,7 +374,6 @@ async def _select_artifacts_if_needed(
 
 
 _ARTIFACT_SEPARATOR = "\n\n"
-_ARTIFACT_FIT_ATTEMPTS = 8
 
 
 def _rendered_artifact(index: int, change: ArtifactChange, *, content_chars: int) -> str:
@@ -391,6 +390,31 @@ def _rendered_artifact(index: int, change: ArtifactChange, *, content_chars: int
     )
 
 
+def _fit_rendered_artifact(index: int, change: ArtifactChange, *, share: int) -> str | None:
+    """Fit one rendered artifact into ``share`` characters, keeping the largest fitting content prefix."""
+    if share <= 0:
+        return None
+    full = _rendered_artifact(index, change, content_chars=share)
+    if len(full) <= share:
+        return full
+    # Per-line indentation multiplies short lines (e.g. a one-column CSV), so linear overshoot subtraction can
+    # push content_chars below zero even when a shorter prefix fits comfortably. Check the empty wrapper first,
+    # then binary-search for the largest content_chars whose rendered artifact fits within share.
+    best = _rendered_artifact(index, change, content_chars=0)
+    if len(best) > share:
+        return None
+    low, high = 1, share - 1
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = _rendered_artifact(index, change, content_chars=mid)
+        if len(candidate) <= share:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
 def _artifact_xml(changes: list[ArtifactChange], *, character_budget: int) -> str:
     if not changes:
         return ""
@@ -399,20 +423,10 @@ def _artifact_xml(changes: list[ArtifactChange], *, character_budget: int) -> st
     rendered: list[str] = []
     for index, change in enumerate(changes, 1):
         available = remaining - (len(_ARTIFACT_SEPARATOR) if rendered else 0)
-        # An artifact's share covers all of it: content, wrapper, metadata and indentation. Rendering the content at
-        # the full share therefore overshoots, so shrink the content until the whole artifact fits. A selected
+        # An artifact's share covers all of it: content, wrapper, metadata and indentation. A selected
         # artifact reaches the judge truncated, never dropped, unless even its wrapper does not fit what is left.
         share = min(per_artifact, available)
-        content_chars = share
-        artifact: str | None = None
-        for _ in range(_ARTIFACT_FIT_ATTEMPTS):
-            if content_chars <= 0:
-                break
-            candidate = _rendered_artifact(index, change, content_chars=content_chars)
-            if len(candidate) <= share:
-                artifact = candidate
-                break
-            content_chars -= len(candidate) - share
+        artifact = _fit_rendered_artifact(index, change, share=share)
         if artifact is None:
             break
         rendered.append(artifact)

@@ -444,6 +444,26 @@ def test_an_artifact_whose_wrapper_does_not_fit_is_left_out() -> None:
     assert _artifact_xml([_sheet_change("Summary", "value row\n" * 400)], character_budget=40) == ""
 
 
+def test_short_row_csv_keeps_fitting_prefix_under_tight_budget() -> None:
+    csv_change = ArtifactChange(
+        path="scores.csv",
+        change_type="added",
+        before_path=None,
+        after_path=Path("/unused/scores.csv"),
+        artifact_type="file",
+        new_content="1\n" * 5_000,
+    )
+
+    rendered = _artifact_xml([csv_change], character_budget=4_000)
+
+    assert rendered.startswith('<ARTIFACT id="1" type="file" change="created">')
+    assert rendered.endswith("</ARTIFACT>")
+    assert "<path>scores.csv</path>" in rendered
+    assert "\n  1\n" in rendered
+    assert "[...artifact content truncated]" in rendered
+    assert len(rendered) <= 4_000
+
+
 async def _grade(
     client,
     tmp_path: Path,
