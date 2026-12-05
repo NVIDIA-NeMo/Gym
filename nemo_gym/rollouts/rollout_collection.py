@@ -195,7 +195,7 @@ from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap, _turn_content
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled, managed_span
-from nemo_gym.telemetry.concurrency import MeteredSemaphore
+from nemo_gym.telemetry.concurrency import AdjustableSemaphore, MeteredSemaphore
 from nemo_gym.telemetry.endpoints import ROLLOUT_ID_ATTRIBUTE
 from nemo_gym.telemetry.gym_metrics import (
     DISPATCH_NAME_ATTRIBUTE,
@@ -1844,6 +1844,17 @@ class SharedRolloutCollectionConfig(
             "If max_resident_rollout_tasks is set, active requests cannot exceed either limit."
         ),
     )
+    num_samples_in_parallel_file: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Limit concurrent requests to the number in this file, read again every few seconds while the "
+            "collection runs, for capacity that changes during a run. Set it instead of num_samples_in_parallel, "
+            "not with it. A higher number starts waiting rollouts at once, a lower one takes effect as running "
+            "rollouts finish, and 0 starts no new rollout. While the file is missing or holds no number, the "
+            "limit is 0 and the collection logs a warning."
+        ),
+    )
     max_resident_rollout_tasks: Optional[int] = Field(
         default=None,
         ge=1,
@@ -1985,6 +1996,15 @@ class SharedRolloutCollectionConfig(
             raise ValueError("environment_server_name is required when environment_routing_mode=legacy")
         if self.environment_routing_mode == "taskset" and not self.environment_server_routes:
             raise ValueError("environment_server_routes are required when environment_routing_mode=taskset")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_one_limit_on_concurrent_requests(self) -> "SharedRolloutCollectionConfig":
+        if self.num_samples_in_parallel is not None and self.num_samples_in_parallel_file is not None:
+            raise ValueError(
+                "num_samples_in_parallel and num_samples_in_parallel_file are both set; set one of them: "
+                "a fixed limit on concurrent requests, or a file that the limit follows"
+            )
         return self
 
     def check_completion(
@@ -2613,10 +2633,12 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
         if (
             self.dispatch_budget_s is not None
             and self.num_samples_in_parallel is None
+            and self.num_samples_in_parallel_file is None
             and self.max_resident_rollout_tasks is None
         ):
             raise ValueError(
-                "dispatch_budget_s requires num_samples_in_parallel or max_resident_rollout_tasks; "
+                "dispatch_budget_s requires num_samples_in_parallel, num_samples_in_parallel_file or "
+                "max_resident_rollout_tasks; "
                 "unbounded dispatch can POST the entire queue before the budget is re-checked"
             )
         return self
@@ -3523,6 +3545,58 @@ AGENT_COMPLETE_SCHEMA_VERSION = "1"
 # An early /aggregate_metrics call, or the optional one of an incomplete run, past this is recorded as an aggregation
 # error: the run waits for it.
 AGENT_COMPLETE_AGGREGATION_TIMEOUT_S = 1800.0
+
+
+#: Seconds between two reads of ``num_samples_in_parallel_file``.
+PARALLEL_LIMIT_FILE_POLL_S = 2.0
+#: Seconds between two warnings while ``num_samples_in_parallel_file`` holds no number.
+PARALLEL_LIMIT_FILE_WARNING_S = 60.0
+
+
+def _read_parallel_limit(fpath: Path) -> int | None:
+    """The number in ``num_samples_in_parallel_file``, or None while it is missing, empty, or not a count."""
+    try:
+        text = fpath.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return int(text) if text.isascii() and text.isdigit() and len(text) <= 9 else None
+
+
+class _ParallelLimitFile:
+    """The limit on concurrent requests that ``num_samples_in_parallel_file`` gives."""
+
+    def __init__(self, fpath: Path) -> None:
+        self.fpath = fpath
+        self._warned_at: float | None = None
+
+    def read(self) -> int:
+        """The number in the file. Without one the limit is 0, with a warning that repeats while that lasts."""
+        limit = _read_parallel_limit(self.fpath)
+        if limit is not None:
+            self._warned_at = None
+            return limit
+        now = time.monotonic()
+        if self._warned_at is None or now - self._warned_at >= PARALLEL_LIMIT_FILE_WARNING_S:
+            self._warned_at = now
+            logger.warning(
+                "%s is missing or holds no number: the limit on concurrent requests is 0, "
+                "and no rollout starts until the file holds a number.",
+                self.fpath,
+            )
+        return 0
+
+
+async def _follow_parallel_limit_file(semaphore: AdjustableSemaphore, limit_file: _ParallelLimitFile) -> None:
+    """Keep the limit on concurrent requests at the number in the file, until cancelled."""
+    while True:
+        await asyncio.sleep(PARALLEL_LIMIT_FILE_POLL_S)
+        limit = await asyncio.to_thread(limit_file.read)
+        if limit != semaphore.limit:
+            print(
+                f"Concurrent requests: {semaphore.limit} -> {limit} "
+                f"({semaphore.active} running, {semaphore.queued} waiting)"
+            )
+            semaphore.set_limit(limit)
 
 
 async def _cancel_and_join(tasks: List[asyncio.Task]) -> None:
@@ -4783,11 +4857,17 @@ executions → not run again (left to recovery)
                 elif written:
                     print(f"Initialized run status at {batch_tracker.status_fpath}")
         semaphore = nullcontext()
+        parallel_limit_file = None
         if config.num_samples_in_parallel:
             print(f"Querying with {config.num_samples_in_parallel} concurrent requests")
             semaphore = MeteredSemaphore(
                 config.num_samples_in_parallel, component="rollout_driver", limit_name="rollouts"
             )
+        elif config.num_samples_in_parallel_file:
+            parallel_limit_file = _ParallelLimitFile(Path(config.num_samples_in_parallel_file))
+            parallel_limit = parallel_limit_file.read()
+            print(f"Querying with {parallel_limit} concurrent requests; the limit follows {parallel_limit_file.fpath}")
+            semaphore = AdjustableSemaphore(parallel_limit, component="rollout_driver", limit_name="rollouts")
 
         from nemo_gym.rollouts.provenance import write_run_provenance
 
@@ -5018,6 +5098,11 @@ executions → not run again (left to recovery)
                 output_files.push_async_callback(owned_token_source.close)
             output_files.enter_context(store)
             output_files.push_async_callback(_cancel_and_join, agent_complete_tasks)
+            if parallel_limit_file is not None:
+                output_files.push_async_callback(
+                    _cancel_and_join,
+                    [asyncio.create_task(_follow_parallel_limit_file(semaphore, parallel_limit_file))],
+                )
 
             def write_final_status() -> None:
                 # A run that stops before its final status write, during collection or in a step after it, would
