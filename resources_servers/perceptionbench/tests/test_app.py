@@ -13,7 +13,7 @@ import pytest
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
-from nemo_gym.core import MODEL_CONTEXT_LIMIT, NeMoGymResponse
+from nemo_gym.core import MODEL_CONTEXT_LIMIT, NeMoGymResponse, RequestFailureLog
 from nemo_gym.data import TaskDataValidator, load_task_data_schema
 from nemo_gym.server_runtime import verifier_observability
 from nemo_gym.trajectory import VerifierInvocation, grading_result_binding
@@ -320,6 +320,31 @@ class TestVerify:
         assert "max_output_tokens" in (result.failure_reason or "")
         assert not invocation.grading_operations
         client.post.assert_not_awaited()
+
+    @pytest.mark.parametrize("text", ["", "There are 3 cups."], ids=["no_text", "with_text"])
+    async def test_a_failed_policy_response_is_scored_as_before_and_recorded(self, text: str) -> None:
+        server, client = _make_server()
+        client.post = AsyncMock(return_value=fixture_judge_reply("[reason]\nMatches.\n[judge]\nTrue"))
+        with RequestFailureLog.capture() as log:
+            result, _ = await _verify_observed(server, _make_request(text, status="failed"))
+        assert isinstance(result, PerceptionbenchVerifyResponse)
+        assert result.mask_sample is False  # unchanged: nothing is masked
+        if not text:
+            assert result.reward == 0.0
+        (event,) = [e for e in log.report.events.values() if e.operation == "scored_despite_failure"]
+        assert (event.boundary.value, event.failure_kind, event.stage) == (
+            "resources_server",
+            "model_request_error",
+            "verification",
+        )
+
+    @pytest.mark.parametrize("status", [None, "completed", "incomplete"])
+    async def test_a_policy_response_that_did_not_fail_records_nothing(self, status: str | None) -> None:
+        server, client = _make_server()
+        client.post = AsyncMock(return_value=fixture_judge_reply("[reason]\nMatches.\n[judge]\nTrue"))
+        with RequestFailureLog.capture() as log:
+            await _verify_observed(server, _make_request("There are 3 cups.", status=status))
+        assert [e for e in log.report.events.values() if e.operation == "scored_despite_failure"] == []
 
     async def test_cut_off_judge_reply_is_rejected_even_when_its_verdict_parses(self) -> None:
         server, client = _make_server(max_attempts=3)
