@@ -31,9 +31,15 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
 | Mode | Where NOOA runs | Shell commands |
 |---|---|---|
 | `embedded` | In the agent server's process | Through Gym's sandbox `exec` |
-| `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on a staged runtime | Locally in the sandbox |
+| `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on NOOA's private runtime | Locally in the sandbox |
 
 Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`).
+
+In sandboxed mode Gym's shared `SandboxPythonRuntime` builds the runtime on the agent server host for the sandbox's
+architecture and C library, and installs it at seed: a pinned CPython plus the NOOA packages this server runs. The
+sandbox needs no network and no Python of its own. Set `runtime_python` to use an interpreter that is already there.
+Built on an aarch64 host for x86_64 glibc and x86_64 musl in about 30 seconds each. aarch64 musl does not build:
+`tree-sitter-typescript`, which `nooa-cli[ast]` needs, publishes no wheel for it.
 
 ## Environment tools
 
@@ -84,10 +90,11 @@ NOOA_THIN_CONFORMANCE_MODE=sandboxed    ...   # NOOA's worker in the task sandbo
 ```
 
 Each of the three agents passes all nine scenarios at gate P1 in both modes (690 checks per run). In the suite the
-sandbox is Gym's local provider, so sandboxed mode there uses the host's Python, not a staged runtime.
+sandbox is Gym's local provider, so sandboxed mode there uses the host's Python by default;
+`NOOA_THIN_CONFORMANCE_RUNTIME=staged` makes the agent build and install NOOA's runtime instead.
 
 ## Not done yet
 
-- A run in a remote sandbox with a staged runtime (`runtime.py`), for glibc and musl task images.
+- A run in a remote sandbox: the runtime is built and installed locally, but not yet in a cluster pod.
 - The result file stores every request body, so it grows with the square of the rollout's length.
 - A cluster comparison against `nooa_agent`, and a check that training capture (token ids) is complete.

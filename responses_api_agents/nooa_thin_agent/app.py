@@ -18,10 +18,10 @@ holds the authoritative capture, so a lost worker loses no training evidence.
 from __future__ import annotations
 
 import asyncio
+import functools
+import importlib.metadata
 import json
-import os
 import shlex
-import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +37,7 @@ from pydantic import Field
 from nemo_gym.agent_utils.sandbox_session import SandboxCommand, SandboxSession
 from nemo_gym.agent_utils.task_timeout import resolve_agent_timeout
 from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
+from nemo_gym.agents.utils.sandbox_python import SandboxPythonRuntime
 from nemo_gym.base_responses_api_agent import (
     AgentCloseSessionResponse,
     AgentSeedSessionRequest,
@@ -71,7 +72,6 @@ from nemo_gym.sandbox.access import DirectSandboxConnection
 from nemo_gym.sandbox.config import resolve_provider_config
 from nemo_gym.sandbox.utils import read_text, upload_text
 from nemo_gym.tool_access import DirectHTTPToolAccess
-from responses_api_agents.nooa_thin_agent.runtime import stage_runtime
 
 
 class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
@@ -90,16 +90,10 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
     media_inputs: tuple[Literal["image", "audio", "video", "pdf"], ...] = ()
     execution_mode: Literal["embedded", "sandboxed"] = "sandboxed"
-    # Interpreter inside the sandbox that has NOOA installed. None uses this
-    # server's own interpreter, which is only meaningful with a local sandbox.
+    # Interpreter inside the sandbox that already has NOOA installed. None builds NOOA's private
+    # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
     runtime_python: str | None = None
-    # Prebuilt relocatable NOOA runtime (see runtime.py). Staged into the sandbox at seed time
-    # when set; it then supplies ``runtime_python`` for the session.
-    runtime_tarball: str | None = Field(default_factory=lambda: os.environ.get("NOOA_GYM_RUNTIME_TARBALL") or None)
-    # Alpine-style task images need a musl build; staging probes the image's libc and picks it.
-    runtime_tarball_musl: str | None = Field(
-        default_factory=lambda: os.environ.get("NOOA_GYM_RUNTIME_TARBALL_MUSL") or None
-    )
+    runtime_install_timeout: float = Field(default=1800, gt=0)
     timeout: float = Field(default=900, gt=0)
     close_timeout: float = Field(default=30, gt=0)
     max_policy_calls: int | None = Field(default=None, gt=0)
@@ -255,10 +249,8 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             await sandbox.exec(f"mkdir -p -- {shlex.quote(state.workdir)}", cwd="/", timeout_s=30)
         if self.config.execution_mode != "sandboxed":
             return
-        if self.config.runtime_tarball:
-            state.runtime_python = await stage_runtime(
-                sandbox, self.config.runtime_tarball, musl_tarball=self.config.runtime_tarball_musl
-            )
+        if self.config.runtime_python is None:
+            state.runtime_python = await stage_runtime(sandbox, timeout_s=self.config.runtime_install_timeout)
         state.session = SandboxSession(
             sandbox=sandbox,
             session_dir=f"/tmp/nemo-gym-nooa/{uuid4().hex}",
@@ -408,7 +400,8 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
     ) -> GymEpisode:
         session = state.session
         assert session is not None and state.sandbox is not None
-        python = state.runtime_python or self.config.runtime_python or sys.executable
+        python = state.runtime_python or self.config.runtime_python
+        assert python is not None
         inputs, result = f"{session.session_dir}/input.json", f"{session.session_dir}/result.json"
 
         async def stage() -> SandboxCommand:
@@ -577,6 +570,50 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         return AgentObservationBundle(
             schema_version="2.0", source="nooa", records=[*invocations.values(), *tools, *compactions], gaps=gaps
         )
+
+
+_NOOA_PACKAGES = ("nooa", "nooa-cli", "nooa-bench", "nooa-atom")
+
+
+def _installed_requirement(package: str) -> str | None:
+    """The requirement that installs ``package`` as this server has it, or None when it is not installed.
+
+    NOOA is installed from a commit, an archive or a local checkout, not an index, so the requirement is the
+    direct reference the installer recorded.
+    """
+    try:
+        distribution = importlib.metadata.distribution(package)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    recorded = distribution.read_text("direct_url.json")
+    if recorded is None:
+        return f"{package}=={distribution.version}"
+    origin = json.loads(recorded)
+    url = origin["url"]
+    if "vcs_info" in origin:
+        url = f"{origin['vcs_info']['vcs']}+{url}@{origin['vcs_info']['commit_id']}"
+    if origin.get("subdirectory"):
+        url = f"{url}#subdirectory={origin['subdirectory']}"
+    return f"{package} @ {url}"
+
+
+@functools.cache
+def nooa_runtime() -> SandboxPythonRuntime:
+    """NOOA's private Python for a task sandbox, with the NOOA packages this server runs."""
+    requirements = tuple(filter(None, map(_installed_requirement, _NOOA_PACKAGES)))
+    return SandboxPythonRuntime(harness="nooa", requirements=requirements, import_check="import nooa_bench.gym_worker")
+
+
+async def stage_runtime(sandbox: AsyncSandbox, *, timeout_s: float) -> str:
+    """Install NOOA's runtime in the sandbox unless it is there already; return its interpreter.
+
+    Gym builds the runtime on this host for the sandbox's architecture and C library, so the sandbox needs no
+    network and no Python of its own.
+    """
+    runtime = nooa_runtime()
+    if not await runtime.is_installed(sandbox):
+        await runtime.install(sandbox, timeout_s=timeout_s)
+    return runtime.python
 
 
 def _tool_schemas(body: NeMoGymResponseCreateParamsNonStreaming) -> list[dict[str, Any]]:

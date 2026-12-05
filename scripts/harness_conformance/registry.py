@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -137,7 +138,12 @@ def _nooa_thin_settings(timeout: float) -> dict:
     )
     # NOOA_THIN_CONFORMANCE_MODE=sandboxed runs NOOA's worker in the task sandbox, under Gym's supervisor.
     mode = os.environ.get("NOOA_THIN_CONFORMANCE_MODE", "embedded")
-    merged = OmegaConf.merge(agent, {"harness_overrides": {"timeout": timeout, "execution_mode": mode}})
+    overrides = {"timeout": timeout, "execution_mode": mode}
+    # The suite's sandbox is this host, so the worker can use this interpreter. With
+    # NOOA_THIN_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
+    if os.environ.get("NOOA_THIN_CONFORMANCE_RUNTIME") != "staged":
+        overrides["runtime_python"] = sys.executable
+    merged = OmegaConf.merge(agent, {"harness_overrides": overrides})
     return OmegaConf.to_container(merged)
 
 

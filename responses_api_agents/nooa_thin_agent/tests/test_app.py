@@ -234,15 +234,12 @@ def _seed_request(borrowed: bool = True) -> AgentSeedSessionRequest:
 @pytest.fixture
 def seeding(monkeypatch, tmp_path):
     """A sandboxed-mode agent whose provider, sandbox and model URL are fakes."""
-    tarball = tmp_path / "rt.tar.gz"
-    tarball.write_bytes(b"rt")
     config = NOOAThinAgentConfig(
         host="127.0.0.1",
         port=1,
         entrypoint="app.py",
         name="nooa_thin_agent",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-        runtime_tarball=str(tarball),
         sandbox_provider="opensandbox",
     )
     agent = NOOAThinAgent.model_construct(config=config)
@@ -361,7 +358,9 @@ class _Session:
 
 
 def _sandboxed_state(session: _Session) -> NOOAThinSession:
-    state = NOOAThinSession(request=_seed_request(), sandbox=session.sandbox, workdir="/app")
+    state = NOOAThinSession(
+        request=_seed_request(), sandbox=session.sandbox, workdir="/app", runtime_python="/runtime/python3"
+    )
     state.session = session
     return state
 

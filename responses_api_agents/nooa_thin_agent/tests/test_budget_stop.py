@@ -118,6 +118,7 @@ def _agent() -> NOOAThinAgent:
         name="nooa_thin_agent",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
         execution_mode="sandboxed",
+        runtime_python=sys.executable,
     )
     return NOOAThinAgent.model_construct(config=config)
 

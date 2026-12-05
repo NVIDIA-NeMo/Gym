@@ -4,8 +4,8 @@
 # SWE-bench Pro on the thin NOOA agent running Atom inside the task sandbox.
 # Same shape as hermes.yaml: resources server + agent + single_agent_turn_legacy environment.
 # Supply the policy model (vllm_model with sampling_overrides) and `model_call_capture_dir`
-# from the run's own config; interpolate `${nooa_runtime_tarball}` to the x86_64 runtime
-# built by `python -m responses_api_agents.nooa_thin_agent.runtime build --arch x86_64 ...`.
+# from the run's own config. The agent server builds NOOA's runtime for each task image's
+# platform (glibc or musl) and installs it at seed; the sandbox needs no network.
 
 config_paths:
   - resources_servers/swebench_pro/configs/swebench_pro.yaml
@@ -55,10 +55,6 @@ swebench_pro_nooa_thin_agent:
         # Same turn method as the thick nooa_agent comparison arms (handle_orchestrate).
         turn_method: handle_orchestrate
       execution_mode: sandboxed
-      runtime_tarball: ${nooa_runtime_tarball}
-      # Alpine-based task images (musl) need the `--target x86_64-unknown-linux-musl` build;
-      # set it here as runtime_tarball_musl or via NOOA_GYM_RUNTIME_TARBALL_MUSL. Staging
-      # probes the image's libc and picks the right one.
       # Same as the PR480 nooa_agent runs (their frozen Gym threads config.context_window into
       # GymResponsesLLM), so both arms budget and compact identically.
       context_window: 1048576

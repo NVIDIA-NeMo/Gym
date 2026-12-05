@@ -5,8 +5,8 @@
 # Same shape as benchmarks/swebench/pro/nooa_thin.yaml: resources server + agent +
 # single_agent_turn_legacy environment, datasets on the resources server. Supply the policy
 # model (vllm_model with sampling_overrides) and `model_call_capture_dir` from the run's own
-# config; interpolate `${nooa_runtime_tarball}` (and the musl build via runtime_tarball_musl or
-# NOOA_GYM_RUNTIME_TARBALL_MUSL: several TB images are Alpine).
+# config. The agent server builds NOOA's runtime for each task image's platform and installs it
+# at seed (several TB images are Alpine, so musl); the sandbox needs no network.
 #
 # Budgets follow each task's canonical task.toml, as the thick nooa_agent runs did: the rows
 # from prepare_nooa_thin.py carry agent_timeout_sec as request metadata and the agent caps its
@@ -48,7 +48,6 @@ terminal_bench_2_1_nooa_thin_agent:
         # Same turn method as the thick nooa_agent comparison arms.
         turn_method: handle_orchestrate
       execution_mode: sandboxed
-      runtime_tarball: ${nooa_runtime_tarball}
       # Same as the thick nooa_agent runs, so both arms budget and compact identically.
       context_window: 1048576
       # Atom's show() images reach the policy as user-turn input_image parts (text-only when empty).
