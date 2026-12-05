@@ -171,14 +171,14 @@ def test_opensandbox_requires_an_explicit_default_deny_policy(options: dict) -> 
         )
 
 
-@pytest.mark.parametrize("networking", [None, {}, {"enforces_network_policy": False}])
-def test_opensandbox_scoring_requires_a_deployment_that_declares_network_enforcement(
-    monkeypatch: pytest.MonkeyPatch, networking: dict | None
+def test_opensandbox_scoring_refuses_a_deployment_that_declares_no_network_enforcement(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A default-deny policy the SDK preserves is a request; without declared enforcement it is not a boundary."""
+    """A default-deny policy the SDK preserves is a request; where the deployment does not enforce it, it is not a
+    boundary."""
     pool_factory = MagicMock()
     monkeypatch.setattr("resources_servers.mcp_atlas.backends.scale_live.SandboxPool", pool_factory)
-    provider = {"opensandbox": {} if networking is None else {"networking": networking}}
+    provider = {"opensandbox": {"networking": {"enforces_network_policy": False}}}
     options = {"network_policy": {"defaultAction": "deny", "egress": []}}
     with pytest.raises(ValueError, match="requires a deployment that enforces network policies"):
         make_server(
@@ -207,6 +207,25 @@ def test_opensandbox_scoring_requires_a_deployment_that_declares_network_enforce
         judge_client(),
         sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
         sandbox_provider=ENFORCING_OPENSANDBOX,
+        sandbox_options=options,
+        sandbox_development_mode=False,
+    )
+    assert pool_factory.call_args.kwargs["sandbox_options"] == options
+
+
+@pytest.mark.parametrize("opensandbox", [{}, {"networking": {}}])
+def test_opensandbox_scoring_accepts_a_provider_block_that_leaves_enforcement_at_its_default(
+    monkeypatch: pytest.MonkeyPatch, opensandbox: dict
+) -> None:
+    """The provider declares enforcement unless the deployment says otherwise, so an unset block scores."""
+    pool_factory = MagicMock()
+    monkeypatch.setattr("resources_servers.mcp_atlas.backends.scale_live.SandboxPool", pool_factory)
+    options = {"network_policy": {"defaultAction": "deny", "egress": []}}
+    make_server(
+        "",
+        judge_client(),
+        sandbox_image="ghcr.io/scaleapi/mcp-atlas:1.2.7",
+        sandbox_provider={"opensandbox": opensandbox},
         sandbox_options=options,
         sandbox_development_mode=False,
     )
