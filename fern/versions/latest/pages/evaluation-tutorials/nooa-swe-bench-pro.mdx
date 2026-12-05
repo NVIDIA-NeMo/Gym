@@ -53,7 +53,13 @@ training records. Resources remains responsible for rewards.
 Use `resources_servers/example_session_state_mgmt/configs/example_session_state_mgmt_nooa.yaml` for an embedded
 real-model smoke of the instance-method resource bindings. Its materialized task rows are in
 `resources_servers/example_session_state_mgmt/data/example_nooa_tasks.jsonl`; other agents retain the original rows.
-The smoke requires `POLICY_BASE_URL`, `POLICY_API_KEY`, and `POLICY_MODEL_NAME`:
+The smoke requires `POLICY_BASE_URL`, `POLICY_API_KEY`, and `POLICY_MODEL_NAME`, plus all six model declarations:
+`POLICY_CONTEXT_WINDOW`, `POLICY_MAX_OUTPUT_TOKENS`, `POLICY_TEMPERATURE`, `POLICY_TOP_P`,
+`POLICY_REASONING_EFFORT`, and `POLICY_MEDIA_INPUTS`. Set them to the served model's actual capabilities and
+sampling settings. Use `none` for no reasoning setting, and a Hydra list such as `'[]'` for text-only media or
+`'[image]'` for image input. The launcher forwards these declarations to `example_session_state_mgmt_nooa_agent`.
+The materialized counter task still uses its own temperature of 0 and reply cap of 2048; per-task sampling wins
+over the declared defaults.
 
 ```bash
 bash responses_api_agents/nooa_agent/smoke/run_stateful_e2e.sh
