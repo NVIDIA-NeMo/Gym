@@ -35,11 +35,11 @@ from time import time
 from typing import Any, ClassVar
 
 from fastapi import Request
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
-from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR
+from nemo_gym.core import AGENT_INVALID_OUTPUT, SESSION_LOST, VERIFIER_ERROR
 from nemo_gym.sandbox import (
     AsyncSandbox,
     SandboxResources,
@@ -60,6 +60,12 @@ from nemo_gym.server_runtime import (
     lost_session_verification,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from resources_servers.swe_gym.patch_policy import (
+    MAX_PATCH_BYTES,
+    PatchPolicyError,
+    trusted_test_paths,
+    validate_patch,
+)
 from resources_servers.swe_gym.swebench_specs import spec_for
 from resources_servers.swe_gym.verification import (
     CONDA_ENV,
@@ -75,9 +81,9 @@ from resources_servers.swe_gym.verification import (
 from resources_servers.swebench.agent_network import AgentNetworkConfig
 from resources_servers.swebench.anti_cheat import apply_anti_cheat_setup
 from resources_servers.swebench.patch_capture import (
-    CaptureCommandError,
     PatchCapture,
     PatchCaptureMode,
+    PatchSizeError,
     capture_model_patch,
     prepare_git_for_commits,
 )
@@ -105,7 +111,7 @@ class SWEGymResourcesServerConfig(RepoTaskSessionFields, BaseResourcesServerConf
     # "worktree" (diff of the working tree) or "committed" (committed work only); see swebench/patch_capture.py.
     patch_capture_mode: PatchCaptureMode = "worktree"
     include_model_patch_in_response: bool = True
-    evaluation_timeout: int | None = 3600
+    evaluation_timeout: int = Field(default=3600, gt=0)
     # A verdict-less run is retried on a fresh sandbox: an image pull or a flaky provider start
     # is not evidence about the patch.
     inconclusive_verification_retries: int = 1
@@ -207,7 +213,12 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
 
         # Cap test parallelism to the CPU limit: a container sees the HOST core count, so pytest-xdist
         # and BLAS fan out ~96 workers against a small quota and spend their time CFS-throttled.
-        sandbox_resources = SandboxResources.from_mapping(self.config.sandbox_config.get("resources", {}))
+        resources = self.config.sandbox_config.get("resources", {})
+        if verifier_session_id is not None:
+            resources = {"cpu": 2, "memory_mib": 4096, "disk_gib": 8} | resources
+            if any(resources[key] is None or resources[key] <= 0 for key in ("cpu", "memory_mib", "disk_gib")):
+                raise ValueError("verifier CPU, memory and disk limits must be positive")
+        sandbox_resources = SandboxResources.from_mapping(resources)
         env = dict(self.config.sandbox_config.get("env", {}))
         if self.config.sandbox_config.get("derive_cpu_env", True):
             env = cpu_cap_env(sandbox_resources.cpu) | env
@@ -216,7 +227,12 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
         spec = SandboxSpec(
             # The row names its own image; there is no repository template to apply.
             image=body.image_name,
-            ttl_s=self.config.sandbox_config.get("ttl_s"),
+            ttl_s=self.config.sandbox_config.get("ttl_s")
+            or (
+                (self.config.sandbox_config.get("ready_timeout_s") or 1200) + self.config.evaluation_timeout + 300
+                if verifier_session_id is not None
+                else None
+            ),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s"),
             workdir=REPO_DIRECTORY,
             env=env,
@@ -251,6 +267,7 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
             mode=self.config.patch_capture_mode,
             pristine_untracked=self._session_id_to_pristine_untracked.get(session_id, frozenset()),
             drop_sections=drop_patch_sections,
+            max_patch_bytes=MAX_PATCH_BYTES,
         )
 
     async def seed_session(
@@ -355,12 +372,9 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
                 try:
                     capture = await self._extract_model_patch(session_id, REPO_DIRECTORY, body.base_commit)
                     return saved_capture(capture, None, False)
-                except CaptureCommandError as exc:
-                    # Git itself exiting non-zero can reflect a repository the agent damaged, so that keeps its
-                    # empty-patch grading. Execution the provider could not complete is the infrastructure's.
-                    incomplete = exc.error_type is not None or not isinstance(exc.return_code, int)
-                    error = f"Failed to extract model patch: {exc}"
-                    return saved_capture(PatchCapture.static("", mode, "none"), error, incomplete)
+                except PatchSizeError as exc:
+                    # Save the rejection so retries and checkpoint restores keep the same verdict.
+                    return saved_capture(PatchCapture.static("", mode, "rejected"), str(exc), False)
                 except Exception as exc:
                     error = f"Failed to extract model patch: {exc}"
                     return saved_capture(PatchCapture.static("", mode, "none"), error, True)
@@ -373,9 +387,30 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
             await self.stop_task_sandbox_after_capture(session_id)
             if capture_incomplete:
                 # An unavailable patch is not evidence that the agent submitted an empty one.
-                return self._incomplete_response(body, extraction_error, capture)
+                return self._incomplete_response(body, extraction_error or "Patch capture failed", capture)
         patch = capture.patch
-
+        try:
+            if capture.source == "rejected":
+                raise PatchPolicyError(extraction_error or "patch exceeds size limit")
+            # Reject hidden-test and grader edits before stripping ordinary test sections.
+            validate_patch(patch, protected_paths=trusted_test_paths(body.test_patch))
+        except PatchPolicyError as exc:
+            return self._response(
+                body,
+                reward=0.0,
+                evaluation_completed=not self.config.is_verifying_golden_patch,
+                mask_sample=self.config.is_verifying_golden_patch,
+                failure_kind=VERIFIER_ERROR if self.config.is_verifying_golden_patch else AGENT_INVALID_OUTPUT,
+                failure_reason=str(exc),
+                resolved=False,
+                patch_applied=False,
+                test_results=None,
+                test_output="",
+                error=str(exc),
+                eval_sandbox_start_time_taken=0.0,
+                patch_verification_time_taken=0.0,
+                **capture.response_fields(False),
+            )
         # Resolve the spec before spending a sandbox: a (repo, version) without one can never be graded.
         try:
             spec_for(body.repo, str(body.version))
@@ -384,7 +419,7 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
 
         inputs = self._inputs(body, patch)
         log_dir = Path(__file__).parent / "logs" / body.instance_id
-        files = verification_files(inputs)
+        files = verification_files(inputs, test_timeout_s=self.config.evaluation_timeout)
         attempts = 1 + max(self.config.inconclusive_verification_retries, 0)
         start_time_taken = 0.0
         verification_time_taken = 0.0
@@ -397,7 +432,7 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
                 start_time_taken = time() - started
                 verification_started = time()
                 result = await run_verification(
-                    sandbox=sandbox, inputs=inputs, timeout_s=self.config.evaluation_timeout, log_dir=log_dir
+                    sandbox=sandbox, inputs=inputs, timeout_s=self.config.evaluation_timeout + 300, log_dir=log_dir
                 )
                 verification_time_taken = time() - verification_started
             except asyncio.CancelledError:
@@ -428,25 +463,23 @@ class SWEGymResourcesServer(RepoTaskSessionResourcesServer):
                     flush=True,
                 )
 
-        error = extraction_error or result.error
+        if self.config.is_verifying_golden_patch and result.failure_kind == AGENT_INVALID_OUTPUT:
+            result.completed = False
+
         return self._response(
             body,
             # An unresolved-but-completed run is a real 0. An incomplete run (no verdict) is masked, so a broken row
-            # or a verifier outage is not trained as a hard task. A test run that hit evaluation_timeout stays a
-            # trained 0: a test the patch made hang is the patch's fault. It is reported as completed, as the sibling
-            # SWE servers report a timeout, so Gym's eval recovery reads it as a measured 0 and not as masked.
+            # or a verifier outage is not trained as a hard task. An inner test deadline is a completed 0.
             reward=1.0 if result.resolved else 0.0,
-            evaluation_completed=result.completed or result.timed_out,
-            **(
-                {"mask_sample": True, "failure_kind": VERIFIER_ERROR, "failure_reason": result.error or "No verdict"}
-                if not result.completed and not result.timed_out
-                else {}
-            ),
+            evaluation_completed=result.completed,
+            mask_sample=not result.completed,
+            failure_kind=result.failure_kind if result.completed else VERIFIER_ERROR,
+            failure_reason=(result.error or "No verdict") if result.failure_kind or not result.completed else None,
             resolved=result.resolved,
             patch_applied=result.patch_applied,
             test_results=result.test_results,
             test_output=result.test_output[-100_000:],
-            error=error,
+            error=result.error,
             eval_sandbox_start_time_taken=start_time_taken,
             patch_verification_time_taken=verification_time_taken,
             test_patch_failed=result.test_patch_failed,
