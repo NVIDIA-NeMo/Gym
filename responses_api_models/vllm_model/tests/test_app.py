@@ -123,7 +123,9 @@ from responses_api_models.vllm_model.app import (
     _append_transport_io,
     _ContextErrorMiddleware,
     _is_context_length_error,
+    _prompt_tokens_floor,
     _redacted_error_repr,
+    _stated_prompt_tokens,
     _transport_images,
     _transport_log_context,
     apply_sampling_overrides,
@@ -5952,6 +5954,87 @@ _WINDOW_32768 = json.dumps(
         "(10 in the messages, 40000 in the completion). Please reduce the length of the messages or completion."
     }
 )
+# Refusals that state a prompt that alone fills the window: vLLM's, and NeMo RL's chat engine's behind a Dynamo
+# frontend, which refuses such a prompt before it applies the output cap.
+_PROMPT_OVER_WINDOW_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, you requested 72800 tokens "
+        "(32800 in the messages, 40000 in the completion). Please reduce the length of the messages or completion."
+    }
+)
+_DYNAMO_PROMPT_FILLS_WINDOW_8192 = json.dumps(
+    {
+        "message": "Prompt length (8200) fills or exceeds this model's maximum context length (8192). "
+        "No room for output tokens."
+    }
+)
+# vLLM 0.32's refusals of a prompt past the window: it stops tokenizing one token past the limit, and a prompt with
+# more characters than the limit's tokens can hold is refused before it is tokenized.
+_VLLM_032_PROMPT_AT_LEAST_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, your prompt contains at least 32769 "
+        "input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input "
+        "prompt."
+    }
+)
+_VLLM_032_PROMPT_CHARACTERS_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, your prompt contains 3276900 "
+        "characters (more than 3276800 characters, which is the upper bound for 32768 input tokens). Please reduce "
+        "the length of the input prompt."
+    }
+)
+# SGLang v0.5.20 to v0.5.23. The scheduler refuses a prompt at its input cap, `max_req_input_len`, which is the window
+# less 6 tokens for a 32768-token window (python/sglang/srt/managers/utils.py, validate_input_length).
+_SGLANG_INPUT_CAP_32762 = json.dumps(
+    {
+        "message": "Input length (32800 tokens) exceeds the maximum allowed length (32762 tokens). Use a shorter "
+        "input or enable --allow-auto-truncate."
+    }
+)
+# SGLang's main branch, unreleased after v0.5.23, adds OpenAI's sentence to the same refusal, naming the input cap.
+_SGLANG_MAIN_INPUT_CAP_32762 = json.dumps(
+    {
+        "message": "Input length (32800 tokens) exceeds the maximum allowed length (32762 tokens). This model's "
+        "maximum context length is 32762 tokens on this server. Use a shorter input or enable --allow-auto-truncate."
+    }
+)
+# SGLang's tokenizer manager, v0.5.20 to v0.5.23 (python/sglang/srt/managers/tokenizer_manager.py,
+# _validate_one_request): a prompt that fills the window, and a prompt and budget that overflow it together.
+_SGLANG_INPUT_OVER_CONTEXT_32768 = json.dumps(
+    {"message": "The input (32800 tokens) is longer than the model's context length (32768 tokens)."}
+)
+_SGLANG_TOTAL_OVER_CONTEXT_32768 = json.dumps(
+    {
+        "message": "Requested token count exceeds the model's maximum context length of 32768 tokens. You requested "
+        "a total of 32868 tokens: 100 tokens from the input messages and 32768 tokens for the completion. Please "
+        "reduce the number of tokens in the input messages or the completion to fit within the limit."
+    }
+)
+# The OpenAI wording a Dynamo frontend renders from a context-length refusal's limit and counts after ai-dynamo 1.7.0
+# (lib/llm/src/http/service/error.rs on Dynamo's main branch). ai-dynamo 1.7.0 answers the same refusals with the
+# message "Invalid request" and the numbers in `details`.
+_DYNAMO_FRONTEND_MESSAGES_OVER_WINDOW_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, your messages resulted in 32800 "
+        "tokens. Please reduce the length of the messages."
+    }
+)
+# A request total, not a prompt length.
+_DYNAMO_FRONTEND_REQUEST_TOTAL_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, your request resulted in 40000 "
+        "tokens. Please reduce the length of the messages or the requested output."
+    }
+)
+# Its rendering of the combined-budget refusal an SGLang worker's limits call for: the prompt fits, the budget does not.
+_DYNAMO_FRONTEND_COMBINED_32768 = json.dumps(
+    {
+        "message": "This model's maximum context length is 32768 tokens. However, your request would use 100 prompt "
+        "tokens plus 32768 requested output tokens (32868 tokens total). Please reduce the length of the messages or "
+        "the requested output."
+    }
+)
 
 
 @mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
@@ -5985,7 +6068,19 @@ _WINDOW_32768 = json.dumps(
             ),
             ("invalid_output_token_parameter",) * 2,
         ),
-        ({"max_tokens": 32768}, _WINDOW_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _WINDOW_32768, ("invalid_output_token_parameter",) * 2),
+        ({"max_tokens": 32767}, _WINDOW_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 8192}, _DYNAMO_PROMPT_FILLS_WINDOW_8192, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 40000}, _PROMPT_OVER_WINDOW_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _VLLM_032_PROMPT_AT_LEAST_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _VLLM_032_PROMPT_CHARACTERS_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_INPUT_CAP_32762, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_MAIN_INPUT_CAP_32762, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_INPUT_OVER_CONTEXT_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _SGLANG_TOTAL_OVER_CONTEXT_32768, ("invalid_output_token_parameter",) * 2),
+        ({"max_tokens": 32768}, _DYNAMO_FRONTEND_MESSAGES_OVER_WINDOW_32768, ("context_length_exceeded",) * 2),
+        ({"max_tokens": 32768}, _DYNAMO_FRONTEND_REQUEST_TOTAL_32768, ("invalid_output_token_parameter",) * 2),
+        ({"max_tokens": 32768}, _DYNAMO_FRONTEND_COMBINED_32768, ("invalid_output_token_parameter",) * 2),
         ({}, _WINDOW_32768, ("context_length_exceeded",) * 2),
         (
             {"max_tokens": 40000},
@@ -6000,6 +6095,18 @@ _WINDOW_32768 = json.dumps(
         "max-model-len",
         "vllm-0.27-max-total-tokens",
         "budget-equal-to-window",
+        "budget-below-window",
+        "dynamo-prompt-fills-window-budget-equal",
+        "prompt-over-window-budget-over",
+        "vllm-0.32-prompt-at-least-budget-equal",
+        "vllm-0.32-prompt-characters-budget-equal",
+        "sglang-input-cap-budget-equal",
+        "sglang-main-input-cap-budget-equal",
+        "sglang-input-over-context-budget-equal",
+        "sglang-total-over-context-budget-equal",
+        "dynamo-frontend-messages-over-window-budget-equal",
+        "dynamo-frontend-request-total-budget-equal",
+        "dynamo-frontend-combined-budget-equal",
         "no-budget",
         "no-window-named",
     ],
@@ -6012,8 +6119,10 @@ async def test_a_budget_larger_than_the_named_window_is_an_invalid_parameter(
     error_content: str,
     categories: tuple[str, str],
 ) -> None:
-    """No prompt fits a budget larger than the whole window the engine names, so the budget is at fault. The budget
-    is the one the engine received: chat reads max_completion_tokens first, and completions passes max_tokens."""
+    """No prompt fits a budget as large as the whole window the engine names, so the budget is at fault. The budget
+    is the one the engine received: chat reads max_completion_tokens first, and completions passes max_tokens. A
+    refusal that shows a prompt that alone fills the window, by its length or by vLLM's lower bound on it, is an
+    overflow whatever the budget, since no lower budget would make that prompt fit."""
     monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", MagicMock(return_value={}))
     monkeypatch.setattr(nemo_gym.client.http_client, "get_global_config_dict", MagicMock(return_value={}))
     model = _make_completions_backend_model() if use_completions_api else TestApp()._setup_server(monkeypatch)
@@ -6043,6 +6152,110 @@ async def test_a_budget_larger_than_the_named_window_is_an_invalid_parameter(
     execution = request.state.nemo_gym_model_execution
     assert execution["error_category"] == category
     assert execution["local_response_reason"] == (None if propagate else category)
+
+
+@mark.parametrize(
+    ("message", "stated", "floor"),
+    [
+        (
+            "This model's maximum context length is 32768 tokens. However, you requested 72800 tokens (32800 in the "
+            "messages, 40000 in the completion). Please reduce the length of the messages or completion.",
+            32800,
+            32800,
+        ),
+        (
+            "This model's maximum context length is 32768 tokens. However, your request has 32800 input tokens. "
+            "Please reduce the length of the input messages.",
+            32800,
+            32800,
+        ),
+        (
+            "This model's maximum context length is 32768 tokens. However, you requested 8192 output tokens and your "
+            "prompt contains 32800 input tokens, for a total of 40992 tokens. Please reduce the length of the input "
+            "prompt or the number of requested output tokens.",
+            32800,
+            32800,
+        ),
+        (
+            "This model's maximum context length is 32768 tokens. However, you requested 8192 output tokens and your "
+            "prompt contains at least 24577 input tokens, for a total of at least 32769 tokens. Please reduce the "
+            "length of the input prompt or the number of requested output tokens.",
+            None,
+            24577,
+        ),
+        (
+            "This model's maximum context length is 262144 tokens. However, you requested 262144 output tokens and "
+            "your prompt contains 102 characters (more than 0 characters, which is the upper bound for 0 input "
+            "tokens). Please reduce the length of the input prompt or the number of requested output tokens.",
+            None,
+            1,
+        ),
+        (json.loads(_VLLM_032_PROMPT_AT_LEAST_32768)["message"], None, 32769),
+        (json.loads(_VLLM_032_PROMPT_CHARACTERS_32768)["message"], None, 32769),
+        ("Input length (32800) exceeds model's maximum context length (32768).", 32800, 32800),
+        (
+            "The decoder prompt (length 32800) is longer than the maximum model length of 32768. Make sure that "
+            "`max_model_len` is no smaller than the number of text tokens.",
+            32800,
+            32800,
+        ),
+        (json.loads(_DYNAMO_PROMPT_FILLS_WINDOW_8192)["message"], 8200, 8200),
+        (json.loads(_SGLANG_INPUT_CAP_32762)["message"], 32800, 32800),
+        (json.loads(_SGLANG_MAIN_INPUT_CAP_32762)["message"], 32800, 32800),
+        (json.loads(_SGLANG_INPUT_OVER_CONTEXT_32768)["message"], None, None),
+        (
+            "Requested token count exceeds the model's maximum context length of 32768 tokens. You requested a total "
+            "of 40000 tokens: 32800 tokens from the input messages and 7200 tokens for the completion. Please reduce "
+            "the number of tokens in the input messages or the completion to fit within the limit.",
+            32800,
+            32800,
+        ),
+        (json.loads(_DYNAMO_FRONTEND_MESSAGES_OVER_WINDOW_32768)["message"], 32800, 32800),
+        (
+            "This model's maximum context length is 8192 tokens. However, your request would use 8191 prompt tokens "
+            "plus at least one output token, which leaves no room for output. Please reduce the length of the "
+            "messages or the requested output.",
+            8191,
+            8191,
+        ),
+        (
+            "This model's maximum context length was exceeded. Your messages resulted in 32800 tokens. Please reduce "
+            "the length of the messages.",
+            32800,
+            32800,
+        ),
+        (json.loads(_DYNAMO_FRONTEND_COMBINED_32768)["message"], 100, 100),
+        (json.loads(_DYNAMO_FRONTEND_REQUEST_TOTAL_32768)["message"], None, None),
+    ],
+    ids=[
+        "vllm-0.28-in-the-messages",
+        "vllm-request-has-input-tokens",
+        "vllm-0.29-prompt-contains",
+        "vllm-0.29-prompt-at-least",
+        "vllm-0.29-prompt-characters",
+        "vllm-0.32-prompt-at-least",
+        "vllm-0.32-prompt-characters",
+        "vllm-input-length",
+        "vllm-decoder-prompt",
+        "nemo-rl-prompt-length",
+        "sglang-scheduler-input-length",
+        "sglang-main-scheduler-input-length",
+        "sglang-tokenizer-input-over-context",
+        "sglang-tokens-from-the-input-messages",
+        "dynamo-frontend-messages-resulted-in",
+        "dynamo-frontend-would-use-prompt-tokens",
+        "megatron-messages-resulted-in",
+        "dynamo-frontend-combined",
+        "dynamo-frontend-request-total",
+    ],
+)
+def test_a_length_refusal_states_the_prompt_length_or_a_lower_bound(
+    message: str, stated: int | None, floor: int | None
+) -> None:
+    """Each engine's statement of the prompt's length is an exact count, which a refit may use. vLLM's lower bounds,
+    from a prompt it stopped counting, only show that the prompt fills the window. A request total is neither."""
+    assert _stated_prompt_tokens(message) == stated
+    assert _prompt_tokens_floor(message) == floor
 
 
 @mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
@@ -10337,7 +10550,7 @@ def test_request_timeout_reaches_every_engine_client(request_timeout_seconds) ->
 #
 # A run served at a window smaller than the benchmark's output budget gets a length refusal on every call. With
 # ``refit_output_budget_to_window`` (on by default) the server retries such a call once with the budget lowered to
-# what the window leaves after the prompt. Only a budget that alone exceeds the window is lowered.
+# what the window leaves after the prompt. Only a budget that alone fills the window is lowered.
 # ──────────────────────────────────────────────────────────────────────────────
 
 _REFIT_WINDOW = 8192
@@ -10351,6 +10564,23 @@ _REFIT_STATED_PROMPT_V029 = (
     "This model's maximum context length is 8192 tokens. However, you requested 131072 output tokens and your "
     "prompt contains 100 input tokens, for a total of 131172 tokens. Please reduce the length of the input prompt "
     "or the number of requested output tokens."
+)
+# SGLang v0.5.20's tokenizer manager and the OpenAI wording of a Dynamo frontend after ai-dynamo 1.7.0 state the prompt
+# too.
+_REFIT_STATED_PROMPT_SGLANG = (
+    "Requested token count exceeds the model's maximum context length of 8192 tokens. You requested a total of "
+    "131172 tokens: 100 tokens from the input messages and 131072 tokens for the completion. Please reduce the number "
+    "of tokens in the input messages or the completion to fit within the limit."
+)
+_REFIT_STATED_PROMPT_DYNAMO = (
+    "This model's maximum context length is 8192 tokens. However, your request would use 100 prompt tokens plus "
+    "131072 requested output tokens (131172 tokens total). Please reduce the length of the messages or the requested "
+    "output."
+)
+# SGLang v0.5.20's scheduler refusing a prompt at its input cap, the 8192-token window less 6 tokens.
+_REFIT_SGLANG_INPUT_CAP = (
+    "Input length (9000 tokens) exceeds the maximum allowed length (8186 tokens). Use a shorter input or enable "
+    "--allow-auto-truncate."
 )
 _REFIT_NO_PROMPT_COUNT = (
     "max_tokens=131072 cannot be greater than max_model_len=8192. Please request fewer output tokens."
@@ -10439,7 +10669,11 @@ def test_refit_output_budget_to_window_is_on_by_default(monkeypatch: MonkeyPatch
     ],
     ids=["chat-max-completion-tokens", "chat-max-tokens", "completions-max-tokens", "completions-alias"],
 )
-@mark.parametrize("message", [_REFIT_STATED_PROMPT, _REFIT_STATED_PROMPT_V029], ids=["vllm-0.10", "vllm-0.29"])
+@mark.parametrize(
+    "message",
+    [_REFIT_STATED_PROMPT, _REFIT_STATED_PROMPT_V029, _REFIT_STATED_PROMPT_SGLANG, _REFIT_STATED_PROMPT_DYNAMO],
+    ids=["vllm-0.10", "vllm-0.29", "sglang-0.5.20", "dynamo-frontend"],
+)
 async def test_a_budget_over_the_window_is_refitted_once_from_the_stated_prompt(
     monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, budget_key: str, sent_key: str, message: str
 ) -> None:
@@ -10499,20 +10733,26 @@ async def test_a_refit_counts_the_prompt_with_tokenize_when_the_refusal_does_not
     assert (execution["requested_max_tokens"], execution["applied_max_tokens"]) == (131072, _REFIT_APPLIED)
 
 
-async def test_a_refusal_through_dynamo_is_not_counted_with_tokenize(monkeypatch: MonkeyPatch) -> None:
+@mark.parametrize("budget", [131072, _REFIT_WINDOW], ids=["budget-over-window", "budget-equal-to-window"])
+async def test_a_refusal_through_dynamo_is_not_counted_with_tokenize(monkeypatch: MonkeyPatch, budget: int) -> None:
     monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", MagicMock(return_value={}))
     monkeypatch.setattr(nemo_gym.client.http_client, "get_global_config_dict", MagicMock(return_value={}))
     model = TestApp()._setup_server(monkeypatch, dynamo_frontend=True)
     client = _refit_engine(_engine_bad_request_error(_REFIT_DYNAMO_PROMPT_FILLS_WINDOW))
     model._clients = [client]
+    request = _refit_request()
 
-    response = await model.chat_completions(_refit_request(), _refit_body({"max_tokens": 131072}))
+    response = await model.chat_completions(request, _refit_body({"max_tokens": budget}))
 
     assert response.choices[0].finish_reason == "length"
     # The frontend has no /tokenize, and the budget is NeMo RL's to lower: one call, no count, no resend.
     [call] = _generation_calls(client, False)
-    assert call["max_tokens"] == 131072
+    assert call["max_tokens"] == budget
     client.create_tokenize.assert_not_awaited()
+    # The prompt alone fills the window, so the conversation overflowed whatever the budget.
+    execution = request.state.nemo_gym_model_execution
+    assert execution["error_category"] == "context_length_exceeded"
+    assert "output_budget_refit" not in execution
 
 
 @mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
@@ -10553,11 +10793,20 @@ async def test_a_budget_that_fits_is_sent_once_without_tokenize(
             "(8180 in the messages, 2048 in the completion). Please reduce the length of the messages or completion.",
             "context_length_exceeded",
         ),
+        # SGLang's scheduler names its input cap, which is not the window: the prompt alone reached it.
+        (131072, _REFIT_SGLANG_INPUT_CAP, "context_length_exceeded"),
         # No window is named, so there is nothing to fit the budget to.
         (131072, "Please reduce the length of the messages or completion: context length exceeded.", None),
         (131072, "max_tokens must be at least 1, got -6677.", None),
     ],
-    ids=["prompt-over-window", "input-length", "prompt-within-margin", "window-not-named", "no-window-max-tokens"],
+    ids=[
+        "prompt-over-window",
+        "input-length",
+        "prompt-within-margin",
+        "sglang-input-cap",
+        "window-not-named",
+        "no-window-max-tokens",
+    ],
 )
 async def test_a_refusal_the_budget_cannot_fix_keeps_todays_handling(
     monkeypatch: MonkeyPatch, use_completions_api: bool, budget: int, message: str, category: str | None
@@ -10934,12 +11183,15 @@ async def test_a_budget_within_the_window_keeps_the_overflow_refusal(
 
 @mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
 @mark.parametrize(
-    ("budget", "refitted"), [(131072, True), (8193, True), (8192, False)], ids=["131072", "8193", "8192"]
+    ("budget", "refitted"),
+    [(131072, True), (8193, True), (8192, True), (8191, False)],
+    ids=["131072", "8193", "8192", "8191"],
 )
-async def test_only_a_budget_over_the_window_is_refitted(
+async def test_only_a_budget_that_fills_the_window_is_refitted(
     monkeypatch: MonkeyPatch, use_completions_api: bool, budget: int, refitted: bool
 ) -> None:
-    """The boundary is the one ``invalid_output_token_parameter`` uses: a budget larger than the whole window."""
+    """The boundary is the one ``invalid_output_token_parameter`` uses: a budget at least the whole window, which
+    leaves no token for any prompt."""
     model = _refit_model(monkeypatch, use_completions_api)
     message = (
         f"This model's maximum context length is 8192 tokens. However, you requested {budget + 100} tokens "
@@ -10964,6 +11216,202 @@ async def test_only_a_budget_over_the_window_is_refitted(
         assert execution["error_category"] == "context_length_exceeded"
         assert "applied_max_tokens" not in execution
         assert "output_budget_refit" not in execution
+
+
+# How vLLM 0.29 refuses a budget equal to its window: the budget leaves no input token, and the refusal states the
+# prompt in characters, not tokens.
+_REFIT_BUDGET_FILLS_WINDOW_V029 = (
+    "This model's maximum context length is 8192 tokens. However, you requested 8192 output tokens and your prompt "
+    "contains 102 characters (more than 0 characters, which is the upper bound for 0 input tokens). Please reduce "
+    "the length of the input prompt or the number of requested output tokens. (parameter=input_text, value=102)"
+)
+
+
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+async def test_a_budget_equal_to_the_window_is_refitted_by_default_from_a_tokenize_count(
+    monkeypatch: MonkeyPatch, use_completions_api: bool
+) -> None:
+    """An output budget set to the whole context window (``max_output_tokens: ${.context_window}`` at the served
+    length) is refused on every call; it is refitted like a budget over the window, counting the prompt with
+    /tokenize since the refusal states it in characters."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    client = _refit_engine(
+        _engine_bad_request_error(_REFIT_BUDGET_FILLS_WINDOW_V029), _refit_served(use_completions_api)
+    )
+    model._clients = [client]
+    request = _refit_request()
+
+    result = await model.chat_completions(request, _refit_body({"max_tokens": _REFIT_WINDOW}))
+
+    assert result.choices[0].finish_reason == "stop"
+    assert [call["max_tokens"] for call in _generation_calls(client, use_completions_api)] == [
+        _REFIT_WINDOW,
+        _REFIT_APPLIED,
+    ]
+    client.create_tokenize.assert_awaited_once()
+    execution = request.state.nemo_gym_model_execution
+    assert execution["output_budget_refit"] == {
+        "requested_max_tokens": _REFIT_WINDOW,
+        "window": _REFIT_WINDOW,
+        "applied_max_tokens": _REFIT_APPLIED,
+    }
+    assert "error_category" not in execution
+
+
+# How vLLM refuses a budget over its window with the window named only as ``max_model_len``: the message states no
+# prompt length and names no context window in words.
+_REFIT_NO_PROMPT_COUNT_MAX_TOTAL_TOKENS = (
+    "max_tokens=131072 cannot be greater than max_model_len=max_total_tokens=8192. Please request fewer output tokens. "
+    "(parameter=max_tokens, value=131072)"
+)
+
+
+@mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+@mark.parametrize(
+    ("budget", "message"),
+    [(_REFIT_WINDOW, _REFIT_BUDGET_FILLS_WINDOW_V029), (131072, _REFIT_NO_PROMPT_COUNT_MAX_TOTAL_TOKENS)],
+    ids=["budget-equal-to-window", "budget-over-window-max-model-len"],
+)
+@mark.parametrize(
+    "counted",
+    [8180, _REFIT_WINDOW, 9000],
+    ids=["prompt-inside-the-refit-margin", "prompt-equal-to-window", "prompt-over-window"],
+)
+async def test_a_tokenize_count_that_leaves_no_output_token_records_the_prompts_overflow(
+    monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, budget: int, message: str, counted: int
+) -> None:
+    """A budget that fills the window, refused with no prompt length, is counted with /tokenize. When the counted
+    prompt leaves the window no output token past the refit's 16-token margin, only a shorter prompt would let the
+    call fit: it is not resent, and the refusal is recorded, and propagated with the ``context_length_exceeded`` code,
+    as the prompt's overflow, which is the cue for a harness to compact. This holds when the refusal's message names
+    the window only as ``max_model_len``."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    model.config.propagate_context_overflow_errors = propagate
+    refusal = _engine_bad_request_error(message)
+    client = _refit_engine(refusal, _refit_served(use_completions_api))
+    client.create_tokenize = AsyncMock(
+        return_value={"count": counted, "max_model_len": _REFIT_WINDOW, "tokens": list(range(counted))}
+    )
+    model._clients = [client]
+    request = _refit_request()
+
+    if propagate:
+        with raises(ClientResponseError) as raised:
+            await model.chat_completions(request, _refit_body({"max_tokens": budget}))
+        assert raised.value is refusal
+        assert getattr(refusal, PROPAGATED_REFUSAL_CODE_ATTRIBUTE) == "context_length_exceeded"
+    else:
+        result = await model.chat_completions(request, _refit_body({"max_tokens": budget}))
+        assert result.choices[0].finish_reason == "length"
+
+    assert [call["max_tokens"] for call in _generation_calls(client, use_completions_api)] == [budget]
+    client.create_tokenize.assert_awaited_once()
+    execution = request.state.nemo_gym_model_execution
+    assert execution["error_category"] == "context_length_exceeded"
+    assert "output_budget_refit" not in execution
+
+
+# vLLM 0.29 refusing a budget equal to the window for a prompt that leaves no output token past the refit's margin.
+_REFIT_STATED_PROMPT_INSIDE_MARGIN = (
+    "This model's maximum context length is 8192 tokens. However, you requested 8192 output tokens and your prompt "
+    "contains 8180 input tokens, for a total of 16372 tokens. Please reduce the length of the input prompt or the "
+    "number of requested output tokens."
+)
+
+
+@mark.parametrize("propagate", [False, True], ids=["finish-reason-length", "propagate-error"])
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+@mark.parametrize(
+    "message",
+    [
+        "This model's maximum context length is 8192 tokens. However, you requested 8192 output tokens and your "
+        "prompt contains at least 8193 input tokens, for a total of at least 16385 tokens. Please reduce the length "
+        "of the input prompt or the number of requested output tokens.",
+        _REFIT_STATED_PROMPT_INSIDE_MARGIN,
+    ],
+    ids=["vllm-lower-bound-over-window", "stated-prompt-inside-the-refit-margin"],
+)
+async def test_a_refusal_that_shows_the_prompt_leaves_no_output_token_is_not_counted(
+    monkeypatch: MonkeyPatch, propagate: bool, use_completions_api: bool, message: str
+) -> None:
+    """A refusal of a budget equal to the window that already shows the prompt leaving no output token past the refit's
+    margin, by its stated length or vLLM's lower bound on it, is not counted with /tokenize, since no count would let
+    a refit fit the call. It is recorded, and propagated, as the prompt's overflow."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    model.config.propagate_context_overflow_errors = propagate
+    refusal = _engine_bad_request_error(message)
+    client = _refit_engine(refusal, _refit_served(use_completions_api))
+    model._clients = [client]
+    request = _refit_request()
+
+    if propagate:
+        with raises(ClientResponseError) as raised:
+            await model.chat_completions(request, _refit_body({"max_tokens": _REFIT_WINDOW}))
+        assert raised.value is refusal
+        assert getattr(refusal, PROPAGATED_REFUSAL_CODE_ATTRIBUTE) == "context_length_exceeded"
+    else:
+        result = await model.chat_completions(request, _refit_body({"max_tokens": _REFIT_WINDOW}))
+        assert result.choices[0].finish_reason == "length"
+
+    assert [call["max_tokens"] for call in _generation_calls(client, use_completions_api)] == [_REFIT_WINDOW]
+    client.create_tokenize.assert_not_awaited()
+    execution = request.state.nemo_gym_model_execution
+    assert execution["error_category"] == "context_length_exceeded"
+    assert "output_budget_refit" not in execution
+
+
+@mark.parametrize("use_completions_api", [False, True], ids=["chat-completions", "completions"])
+@mark.parametrize(
+    ("budget", "message", "category"),
+    [
+        (131072, _REFIT_STATED_PROMPT, "invalid_output_token_parameter"),
+        (131072, _REFIT_STATED_PROMPT_V029, "invalid_output_token_parameter"),
+        (_REFIT_WINDOW, _REFIT_BUDGET_FILLS_WINDOW_V029, "invalid_output_token_parameter"),
+        (_REFIT_FITTING_BUDGET, _REFIT_OVERFLOW_TOGETHER, "context_length_exceeded"),
+        (131072, "Input length (9000) exceeds model's maximum context length (8192).", "context_length_exceeded"),
+        (131072, _REFIT_STATED_PROMPT_SGLANG, "invalid_output_token_parameter"),
+        (131072, _REFIT_STATED_PROMPT_DYNAMO, "invalid_output_token_parameter"),
+        (131072, _REFIT_SGLANG_INPUT_CAP, "context_length_exceeded"),
+        (_REFIT_WINDOW, _REFIT_STATED_PROMPT_INSIDE_MARGIN, "invalid_output_token_parameter"),
+    ],
+    ids=[
+        "budget-over-window",
+        "budget-over-window-vllm-0.29",
+        "budget-equal-to-window",
+        "prompt-and-budget-overflow-together",
+        "prompt-over-window",
+        "sglang-budget-over-window",
+        "dynamo-frontend-budget-over-window",
+        "sglang-input-cap",
+        "prompt-inside-the-refit-margin",
+    ],
+)
+async def test_a_propagated_length_refusal_carries_the_code_of_its_recorded_category(
+    monkeypatch: MonkeyPatch, use_completions_api: bool, budget: int, message: str, category: str
+) -> None:
+    """With window refitting off, the harness and the trial read a propagated length refusal alike. A budget that
+    alone fills the window is recorded ``invalid_output_token_parameter`` and reaches the harness with no code, since
+    compacting its history would not help, even when the prompt would leave no room for a refit's margin; an overflow
+    of the prompt is ``context_length_exceeded`` in both."""
+    model = _refit_model(monkeypatch, use_completions_api)
+    model.config.propagate_context_overflow_errors = True
+    model.config.refit_output_budget_to_window = False
+    refusal = _engine_bad_request_error(message)
+    client = _refit_engine(refusal)
+    model._clients = [client]
+    request = _refit_request()
+
+    with raises(ClientResponseError) as raised:
+        await model.chat_completions(request, _refit_body({"max_tokens": budget}))
+
+    assert raised.value is refusal
+    assert request.state.nemo_gym_model_execution["error_category"] == category
+    assert getattr(refusal, PROPAGATED_REFUSAL_CODE_ATTRIBUTE) == (
+        "context_length_exceeded" if category == "context_length_exceeded" else None
+    )
+    assert len(_generation_calls(client, use_completions_api)) == 1
+    client.create_tokenize.assert_not_awaited()
 
 
 # The body a baseline received for every policy call when its reasoning effort was not one the deployment serves.
