@@ -63,7 +63,9 @@ failure and the row is masked (`mask_sample`) instead of scored.
 - **Question:** the last user message. A content list contributes its text
   blocks. `question_extract_regex` (or `extract_problem_from_prompt`, which
   strips a fixed instruction preamble ending in `Answer: {your final answer}`)
-  narrows it to the problem.
+  narrows it to the problem. The question-bank preset also removes the trailing
+  boxed-answer instruction appended by its rollout templates. Original task
+  requirements and the policy's stored input are preserved.
 - **Reference:** `expected_answer`. The prompt asks the judge to compare with
   it, but a judge can still overrule a reference that contradicts the question
   itself (in a smoke test, an inverted explanation reference was judged a typo). The prompts put it on a line of its own, so
@@ -79,6 +81,7 @@ failure and the row is masked (`mask_sample`) instead of scored.
 
 | Field | Meaning |
 |---|---|
+| `question` | Original question, when available. The question-bank preset preserves a boxed instruction authored in this text when removing the policy template suffix. |
 | `expected_answer` | The reference answer. When it is absent or null, a scalar `metadata.expected_answer` is used. Required on answer rows; a rubric row without one shows the judge `(none)`. |
 | `answer_format` | `boxed` or `free`. Defaults to `default_answer_format`. |
 | `rubric` | Optional list of `{"id", "points", "criterion"}`. Negative points are penalties. Points must be finite and non-zero, the ids unique, and at least one criterion must have positive points; a malformed rubric fails request validation. |
@@ -102,6 +105,8 @@ should usually be `free`. Other row fields are kept in the verify response. See
 | `max_answer_chars` | `16000` | Applies whenever the judge sees the whole final answer. |
 | `rubric_reward`, `rubric_pass_fraction` | `fraction`, `1.0` | |
 | `extract_problem_from_prompt`, `question_extract_regex` | off | See "What the judge sees". A regex that does not compile fails at startup. |
+| `strip_boxed_answer_instruction` | off | Remove the question-bank rollout instruction from the judge's question. Enabled in the question-bank preset. |
+| `share_inflight_answer_judgments` | off | In the question-bank preset, overlapping identical model requests for answer rows in the same `_ng_group_id` and attempt share one call per server worker. The preset’s flat `/run` adapter forwards these coordinates to verification. Each rollout receives its own verification result. Completed calls are released. Verification with per-rollout model-call observation or partial-rollout checkpoint attribution uses separate calls. |
 | `generation_log_dir`, `generation_log_filename` | `null`, `stem_judge_generations.jsonl` | One JSONL record per rollout, with the status, what the judge saw, and its output. Each server process writes `<name>.<host>.<pid>.jsonl`; a directory that cannot be written fails startup. |
 
 The shipped defaults are the setup the offline STEM judge study measured:
@@ -294,3 +299,5 @@ gym env test --resources-server stem_judge +should_validate_data=true
 
 The code and the example data are Apache 2.0. The example rows were written for
 this server.
+
+In the three-way profile, an incomplete judge reply or reported usage above the requested or model-reported output limit leaves the answer ungraded. A completed reply exactly at the limit is eligible. An unparseable rubric also masks the rollout for training. A later successful verification restores the original instance mask.

@@ -57,6 +57,7 @@ scoring it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -65,9 +66,10 @@ import socket
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import ClassVar, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_serializer
 
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
@@ -75,6 +77,10 @@ from nemo_gym.core import (
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    RequestFailureLog,
+    current_model_sampling_segment,
+    current_rollout_id,
+    current_verifier_invocation_id,
 )
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -109,6 +115,10 @@ logger = logging.getLogger(__name__)
 # Same as stem_v11: strips the fixed instruction preamble that ends with the
 # format line "Answer: {your final answer}", leaving only the problem.
 PROBLEM_EXTRACT_REGEX = r"Answer:\s*\{your final answer\}\s*(.*)"
+BOXED_ANSWER_SUFFIX = re.compile(
+    r"\r?\n\r?\nSolve the (?:following )?problem step by step\. "
+    r"Put your final answer, and only your final answer, in \\boxed\{\}\.\Z"
+)
 
 # stem_v11's verdict patterns. The primary pattern is the format the prompt asks for;
 # the fallback is consulted only when the primary finds nothing. They capture the same
@@ -151,6 +161,8 @@ class StemJudgeConfig(BaseResourcesServerConfig):
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     # Concurrency limit for judge requests. None disables limiting.
     judge_endpoint_max_concurrency: Optional[int] = Field(default=64, gt=0)
+    share_inflight_answer_judgments: bool = False
+    strip_boxed_answer_instruction: bool = False
     judge_system_message: Optional[str] = None
     # Placeholders: {question}, {expected_answer}, {generated_answer}.
     answer_prompt_template_fpath: str = "prompt_templates/stem_v11.txt"
@@ -231,6 +243,10 @@ class JudgeEvaluation(BaseModel):
         return data
 
 
+class PriorInstanceMask(BaseModel):
+    value: JsonValue
+
+
 class StemJudgeVerifyResponse(BaseVerifyResponse):
     """Echoes the request's extra row fields (``id``, dataset labels) so saved rollouts keep them."""
 
@@ -240,6 +256,10 @@ class StemJudgeVerifyResponse(BaseVerifyResponse):
     answer_format: str
     # "judged", "judge_unresolved", "judge_unparsed", or why the judge was not called.
     grading_status: str
+    # Restore the input instance mask when a saved verification is submitted for grading again.
+    prior_instance_mask: PriorInstanceMask | Literal["absent", "false"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Rubric rows only: earned / total positive points, before rubric_reward.
     rubric_score: Optional[float] = None
     judge_evaluations: list[JudgeEvaluation]
@@ -402,12 +422,8 @@ def rubric_fraction(rubric: list[RubricCriterion], met: dict[str, bool]) -> floa
     return min(max(earned / total, 0.0), 1.0)
 
 
-def _extract_question_text(params: NeMoGymResponseCreateParamsNonStreaming, regex: Optional[str]) -> str:
-    """The last user message; with ``regex``, its last match's first non-empty group.
-
-    A string ``input`` is the user message itself; a content list (e.g. a row with a
-    figure) contributes its text blocks, joined with newlines.
-    """
+def _last_user_text(params: NeMoGymResponseCreateParamsNonStreaming) -> str:
+    """Return the final user message, joining text blocks when the input also contains figures."""
     last_text: Optional[str] = params.input if isinstance(params.input, str) else None
     for m in [] if isinstance(params.input, str) else params.input or []:
         if getattr(m, "role", None) == "user":
@@ -419,17 +435,18 @@ def _extract_question_text(params: NeMoGymResponseCreateParamsNonStreaming, rege
                 texts = [t for t in texts if isinstance(t, str)]
                 if texts:
                     last_text = "\n".join(texts)
-    text = (last_text or "").strip()
-    if not text or not regex:
-        return text
-    matches = list(re.finditer(regex, text, flags=re.MULTILINE | re.DOTALL))
-    if not matches:
-        return text
-    m = matches[-1]
-    for group in m.groups():
-        if isinstance(group, str) and group.strip():
-            return group.strip()
-    return m.group(0).strip()
+    return (last_text or "").strip()
+
+
+def _question_span(text: str, regex: Optional[str]) -> tuple[int, int]:
+    """Locate the last match's first nonempty capture in the original user text."""
+    if regex and (matches := list(re.finditer(regex, text, flags=re.MULTILINE | re.DOTALL))):
+        match = matches[-1]
+        for index, group in enumerate(match.groups(), start=1):
+            if group and group.strip():
+                return match.span(index)
+        return match.span()
+    return 0, len(text)
 
 
 def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
@@ -438,6 +455,13 @@ def _extract_step(req: BaseVerifyRequest) -> Optional[str]:
     if isinstance(metadata, dict) and metadata.get("step") is not None:
         return str(metadata["step"])
     return None
+
+
+@dataclass
+class _PendingJudgeCall:
+    task: asyncio.Task[NeMoGymResponse]
+    observations: RequestFailureLog
+    waiters: int = 0
 
 
 class StemJudgeResourcesServer(SimpleResourcesServer):
@@ -450,6 +474,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._pending_judge_calls: dict[tuple[str, int, str, str | None, bytes], _PendingJudgeCall] = {}
 
         if self.config.judge_endpoint_max_concurrency is not None:
             self._judge_endpoint_max_concurrency = asyncio.Semaphore(value=self.config.judge_endpoint_max_concurrency)
@@ -494,6 +519,20 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             return self.config.question_extract_regex
         return PROBLEM_EXTRACT_REGEX if self.config.extract_problem_from_prompt else None
 
+    def _judge_question(self, body: StemJudgeVerifyRequest) -> str:
+        text = _last_user_text(body.responses_create_params)
+        start, end = _question_span(text, self._question_regex())
+        if self.config.strip_boxed_answer_instruction and end == len(text):
+            # Only the instruction at the end of the *original message* can be template-added.
+            suffix = BOXED_ANSWER_SUFFIX.search(text, start)
+            if suffix:
+                raw = body.question.strip().replace("\r\n", "\n") if isinstance(body.question, str) else ""
+                instruction = suffix.group().strip()
+                before = text[: suffix.start()].rstrip().replace("\r\n", "\n")
+                if not raw.endswith(instruction) or before.endswith(raw):
+                    end = suffix.start()
+        return text[start:end].strip()
+
     async def verify(self, body: StemJudgeVerifyRequest) -> StemJudgeVerifyResponse:
         cfg = self.config
         expected = reference_of(body)
@@ -528,7 +567,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
                 if matches:
                     return await self._finish(body, expected, answer_format, "math_verified", 1.0, solution, [])
 
-        question = _extract_question_text(body.responses_create_params, self._question_regex())
+        question = self._judge_question(body)
         grade = self._grade_rubric if body.rubric else self._grade_answer
         return await observe_llm_judge_grading(lambda: grade(body, expected, answer_format, question, solution))
 
@@ -540,7 +579,10 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         )
         json_answer = self.config.verdict_format == "json"
         evaluation, text = await self._call_judge(
-            prompt, json_answer=json_answer, join_blocks=json_answer or self.config.verdict_mode == "yes_no_unresolved"
+            prompt,
+            json_answer=json_answer,
+            join_blocks=json_answer or self.config.verdict_mode == "yes_no_unresolved",
+            answer_row=body,
         )
         if json_answer:
             evaluation.judgment = parse_json_judgment(text, verdict_mode=self.config.verdict_mode)
@@ -582,7 +624,12 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         )
 
     async def _call_judge(
-        self, prompt: str, *, json_answer: bool = False, join_blocks: bool = False
+        self,
+        prompt: str,
+        *,
+        json_answer: bool = False,
+        join_blocks: bool = False,
+        answer_row: StemJudgeVerifyRequest | None = None,
     ) -> tuple[JudgeEvaluation, Optional[str]]:
         """One judge call. Returns the evaluation and the text of the judge's last message, if any."""
         cfg = self.config
@@ -597,23 +644,83 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
         msgs.append(NeMoGymEasyInputMessage(role="user", content=prompt))
         params.input = msgs
 
-        async with self._judge_endpoint_max_concurrency:
-            judge_response = await call_judge(
-                self.server_client,
-                server_name=cfg.judge_model_server.name,
-                url_path="/v1/responses",
-                json=params,
-                response_model=NeMoGymResponse,
-            )
+        judge_response = await self._judge_response(params, answer_row)
 
         if judge_response.status == "failed" or judge_response.error is not None:
             # The judge's own failure, not a verdict on the answer: mask the row (judge_failsafe).
             raise JudgeError(f"judge response failed: {judge_response.error or judge_response.status}")
         evaluation = JudgeEvaluation(responses_create_params=params, response=judge_response)
-        if judge_response.status == "incomplete":
+        if judge_response.status == "incomplete" or (
+            self.config.verdict_mode == "yes_no_unresolved"
+            and (
+                judge_response.incomplete_details is not None
+                or (
+                    judge_response.usage is not None
+                    and any(
+                        limit is not None and judge_response.usage.output_tokens > limit
+                        for limit in (params.max_output_tokens, judge_response.max_output_tokens)
+                    )
+                )
+            )
+        ):
             # A cut-off reply has no final judgement; a verdict-like line in it could be quoted text.
             return evaluation, None
         return evaluation, judge_text(judge_response, join_blocks=join_blocks)
+
+    async def _judge_response(
+        self, params: NeMoGymResponseCreateParamsNonStreaming, row: StemJudgeVerifyRequest | None
+    ) -> NeMoGymResponse:
+        server_name = self.config.judge_model_server.name
+
+        async def fetch() -> NeMoGymResponse:
+            async with self._judge_endpoint_max_concurrency:
+                return await call_judge(
+                    self.server_client,
+                    server_name=server_name,
+                    url_path="/v1/responses",
+                    json=params,
+                    response_model=NeMoGymResponse,
+                )
+
+        if not self.config.share_inflight_answer_judgments or row is None:
+            return await fetch()
+        extra = row.model_extra or {}
+        group = extra.get("_ng_group_id")
+        attempt = extra.get("_ng_group_attempt", 0)
+        if not isinstance(group, str) or not group or type(attempt) is not int or attempt < 0:
+            return await fetch()
+        # Gym binds observed calls and partial-rollout checkpoints to their owning rollout.
+        if current_verifier_invocation_id() is not None or (
+            current_rollout_id() is not None and self.server_client.checkpoint_enabled()
+        ):
+            return await fetch()
+
+        digest = hashlib.sha256(params.model_dump_json(exclude_unset=True).encode()).digest()
+        key = (group, attempt, server_name, current_model_sampling_segment(), digest)
+        pending = self._pending_judge_calls.get(key)
+        if pending is None or pending.task.done():
+            # The fetch may outlive its initiator. Each waiter receives the same physical attempt IDs.
+            with RequestFailureLog.capture() as observations:
+                pending = self._pending_judge_calls[key] = _PendingJudgeCall(
+                    asyncio.create_task(fetch()), observations
+                )
+        pending.waiters += 1
+        try:
+            return await asyncio.shield(pending.task)
+        finally:
+            caller = RequestFailureLog.current()
+            if caller is not None:
+                caller.add(pending.observations.report)
+                caller.model_operations.update(pending.observations.model_operations)
+            pending.waiters -= 1
+            if not pending.waiters:
+                if self._pending_judge_calls.get(key) is pending:
+                    del self._pending_judge_calls[key]
+                if not pending.task.done():
+                    pending.task.cancel()
+                    await asyncio.gather(pending.task, return_exceptions=True)
+                elif not pending.task.cancelled():
+                    pending.task.exception()  # Also consume errors racing the last waiter's cancellation.
 
     async def _finish(
         self,
@@ -630,6 +737,15 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             line = self._log_line(body, expected, answer_format, status, reward, judged, evaluations)
             await asyncio.to_thread(self._append_log_line, line)
         payload = body.model_dump()
+        instance = payload.get("instance_config")
+        prior_mask = payload.pop("prior_instance_mask", None)
+        if isinstance(instance, dict) and instance.get("mask_sample") is True:
+            if prior_mask == "absent":
+                instance.pop("mask_sample")
+            elif prior_mask == "false":
+                instance["mask_sample"] = False
+            elif isinstance(prior_mask, dict) and "value" in prior_mask:
+                instance["mask_sample"] = prior_mask["value"]
         # Fields this server sets; a row that carries them (e.g. one rebuilt from a rollout) must not override them.
         for key in (
             *RESPONSE_FIELDS,
@@ -642,7 +758,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             payload.pop(key, None)
         if status == "math_verified":
             payload["library_reward"] = reward
-        if self.config.verdict_mode == "yes_no_unresolved" and not body.rubric:
+        if self.config.verdict_mode == "yes_no_unresolved" and (not body.rubric or status == "judge_unparsed"):
             unknown = status in ("judge_unparsed", "judge_unresolved")
             payload.update(
                 verdict="unresolved" if unknown else ("yes" if reward else "no"),
@@ -652,7 +768,12 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             )
             if unknown:
                 # NeMo RL's loss mask reads this flag from the instance config.
-                instance = payload.get("instance_config")
+                if not isinstance(instance, dict) or "mask_sample" not in instance:
+                    payload["prior_instance_mask"] = "absent"
+                elif instance["mask_sample"] is False:
+                    payload["prior_instance_mask"] = "false"
+                elif instance["mask_sample"] is not True:
+                    payload["prior_instance_mask"] = {"value": instance["mask_sample"]}
                 payload["instance_config"] = {**(instance if isinstance(instance, dict) else {}), "mask_sample": True}
             if status == "judge_unparsed":
                 payload["failure_kind"] = JUDGE_UNPARSEABLE
@@ -683,7 +804,7 @@ class StemJudgeResourcesServer(SimpleResourcesServer):
             "ts": time.time(),
             "step": _extract_step(body),
             "id": getattr(body, "id", None) or body.uuid,
-            "question": _extract_question_text(body.responses_create_params, self._question_regex()),
+            "question": self._judge_question(body),
             "expected_answer": expected,
             "answer_format": answer_format,
             "rubric": [c.model_dump() for c in body.rubric] if body.rubric else None,

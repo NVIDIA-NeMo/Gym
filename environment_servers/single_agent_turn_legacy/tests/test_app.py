@@ -257,6 +257,20 @@ def test_legacy_adapter_preserves_task_identity_and_data():
     assert "agent_context" not in request.task.task_input.task_data
 
 
+@pytest.mark.parametrize("forward", [False, True])
+def test_group_coordinates_belong_only_to_the_opted_in_flat_verify_body(forward):
+    environment, client = _environment_server()
+    adapter = SingleAgentTurnLegacyEnvironmentServer(config=environment.config, server_client=client)
+    adapter.config.forward_verifier_group = forward
+    coordinates = {"_ng_group_id": "g", "_ng_group_attempt": 2}
+    request = adapter._episode_request_from_row(
+        {"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": {"input": "task"}} | coordinates
+    )
+    assert request.task.task_input.task_data == {}
+    verify = adapter._verify_body(request, _agent_response())
+    assert {key: verify[key] for key in coordinates if key in verify} == (coordinates if forward else {})
+
+
 def test_a_malformed_agent_context_gets_the_typed_runs_final_422() -> None:
     environment_server, client = _environment_server()
     adapter = SingleAgentTurnLegacyEnvironmentServer(config=environment_server.config, server_client=client)
@@ -507,7 +521,8 @@ def test_adapter_forwards_aggregate_metrics_to_its_own_resources_server() -> Non
     assert [(server, path) for server, path, _ in client.calls] == [("resources", "/aggregate_metrics")]
 
 
-async def test_flat_rows_and_episode_requests_project_the_same_result() -> None:
+@pytest.mark.parametrize("forward", [False, True])
+async def test_flat_rows_and_episode_requests_project_the_same_result(forward) -> None:
     legacy_environment, legacy_client = _environment_server()
     episode_environment, episode_client = _environment_server()
     legacy_adapter = SingleAgentTurnLegacyEnvironmentServer(
@@ -518,6 +533,7 @@ async def test_flat_rows_and_episode_requests_project_the_same_result() -> None:
         config=episode_environment.config,
         server_client=episode_client,
     )
+    legacy_adapter.config.forward_verifier_group = episode_adapter.config.forward_verifier_group = forward
     flat_row = {
         "_ng_task_index": 3,
         "_ng_rollout_index": 2,
