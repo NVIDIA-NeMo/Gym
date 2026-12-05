@@ -511,7 +511,9 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             }
         return NeMoGymResponse.model_validate(
             {
-                "id": f"nooa-{rollout_id}",
+                # The root agent's last model response: Gym attributes the rollout's final answer to the
+                # tokens of that call, which training needs.
+                "id": episode.terminal_response_id or f"nooa-{rollout_id}",
                 "created_at": time(),
                 "model": body.model or "nooa",
                 "object": "response",

@@ -547,3 +547,11 @@ def test_a_failed_trace_copy_is_a_gap_not_a_failed_run(tmp_path):
     assert [(gap.code, gap.detail) for gap in gaps] == [
         ("trace_artifacts_unavailable", "ConnectionError: provider gone")
     ]
+
+
+def test_the_response_id_is_the_root_agents_last_model_response():
+    episode = _episode()
+    episode.terminal_response_id = "resp_root_final"
+    assert _agent()._response(episode, _body(), "r-0").id == "resp_root_final"
+    # A rollout with no finished model response still has an id.
+    assert _agent()._response(_episode(calls=0, stop_reason="error", error="boom"), _body(), "r-0").id == "nooa-r-0"
