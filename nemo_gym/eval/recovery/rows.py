@@ -61,6 +61,7 @@ from nemo_gym.core.failure_kinds import (
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
     PROVIDER_QUOTA_EXHAUSTED,
+    ROLLOUT_ALLOCATION_ENDED,
     quota_reset_text,
 )
 from nemo_gym.core.outcome_policy import is_policy_counted_zero
@@ -204,8 +205,38 @@ def decide_recovery(
             continue
         sidecar.setdefault(identity, []).append(row)
 
+    # Check the diagnostic's policy before replacing it with the allocation-end charge. Both
+    # the original failure and the new charge must permit replay.
+    allocation_policy_stops: dict[Identity, tuple[Mapping[str, Any], OutcomeAction]] = {}
+    for identity, fact in list(managed.items()):
+        if not fact.allocation_end_failure:
+            continue
+        if not allocation_cut or budget.live_job:
+            # Extending the cap cannot authorize a diagnostic the writer still refuses to close.
+            managed[identity] = fact.model_copy(update={"pending": False})
+            continue
+        original = sidecar.get(identity, [])
+        if not original:
+            continue
+        row = original[-1]
+        kind, status = _policy_evidence(row)
+        action = _recovery_action(row, kind or row.get(FAILURE_CLASS) or "unknown", policy, http_status=status)
+        if action != OutcomeAction.RETRY:
+            allocation_policy_stops[identity] = (row, action)
+            continue
+        spent = fact.attempts + 1
+        managed[identity] = fact.model_copy(update={"attempts": spent, "pending": spent < fact.max_attempts})
+        sidecar[identity] = [
+            {
+                "_ng_task_index": identity[0],
+                "_ng_rollout_index": identity[1],
+                FAILURE_CLASS: ROLLOUT_ALLOCATION_ENDED,
+                "failure_kind": ROLLOUT_ALLOCATION_ENDED,
+            }
+        ]
+
     evidence: list[IdentityEvidence] = []
-    policy_stopped = False
+    policy_stopped = bool(allocation_policy_stops)
     masked_without_artifact: list[Identity] = []
     rerun_masked: list[RerunMaskedApproval] = []
     # Reopened by this call and not yet counted by the Store: the Store facts do not describe them.
@@ -216,6 +247,19 @@ def decide_recovery(
     # completion pass grades it again.
     saved_results: set[Identity] = set()
     for identity in sorted(expected_set):
+        if identity in allocation_policy_stops:
+            row, action = allocation_policy_stops[identity]
+            kind, status = _policy_evidence(row)
+            evidence.append(
+                IdentityEvidence(
+                    identity=identity,
+                    state=IdentityState.TERMINAL if action == OutcomeAction.FAIL else IdentityState.UNKNOWN,
+                    failure_kind=kind or row.get(FAILURE_CLASS),
+                    http_status=status,
+                    reason="the diagnostic's recovery policy does not permit replay",
+                )
+            )
+            continue
         if identity in result_rows:
             row = result_rows[identity]
             if row.get("_ng_omitted_rollout") is True:
