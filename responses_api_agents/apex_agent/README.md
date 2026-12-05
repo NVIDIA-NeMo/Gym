@@ -161,3 +161,44 @@ the apptainer start arguments contain `--net` or a `--network` option (`always` 
 a unix socket on the host that forwards to the model server, binds it into the sandbox at `/egress/policy.sock`, and
 `run_stirrup_rollout` points the client at a loopback listener that forwards to that socket. Unix sockets ignore
 network namespaces. Only plain-HTTP model endpoints are supported.
+
+## Relationship to `stirrup_agent`
+
+APEX-Agents keeps its own agent server today because `responses_api_agents/stirrup_agent` cannot execute an APEX
+episode even with an environment-provided sandbox and tools, and its model client changes observable benchmark
+behavior:
+
+- **First blockers in an episode (session seed and toolbelt):**
+  - `stirrup_agent` refuses required `MCPToolAccess` at `/v1/agent_sessions` (`422`) and supports at most one static
+    `DirectHTTPToolAccess` whose tools are fixed upfront in `body.tools`. Its sandbox bootstrap installs bare
+    `stirrup==0.1.12` (without `stirrup[mcp]` / `mcp==1.29.0`) online inside the sandbox, which also fails under
+    offline `--network=none` execution.
+  - `stirrup_agent` requires direct IP reachability to the Model Server (`sandbox_server_url(..., require_reachable=True)`)
+    and has no Unix-socket policy egress relay for `--net --network=none` Apptainer worlds.
+  - APEX exposes no host shell (`LocalShell` / `code_exec`); its toolbelt starts with six meta-tools (`list_tools`,
+    `inspect_tool`, `add_tool`, `remove_tool`, `todo_write`, `finish`), dynamically mutates `agent._active_tools` from
+    Archipelago's Streamable-HTTP MCP catalog, gates `finish` on todos, strips images for text-only models, applies
+    24k-token head/tail truncation, and checks `require_live_tool_plane` after return so a dead gateway retries as
+    `sandbox_error` instead of a scored zero.
+- **Observable model-client differences (benchmark fidelity):**
+  - `stirrup_agent`'s `DynamicMaxTokensChatCompletionsClient` dynamically clamps `max_completion_tokens` per call from
+    a `chars // 3` prompt estimate and unconditionally sends `extra_body={"chat_template_kwargs": {"enable_thinking": ...}}`
+    on every request (rejected by non-vLLM providers such as OpenAI/Gemini and alters reasoning budgets relative to the
+    APEX contract). `apex_agent` sends a fixed `max_output_tokens` (`32768`), overrides only the `.max_tokens` property
+    used by Stirrup's 70% summarizer (`context_window_client`), and sets `enable_thinking: false` only on a single
+    truncation-recovery turn.
+  - `stirrup_agent`'s `to_provider_openai_messages` strips `reasoning_content`/`thinking_blocks` and tool `name` in
+    addition to extra `ToolCall` keys; `apex_agent` strips only the extra top-level `ToolCall` keys
+    (`normalize_openai_tool_calls`) and adds three Archipelago/vLLM MCP schema patches (`allow_undefined_array_items`,
+    bare-`$ref` `type` annotation, and string-encoded argument coercion).
+  - `apex_agent` uses stock Stirrup `Agent(..., text_only_tool_responses=True)` (`role="tool"`) plus a turn-boundary
+    checkpoint hook (`CheckpointingChatCompletionsClient.on_generate_start`), rather than `NeMoAgent`'s compaction loop
+    and `LocalShell` file listing.
+- **Shared Stirrup fixes to consolidate (tracked in `#6805`):**
+  - Length-finish tolerance and thinking-overrun recovery nudge (both already implement the same recovery policy).
+  - Pydantic tool-argument validation error surfacing (`format_tool_argument_validation_error` /
+    `_install_tool_arg_error_surfacing`).
+  - Strict-schema `ToolCall` key normalization, plus MCP `$ref` `type` annotation / argument coercion once
+    `stirrup_agent` supports MCP tools.
+  - Separating `context_window_tokens` from per-call `max_completion_tokens` and gating
+    `extra_body.chat_template_kwargs` so benchmark-pinned clients and non-vLLM providers work cleanly.
