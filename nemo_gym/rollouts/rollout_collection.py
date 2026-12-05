@@ -4708,6 +4708,8 @@ executions → not run again (left to recovery)
                 with config.materialized_jsonl_fpath.open("rb") as materialized_file:
                     validate_batch([orjson.loads(line) for line in materialized_file if line.strip()])
 
+        capture_dirs = model_call_capture_dirs_from_config(global_config)
+
         def prepare_inputs(selection: Optional[TaskSelection]) -> tuple[list[dict], RunManifest]:
             input_rows = self._preprocess_rows_from_config(config, selection)
             # Materialized inputs must contain resolved agent routing for custom
@@ -4727,6 +4729,23 @@ executions → not run again (left to recovery)
                 config.model_dump(),
                 identity_client.global_config_dict,
             )
+            path = manifest_path_for(output_fpath)
+            restoring = (config.resume_from_cache or config.resubmit) and path.exists()
+            if capture_dirs or restoring:
+                run_id = manifest.run_id
+                if restoring:
+                    try:
+                        saved = RunManifest.model_validate_json(path.read_bytes())
+                    except ValueError as error:
+                        raise ConfigError(f"Cannot read recovery manifest {path}: {error}") from error
+                    if manifest.materialized_digest == saved.materialized_digest:
+                        # A run materialized without generated capture IDs must keep its original identities.
+                        return input_rows, manifest
+                    run_id = saved.run_id
+                for row in input_rows:
+                    if row.get(ROLLOUT_ID_KEY_NAME) is None:
+                        row[ROLLOUT_ID_KEY_NAME] = _shard_rollout_id(row, run_id)
+                manifest = manifest.with_materialized_rows(input_rows)
             return input_rows, manifest
 
         store = _start_or_resume_store(output_fpath, config, prepare_inputs)
@@ -4801,7 +4820,6 @@ executions → not run again (left to recovery)
             input_jsonl_fpath=config.input_jsonl_fpath,
             model_server_config=lambda: identity_client.global_config_dict,
         )
-        capture_dirs = model_call_capture_dirs_from_config(global_config)
         # The post-run health check times failed rollouts from the same captures.
         self._health_capture_dirs = capture_dirs
         observability_enabled = observability_enabled_from_config(global_config)
