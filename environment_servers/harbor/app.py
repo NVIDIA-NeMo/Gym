@@ -1897,6 +1897,12 @@ class HarborEnvironmentServer(
             verifier_network_policy = self._verifier_network_policy(task)
         except ValueError as exc:
             raise HTTPException(422, f"Task {task.task_id!r} [verifier] network policy: {exc}") from exc
+        # The agent phase's policy is as static: `_sandbox_spec` applies it when the agent's sandbox is created, and one
+        # the deployment cannot apply is refused here, terminally, not as a sandbox setup failure that is retried.
+        try:
+            self._agent_network_policy(task)
+        except ValueError as exc:
+            raise HTTPException(422, f"Task {task.task_id!r} agent network policy: {exc}") from exc
         shared_turns = [turn.name for turn in task.turns if not self._turn_separate(task, turn)]
         if verifier_network_policy is not None and (not separate or shared_turns):
             raise HTTPException(

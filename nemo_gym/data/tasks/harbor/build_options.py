@@ -41,8 +41,9 @@ class BuildOptions:
     images are pushed under (default: the ``NEMO_GYM_BUILD_REPOSITORY`` variable; unset keeps them local
     in the Docker daemon). ``platform`` is passed to the tool (default ``linux/amd64``). With ``enabled``
     false nothing is built, and the tasks that need a build are skipped with the loader's message. With
-    ``force``, a task's Dockerfile is built even when the task declares ``[environment].docker_image``, as
-    Harbor's ``--force-build`` does, and the task then runs the built image.
+    ``force``, a task's Dockerfile is built even when the task declares ``[environment].docker_image`` or, for a task
+    without Compose, the file is in pull or overlay mode, as Harbor's ``--force-build`` does, and the task then runs
+    the built image.
     """
 
     enabled: bool = True

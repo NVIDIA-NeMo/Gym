@@ -1,0 +1,13 @@
+# RSI Bench (https://github.com/scaleapi/rsi-benchmark, MIT): 47 open-ended AI research tasks as Harbor task folders,
+# each scored by a continuous metric against its own baseline. `python -m benchmarks.rsi_bench.prepare` writes the task
+# folders at the pinned commit into this folder (they and the records prepare writes are gitignored);
+# `gym eval run rsi_bench ...` then resolves the entry name to this folder, and `benchmarks/rsi_bench/score.py` turns the
+# rollouts into the leaderboard's normalized score.
+[gym]
+type = "benchmark"
+domain = "agent"
+license = "MIT"
+
+[gym.defaults]
+# The leaderboard reports the mean of 3 attempts per task.
+num_repeats = 3
