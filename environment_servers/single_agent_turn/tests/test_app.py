@@ -2064,6 +2064,146 @@ async def test_a_stopped_run_is_verified_and_its_result_keeps_the_stop_marker(ac
     assert result.result.response.metadata == {ROLLOUT_STOP_METADATA_KEY: '{"reason":"budget"}'}
 
 
+def _budget_cut_episode(
+    *,
+    roots: list[tuple[int | None, str | None]],
+    status: str = "incomplete",
+    metadata: dict[str, str] | None = None,
+    verifier_timeouts: Any = None,
+):
+    """A run whose top-level invocations, one per ``(activation_id, error_type)``, ended as given."""
+    environment, client = _environment_server()
+    response = _agent_response().model_dump(mode="json")
+    response.update(status=status, metadata={"agent_timeout_sec": "1800.0"} if metadata is None else metadata)
+    client.responses[2] = _Response(response)
+    close_body = orjson.loads(client.responses[3].body)
+    close_body["agent_observations"] = {
+        "source": "opencode",
+        "records": [
+            {
+                "kind": "agent_invocation",
+                "invocation_id": f"root-{activation}",
+                "activation_id": activation,
+                "error_type": error_type,
+            }
+            for activation, error_type in roots
+        ],
+        "gaps": [],
+    }
+    client.responses[3] = _Response(close_body)
+    verification = orjson.loads(client.responses[4].body)
+    verification.update(response=response, reward=0.0)
+    if verifier_timeouts is not None:
+        verification["timeouts"] = verifier_timeouts
+    client.responses[4] = _Response(verification)
+    return environment
+
+
+@pytest.mark.parametrize("activation", [1, None], ids=["stepped-session", "plain-session"])
+async def test_a_run_cut_at_its_agent_budget_is_scored_with_a_model_outcome_timeout(activation: int | None) -> None:
+    """The row names the cut, so rollout health counts the timeout and does not flag the call it cancelled. A plain
+    OpenCode session records its top-level invocation without an activation id."""
+    from nemo_gym.rollouts.health.checks import _has_model_outcome_timeout
+    from nemo_gym.rollouts.health.timeouts import TimeoutEvent, _timeout_events
+
+    environment = _budget_cut_episode(roots=[(activation, "timeout")])
+
+    result = await environment.run_request(_request())
+
+    assert result.failure is None
+    row = result.result.model_dump(mode="json")
+    assert row["reward"] == 0.0
+    assert row["timeouts"] == [
+        {
+            "event_id": f"{result.episode_id.capture_key}:agent-budget",
+            "limit": "agent.timeout_sec",
+            "enforcer": environment.config.agent_server.name,
+            "evidence": "internal",
+            "model_outcome": True,
+            "configured_s": 1800.0,
+        }
+    ]
+    assert _timeout_events(row) == (
+        [TimeoutEvent.model_validate(row["timeouts"][0])],
+        0,
+    )
+    assert _has_model_outcome_timeout(row)
+
+
+async def test_a_stirrup_wall_time_stop_is_not_taken_as_a_budget_cut() -> None:
+    """Stirrup reports any SIGTERM without a stop marker as ``wall_time``, also one that came before its deadline."""
+    environment = _budget_cut_episode(roots=[], metadata={"stop_reason": "wall_time", "agent_timeout_sec": "12600"})
+
+    result = await environment.run_request(_request())
+
+    assert "timeouts" not in result.result.model_dump(mode="json")
+
+
+async def test_a_verifier_timeout_event_is_kept_beside_the_agent_budget_cut() -> None:
+    own = {"event_id": "verify", "limit": "verifier", "enforcer": "resources", "evidence": "internal"}
+    environment = _budget_cut_episode(roots=[(1, "timeout")], verifier_timeouts=[own])
+
+    result = await environment.run_request(_request())
+
+    assert [event["event_id"] for event in result.result.model_dump(mode="json")["timeouts"]] == [
+        "verify",
+        f"{result.episode_id.capture_key}:agent-budget",
+    ]
+
+
+async def test_a_malformed_verifier_timeouts_value_is_kept_as_one_entry() -> None:
+    environment = _budget_cut_episode(roots=[(1, "timeout")], verifier_timeouts="not a list")
+
+    result = await environment.run_request(_request())
+
+    timeouts = result.result.model_dump(mode="json")["timeouts"]
+    assert timeouts[0] == "not a list"
+    assert timeouts[1]["event_id"] == f"{result.episode_id.capture_key}:agent-budget"
+
+
+@pytest.mark.parametrize(
+    ("roots", "status"),
+    [
+        ([(1, None)], "incomplete"),
+        ([(1, "agent_error")], "incomplete"),
+        ([(1, "timeout")], "completed"),
+        ([(1, "timeout"), (2, None)], "incomplete"),
+    ],
+    ids=["no-cut", "other-error", "completed-run", "earlier-activation-cut"],
+)
+async def test_a_run_not_cut_at_its_agent_budget_carries_no_timeout_event(
+    roots: list[tuple[int, str | None]], status: str
+) -> None:
+    environment = _budget_cut_episode(roots=roots, status=status)
+
+    result = await environment.run_request(_request())
+
+    assert "timeouts" not in result.result.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [{"ng_rollout_stop": '{"reason":"operator_stop"}'}, {"ng_task_end_stop": "unconfirmed"}],
+    ids=["stop-request", "task-end-stop"],
+)
+async def test_a_run_a_stop_ended_is_not_a_budget_cut(stop: dict[str, str]) -> None:
+    """A stopped harness can record its top-level invocation as timed out; the stop, not the budget, ended it."""
+    environment = _budget_cut_episode(roots=[(1, "timeout")], metadata={"agent_timeout_sec": "1800.0"} | stop)
+
+    result = await environment.run_request(_request())
+
+    assert "timeouts" not in result.result.model_dump(mode="json")
+
+
+async def test_only_the_last_activation_of_a_continued_session_names_the_cut() -> None:
+    environment = _budget_cut_episode(roots=[(1, None), (2, "timeout")])
+
+    result = await environment.run_request(_request())
+
+    [event] = result.result.model_dump(mode="json")["timeouts"]
+    assert event["limit"] == "agent.timeout_sec"
+
+
 @pytest.mark.parametrize("raw", ["not valid JSON", '{"failure_kind":"unregistered_error"}'])
 async def test_invalid_outcome_is_retained_without_grading_or_retry(raw: str) -> None:
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
