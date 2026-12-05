@@ -33,6 +33,11 @@ repos:
       args: ["check", "--select", "I", "--fix"]
     - id: ruff-format
 
+  - repo: https://github.com/NVIDIA-NeMo/FW-CI-templates
+    rev: 60ab30e64eef6e68648a3c6c31c7521ac686420b
+    hooks:
+    - id: guardwords-check
+
   - repo: local
     hooks:
       - id: no-underscore-md
@@ -57,9 +62,25 @@ repos:
         additional_dependencies: [pyyaml]
         files: ^resources_servers/.*/configs/.*\.yaml$
         pass_filenames: true
+      - id: check-manifest-selection-fields
+        name: Require selection fields in manifests
+        language: python
+        entry: python scripts/check_manifest_selection_fields.py
+        additional_dependencies: [pyyaml]
+        files: ^(benchmarks|environments)/.*manifest\.yaml$
+        pass_filenames: true
       - id: update-readme-table
         name: Update environment list in README
         language: python
         entry: python scripts/update_env_list.py
         additional_dependencies: [pyyaml]
+        pass_filenames: false
+        require_serial: true
         files: ^README\.md$|^benchmarks/.*/config\.yaml$|^resources_servers/.*/configs/.*\.yaml$|^responses_api_agents/.*/configs/.*\.yaml$
+      - id: import-linter
+        name: Check package layering (import-linter)
+        language: python
+        entry: lint-imports
+        additional_dependencies: ["import-linter==2.15"]
+        files: ^nemo_gym/.*\.py$|^pyproject\.toml$
+        pass_filenames: false

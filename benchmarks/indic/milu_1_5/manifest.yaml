@@ -1,0 +1,55 @@
+name: indic/milu_1_5
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: Zero-shot generated-answer evaluation on the multilingual MILU-1.5 benchmark
+modality:
+- text
+licensing: CC-BY-4.0
+authors:
+- anushaknvidia
+maintainers:
+- anushaknvidia
+capabilities:
+- knowledge
+- knowledge/factual_knowledge
+- knowledge/expert_knowledge
+- knowledge/cultural_knowledge
+- multilingual_and_multicultural
+- multilingual_and_multicultural/cultural_adaptation
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+domains:
+- general
+- language_linguistics
+- humanities
+primary_metric: unknown
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: mcqa
+agent_server: simple_agent
+datasets:
+- name: milu_1_5
+  type: benchmark
+  jsonl_fpath: benchmarks/indic/milu_1_5/data/milu_1_5_benchmark.jsonl
+  prepare_script: benchmarks/indic/milu_1_5/prepare.py
+  prompt_config: benchmarks/indic/milu_1_5/prompts/default.yaml
+  num_repeats: 1
+model_server: policy_model
+grading_mode: boxed_and_normalized
+canonical_split: test
+standard_prompt_config: benchmarks/indic/milu_1_5/prompts/default.yaml
+adopted_from:
+  source: https://huggingface.co/datasets/ai4bharat/MILU-1.5
+  ref: d8a3cc2b4223989399adef5c2685915099e371a5  # pragma: allowlist secret
+  reconciled: '2026-10-14'
+lifecycle: active

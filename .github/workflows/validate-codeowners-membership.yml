@@ -1,0 +1,40 @@
+name: Validate CODEOWNERS Membership
+
+# Scheduled (not per-PR, not part of cicd-main.yml) check: every user/team
+# referenced in .github/CODEOWNERS — enforced and `# suggest:` lines alike,
+# teams expanded to their full current membership — must be a current
+# NVIDIA-NeMo org member. Alerts Slack on failure, since a scheduled run has
+# no PR author around to notice a red X on its own.
+#
+# Deliberately kept independent of cicd-main.yml rather than added as a job
+# there: this is a CODEOWNERS/org-membership hygiene check, unrelated to
+# whether the code/build/tests are healthy. Folding it into
+# Nemo_CICD_Test's gate would mean a departed org member turns the *entire*
+# nightly CICD run red — the same signal as "the build broke" — which
+# conflates two unrelated failure categories and would mislead anyone
+# glancing at CI status. Kept as its own file so it has its own run
+# history, its own schedule, and never affects cicd-main.yml's status.
+#
+# Implementation lives in NVIDIA-NeMo/FW-CI-templates. See that repo's
+# .github/workflows/_validate_codeowners_membership.yml. Team expansion
+# requests a short-lived members:read App token from the organization's OIDC
+# exchange service, so the calling job grants id-token: write.
+
+on:
+  schedule:
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-codeowners-membership:
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_validate_codeowners_membership.yml@03b8dbf75a54aa539e1af6c1ca8c565540a02b7b
+    permissions:
+      contents: read
+      id-token: write
+    secrets:
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
+      ROSTER_TOKEN: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      SLACK_TEAM_CHANNEL_WEBHOOK: ${{ secrets.SLACK_TEAM_CHANNEL_WEBHOOK }}

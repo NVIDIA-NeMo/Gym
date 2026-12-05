@@ -14,25 +14,30 @@
 # limitations under the License.
 import asyncio
 import logging
-from typing import Any, Literal
+import re
+from typing import Any, ClassVar, Literal
 
 from aiohttp import ClientTimeout
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
-from nemo_gym.base_resources_server import (
-    BaseResourcesServerConfig,
-    BaseRunRequest,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
-    SimpleResourcesServer,
-)
-from nemo_gym.config_types import Domain, ModelServerRef
-from nemo_gym.openai_utils import (
+from nemo_gym.config import Domain, ModelServerRef
+from nemo_gym.core import (
+    JUDGE_NO_VERDICT,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.server_utils import get_response_json
+from nemo_gym.server_runtime import (
+    BaseResourcesServerConfig,
+    BaseRunRequest,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    ReverifyMode,
+    SimpleResourcesServer,
+    observe_llm_judge_grading,
+)
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import call_judge, record_parsed_judge_verdict, record_rejected_judge_reply
 from resources_servers.arena.arena import (
     _extract_thinking_content,
     _extract_verdict,
@@ -48,6 +53,7 @@ logger = logging.getLogger(__name__)
 
 
 class ArenaResourcesServerConfig(BaseResourcesServerConfig):
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     model_config = ConfigDict(extra="forbid")
 
     num_workers: int | None  # Number of resources-server worker processes; null uses framework behavior.
@@ -71,7 +77,7 @@ class ArenaResourcesServerConfig(BaseResourcesServerConfig):
     # lmarena_v3 treats both-bad as a tie; lmarena_v2 excludes it.
     score_both_bad_as_tie: bool
     # lmarena_v2 uses Bradley-Terry; lmarena_v3 uses reference-length style control.
-    style_control_method: Literal["bradley_terry", "reference_length"]
+    style_control_method: Literal["bradley_terry", "reference_length", "none"]
     # Accepted policy/reference token ratio for reference-length style control.
     style_length_ratio_range: tuple[float, float] | None
     # Optional lmarena_v3 short-reference rule; both limits must be set to enable it.
@@ -89,6 +95,9 @@ class ArenaResourcesServerConfig(BaseResourcesServerConfig):
     judge_system_message_by_category: dict[str, str]
     # Per-request timeout for judge API calls in seconds.
     judge_timeout_secs: float = Field(gt=0)
+    # Judge calls per game while its reply holds no verdict (empty, filtered, cut or without a label). A judge
+    # sometimes returns an empty reply that the same prompt answers when asked again.
+    judge_max_attempts_per_game: int = Field(default=3, ge=1)
     tokenizer_model: str
     bootstrap_rounds: int = Field(ge=1)
     bootstrap_seed: int
@@ -177,8 +186,8 @@ class ArenaResourcesServer(SimpleResourcesServer):
         }
         body.prompt_slices = prompt_slices
 
-        # Automatic model-name matching is enabled only for lmarena_v3.
-        if self.config.style_control_method == "reference_length":
+        # Detect baseline self-comparisons.
+        if body.category in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"}:
             body.self_comparison = body.self_comparison or self._is_self_comparison(body)
 
         # Skip judging when the evaluated model also supplied the baseline answer.
@@ -202,9 +211,9 @@ class ArenaResourcesServer(SimpleResourcesServer):
                 games=None,
             )
 
-        # lmarena_v3 scores truncated responses as zero without spending judge tokens.
+        # LMArena v3/v4 and Vision Arena score truncated policy outputs zero.
         if (
-            self.config.style_control_method == "reference_length"
+            body.category in {"lmarena_v3", "lmarena_v4", "vision_arena_v1"}
             and body.response.incomplete_details
             and body.response.incomplete_details.reason == "max_output_tokens"
         ):
@@ -232,25 +241,91 @@ class ArenaResourcesServer(SimpleResourcesServer):
             self.config.judge_system_message_by_category.get(body.category or "") or self.config.judge_system_message
         )
 
-        # Run both game orderings concurrently to reduce latency.
-        game1, game2 = await asyncio.gather(
-            self._run_judge_game(body.question, policy_answer, body.baseline_answer, system_message, prompt_template),
-            self._run_judge_game(body.question, body.baseline_answer, policy_answer, system_message, prompt_template),
-        )
+        images = []
+        if body.category == "vision_arena_v1":
+            for message in body.responses_create_params.model_dump()["input"]:
+                content = message.get("content")
+                if isinstance(content, list):
+                    images.extend(part for part in content if part.get("type") == "input_image")
+            if not images:
+                raise ValueError("vision_arena_v1 requires prompt images")
 
-        # Game 1: policy is A. Game 2: policy is B.
-        # Strong verdicts (>>) are counted `verdict_weight` times.
-        weight = self.config.verdict_weight
-        scores = _weighted_scores_as_a(game1.verdict, weight) + _weighted_scores_as_b(game2.verdict, weight)
-        reward = sum(scores) / len(scores)
+        # Game 1 puts the policy answer first, game 2 the baseline answer.
+        pairs = [(policy_answer, body.baseline_answer), (body.baseline_answer, policy_answer)]
 
-        return ArenaVerifyResponse(
-            **body.model_dump(),
-            reward=reward,
-            policy_answer=policy_answer,
-            policy_reasoning=policy_reasoning,
-            games=[game1, game2],
-        )
+        async def play(indexes: list[int]) -> list[ArenaGame]:
+            # Run the games concurrently to reduce latency. If one fails, the others are cancelled and awaited
+            # before the failure propagates, so none keeps a judge slot after the row is returned.
+            games = [
+                asyncio.ensure_future(
+                    self._run_judge_game(body.question, *pairs[index], system_message, prompt_template, images=images)
+                )
+                for index in indexes
+            ]
+            try:
+                return list(await asyncio.gather(*games))
+            except BaseException:
+                for game in games:
+                    game.cancel()
+                await asyncio.gather(*games, return_exceptions=True)
+                raise
+
+        async def grade() -> ArenaVerifyResponse:
+            games = await play([0, 1])
+            # A game without a verdict (output cut at its token cap, filtered, empty or without a label) is asked
+            # again, up to judge_max_attempts_per_game calls in all: the same prompt often gets a verdict next time.
+            for _ in range(self.config.judge_max_attempts_per_game - 1):
+                retry = [index for index, game in enumerate(games) if game.verdict is None]
+                if not retry:
+                    break
+                for index, game in zip(retry, await play(retry)):
+                    games[index] = game
+            game1, game2 = games
+
+            # A game still without a verdict is a judge fault, not a policy loss. The row stays in the run with
+            # reward 0: the win rates leave it out and count it as a failed rollout, which max_rollout_failure_rate
+            # bounds. A failed judge call still raises, and judge_failsafe masks that row for re-judging.
+            if missing := [
+                f"game {index} ({self._describe_missing_verdict(game.response)})"
+                for index, game in enumerate(games, start=1)
+                if game.verdict is None
+            ]:
+                return ArenaVerifyResponse(
+                    **body.model_dump(),
+                    reward=0.0,
+                    failure_kind=JUDGE_NO_VERDICT,
+                    failure_reason="The judge gave no verdict for " + " and ".join(missing),
+                    policy_answer=policy_answer,
+                    policy_reasoning=policy_reasoning,
+                    games=games,
+                )
+
+            # Game 1: policy is A. Game 2: policy is B.
+            # Strong verdicts (>>) are counted `verdict_weight` times.
+            weight = self.config.verdict_weight
+            scores = _weighted_scores_as_a(game1.verdict, weight) + _weighted_scores_as_b(game2.verdict, weight)
+            reward = sum(scores) / len(scores)
+
+            return ArenaVerifyResponse(
+                **body.model_dump(),
+                reward=reward,
+                policy_answer=policy_answer,
+                policy_reasoning=policy_reasoning,
+                games=[game1, game2],
+            )
+
+        return await observe_llm_judge_grading(grade)
+
+    @staticmethod
+    def _describe_missing_verdict(response: NeMoGymResponse) -> str:
+        """Why a judge reply holds no verdict, for the failure reason."""
+        if response.incomplete_details and response.incomplete_details.reason:
+            return f"judge output incomplete: {response.incomplete_details.reason}"
+        if response.status not in (None, "completed"):
+            return f"judge response status {response.status}"
+        if not response.output:
+            return "judge output empty"
+        return "no verdict label in the judge output"
 
     def _is_self_comparison(self, body: ArenaVerifyRequest) -> bool:
         if not body.baseline_model:
@@ -301,6 +376,8 @@ class ArenaResourcesServer(SimpleResourcesServer):
         answer_b: str,
         system_message: str,
         prompt_template: str,
+        *,
+        images: list[dict[str, Any]] | None = None,
     ) -> ArenaGame:
         """Run one judge game comparing answer_a against answer_b for the given question.
 
@@ -318,33 +395,22 @@ class ArenaResourcesServer(SimpleResourcesServer):
             )
             responses_create_params.input = [
                 NeMoGymEasyInputMessage(role="system", content=system_message),
-                NeMoGymEasyInputMessage(role="user", content=judge_prompt),
+                NeMoGymEasyInputMessage.model_validate(
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": judge_prompt}, *images] if images else judge_prompt,
+                    }
+                ),
             ]
 
-            try:
-                response = await self.server_client.post(
-                    server_name=config.judge_model_server.name,
-                    url_path="/v1/responses",
-                    json=responses_create_params,
-                    timeout=ClientTimeout(total=config.judge_timeout_secs),
-                )
-                judge_response = NeMoGymResponse.model_validate(await get_response_json(response))
-            except Exception as exc:
-                logger.warning("Judge call failed (question skipped): %s", exc)
-                return ArenaGame(
-                    responses_create_params=responses_create_params,
-                    response=NeMoGymResponse(
-                        id="error",
-                        created_at=0.0,
-                        model="",
-                        object="response",
-                        output=[],
-                        parallel_tool_calls=False,
-                        tool_choice="none",
-                        tools=[],
-                    ),
-                    verdict=None,
-                )
+            judge_response = await call_judge(
+                self.server_client,
+                server_name=config.judge_model_server.name,
+                url_path="/v1/responses",
+                json=responses_create_params,
+                response_model=NeMoGymResponse,
+                timeout=ClientTimeout(total=config.judge_timeout_secs),
+            )
 
             verdict: str | None = None
             if judge_response.output:
@@ -352,7 +418,17 @@ class ArenaResourcesServer(SimpleResourcesServer):
                 if last_output.type == "message" and last_output.content:
                     last_content = last_output.content[-1]
                     if last_content.type == "output_text":
-                        verdict = _extract_verdict(last_content.text)
+                        verdict_text = last_content.text
+                        if images:
+                            # The published VisionArena prompt includes spaces inside verdict labels.
+                            verdict_text = re.sub(r"\s+", "", verdict_text)
+                        verdict = _extract_verdict(verdict_text)
+
+            if verdict is not None:
+                record_parsed_judge_verdict()
+            else:
+                # The reply stays a dependency of the grade; a game asked again completes only with a parsed verdict.
+                record_rejected_judge_reply()
 
             return ArenaGame(
                 responses_create_params=responses_create_params,
@@ -371,3 +447,6 @@ class ArenaResourcesServer(SimpleResourcesServer):
 
 if __name__ == "__main__":
     ArenaResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = ArenaResourcesServer.run_webserver()  # noqa: F401

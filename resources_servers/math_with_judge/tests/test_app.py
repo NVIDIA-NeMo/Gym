@@ -16,15 +16,18 @@ import asyncio
 import json
 import multiprocessing as mp
 from copy import deepcopy
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from math_verify.errors import TimeoutException
-from pytest import approx, fixture, raises, skip
+from pytest import approx, fixture, mark, raises, skip
+from sympy import sympify
 
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.judge import JudgeError
-from nemo_gym.openai_utils import (
+from nemo_gym.client import ServerClient
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import (
+    JUDGE_UNPARSEABLE,
+    VERIFIER_ERROR,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputItem,
@@ -32,14 +35,21 @@ from nemo_gym.openai_utils import (
     NeMoGymResponseOutputRefusal,
     NeMoGymResponseOutputText,
     NeMoGymResponseReasoningItem,
+    NgFailureEvent,
 )
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.server_runtime import ReverifyMode
+from nemo_gym.telemetry import ResourcesOperation
+from nemo_gym.verification import JudgeError, is_judge_failure, judge_failsafe
 from resources_servers.math_with_judge.app import (
     JudgeEvaluation,
     LibraryJudgeMathResourcesServer,
     LibraryJudgeMathResourcesServerConfig,
     LibraryJudgeMathVerifyRequest,
+    LibraryVerifierError,
+    LibraryVerifierTimeout,
     _extract_last_boxed_answer,
+    _extract_unboxed_answer_candidate,
+    _prepare_format_tolerant_response,
     _run_math_verify,
 )
 
@@ -81,6 +91,31 @@ def _sleeping_library_verifier_process(result_connection: Any) -> None:
 
     try:
         time.sleep(60)
+    finally:
+        result_connection.close()
+
+
+def _extract_adversarial_answers(result_connection: Any) -> None:
+    try:
+        response = "x" + " " * 64_000 + "y"
+        result_connection.send(
+            [_extract_unboxed_answer_candidate(prefix + response) for prefix in ("", "Answer: ", "उत्तर: ")]
+            + [
+                _extract_unboxed_answer_candidate(prefix + " " * 64_000 + "by substitution")
+                for prefix in ("Answer", "**Answer**", "उत्तर")
+            ]
+            + [_extract_unboxed_answer_candidate("Answer: not 18\n" * 64_000)]
+        )
+    finally:
+        result_connection.close()
+
+
+def _verify_tolerant_answer_in_process(config: dict, generated: str, result_connection: Any) -> None:
+    server = LibraryJudgeMathResourcesServer(
+        config=LibraryJudgeMathResourcesServerConfig(**config), server_client=MagicMock(spec=ServerClient)
+    )
+    try:
+        result_connection.send(asyncio.run(server._verify_answer("question", "14", generated)))
     finally:
         result_connection.close()
 
@@ -167,6 +202,236 @@ class TestApp:
         assert _extract_last_boxed_answer(r"\boxed{ exact text }") == " exact text "
         assert _extract_last_boxed_answer(r"\boxed{unclosed") is None
 
+    async def test_reverify_mode(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        assert await resources_server.get_reverify_mode() == ReverifyMode.STATELESS
+
+    def test_extract_unboxed_answer_candidate(self) -> None:
+        assert _extract_unboxed_answer_candidate("Work\n**Answer:** 18") == "18"
+        assert _extract_unboxed_answer_candidate("Work\n### Final answer\n\\(\\frac{1}{2}\\)") == r"\(\frac{1}{2}\)"
+        assert _extract_unboxed_answer_candidate("गणना\n**उत्तर:** 42") == "42"
+        assert _extract_unboxed_answer_candidate("इसलिए उत्तर है 1।") == "1"
+        assert _extract_unboxed_answer_candidate("इस प्रकार न्यूनतम मान 9 है।") == "इस प्रकार न्यूनतम मान 9 है"
+        assert _extract_unboxed_answer_candidate("<|THINK|>work</|THINK|>\n18") == "18"
+        assert _extract_unboxed_answer_candidate("A long response with no separately stated value at all.") is None
+
+    def test_prepare_format_tolerant_response(self) -> None:
+        assert _prepare_format_tolerant_response(r"\boxed{१८}") == r"\boxed{18}"
+        assert _prepare_format_tolerant_response("Final answer\n$$\n\\boxed{\\dfrac{९}{२५६}\n$$") == (
+            "Final answer\n$$\n\\boxed{\\dfrac{9}{256}}$$"
+        )
+        assert _prepare_format_tolerant_response(r"\boxed{\frac{1}{2}}") == r"\boxed{\frac{1}{2}}"
+
+    def test_adversarial_answer_extraction_is_bounded(self) -> None:
+        if "fork" not in mp.get_all_start_methods():
+            skip("This regression test requires fork.")
+        ctx = mp.get_context("fork")
+        parent, child = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_extract_adversarial_answers, args=(child,))
+        process.start()
+        child.close()
+        try:
+            # A process deadline catches event-loop-blocking regex regressions
+            # without hanging the test worker. The old cleanup takes tens of seconds.
+            assert parent.poll(3.0), "Answer extraction blocked on whitespace or repeated negated labels"
+            assert parent.recv() == [None] * 7
+        finally:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=1.0)
+            parent.close()
+
+    @mark.parametrize(
+        ("generated", "expected", "reward", "extracted"),
+        [
+            ("Answer: 18 (since x must be positive)", "18", 1.0, "18"),
+            ("उत्तर: 18 सेमी", "18", 1.0, "18"),
+            ("Answer: 18\nCorrection.\nउत्तर: 19 सेमी", "18", 0.0, "19"),
+            ("Answer: 18\nCorrection.\nउत्तर: 19 सेमी", "19", 1.0, "19"),
+            ("Intermediate $18$\nFinal answer: 19 (not $18$)", "18", 0.0, "19"),
+            ("Intermediate $18$\nFinal answer: 19 (not $18$)", "19", 1.0, "19"),
+            ("Final Answer\n$$\n\\frac{1}{2}\n$$", r"\frac{1}{2}", 1.0, "1/2"),
+            ("### Final Answer\n\\[\n\\frac{1}{2}\n\\]", r"\frac{1}{2}", 1.0, "1/2"),
+            ("Intermediate $18$\nFinal Answer\n$$\n19\n$$", "18", 0.0, "19"),
+            ("Intermediate $18$\nFinal Answer\n$$\n19\n$$", "19", 1.0, "19"),
+            ("Work\n$$\n\\frac{1}{2}\n$$", r"\frac{1}{2}", 1.0, "1/2"),
+            ("Work\n\\[\n\\frac{1}{2}\n\\]", r"\frac{1}{2}", 1.0, "1/2"),
+            ("We check the answer by substitution:\n2 * 3 = 6\nHence x = 3.", "3", 1.0, "3"),
+            ("We check the answer by substitution:\n2 * 3 = 6\nHence x = 3.", "6", 0.0, "3"),
+            ("Answer by substitution:\n2 * 3 = 6\nHence x = 3.", "3", 1.0, "3"),
+            ("Answer: p - q", "p - q", 1.0, "p - q"),
+            ("Answer: (3, 4)", "(3,4)", 1.0, "Interval.open(3, 4)"),
+            ("Answer: (0, 1]", "(0,1]", 1.0, "Interval.Lopen(0, 1)"),
+            ("- Answer: 18", "18", 1.0, "18"),
+            ("- Answer: 18", "-18", 0.0, "18"),
+            ("Answer: $3$ and $4$", "3,4", 1.0, "{3, 4}"),
+            ("Work\n$3$ and $4$", "3,4", 1.0, "{3, 4}"),
+            ("Intermediate $18$\nFinal Answer\n$$\n19", "18", 0.0, None),
+            ("Intermediate $18$\nFinal Answer\n$$\n$$", "18", 0.0, None),
+            ("Intermediate $18$\nFinal Answer\n" + "x" * 513 + "\n18", "18", 0.0, None),
+            ("Answer: 18\nCorrection.\nउत्तर: 19", "18", 0.0, "19"),
+            ("Answer: 18\nCorrection.\nउत्तर: 19", "19", 1.0, "19"),
+            ("Intermediate $18$\nFinal answer: no solution", "18", 0.0, None),
+            ("Intermediate $18$\nFinal answer: $19$", "19", 1.0, "19"),
+            ("Intermediate $18$\n19", "18", 0.0, "19"),
+            ("Intermediate $18$\n19", "19", 1.0, "19"),
+        ],
+    )
+    async def test_tolerant_verifier_grades_only_selected_unboxed_answer(
+        self,
+        config: LibraryJudgeMathResourcesServerConfig,
+        generated: str,
+        expected: str,
+        reward: float,
+        extracted: str | None,
+    ) -> None:
+        server_client = MagicMock(spec=ServerClient)
+        server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True}),
+            server_client=server_client,
+        )
+        # Exercise the production symbolic verifier, not a mocked reward.
+        actual_reward, actual_extracted, library_reward, judge = await server._verify_answer(
+            "question", expected, generated
+        )
+        assert actual_reward == library_reward == reward
+        if extracted is not None:
+            assert actual_extracted == extracted
+        else:
+            # math-verify can interpret prose as a symbolic product; it must
+            # never recover the discarded intermediate value.
+            assert actual_extracted != "18"
+        assert judge is None
+        server_client.post.assert_not_called()
+
+    @mark.parametrize(
+        "generated",
+        [
+            "Answer: - 18",
+            "Answer - 18",
+            "Answer:\n- 18",
+            "**Answer:** **- 18**",
+            "उत्तर: - १८",
+            "- Answer: - 18",
+            "* Answer: - 18",
+            "Work\n- 18",
+            "Answer: - 18 cm",
+        ],
+    )
+    @mark.parametrize(("expected", "reward"), [("-18", 1.0), ("18", 0.0)])
+    async def test_tolerant_verifier_preserves_spaced_unary_minus(self, config, generated, expected, reward):
+        server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        assert await server._verify_answer("question", expected, generated) == (reward, "-18", reward, None)
+
+    @mark.parametrize(
+        "correction",
+        ["Correction: the answer is 19.", "After recalculating, the final answer is 19."],
+    )
+    @mark.parametrize(("expected", "reward"), [("18", 0.0), ("19", 1.0)])
+    async def test_tolerant_verifier_uses_later_explicit_correction(self, config, correction, expected, reward):
+        server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        assert await server._verify_answer("question", expected, "Answer: 18\n" + correction) == (
+            reward,
+            "19",
+            reward,
+            None,
+        )
+
+    @mark.parametrize(
+        ("generated", "selected", "incidental"),
+        [
+            ("Final answer: 18, since the result is divisible by 3", "18", "3"),
+            ("Answer: 19\nWe verified the answer is not 18.", "19", "18"),
+            ("Answer: 19\nIf the answer is 18, the equation would not hold.", "19", "18"),
+            ("Answer: 19\nSuppose the result is 18 for a contradiction.", "19", "18"),
+            ("Answer: 19\nCorrection: the answer is not 18.", "19", "18"),
+            ("Answer: 19\nAfter recalculating, the final answer is not 18.", "19", "18"),
+            ("Answer: 19\nThe answer is not 18.", "19", "18"),
+            ("Answer: 19\nCorrection: if the answer is 18, a contradiction follows.", "19", "18"),
+            ("Answer: 19\nCorrection: the answer is possibly 18.", "19", "18"),
+        ],
+    )
+    @mark.parametrize("use_incidental_reference", [False, True])
+    async def test_tolerant_verifier_ignores_nonanswer_statements(
+        self, config, generated, selected, incidental, use_incidental_reference
+    ):
+        client = MagicMock(spec=ServerClient)
+        server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True}),
+            server_client=client,
+        )
+        expected = incidental if use_incidental_reference else selected
+        reward = 0.0 if use_incidental_reference else 1.0
+        assert await server._verify_answer("question", expected, generated) == (reward, selected, reward, None)
+        client.post.assert_not_called()
+
+    @mark.parametrize("unit", [r"\text{ cm}", r" \text{ cm}", r"\mathrm{cm}", r" \mathrm{cm}"])
+    @mark.parametrize(("expected", "reward"), [(r"\frac{1}{2}", 1.0), ("2", 0.0)])
+    async def test_tolerant_verifier_preserves_latex_command_arguments(self, config, unit, expected, reward):
+        server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        assert await server._verify_answer("question", expected, r"Answer: \frac{1}{2}" + unit) == (
+            reward,
+            "1/2",
+            reward,
+            None,
+        )
+
+    @mark.parametrize("suffix", [" cm", " (since each term is half)", r"\text{ cm}", r" \text{ cm}"])
+    def test_tolerant_verifier_repeated_commands_are_bounded(self, config, suffix):
+        if "fork" not in mp.get_all_start_methods():
+            skip("This regression test requires fork.")
+        config = config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True})
+        generated = "Answer: " + "+".join([r"\frac{1}{2}"] * 28) + suffix
+        ctx = mp.get_context("fork")
+        parent, child = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_verify_tolerant_answer_in_process, args=(config.model_dump(), generated, child))
+        process.start()
+        child.close()
+        try:
+            assert parent.poll(3.0), "Answer preparation blocked on repeated LaTeX commands"
+            reward, extracted, library_reward, judge = parent.recv()
+            assert reward == library_reward == 1.0
+            assert sympify(extracted) == 14
+            assert judge is None
+        finally:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=1.0)
+            parent.close()
+
+    async def test_unboxed_answer_fallback_is_opt_in(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
+        strict_server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        assert await strict_server._verify_answer("question", "18", "**उत्तर:** 18") == (
+            approx(0.0),
+            None,
+            approx(0.0),
+            None,
+        )
+
+        fallback_server = LibraryJudgeMathResourcesServer(
+            config=config.model_copy(update={"should_use_judge": False, "format_tolerant_answer_extraction": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        reward, extracted_answer, library_reward, judge_evaluations = await fallback_server._verify_answer(
+            "question", "18", "**उत्तर:** १८"
+        )
+        assert reward == approx(1.0)
+        assert extracted_answer == "18"
+        assert library_reward == approx(1.0)
+        assert judge_evaluations is None
+
     async def test_verify(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)
         resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
@@ -194,18 +459,24 @@ class TestApp:
         not_equal_verify_response = await resources_server.verify(not_equal_verify_request)
         assert not_equal_verify_response.responses_create_params == model_create_params
         assert not_equal_verify_response.response == first_model_response
+        assert not_equal_verify_response.model_dump()["question"] == question
         assert not_equal_verify_response.reward == approx(0.0)
         assert not_equal_verify_response.expected_answer == expected_answer
         assert not_equal_verify_response.extracted_answer is None
         assert not_equal_verify_response.library_reward == approx(0.0)
         assert not_equal_verify_response.judge_evaluations is None
+        # No \boxed answer is the model's own failure: trained as 0, not masked.
+        assert not_equal_verify_response.mask_sample is False
         server_mock.post.assert_not_awaited()
         assert sorted(list(not_equal_verify_response.model_dump())) == [
             "expected_answer",
             "extracted_answer",
+            "failure_kind",
             "failure_reason",
             "judge_evaluations",
             "library_reward",
+            "mask_sample",
+            "question",
             "response",
             "responses_create_params",
             "reward",
@@ -234,6 +505,7 @@ class TestApp:
         equal_verify_response = await resources_server.verify(equal_verify_request)
         assert equal_verify_response.responses_create_params == model_create_params
         assert equal_verify_response.response == second_model_response
+        assert equal_verify_response.model_dump()["question"] == question
         assert equal_verify_response.reward == approx(1.0)
         assert equal_verify_response.expected_answer == expected_answer
         assert equal_verify_response.extracted_answer == "x + 1"
@@ -242,9 +514,12 @@ class TestApp:
         assert sorted(list(equal_verify_response.model_dump())) == [
             "expected_answer",
             "extracted_answer",
+            "failure_kind",
             "failure_reason",
             "judge_evaluations",
             "library_reward",
+            "mask_sample",
+            "question",
             "response",
             "responses_create_params",
             "reward",
@@ -330,6 +605,7 @@ class TestApp:
             library_verifier.assert_awaited_once_with(
                 judge_equal_expected_answer,
                 judge_equal_generated_answer,
+                raise_on_failure=True,
             )
         assert judge_equal_reward == approx(1.0)
         assert judge_equal_extracted_answer == "math-verify extraction"
@@ -363,7 +639,7 @@ class TestApp:
         process = ctx.Process(target=_verify_pathological_sympy_expression, args=(child_connection,))
         process.start()
         child_connection.close()
-        process.join(timeout=2.0)
+        process.join(timeout=4.0)  # Candidate and gold control each get a one-second deadline.
 
         if process.is_alive():
             process.terminate()
@@ -376,12 +652,14 @@ class TestApp:
         result = result_connection.recv()
         result_connection.close()
 
+        if isinstance(result, LibraryVerifierError):
+            # A child crash or an inconclusive gold control is still a verifier failure.
+            return
         if isinstance(result, BaseException):
             raise result
 
         reward, extracted_answer, library_reward, judge_evaluations = result
-        # This is a real SymPy/math_verify pathological case, so the exact result
-        # depends on whether it finishes before the subprocess timeout. The
+        # A candidate timeout scores zero when a fresh child can grade the reference. The
         # regression is that either outcome returns promptly instead of hanging.
         assert reward == approx(0.0) or reward == approx(1.0)
         assert extracted_answer is None or isinstance(extracted_answer, str)
@@ -427,29 +705,34 @@ class TestApp:
         process.start()
         child_connection.close()
 
+        operation = ResourcesOperation()
         try:
-            assert await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-                process,
-                result_connection,
-                0.01,
-            ) == (approx(0.0), None)
+            with raises(LibraryVerifierTimeout, match="did not finish within 0.01 s"):
+                await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
+                    process,
+                    result_connection,
+                    0.01,
+                    operation=operation,
+                )
             assert not process.is_alive()
+            assert operation.outcome == "timeout"
         finally:
             if process.is_alive():
                 process.kill()
                 process.join(timeout=1.0)
 
-    async def test_library_verifier_process_errors_return_zero_reward(self) -> None:
+    async def test_library_verifier_process_errors_raise_a_verifier_failure(self) -> None:
         process = MagicMock()
         process.is_alive.return_value = False
         process.exitcode = 1
         result_connection = MagicMock()
 
-        assert await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-            process,
-            result_connection,
-            1.0,
-        ) == (approx(0.0), None)
+        with raises(LibraryVerifierError, match="exited with code 1"):
+            await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
+                process,
+                result_connection,
+                1.0,
+            )
         result_connection.close.assert_called_once()
 
         process = MagicMock()
@@ -459,12 +742,24 @@ class TestApp:
         result_connection.poll.return_value = True
         result_connection.recv.side_effect = EOFError()
 
-        assert await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
-            process,
-            result_connection,
-            1.0,
-        ) == (approx(0.0), None)
+        with raises(LibraryVerifierError, match="without a result"):
+            await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
+                process,
+                result_connection,
+                1.0,
+            )
         result_connection.close.assert_called_once()
+
+        # A failure the child reports through the pipe is raised, not returned as a grade.
+        result_connection = MagicMock()
+        result_connection.poll.return_value = True
+        result_connection.recv.return_value = LibraryVerifierError("math-verify raised ValueError: no gold")
+        with raises(LibraryVerifierError, match="no gold"):
+            await LibraryJudgeMathResourcesServer._wait_for_library_verifier_process(
+                process,
+                result_connection,
+                1.0,
+            )
 
     async def test_verify_answer_with_library_async(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
@@ -495,22 +790,103 @@ class TestApp:
             "17",
         )
 
+        # An expected answer math-verify cannot parse fails the verifier: subclasses that grade with their own
+        # _verify_answer keep the 0.0, and this server's own grading asks for the failure instead.
         assert await resources_server._verify_answer_with_library_async("", "") == (
             approx(0.0),
             None,
         )
+        with raises(LibraryVerifierError, match="No gold targets found"):
+            await resources_server._verify_answer_with_library_async("", "", raise_on_failure=True)
 
         assert await resources_server._verify_answer_with_library_async("3", "3") == (
             approx(1.0),
             "3",
         )
 
-    def test_run_math_verify_handles_timeout_exception(self) -> None:
+    def test_run_math_verify_reports_a_timeout_exception_as_a_verifier_failure(self) -> None:
         timeout_mock = MagicMock(side_effect=TimeoutException())
-        assert _run_math_verify(timeout_mock, "3", "3") == (
-            approx(0.0),
-            None,
+        with raises(LibraryVerifierError, match="TimeoutException"):
+            _run_math_verify(timeout_mock, "3", "3")
+
+    def test_run_math_verify_scores_a_failure_on_the_answer_as_wrong(self) -> None:
+        def library_verifier(golds, predictions):
+            if predictions == golds:
+                return 1.0, None
+            raise TimeoutException()
+
+        assert _run_math_verify(library_verifier, "3", "\\boxed{9^{9^{9^{9}}} + 8^{8^{8^{8}}}}") == (approx(0.0), None)
+
+    @mark.parametrize("should_use_judge", [False, True])
+    async def test_library_failure_is_masked_unless_the_judge_grades_instead(
+        self, config: LibraryJudgeMathResourcesServerConfig, should_use_judge: bool
+    ) -> None:
+        config.should_use_judge = should_use_judge
+        server_mock = MagicMock(spec=ServerClient)
+        server_mock.post = AsyncMock(
+            return_value=MagicMock(
+                read=AsyncMock(
+                    return_value=json.dumps(
+                        self._create_response("judge", self._create_response_output_message("[[A=B]]"))
+                    )
+                )
+            )
         )
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(
+                **self._create_response("policy", self._create_response_output_message("\\boxed{4}"))
+            ),
+            question="What is 2 + 2?",
+            expected_answer="4",
+        )
+        failure = LibraryVerifierError("math-verify process exited with code 1 and no result")
+        with patch.object(resources_server, "_grade_with_library", new=AsyncMock(side_effect=failure)):
+            result = await resources_server.verify(request)
+
+        if should_use_judge:
+            # The judge's verdict is a measurement, so the row is graded and trained.
+            assert (result.reward, result.mask_sample, result.failure_kind) == (approx(1.0), False, None)
+            assert server_mock.post.await_count == 2
+        else:
+            assert (result.reward, result.mask_sample, result.failure_kind) == (approx(0.0), True, VERIFIER_ERROR)
+            assert result.failure_reason == str(failure)
+            assert result.response == request.response
+            server_mock.post.assert_not_awaited()
+
+    @mark.parametrize(
+        ("answer", "control", "reward", "masked"),
+        [
+            (r"\boxed{5}", (1.0, "4"), 0.0, False),
+            (r"\boxed{4}", (1.0, "4"), 1.0, False),
+            (r"\boxed{5}", (0.0, None), 0.0, True),
+            (r"\boxed{5}", LibraryVerifierTimeout("control timed out"), 0.0, True),
+        ],
+    )
+    async def test_library_deadline_checks_the_reference_in_a_fresh_child(
+        self,
+        config: LibraryJudgeMathResourcesServerConfig,
+        answer: str,
+        control: tuple[float, Optional[str]] | LibraryVerifierTimeout,
+        reward: float,
+        masked: bool,
+    ) -> None:
+        config.should_use_judge = False
+        server = LibraryJudgeMathResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(**self._create_response("policy", self._create_response_output_message(answer))),
+            question="What is 2 + 2?",
+            expected_answer="$4$",
+        )
+        grade = AsyncMock(side_effect=[LibraryVerifierTimeout("candidate timed out"), control])
+        with patch.object(server, "_grade_with_library", new=grade):
+            result = await server.verify(request)
+
+        assert [call.args for call in grade.await_args_list] == [("$4$", answer), ("$4$", r"\boxed{4}")]
+        assert (result.reward, result.mask_sample) == (reward, masked)
+        assert result.failure_kind == (VERIFIER_ERROR if masked else None)
 
     async def test_verify_answer_with_judge(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         server_mock = MagicMock(spec=ServerClient)
@@ -626,6 +1002,25 @@ class TestApp:
             second_not_equal_item,
         )
 
+    @mark.parametrize("first_verdict", ["[[ A=B ]]", "[[ A = B ]]", "[[\nA=B\n]]"])
+    async def test_whitespace_equal_requires_reverse_judgement(self, config, first_verdict):
+        server_mock = MagicMock(spec=ServerClient)
+        response_mock = AsyncMock()
+        post_mock = MagicMock(read=response_mock)
+        server_mock.post = AsyncMock(return_value=post_mock)
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        first_item = self._create_response_output_message(first_verdict)
+        second_item = self._create_response_output_message("[[ A != B ]]")
+        response_mock.side_effect = [
+            json.dumps(self._create_response("first", first_item)),
+            json.dumps(self._create_response("second", second_item)),
+        ]
+        reward, evaluations = await resources_server._verify_answer_with_judge("question", "4", "5")
+        assert reward == 0.0
+        assert len(evaluations) == 2
+        assert server_mock.post.await_count == 2
+        assert evaluations[0].response.output[-1].content[-1].text == first_verdict
+
     async def _generate_and_check_judge_evaluation(
         self,
         resources_server: LibraryJudgeMathResourcesServer,
@@ -651,6 +1046,157 @@ class TestApp:
             expected_output_item,
         )
 
+    @mark.parametrize(
+        "text, expected_label",
+        [
+            ("My final verdict is [[A=B]]", "[[A=B]]"),
+            ("My final verdict is different [[A!=B]]", "[[A!=B]]"),
+            ("First [[A=B]], then [[A!=B]]", "[[A!=B]]"),
+        ],
+        ids=["equal", "not equal", "last verdict wins"],
+    )
+    async def test_the_judge_evaluation_saves_the_verdict_it_found(
+        self, config: LibraryJudgeMathResourcesServerConfig, text: str, expected_label: str
+    ) -> None:
+        server_mock = MagicMock(spec=ServerClient)
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        post_mock = MagicMock()
+        post_mock.read = AsyncMock(
+            return_value=json.dumps(self._create_response("judge_id", self._create_response_output_message(text)))
+        )
+        server_mock.post = AsyncMock(return_value=post_mock)
+
+        equal, evaluation = await resources_server._generate_judge_evaluation("question", "first", "second")
+
+        assert evaluation.verdict_label == expected_label
+        assert equal is (expected_label == "[[A=B]]")
+        assert evaluation.model_dump(exclude_none=True)["verdict_label"] == expected_label
+
+    def _judge_reply(self, output: list, **fields: Any) -> dict[str, Any]:
+        reply = self._create_response("judge_id", self._create_response_output_message("unused"))
+        reply["output"] = [item.model_dump() if hasattr(item, "model_dump") else item for item in output]
+        return reply | fields
+
+    @mark.parametrize(
+        "case",
+        [
+            "no label",
+            "empty text",
+            "reasoning only",
+            "refusal",
+            "no output",
+            "cut with a verdict",
+            "cut mid-reasoning",
+        ],
+    )
+    async def test_a_judge_reply_without_a_usable_verdict_masks_the_row(
+        self, config: LibraryJudgeMathResourcesServerConfig, case: str
+    ) -> None:
+        reasoning = NeMoGymResponseReasoningItem(id="reasoning", summary=[], type="reasoning")
+        cut = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+        reply = {
+            "no label": self._judge_reply([self._create_response_output_message("I cannot tell.")]),
+            "empty text": self._judge_reply([self._create_response_output_message("")]),
+            "reasoning only": self._judge_reply([reasoning]),
+            "refusal": self._judge_reply(
+                [
+                    NeMoGymResponseOutputMessage(
+                        id="refusal",
+                        content=[NeMoGymResponseOutputRefusal(refusal="I refuse", type="refusal")],
+                        role="assistant",
+                        status="completed",
+                        type="message",
+                    )
+                ]
+            ),
+            "no output": self._judge_reply([]),
+            # A cut reply's label may come from text the judge had not finished, so it is not trusted either.
+            "cut with a verdict": self._judge_reply([self._create_response_output_message("[[A=B]] so far")], **cut),
+            "cut mid-reasoning": self._judge_reply([reasoning], **cut),
+        }[case]
+        server_mock = MagicMock(spec=ServerClient)
+        server_mock.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=json.dumps(reply))))
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+
+        with raises(JudgeError, match="cut off" if case.startswith("cut") else "names neither") as error:
+            await resources_server._generate_judge_evaluation("question", "first", "second")
+        assert error.value.failure_kind == JUDGE_UNPARSEABLE
+
+        # Through the verify endpoint's failsafe the row is masked, keeps the policy's response, and is re-judged.
+        config.should_use_judge = True
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(
+                **self._create_response("policy", self._create_response_output_message("\\boxed{x}"))
+            ),
+            question="question",
+            expected_answer="4",
+        )
+        row = json.loads((await judge_failsafe(resources_server.verify)(request)).body)
+        assert (row["reward"], row["mask_sample"], row["failure_kind"]) == (0.0, True, JUDGE_UNPARSEABLE)
+        assert row["_ng_failure_class"] == "judge_failed"
+        assert row["response"] == request.response.model_dump(mode="json")
+
+    async def test_a_wrong_answer_the_judge_rejects_is_trained_as_zero(
+        self, config: LibraryJudgeMathResourcesServerConfig
+    ) -> None:
+        config.should_use_judge = True
+        server_mock = MagicMock(spec=ServerClient)
+        reply = self._create_response("judge", self._create_response_output_message("[[A!=B]]"))
+        server_mock.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=json.dumps(reply))))
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(
+                **self._create_response("policy", self._create_response_output_message("\\boxed{5}"))
+            ),
+            question="What is 2 + 2?",
+            expected_answer="4",
+        )
+        result = await judge_failsafe(resources_server.verify)(request)
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+        assert result.judge_evaluations[0].verdict_label == "[[A!=B]]"
+
+    @mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+    async def test_zero_token_judge_stop_uses_its_reason(
+        self, config: LibraryJudgeMathResourcesServerConfig, reason: str
+    ) -> None:
+        # vllm_model answers a prompt longer than the judge's window with an empty reply cut before any output token.
+        config.should_use_judge = True
+        refused = self._judge_reply(
+            [self._create_response_output_message("")],
+            status="incomplete",
+            incomplete_details={"reason": reason},
+            usage={
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        )
+        server_mock = MagicMock(spec=ServerClient)
+        server_mock.post = AsyncMock(return_value=MagicMock(read=AsyncMock(return_value=json.dumps(refused))))
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        request = LibraryJudgeMathVerifyRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            response=NeMoGymResponse(
+                **self._create_response("policy", self._create_response_output_message("\\boxed{5}"))
+            ),
+            question="What is 2 + 2?",
+            expected_answer="4",
+        )
+
+        if reason == "content_filter":
+            row = json.loads((await judge_failsafe(resources_server.verify)(request)).body)
+            assert (row["mask_sample"], row["failure_kind"]) == (True, JUDGE_UNPARSEABLE)
+            return
+
+        result = await judge_failsafe(resources_server.verify)(request)
+
+        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, False, None)
+        assert server_mock.post.await_count == 1
+
     async def test_generate_judge_evaluation(self, config: LibraryJudgeMathResourcesServerConfig) -> None:
         judge_config = config.model_copy(deep=True)
         judge_config.judge_responses_create_params.max_output_tokens = 1024
@@ -663,43 +1209,12 @@ class TestApp:
 
         response_mock.return_value = json.dumps({})
         # A body that isn't a valid Response is a broken judge call, not a wrong answer.
-        with raises(JudgeError, match="Field required"):
+        with raises(NgFailureEvent, match="Field required") as failure:
             await resources_server._generate_judge_evaluation("invalid_response", "invalid_1", "invalid_2")
+        assert is_judge_failure(failure.value)
 
-        reasoning_item = NeMoGymResponseReasoningItem(id="reasoning_item", summary=[], type="reasoning")
-        response_mock.return_value = json.dumps(self._create_response("reasoning_id", reasoning_item))
-        await self._generate_and_check_judge_evaluation(
-            resources_server,
-            "reasoning_question",
-            False,
-            "reasoning_id",
-            reasoning_item,
-        )
-
-        refusal_item = NeMoGymResponseOutputMessage(
-            id="refusal_item",
-            content=[
-                NeMoGymResponseOutputRefusal(refusal="I refuse", type="refusal"),
-            ],
-            role="assistant",
-            status="completed",
-            type="message",
-        )
-        response_mock.return_value = json.dumps(self._create_response("refusal_id", refusal_item))
-        await self._generate_and_check_judge_evaluation(
-            resources_server, "refusal_question", False, "refusal_id", refusal_item
-        )
-
-        no_evaluation_item = self._create_response_output_message("no evaluation")
-        response_mock.return_value = json.dumps(self._create_response("no_evaluation_id", no_evaluation_item))
-        await self._generate_and_check_judge_evaluation(
-            resources_server,
-            "no_evaluation_question",
-            False,
-            "no_evaluation_id",
-            no_evaluation_item,
-        )
-
+        # Replies without a verdict (reasoning only, a refusal, unlabelled text) are covered by
+        # test_a_judge_reply_without_a_usable_verdict_masks_the_row.
         not_equal_item = self._create_response_output_message(
             f"Evaluation: {LibraryJudgeMathResourcesServer.JUDGE_NOT_EQUAL_LABEL}"
         )
@@ -728,7 +1243,7 @@ class TestApp:
         await self._generate_and_check_judge_evaluation(
             resources_server,
             "equal_first_question",
-            True,
+            False,
             "equal_first_id",
             equal_first_item,
         )
@@ -741,10 +1256,89 @@ class TestApp:
         await self._generate_and_check_judge_evaluation(
             resources_server,
             "not_equal_first_question",
-            False,
+            True,
             "not_equal_first_id",
             not_equal_first_item,
         )
+
+    @mark.parametrize(
+        ("first_text", "reverse_text", "expected_reward", "expected_calls"),
+        [
+            ("[[A!=B]] Wait, equivalent. Final: [[A=B]]", "[[A=B]]", 1.0, 2),
+            ("[[A!=B]] Wait, equivalent. Final: [[A=B]]", "[[A!=B]]", 0.0, 2),
+            ("[[A=B]] Wait, different. Final: [[A!=B]]", "[[A=B]]", 0.0, 1),
+            ("[[A=B]]", "[[A=B]] Final: [[A!=B]]", 0.0, 2),
+            ("[[A=B]]", "[[A!=B]] Final: [[A=B]]", 1.0, 2),
+            ("[[A!=B]] Final: [[ A = B ]]", "[[ A = B ]]", 1.0, 2),
+            ("[[A=B]] Final: [[ A != B ]]", "[[A=B]]", 0.0, 1),
+            ("[[ A = B ]]", "[[A=B]] Final: [[ A != B ]]", 0.0, 2),
+            ("[[ A = B ]]", "[[A!=B]] Final: [[\nA = B\n]]", 1.0, 2),
+            ("[[A=B]] [[A=B]]", "[[A=B]]", 1.0, 2),
+            ("[[A!=B]] [[A!=B]]", "[[A=B]]", 0.0, 1),
+            # Either pass without a verdict leaves the grade unknown: the row is masked, not scored 0.
+            ("No verdict", "[[A=B]]", None, 1),
+            ("[[A=B]]", "No verdict", None, 2),
+        ],
+    )
+    async def test_last_verdict_preserves_reverse_check(
+        self,
+        config: LibraryJudgeMathResourcesServerConfig,
+        first_text: str,
+        reverse_text: str,
+        expected_reward: Optional[float],
+        expected_calls: int,
+    ) -> None:
+        server_mock = MagicMock(spec=ServerClient)
+        response_mock = AsyncMock()
+        server_mock.post = AsyncMock(return_value=MagicMock(read=response_mock))
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        texts = [first_text, reverse_text]
+        response_mock.side_effect = [
+            json.dumps(self._create_response(str(index), self._create_response_output_message(text)))
+            for index, text in enumerate(texts)
+        ]
+        if expected_reward is None:
+            with raises(JudgeError) as error:
+                await resources_server._verify_answer_with_judge("question", "expected", "generated")
+            assert error.value.failure_kind == JUDGE_UNPARSEABLE
+            assert server_mock.post.await_count == expected_calls
+            return
+        reward, evaluations = await resources_server._verify_answer_with_judge("question", "expected", "generated")
+        assert reward == expected_reward
+        assert len(evaluations) == server_mock.post.await_count == expected_calls
+        for evaluation, text in zip(evaluations, texts):
+            assert evaluation.response.output[-1].content[-1].text == text
+        if expected_calls == 2:
+            reverse_prompt = evaluations[1].responses_create_params.input[-1].content
+            assert reverse_prompt.index("generated") < reverse_prompt.index("expected")
+
+    @mark.parametrize("final_text", ["No verdict", "[[A!=B]]", "[[A=B]]"])
+    async def test_verdict_ignores_reasoning_trace(
+        self,
+        config: LibraryJudgeMathResourcesServerConfig,
+        final_text: str,
+    ) -> None:
+        server_mock = MagicMock(spec=ServerClient)
+        response = self._create_response("final", self._create_response_output_message(final_text))
+        response["output"].insert(
+            0,
+            {
+                "id": "reasoning",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "[[A!=B]] [[A=B]]"}],
+            },
+        )
+        response_mock = AsyncMock(return_value=json.dumps(response))
+        server_mock.post = AsyncMock(return_value=MagicMock(read=response_mock))
+        resources_server = LibraryJudgeMathResourcesServer(config=config, server_client=server_mock)
+        if final_text == "No verdict":
+            # A verdict in the reasoning trace does not stand in for a missing final one.
+            with raises(JudgeError, match="names neither"):
+                await resources_server._generate_judge_evaluation("question", "first", "second")
+            return
+        equal, evaluation = await resources_server._generate_judge_evaluation("question", "first", "second")
+        assert equal is (final_text == "[[A=B]]")
+        assert evaluation.response.output[0].summary[0].text == "[[A!=B]] [[A=B]]"
 
 
 # ──────────────────────────────────────────────────────────
@@ -902,8 +1496,7 @@ class TestAggregateMetrics:
     """Test the full aggregate_metrics route on the math server."""
 
     async def test_produces_symbolic_and_judge_accuracy(self) -> None:
-        from nemo_gym.base_resources_server import AggregateMetricsRequest
-        from nemo_gym.global_config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME
+        from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest
 
         config = LibraryJudgeMathResourcesServerConfig(
             host="127.0.0.1",
@@ -960,3 +1553,83 @@ class TestAggregateMetrics:
         assert "pass@1[avg-of-2]/symbolic_accuracy/std_dev_across_runs" in am
         assert "pass@2/symbolic_accuracy" in result.key_metrics
         assert "majority@2/symbolic_accuracy" in result.key_metrics
+
+
+async def test_failure_zero_uses_verifier_fields_and_counts_every_repeat():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nemo_gym.agents import agent_tools
+    from nemo_gym.config import ResourcesServerRef
+    from nemo_gym.core import NeMoGymResponse
+    from nemo_gym.metrics import compute_pass_majority_metrics
+    from resources_servers.math_with_judge.app import LibraryJudgeMathResourcesServer, LibraryJudgeMathVerifyRequest
+
+    original = NeMoGymResponse.model_validate(
+        dict(
+            id="failed-generation",
+            created_at=0,
+            model="test",
+            object="response",
+            output=[
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "\\boxed{4}", "annotations": []}],
+                }
+            ],
+            tool_choice="auto",
+            tools=[],
+            parallel_tool_calls=True,
+        )
+    )
+    body = LibraryJudgeMathVerifyRequest.model_validate(
+        dict(
+            responses_create_params={"input": "Compute 2+2"},
+            response=original,
+            question="Compute 2+2",
+            expected_answer="4",
+        )
+    )
+    grader = LibraryJudgeMathResourcesServer(
+        config=LibraryJudgeMathResourcesServerConfig(
+            host="127.0.0.1",
+            port=8080,
+            entrypoint="",
+            name="math",
+            judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
+            judge_responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    grader._verify_answer_with_judge = AsyncMock(side_effect=AssertionError("Empty answers must not call the judge"))
+
+    async def post(**kwargs):
+        assert kwargs["json"]["response"]["output"] == []
+        result = await grader.verify(LibraryJudgeMathVerifyRequest.model_validate(kwargs["json"]))
+        return SimpleNamespace(
+            ok=True, read=AsyncMock(return_value=result.model_dump_json().encode()), raise_for_status=lambda: None
+        )
+
+    client = SimpleNamespace(post=AsyncMock(side_effect=post))
+    result = await agent_tools.verify_agent_response(
+        client,
+        ResourcesServerRef(type="resources_servers", name="math"),
+        body,
+        original,
+        {},
+        force_zero_reward=True,
+    )
+    assert result["reward"] == result["library_reward"] == 0
+    assert result["failure_kind"] == "agent_run_error"
+    assert result["response"] == original.model_dump(mode="json")
+    assert result["extracted_answer"] is None
+    correct = dict(reward=1, library_reward=1, extracted_answer="4")
+    metrics = compute_pass_majority_metrics(
+        [[result] * 8 + [correct] * 8], score_fn=grader._math_score_fn, answer_key="extracted_answer"
+    )[0]
+    assert metrics["pass@1[avg-of-16]/symbolic_accuracy"] == 50
+    assert metrics["pass@1[avg-of-8]/symbolic_accuracy"] == 0
+    assert not grader._verify_answer_with_judge.called

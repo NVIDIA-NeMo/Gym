@@ -17,7 +17,7 @@ openclaw_reasoning_gym_agent:
       concurrency: 8
       command: openclaw
       model: nvinf/nvidia/qwen/qwen3-next-80b-a3b-instruct
-      openclaw_version: 2026.6.11
+      openclaw_version: 2026.11.5
       thinking: "off"
       setup_timeout: 900
       timeout: 900
@@ -43,3 +43,11 @@ openclaw_reasoning_gym_agent:
         type: train
         jsonl_fpath: environments/openclaw_reasoning_gym/data/train_knights_knaves.jsonl
         license: Apache 2.0
+
+openclaw_reasoning_gym_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: openclaw_reasoning_gym_agent

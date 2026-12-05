@@ -1,0 +1,53 @@
+name: ragtruth
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: knowledge
+description: RAGTruth hallucination detection over QA, summary, and data-to-text slices;
+  reward is binary verdict accuracy.
+modality:
+- text
+licensing: MIT
+authors:
+- Maria Bagdasarova
+maintainers:
+- pachmu
+capabilities:
+- evaluation_and_judging
+- evaluation_and_judging/consistency_checking
+- evaluation_and_judging/error_analysis
+- retrieval_and_grounding
+- retrieval_and_grounding/source_assessment
+- instruction_and_format_following
+- instruction_and_format_following/structured_output
+- safety
+- safety/epistemic_and_autonomy_safety
+domains:
+- general
+primary_metric: mean_reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: ragtruth
+agent_server: simple_agent
+datasets:
+- name: ragtruth
+  type: benchmark
+  jsonl_fpath: benchmarks/ragtruth/data/ragtruth_benchmark.jsonl
+  prepare_script: benchmarks/ragtruth/prepare.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: test
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/ParticleMedia/RAGTruth
+  ref: c103204b9ce28d6bbad859304bf30de72b8ed8fe  # pragma: allowlist secret
+  reconciled: '2026-07-14'
+lifecycle: active

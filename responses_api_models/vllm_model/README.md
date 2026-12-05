@@ -18,7 +18,50 @@ Standard path. Configure with `configs/vllm_model.yaml` (rollouts) or
 
 Supports the full schema: tool-calling, multi-turn assistant/tool messages,
 images via `image_url` content blocks, and the audio sidechannel
-(`metadata.audio_path` / `audio_paths` / `audio_data`).
+(`metadata.audio_path` / `audio_paths` / `audio_data` / `audio_ref`).
+
+### Audio archives
+
+Reuse `simple_agent` with compact rows carrying a JSON-encoded archive/member
+reference in `responses_create_params.metadata.audio_ref`:
+
+```json
+{
+  "responses_create_params": {
+    "input": [{"role": "user", "content": "Please respond to the spoken request."}],
+    "metadata": {
+      "audio_ref": "{\"archive\":\"alpaca.tar\",\"member\":\"audio/alpacaeval_full/test_0.wav\"}"
+    }
+  }
+}
+```
+
+Configure the Gym model server (the process reading the archives):
+
+```yaml
+audio_root: /path/to/voicebench
+audio_content_order: after_text  # before_text is the compatible default
+```
+
+`archive` must name an uncompressed `.tar` relative to `audio_root`, and `member`
+must be a normalized relative POSIX path. Archive paths cannot escape the root
+through traversal or symlinks. Only regular, non-sparse members are supported;
+links, duplicate member names, malformed references, and unknown audio
+extensions fail with an explicit error. `audio_ref` is mutually exclusive with
+the existing audio metadata keys. No archive extraction is performed.
+
+Gym caches member offsets per archive file identity and uses an independent
+file handle for every read. File reads and base64 encoding run outside the async
+event loop. Immediately before calling vLLM's `/v1/chat/completions`, the adapter
+replaces the reference in its outbound request with an `audio_url` data URI in
+the most recent user message. Dataset rows, original Responses input, and normal
+saved Responses remain compact; explicitly enabled transport logs still include
+the complete outbound payload. The custom vLLM server receives self-contained
+audio and does not need archive access. `audio_content_order` applies to all four
+audio modes.
+
+Archive audio is unsupported with `is_responses_native: true` or
+`use_completions_api: true`.
 
 ## `use_completions_api: true`
 
@@ -80,12 +123,41 @@ with a clear error — silent fallback to raw mode would mask a config bug.
 ### Common to both render modes
 
 `<think>...</think>` blocks come back inline in the completion text and are
-extracted by `VLLMConverter._extract_reasoning_from_content` when results are
+extracted by `ChatCompletionsConverter._extract_reasoning_from_content` when results are
 converted back to a Response.
 
 When `return_token_id_information: true`, generation token IDs are read from
 the native `logprobs.tokens` (`"token_id:<int>"`) entries and prompt token IDs
 from `prompt_logprobs` — no separate `/tokenize` round-trip is needed.
+
+### Comparing reasoning in captured Chat tool turns
+
+`match_chat_tool_reasoning: true` lets the capture matcher compare a
+assistant tool reply that starts with one `<think>...</think>` block with
+an echo of the same text in `reasoning_content`. The comparison requires
+the same thinking, visible text, and tool calls, including argument key order.
+Requests and replies retain their original format. Responses and Messages
+endpoints do not use this comparison.
+
+Enable this at the beginning of a fresh capture lineage after checking that
+the model's Chat renderer treats these forms equivalently. Existing capture
+rows retain the fingerprints recorded when they were written.
+
+## Turn priority
+
+With `priority_by_turn: true`, every engine call carries vLLM's request `priority`, set to minus the number of assistant messages in the call's history: 0 for the first model call of a rollout, -1 for the second, and so on. Serve the engine with `--scheduling-policy priority` (vLLM runs a smaller priority first and preempts it last), and the later model calls of rollouts already in flight are scheduled before the first model calls of new ones, so started rollouts finish sooner when the engine is saturated. Without that policy the value does not change scheduling.
+
+```yaml
+priority_by_turn: true
+```
+
+| Route | Priority sent |
+|-------|---------------|
+| `/v1/chat/completions` | counted from `messages` |
+| `/v1/responses` (converted to chat) | counted from the converted `messages` |
+| `use_completions_api: true` | counted from `messages` before they are rendered to `prompt` |
+
+A `priority` set in `extra_body` or a request's `metadata.extra_body` is sent unchanged. With `dynamo_frontend: true`, whose frontend refuses an unknown top-level field, the priority rides in the request's `nemo_rl:gym:` annotation. The flag is rejected with `is_responses_native: true`.
 
 ## Example run config
 
@@ -109,3 +181,17 @@ Once you see that server instances are up, call the server. If you see a model r
 ```bash
 python responses_api_agents/simple_agent/client.py
 ```
+
+
+## HTTP attempt limits
+
+The existing client controls are available as model configuration:
+`max_http_attempts` bounds retryable HTTP-status attempts (default: the shared
+client limit). Set `max_num_tries: 1` when the caller owns retries to disable
+both HTTP-status and inner transport retries. For an explicit single attempt,
+set both to `1`. The existing zero rate-limit wait budget is unchanged, so 429
+and 503 responses do not extend the configured HTTP attempt count.
+
+These settings also apply after endpoint-file rebinding.
+`request_timeout_seconds` bounds each HTTP attempt; it is not an overall
+agent retry budget. Agent-level retries remain separately configured.

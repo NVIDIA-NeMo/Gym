@@ -1,0 +1,52 @@
+name: ruler/config_pretrain
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: long_context
+description: RULER text-completion evaluation; preparation requires model, length,
+  and data_format=default or base.
+modality:
+- text
+licensing: unknown
+authors:
+- Jonathan Li
+maintainers:
+- bxyu-nvidia
+capabilities:
+- retrieval_and_grounding
+- retrieval_and_grounding/long_context_learning
+- retrieval_and_grounding/multi_source_synthesis
+- reasoning
+- reasoning/inductive_reasoning
+- data_analysis
+- data_analysis/exploratory_analysis
+domains:
+- general
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../config_pretrain.yaml
+resources_server: ruler
+agent_server: simple_agent
+datasets:
+- name: ruler_pretrain
+  type: benchmark
+  jsonl_fpath: benchmarks/ruler/data/ruler_pretrain.jsonl
+  prepare_script: benchmarks/ruler/prepare_utils.py
+  num_repeats: 1
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+adopted_from:
+  source: https://github.com/NVIDIA-NeMo/Skills
+  ref: 54d2e113c2f64bf74bda72e15f23f01b524850da  # pragma: allowlist secret
+  reconciled: '2026-03-27'
+lifecycle: active

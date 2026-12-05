@@ -10,6 +10,23 @@ INPUT_CONTAINER=$INPUT_CONTAINER
 OUTPUT_CONTAINER=$OUTPUT_CONTAINER
 MOUNTS=$MOUNTS
 GYM_CONFIG=$GYM_CONFIG
+# Extra configs add environments; keep the base config last so its build settings win.
+gym_config_args=()
+while (( $# )); do
+    if [[ $1 != --config || $# -lt 2 || -z $2 ]]; then
+        echo 'Usage: build_eval_container.sh [--config PATH ...]; set GYM_CONFIG for the base config.' >&2
+        exit 2
+    fi
+    gym_config_args+=(--config "$2")
+    shift 2
+done
+gym_config_args+=(--config "$GYM_CONFIG")
+# Preserve argument boundaries when embedding these arguments in the container's shell.
+printf -v gym_config_args_escaped '%q ' "${gym_config_args[@]}"
+# Benchmark data preparation only applies to configs that declare a `benchmark` dataset.
+# Set to 1 for train-split configs (e.g. reward-profiling sweeps), where `gym eval prepare`
+# would abort with "No benchmark config found".
+SKIP_PREPARE=${SKIP_PREPARE:-0}
 VLLM_ROUTER_WHEEL=$VLLM_ROUTER_WHEEL
 NEMO_GYM_GIT_URL=${NEMO_GYM_GIT_URL:-https://github.com/NVIDIA-NeMo/Gym}
 NEMO_GYM_GIT_REF=${NEMO_GYM_GIT_REF:-main}
@@ -44,6 +61,8 @@ export UV_LINK_MODE=hardlink
 
 uv pip install --system --reinstall-package vllm-router "$VLLM_ROUTER_WHEEL"
 uv pip show --system vllm-router
+# Package metadata alone does not catch a wheel built against a newer system libc.
+python3 -c 'import vllm_router_rs'
 
 uv pip install --system fastokens==0.3.1
 
@@ -66,7 +85,7 @@ git remote add origin $NEMO_GYM_GIT_URL
 git fetch origin $NEMO_GYM_GIT_REF
 git checkout $NEMO_GYM_GIT_REF
 
-uv sync --active
+uv sync --active --extra all
 
 ########################################
 # START Benchmark specific preparation
@@ -74,8 +93,21 @@ uv sync --active
 
 # See benchmarks/scicode/README.md
 uv pip install gdown
-gdown --folder "https://drive.google.com/drive/folders/1W5GZW6_bdiDAiipuFMqdUhvUaHIj6-pR" \
-    -O benchmarks/scicode/data
+# Google Drive rate-limits this download ("Too many users have viewed or downloaded this file recently"). That is
+# fatal by default, because a container built without the data fails later, at SciCode runtime. A build that does not
+# run SciCode (e.g. nl2repobench only) opts out with SKIP_SCICODE_DATA=1. A download that "succeeds" without leaving
+# benchmarks/scicode/data/test_data.h5 (the path benchmarks/scicode/config.yaml reads) is a failure too.
+# This text sits in an unquoted heredoc, so the outer shell expands any dollar-sign expression in it, comments
+# included; it uses only the opt-out.
+if ! gdown --folder "https://drive.google.com/drive/folders/1W5GZW6_bdiDAiipuFMqdUhvUaHIj6-pR" \
+    -O benchmarks/scicode/data || [[ ! -s benchmarks/scicode/data/test_data.h5 ]]; then
+    if [[ "${SKIP_SCICODE_DATA:-0}" == "1" ]]; then
+        echo ">>> WARNING: scicode data download failed; continuing because SKIP_SCICODE_DATA=1" >&2
+    else
+        echo ">>> ERROR: scicode data download failed or left no benchmarks/scicode/data/test_data.h5. Retry later, or set SKIP_SCICODE_DATA=1 if this container will not run SciCode." >&2
+        exit 1
+    fi
+fi
 
 if [[ -n "$TAU_2_MOUNT_BASE_GYM_DIR" ]]; then
     echo "Copying Tau2 and Tau3 data from mounted Gym dir: $TAU_2_MOUNT_BASE_GYM_DIR"
@@ -87,11 +119,15 @@ fi
 # END Benchmark specific preparation
 ########################################
 
-gym eval prepare +num_prepare_benchmark_processes=4 --config $GYM_CONFIG
+if [[ "$SKIP_PREPARE" == "0" ]]; then
+    gym eval prepare +num_prepare_benchmark_processes=4 $gym_config_args_escaped
+else
+    echo ">>> SKIP_PREPARE=1: skipping benchmark data preparation."
+fi
 
-gym env start \
-    --config $GYM_CONFIG \
-    ++dry_run=true \
+# Install dependencies without initializing services that need runtime data or credentials.
+gym env prefetch \
+    $gym_config_args_escaped \
     ++uv_venv_dir=/opt/uv_venvs
 
 echo ">>> Inner build complete. Container will now be packed into sqsh."

@@ -8,11 +8,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from nemo_gym.config_types import ConfigError
+from nemo_gym.config.config_types import ConfigError
 from nemo_gym.environment.manifest import EnvironmentKind, load_manifest
 from nemo_gym.environment.onboarding import VerifierReport
+from nemo_gym.environment.registry import EnvironmentCatalogEntry, discover_environment_catalog
 from nemo_gym.environment.validation import EnvironmentValidationReport
-from nemo_gym.registry import EnvironmentCatalogEntry, discover_environment_catalog
 
 
 class EnvironmentPublicationError(ConfigError):
@@ -24,16 +24,26 @@ class EnvironmentPublicationReport:
     name: str
     version: str
     kind: str
-    status: str
+    status: str | None
     manifest_path: str
     verifier_cases: int
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.status is None:
+            payload.pop("status")
+        return payload
 
 
 def _is_placeholder(value: str | None) -> bool:
-    return value is not None and value.strip().casefold().startswith("todo")
+    """A value still set to what the scaffold writes: ``TODO``, or ``TODO:`` followed by an instruction.
+
+    A real value that only starts with "todo", such as the author ``Todorov, E.``, is not one.
+    """
+    if value is None:
+        return False
+    text = value.strip().casefold()
+    return text == "todo" or text.startswith("todo:")
 
 
 def _publication_placeholders(entry: EnvironmentCatalogEntry) -> tuple[str, ...]:
@@ -45,6 +55,10 @@ def _publication_placeholders(entry: EnvironmentCatalogEntry) -> tuple[str, ...]
         placeholders.append("description")
     if any(_is_placeholder(author) for author in manifest.authors):
         placeholders.append("authors")
+    if any(_is_placeholder(maintainer) for maintainer in manifest.maintainers or ()):
+        placeholders.append("maintainers")
+    if _is_placeholder(manifest.primary_metric):
+        placeholders.append("primary_metric")
     if manifest.licensing == "unknown":
         placeholders.append("licensing")
     if manifest.kind == EnvironmentKind.BENCHMARK:
@@ -92,10 +106,8 @@ def finalize_publication(
             f"Catalog did not resolve {entry.kind} {entry.name!r} to its exact manifest after publication checks."
         )
     published = matches[0]
-    if published.status != "experimental":
-        raise EnvironmentPublicationError(
-            f"Newly published workloads must enter as experimental, observed {published.status!r}."
-        )
+    if published.status not in {"experimental", None}:
+        raise EnvironmentPublicationError(f"Published workload has unsupported catalog status {published.status!r}.")
 
     return EnvironmentPublicationReport(
         name=validation.name,

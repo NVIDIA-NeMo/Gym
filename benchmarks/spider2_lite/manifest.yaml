@@ -1,0 +1,48 @@
+name: spider2_lite
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-verifier
+domain: coding
+description: Spider2 Lite SQLite validation tasks with prepared SQL task messages
+  and binary execution-match scoring.
+modality:
+- text
+licensing: unknown
+authors:
+- NVIDIA NeMo Gym contributors
+maintainers:
+- ryan-lempka
+capabilities:
+- coding
+- coding/data_query_coding
+- coding/code_generation
+- data_analysis
+- data_analysis/data_transformation
+- reasoning
+- reasoning/deductive_reasoning
+domains:
+- data_science
+- computer_science
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: no-network
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+resources_server: spider2_lite
+agent_server: simple_agent
+datasets:
+- name: spider2_lite
+  type: benchmark
+  jsonl_fpath: benchmarks/spider2_lite/data/spider2_lite_benchmark.jsonl
+  prepare_script: benchmarks/spider2_lite/prepare.py
+  num_repeats: 16
+model_server: policy_model
+canonical_split: full
+prompt_source: prepared
+lifecycle: active

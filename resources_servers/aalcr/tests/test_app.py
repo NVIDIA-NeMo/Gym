@@ -12,18 +12,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi.responses import JSONResponse
 
-from nemo_gym.judge import JudgeError
-from nemo_gym.openai_utils import (
+from nemo_gym.client import ServerClient
+from nemo_gym.config import AggregateMetricsRequest
+from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
-from nemo_gym.server_utils import ServerClient
+from nemo_gym.verification import JudgeError, judge_failsafe
 from resources_servers.aalcr.app import (
     LEGACY_JUDGE_PROTOCOL,
     V1_0_DATASET_REVISION,
@@ -175,11 +178,9 @@ Reply as JSON, with a verdict of CORRECT or INCORRECT."""
             ("CORRECT", "CORRECT"),
             (" INCORRECT\n", "INCORRECT"),
             ("NOT A VERDICT", None),
-            ("", None),
-            (" \n", None),
         ],
     )
-    def test_legacy_parser_preserves_previous_verdict_behavior(self, text: str, expected: str | None) -> None:
+    def test_legacy_parser_preserves_nonempty_verdict_behavior(self, text: str, expected: str | None) -> None:
         assert _parse_judge_verdict(text, LEGACY_JUDGE_PROTOCOL) == expected
 
     @pytest.mark.parametrize(
@@ -248,11 +249,9 @@ Reply as JSON, with a verdict of CORRECT or INCORRECT."""
             ("CORRECT", 1.0, False),
             ("INCORRECT", 0.0, False),
             ("NOT A VERDICT", 0.0, True),
-            ("", 0.0, True),
-            (" \n", 0.0, True),
         ],
     )
-    async def test_legacy_verdict_preserves_previous_reward(
+    async def test_legacy_nonempty_verdict_preserves_previous_reward(
         self, judge_text: str, expected_reward: float, expected_invalid: bool
     ) -> None:
         server = AalcrResourcesServer(
@@ -266,3 +265,77 @@ Reply as JSON, with a verdict of CORRECT or INCORRECT."""
 
         assert result.reward == expected_reward
         assert result.invalid_judge_response is expected_invalid
+
+    @pytest.mark.parametrize("judge_protocol", [LEGACY_JUDGE_PROTOCOL, V1_1_JUDGE_PROTOCOL])
+    @pytest.mark.parametrize("judge_text", ["", " \n"])
+    async def test_empty_judge_response_is_retryable_failure(self, judge_protocol: str, judge_text: str) -> None:
+        server = AalcrResourcesServer(config=_config(judge_protocol), server_client=MagicMock(spec=ServerClient))
+        request = _request(judge_protocol)
+
+        with patch("resources_servers.aalcr.app.call_judge", AsyncMock(return_value=_response(judge_text))):
+            result = await judge_failsafe(server.verify)(body=request)
+
+        assert isinstance(result, JSONResponse)
+        data = json.loads(result.body)
+        assert data["_ng_failure_class"] == "judge_failed"
+        assert data["_ng_failure_judge_error"] == "empty judge response"
+        assert "_ng_failure_terminal" not in data
+        assert data["response"] == request.response.model_dump(mode="json")
+
+    async def test_empty_candidate_answer_remains_zero_reward(self) -> None:
+        server = AalcrResourcesServer(config=_config(), server_client=MagicMock(spec=ServerClient))
+        request = _request(LEGACY_JUDGE_PROTOCOL)
+        request.response = _response(" \n")
+
+        with patch("resources_servers.aalcr.app.call_judge", AsyncMock()) as judge:
+            result = await server.verify(request)
+
+        assert result.reward == 0.0
+        assert result.invalid_model_response is True
+        judge.assert_not_awaited()
+
+
+class TestBandRewardOfUnverifiedRows:
+    @staticmethod
+    def _verified(task: int, reward: float, *, empty_answer: bool = False) -> dict:
+        return {
+            "_ng_task_index": task,
+            "_ng_rollout_index": 0,
+            "reward": reward,
+            "input_tokens_band": "80k-100k",
+            "reward_80k_100k": reward,
+            "reward_lt_80k": None,
+            "invalid_model_response": empty_answer,
+        }
+
+    async def _metrics(self, rows: list[dict]) -> dict:
+        server = AalcrResourcesServer(config=_config(), server_client=MagicMock(spec=ServerClient))
+        result = await server.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+        return result.agent_metrics
+
+    async def test_a_counted_zero_enters_its_band_and_nothing_else(self) -> None:
+        # A rollout counted as 0 without verify(): its reward and dataset fields only.
+        counted = {"_ng_task_index": 9, "_ng_rollout_index": 0, "reward": 0.0, "input_tokens_band": "80k-100k"}
+        rows = [self._verified(0, 1.0), self._verified(1, 0.0, empty_answer=True), counted]
+
+        metrics = await self._metrics(rows)
+
+        assert metrics["mean/reward"] == pytest.approx(1 / 3)
+        assert metrics["mean/reward_80k_100k"] == pytest.approx(1 / 3)
+        # Only verify() decides whether a returned answer was empty.
+        assert metrics["mean/invalid_model_response"] == pytest.approx(1 / 2)
+        assert "reward_80k_100k" not in counted
+
+    async def test_verified_rows_alone_are_unchanged(self) -> None:
+        rows = [self._verified(0, 1.0), self._verified(1, 0.0)]
+        assert (await self._metrics(rows))["mean/reward_80k_100k"] == pytest.approx(1 / 2)
+        # Another band's empty value is left alone, and a row of another band does not enter this one.
+        other = {
+            "_ng_task_index": 2,
+            "_ng_rollout_index": 0,
+            "reward": 1.0,
+            "input_tokens_band": "<80k",
+            "reward_lt_80k": 1.0,
+        }
+        metrics = await self._metrics([*rows, other])
+        assert metrics["mean/reward_80k_100k"] == pytest.approx(1 / 2) and metrics["mean/reward_lt_80k"] == 1.0

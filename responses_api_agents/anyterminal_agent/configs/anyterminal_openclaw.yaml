@@ -11,6 +11,7 @@ anyterminal_openclaw:
       agent_config_class: OpenClawAgentConfig
       agent_kwargs:
         model: model
+        # Bullseye task images need the release whose exec tool runs on glibc 2.31.
         openclaw_version: "2026.6.11"
         timeout: 3600
         setup_timeout: 1200
@@ -35,3 +36,11 @@ anyterminal_openclaw:
         - name: example
           type: example
           jsonl_fpath: responses_api_agents/anyterminal_agent/data/terminal_bench.jsonl
+
+anyterminal_openclaw_environment_server:
+  environment_servers:
+    legacy_agent:
+      entrypoint: app.py
+      agent_server:
+        type: responses_api_agents
+        name: anyterminal_openclaw

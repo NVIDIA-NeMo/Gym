@@ -16,6 +16,8 @@ import asyncio
 import contextlib
 import logging
 import multiprocessing as mp
+import re
+import unicodedata
 from io import StringIO
 from typing import Any, ClassVar, Dict, List, Optional, Union
 
@@ -24,29 +26,36 @@ from math_verify import grader
 from math_verify.errors import TimeoutException
 from math_verify.metric import math_metric
 from math_verify.parser import ExprExtractionConfig, LatexExtractionConfig
-from pydantic import BaseModel, PositiveFloat, PositiveInt
+from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
-from nemo_gym.base_resources_server import (
-    BaseResourcesServerConfig,
-    BaseRunRequest,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
-    SimpleResourcesServer,
-)
-from nemo_gym.config_types import ModelServerRef
-from nemo_gym.judge import call_judge
-from nemo_gym.openai_utils import (
+from nemo_gym.config import ModelServerRef
+from nemo_gym.core import (
+    JUDGE_UNPARSEABLE,
+    VERIFIER_ERROR,
     NeMoGymEasyInputMessage,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.reward_profile import compute_pass_majority_metrics, highest_k_metrics
+from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
+from nemo_gym.server_runtime import (
+    BaseResourcesServerConfig,
+    BaseRunRequest,
+    BaseVerifyRequest,
+    BaseVerifyResponse,
+    ReverifyMode,
+    SimpleResourcesServer,
+)
+from nemo_gym.telemetry import MeteredSemaphore, resources_operation
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.verification import JudgeError, call_judge, normalize_math_judge_verdict
 
 
 class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
+    REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     judge_model_server: ModelServerRef
     judge_responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     should_use_judge: bool = True
+    format_tolerant_answer_extraction: bool = False
     library_verifier_timeout_seconds: PositiveFloat = 10.0
     library_verifier_max_concurrency: PositiveInt = 32
 
@@ -63,9 +72,16 @@ class LibraryJudgeMathVerifyRequest(LibraryJudgeMathRunRequest, BaseVerifyReques
 class JudgeEvaluation(BaseModel):
     responses_create_params: NeMoGymResponseCreateParamsNonStreaming
     response: NeMoGymResponse
+    # The verdict the reply gave, `[[A=B]]` or `[[A!=B]]`. A reply without one raises JudgeError, which masks the row;
+    # `judge_parsing_error` appears only on rows saved by earlier versions, which recovery re-judges.
+    # Servers that parse their own verdict (physics_judge, math_with_autograder, ugphysics_judge) build this model
+    # without a label. Recovery reads a saved null label as a judge that gave no verdict, so an unset label is left
+    # out and their evaluations are saved as before the field existed.
+    verdict_label: Optional[str] = Field(default=None, exclude_if=lambda label: label is None)
 
 
 class LibraryJudgeMathVerifyResponse(BaseVerifyResponse):
+    question: str
     expected_answer: str
     extracted_answer: Optional[str]
     library_reward: float
@@ -91,14 +107,257 @@ def _extract_last_boxed_answer(response: str) -> Optional[str]:
     return None
 
 
+_ANSWER_LABELS = (
+    r"final[ \t]+answer",
+    r"answer",
+    r"final[ \t]+result",
+    r"result",
+    r"अंतिम[ \t]+उत्तर",
+    r"उत्तर",
+    r"চূড়ান্ত[ \t]+উত্তর",
+    r"উত্তর",
+    r"উত্তৰ",
+    r"અંતિમ[ \t]+જવાબ",
+    r"જવાબ",
+    r"ಅಂತಿಮ[ \t]+ಉತ್ತರ",
+    r"ಉತ್ತರ",
+    r"അന്തിമ[ \t]+ഉത്തരം",
+    r"ഉത്തരം",
+    r"अन्तिम[ \t]+उत्तर",
+    r"ଅନ୍ତିମ[ \t]+ଉତ୍ତର",
+    r"ଉତ୍ତର",
+    r"ਅੰਤਿਮ[ \t]+ਉੱਤਰ",
+    r"ਉੱਤਰ",
+    r"ਜਵਾਬ",
+    r"இறுதி[ \t]+விடை",
+    r"விடை",
+    r"பதில்",
+    r"తుది[ \t]+సమాధానం",
+    r"సమాధానం",
+    r"జవాబు",
+    r"حتمی[ \t]+جواب",
+    r"جواب",
+)
+_ANSWER_LABEL_RE = re.compile(
+    r"(?im)^[ \t]*+(?:\#{1,6}[ \t]+|[-*][ \t]+)?"
+    r"(?:(?:therefore|thus|hence|so|इसलिए)[,،]?[ \t]+|correction[ \t]*+[:：][ \t]*+|"
+    r"after[ \t]+recalculating[ \t]*+,[ \t]*+)?"
+    rf"(?:\*\*|__)?(?:the[ \t]+)?(?:{'|'.join(_ANSWER_LABELS)})(?!\w)"
+    r"[ \t]*+(?:\*\*|__)?[ \t]*+"
+    r"(?:(?:is|है|আছে|છે|ಆಗಿದೆ|ആണ്|आहे|ਹੈ|ہے)(?!\w)[ \t]*+[:：=]?|[:：=]|(?=-[ \t]+)|(?=\r?$))"
+    r"[ \t]*+(?:\*\*|__)?[ \t]*+"
+)
+# A negated or conditional assertion does not replace an affirmative answer.
+# "No solution" remains a valid final answer; it is not a negation of a value.
+_NONANSWER_PREFIX_RE = re.compile(
+    r"(?i)^(?:not|never|neither|if|unless|possibly|probably|perhaps|maybe|"
+    r"hypothetically|suppose|assuming)(?!\w)"
+)
+_OUTER_MATH_DELIMITERS = ((r"\(", r"\)"), (r"\[", r"\]"), ("$$", "$$"), ("$", "$"))
+_MATH_TOKEN_RE = re.compile(r"\\[A-Za-z]++|[A-Za-z](?![A-Za-z])|[\d\s{}\[\]().,+*/^=<>_|!%:;−±-]")
+
+
+def _clean_answer_candidate(candidate: str) -> Optional[str]:
+    """Remove Markdown wrappers while retaining math delimiters for the verifier."""
+    candidate = candidate.strip()
+    # Bound cleanup before running regexes, including for explicitly labelled answers.
+    if len(candidate) > 512:
+        return None
+    candidate = re.sub(r"^(?:\*\*|__|`)+", "", candidate)
+    candidate = re.sub(r"(?:\*\*|__|`)+$", "", candidate).strip()
+    # A list marker is unambiguous before an answer label, but here a leading
+    # hyphen may be a unary minus (including the spaced form "- 18").
+    candidate = re.sub(r"^[ \t]*[:：=][ \t]*", "", candidate)
+    candidate = re.sub(r"(?:\*\*|__)+$", "", candidate.rstrip()).strip()
+
+    candidate = candidate.rstrip(".|।۔").strip()
+    return candidate or None
+
+
+def _extract_leading_answer_block(response: str, start: int = 0) -> Optional[str]:
+    """Select one line or one complete math block immediately following a label."""
+    while start < len(response) and response[start].isspace():
+        start += 1
+    if start == len(response):
+        return None
+    # Inspect only this candidate, not the entire remaining response for every
+    # rejected statement. Repeated negated labels must remain linear to scan.
+    line_end = response.find("\n", start)
+    first_line = response[start : line_end if line_end >= 0 else len(response)]
+    for opening, closing in _OUTER_MATH_DELIMITERS:
+        if response.startswith(opening, start) and closing not in first_line[len(opening) :]:
+            end = response.find(closing, start + len(opening), start + 512)
+            if end < 0:
+                return None
+            return _clean_answer_candidate(response[start : end + len(closing)])
+    return _clean_answer_candidate(first_line)
+
+
+def _extract_unboxed_answer_candidate(response: str) -> Optional[str]:
+    """Extract an explicitly marked or concise final answer without using the reference answer."""
+    matches = list(_ANSWER_LABEL_RE.finditer(response))
+    if matches:
+        for match in reversed(matches):
+            candidate = _extract_leading_answer_block(response, match.end())
+            if candidate and _NONANSWER_PREFIX_RE.match(candidate):
+                continue
+            return candidate
+        return None
+
+    # A final display-math block can span lines even without an answer heading.
+    tail = response.rstrip().rstrip(".|।۔").rstrip()
+    for opening, closing in _OUTER_MATH_DELIMITERS:
+        if tail.endswith(closing):
+            start = tail.rfind(opening, max(0, len(tail) - 512), len(tail) - len(closing))
+            if start < 0:
+                return None
+            if "\n" in tail[start:]:
+                return _clean_answer_candidate(tail[start:])
+            break
+
+    nonempty_lines = [line for line in response.splitlines() if line.strip()]
+    if not nonempty_lines:
+        return None
+
+    candidate = _clean_answer_candidate(nonempty_lines[-1])
+    if candidate is None or len(candidate) > 512 or candidate.startswith(("#", "* ")):
+        return None
+
+    # A standalone final line may be a number, LaTeX expression, equation,
+    # coordinate/interval, or short textual answer such as "east".
+    has_math_signal = re.search(r"\d|\\|[{}\[\]()+\-*/^=<>]", candidate)
+    short_text_answer = re.fullmatch(r"[\w\s'\"]+", candidate) and len(candidate.split()) <= 8
+    if (has_math_signal and len(candidate.split()) <= 50) or short_text_answer:
+        return candidate
+    return None
+
+
+def _leading_math_end(candidate: str) -> int:
+    """Find a math/text boundary without splitting a command from its braced arguments."""
+    index = end = 0
+    stack = []
+    while token := _MATH_TOKEN_RE.match(candidate, index):
+        value = token[0]
+        index = token.end()
+        if value.startswith("\\"):
+            # Consume each command and all adjacent braced arguments once. Text
+            # inside an argument (e.g. \text{ cm}) is part of its LaTeX syntax.
+            while True:
+                opening = index
+                while opening < len(candidate) and candidate[opening].isspace():
+                    opening += 1
+                if opening == len(candidate) or candidate[opening] != "{":
+                    break
+                depth = 1
+                index = opening + 1
+                while index < len(candidate) and depth:
+                    character = candidate[index]
+                    if character == "\\":
+                        index += 2
+                        continue
+                    depth += (character == "{") - (character == "}")
+                    index += 1
+                if depth:
+                    return end
+        elif value in "({[":
+            stack.append(value)
+        elif value in ")}]":
+            if not stack:
+                return end
+            opening = stack.pop()
+            # Parentheses/brackets can mix for half-open intervals.
+            if (opening == "{") != (value == "}"):
+                return end
+        if not stack:
+            end = index
+    return end
+
+
+def _prepare_unboxed_verification_response(candidate: str) -> str:
+    """Preserve mathematical syntax without treating explanatory prose as LaTeX."""
+    expression = candidate[: _leading_math_end(candidate)].rstrip()
+    if expression and expression[-1] not in "+-*/^=<>_|:;−±":
+        candidate = f"${expression}$" + candidate[len(expression) :]
+    # The anchor gives a leading answer precedence over numbers in an explanation.
+    # Only the selected span is passed here; earlier answers are never reintroduced.
+    return f"Final answer is {candidate}"
+
+
+def _normalize_unicode_digits(response: str) -> str:
+    """Convert Unicode decimal digits to ASCII while preserving all other text."""
+    normalized = []
+    for character in response:
+        try:
+            normalized.append(str(unicodedata.decimal(character)))
+        except (TypeError, ValueError):
+            normalized.append(character)
+    return "".join(normalized)
+
+
+def _repair_final_unclosed_box(response: str) -> str:
+    """Close one missing outer brace in the final boxed answer."""
+    boxed_start = response.rfind("\\boxed{")
+    if boxed_start < 0 or _extract_last_boxed_answer(response) is not None:
+        return response
+
+    stripped = response.rstrip()
+    suffix = ""
+    for delimiter in ("$$", r"\]", "$", r"\)"):
+        if stripped.endswith(delimiter):
+            stripped = stripped[: -len(delimiter)].rstrip()
+            suffix = delimiter
+            break
+
+    brace_depth = 0
+    for character in stripped[boxed_start:]:
+        if character == "{":
+            brace_depth += 1
+        elif character == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return response
+
+    if brace_depth != 1:
+        return response
+    return f"{stripped}}}{suffix}"
+
+
+def _prepare_format_tolerant_response(response: str) -> str:
+    """Apply reference-independent repairs used by Indic MATH-500."""
+    return _repair_final_unclosed_box(_normalize_unicode_digits(response))
+
+
+def _judge_refused_prompt(judge_response: NeMoGymResponse) -> bool:
+    """Whether the judge reported a length stop before producing any output token."""
+    usage = judge_response.usage
+    details = judge_response.incomplete_details
+    return (
+        details is not None
+        and details.reason == "max_output_tokens"
+        and usage is not None
+        and usage.output_tokens == 0
+    )
+
+
+class LibraryVerifierError(Exception):
+    """math-verify returned no usable grade."""
+
+
+class LibraryVerifierTimeout(LibraryVerifierError):
+    """The parent stopped a running math-verify child at its grading deadline."""
+
+
+def _boxed_reference(expected_answer: str) -> str:
+    return "\\boxed{" + LibraryJudgeMathResourcesServer._strip_math_delimiters(expected_answer) + "}"
+
+
 def _run_math_verify(
     library_verifier: Any, expected_answer: str, generated_answer: str
 ) -> tuple[float, Optional[str]]:
     # This functionality is migrated from Nemo RL.
     # https://github.com/NVIDIA-NeMo/RL/blob/e1f56c42ae175d3863ccaf4e21b7de7e9c46c2e1/nemo_rl/environments/math_environment.py
     try:
-        stripped = LibraryJudgeMathResourcesServer._strip_math_delimiters(expected_answer)
-        ground_truth_parsable = "\\boxed{" + stripped + "}"
+        ground_truth_parsable = _boxed_reference(expected_answer)
         with LibraryJudgeMathResourcesServer._mute_output():
             ret_score, extracted_answer = library_verifier([ground_truth_parsable], [generated_answer])
 
@@ -125,9 +384,22 @@ def _run_math_verify(
 
     # It's possible to emit a TimeoutException and that wouldn't be caught since
     # it actually subclasses from BaseException and math-verify itself does not
-    # catch it.
+    # catch it. An unparseable expected answer raises ValueError. If math-verify still
+    # grades the gold, the answer caused the failure and scores 0; else it is no grade.
+    except (Exception, TimeoutException) as error:
+        if _gold_grades_itself(library_verifier, expected_answer):
+            return 0.0, None
+        raise LibraryVerifierError(f"math-verify raised {type(error).__name__}: {str(error)[:500]}") from error
+
+
+def _gold_grades_itself(library_verifier: Any, expected_answer: str) -> bool:
+    ground_truth = _boxed_reference(expected_answer)
+    try:
+        with LibraryJudgeMathResourcesServer._mute_output():
+            score, _ = library_verifier([ground_truth], [ground_truth])
     except (Exception, TimeoutException):
-        return 0.0, None
+        return False
+    return float(score) == 1.0
 
 
 def _run_math_verify_in_subprocess(expected_answer: str, generated_answer: str, result_connection: Any) -> None:
@@ -141,12 +413,21 @@ def _run_math_verify_in_subprocess(expected_answer: str, generated_answer: str, 
         ),
     )
     try:
-        result_connection.send(_run_math_verify(library_verifier, expected_answer, generated_answer))
+        try:
+            result: Any = _run_math_verify(library_verifier, expected_answer, generated_answer)
+        except LibraryVerifierError as error:
+            # Sent like a result, so the parent can tell a failed verification from a wrong answer.
+            result = LibraryVerifierError(str(error))
+        result_connection.send(result)
     finally:
         result_connection.close()
 
 
 class LibraryJudgeMathResourcesServer(SimpleResourcesServer):
+    # Each answer is checked on its own: there is no session state to export,
+    # and a checkpoint can re-run a verification after a crash instead of waiting for it.
+    checkpoint_mode = "stateless"
+    checkpoint_verify = "replay"
     # These judge messages are adapted from ones used in Arena Hard.
     # https://github.com/lmarena/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/utils/judge_utils.py
     # They are intended to serve as example messages for an LLM judge, and have not
@@ -170,6 +451,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
     JUDGE_EQUAL_LABEL: ClassVar[str] = "[[A=B]]"
     JUDGE_NOT_EQUAL_LABEL: ClassVar[str] = "[[A!=B]]"
+    JUDGE_PARSING_ERROR_LABEL: ClassVar[str] = "judge_parsing_error"
 
     config: LibraryJudgeMathResourcesServerConfig
 
@@ -180,7 +462,12 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
         # The async path no longer blocks the event loop while SymPy runs, so
         # cap child-process fanout explicitly.
-        self._library_verifier_semaphore = asyncio.Semaphore(value=self.config.library_verifier_max_concurrency)
+        self._library_verifier_semaphore = MeteredSemaphore(
+            self.config.library_verifier_max_concurrency,
+            component="resources_server",
+            limit_name="library_verifier",
+            server_name=self.config.name,
+        )
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -203,9 +490,22 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 assistant_responses.append(content_item.text)
 
         combined_response = "".join(assistant_responses)
-        reward, extracted_answer, library_reward, judge_evaluations = await self._verify_answer(
-            body.question, body.expected_answer, combined_response
-        )
+        try:
+            reward, extracted_answer, library_reward, judge_evaluations = await self._verify_answer(
+                body.question, body.expected_answer, combined_response
+            )
+        except LibraryVerifierError as error:
+            # math-verify failed and no judge graded the answer in its place: the zero would not be a measurement.
+            return LibraryJudgeMathVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                extracted_answer=None,
+                library_reward=0.0,
+                judge_evaluations=None,
+                mask_sample=True,
+                failure_kind=VERIFIER_ERROR,
+                failure_reason=str(error),
+            )
         return LibraryJudgeMathVerifyResponse(
             **body.model_dump(),
             reward=reward,
@@ -223,17 +523,45 @@ Example output: "My final verdict is different [[A!=B]]"."""
         specified question in comparison with the specified expected answer.
         """
 
-        boxed_answer = _extract_last_boxed_answer(generated_answer)
-        if boxed_answer is None or not boxed_answer.strip():
+        verification_response = generated_answer
+        if self.config.format_tolerant_answer_extraction:
+            verification_response = _prepare_format_tolerant_response(generated_answer)
+
+        answer_candidate = _extract_last_boxed_answer(verification_response)
+        if answer_candidate is None and self.config.format_tolerant_answer_extraction:
+            answer_candidate = _extract_unboxed_answer_candidate(verification_response)
+            # Grade only the selected final answer. Parsing the full response can
+            # award credit for a conflicting intermediate number or earlier label.
+            verification_response = (
+                _prepare_unboxed_verification_response(answer_candidate) if answer_candidate else ""
+            )
+        if answer_candidate is None or not answer_candidate.strip():
             return 0.0, None, 0.0, None
 
-        library_reward, extracted_answer = await self._verify_answer_with_library_async(
-            expected_answer, generated_answer
-        )
+        try:
+            library_reward, extracted_answer = await self._verify_answer_with_library_async(
+                expected_answer, verification_response, raise_on_failure=True
+            )
+        except LibraryVerifierError as error:
+            if not self.config.should_use_judge:
+                if not isinstance(error, LibraryVerifierTimeout):
+                    raise
+                # The timed-out child cannot check the reference. Use a fresh, equally bounded child.
+                gold = _boxed_reference(expected_answer)
+                gold_reward, gold_extracted = await self._verify_answer_with_library_async(expected_answer, gold)
+                if gold_reward != 1.0:
+                    raise
+                if verification_response == gold:
+                    return gold_reward, gold_extracted, gold_reward, None
+                return 0.0, None, 0.0, None
+            # The judge grades the answer in math-verify's place.
+            library_reward, extracted_answer = 0.0, None
         if not self.config.should_use_judge or library_reward > 0.5:
             return library_reward, extracted_answer, library_reward, None
 
-        judge_reward, judge_evaluations = await self._verify_answer_with_judge(question, expected_answer, boxed_answer)
+        judge_reward, judge_evaluations = await self._verify_answer_with_judge(
+            question, expected_answer, answer_candidate
+        )
         return judge_reward, extracted_answer, library_reward, judge_evaluations
 
     @classmethod
@@ -262,9 +590,24 @@ Example output: "My final verdict is different [[A!=B]]"."""
         return s
 
     async def _verify_answer_with_library_async(
-        self, expected_answer: str, generated_answer: str
+        self, expected_answer: str, generated_answer: str, *, raise_on_failure: bool = False
     ) -> tuple[float, Optional[str]]:
-        async with self._library_verifier_semaphore:
+        """Grade with math-verify in a child process.
+
+        A failed verification (``LibraryVerifierError``) raises with ``raise_on_failure``, which this server's own
+        grading sets; otherwise it scores 0.0, as subclasses that grade with their own ``_verify_answer`` expect.
+        """
+        try:
+            return await self._grade_with_library(expected_answer, generated_answer)
+        except LibraryVerifierError:
+            if raise_on_failure:
+                raise
+            return 0.0, None
+
+    async def _grade_with_library(self, expected_answer: str, generated_answer: str) -> tuple[float, Optional[str]]:
+        async with resources_operation(
+            self._library_verifier_semaphore, operation="verify", executor="subprocess"
+        ) as operation:
             # The production rollout workers run on Linux. Pin fork so the
             # verifier child is cheap to start and can be killed independently
             # if SymPy wedges.
@@ -280,12 +623,14 @@ Example output: "My final verdict is different [[A!=B]]"."""
                 process,
                 result_connection,
                 self.config.library_verifier_timeout_seconds,
+                operation=operation,
             )
 
     @staticmethod
     async def _wait_for_library_verifier_process(
-        process: Any, result_connection: Any, timeout_seconds: float
+        process: Any, result_connection: Any, timeout_seconds: float, *, operation: Optional[Any] = None
     ) -> tuple[float, Optional[str]]:
+        """Return the child's grade; raise ``LibraryVerifierError`` if it timed out, crashed or reported a failure."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_seconds
         try:
@@ -301,16 +646,23 @@ Example output: "My final verdict is different [[A!=B]]"."""
                     while process.is_alive():
                         await asyncio.sleep(0.05)
                     process.join(timeout=0)
-                    return 0.0, None
+                    if operation is not None:
+                        operation.outcome = "timeout"
+                    raise LibraryVerifierTimeout(f"math-verify did not finish within {timeout_seconds} s")
                 await asyncio.sleep(min(0.05, remaining))
 
             process.join(timeout=0)
             if process.exitcode != 0 or not result_connection.poll():
-                return 0.0, None
+                if operation is not None:
+                    operation.outcome = "crashed"
+                raise LibraryVerifierError(f"math-verify process exited with code {process.exitcode} and no result")
             try:
-                return result_connection.recv()
+                result = result_connection.recv()
             except EOFError:
-                return 0.0, None
+                raise LibraryVerifierError("math-verify process closed its pipe without a result") from None
+            if isinstance(result, LibraryVerifierError):
+                raise result
+            return result
         finally:
             with contextlib.suppress(OSError, AssertionError):
                 if process.is_alive():
@@ -371,37 +723,47 @@ Example output: "My final verdict is different [[A!=B]]"."""
             json=responses_create_params,
             response_model=NeMoGymResponse,
         )
-        judge_evaluation = JudgeEvaluation(responses_create_params=responses_create_params, response=judge_response)
-
-        # Currently, for all the cases in which the response from the LLM judge
-        # does not conform to the expected format, the judge's evaluation is
-        # treated as if the answers are not equal.  This may not be ideal, but it
-        # is intended to minimize the number of failures for verify requests.
-        last_output = judge_response.output[-1]
-        if last_output.type != "message":
-            return False, judge_evaluation
-
-        last_content = last_output.content[-1]
-        if last_content.type != "output_text":
-            return False, judge_evaluation
-
-        output_text = last_content.text
-        equal_choice_position = output_text.find(self.JUDGE_EQUAL_LABEL)
-        not_equal_choice_position = output_text.find(self.JUDGE_NOT_EQUAL_LABEL)
-
-        # The first label that appears in the text is used for the evaluation.
-        if equal_choice_position < 0:
-            if not_equal_choice_position < 0:
-                return False, judge_evaluation
-            else:
-                return False, judge_evaluation
-        else:
-            if not_equal_choice_position < 0:
-                return True, judge_evaluation
-            elif equal_choice_position < not_equal_choice_position:
-                return True, judge_evaluation
-            else:
-                return False, judge_evaluation
+        if _judge_refused_prompt(judge_response):
+            # The answer, which the policy controls, did not fit the judge's window: it scores as not equal. This
+            # check runs before the cut-reply check below, which masks the row.
+            return False, JudgeEvaluation(responses_create_params=responses_create_params, response=judge_response)
+        # A reply cut at the judge's own output limit, or one that names no verdict (only reasoning, a refusal, or
+        # text without a label), is no grade: the judge failed, not the answer. JudgeError makes judge_failsafe mask
+        # the row as judge_unparseable, and recovery re-judges it from the saved answer.
+        if judge_response.status == "incomplete" or judge_response.incomplete_details is not None:
+            reason = judge_response.incomplete_details.reason if judge_response.incomplete_details else None
+            raise JudgeError(
+                f"math judge reply was cut off ({reason or 'incomplete'})", failure_kind=JUDGE_UNPARSEABLE
+            )
+        verdict_label = None
+        last_output = judge_response.output[-1] if judge_response.output else None
+        last_content = (
+            last_output.content[-1]
+            if last_output is not None and last_output.type == "message" and last_output.content
+            else None
+        )
+        if last_content is not None and last_content.type == "output_text":
+            output_text = normalize_math_judge_verdict(last_content.text)
+            equal_choice_position = output_text.rfind(self.JUDGE_EQUAL_LABEL)
+            not_equal_choice_position = output_text.rfind(self.JUDGE_NOT_EQUAL_LABEL)
+            if equal_choice_position != not_equal_choice_position:  # both -1: the reply names neither
+                verdict_label = (
+                    self.JUDGE_EQUAL_LABEL
+                    if equal_choice_position > not_equal_choice_position
+                    else self.JUDGE_NOT_EQUAL_LABEL
+                )
+        if verdict_label is None:
+            reply = (
+                last_content.text[-500:] if last_content is not None and last_content.type == "output_text" else None
+            )
+            raise JudgeError(
+                f"math judge reply names neither {self.JUDGE_EQUAL_LABEL} nor {self.JUDGE_NOT_EQUAL_LABEL}: {reply!r}",
+                failure_kind=JUDGE_UNPARSEABLE,
+            )
+        judge_evaluation = JudgeEvaluation(
+            responses_create_params=responses_create_params, response=judge_response, verdict_label=verdict_label
+        )
+        return verdict_label == self.JUDGE_EQUAL_LABEL, judge_evaluation
 
     # ──────────────────────────────────────────────────────────
     # Aggregate metrics overrides
@@ -441,3 +803,5 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
 if __name__ == "__main__":
     LibraryJudgeMathResourcesServer.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    app = LibraryJudgeMathResourcesServer.run_webserver()  # noqa: F401
