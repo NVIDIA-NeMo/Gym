@@ -27,7 +27,8 @@ from responses_api_agents.pi_agent.app import PiAgent, PiAgentConfig
 
 AGENT = "pdf_analyst_qa_pi_agent"
 ENVIRONMENT = "pdf_analyst_qa_environment_server"
-EXAMPLE_ROWS = "resources_servers/pdf_analyst_qa/data/example/gym_input.jsonl"
+ROOT = Path(__file__).resolve().parents[3]
+EXAMPLE_ROWS = ROOT / "resources_servers/pdf_analyst_qa/data/example/gym_input.jsonl"
 RESOURCES = "pdf_analyst_qa_resources_server"
 
 
@@ -43,7 +44,7 @@ def _parse(monkeypatch, overrides: dict | None = None) -> DictConfig:
             skip_load_from_dotenv=True,
             initial_global_config_dict=OmegaConf.create(
                 {
-                    "config_paths": ["environments/pdf_analyst_qa/pi_example.yaml"],
+                    "config_paths": [str(ROOT / "environments/pdf_analyst_qa/pi_example.yaml")],
                     "policy_base_url": "http://unused.invalid/v1",
                     "policy_api_key": "unused",
                     "policy_model_name": "test-model",
@@ -71,7 +72,7 @@ def test_pi_replaces_opencode_under_the_same_limits(config):
         RESOURCES,
         "policy_model",
     }
-    opencode = OmegaConf.load("environments/pdf_analyst_qa/config.yaml").pdf_analyst_qa_agent
+    opencode = OmegaConf.load(ROOT / "environments/pdf_analyst_qa/config.yaml").pdf_analyst_qa_agent
     opencode = opencode.responses_api_agents.opencode_agent
     pi = PiAgentConfig.model_validate(_settings(config, AGENT))
     for limit in ("context_window", "max_output_tokens", "image_input", "network_access"):
@@ -86,6 +87,13 @@ def test_pi_replaces_opencode_under_the_same_limits(config):
     assert (environment.agent_server.name, environment.resources_server.name) == (AGENT, RESOURCES)
     assert environment.max_concurrent_episodes == pi.concurrency
     assert pi.host == environment.host == resources.host == "127.0.0.1"
+
+
+def test_control_servers_stay_on_loopback_under_a_default_host(monkeypatch):
+    config = _parse(monkeypatch, {"default_host": "192.0.2.30"})
+    assert get_first_server_config_dict(config, "policy_model").host == "192.0.2.30"
+    for name in (AGENT, ENVIRONMENT, RESOURCES):
+        assert get_first_server_config_dict(config, name).host == "127.0.0.1", name
 
 
 def test_training_row_reaches_pi_with_sampling_beside_the_task(config, tmp_path):
@@ -125,14 +133,21 @@ def test_training_row_reaches_pi_with_sampling_beside_the_task(config, tmp_path)
 
 
 def test_preparation_checks_rows_against_the_resources_server_schema(monkeypatch, tmp_path):
-    # The Pi agent names the resources server, as the OpenCode agent does, so preparation checks its rows against
-    # that server's task schema instead of taking them unchecked.
-    [row] = [json.loads(line) for line in Path(EXAMPLE_ROWS).read_text().splitlines()]
+    # pi.yaml's Pi agent names the resources server, as the OpenCode agent does, so preparation checks the rows of
+    # a dataset YAML that includes it against that server's task schema instead of taking them unchecked.
+    [row] = [json.loads(line) for line in EXAMPLE_ROWS.read_text().splitlines()]
     del row["documents"]
     rows = tmp_path / "rows.jsonl"
     rows.write_text(json.dumps(row) + "\n")
     dataset = {"name": "example", "type": "example", "jsonl_fpath": str(rows)}
-    config = _parse(monkeypatch, {AGENT: {"responses_api_agents": {"pi_agent": {"datasets": [dataset]}}}})
+    config = _parse(
+        monkeypatch,
+        {
+            "config_paths": [str(ROOT / "environments/pdf_analyst_qa/pi.yaml")],
+            "pdf_analyst_qa_document_prefix": "custom-dataset",
+            AGENT: {"responses_api_agents": {"pi_agent": {"datasets": [dataset]}}},
+        },
+    )
     processor = TrainDataProcessor()
     settings = TrainDataProcessorConfig(output_dirpath=str(tmp_path / "out"), mode="example_validation")
     in_scope = processor.load_and_validate_server_instance_configs(settings, config)

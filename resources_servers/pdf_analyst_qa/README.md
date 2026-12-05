@@ -68,9 +68,9 @@ python -m environments.pdf_analyst_qa.check_sandbox \
 
 ## Pi
 
-[pi.yaml](../../environments/pdf_analyst_qa/pi.yaml) runs the same resources server, sandbox and verifier with the stock Pi harness in place of OpenCode, under the same limits: 8 episodes at once, 3000 s per task, a 262144-token context, 8192 output tokens per model call, image input and no compaction. Pi has no step limit, so where OpenCode stops after 60 steps the task timeout is Pi's only bound.
+[pi.yaml](../../environments/pdf_analyst_qa/pi.yaml) runs the same resources server, sandbox and verifier with the stock Pi harness in place of OpenCode, under the same limits: 8 episodes at once, 3000 s per task, a 262144-token context, 8192 output tokens per model call, image input and no compaction. Pi has no step limit. From its 60th step, OpenCode asks the model for a text answer, though it still offers its tools. Pi never asks, so a Pi run that keeps calling tools ends only at the task timeout or when its context is full.
 
-In the dataset YAML, include `environments/pdf_analyst_qa/pi.yaml` instead of `config.yaml` and declare the dataset on `pdf_analyst_qa_pi_agent.responses_api_agents.pi_agent`. [pi_example.yaml](../../environments/pdf_analyst_qa/pi_example.yaml) does so for the included example.
+In the dataset YAML, include `environments/pdf_analyst_qa/pi.yaml` instead of `config.yaml` and declare the dataset on `pdf_analyst_qa_pi_agent.responses_api_agents.pi_agent`. [pi_example.yaml](../../environments/pdf_analyst_qa/pi_example.yaml) does so for the included example. Prepare the rows again with this YAML: a prepared row names the agent that declared its dataset in `task_source`, so a Pi run refuses rows prepared with `config.yaml`.
 
 The sandbox reaches only the model server, so it cannot download Pi. Build the image with the Pi runtime on the OfficeQA document tools image; it keeps the root image user:
 
@@ -83,7 +83,7 @@ docker build -f resources_servers/pdf_analyst_qa/Containerfile.pi \
 
 Set `PDF_ANALYST_QA_DOCUMENT_IMAGE` to that image. The two OpenCode checksums are not used.
 
-Pi rejects a request that carries `temperature`, `top_p` or `max_output_tokens`. The training framework must send its sampling values beside the task, under `_ng_model_sampling`, as current NeMo RL does; Gym applies them to Pi's model calls, with the smaller of the two output limits. A framework that writes them into the task's request cannot use this binding.
+Pi rejects a request that carries `temperature`, `top_p` or `max_output_tokens`. The training framework must send its sampling values beside the task, under `_ng_model_sampling`, as current NeMo RL does; Gym applies them to Pi's model calls, with the smaller of the two output limits. A framework that writes them into the task's request cannot use this binding. This includes `gym eval run --temperature`, `--top-p` and `--max-output-tokens`. For an evaluation, set `temperature` and `top_p` in the policy Model Server's `sampling_overrides` instead.
 
 ## Verification
 
