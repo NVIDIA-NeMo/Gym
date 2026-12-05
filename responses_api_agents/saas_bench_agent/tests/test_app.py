@@ -184,6 +184,7 @@ async def test_cancellation_reaps_actual_worker_process(agent, monkeypatch):
     original = asyncio.create_subprocess_exec
 
     async def launch(*args, **kwargs):
+        assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
         process = await original(*args, **kwargs)
         child.append(process)
         created.set()
