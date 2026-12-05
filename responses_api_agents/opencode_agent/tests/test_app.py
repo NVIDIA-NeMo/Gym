@@ -1639,3 +1639,145 @@ def test_session_ending_on_an_unavailable_tool_attributes_the_served_call(
     else:
         assert not verdict.attributed and "item_id_content_mismatch" in verdict.reason
         assert built[MASK_SAMPLE_KEY] is True
+
+
+@pytest.mark.parametrize(("auxiliary", "later_step"), [("title", False), ("4", False), ("4", True)])
+async def test_split_reply_delivers_the_scored_root(tmp_path, auxiliary, later_step):
+    reply = "<think>r</think>\n\n4"
+    parts = [{"type": "text", "text": reply}]
+    if later_step:
+        parts.extend(
+            [{"type": "step-finish"}, {"type": "step-start"}, {"type": "text", "text": "<think>later</think>"}]
+        )
+    db = _session_db(tmp_path, [("assistant", parts)])
+    agent = _make_agent(workspace_root=str(tmp_path / "work"), model_server=POLICY_REF, token_id_capture=True)
+    agent.server_client.global_config_dict = {"token_id_capture": {"enabled": True}}
+
+    async def run_opencode(*args, env, **kwargs):
+        database = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+        database.parent.mkdir(parents=True)
+        database.write_bytes(db.read_bytes())
+        return MagicMock(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+    with (
+        patch.object(agent, "_resolve_model_base_url", return_value="http://policy/v1"),
+        patch("responses_api_agents.opencode_agent.app.asyncio.create_subprocess_exec", side_effect=run_opencode),
+    ):
+        episode = await agent._create_episode(
+            NeMoGymResponseCreateParamsNonStreaming(input="task"), rollout_id="r", collect_observations=False
+        )
+    response = episode.response.model_dump(mode="json")
+    assert [i["content"][0]["text"] for i in response["output"]] == ["4"]
+    entries = [
+        _token_entry("aux", [1], [2], {"role": "assistant", "content": auxiliary}),
+        _token_entry("scored", [3], [4], {"role": "assistant", "content": reply}),
+    ]
+    built = _assemble("r", entries, "prefix_merging", "m", verified_response=response)
+    attribution = built["metrics"]["terminal_attribution"]
+    assert attribution["call_id"] == "scored", attribution
+    assert attribution["chain"] == "delivered" and not built[MASK_SAMPLE_KEY]
+    assert [item["generation_token_ids"] for item in built["rebuilt_response"]["output"]] == [[4]]
+
+
+@pytest.mark.parametrize(
+    ("parts", "unknown_source"),
+    [
+        (
+            [
+                {"type": "text", "text": "earlier"},
+                {"type": "step-start"},
+                {"type": "text", "text": "<think>r</think>"},
+            ],
+            False,
+        ),
+        ([{"type": "text", "text": GYM_REPLY}, {"type": "text", "text": GYM_REPLY}], True),
+        ([EARLIER_TURNS[1][1], {"type": "text", "text": GYM_REPLY}], True),
+        ([{"type": "text", "text": " <think>literal</think>"}], False),
+    ],
+    ids=["next-step-without-answer", "two-text-parts", "tool-and-text", "literal"],
+)
+def test_only_a_complete_split_text_step_supplies_attribution(tmp_path, parts, unknown_source) -> None:
+    db = _session_db(tmp_path, [("assistant", parts)])
+    metadata = {}
+    output, _ = parse_opencode_session(db, gym_reasoning=True, terminal_metadata=metadata)
+    host = output, metadata
+    export = {"messages": [{"info": {"role": "assistant"}, "parts": parts}]}
+    metadata = {}
+    output = _make_agent(model_server=POLICY_REF)._session_output(
+        export, AgentObservationBundle(source="opencode"), terminal_metadata=metadata
+    )
+    for items, hint in (host, (output, metadata)):
+        if not unknown_source:
+            assert items and not hint
+            continue
+        bare = _token_entry("bare", [1], [2], {"role": "assistant", "content": "the answer is 4"})
+        fragment = _token_entry("fragment", [3], [4], {"role": "assistant", "content": GYM_REPLY})
+        response = {"output": [i.model_dump() for i in items], **hint}
+        built = _assemble("r", [bare, fragment], "prefix_merging", "m", verified_response=response)
+        attribution = built["metrics"]["terminal_attribution"]
+        assert "terminal_text_source_unknown" in attribution["reason"]
+        assert attribution["call_id"] is None and built[MASK_SAMPLE_KEY]
+
+
+_TAGGED_FOUR = {"type": "text", "text": "<think>r</think>\n\n4"}
+_REASON_ONLY = {"type": "text", "text": "<think>r</think>"}
+_PLAIN_FOUR = {"type": "text", "text": "4"}
+
+
+@pytest.mark.parametrize(
+    ("parts", "other_text", "winner"),
+    [
+        pytest.param([_REASON_ONLY, _PLAIN_FOUR], "4", None, id="split-fragment"),
+        pytest.param([_REASON_ONLY, {"type": "step-finish"}, _PLAIN_FOUR], "4", "other", id="plain-next-step"),
+        pytest.param([{**_TAGGED_FOUR, "synthetic": True}], "4", None, id="synthetic-answer"),
+        pytest.param([{**_TAGGED_FOUR, "ignored": True}], "4", None, id="ignored-answer"),
+        pytest.param([{**_REASON_ONLY, "synthetic": True}, _TAGGED_FOUR], "4", "tagged", id="synthetic-neighbor"),
+        pytest.param([{"type": "retry"}, _TAGGED_FOUR], "title", "tagged", id="retry"),
+        pytest.param([{"type": "unrecognized"}, _TAGGED_FOUR], "title", None, id="unknown-part"),
+        pytest.param([{"type": "text", "text": ""}, _TAGGED_FOUR], "4", "tagged", id="empty-prefix"),
+        pytest.param([{"type": ["bad"]}, _TAGGED_FOUR], "4", None, id="malformed-type"),
+        pytest.param([{"type": "text", "text": " "}, _TAGGED_FOUR], "4", None, id="space-prefix"),
+        pytest.param([{"type": "text"}, _TAGGED_FOUR], "4", None, id="missing-text"),
+    ],
+)
+@pytest.mark.parametrize("parser", ["host", "session"])
+def test_attribution_uses_only_model_text_from_the_scored_step(
+    tmp_path: Path, parser: str, parts: list[dict], other_text: str, winner: str | None
+) -> None:
+    step = [{"type": "step-start"}, *parts, {"type": "step-finish"}]
+    if parser == "host":
+        db = _session_db(tmp_path, [("assistant", step)])
+
+        def parse(collector):
+            return parse_opencode_session(db, gym_reasoning=True, terminal_metadata=collector)[0]
+    else:
+        export = {"messages": [{"info": {"role": "assistant"}, "parts": step}]}
+        agent = _make_agent(model_server=POLICY_REF)
+
+        def parse(collector):
+            return agent._session_output(
+                export, AgentObservationBundle(source="opencode"), terminal_metadata=collector
+            )
+
+    uncaptured = parse(None)
+    assert uncaptured[-1].type == "message" and uncaptured[-1].content[0].text == "4"
+    hint = {}
+    output = parse(hint)
+    assert [item.model_dump(exclude={"id"}) for item in output] == [
+        item.model_dump(exclude={"id"}) for item in uncaptured
+    ]
+    entries = [
+        _token_entry("other", [1], [2], {"role": "assistant", "content": other_text}),
+        _token_entry("tagged", [3], [4], {"role": "assistant", "content": _TAGGED_FOUR["text"]}),
+    ]
+    response = {"output": [item.model_dump() for item in output], **hint}
+    built = _assemble("r", entries, "prefix_merging", "m", verified_response=response)
+    attribution = built["metrics"]["terminal_attribution"]
+    assert attribution["call_id"] == winner, attribution
+    if winner is None:
+        assert "terminal_text_source_unknown" in attribution["reason"]
+        assert built[MASK_SAMPLE_KEY] and attribution["chain"] != "delivered"
+    else:
+        assert not built[MASK_SAMPLE_KEY] and attribution["chain"] == "delivered"
+        tokens = [item["generation_token_ids"] for item in built["rebuilt_response"]["output"]]
+        assert tokens == ([[4]] if winner == "tagged" else [[2]])
