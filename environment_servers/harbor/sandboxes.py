@@ -67,12 +67,15 @@ from nemo_gym.sandbox import (
     AsyncSandboxCompose,
     SandboxCreateError,
     SandboxSpec,
+    SupportsSandboxNetworkRules,
     adapt_non_root_sidecars,
     clamp_resource_requests,
     cpu_cap_env,
+    create_provider,
     deployment_platform,
     document_volume_sources,
     opensandbox_shm_labels,
+    provider_capabilities,
     resolve_compose,
     resolve_provider_config,
     resolve_provider_metadata,
@@ -205,16 +208,8 @@ class HarborSandboxMixin:
         image: str | None = None,
         role: str = "agent",
         ttl: float | None = None,
-        network_policy: Mapping[str, Any] | None = None,
     ) -> SandboxSpec:
-        """The agent's sandbox by default; pass the verifier's environment for a separate verifier.
-
-        ``network_policy`` is the provider's egress policy for this sandbox (the separate verifier's
-        ``[verifier].network_mode``, see :meth:`_verifier_network_policy`); it replaces the deployment's
-        ``sandbox_provider_options.network_policy`` for that sandbox (never widening a deny-by-default one, which
-        :meth:`_verifier_network_policy` refuses), as Harbor's explicit phase policy replaces
-        the environment baseline.
-        """
+        """The agent's sandbox by default; pass the verifier's environment for a separate verifier."""
         global_config_dict = get_global_config_dict()
         if environment is None:
             # The agent's sandbox: Dockerfile ENV recorded by the loader, under the host-resolved `[environment.env]`.
@@ -258,8 +253,9 @@ class HarborSandboxMixin:
         in_task_image = runs_task_image and not task.overlay
         user = _creation_user(task, default) if in_task_image else None
         provider_options = self._provider_options_within(resources, task, role)
-        if network_policy is not None:
-            provider_options["network_policy"] = dict(network_policy)
+        verifier_options = self._verifier_network_options(task, provider_options) if role == "verifier" else None
+        if verifier_options is not None:
+            provider_options = verifier_options
         elif role == "verifier" or task.config.environment.network_mode == "public":
             # A phase that declares public internet (a verifier with no policy of its own is public) keeps it.
             provider_options = self._public_options(self._provider_ref(task), provider_options, global_config_dict)
@@ -288,20 +284,29 @@ class HarborSandboxMixin:
             return public_network_options(provider_config, provider_options)
         return provider_options
 
-    def _verifier_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
-        """The separate verifier's egress policy from ``[verifier].network_mode`` and ``allowed_hosts``; ``None`` when public.
-
-        Harbor switches the environment's policy for the verify phase and back (``_phase_network_policy``);
-        OpenSandbox cannot change a running sandbox's ``defaultAction`` (its egress API only patches rules
-        under the policy the sandbox was created with), so the restricted policy is applied to the separate
-        verifier's sandbox at creation, for the whole of its life. The loader admits the phase policy for
-        separate-mode tasks only; here the provider is checked (:func:`phase_network_policy` fails closed for
-        every provider but OpenSandbox) and the entries are turned into egress rules. Raises ``ValueError``.
-        """
+    def _verifier_network_options(
+        self, task: HarborTask, provider_options: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Apply a restricted verifier's network mode at sandbox creation. Public verifiers return ``None``."""
         verifier = task.config.verifier
         if verifier.network_mode in (None, "public") and not verifier.allowed_hosts:
-            return None  # the common case: no provider lookup for a public verifier
-        policy = phase_network_policy(self._task_provider_name(task), verifier.network_mode, verifier.allowed_hosts)
+            return None
+        provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())
+        provider_name = _provider_name(provider_config) or getattr(provider_config, "name", None)
+        policy = phase_network_policy(provider_name, verifier.network_mode, verifier.allowed_hosts)
+        deployment = provider_options.get("network_policy")
+        if provider_name == "docker":
+            if deployment is not None:
+                raise ValueError(
+                    "sandbox_provider_options.network_policy requires the OpenSandbox network-policy provider"
+                )
+            provider = create_provider(provider_config) if isinstance(provider_config, Mapping) else provider_config
+            if (
+                not isinstance(provider, SupportsSandboxNetworkRules)
+                or "no_network" not in provider_capabilities(provider).network_rules
+            ):
+                raise ValueError("the Docker provider cannot apply the no_network rule")
+            return provider.network_options("no_network", (), provider_options)
         # The task's policy replaces the deployment's for the verifier's sandbox, so under a deny-by-default
         # deployment an allowlist would open hosts the operator closed. Refused rather than intersected (no host
         # matching to get subtly wrong), whatever the deployment's own rules allow: such a task needs an
@@ -309,7 +314,6 @@ class HarborSandboxMixin:
         # passes. OpenSandbox reads a policy that names no `defaultAction` as deny (its NetworkPolicy default),
         # so an empty mapping `{}` is a present deny-all policy (the 0.1.15 SDK), not an absent one; only no
         # policy at all is allow-all.
-        deployment = self.config.sandbox_provider_options.get("network_policy")
         if deployment is not None and not isinstance(deployment, Mapping):
             raise ValueError(
                 f"sandbox_provider_options.network_policy must be a mapping, got {type(deployment).__name__}"
@@ -322,7 +326,7 @@ class HarborSandboxMixin:
                 "sandbox_provider_options.network_policy for the verifier; run the task on an allow-by-default "
                 "deployment (its deny rules still apply to the agent's sandbox)"
             )
-        return policy
+        return {**provider_options, "network_policy": policy}
 
     def _provider_options_within(self, resources: Mapping[str, Any], task: HarborTask, role: str) -> dict[str, Any]:
         """The configured provider options, with scheduling requests capped at the task's declared limits.
@@ -860,7 +864,6 @@ class HarborSandboxMixin:
             environment=environment,
             image=_verifier_image(task, True),
             role="verifier",
-            network_policy=self._verifier_network_policy(task),
         )
         provider_config = resolve_provider_config(self._provider_ref(task), get_global_config_dict())
         if episode_key is None:

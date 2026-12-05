@@ -5914,8 +5914,52 @@ class TestVerifierNetwork:
         # The deployment's options are not mutated.
         assert server.config.sandbox_provider_options["network_policy"] == baseline
 
-    @pytest.mark.parametrize("toml", ["NO_NETWORK_TOML", "ENVIRONMENT_NO_NETWORK_TOML"])
-    @pytest.mark.parametrize("provider", ["docker", "daytona"])
+    @pytest.mark.parametrize("policy_table", ["verifier", "verifier.environment"])
+    async def test_docker_no_network_applies_to_the_separate_verifier_only(self, tmp_path, monkeypatch, policy_table):
+        toml = SEPARATE_TOML.replace(f"[{policy_table}]\n", f'[{policy_table}]\nnetwork_mode = "no-network"\n')
+        monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+        agent_options = {"run_args": ["--cap-drop", "ALL"]}
+        server, task, agent, verifier, specs, _ = self.prepared(
+            tmp_path, monkeypatch, toml=toml, provider="docker", sandbox_provider_options=agent_options
+        )
+        response = await run_episode(server, task)
+
+        assert response.result is not None, response.failure
+        assert (response.result.verifier_mode, response.result.verifier_network) == ("separate", "no-network")
+        (spec,) = specs
+        assert spec.provider_options == {"run_args": ["--cap-drop", "ALL", "--network", "none"]}
+        assert server._sandbox_spec(task, "/app").provider_options == agent_options
+        assert server.config.sandbox_provider_options == agent_options
+        assert agent.stopped and verifier.stopped
+
+    @pytest.mark.parametrize(
+        ("provider_options", "reason"),
+        [
+            ({"run_args": ["--network", "host"]}, "run_args pick a network"),
+            ({"network_policy": {"defaultAction": "deny"}}, "network_policy requires the OpenSandbox"),
+        ],
+    )
+    async def test_docker_no_network_refuses_conflicting_network_options(
+        self, tmp_path, monkeypatch, provider_options, reason
+    ):
+        monkeypatch.setattr("nemo_gym.sandbox.providers.docker.provider._require_docker", lambda: "docker")
+        server, task, _, _, specs, created = self.prepared(
+            tmp_path,
+            monkeypatch,
+            toml=self.NO_NETWORK_TOML,
+            provider="docker",
+            sandbox_provider_options=provider_options,
+        )
+        response = await run_episode(server, task)
+
+        assert response.result is None and response.failure.stage == "seed" and response.failure.terminal
+        assert reason in response.failure.failure_reason
+        assert created == [] and specs == []
+
+    @pytest.mark.parametrize(
+        ("provider", "toml"),
+        [("docker", "ALLOWLIST_TOML"), ("daytona", "NO_NETWORK_TOML"), ("daytona", "ENVIRONMENT_NO_NETWORK_TOML")],
+    )
     async def test_providers_without_an_egress_policy_are_refused_at_seed(self, tmp_path, monkeypatch, provider, toml):
         server, task, _, _, specs, created = self.prepared(
             tmp_path, monkeypatch, toml=getattr(self, toml), provider=provider
@@ -5946,8 +5990,8 @@ class TestVerifierNetwork:
 
     def test_a_public_verifier_phase_keeps_its_internet(self, tmp_path, monkeypatch):
         server, task, _, _, _, _ = self.prepared(tmp_path, monkeypatch, toml=SEPARATE_TOML)
-        assert server._verifier_network_policy(task) is None
-        spec = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
+        assert server._verifier_network_options(task, {}) is None
+        spec = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier")
         # No phase policy of its own: an allow policy where the provider would deny egress by default.
         assert spec.provider_options == {"network_policy": PUBLIC_NETWORK}
 
@@ -5967,7 +6011,7 @@ class TestVerifierNetwork:
             "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": provider}
         )
         assert "network_policy" not in server._sandbox_spec(task, "/app").provider_options
-        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier", network_policy=None)
+        verifier = server._sandbox_spec(task, None, image="org/verifier:1", role="verifier")
         assert "network_policy" not in verifier.provider_options
 
     @pytest.mark.parametrize(
