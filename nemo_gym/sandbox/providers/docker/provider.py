@@ -964,8 +964,11 @@ class DockerProvider:
         return True
 
     async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
-        """Upload one host file (creates the parent dir; the file lands owned by root). Its docker commands take the
-        upload bound, so it never waits for a running command (``uploads_independent_of_execs``)."""
+        """Upload one host file (creates the parent dir; the file lands owned by root).
+        Source symlinks are dereferenced so the sandbox receives the referenced file contents.
+        Its docker commands take the upload bound, so it never waits for a running
+        command (``uploads_independent_of_execs``).
+        """
         inst = handle.raw
         parent = posixpath.dirname(target_path)
         if parent:
@@ -980,7 +983,7 @@ class DockerProvider:
             if code != 0:
                 raise RuntimeError(f"docker upload to {target_path!r} failed (mkdir parent): {err}")
         code, _out, err = await self._run(
-            [self._binary, "cp", str(source_path), f"{inst.name}:{target_path}"],
+            [self._binary, "cp", "--follow-link", str(source_path), f"{inst.name}:{target_path}"],
             timeout_s=self._exec_config.default_timeout_s,
             semaphore=self._upload_semaphore,
         )
