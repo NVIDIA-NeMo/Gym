@@ -19,6 +19,7 @@ from nemo_gym.environment.in_process import (
     RolloutOutcome,
     TaskFailure,
     TaskRunner,
+    outcomes,
     plan_benchmark,
     planning,
     serve_benchmark,
@@ -76,6 +77,13 @@ class _Completions:
 
     def __iter__(self):
         return iter(self._completions)
+
+    def with_metadata(self):
+        async def completed(future):
+            row, result = await future
+            return rollout_collection._CompletedRollout(row, result, None)
+
+        return (completed(future) for future in self._completions)
 
     async def aclose(self) -> None:
         self.closed = True
@@ -942,3 +950,77 @@ class TestReadJsonlRows:
         path.write_text('{"a": 1}\n\n{"a": 2}\n   \n', encoding="utf-8")
 
         assert read_jsonl_rows(path) == [{"a": 1}, {"a": 2}]
+
+
+@pytest.mark.parametrize("kind, terminal", [("judge_failed", False), ("gdpval:permanent_judge_error", True)])
+@pytest.mark.parametrize("saved", [False, True])
+async def test_direct_runner_retains_separate_failure_evidence(monkeypatch, kind, terminal, saved):
+    record = _record(source="environment", kind=kind, stage="verification", terminal=terminal)
+    diagnostics = {"error": "synthetic judge detail", "reward": 0.9, "failure_kind": "other"}
+    response = {"output": [{"type": "message", "content": "synthetic saved answer"}]} if saved else None
+
+    def dispatch(self, rows, **kwargs):
+        async def completed():
+            return rollout_collection._CompletedRollout(rows[0], record, None, response, diagnostics)
+
+        iterator = rollout_collection._EagerCompletionIterator([completed()], total=1)
+        return iterator
+
+    monkeypatch.setattr(RolloutCollectionHelper, "_run_examples_with_metadata", dispatch)
+    outcome = await TaskRunner([_row("a")], registry_server=HEAD).run_task("a")
+    assert outcome.reward is None
+    assert not outcome.masked
+    assert outcome.failure == outcomes._failure_of_record(record)
+    assert outcome.failure.terminal is terminal
+    assert outcome.raw["failure"] == record.model_dump(mode="json")["failure"]
+    assert outcome.raw["diagnostics"] == diagnostics
+    assert ("verification_response" in outcome.raw) is saved
+    if saved:
+        assert outcome.raw["verification_response"] == response
+    assert outcome.prompt is None and outcome.output is None
+    assert json.loads(json.dumps(outcome.raw)) == outcome.raw
+    assert diagnostics == {"error": "synthetic judge detail", "reward": 0.9, "failure_kind": "other"}
+
+
+async def test_metadata_view_keeps_pair_iteration_and_hooks():
+    row, result = {"task_id": "a"}, {"reward": 1.0}
+    completed = rollout_collection._CompletedRollout(row, result, None, diagnostics={"detail": "kept"})
+    calls = []
+
+    async def finish():
+        return completed
+
+    async def enrich(value):
+        assert value is completed
+        calls.append("enrich")
+
+    def iterator():
+        return rollout_collection._RowResultIterator(
+            rollout_collection._EagerCompletionIterator([finish()], total=1),
+            enrich=enrich,
+            on_close=lambda: calls.append("close"),
+            on_settled=lambda: calls.append("settled"),
+        )
+
+    pairs = iterator()
+    try:
+        (future,) = pairs
+        actual_row, actual_result = await future
+        assert actual_row is row and actual_result is result
+    finally:
+        await pairs.aclose()
+    rich = iterator()
+    try:
+        (future,) = rich.with_metadata()
+        assert await future is completed
+    finally:
+        await rich.aclose()
+    assert calls == ["enrich", "settled", "close"] * 2
+
+
+def test_completed_response_without_failure_evidence_retains_its_raw_shape():
+    response = {"reward": 0.75, "response": {"output": []}}
+    outcome = outcomes._outcome(response, diagnostics={})
+    assert outcome.raw == response
+    assert outcome.reward == 0.75
+    assert outcome.failure is None
