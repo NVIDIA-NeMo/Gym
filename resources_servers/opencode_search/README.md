@@ -377,3 +377,82 @@ sets the agent's `export_dir`, and leaves `episode_export_copy_dir` to a run's o
 
 `unparseable_verdict_policy` decides a rollout the judge gave no verdict, on either pairing: `zero` (the
 default, for evaluation) or `mask` (for training; see [Training](#training)). Neither preset sets it.
+
+## Reusable Exa cache for other OpenCode graders
+
+[`configs/web_tools_cache.yaml`](configs/web_tools_cache.yaml) configures a
+companion instance of this existing server. It uses the existing `/mcp` proxy,
+cache matching and failure handling unchanged. Keep the task's agent/environment
+bindings to its current grader (`llm_judge_tool_rewards`, `mcqa_tool_rewards`,
+`math_tool_rewards`, or `string_match_tool_rewards`). No JSONL changes are needed.
+
+Stage the existing plugin through `sandbox_config.files`. Generate a deployment
+overlay from the checked-out source; this avoids maintaining a second source copy
+or adding a plugin-serving endpoint. Run from the Gym repository root:
+
+```bash
+python - <<'PYTHON' > opencode-web-plugin.yaml
+from pathlib import Path
+import yaml
+source = Path("responses_api_agents/opencode_sandboxed_agent/plugins/nemo_gym_web_guard.js").read_text()
+# Preserve JavaScript template literals through OmegaConf resolution.
+print(yaml.safe_dump({"opencode_web_cache_plugin": source.replace("${", r"\${")}))
+PYTHON
+```
+
+Apply an overlay like this after your training config, replacing
+`my_training_agent` with its existing instance name. Include the generated plugin
+overlay in the run as well. Repeat only the agent block for additional web-enabled
+agents. Maps merge with existing env/files; plugin lists replace existing lists,
+so retain any other plugins already in use.
+
+```yaml
+config_paths:
+- resources_servers/opencode_search/configs/web_tools_cache.yaml
+- /path/to/opencode-web-plugin.yaml
+web_tools_cache_sandbox_image: ${my_training_agent.responses_api_agents.opencode_agent.sandbox_config.image}
+my_training_agent:
+  responses_api_agents:
+    opencode_agent:
+      plugins:
+      - /opt/nemo-gym/opencode-web-cache.mjs
+      sandbox_config:
+        env:
+          OPENCODE_ENABLE_EXA: "true"
+          EXA_API_KEY: ${opencode_web_cache_env.EXA_API_KEY}
+          NEMO_GYM_EXA_BASE_URL: ${opencode_web_cache_env.NEMO_GYM_EXA_BASE_URL}
+          NEMO_GYM_CONTAMINATION_GUARD: "0"
+          NEMO_GYM_BASH_GUARD: "0"
+          OPENCODE_WEBSEARCH_EXCLUDE_DOMAINS: ""
+          OPENCODE_WEBSEARCH_TYPE: ""
+        files:
+          /opt/nemo-gym/opencode-web-cache.mjs: ${opencode_web_cache_plugin}
+```
+
+The agent must permit `websearch` and `webfetch` and reach the proxy. To deliberately
+enable browsing, configure `network_access: inherit` and
+`opencode_config.permission: {websearch: allow, webfetch: allow}`. Leave offline
+agents unchanged. This profile disables the plugin's BrowseComp-specific filter
+and Bash replacement. Agent-X's overlay retains its separate benchmark filter.
+
+Set `GYM_WEB_CACHE_ROOT` on the Gym host and optionally `EXA_API_KEY`. The key is
+passed into the sandbox, and the existing plugin sends it through the proxy to
+Exa. An omitted key uses Exa's keyless service. The proxy must advertise an address
+reachable from the sandbox; override
+`web_cache.resources_servers.opencode_search.host` when necessary.
+
+The existing server schema requires a sandbox image/provider and judge reference.
+The profile uses the run's existing values, but no sandbox is lent and no judge
+is invoked by cache requests. Task verification remains with the original grader.
+
+Both tools use Exa: WebFetch returns extracted page text rather than fetching
+inside the sandbox. It does not download native images/files or access
+sandbox-local URLs. Bash/curl/Python retrieval is unchanged and uncached. Record
+this retrieval protocol with evaluation results.
+
+The existing cache keys on normalized queries or URLs, with its existing fuzzy
+matching and provider settings. Entries persist until removed; use a fresh root
+when fresh results are required. `/exa_cache_stats` reports per-worker counters.
+The existing plugin returns `Search failed: ...` or `Fetch failed: ...` text on
+transport failures; this profile does not change that behavior or add a new
+failure mode. Cache hits remain tool calls for the configured reward grader.
