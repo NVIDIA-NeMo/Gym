@@ -795,7 +795,8 @@ class TrainDataProcessor(BaseModel):
 
         global_config = get_global_config_dict()
 
-        hf_backend_ok, hf_error_msg = validate_backend_credentials("huggingface")
+        # No Hugging Face credential check here: public repositories download without `hf_token`, and
+        # `download_hf_dataset_as_jsonl` names `hf_token` when a repository refuses access.
         gitlab_backend_ok, gitlab_error_msg = validate_backend_credentials("gitlab")
 
         for (
@@ -817,7 +818,6 @@ class TrainDataProcessor(BaseModel):
                 if d.gitlab_identifier and d.huggingface_identifier:
                     backend = config.data_source
                 elif not d.gitlab_identifier:
-                    assert hf_backend_ok, hf_error_msg
                     backend = "huggingface"
                 elif not d.huggingface_identifier:
                     assert gitlab_backend_ok, gitlab_error_msg
@@ -1512,7 +1512,10 @@ This could be due to a change in how metrics are calculated, leading to outdated
 
 
 def validate_backend_credentials(backend: str) -> tuple[bool, str]:
-    """Check if required env variables are present for the chosen backend"""
+    """Check if required env variables are present for the chosen backend.
+
+    Hugging Face needs none up front: public repositories download without `hf_token`, and a refused download names it.
+    """
     global_config = get_global_config_dict()
 
     if backend == "gitlab":
@@ -1524,16 +1527,6 @@ def validate_backend_credentials(backend: str) -> tuple[bool, str]:
                 f"Add to env.yaml:\n"
                 f"  mlflow_tracking_uri: <your_gitlab_uri>\n"
                 f"  mlflow_tracking_token: <your_gitlab_token>"
-            )
-
-    elif backend == "huggingface":
-        required = [HF_TOKEN_KEY_NAME]
-        missing = [k for k in required if k not in global_config or not global_config[k]]
-        if missing:
-            return False, (
-                f"HuggingFace backend selected but missing credentials: {missing}\n"
-                f"Add to env.yaml:\n"
-                f"  {HF_TOKEN_KEY_NAME}: <your_hf_token>\n"
             )
 
     return True, ""
