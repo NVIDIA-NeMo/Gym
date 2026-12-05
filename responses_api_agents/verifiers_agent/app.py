@@ -599,6 +599,31 @@ class VerifiersAgentConfig(BaseResponsesAPIAgentConfig):
         return StageOutcomePolicyConfig.overlay(_default_outcome_policy(), value)
 
     vf_env_id: str = Field(default="", description="Verifiers environment ID")
+    vf_env_id_map: dict[str, str] = Field(
+        default_factory=dict,
+        description="The verifiers environment to load in place of a vf_env_id, e.g. {'env_a': 'env_b'}, so that rows "
+        "which name env_a run on env_b without editing the data. It applies to the chosen ID (the row's vf_env_id, "
+        "else vf_env_id above), and the loaded environment gets vf_env_args. It is one lookup, not chained: a target "
+        "cannot also be a key that maps elsewhere. An ID not in the map loads as named. Empty (the default) loads "
+        "every ID as named.",
+    )
+
+    @field_validator("vf_env_id_map")
+    @classmethod
+    def map_is_one_lookup(cls, value: dict[str, str]) -> dict[str, str]:
+        """Refuse an empty ID on either side, and a target that is also a key mapped to another environment."""
+        for source, target in value.items():
+            if not source or not target:
+                raise ValueError(
+                    f"vf_env_id_map entry {source!r}: {target!r} has an empty ID. Name both environments."
+                )
+            if value.get(target, target) != target:
+                raise ValueError(
+                    f"vf_env_id_map entries {source!r}: {target!r} and {target!r}: {value[target]!r} form a chain. The "
+                    f"map is one lookup, not chained: map {source!r} to the environment to load"
+                )
+        return value
+
     vf_env_args: dict = Field(default_factory=dict, description="Verifiers environment arguments")
     export_state_columns: list[str] = Field(
         default_factory=list,
@@ -658,6 +683,8 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
     # Whether each loaded environment's rubric grades without asking a model (``_programmatic_rubric``).
     programmatic_rubrics: dict[str, bool] = Field(default_factory=dict)
     client_cache: dict[str, NeMoRLChatCompletionsClient] = Field(default_factory=dict)
+    # The vf_env_id_map entries rows used so far, each logged once.
+    logged_env_id_maps: set[tuple[str, str]] = Field(default_factory=set)
 
     def _get_env(self, vf_env_id: str) -> vf.Environment:
         if vf_env_id not in self.envs_cache:
@@ -666,6 +693,32 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
             _time_tool_calls(env)
             self.envs_cache[vf_env_id] = env
         return self.envs_cache[vf_env_id]
+
+    def _env_ids_for(self, body: VerifiersAgentRunRequest) -> tuple[str, str]:
+        """The ID a request names (the row's vf_env_id, else the config's) and the verifiers environment to load for
+        it (vf_env_id_map applied)."""
+        named = body.vf_env_id or self.config.vf_env_id
+        return named, self.config.vf_env_id_map.get(named, named)
+
+    def _load_env_for(self, body: VerifiersAgentRunRequest) -> tuple[str, vf.Environment]:
+        """Load the verifiers environment for a request. A mapped ID is logged the first time a row uses it, because a
+        rollout record names only the loaded environment. A mapped load that fails names both IDs."""
+        named, vf_env_id = self._env_ids_for(body)
+        if not vf_env_id:
+            raise ValueError("vf_env_id must be set on the request or in the agent config")
+        if vf_env_id == named:
+            return vf_env_id, self._get_env(vf_env_id)
+        if (named, vf_env_id) not in self.logged_env_id_maps:
+            # A warning, so that it shows at the servers' default log level. It comes once per mapping, not per row.
+            self.logged_env_id_maps.add((named, vf_env_id))
+            logger.warning(f"vf_env_id_map: {named} -> {vf_env_id}")
+        try:
+            return vf_env_id, self._get_env(vf_env_id)
+        except Exception as e:
+            raise ValueError(
+                f"vf_env_id_map maps vf_env_id {named!r} to {vf_env_id!r}, which failed to load: "
+                f"{type(e).__name__}: {e}"
+            ) from e
 
     def _rollout_id_for(self, body: Any = None, request: Optional[Request] = None) -> Optional[str]:
         """The capture id for this call, from the run body or the request path.
@@ -952,10 +1005,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         body: VerifiersAgentRunRequest = Body(),
     ) -> VerifiersNeMoGymResponse:
         try:
-            vf_env_id = body.vf_env_id or self.config.vf_env_id
-            if not vf_env_id:
-                raise ValueError("vf_env_id must be set on the request or in the agent config")
-            vf_env = self._get_env(vf_env_id)
+            vf_env_id, vf_env = self._load_env_for(body)
             task_idx = body.task_idx
 
             prompt_messages = []
@@ -1123,7 +1173,7 @@ class VerifiersAgent(SimpleResponsesAPIAgent):
         # This agent is its own verifier: the rubric graded inside the rollout above. Its result is its grading
         # record when every reward function is synchronous (no model asked), observed like a resources server's.
         # Any other rubric is not observed at all, as before: an invocation without a record would read as ungraded.
-        vf_env_id = body.vf_env_id or self.config.vf_env_id
+        vf_env_id = self._env_ids_for(body)[1]
         return await observe_verifier(
             scored,
             enabled=self._model_call_capture_enabled() and self.programmatic_rubrics.get(vf_env_id, False),

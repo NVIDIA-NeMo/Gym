@@ -15,6 +15,7 @@
 import asyncio
 import json
 import logging
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -958,6 +959,142 @@ class TestOwnGradingRecord:
         body = self._run([aa_headline], observability=False)
         assert not body.get("ng_verifier_invocations")
         assert body["reward"] == 1.0
+
+
+class TestVfEnvIdMap:
+    """vf_env_id_map loads another verifiers environment for the chosen vf_env_id, so rows run unchanged."""
+
+    @staticmethod
+    def _agent(*, config_env_id: str = "", env_id_map: dict | None = None):
+        config = VerifiersAgentConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="automationbench",
+            model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+            vf_env_id=config_env_id,
+            vf_env_args={"tasks_path": "rows.jsonl"},
+            **({} if env_id_map is None else {"vf_env_id_map": env_id_map}),
+        )
+        server_client = MagicMock(spec=ServerClient)
+        server_client.global_config_dict = {OBSERVABILITY_ENABLED_KEY_NAME: True}
+        return VerifiersAgent(config=config, server_client=server_client)
+
+    @staticmethod
+    def _post_rows(agent, row_env_ids: list):
+        """Post one /run per row and return the environment IDs loaded and the /run replies."""
+        import types
+
+        import verifiers as vf
+
+        def aa_headline(state, **kwargs) -> float:
+            return 1.0
+
+        async def fake_run_group(*, group_inputs, client, model, sampling_args, state_columns):
+            return [{"reward": 1.0, "metrics": {}, "completion": [], "trajectory": []}]
+
+        loaded = []
+
+        def load_environment(env_id, **env_args):
+            loaded.append((env_id, env_args))
+            return types.SimpleNamespace(rubric=vf.Rubric(funcs=[aa_headline]), run_group=fake_run_group)
+
+        replies = []
+        with (
+            patch.object(VerifiersAgent, "resolve_model_base_url", return_value=POLICY_URL),
+            patch("responses_api_agents.verifiers_agent.app.vf.load_environment", side_effect=load_environment),
+        ):
+            client = TestClient(agent.setup_webserver())
+            for i, row_env_id in enumerate(row_env_ids):
+                body = {
+                    "task_idx": i,
+                    "_ng_task_index": i,
+                    "_ng_rollout_index": 0,
+                    "responses_create_params": {"input": [{"role": "user", "content": "hi"}]},
+                }
+                if row_env_id is not None:
+                    body["vf_env_id"] = row_env_id
+                response = client.post("/run", json=body)
+                assert response.status_code == 200, response.text
+                replies.append(response.json())
+        return loaded, replies
+
+    def _run_rows(self, row_env_ids: list, *, config_env_id: str = "", env_id_map: dict | None = None):
+        return self._post_rows(self._agent(config_env_id=config_env_id, env_id_map=env_id_map), row_env_ids)
+
+    def test_without_a_map_each_row_loads_the_environment_it_names(self) -> None:
+        loaded, replies = self._run_rows(["env_a", None], config_env_id="config_env")
+        assert loaded == [("env_a", {"tasks_path": "rows.jsonl"}), ("config_env", {"tasks_path": "rows.jsonl"})]
+        assert [r["response"]["env_id"] for r in replies] == ["env_a", "config_env"]
+
+    def test_mapped_row_ids_load_the_target_once_with_the_agents_args(self) -> None:
+        loaded, replies = self._run_rows(
+            ["env_a", "env_c", "env_d"],
+            env_id_map={"env_a": "env_b", "env_c": "env_b"},
+        )
+        # Both mapped IDs share one loaded environment; an ID not in the map loads as named.
+        assert loaded == [("env_b", {"tasks_path": "rows.jsonl"}), ("env_d", {"tasks_path": "rows.jsonl"})]
+        assert [r["response"]["env_id"] for r in replies] == ["env_b", "env_b", "env_d"]
+        assert all(r["reward"] == 1.0 for r in replies)
+        # The grading record is looked up under the environment that ran, so a mapped row keeps its record.
+        assert all(len(r["ng_verifier_invocations"]) == 1 for r in replies)
+
+    def test_the_map_applies_to_the_config_id_when_the_row_names_none(self) -> None:
+        loaded, replies = self._run_rows([None], config_env_id="env_a", env_id_map={"env_a": "env_b"})
+        assert [env_id for env_id, _ in loaded] == ["env_b"]
+        assert replies[0]["response"]["env_id"] == "env_b"
+
+    def test_each_mapping_is_logged_once_when_a_row_first_uses_it(self, caplog) -> None:
+        agent = self._agent(env_id_map={"env_a": "env_b", "env_c": "env_b"})
+        with caplog.at_level(logging.WARNING, logger=agent_app_logger.name):
+            self._post_rows(agent, ["env_a", "env_a", "env_c", "env_d"])
+        logged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("vf_env_id_map:")]
+        assert logged == ["vf_env_id_map: env_a -> env_b", "vf_env_id_map: env_c -> env_b"]
+
+    @pytest.mark.parametrize(
+        "env_id_map, message",
+        [
+            ({"": "env_b"}, "vf_env_id_map entry '': 'env_b' has an empty ID. Name both environments."),
+            ({"env_a": ""}, "vf_env_id_map entry 'env_a': '' has an empty ID"),
+            (
+                {"env_a": "env_b", "env_b": "env_c"},
+                "vf_env_id_map entries 'env_a': 'env_b' and 'env_b': 'env_c' form a chain. The map is one lookup, "
+                "not chained",
+            ),
+        ],
+    )
+    def test_a_map_with_an_empty_id_or_a_chain_is_refused(self, env_id_map, message) -> None:
+        with pytest.raises(ValueError, match=re.escape(message)):
+            self._agent(env_id_map=env_id_map)
+
+    def test_an_entry_that_maps_an_id_to_itself_is_not_a_chain(self) -> None:
+        agent = self._agent(env_id_map={"env_a": "env_b", "env_b": "env_b"})
+        assert agent.config.vf_env_id_map == {"env_a": "env_b", "env_b": "env_b"}
+
+    @staticmethod
+    def _load_absent(agent, row_env_id: str):
+        """Load the environment for one row, where every load raises as verifiers does for an absent package."""
+
+        def load_environment(env_id, **env_args):
+            raise ValueError(f"Could not import '{env_id}' environment.")
+
+        with patch("responses_api_agents.verifiers_agent.app.vf.load_environment", side_effect=load_environment):
+            return agent._load_env_for(SimpleNamespace(vf_env_id=row_env_id))
+
+    def test_a_mapped_load_that_fails_names_both_ids(self) -> None:
+        agent = self._agent(env_id_map={"env_a": "env_c"})
+        with pytest.raises(ValueError) as caught:
+            self._load_absent(agent, "env_a")
+        assert str(caught.value) == (
+            "vf_env_id_map maps vf_env_id 'env_a' to 'env_c', which failed to load: "
+            "ValueError: Could not import 'env_c' environment."
+        )
+
+    def test_an_unmapped_load_that_fails_keeps_its_own_error(self) -> None:
+        agent = self._agent(env_id_map={"env_a": "env_b"})
+        with pytest.raises(ValueError) as caught:
+            self._load_absent(agent, "env_c")
+        assert str(caught.value) == "Could not import 'env_c' environment."
 
 
 class TestProgrammaticRubricOfRealEnvironments:
