@@ -170,9 +170,9 @@ behavior:
 
 - **First blockers in an episode (session seed and toolbelt):**
   - `stirrup_agent` refuses required `MCPToolAccess` at `/v1/agent_sessions` (`422`) and supports at most one static
-    `DirectHTTPToolAccess` whose tools are fixed upfront in `body.tools`. Its sandbox bootstrap installs bare
-    `stirrup==0.1.12` (without `stirrup[mcp]` / `mcp==1.29.0`) online inside the sandbox, which also fails under
-    offline `--network=none` execution.
+    `DirectHTTPToolAccess` whose tools are fixed upfront in `body.tools`. Its host-built sandbox bundle
+    (`RUNTIME.install`, which uploads into an offline sandbox) installs bare `stirrup==0.1.12` without APEX's pinned
+    `stirrup[mcp]` / `mcp==1.29.0` dependencies or dynamic MCP tool registration.
   - `stirrup_agent` requires direct IP reachability to the Model Server (`sandbox_server_url(..., require_reachable=True)`)
     and has no Unix-socket policy egress relay for `--net --network=none` Apptainer worlds.
   - APEX exposes no host shell (`LocalShell` / `code_exec`); its toolbelt starts with six meta-tools (`list_tools`,
