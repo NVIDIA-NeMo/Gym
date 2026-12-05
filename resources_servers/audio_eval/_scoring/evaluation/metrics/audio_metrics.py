@@ -183,6 +183,11 @@ class AudioMetrics(BaseMetrics):
         1. Rating format: 'Rating: X' where X is 0-5 (returns rating as float)
         2. Binary format: 'Judgement: Yes/No' (mapped to 5.0/0.0 for consistent 0-100 scaling)
 
+        The judge's last labelled verdict is used, since a judge may restate the format or
+        reconsider before its final answer. A rating outside 0-5, or given on another scale
+        ("8/10"), is not a valid rating. A reply with no labelled verdict is scored incorrect;
+        an unlabelled "yes" or "no" in the explanation is not a verdict.
+
         Returns:
             Tuple of (is_correct, rating_score)
             - is_correct: True if rating >= 3 (or Yes for the binary format)
@@ -190,26 +195,30 @@ class AudioMetrics(BaseMetrics):
         """
         import re
 
-        # Try the rating format first: 'Rating: X'
-        rating_match = re.search(r"Rating:\s*([0-9]+(?:\.[0-9]+)?)", judgement_text, re.IGNORECASE)
-        if rating_match:
-            rating = float(rating_match.group(1))
-            rating = max(0.0, min(5.0, rating))
-            return rating >= 3.0, rating
-
-        # Try explicit Judgement: Yes/No format
-        judgement_match = re.search(r"Judgement:\s*(Yes|No)", judgement_text, re.IGNORECASE)
-        if judgement_match:
-            is_yes = judgement_match.group(1).lower() == "yes"
-            return is_yes, 5.0 if is_yes else 0.0
-
-        # Last-resort: accept plain 'yes'/'no' anywhere in text
-        if re.search(r"\byes\b", judgement_text, re.IGNORECASE):
-            return True, 5.0
-        if re.search(r"\bno\b", judgement_text, re.IGNORECASE):
+        # 'Rating: X' (signed, bracketed or bold, or written as 'X/5') and 'Judgement: Yes/No'
+        # (also as 'Judgement: [Yes]'). The last of either wins.
+        verdicts = list(
+            re.finditer(
+                r"Rating:[\s*_\[(]*(?P<rating>[-+]?[0-9]+(?:\.[0-9]+)?)[ \t*_\])]*"
+                r"(?P<scale>/[ \t*_]*(?:(?P<denominator>[-+]?[0-9]+(?:\.[0-9]+)?)(?![0-9A-Za-z]|\.[0-9]))?)?"
+                r"|Judgement:[\s*_\[]*(?P<judgement>Yes|No)\b",
+                judgement_text,
+                re.IGNORECASE,
+            )
+        )
+        if not verdicts:
             return False, 0.0
-
-        return False, 0.0
+        last = verdicts[-1]
+        if last.group("judgement"):
+            is_yes = last.group("judgement").lower() == "yes"
+            return is_yes, 5.0 if is_yes else 0.0
+        rating = float(last.group("rating"))
+        # A slash means the judge named a scale: it must be a readable 5.
+        denominator = last.group("denominator")
+        on_scale = not last.group("scale") or (denominator is not None and float(denominator) == 5.0)
+        if not on_scale or not 0.0 <= rating <= 5.0:
+            return False, 0.0
+        return rating >= 3.0, rating
 
     def _get_score_dict(self, prediction: dict) -> dict[str, bool | int | float]:
         """Extract correctness scores from prediction.
