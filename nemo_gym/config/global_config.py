@@ -316,6 +316,7 @@ ROLLOUT_STOP_AGENT_TYPES = frozenset(
         "kimi_code_agent",
         "langchain_deepagents_agent",
         "mini_swe_agent",
+        "opencode_agent",
         "openhands_agent",
         "pi_agent",
         "prime_agent",
