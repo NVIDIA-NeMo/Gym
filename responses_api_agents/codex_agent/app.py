@@ -102,7 +102,12 @@ from responses_api_agents.codex_agent.observability import (
     parse_codex_usage,
     read_codex_observations,
 )
-from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE, CodexSandboxSession, harness_kill_evidence
+from responses_api_agents.codex_agent.sandbox import (
+    LAUNCHER_FILE,
+    RUN_STOP_RECORD_FILE,
+    CodexSandboxSession,
+    harness_kill_evidence,
+)
 from responses_api_agents.codex_agent.setup_codex import ensure_codex
 from responses_api_agents.codex_agent.tool_host import (
     codex_config_overrides,
@@ -197,6 +202,9 @@ _MODEL_ENDPOINT_ERRORS = (
     ),
 )
 _LIVENESS_TIMEOUT_S = 60.0
+# How the message of the 400 begins with which the launcher's cap refuses the call past max_turns
+# (sandbox_launcher.mjs callCap). Codex reports the body verbatim.
+_CAP_REFUSAL = "Model call limit reached ("
 
 
 def _terminal_model_error(
@@ -578,6 +586,17 @@ def _is_error_event(event: dict[str, Any]) -> bool:
     )
 
 
+def _is_cap_refusal(event: dict[str, Any]) -> bool:
+    """Codex's report of the call the launcher's cap refused: an error event or turn.failed carrying its 400 body."""
+    if event.get("type") == "error":
+        message = event.get("message")
+    elif event.get("type") == "turn.failed":
+        message = (event.get("error") or {}).get("message") if isinstance(event.get("error"), dict) else None
+    else:
+        return False
+    return isinstance(message, str) and _CAP_REFUSAL in message
+
+
 def _is_model_output(event: dict[str, Any]) -> bool:
     """An event showing that a model call succeeded: a completed turn, or an item other than an error."""
     if event.get("type") == "turn.completed":
@@ -720,6 +739,19 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     # Unlike extra_config, these also apply to sandbox sessions.
     request_max_retries: Optional[int] = Field(default=None, ge=0, strict=True)
     stream_max_retries: Optional[int] = Field(default=None, ge=0, strict=True)
+    max_turns: Optional[int] = Field(
+        default=None,
+        gt=0,
+        strict=True,
+        description=(
+            "In sandbox sessions, the most model calls a run makes. Codex has no hook that refuses a call before it "
+            "is sent, so the launcher's forwarder, which Codex's model calls pass through, answers the call past the "
+            "cap with a 400 instead of sending it on (sandbox_launcher.mjs callCap), and Codex ends its turn there. "
+            "The run answers `incomplete` with the turns it made and `metadata.stop_reason: max_turns`, as Pi's and "
+            "OpenCode's max_turns end theirs. None: no cap beyond `timeout`. A run without an agent session refuses "
+            "it."
+        ),
+    )
     # Extra config.toml content deep-merged over the generated base config (mcp_servers, features,
     # tools, model_verbosity, ...). Per-rollout Gym MCP entries take precedence on name collisions.
     extra_config: dict[str, Any] = Field(default_factory=dict)
@@ -1277,6 +1309,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
             },
             "inherit_env": self.config.inherit_sandbox_environment,
             "raise_oom_score_adj": self.config.raise_oom_score_adj,
+            # The launcher's forwarder refuses the call past it (sandbox_launcher.mjs callCap).
+            **({"max_turns": self.config.max_turns} if self.config.max_turns is not None else {}),
         }
         raw = ""
         failure = None
@@ -1317,6 +1351,21 @@ class CodexAgent(SimpleResponsesAPIAgent):
             except (ValueError, TypeError, RecursionError):
                 LOG.warning("Skipping malformed Codex event record")
         cleanup = state.session.cleanup
+        # The launcher's cap ended the run at max_turns (its record): the call past the cap was refused before it
+        # reached the model server, and Codex ended its turn on that refusal (an error event and turn.failed carrying
+        # it, exit 1). The refusal is not the model's failure, and the run ends on the turns it made. The record is
+        # read only for a run that reports the refusal: one stopped before its launch has none.
+        capped = False
+        if (
+            self.config.max_turns is not None
+            and failure is None
+            and cleanup is not None
+            and not cleanup["error"]
+            and any(_is_cap_refusal(event) for _, event in events)
+        ):
+            capped = await self._capped(state)
+        if capped:
+            events = [(observed_at, event) for observed_at, event in events if not _is_cap_refusal(event)]
         runtime = state.runtime_info
         terminal_events = [
             event.get("type") for _, event in events if event.get("type") in ("turn.completed", "turn.failed")
@@ -1390,17 +1439,28 @@ class CodexAgent(SimpleResponsesAPIAgent):
         context_limited = outcome is not None and outcome.failure_kind == MODEL_CONTEXT_LIMIT
         model_limited = output_limited or context_limited
         reported_model_error = terminal_error is not None and not context_limited
-        if not ((successful_exit and not errors) or gradable_limit or terminal_error is not None):
+        # A capped run ended without an error of its own; one it had besides the refusal is still an error below.
+        if not (
+            (successful_exit and not errors) or gradable_limit or terminal_error is not None or (capped and not errors)
+        ):
             errors = [*deprecation_warnings, *startup_warnings, *compaction_warnings, *errors]
             deprecation_warnings = []
             startup_warnings = []
             compaction_warnings = []
         if errors and not model_limited:
             error = error or "; ".join(errors)
-        if cleanup and cleanup["return_code"] not in (None, 0) and not cleanup["timed_out"] and not model_limited:
+        # Codex exits 1 on the refusal that ends a capped run's turn, as on any failed turn.
+        capped_exit = capped and cleanup is not None and cleanup["return_code"] == 1
+        if (
+            cleanup
+            and cleanup["return_code"] not in (None, 0)
+            and not cleanup["timed_out"]
+            and not model_limited
+            and not capped_exit
+        ):
             error = error or f"Codex exited with code {cleanup['return_code']}"
         completed = any(event.get("type") == "turn.completed" for _, event in events)
-        if cleanup and not completed and not cleanup["timed_out"] and not model_limited:
+        if cleanup and not completed and not cleanup["timed_out"] and not model_limited and not capped:
             error = error or "Codex ended without turn.completed"
         # Nobody stopped the harness, yet a harness process died: often a tool command signalled it
         # (pkill -f python, kill -9 -1, ...), but also the OOM killer or a crash. Label it so summaries can
@@ -1422,7 +1482,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
         foreign_signals = {
             name: count for name, count in (("supervisor", (cleanup or {}).get("foreign_signals", 0)),) if count
         }
-        status = "failed" if error else "incomplete" if cleanup["timed_out"] or model_limited else "completed"
+        status = (
+            "failed" if error else "incomplete" if cleanup["timed_out"] or model_limited or capped else "completed"
+        )
         # A reported provider failure keeps its classified outcome, so the Environment Server decides it. A run
         # that never started a turn did no work to grade, and its stderr explains the failure (see below).
         gradable = bool(
@@ -1440,8 +1502,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             # call's token_count only after its tools finish. A run stopped at its output or wall-time budget can
             # therefore have calls missing from both the CLI total and the session-file total, so its usage is unknown.
             response_usage = None
-        # A failed run that may be scored can have done model work after the CLI's last usage total.
-        if (terminal_error is not None or gradable) and not completed:
+        # A failed run that may be scored, or one the cap ended, can have done model work after the CLI's last usage
+        # total.
+        if (terminal_error is not None or gradable or capped) and not completed:
             native_usage = parse_codex_usage(state.native_transcript)
             if native_usage is not None:
                 response_usage = native_usage
@@ -1701,6 +1764,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
                 **(
                     {AGENT_OUTCOME_METADATA_KEY: outcome.model_dump_json(exclude_none=True)} if context_limited else {}
                 ),
+                # Pi's, OpenCode's and Stirrup's name for this end.
+                **({"stop_reason": "max_turns"} if capped and status == "incomplete" else {}),
             },
         )
 
@@ -1709,6 +1774,21 @@ class CodexAgent(SimpleResponsesAPIAgent):
             # Unclassified, so the Environment Server's outcome policy verifies it, as the setting asks.
             return response
         return self.report_outcome(response, terminal)
+
+    @staticmethod
+    async def _capped(state: CodexSandboxSession) -> bool:
+        """Whether the launcher's cap ended the run at max_turns, by its record (``RUN_STOP_RECORD_FILE``: why it
+        stopped the run, null until then; the calls sent; the cap). The launcher writes the record before Codex starts;
+        one that cannot be read leaves the run to its own end, so a refusal in it is an error."""
+        try:
+            record = json.loads(await state.read_text(RUN_STOP_RECORD_FILE))
+        except Exception:
+            LOG.warning("Codex's run record is unavailable; the run is read by its own end", exc_info=True)
+            return False
+        if not isinstance(record, dict) or record.get("reason") not in (None, "max_turns"):
+            LOG.warning("Codex's run record is malformed: %r", record)
+            return False
+        return record["reason"] == "max_turns"
 
     async def _startup_stderr_tail(self, state: CodexSandboxSession) -> str:
         """The end of Codex's stderr, with the session's MCP grant headers redacted; empty if unreadable.
@@ -2079,6 +2159,9 @@ class CodexAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_turns is not None:
+            # Only a sandbox session's launcher holds Codex to it; a local run would make every call it likes.
+            raise HTTPException(422, "Codex requires an agent session for max_turns. Unset max_turns to run locally.")
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -2185,6 +2268,8 @@ class CodexAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "Codex requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.max_turns is not None:
+            raise HTTPException(422, "Codex requires an agent session for max_turns. Unset max_turns to run locally.")
         if self.config.resources_server is None:
             raise HTTPException(422, "Legacy /run requires resources_server")
         async with self.sem:

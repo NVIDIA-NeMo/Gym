@@ -381,6 +381,26 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
   error and the episode is retried.
 
+## Model call cap
+
+`max_turns` (unset by default) caps the model calls of an OpenCode 1 sandbox session's run, as Pi's `max_turns` and
+Stirrup's `agent_max_turns` cap theirs. The adapter then loads `run_limits.mjs`, which counts the run's calls in
+OpenCode's `chat.params` hook and refuses the one past the cap there, so nothing reaches the model server. OpenCode
+records the refusal on the assistant message it had opened for that call and exits 1. The reply leaves that message
+out and answers `incomplete`, with the turns the run made and `metadata.stop_reason: max_turns`; in the session's
+trajectory the message is no turn either, and no `turns_unavailable` gap names it. Every model call counts,
+compaction summaries included.
+
+- The plugin keeps the run's record, `run-stop.json` in the launch's directory: why it stopped the run (`null` until
+  then), the calls sent and the cap. The adapter stages the record as `null`, and the plugin writes it when it loads.
+  OpenCode logs a plugin that fails to load and runs on without it, so a run that made a model call while its record
+  stayed `null` fails.
+- OpenCode's own `agent.build.steps` is a different limit: its last step sends the model an assistant message the
+  model did not write.
+- A session with a cap starts its episode over after a crash instead of being relaunched, which would start the
+  count again (see [Partial-rollout checkpoints](#partial-rollout-checkpoints)).
+- OpenCode 2 sessions and local calls refuse `max_turns`.
+
 ## Configuration compatibility
 
 The shipped YAML now uses `model: ${policy_model_name}`, `thinking: true` (the class
@@ -806,8 +826,9 @@ in place:` and `OpenCode abandoned a restored launch:`, all at WARNING, except t
 launch's relay started (`relay_gone`) or a launch with MCP tools (`mcp_tool_grants`) the last two are at INFO.
 
 These sessions are restart-only, so their episodes start over after a crash: sandboxes the agent owns, multi-turn
-continuation sessions, sessions that continue an imported conversation (`session_import_path`), and OpenCode 2
-sessions (the reprompt uses OpenCode 1's server API and store). Local calls (unseeded requests and `/run`) are
+continuation sessions, sessions that continue an imported conversation (`session_import_path`), OpenCode 2
+sessions (the reprompt uses OpenCode 1's server API and store), and sessions with a
+[model call cap](#model-call-cap) (a relaunch would start its count again). Local calls (unseeded requests and `/run`) are
 restarts too.
 
 A checkpointed session's reply carries `metadata.harness_launches`, the number of OpenCode launches for the

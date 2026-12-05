@@ -37,6 +37,9 @@ officeenv_sandbox_codex_agent:
       # Only on 127.0.0.1, also under an explicit default_host (NeMo RL sets one): no sandbox calls this server.
       host: 127.0.0.1
       timeout: 1800
+      # At most 100 model calls a run, as configs/officeenv_sandbox.yaml holds Pi's: the launcher refuses the next one
+      # before it reaches the model server.
+      max_turns: 100
 
 officeenv_sandbox_codex_environment_server:
   _inherit_from: single_agent_turn_legacy

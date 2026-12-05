@@ -3,10 +3,12 @@
 
 """Stock OpenCode plus the same observability patch, locally and in sandboxes."""
 
+import json
 import re
+from collections.abc import Mapping, Sequence
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from nemo_gym.utils.release_metadata import get_release_metadata
 
@@ -85,6 +87,27 @@ ASSISTANT_MESSAGE_PLUGIN_SOURCE = Path(__file__).with_name("assistant_message_he
 ASSISTANT_MESSAGE_PLUGIN_FILE = ASSISTANT_MESSAGE_PLUGIN_SOURCE.name
 REQUIRED_MCP_PLUGIN_SOURCE = Path(__file__).with_name("required_mcp.mjs")
 REQUIRED_MCP_PLUGIN_FILE = REQUIRED_MCP_PLUGIN_SOURCE.name
+# The plugin that holds a sandbox session's run to max_turns model calls, and the record of why it stopped the run.
+RUN_LIMITS_PLUGIN_SOURCE = Path(__file__).with_name("run_limits.mjs")
+RUN_LIMITS_PLUGIN_FILE = RUN_LIMITS_PLUGIN_SOURCE.name
+RUN_STOP_RECORD_FILE = "run-stop.json"
+# How run_limits.mjs's error begins, which OpenCode records on the message it opened for a call the plugin refused.
+RUN_LIMITS_REFUSAL = "Model call limit reached ("
+# The parts only a model call writes.
+_MODEL_OUTPUT_PARTS = frozenset({"text", "reasoning", "tool"})
+
+
+def refused_by_run_limits(info: Mapping[str, Any], parts: Sequence[Any]) -> bool:
+    """Whether an assistant message is the one OpenCode opened for a call run_limits.mjs refused at max_turns: it
+    carries the plugin's error and nothing a model call writes. That call was never sent."""
+    return (
+        info.get("role") == "assistant"
+        and isinstance(info.get("error"), Mapping)
+        and RUN_LIMITS_REFUSAL in json.dumps(info["error"])
+        and not any(isinstance(part, Mapping) and part.get("type") in _MODEL_OUTPUT_PARTS for part in parts)
+    )
+
+
 # Retain the import used by the separate opencode_sandboxed_agent adapter.
 OBSERVABILITY_PATCH = ASSISTANT_MESSAGE_PLUGIN_SOURCE
 # Merged into the Gym model's entry in sandbox sessions that declare image input.

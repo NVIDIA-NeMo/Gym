@@ -2,14 +2,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Runs Codex in the task sandbox behind a local forwarder for its disabled native HTTP 429 retries,
-// on the Node that the Codex runtime installs. harness_runner.sh gives this process the prompt as
-// stdin, stamps its stdout as events, keeps its stderr, and passes TERM on to it.
+// on the Node that the Codex runtime installs. With max_turns, the forwarder also holds the run to
+// that many model calls. harness_runner.sh gives this process the prompt as stdin, stamps its stdout
+// as events, keeps its stderr, and passes TERM on to it.
 //
 // usage: node sandbox_launcher.mjs INPUT_JSON
 //        node sandbox_launcher.mjs --snapshot SESSION_DIR
 
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+    appendFileSync,
+    existsSync,
+    readFileSync,
+    readdirSync,
+    realpathSync,
+    renameSync,
+    statSync,
+    writeFileSync,
+} from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import { constants } from "node:os";
@@ -36,6 +46,48 @@ const INHERITED = [
 ];
 const DROPPED_REQUEST_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection", "x-session-id"]);
 const DROPPED_RESPONSE_HEADERS = new Set(["content-length", "transfer-encoding", "connection"]);
+// The run's record beside this launcher: why the cap stopped the run (null until then), the calls sent and the cap.
+export const RUN_STOP_RECORD = "run-stop.json";
+
+/**
+ * The run's model call cap: it counts the calls sent and refuses the one past `maxTurns`, as Pi's max-turns.mjs and
+ * OpenCode's run_limits.mjs refuse theirs. Codex has no hook that refuses a call before it is sent, so the forwarder
+ * answers that call with a 400 without sending it on; Codex retries no 4xx but 429, so its turn ends there. The record
+ * at `path` is written now, before Codex starts, so the adapter always finds it, and again when the cap stops the run.
+ */
+export function callCap(maxTurns, path) {
+    if (!Number.isSafeInteger(maxTurns) || maxTurns <= 0) throw new Error("max_turns must be a positive integer");
+    let calls = 0;
+    let reason = null;
+    const write = () => {
+        // Replace rather than write in place: a reader never sees a partial record.
+        const staged = `${path}.${process.pid}`;
+        writeFileSync(staged, JSON.stringify({ reason, calls, max_turns: maxTurns }));
+        renameSync(staged, path);
+    };
+    write();
+    return {
+        /** Count one model call, or, past the cap, record the stop and refuse it. */
+        admit() {
+            if (reason === null && calls < maxTurns) {
+                calls += 1;
+                return true;
+            }
+            if (reason === null) {
+                reason = "max_turns";
+                write();
+            }
+            return false;
+        },
+        refusal: JSON.stringify({
+            error: {
+                message: `Model call limit reached (${maxTurns} calls); no further call is sent.`,
+                type: "invalid_request_error",
+                code: "max_turns",
+            },
+        }),
+    };
+}
 
 /** Seconds to wait before retrying a 429: a numeric Retry-After within [0, 30], else 2**attempt. */
 export function retryDelay(retryAfter, attempt) {
@@ -174,7 +226,7 @@ function relay(upstream, outgoing, observe) {
     });
 }
 
-async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody) {
+async function forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody, cap) {
     if (incoming.method !== "POST") {
         outgoing.writeHead(501, { Connection: "close" }).end();
         return;
@@ -182,6 +234,17 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
     const chunks = [];
     for await (const chunk of incoming) chunks.push(chunk);
     const body = Buffer.concat(chunks);
+    if (cap && !cap.admit()) {
+        // Never sent on, so no upstream attempt is recorded.
+        outgoing
+            .writeHead(400, {
+                "Content-Type": "application/json",
+                "Content-Length": Buffer.byteLength(cap.refusal),
+                Connection: "close",
+            })
+            .end(cap.refusal);
+        return;
+    }
     const compacting = compactionRequest(body);
     const headers = {};
     for (let index = 0; index < incoming.rawHeaders.length; index += 2) {
@@ -249,14 +312,22 @@ async function forward(incoming, outgoing, url, invocationId, record, timeoutMs,
     }
 }
 
-/** Listen on a loopback port that forwards Responses requests, recording every upstream attempt. */
-export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { timeoutMs, gzipRequestsEnabled = false }) {
+/**
+ * Listen on a loopback port that forwards Responses requests, recording every upstream attempt. A `cap` (callCap)
+ * refuses the calls past it.
+ */
+export async function rateLimitProxy(
+    baseUrl,
+    invocationId,
+    attemptsPath,
+    { timeoutMs, gzipRequestsEnabled = false, cap = null }
+) {
     const url = new URL(`${baseUrl}/responses`);
     const compressBody = gzipRequestsEnabled ? (await import("./request_gzip.mjs")).gzipBody : null;
     const record = (attempt) => appendFileSync(attemptsPath, `${JSON.stringify(attempt)}\n`);
     const server = http.createServer((incoming, outgoing) => {
         // One failed request must not end the launcher, and with it Codex.
-        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody).catch((error) => {
+        forward(incoming, outgoing, url, invocationId, record, timeoutMs, compressBody, cap).catch((error) => {
             process.stderr.write(`Codex model forwarder failed: ${error.stack}\n`);
             outgoing.destroy();
         });
@@ -272,12 +343,16 @@ export async function rateLimitProxy(baseUrl, invocationId, attemptsPath, { time
 async function run(inputPath) {
     const params = JSON.parse(readFileSync(inputPath, "utf8"));
     const command = [...params.command];
+    if (params.max_turns != null && !params.model_base_url) {
+        throw new Error("max_turns needs model_base_url: the forwarder holds the run to it");
+    }
     if (params.model_base_url) {
+        const cap = params.max_turns == null ? null : callCap(params.max_turns, join(params.directory, RUN_STOP_RECORD));
         const server = await rateLimitProxy(
             params.model_base_url,
             params.invocation_id,
             join(params.directory, "model_attempts.jsonl"),
-            { timeoutMs: params.timeout * 1000, gzipRequestsEnabled: params.gzip_requests_enabled }
+            { timeoutMs: params.timeout * 1000, gzipRequestsEnabled: params.gzip_requests_enabled, cap }
         );
         const baseUrl = `http://127.0.0.1:${server.address().port}`;
         command.splice(2, 0, "-c", `model_providers.gym.base_url=${JSON.stringify(baseUrl)}`);
