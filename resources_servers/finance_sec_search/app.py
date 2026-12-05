@@ -32,6 +32,7 @@ from collections import Counter, deque
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Literal, NamedTuple, Optional, Sequence, TypeVar, Union
+from urllib.parse import quote
 
 import aiohttp
 import yaml
@@ -547,12 +548,17 @@ class FinanceAgentVerifyRequest(FinanceAgentRunRequest, BaseVerifyRequest):
         "reads it. Each entry has 'criteria' (the claim to grade), 'operator', and optionally 'modifiers' with "
         "'severity' (weight) and 'category' ('must_pass' marks a dealbreaker).",
     )
+    question_type: Optional[str] = Field(
+        default=None,
+        description="Vals AI question category; carried to the verify response for mean/balanced_accuracy.",
+    )
 
 
 class FinanceAgentVerifyResponse(BaseVerifyResponse):
     """Verify response for SEC search tasks."""
 
     expected_answer: str
+    question_type: Optional[str] = None
     judge_rating: Optional[int] = None
     judge_text: Optional[str] = None
 
@@ -2288,9 +2294,16 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         )
 
     # ------------------------------------------------------------------
-    # Aggregate metrics (reward_mode 'rubric')
+    # Aggregate metrics
     # ------------------------------------------------------------------
     def compute_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
+        """Rubric metrics in reward_mode 'rubric', plus Vals AI's balanced accuracy when rows carry a category."""
+        metrics = (
+            self._rubric_metrics(tasks) if self.config.reward_mode == "rubric" else super().compute_metrics(tasks)
+        )
+        return {**metrics, **question_type_metrics(tasks, rubric=self.config.reward_mode == "rubric")}
+
+    def _rubric_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
         """Rubric-level metrics on top of the RewardProfiler baseline.
 
         Partial Credit alone cannot separate a genuine miss from a judge that never
@@ -2306,8 +2319,6 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         A rollout the judge failed on is masked and filed as a judge failure, so it reaches none
         of these.
         """
-        if self.config.reward_mode != "rubric":
-            return super().compute_metrics(tasks)
         rollouts = [r for task in tasks for r in task]
         if not rollouts:
             return {}
@@ -2386,9 +2397,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         return metrics
 
     def compute_repeat_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
-        """Apply the full-run rubric scoring rules to each repeat's means."""
-        if self.config.reward_mode != "rubric":
-            return super().compute_repeat_metrics(tasks)
+        """Apply the full-run scoring rules to each repeat's means, so Gym reports their spread across repeats."""
         return {name: value for name, value in self.compute_metrics(tasks).items() if name.startswith("mean/")}
 
     def get_key_metrics(self, agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
@@ -2407,6 +2416,43 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
             if k in agent_metrics:
                 key[k] = agent_metrics[k]
         return key
+
+
+def question_type_metrics(tasks: List[List[Dict[str, Any]]], rubric: bool) -> Dict[str, Any]:
+    """Per-category strict accuracy and their unweighted mean, Vals AI's headline Finance Agent score.
+
+    Vals AI reports overall accuracy as the mean of its per-category accuracies, counting an answer
+    only when it is fully correct: the judge's [[2]], or in reward_mode 'rubric' every criterion met.
+    The categories are uneven, so this differs from the plain mean. Masked rollouts never reach here.
+    A rollout without a category withholds mean/balanced_accuracy instead of being dropped from it.
+    """
+    by_type: Dict[str, List[float]] = {}
+    questions: Dict[str, set] = {}
+    missing = 0
+    for task in tasks:
+        for rollout in task:
+            question_type = rollout.get("question_type")
+            if not isinstance(question_type, str) or not question_type.strip():
+                missing += 1
+                continue
+            correct = rollout.get("rubric_all_pass") is True if rubric else rollout.get("judge_rating") == 2
+            by_type.setdefault(question_type, []).append(float(correct))
+            questions.setdefault(question_type, set()).add(rollout.get("_ng_task_index"))
+    if not by_type:
+        return {}
+
+    metrics: Dict[str, Any] = {"slices/question_type/missing_label_rollouts": missing}
+    type_means = []
+    for question_type, scores in sorted(by_type.items()):
+        prefix = f"slices/question_type/{quote(question_type, safe='')}/"
+        type_mean = sum(scores) / len(scores)
+        type_means.append(type_mean)
+        metrics[prefix + "mean/accuracy"] = type_mean
+        metrics[prefix + "rollout_count"] = len(scores)
+        metrics[prefix + "question_count"] = len(questions[question_type])
+    if not missing:
+        metrics["mean/balanced_accuracy"] = sum(type_means) / len(type_means)
+    return metrics
 
 
 def _configure_logging() -> None:

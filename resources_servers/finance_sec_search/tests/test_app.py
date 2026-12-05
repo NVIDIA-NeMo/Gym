@@ -52,6 +52,7 @@ from resources_servers.finance_sec_search.app import (
     _extract_judge_rating,
     aggregate_rubric_scores,
     per_worker_rate_limiter,
+    question_type_metrics,
 )
 from resources_servers.sec_local_index.edgar_search_service import EdgarSearchService
 from resources_servers.sec_local_index.live_edgar_search import LiveEdgarSearch
@@ -1712,6 +1713,22 @@ class TestVerify:
         assert res.reward == 0.0
 
     @pytest.mark.asyncio
+    async def test_verify_carries_question_type(self, tmp_path) -> None:
+        server = self._create_server_with_judge(tmp_path)
+        post_mock = MagicMock()
+        post_mock.read = AsyncMock(return_value=self._make_judge_response("Matches. [[2]]"))
+        server.server_client.post = AsyncMock(return_value=post_mock)
+
+        response = self._make_response(
+            self._tool_call("submit_final_result", json.dumps({"final_result": "$391.0 billion"}))
+        )
+        req = self._make_verify_request(response, "$391.0 billion").model_copy(
+            update={"question_type": "Market Analysis"}
+        )
+        res = await server.verify(self._mock_request(), req)
+        assert res.question_type == "Market Analysis"
+
+    @pytest.mark.asyncio
     async def test_verify_unparseable_judge_output(self, tmp_path) -> None:
         """Judge returns no [[N]] rating → reward 0.0, judge_rating is None."""
         server = self._create_server_with_judge(tmp_path)
@@ -2328,3 +2345,69 @@ class TestRubricReward:
             "coverage/measured_tasks": 0,
             "coverage/fully_masked_tasks": 1,
         }
+
+
+class TestQuestionTypeMetrics:
+    """Vals AI's balanced accuracy: strict accuracy per question type, averaged with equal weight."""
+
+    @staticmethod
+    def _rollout(task: int, question_type, rating=None, repeat: int = 0, **fields) -> dict:
+        return {
+            "_ng_task_index": task,
+            "_ng_rollout_index": repeat,
+            "reward": 1.0 if rating == 2 else 0.0,
+            "judge_rating": rating,
+            "question_type": question_type,
+            **fields,
+        }
+
+    def test_each_type_weighs_equally_and_only_a_full_rating_counts(self) -> None:
+        tasks = [
+            [self._rollout(0, "Trends", rating=2)],
+            [self._rollout(1, "Market Analysis", rating=2)],
+            [self._rollout(2, "Market Analysis", rating=1)],
+            [self._rollout(3, "Market Analysis", rating=0)],
+        ]
+        metrics = question_type_metrics(tasks, rubric=False)
+        assert metrics["slices/question_type/Trends/mean/accuracy"] == 1.0
+        assert metrics["slices/question_type/Market%20Analysis/mean/accuracy"] == pytest.approx(1 / 3)
+        assert metrics["slices/question_type/Market%20Analysis/question_count"] == 3
+        assert metrics["mean/balanced_accuracy"] == pytest.approx((1.0 + 1 / 3) / 2)
+
+    def test_rubric_mode_counts_all_pass_not_partial_credit(self) -> None:
+        tasks = [
+            [self._rollout(0, "Trends", reward=0.9, rubric_all_pass=False)],
+            [self._rollout(1, "Trends", reward=1.0, rubric_all_pass=True)],
+            [self._rollout(2, "Trends", reward=0.0, rubric_all_pass=None)],
+        ]
+        assert question_type_metrics(tasks, rubric=True)["mean/balanced_accuracy"] == pytest.approx(1 / 3)
+
+    def test_a_missing_label_withholds_balanced_accuracy(self) -> None:
+        tasks = [[self._rollout(0, "Trends", rating=2)], [self._rollout(1, None, rating=2)]]
+        metrics = question_type_metrics(tasks, rubric=False)
+        assert metrics["slices/question_type/missing_label_rollouts"] == 1
+        assert "mean/balanced_accuracy" not in metrics
+
+    def test_unlabeled_rows_add_nothing(self) -> None:
+        assert question_type_metrics([[self._rollout(0, None, rating=2)]], rubric=False) == {}
+
+    def test_aggregate_reports_spread_across_repeats(self, tmp_path) -> None:
+        from nemo_gym.metrics import compute_aggregate_metrics
+
+        server = TestRubricReward()._server(tmp_path, lambda _: "[[2]]", reward_mode="binary")
+        responses = [
+            self._rollout(0, "Trends", rating=2, repeat=0),
+            self._rollout(1, "Market Analysis", rating=0, repeat=0),
+            self._rollout(0, "Trends", rating=2, repeat=1),
+            self._rollout(1, "Market Analysis", rating=2, repeat=1),
+        ]
+        result = compute_aggregate_metrics(
+            responses,
+            compute_metrics_fn=server.compute_metrics,
+            get_key_metrics_fn=server.get_key_metrics,
+            compute_repeat_metrics_fn=server.compute_repeat_metrics,
+        )
+        assert result.key_metrics["mean/balanced_accuracy"] == 0.75
+        assert result.agent_metrics["min_across_repeats/mean/balanced_accuracy"] == 0.5
+        assert result.agent_metrics["max_across_repeats/mean/balanced_accuracy"] == 1.0
+        assert "se_across_repeats/mean/balanced_accuracy" in result.agent_metrics
