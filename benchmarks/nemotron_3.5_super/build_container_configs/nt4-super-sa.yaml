@@ -8,7 +8,7 @@ config_paths:
 output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
 
 vllm:
-  branch: bxyu/v0.32.0-nt4
+  branch: bxyu/v0.32.0-nt4-optim
   precompiled_wheel_sha: 5df63a7203cdb9328d824a27b682e77c7b9928be
   dependency_excludes:
     - flashinfer-python
@@ -16,7 +16,7 @@ vllm:
     - flashinfer-jit-cache
 
 flashinfer:
-  branch: bxyu/v0.7.0.post1-nt4
+  branch: bxyu/v0.7.0.post1-nt4-optim
 
 shared_run_warmup_env_vars:
   MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
