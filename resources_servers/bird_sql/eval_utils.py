@@ -43,14 +43,17 @@ def connect_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
     BIRD databases are never written, and they often live on read-only shared storage. A plain ``sqlite3.connect``
     of a WAL-mode database (BIRD dev's ``card_games.sqlite``) needs to create its ``-shm`` side file, so on such a
     mount without ``-wal``/``-shm`` files the first query fails with ``OperationalError``. ``immutable=1`` reads the
-    file without any locking or side files. It also ignores the ``-wal`` file, so a non-empty one, whose committed
-    changes the read would miss, is refused. A read-only connection also makes any write by a query fail.
+    file without any locking or side files. It also ignores the ``-wal`` and ``-journal`` files, so a database with a
+    non-empty one, which the read would get wrong, is refused. A query cannot write: the database is read-only, and
+    no other database can be attached (which also stops ``VACUUM INTO``).
     """
-    wal = Path(f"{db_path}-wal")
-    if wal.is_file() and wal.stat().st_size > 0:
-        raise sqlite3.OperationalError(f"{wal} holds changes not yet in {db_path}; checkpoint the database first")
-    uri = f"{Path(db_path).absolute().as_uri()}?mode=ro&immutable=1"
-    conn = sqlite3.connect(uri, uri=True)
+    db_path = Path(db_path).resolve()  # SQLite keeps the side files next to the symlink's target
+    for suffix in ("-wal", "-journal"):
+        side = Path(f"{db_path}{suffix}")
+        if side.is_file() and side.stat().st_size > 0:
+            raise sqlite3.OperationalError(f"{side} holds changes not yet in {db_path}; checkpoint the database first")
+    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
     conn.text_factory = lambda b: b.decode(errors="ignore")
     return conn
 

@@ -977,28 +977,47 @@ class TestReadOnlyDatabase:
         assert df.to_dict("list") == {"id": [1, 2], "name": ["a", "b"], "price": [0.5, 1.25]}
         assert spark_column_types(readonly_wal_db) == {"cards": {"id": "BIGINT", "name": "STRING", "price": "DOUBLE"}}
 
-    @pytest.mark.parametrize("sql", ["DELETE FROM t", "DROP TABLE t", "CREATE TABLE u (y INTEGER)"])
-    def test_a_query_cannot_write(self, tiny_db, sql):
-        assert execute_sqlite(tiny_db, sql) is None
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "DELETE FROM t",
+            "DELETE FROM t RETURNING x",
+            "DROP TABLE t",
+            "CREATE TABLE u (y INTEGER)",
+            "ATTACH '{out}' AS other",
+            "VACUUM INTO '{out}'",
+        ],
+    )
+    def test_a_query_cannot_write(self, tiny_db, tmp_path, sql):
+        out = tmp_path / "written.sqlite"
+        assert execute_sqlite(tiny_db, sql.format(out=out)) is None
+        assert not out.exists()
         assert execute_sqlite(tiny_db, "SELECT name FROM sqlite_master") == [("t",)]
         assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
 
-    def test_changes_left_in_the_wal_are_refused(self, tmp_path):
-        # An immutable read ignores the -wal file, so it would silently miss these committed rows.
+    @pytest.mark.parametrize("through_symlink", [False, True])
+    def test_changes_left_in_the_wal_are_refused(self, tmp_path, through_symlink):
+        # The table is in the database file and the row only in the -wal file, which an immutable read ignores:
+        # without the check, the read would silently return no rows.
         db = tmp_path / "pending.sqlite"
+        link = tmp_path / "link.sqlite"
+        link.symlink_to(db)
+        opened = link if through_symlink else db
         writer = sqlite3.connect(str(db))
         try:
             writer.execute("PRAGMA journal_mode=WAL")
-            writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("CREATE TABLE t (x INTEGER)")
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
             writer.execute("INSERT INTO t VALUES (1)")
             writer.commit()
             with pytest.raises(sqlite3.OperationalError, match="checkpoint the database first"):
-                connect_sqlite_readonly(db)
-            assert execute_sqlite(db, "SELECT x FROM t") is None
+                connect_sqlite_readonly(opened)
+            assert execute_sqlite(opened, "SELECT x FROM t") is None
         finally:
             writer.close()
-        assert execute_sqlite(db, "SELECT x FROM t") == [(1,)]  # closing the last connection checkpointed it
+        assert execute_sqlite(opened, "SELECT x FROM t") == [(1,)]  # closing the last connection checkpointed it
 
 
 requires_spark = pytest.mark.skipif(
