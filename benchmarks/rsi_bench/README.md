@@ -43,9 +43,9 @@ python -m benchmarks.rsi_bench.score <run>/rollouts.jsonl --gpu-type H100 --json
 `score.py` applies RSI Bench's own rules (`tools/metric/metric.py` upstream) to Gym's rollout fields: an attempt is
 `100 * max(-1, (reward - baseline) / (best - baseline))` against the task's `[metadata.reward]` anchors, 0 when the
 verifier marks it `invalid`, and an infrastructure failure makes the task N/A. A task's score is the mean of its
-attempts, the overall score the mean over scored tasks. The attempts are the ones Gym selects from the run: each
-rollout's latest outcome (a masked attempt that a resume ran again counts once, as its rerun), and the rollouts that
-failed, from the run's `_failures.jsonl` sidecar.
+attempts, the overall score the mean over scored tasks. There is one attempt per rollout the run expected: its latest
+success (a masked attempt that a resume ran again counts once, as its rerun), else an infrastructure failure (the
+rollout failed, was omitted, or never finished). A `gym eval aggregate` merged file is scored from its shard runs.
 
 N/A is a fixed test, applied to every attempt, passes included:
 
