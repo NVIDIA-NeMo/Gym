@@ -966,6 +966,15 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # still runs and answers a command. A model error OpenCode reported itself keeps its classified cause for
     # the outcome policy instead. Anything else stays an execution error.
     verify_after_agent_error: bool = False
+    # Sandbox sessions: also copy each prompt image into the task workdir as `<name>.<ext>` (later images
+    # `<name>_2.<ext>`, `<name>_3.<ext>`, ...) and attach that path instead of the content-named staging path, so the
+    # model works with a short, stable path. Use it only where each sandbox serves one session at a time: sessions
+    # that share a sandbox would overwrite each other's copies. None attaches the staging path.
+    prompt_media_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+    # Sandbox sessions: send the task's `metadata.chat_template_kwargs` (a JSON object as a string, as rows of single
+    # turn environments carry a per-task reasoning effort) as request `metadata` on every model call. The vLLM model
+    # server merges it over its configured chat_template_kwargs. False sends no request metadata.
+    forward_task_chat_template_kwargs: bool = False
 
     @model_validator(mode="after")
     def _validate_compaction_buffer_name(self) -> Self:
@@ -1997,6 +2006,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 name
                 for name, value in (
                     ("reasoning_effort", self.config.reasoning_effort is not None),
+                    ("forward_task_chat_template_kwargs", self.config.forward_task_chat_template_kwargs),
                     ("interleaved_reasoning_field", self.config.interleaved_reasoning_field != "reasoning_content"),
                     ("output_token_policy", self.config.output_token_policy != "fixed"),
                     ("declare_model_limits", not self.config.declare_model_limits),
@@ -2549,7 +2559,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             value = getattr(body, key)
             if key in ("stream", "background") and value is False:
                 continue
-            if key == "metadata" and value and set(value) <= {AGENT_TIMEOUT_METADATA_KEY}:
+            # chat_template_kwargs reaches every model call with forward_task_chat_template_kwargs.
+            accepted_metadata = {AGENT_TIMEOUT_METADATA_KEY} | (
+                {"chat_template_kwargs"} if self.config.forward_task_chat_template_kwargs else set()
+            )
+            if key == "metadata" and value and set(value) <= accepted_metadata:
                 continue
             # Gym agents read a request's max_output_tokens as the limit for each model call (simple_agent copies it
             # into every call), and NeMo RL sets it on every row as its generation limit. OpenCode's own limit for
@@ -3246,6 +3260,25 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         launch = self._opencode2_launch if self._opencode2 else self._opencode1_launch
         return launch(state, body, prompt=prompt, system=system)[1]
 
+    def _task_chat_template_kwargs(self, body: NeMoGymResponseCreateParamsNonStreaming) -> str | None:
+        """The task's ``metadata.chat_template_kwargs`` to forward (``forward_task_chat_template_kwargs``), or None.
+
+        Raises:
+            HTTPException: 422 when the value is not a JSON object.
+        """
+        if not self.config.forward_task_chat_template_kwargs:
+            return None
+        value = (body.metadata or {}).get("chat_template_kwargs")
+        if value is None:
+            return None
+        try:
+            parsed = json.loads(value) if isinstance(value, str) else None
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            raise HTTPException(422, "metadata.chat_template_kwargs must be a JSON object encoded as a string")
+        return value
+
     def _opencode1_launch(
         self, state: OpenCodeSandboxSession, body: NeMoGymResponseCreateParamsNonStreaming, *, prompt: str, system: str
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, list[str]]]:
@@ -3264,6 +3297,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             }
         if self.config.reasoning_effort:
             model["options"] = {"reasoningEffort": self.config.reasoning_effort}
+        task_chat_template_kwargs = self._task_chat_template_kwargs(body)
+        if task_chat_template_kwargs is not None:
+            # The OpenAI-compatible provider sends an option it does not know in the request body.
+            model.setdefault("options", {})["metadata"] = {"chat_template_kwargs": task_chat_template_kwargs}
         if state.declares_image_input:
             model.update(copy.deepcopy(IMAGE_INPUT_MODEL_OPTIONS))
         config = {
@@ -3360,6 +3397,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             "instructions": system if self.config.system_prompt_mode == "append" else "",
             "gzip_requests_enabled": self.config.gzip_requests_enabled,
             "path_prefix": self.config.sandbox_path_prefix,
+            "prompt_media_name": self.config.prompt_media_name,
             "cwd": state.session.workdir,
             "command": command,
             "prompt": argv_prompt(prompt) if self.config.argv_prompt_quoting else prompt,
@@ -3437,6 +3475,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         payload = {
             "instructions": system if self.config.system_prompt_mode == "append" else "",
             "path_prefix": self.config.sandbox_path_prefix,
+            "prompt_media_name": self.config.prompt_media_name,
             "cwd": state.session.workdir,
             "command": opencode2_config.run_command(
                 f"{state.runtime}/opencode", session_id=state.harness_session_id, thinking=self.config.thinking

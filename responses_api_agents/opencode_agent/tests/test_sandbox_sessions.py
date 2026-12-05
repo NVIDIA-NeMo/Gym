@@ -188,6 +188,11 @@ class Sandbox:
             return SimpleNamespace(return_code=1, stdout="", stderr="", error_type=None)
         if "stop.request" in command:
             await self.request_stop()
+        if command.startswith("cp -f -- /tmp/nemo-gym-media/"):
+            # prompt_media_name copies each staged prompt image into the task workdir in one command.
+            for copy in command.split(" && "):
+                source, destination = shlex.split(copy)[3:5]
+                self.files[destination] = self.files[source]
         if command.startswith("{ [ ! -d /tmp/nemo-gym-media/"):
             # stage_media renames its partial uploads onto their content-named paths in one command.
             words = shlex.split(command)
@@ -505,6 +510,58 @@ def test_session_attaches_prompt_images_and_declares_image_input(setup, monkeypa
         assert config["attachment"] == UNRESTRICTED_IMAGE_ATTACHMENT
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200, closed.text
+
+
+def test_prompt_media_name_attaches_short_copies_in_the_workdir(setup):
+    agent, sandbox = setup
+    agent.config.prompt_media_name = "chart"
+    prompt = [
+        {"type": "input_text", "text": "What is shown?"},
+        {"type": "input_image", "image_url": PNG_URI, "detail": "auto"},
+        {"type": "input_image", "image_url": JPEG_URI, "detail": "auto"},
+    ]
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        result = client.post(
+            "/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": [{"role": "user", "content": prompt}]}
+        )
+        assert result.status_code == 200, result.text
+        command = sandbox.params()["command"]
+        paths = [command[index + 1] for index, arg in enumerate(command) if arg == "--file"]
+        # The first image keeps the bare name; later ones are numbered. The staged copies stay too.
+        assert paths == ["/app/chart.png", "/app/chart_2.jpg"]
+        assert [sandbox.files[path] for path in paths] == [PNG, JPEG]
+        assert sandbox.files[f"/tmp/nemo-gym-media/{hashlib.sha256(PNG).hexdigest()}.png"] == PNG
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        assert closed.status_code == 200, closed.text
+
+
+def test_a_failed_prompt_media_copy_fails_the_activation(setup):
+    agent, sandbox = setup
+    agent.config.prompt_media_name = "chart"
+    default_exec = sandbox.run_exec
+
+    async def failing_copy(command, **kwargs):
+        if command.startswith("cp -f -- "):
+            return SimpleNamespace(return_code=1, stdout="", stderr="No space left on device", error_type=None)
+        return await default_exec(command, **kwargs)
+
+    sandbox.exec.side_effect = failing_copy
+    prompt = [
+        {"type": "input_text", "text": "What is shown?"},
+        {"type": "input_image", "image_url": PNG_URI, "detail": "auto"},
+    ]
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        with pytest.raises(NgFailureEvent, match="SandboxTransferError"):
+            client.post(
+                "/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": [{"role": "user", "content": prompt}]}
+            )
+        assert not [path for path in sandbox.files if path.startswith("/app/chart")]
+        sandbox.launch.assert_not_awaited()
+        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
 
 
 @pytest.mark.parametrize("image_input", [False, True])

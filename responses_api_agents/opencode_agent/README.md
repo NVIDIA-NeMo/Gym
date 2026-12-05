@@ -334,11 +334,20 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
 the task container runs it, for benchmarks that grade such a harness. Local calls ignore them. OpenCode 2
-sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token_policy`,
-`declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
+sessions refuse `reasoning_effort`, `forward_task_chat_template_kwargs`, `interleaved_reasoning_field`,
+`output_token_policy`, `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration
+and launch.
 
 - `reasoning_effort`: sent as chat `reasoning_effort` on every request (the model's `reasoningEffort`
   option), e.g. `max`.
+- `forward_task_chat_template_kwargs`: accept a task's `metadata.chat_template_kwargs` (a JSON object as a string,
+  as rows of single-turn environments carry a per-task reasoning effort) and send it as request `metadata` on every
+  model call of the session, where the vLLM model server merges it over its configured `chat_template_kwargs`.
+  Without the setting, a task with any request metadata but the agent timeout is refused (422).
+- `prompt_media_name`: also copy each prompt image into the task working directory as `<name>.<ext>` (later images
+  `<name>_2.<ext>`, `<name>_3.<ext>`, ...) and attach that path instead of the content-named staging path, so the
+  model sees a short path that stays the same across rollouts. Use it only where each sandbox serves one session at a
+  time: sessions sharing a sandbox would overwrite each other's copies.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
   (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
