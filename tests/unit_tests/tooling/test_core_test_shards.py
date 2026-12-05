@@ -338,6 +338,38 @@ def test_workflow_requires_all_shards_sandbox_and_coverage_and_preserves_routing
     assert jobs["server-suite"]["strategy"]["matrix"]["shard"] == list(range(8))
 
 
+def test_core_job_exports_installed_node_as_relay_test_runtime(tmp_path):
+    # The relay tests skip themselves without a JavaScript runtime, so the core job installs Node and names it in
+    # NEMO_GYM_TEST_JS_RUNTIME before the core tests; a missing Node fails the export instead (#6666).
+    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test"]["steps"]
+    (install,) = (i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/setup-node@"))
+    (export,) = (i for i, step in enumerate(steps) if "NEMO_GYM_TEST_JS_RUNTIME" in step.get("run", ""))
+    (core,) = (i for i, step in enumerate(steps) if "core_unit_tests.sh" in step.get("run", ""))
+    assert install < export < core
+
+    def run_export_step(path_dir: Path) -> tuple[int, str]:
+        github_env = tmp_path / "github_env"
+        github_env.write_text("")
+        # GitHub runs a `run:` step without an explicit shell as `bash -e {0}`.
+        result = subprocess.run(
+            ["/bin/bash", "-e", "-c", steps[export]["run"]],
+            env={"PATH": str(path_dir), "GITHUB_ENV": str(github_env)},
+        )
+        return result.returncode, github_env.read_text()
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    returncode, exported = run_export_step(empty)
+    assert returncode != 0 and exported == ""
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    node = bin_dir / "node"
+    node.write_text("#!/bin/sh\n")
+    node.chmod(0o755)
+    assert run_export_step(bin_dir) == (0, f"NEMO_GYM_TEST_JS_RUNTIME={node}\n")
+
+
 @pytest.mark.parametrize(
     "failed",
     ["DETECT_RESULT", "CORE_RESULT", "SANDBOX_RESULT", "COVERAGE_RESULT", "SERVERS_RESULT", "LONGMT_RESULT", None],
