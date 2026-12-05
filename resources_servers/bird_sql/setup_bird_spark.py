@@ -10,11 +10,12 @@ they are in SQLite. Requires a JDK plus ``pyspark``, ``pandas`` and ``pyarrow`` 
 
 import logging
 import re
-import sqlite3
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 import pandas as pd
+
+from resources_servers.bird_sql.eval_utils import connect_sqlite_readonly
 
 
 logger = logging.getLogger(__name__)
@@ -70,8 +71,7 @@ def _typed_tables(sqlite_path: Path) -> Iterator[Tuple[str, pd.DataFrame, List[D
     A fallback record is produced for each column that had a numeric declared type but non-numeric data and so
     is stored as string.
     """
-    conn = sqlite3.connect(str(sqlite_path))
-    conn.text_factory = lambda b: b.decode(errors="ignore")
+    conn = connect_sqlite_readonly(sqlite_path)
     try:
         tables = [
             name

@@ -304,9 +304,8 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             )
 
         if not db_path.is_file():
-            # Checked before connecting: sqlite3.connect would create an empty database at this
-            # path and then report the gold query as broken, hiding the missing data behind a
-            # per-row execution error.
+            # Checked before connecting: the gold query would otherwise fail to open the database and
+            # report it as broken, hiding the missing data behind a per-row execution error.
             logger.error("BIRD verify on id=%s: database %s is missing", body.id, db_path)
             return _verifier_failure(
                 FailureCode.DATABASE_MISSING, f"BIRD database for db_id={body.db_id!r} is missing"

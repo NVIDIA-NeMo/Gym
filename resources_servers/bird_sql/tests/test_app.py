@@ -107,6 +107,35 @@ def tiny_db(tmp_path) -> Path:
 
 
 @pytest.fixture
+def readonly_wal_db(tmp_path) -> Path:
+    """A WAL-mode database, like BIRD dev's ``card_games.sqlite``, on read-only storage without ``-wal``/``-shm``."""
+    db_dir = tmp_path / "card_games"
+    db_dir.mkdir()
+    db = db_dir / "card_games.sqlite"
+    conn = sqlite3.connect(str(db))
+    assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    conn.execute("CREATE TABLE cards (id INTEGER, name TEXT, price REAL)")
+    conn.executemany("INSERT INTO cards VALUES (?, ?, ?)", [(1, "a", 0.5), (2, "b", 1.25)])
+    conn.commit()
+    conn.close()  # the last connection checkpoints the WAL and removes both side files
+    assert [p.name for p in db_dir.iterdir()] == ["card_games.sqlite"]
+    db.chmod(0o444)
+    db_dir.chmod(0o555)
+    try:
+        plain = sqlite3.connect(str(db))
+        try:
+            plain.execute("SELECT * FROM cards").fetchall()
+            pytest.skip("this user can write to a read-only directory (for example root), so the failure cannot occur")
+        except sqlite3.OperationalError:
+            pass  # a plain connection cannot create the -shm file it needs: the failure the code must avoid
+        finally:
+            plain.close()
+        yield db
+    finally:
+        db_dir.chmod(0o755)
+
+
+@pytest.fixture
 def server_with_mocked_dbs(tmp_path, monkeypatch):
     """Build a BirdSqlResourcesServer whose DB root points at tmp_path (no download).
 
@@ -931,6 +960,22 @@ class TestSparkTableNames:
 
         with pytest.raises(ValueError, match="table-name collision in 'shop'"):
             spark_table_names("shop", pair)
+
+
+class TestReadOnlyWalDatabase:
+    """BIRD databases are read in place, possibly from read-only storage, without writing any side file."""
+
+    def test_execute_sqlite_reads_it(self, readonly_wal_db):
+        assert execute_sqlite(readonly_wal_db, "SELECT * FROM cards ORDER BY id") == [(1, "a", 0.5), (2, "b", 1.25)]
+
+    def test_spark_loader_reads_it(self, readonly_wal_db):
+        from resources_servers.bird_sql.setup_bird_spark import _typed_tables, spark_column_types
+
+        [(table, df, fallbacks)] = list(_typed_tables(readonly_wal_db))
+        assert (table, fallbacks) == ("cards", [])
+        assert df.to_dict("list") == {"id": [1, 2], "name": ["a", "b"], "price": [0.5, 1.25]}
+        assert spark_column_types(readonly_wal_db) == {"cards": {"id": "BIGINT", "name": "STRING", "price": "DOUBLE"}}
+        assert [p.name for p in readonly_wal_db.parent.iterdir()] == ["card_games.sqlite"]
 
 
 requires_spark = pytest.mark.skipif(
