@@ -1430,6 +1430,33 @@ the check."""
         return held
 
     @staticmethod
+    def _named_sandbox_provider_blocks(config: DictConfig) -> set[str]:
+        """The top-level block names that sandbox provider settings anywhere in `config` point to.
+
+        A setting is `sandbox_provider`, a field whose name ends in `_sandbox_provider` (a server's second
+        provider), or `sandbox_provider_ref`. Read without resolving, so a setting given as an interpolation or
+        as an inline mapping names no block.
+        """
+        names: set[str] = set()
+
+        def walk(node: object) -> None:
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    names_a_block = isinstance(key, str) and (
+                        key in ("sandbox_provider", "sandbox_provider_ref") or key.endswith("_sandbox_provider")
+                    )
+                    if names_a_block and isinstance(value, str) and not value.startswith("${"):
+                        names.add(value)
+                    elif not names_a_block:
+                        walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item)
+
+        walk(OmegaConf.to_container(config, resolve=False))
+        return names
+
+    @staticmethod
     def _keep_only_selected_sandbox_provider(global_config_dict: DictConfig, selected: DictConfig) -> None:
         """Drop from each sandbox block `--sandbox` selected the providers that env.yaml or the command line added.
 
@@ -1986,32 +2013,59 @@ Pass each config with --config (it builds the list for you), e.g.:
         config_paths, extra_configs = self.load_extra_config_paths(config_paths)
 
         if selected_sandbox_config_path:
-            # The selected provider takes the place of the provider in the blocks of the same name that the
-            # agent selection loads, such as a harness's benchmark profile: a sandbox block holds exactly one
-            # provider, so merging two would leave a block no agent can resolve. The blocks' other settings stay,
-            # and so do the settings a config file gives for the selected provider. A block whose only provider
-            # is already the selected one is left as the configs wrote it, so naming the provider a workload
-            # already runs on changes nothing. env.yaml and the command line still override the result; another
-            # provider they configure is dropped after the merge (`_keep_only_selected_sandbox_provider`).
+            # The selected provider takes the place of the provider in the blocks of the same name that this run
+            # creates sandboxes from: a sandbox block holds exactly one provider, so merging two would leave a
+            # block nothing can resolve. The blocks' other settings stay, and so do the settings a config file
+            # gives for the selected provider. A block whose only provider is already the selected one is left
+            # as the configs wrote it, so naming the provider a workload already runs on changes nothing.
+            # env.yaml and the command line still override the result; another provider they configure is
+            # dropped after the merge (`_keep_only_selected_sandbox_provider`).
             selected_sandbox_config = _load_config_yaml(selected_sandbox_config_path)
-            # Only the sandbox blocks that the agent selection itself loads are the selected agent's to
-            # create sandboxes with. Any other block belongs to the workload, which runs as its configs wrote it.
-            # A workload server that names the same block shares it, so it gets the selected provider too.
+            loaded_blocks = OmegaConf.merge(*extra_configs) if extra_configs else DictConfig({})
+            # A block is this run's when a config file, env.yaml or the command line names it as a sandbox
+            # provider or defines it, or when the agent selection's own config loads it. A server that names the
+            # block only through the default of its config class is not seen here, so the run says what to set.
+            # A provider config binds one block name, so a server that names another block keeps the provider
+            # its config wrote, and the run says so.
             agent_blocks = (
                 OmegaConf.merge(*self.load_extra_config_paths([selected_config_path])[1])
                 if selected_config_path
                 else DictConfig({})
             )
-            for block_name in [name for name in selected_sandbox_config if name not in agent_blocks]:
+            run_blocks = OmegaConf.merge(loaded_blocks, dotenv_extra_config, cli_global_config_dict)
+            named_blocks = self._named_sandbox_provider_blocks(run_blocks)
+            used_blocks = named_blocks | set(agent_blocks) | {str(name) for name in run_blocks}
+            for block_name in [name for name in selected_sandbox_config if name not in used_blocks]:
                 selected_sandbox_config.pop(block_name)
+                other_blocks = ", ".join(f"`{name}`" for name in sorted(named_blocks))
                 logger.warning(
-                    f"--sandbox is ignored: without a task TARGET it chooses the provider of the `{block_name}` "
-                    "block that an --agent-type selection loads, and this run loads none."
+                    f"--sandbox is ignored: it chooses the provider of the `{block_name}` block, and no config "
+                    "file, env.yaml or command line value of this run names or defines that block. For a server "
+                    f"that creates sandboxes from it by default, set its `sandbox_provider: {block_name}`."
+                    + (
+                        f" Sandboxes created from {other_blocks} keep the provider their config sets."
+                        if other_blocks
+                        else ""
+                    )
+                )
+            # A block written as a copy of a selected block follows it, so it is not reported as kept.
+            kept_blocks = sorted(
+                name
+                for name in named_blocks - {str(name) for name in selected_sandbox_config}
+                if not (
+                    isinstance(run_blocks.get(name), DictConfig)
+                    and any(key in run_blocks[name] for key in ("_copy", "_inherit_from"))
+                )
+            )
+            if kept_blocks and selected_sandbox_config:
+                logger.warning(
+                    f"--sandbox chooses the provider of the {', '.join(f'`{name}`' for name in selected_sandbox_config)} "
+                    f"block. Sandboxes created from {', '.join(f'`{name}`' for name in kept_blocks)} keep the "
+                    "provider their config sets."
                 )
             # What `_keep_only_selected_sandbox_provider` holds each block to, kept apart from the config merged
             # below, which leaves out a block that already resolves to the selected provider alone.
             selected_sandbox_blocks = OmegaConf.create(OmegaConf.to_container(selected_sandbox_config, resolve=False))
-            loaded_blocks = OmegaConf.merge(*extra_configs) if extra_configs else DictConfig({})
             for block_name, selected_block in list(selected_sandbox_config.items()):
                 selected_providers = {str(key) for key in selected_block if key not in SANDBOX_BLOCK_SETTINGS_KEYS}
                 loaded_block = loaded_blocks.get(block_name)
