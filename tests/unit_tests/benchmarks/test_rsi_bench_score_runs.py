@@ -12,7 +12,7 @@ import pytest
 from aiohttp import ClientResponseError
 
 from benchmarks.rsi_bench import score as score_module
-from benchmarks.rsi_bench.score import classify, read_rows
+from benchmarks.rsi_bench.score import classify, read_anchors, read_rows, score
 from environment_servers.harbor.verifier import INVALID_REWARD_KIND, parse_reward_file
 from nemo_gym.rollouts import rollout_collection as collection
 from nemo_gym.rollouts.rollout_collection import (
@@ -204,3 +204,82 @@ def test_a_manifest_less_file_with_a_unicode_line_separator_inside_a_row_reads_e
     path = tmp_path / "rollouts.jsonl"  # e.g. a `gym eval aggregate` merged file: no run manifest beside it
     path.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
     assert read_rows(path) == rows
+
+
+def _start(tmp_path, n):
+    rows = [
+        {"_ng_task_index": 0, "_ng_rollout_index": i, "_ng_task_id": TASK_ID, "agent_ref": {"name": "agent"}}
+        for i in range(n)
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+    prepare = Mock(
+        side_effect=lambda: (
+            rows,
+            RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}}),
+        )
+    )
+    output = tmp_path / "run" / "rollouts.jsonl"
+    return output, RolloutStore.start_or_resume(output, prepare, resume=False)
+
+
+GOOD = {"reward": 0.5, "verifier_rewards": {"reward": 0.5, "invalid": 0.0}}
+
+
+def test_a_symlinked_run_keeps_a_failed_rollouts_task_na(tmp_path):
+    """score.py given a file symlink to a managed run's rollouts.jsonl."""
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    output, store = _start(tmp_path, 2)
+    with store:
+        first, second = store.pending()
+        store.record_dispatches([first, second])
+        store.record_outcome(first | GOOD)
+        failure = _episode_record(
+            {
+                "task_id": TASK_ID,
+                "failure": {
+                    "failure_kind": "environment_episode_failed",
+                    "failure_reason": "Episode timed out",
+                    "terminal": True,
+                    "stage": "agent",
+                },
+            }
+        )
+        store.record_outcome(second | failure)
+    link = tmp_path / "latest.jsonl"
+    link.symlink_to(output)
+    anchors = read_anchors(entry)
+
+    # Control: the real path counts both rollouts, the failed one as infra.
+    direct = score(read_rows(output), anchors)["tasks"]["t"]
+    assert direct["n_attempts"] == 2 and direct["normalized_mean"] is None, direct
+
+    # The same run through the symlink must score the same.
+    via_link = score(read_rows(link), anchors)["tasks"]["t"]
+    assert via_link == direct, via_link
+
+
+def test_a_symlinked_run_counts_a_masked_attempt_once_as_its_rerun(tmp_path):
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    output, store = _start(tmp_path, 2)
+    with store:
+        first, second = store.pending()
+        store.record_dispatches([first, second])
+        store.record_outcome(first | GOOD)
+        store.record_outcome(second | {"reward": 0.0, "mask_sample": True, "failure_kind": "provider_unavailable"})
+        assert store.masked_retryable(second)
+        (rerun,) = store.pending()
+        store.record_dispatch(rerun)
+        store.record_outcome(rerun | GOOD)
+    link = tmp_path / "latest.jsonl"
+    link.symlink_to(output)
+    anchors = read_anchors(entry)
+
+    # Control: the real path scores 2 attempts, the masked one replaced by its rerun.
+    direct = score(read_rows(output), anchors)["tasks"]["t"]
+    assert direct["n_attempts"] == 2 and direct["normalized_mean"] == 50.0, direct
+
+    via_link = score(read_rows(link), anchors)["tasks"]["t"]
+    assert via_link == direct, via_link

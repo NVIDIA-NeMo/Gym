@@ -150,6 +150,8 @@ def read_rows(path: Path) -> list[dict]:
     file without a run manifest is read as written, with the rows of a `_failures.jsonl` sidecar beside it as infra
     attempts."""
     store = RolloutStore.read(path)
+    # The companions sit beside the file a symlink names, as the store reads it.
+    path = store.output if store is not None else path.resolve()
     expected = materialized_path_for(path)
     sources = path.with_name(f"{path.stem}_sources.json")
     if store is None and sources.is_file():
