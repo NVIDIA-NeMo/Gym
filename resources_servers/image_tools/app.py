@@ -43,6 +43,7 @@ from typing import Any, Optional
 from fastapi import FastAPI
 from pydantic import ConfigDict
 
+from nemo_gym.core import VERIFIER_ERROR, FailureBoundary, observe_scored_despite_failure
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -464,10 +465,18 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             "model_output": "",
         }
 
+        expected = None
         try:
             expected = extract_expected_action(body)
             if expected is None:
+                # Bad task data. Scored 0.0 as before, and recorded.
                 state["failure_reason"] = FailureCode.EXPECTED_ACTION_INVALID
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason="The row has no usable expected action",
+                    stage="verification",
+                )
                 return self._build(body, state)
 
             text = extract_assistant_text(body.response)
@@ -549,8 +558,29 @@ class ImageToolsPivotResourcesServer(SimpleResourcesServer):
             logger.error(f"image_tools_pivot verify error: {type(e).__name__} {e}")
             state["reward"] = 0.0
             state["failure_reason"] = FailureCode.UNKNOWN_ERROR
+            # Scored 0.0 as before. When the task's own expected action cannot be scored the fault is the task's, not
+            # the model's, so it is recorded; a failure on the model's call (for example arguments that are not an
+            # object) is a wrong answer and is not.
+            if expected is not None and not self._expected_is_scorable(expected):
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.RESOURCES_SERVER,
+                    failure_kind=VERIFIER_ERROR,
+                    failure_reason=f"The expected action cannot be scored: {type(e).__name__}: {e}",
+                    stage="verification",
+                )
 
         return self._build(body, state)
+
+    def _expected_is_scorable(self, expected: dict) -> bool:
+        """Whether the task's expected action scores against itself, so a failure is not caused by the model's call."""
+        e_args = _strip_ignored(expected["arguments"])
+        family = tool_family(expected["name"])
+        try:
+            verify_target_match(family, e_args, e_args)
+            compute_argument_score(family, e_args, e_args, self.config.numeric_tolerance)
+        except Exception:  # noqa: BLE001 - any failure here is bad task data
+            return False
+        return True
 
     def _build(self, body: ImageToolsPivotVerifyRequest, state: dict[str, Any]) -> ImageToolsPivotVerifyResponse:
         logger.info(
