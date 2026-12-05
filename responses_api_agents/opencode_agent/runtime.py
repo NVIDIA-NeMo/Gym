@@ -85,6 +85,8 @@ ASSISTANT_MESSAGE_PLUGIN_SOURCE = Path(__file__).with_name("assistant_message_he
 ASSISTANT_MESSAGE_PLUGIN_FILE = ASSISTANT_MESSAGE_PLUGIN_SOURCE.name
 REQUIRED_MCP_PLUGIN_SOURCE = Path(__file__).with_name("required_mcp.mjs")
 REQUIRED_MCP_PLUGIN_FILE = REQUIRED_MCP_PLUGIN_SOURCE.name
+TASK_DATE_PLUGIN_SOURCE = Path(__file__).with_name("task_date.mjs")
+TASK_DATE_PLUGIN_FILE = TASK_DATE_PLUGIN_SOURCE.name
 # Retain the import used by the separate opencode_sandboxed_agent adapter.
 OBSERVABILITY_PATCH = ASSISTANT_MESSAGE_PLUGIN_SOURCE
 # Merged into the Gym model's entry in sandbox sessions that declare image input.

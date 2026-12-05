@@ -29,6 +29,7 @@ from asyncio import Semaphore
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from shlex import quote
 from time import monotonic, time
@@ -154,6 +155,7 @@ from responses_api_agents.opencode_agent.runtime import (
     REQUIRED_MCP_PLUGIN_FILE,
     RUNTIME_INSTALLER_FILE,
     RUNTIME_INSTALLER_SOURCE,
+    TASK_DATE_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_FILE,
     TASK_ENVIRONMENT_PLUGIN_SOURCE,
     UNRESTRICTED_IMAGE_ATTACHMENT,
@@ -200,6 +202,13 @@ _CONTEXT_OVERFLOW_ERROR = "ContextOverflowError"
 _ABORTED_MESSAGE_ERROR = "MessageAbortedError"
 # Sandbox-session plugin that drops max_tokens from the session provider's requests.
 _REMAINING_CONTEXT_PLUGIN = "remaining_context.mjs"
+# The time a task's system text states, whose date pin_task_date states: "It is now <ISO 8601>", as OfficeEnv's prompt
+# does ("It is now 2026-09-02T09:00:00Z; read times and states from the apps.").
+_TASK_TIME = re.compile(
+    r"\bIt is now (\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?)"
+)
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 # A lost connection in an error OpenCode could not classify itself.
 _CONNECTION_ERROR = re.compile(
     r"ECONNREFUSED|ECONNRESET|ETIMEDOUT|EPIPE|fetch failed|socket hang up|other side closed|"
@@ -207,6 +216,19 @@ _CONNECTION_ERROR = re.compile(
     re.IGNORECASE,
 )
 _LIVENESS_TIMEOUT_S = 60.0
+
+
+def _task_day(system: str, now: datetime) -> str:
+    """The task's date as OpenCode states a date (JavaScript's ``Date.toDateString()``, English whatever the locale):
+    the date of the time ``system`` states ("It is now <ISO 8601>"), at that time's own offset, else ``now``'s."""
+    match = _TASK_TIME.search(system)
+    when = now
+    if match:
+        try:
+            when = datetime.fromisoformat(match.group(1))
+        except ValueError:
+            pass
+    return f"{_WEEKDAYS[when.weekday()]} {_MONTHS[when.month - 1]} {when.day:02d} {when.year:04d}"
 
 
 def _reply_error_message(error: Mapping[str, Any]) -> str | None:
@@ -925,6 +947,11 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # Gym passes is merged last and still wins. Off by default, so a repository cannot add instructions, agents, plugins
     # or tools.
     session_project_config: bool = False
+    # Sandbox sessions only, OpenCode 1. State the task's date where OpenCode states the machine's ("Today's date", in
+    # the system prompt of every model call), through task_date.mjs: the date of the time the system text states ("It
+    # is now <ISO 8601>", as OfficeEnv's prompt does) at that time's own offset, else of the activation's start, the
+    # same on every call. A run without the plugin's receipt fails.
+    pin_task_date: bool = False
 
     @model_validator(mode="after")
     def _validate_prompt_agent(self) -> Self:
@@ -987,6 +1014,12 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
             raise ValueError(
                 "gzip_requests_enabled works only in OpenCode 1 agent sessions. OpenCode 2 is unsupported."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_task_date_version(self) -> Self:
+        if self.pin_task_date and _is_opencode2(self.opencode_version):
+            raise ValueError("pin_task_date works only in OpenCode 1 agent sessions. OpenCode 2 is unsupported.")
         return self
 
 
@@ -1383,6 +1416,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             raise HTTPException(
                 422, "OpenCode requires an agent session for gzip. Set gzip_requests_enabled=false to run locally."
             )
+        if self.config.pin_task_date:
+            raise HTTPException(
+                422, "OpenCode states the task's date only in agent sessions. Set pin_task_date=false to run locally."
+            )
         body = body.model_copy(deep=True)
         if isinstance(body.input, str):
             body.input = [NeMoGymEasyInputMessage(role="user", content=body.input)]
@@ -1657,6 +1694,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 restored=dict(saved),
                 keeps_processes=bool(saved.get("keeps_processes", False)),
                 relay_gen=int(saved.get("relay_gen") or 0),
+                pins_task_date=self.config.pin_task_date,
             )
         for key, state in restored.items():
             self._install_restored_session(key, state)
@@ -2118,6 +2156,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             checkpointed=checkpointed,
             keeps_processes=keeps_processes,
             relay_gen=1 if keeps_processes else 0,
+            pins_task_date=self.config.pin_task_date,
         )
         prepared_directory = False
         try:
@@ -3319,6 +3358,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         config.setdefault("plugin", []).append(
             (Path(state.session.session_dir) / TASK_ENVIRONMENT_PLUGIN_FILE).as_uri()
         )
+        if self.config.pin_task_date:
+            config["plugin"].append((Path(state.session.session_dir) / TASK_DATE_PLUGIN_FILE).as_uri())
         if self.config.gzip_requests_enabled:
             config["plugin"].append((Path(state.session.session_dir) / "request_gzip_plugin.mjs").as_uri())
         if mcp_servers:
@@ -3365,6 +3406,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             "prompt": argv_prompt(prompt) if self.config.argv_prompt_quoting else prompt,
             "mcp_grants": mcp_grants if mcp_servers else None,
             **({"relay": relay} if relay is not None else {}),
+            # The day task_date.mjs states, staged beside it (task-date.json).
+            **({"task_date": _task_day(system, datetime.now(timezone.utc))} if self.config.pin_task_date else {}),
             "env": {
                 **_private_directories(state.persistent_directory),
                 **({"NEMO_GYM_OPENCODE_ACTIVATION_ID": state.invocation_prefix} if state.is_continuation else {}),

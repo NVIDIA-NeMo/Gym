@@ -340,6 +340,18 @@ HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: th
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
 
+### The task's date in sandbox sessions
+
+OpenCode 1 states `Today's date: <the sandbox's clock>` in the system prompt of every model call, recomputed per call:
+a date the task does not live in, and one that changes when the clock crosses midnight, which changes the prompt of
+every later call. With `pin_task_date` the session loads `task_date.mjs`, which states the task's date there instead,
+the same on every call, through OpenCode's `experimental.chat.system.transform` hook: the date of the time the system
+text states (`It is now <ISO 8601>`, as OfficeEnv's prompt does), at that time's own offset, else of the activation's
+start. The plugin also states it in OpenCode's wording for a new day (`Today's date is now: ...`). A run without the
+plugin's `task-date.ready` receipt fails, as one without the task environment's does. Checked with OpenCode 1.19.6,
+whose `<env>` block states the date; OpenCode 2 and local runs refuse the setting. The tool shells' clock stays the
+sandbox's.
+
 ## Task-container settings
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
