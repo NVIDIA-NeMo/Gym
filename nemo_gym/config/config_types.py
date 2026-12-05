@@ -28,6 +28,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     TypeAdapter,
     ValidationError,
     model_serializer,
@@ -569,6 +570,11 @@ class DatasetConfig(BaseModel):
     jsonl_fpath: str
     prepare_script: Optional[Path] = None
     prepare_project: Optional[Path] = None
+    default_agent_context: dict[str, JsonValue] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Participant context added at collation to rows that omit agent_context. An explicit row context wins.",
+    )
     # Optional `uv pip install` arguments, preserved for existing preparation configs.
     prepare_dependencies: List[str] = Field(default_factory=list)
     taskset: Optional[str] = Field(

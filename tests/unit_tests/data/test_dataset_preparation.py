@@ -1697,6 +1697,38 @@ class TestCollateTaskSourceStamping:
 
     ROWS = [{"responses_create_params": {"input": []}, "question": "q1"}]
 
+    def test_math_with_code_prepares_legacy_train_rows_with_the_agent_tool_opt_in(self, tmp_path):
+        recipe = OmegaConf.load(
+            _resolve_under_cwd_or_install("resources_servers/math_with_code/configs/math_with_code.yaml")
+        )
+        agent = recipe.math_with_code_simple_agent.responses_api_agents.simple_agent
+        train = next(dataset for dataset in agent.datasets if dataset.type == "train")
+        row = {"responses_create_params": {"input": [], "tools": [{"type": "function", "name": "execute_python"}]}}
+        explicit = {"agent": {"values": {"tools": []}}}
+        source = tmp_path / "train.jsonl"
+        envelope = {"task_id": {"taskset": "math", "task_id": "1"}}
+        rows = [
+            row,
+            row | {"agent_context": explicit},
+            row | {"task_data": {"agent_context": explicit}},
+            *(envelope | {"task_input": value} for value in [row, None, []]),
+        ]
+        original = "\n".join(json.dumps(value) for value in rows) + "\n"
+        source.write_text(original)
+        train.jsonl_fpath = str(source)
+        cfg = _instance(
+            "math_with_code_simple_agent", "responses_api_agents", {"entrypoint": "app.py", "datasets": [train]}
+        )
+        (path,) = TrainDataProcessor()._collate_samples_single_type("train", [cfg], output_dir=tmp_path / "prepared")
+
+        first, second, third, materialized, null_input, list_input = self._read(path)
+        assert first["agent_context"]["agent"]["values"]["tools"] == ["execute_python"]
+        assert second["agent_context"] == explicit
+        assert "agent_context" not in third and third["task_data"]["agent_context"] == explicit
+        assert materialized["task_input"]["agent_context"] == first["agent_context"]
+        assert null_input["task_input"] is None and list_input["task_input"] == []
+        assert source.read_text() == original
+
     def test_runs_sharing_a_dataset_do_not_overwrite_prepared_rows(self, tmp_path):
         source = tmp_path / "source.jsonl"
         source.write_text(json.dumps(self.ROWS[0]) + "\n")
