@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# ShellBench with Claude Code, run through the Harbor environment server on the 20 public task
+# folders of environments/harbor/shellbench (`python -m benchmarks.shellbench.prepare` writes
+# them). The server starts each task's container, lends the sandbox to claude_code_agent and
+# grades the episode with the task's own tests/test.sh. `--agent-type` runs another harness on
+# the same tasks. See README.md.
+harbor_target: shellbench
+config_paths:
+- responses_api_agents/claude_code_agent/configs/claude_code_agent.yaml
+
+claude_code_agent:
+  responses_api_agents:
+    claude_code_agent:
+      # Claude Code calls the policy model through Gym's model server, not Anthropic's API.
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      model: ${policy_model_name}
+      anthropic_api_key: ${policy_api_key}
+      # Sandbox sessions install this exact CLI version in the task sandbox; the seed refuses a null version.
+      claude_code_version: 2.1.261
+      timeout: 1800
+      max_turns: 100
+
+num_repeats: 3
