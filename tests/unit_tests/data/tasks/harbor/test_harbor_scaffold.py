@@ -98,12 +98,37 @@ class TestDatasetInit:
         validate_line, eval_line = (
             line for line in out.splitlines() if "gym dataset validate" in line or "gym eval run" in line
         )
-        assert shlex.split(validate_line.split("  #", 1)[0]) == ["Next:", "gym", "dataset", "validate", str(folder)]
+        assert shlex.split(validate_line.split("  #", 1)[0]) == [
+            "Next:",
+            *["gym", "dataset", "validate", str(folder), "--sandbox", "docker"],
+        ]
         assert shlex.split(eval_line)[:5] == ["gym", "eval", "run", str(folder), "--agent"]
         if root == "plain":
-            assert f"Next: gym dataset validate {folder}  #" in out  # no quotes on a path that needs none
+            assert f"Next: gym dataset validate {folder} --sandbox docker  #" in out  # no quotes on a plain path
         else:
             assert f"'{folder}'" in validate_line and f"'{folder}'" in eval_line
+
+    def test_cli_next_steps_name_a_sandbox_provider_the_commands_parse(self, tmp_path, monkeypatch, capsys):
+        """Task-folder commands have no default sandbox provider (without one, the Environment Server fails on an
+        undefined `sandbox` block), so both printed commands must name one, and the parser must take it as
+        `--sandbox` with a provider config that exists."""
+        import shlex
+        import sys
+
+        from nemo_gym.cli.main import build_parser, main
+        from nemo_gym.data.tasks.harbor.prepare import resolve_sandbox_config
+
+        monkeypatch.setattr(sys, "argv", ["gym", "dataset", "init", "my-dataset", "--root", str(tmp_path)])
+        main()
+        out = capsys.readouterr().out
+        validate_line, eval_line = (
+            line for line in out.splitlines() if "gym dataset validate" in line or "gym eval run" in line
+        )
+        for line in (validate_line.split("  #", 1)[0].removeprefix("Next:"), eval_line):
+            argv = shlex.split(line)[1:]  # drop "gym"
+            args, _ = build_parser().parse_known_args(argv)
+            assert args.sandbox == "docker"
+            resolve_sandbox_config(args.sandbox)  # raises when no provider config of that name exists
 
     def test_harbor_accepts_the_scaffold_and_its_serializer_drops_the_gym_table(self, tmp_path):
         """The caveat the scaffold comment and the docs state, checked against Harbor itself: its manifest model
