@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import functools
+import io
 import json
 import os
 import shlex
@@ -27,8 +29,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from omegaconf import OmegaConf
+import rich
+from omegaconf import DictConfig, OmegaConf
 from pytest import MonkeyPatch, raises
+from rich.console import Console
 
 import nemo_gym.cli.dataset
 import nemo_gym.cli.env
@@ -62,9 +66,15 @@ from nemo_gym.config.config_types import (
     NoServerInstancesError,
     ResourcesServerInstanceConfig,
 )
-from nemo_gym.config.global_config import NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME, NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME
+from nemo_gym.config.global_config import (
+    NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME,
+    NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME,
+    GlobalConfigDictParser,
+    GlobalConfigDictParserConfig,
+)
 from nemo_gym.environment.registry import EnvironmentCatalogEntry
 from nemo_gym.environment.scaffold import ScaffoldError
+from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
 from nemo_gym.server_runtime.supervisor.server_supervisor import (
     _FORCE_KILL_REAP_TIMEOUT_SEC,
     _GRACEFUL_SHUTDOWN_TIMEOUT_SEC,
@@ -1253,6 +1263,41 @@ class TestExitCleanlyOnConfigError:
             boom()
         assert exc_info.value.code == 1
 
+    @pytest.mark.parametrize("error_kind", ["config", "incomplete", "stopped"])
+    def test_long_override_stays_on_one_line(self, monkeypatch: MonkeyPatch, error_kind: str) -> None:
+        # Each message the decorator prints can carry an override to copy, such as the one the missing-value error
+        # prints: a key longer than the console must come out whole on one line, not broken at the console width.
+        key = "gsm8k_math_with_judge_claude_code_agent.responses_api_agents.claude_code_agent.sandbox_config.image"
+        out = io.StringIO()
+        # A color terminal, so styling inside the override would show up as escape codes.
+        console = Console(file=out, width=40, force_terminal=True, color_system="standard")
+        monkeypatch.setattr(rich, "get_console", lambda: console)
+
+        class _StopError(RuntimeError):
+            stop_exit_code = 76
+
+        @exit_cleanly_on_config_error
+        def boom() -> None:
+            if error_kind == "config":
+                config = OmegaConf.from_dotlist([f"{key}=???"])
+                GlobalConfigDictParser().raise_on_missing_values(config)
+            message = f"Retry with [x]:\n  ++{key}=<value>"
+            raise IncompleteEvaluationError(message) if error_kind == "incomplete" else _StopError(message)
+
+        with raises(SystemExit) as exc_info:
+            boom()
+        assert (
+            exc_info.value.code
+            == {"config": 1, "incomplete": IncompleteEvaluationError.exit_code, "stopped": 76}[error_kind]
+        )
+        lines = out.getvalue().splitlines()
+        assert f"  ++{key}=<value>" in lines
+        if error_kind == "config":
+            assert f"  - {key}" in lines
+        else:
+            # The message is escaped, so '[x]' is printed, not read as rich markup.
+            assert "Retry with [x]:" in lines[0]
+
     def test_non_config_error_propagates(self) -> None:
         # The decorator must catch ONLY ConfigError. A non-ConfigError propagates unchanged — same
         # type and message, as a normal traceback — and is NOT converted to SystemExit (contrast
@@ -1345,6 +1390,58 @@ class TestValidate:
             "my_server:\n  resources_servers:\n    my_server:\n      entrypoint: app.py\n      domain: other\n",
         )
         assert "valid" in capsys.readouterr().out.lower()
+
+    def test_incomplete_config_warning_prints_error_verbatim(
+        self, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # The warning repeats the composition error as plain text: '[...]' in it is not read as markup, and on a
+        # color terminal no part of it is styled.
+        # A color terminal for the console the warning builds, so styling would show up as escape codes. Patching
+        # it, not FORCE_COLOR, keeps rich's global console (used by the "valid" line) uncolored for later tests.
+        monkeypatch.setattr(
+            nemo_gym.cli.env, "Console", functools.partial(Console, force_terminal=True, color_system="standard")
+        )
+        message = "Pass ++a.b[0]=<value>, not [bold]x[/bold] or [/oops]: 'quoted' 123"
+        calls: list[dict] = []
+
+        def _compose(**kwargs: object) -> DictConfig:
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise ConfigError(message)
+            return OmegaConf.create({})
+
+        monkeypatch.setattr(nemo_gym.cli.env, "get_global_config_dict", _compose)
+        monkeypatch.setattr(sys, "argv", ["gym"])
+
+        validate()
+
+        assert len(calls) == 2
+        assert (
+            calls[1]["global_config_dict_parser_config"].initial_global_config_dict
+            == GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT
+        )
+        assert message in capsys.readouterr().err.splitlines()
+
+    def test_incomplete_config_warning_keeps_lines_whole(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # Without --strict, a config that only lacks the policy model warns with the composition error, which names
+        # a long config key. Each of its lines reaches stderr whole, however narrow the console. Narrowing only the
+        # console the warning builds, not COLUMNS, leaves rich's global console at its usual width for later tests.
+        monkeypatch.setattr(nemo_gym.cli.env, "Console", functools.partial(Console, width=40))
+        server = "a_resources_server_instance_with_a_long_name"
+        self._validate_config(
+            monkeypatch,
+            tmp_path,
+            f"{server}:\n  resources_servers:\n    my_server:\n      entrypoint: app.py\n      domain: other\n"
+            "      judge_base_url: ${policy_base_url}\n",
+        )
+        captured = capsys.readouterr()
+        assert "valid" in captured.out.lower()
+        assert (
+            f"Config value '{server}.resources_servers.my_server.judge_base_url' references 'policy_base_url', "
+            "which is not set after merging."
+        ) in captured.err.splitlines()
 
     @pytest.mark.parametrize("command", [validate, dump_config])
     @pytest.mark.parametrize(
