@@ -159,6 +159,17 @@ def aggregate_judge_evidence(
     return result, provenance
 
 
+def judge_model_calls(close: dict | None) -> list[ModelCallRef]:
+    """The model calls the judge's close receipt declares, across all of its invocations."""
+    receipt = AgentCloseSessionResponse.model_validate(close) if close is not None else None
+    records = receipt.agent_observations.records if receipt and receipt.agent_observations else []
+    calls = []
+    for record in records:
+        if isinstance(record, AgentInvocation):
+            calls += [reference for reference in record.model_calls if reference not in calls]
+    return calls
+
+
 async def collect_judge_evidence(
     trajectory: TrajectoryRecord | None, verification: dict, global_config: dict, artifact_dir: Path
 ) -> TrajectoryRecord | None:

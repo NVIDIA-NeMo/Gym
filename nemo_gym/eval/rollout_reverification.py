@@ -374,11 +374,13 @@ def _rs_for_row(
     agent_to_rs: Dict[str, str],
     global_config_dict: Union[Dict[str, Any], "DictConfig"],
 ) -> str:
-    """The resources server that verifies this row.
+    """The server that verifies this row: a resources server, or an environment server that judges itself.
 
     A task_source naming a resources server is authoritative (it is the declaring instance the
-    dataset was stamped with — no agent indirection needed). Otherwise fall back to the rollout's
-    agent_ref via the config's agent->rs edges.
+    dataset was stamped with — no agent indirection needed). A row stamped with an environment server goes to the
+    resources server it binds. Otherwise fall back to the rollout's agent_ref via the config's agent->rs edges, and
+    last to the stamped environment server: it binds no resources server and its agent names none, so it judges its
+    own episodes (``BaseEnvironmentServer.verify``).
     """
     ts = row.get(TASK_SOURCE_KEY_NAME)
     if ts is not None:
@@ -387,15 +389,19 @@ def _rs_for_row(
             return str(ts)
     server = row.get(ENVIRONMENT_SERVER_STAMP_KEY_NAME)
     server_block = global_config_dict.get(server) if isinstance(server, str) else None
-    if isinstance(server_block, (dict, DictConfig)):
-        for environment_server in (server_block.get("environment_servers") or {}).values():
+    self_judging = None
+    if isinstance(server_block, (dict, DictConfig)) and server_block.get("environment_servers"):
+        for environment_server in server_block["environment_servers"].values():
             resources_ref = environment_server.get("resources_server") if environment_server else None
             if resources_ref and resources_ref.get("name"):
                 return str(resources_ref["name"])
+        self_judging = str(server)
     agent_name = (row.get(AGENT_REF_KEY_NAME) or {}).get("name")
     try:
         return agent_to_rs[agent_name]
     except KeyError:
+        if self_judging is not None:
+            return self_judging
         raise ConfigError(
             f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
             f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
@@ -408,6 +414,11 @@ def _build_agent_to_resources_server_mapping(
     mapping = _agent_to_rs_mapping_from_agent_blocks(global_config_dict)
     if mapping:
         return mapping
+    blocks = [block for block in global_config_dict.values() if isinstance(block, (dict, DictConfig))]
+    if any("environment_servers" in block for block in blocks) and not any(
+        "resources_servers" in block for block in blocks
+    ):
+        return {}  # Environment servers that judge their own episodes; each row routes by its stamp (_rs_for_row).
     return _agent_to_rs_mapping_from_resources_only_config(global_config_dict)
 
 
@@ -792,9 +803,11 @@ def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: boo
     # Preserve only verifier inputs, not rewards or failure bookkeeping. SciCode's /verify grades the accumulated
     # per-sub-step solutions an agent sent, which a masked row keeps (the response holds only the last step), with the
     # usage accounting that travels through the verifier.
-    # MCP-Atlas judges the saved answer again under the rollout's own environment record.
+    # MCP-Atlas judges the saved answer again under the rollout's own environment record. An environment server that
+    # judges its own episodes reads the episode's saved evidence from its artifact directory.
     for key in (
         "deliverables_dir",
+        "artifact_directory",
         "reference_ids",
         "solutions",
         "token_usage_version",

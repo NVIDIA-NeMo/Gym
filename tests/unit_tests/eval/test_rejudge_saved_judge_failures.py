@@ -538,6 +538,39 @@ async def test_the_real_reverify_path_settles_a_saved_judge_failure_without_any_
     assert len(posted) == 1
 
 
+async def test_an_environment_server_that_judges_itself_settles_its_saved_judge_failure(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    output, failures = _run(tmp_path, judge_failures=1, failure_fields={"_ng_environment_server": "swe_together"})
+    posted: list[tuple[str, str]] = []
+
+    async def post(*, server_name, url_path, json, **kwargs):
+        posted.append((server_name, url_path))
+        reply = MagicMock()
+        reply.verified = json | {"reward": 1.0}
+        return reply
+
+    # The run's config, as SWE-Together's: no resources server, and agents that name none.
+    config = {
+        "agent": {"responses_api_agents": {"opencode_agent": {"resources_server": None}}},
+        "swe_together": {"environment_servers": {"swe_together": {"agent_server": {"name": "agent"}}}},
+    }
+    client = MagicMock(global_config_dict=config, post=post)
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.setup_server_client", lambda: client)
+    monkeypatch.setattr("nemo_gym.eval.rollout_reverification.raise_for_status", AsyncMock())
+    monkeypatch.setattr(
+        "nemo_gym.eval.rollout_reverification.get_response_json", AsyncMock(side_effect=lambda reply: reply.verified)
+    )
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert posted == [("swe_together", "/verify")]
+    store = RolloutStore.read(output, import_legacy=False)
+    settled = {logical_rollout_id(r): r for r in store.selected("success")}[logical_rollout_id(failures[0])]
+    assert settled["reward"] == 1.0 and settled["_ng_rejudged_failure_id"] == "judge-0"
+    assert due_judge_failures(output) == []
+
+
 def _verifier(monkeypatch, reply) -> list[int]:
     """The run's resources server: ``reply(task, json)`` answers each /verify of a saved answer, or raises."""
     from unittest.mock import AsyncMock, MagicMock

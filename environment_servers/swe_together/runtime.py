@@ -107,20 +107,20 @@ class RuntimeProvisioner:
         checked = await self._exec("verify", target, artifact["sha256"])
         if (checked.stdout or "").strip() == "1":
             return
-        # Filesystem API payloads are bounded. Upload once per hash in chunks,
+        await self._publish(Path(artifact["path"]), target, artifact["sha256"])
+
+    async def _publish(self, source: Path, target: str, sha256: str) -> None:
+        # Filesystem API payloads are bounded. Upload in chunks,
         # then atomically publish after the helper independently checks bytes.
         staging = target + ".upload-" + self._owner
-        with (
-            tempfile.TemporaryDirectory(prefix="gym-swet-upload-") as temp,
-            Path(artifact["path"]).open("rb") as source,
-        ):
+        with tempfile.TemporaryDirectory(prefix="gym-swet-upload-") as temp, source.open("rb") as stream:
             chunks = 0
-            while block := source.read(4 * 1024 * 1024):
+            while block := stream.read(4 * 1024 * 1024):
                 local = Path(temp) / "chunk"
                 local.write_bytes(block)
                 await self.helper.upload(local, staging + f".{chunks}")
                 chunks += 1
-        await self._exec("publish", target, staging, str(chunks), artifact["sha256"])
+        await self._exec("publish", target, staging, str(chunks), sha256)
 
     async def prepare(self, session_id: str) -> str:
         async with self._lock:
@@ -161,6 +161,18 @@ class RuntimeProvisioner:
     async def seal_submission(self, session_id: str, manifest: dict) -> None:
         """Copy the candidate archive into a separate read-only judge mount and verify its digest."""
         await self._exec("seal", STORAGE_ROOT + "/" + self._bundles[session_id], json.dumps(manifest))
+
+    async def keep_submission(self, session_id: str, target: Path) -> None:
+        """Copy the sealed archive out of shared storage, which is removed with the session."""
+        await self.helper.download(
+            STORAGE_ROOT + "/" + self._bundles[session_id] + "/submission-judge/state.tar.gz", target
+        )
+
+    async def restore_submission(self, session_id: str, archive: Path, manifest: dict) -> None:
+        """Seal a kept archive into this session's judge mount, as a candidate's freeze would."""
+        target = STORAGE_ROOT + "/" + self._bundles[session_id] + "/submission-candidate/state.tar.gz"
+        await self._publish(archive, target, manifest["archive_sha256"])
+        await self.seal_submission(session_id, manifest)
 
     def metadata(self, overrides: dict[str, str] | None = None) -> dict[str, str]:
         """Keep every consumer on the cell owning this helper's cache and submissions."""

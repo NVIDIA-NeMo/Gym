@@ -420,6 +420,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         aggregate_metrics_endpoint.__annotations__["body"] = AggregateMetricsRequest
         aggregate_metrics_endpoint.__annotations__["return"] = AggregateMetrics
         app.post("/aggregate_metrics", response_model=AggregateMetrics)(aggregate_metrics_endpoint)
+        if type(self).verify is not BaseEnvironmentServer.verify:
+            app.post("/verify")(self.verify)
         return app
 
     async def episode_timeout_seconds(self, request: EpisodeRequestT) -> float | None:
@@ -1115,6 +1117,16 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     @abstractmethod
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Aggregate per-rollout scores into task-level metrics."""
+
+    async def verify(self, body: dict[str, Any] = Body()) -> dict[str, Any]:
+        """Judge one saved episode again and return its verification result (``gym eval reverify``).
+
+        Only a protocol that binds no resources server and judges its own episodes implements it, and ``/verify`` is
+        served only then. ``body`` is what reverification sends a resources server: the saved row's task input, its
+        ``response``, and the saved evidence it forwards, such as ``artifact_directory``. The result echoes
+        ``response`` and carries the new ``reward``, or a typed judge failure.
+        """
+        raise NotImplementedError
 
 
 # An episode's tool calls name it only by the episode token header; no cookie, seed or close names it.
