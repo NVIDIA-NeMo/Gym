@@ -47,6 +47,7 @@ from nemo_gym.agents import (
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    SandboxLogsDir,
     SandboxNetworkAccess,
     SandboxSession,
     SimpleResponsesAPIAgent,
@@ -242,19 +243,7 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # after Claude Code stops, before the session directory is removed. Point it at a directory the resources
     # server collects, such as /logs/agent for Harbor-format tasks. The sandbox image must provide timeout(1),
     # which ends the copy at its limit.
-    sandbox_logs_dir: str | None = None
-
-    @field_validator("sandbox_logs_dir")
-    @classmethod
-    def _absolute_logs_dir(cls, value: str | None) -> str | None:
-        """Accept an absolute sandbox directory other than ``/`` without a ``..`` part, and return it without a
-        trailing slash."""
-        if value is None:
-            return None
-        path = PurePosixPath(value)
-        if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
-            raise ValueError("sandbox_logs_dir must be an absolute sandbox directory other than /")
-        return str(path)
+    sandbox_logs_dir: SandboxLogsDir | None = None
 
     @field_validator("extra_env", mode="before")
     @classmethod
