@@ -1287,6 +1287,9 @@ def accumulate_response_usage(
 
 class NeMoGymResponse(Response):
     output: List[NeMoGymResponseOutputItem]
+    # A session adapter can retain the served reply behind its graded root message
+    # while keeping its own wrapper id and verifier-facing output.
+    terminal_response_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     usage: Optional[NeMoGymResponseUsage] = None
     metrics: Optional[Dict[str, JsonValue]] = None
     # OpenAI-compatible providers may return provider-specific service-tier names.
