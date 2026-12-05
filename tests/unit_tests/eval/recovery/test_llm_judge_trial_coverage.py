@@ -716,3 +716,92 @@ def test_a_retry_after_every_same_model_dependency_stays_unknown_even_if_another
     grade["dependencies"][0] = _dep(later)
 
     assert _covered(collected)[0] is False
+
+
+@pytest.mark.parametrize(
+    "dialect,status,finish",
+    [("responses", "incomplete", None), ("chat", None, "length"), ("chat", None, "content_filter")],
+)
+def test_a_rejected_cut_judge_reply_retried_to_completion_is_healthy(dialect, status, finish):
+    collected = copy.deepcopy(fixture("healthy"))
+    observed = collected.results[0]["ng_trial_observations"]
+    grade = observed["verifier_invocations"][0]["grading_operations"][0]
+    grade["kind"] = "llm_judge"
+
+    rejected = _judge_call(observed)
+    rejected["model_call_id"] = "judge-rejected-call"
+    rejected["response_metadata"].update(
+        response_id="judge-rejected-response", dialect=dialect, response_status=status, finish_reason=finish
+    )
+    rejected["response_metadata"]["model_operations"][0].update(
+        operation_id="judge-rejected-op", final_attempt_id="judge-rejected-attempt"
+    )
+    _own(observed, rejected)
+
+    accepted = _judge_call(observed)
+    accepted["model_call_id"] = "judge-accepted-call"
+    accepted["response_metadata"].update(
+        response_id="judge-accepted-response", dialect="responses", response_status="completed", finish_reason=None
+    )
+    accepted["response_metadata"]["model_operations"][0].update(
+        operation_id="judge-accepted-op", final_attempt_id="judge-accepted-attempt"
+    )
+    _own(observed, accepted)
+
+    grade["dependencies"] = [_dep(rejected), _dep(accepted)]
+    grade["rejected_dependencies"] = [_dep(rejected)]
+
+    d = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
+    faults = []
+    assert _observed_trial_operations(d, collected, grading_failures=faults) is True
+    assert faults == []
+    assert _observed_trial_operations(d, collected) is True
+
+
+def test_an_unrejected_cut_judge_reply_beside_a_completed_reply_is_still_a_grading_failure():
+    collected = copy.deepcopy(fixture("healthy"))
+    observed = collected.results[0]["ng_trial_observations"]
+    grade = observed["verifier_invocations"][0]["grading_operations"][0]
+    grade["kind"] = "llm_judge"
+
+    cut = _judge_call(observed)
+    cut["model_call_id"] = "judge-cut-call"
+    cut["response_metadata"].update(
+        response_id="judge-cut-response", dialect="responses", response_status="incomplete", finish_reason=None
+    )
+    cut["response_metadata"]["model_operations"][0].update(
+        operation_id="judge-cut-op", final_attempt_id="judge-cut-attempt"
+    )
+    _own(observed, cut)
+
+    accepted = _judge_call(observed)
+    accepted["model_call_id"] = "judge-accepted-call"
+    accepted["response_metadata"].update(
+        response_id="judge-accepted-response", dialect="responses", response_status="completed", finish_reason=None
+    )
+    accepted["response_metadata"]["model_operations"][0].update(
+        operation_id="judge-accepted-op", final_attempt_id="judge-accepted-attempt"
+    )
+    _own(observed, accepted)
+
+    grade["dependencies"] = [_dep(cut), _dep(accepted)]
+    d = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
+    faults = []
+    assert _observed_trial_operations(d, collected, grading_failures=faults) is True
+    assert len(faults) == 1
+    assert _observed_trial_operations(d, collected) is False
+
+
+def test_all_rejected_dependencies_on_a_completed_grade_stays_unknown():
+    collected = copy.deepcopy(fixture("healthy"))
+    observed = collected.results[0]["ng_trial_observations"]
+    grade = observed["verifier_invocations"][0]["grading_operations"][0]
+    grade["kind"] = "llm_judge"
+
+    rejected = _judge_call(observed)
+    _own(observed, rejected)
+    grade["dependencies"] = [_dep(rejected)]
+    grade["rejected_dependencies"] = [_dep(rejected)]
+
+    d = decide_from_collected(collected, max_infra_retries=1, max_walltime_s=None, live_job=False)
+    assert _observed_trial_operations(d, collected, grading_failures=[]) is False

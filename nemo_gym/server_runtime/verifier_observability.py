@@ -122,6 +122,10 @@ async def observe_llm_judge_grading(calculate: Callable[[], Awaitable[T]]) -> T:
     finally:
         _judge_grading.reset(token)
         operation.dependencies = list(grading.dependencies)
+        if grading.rejected_dependencies:
+            operation.rejected_dependencies = [
+                grading.dependencies[index] for index in sorted(grading.rejected_dependencies)
+            ]
     if invocation is None:
         return result  # No invocation records this operation, so its result is not hashed.
     try:
