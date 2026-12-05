@@ -10,7 +10,9 @@ Adds multiple SWE benchmarks to Gym. These are useable across agents/harnesses.
   issue's images and attaches them to the prompt, and stores the test patch's reference images
   for the verifier, so it needs internet access; rollouts and verification do not. See
   [SWE Bench Multimodal grading](../../resources_servers/swebench/README.md#swe-bench-multimodal-grading).
-  `multimodal/hermes.yaml` runs the same tasks with Hermes.
+  `multimodal/hermes.yaml` runs the same tasks with Hermes, and `multimodal/pi.yaml` with Pi. Pi is the exception to
+  rollouts needing no internet access: as the recipe is, it downloads its runtime into the task sandbox when a session
+  starts (see [Runtime and model requirements](../../responses_api_agents/pi_agent/README.md#runtime-and-model-requirements)).
 - SWE Bench Multimodal test (`benchmarks/swebench/multimodal_test/opencode.yaml`): the test split of
   `SWE-bench/SWE-bench_Multimodal` at a pinned revision, 480 JavaScript and TypeScript tasks from eleven
   repositories, prepared like the dev split. The pinned SWE-bench harness (swebench 4.1.0) has no environment specs
@@ -27,11 +29,11 @@ Adds multiple SWE benchmarks to Gym. These are useable across agents/harnesses.
 ## Harnesses
 
 Use the `opencode.yaml` recipe of Verified, Multilingual, Pro or Multimodal. It runs `opencode_agent` through
-`single_agent_turn`, as `verified/hermes.yaml` and `multimodal/hermes.yaml` run Hermes: the Resources Server starts
-the task sandbox, lends it to the agent session, and grades the captured patch after the agent closes. Rows reach it
-through the recipe's taskset (`swebench:verified`, `swebench:multilingual`, `swebench:pro`, `swebench:multimodal` or
-`swebench:multimodal_test`).
-Both harnesses receive the Multimodal issue images as prompt images.
+`single_agent_turn`, as `verified/hermes.yaml` and `multimodal/hermes.yaml` run Hermes and `multimodal/pi.yaml` runs
+Pi: the Resources Server starts the task sandbox, lends it to the agent session, and grades the captured patch after
+the agent closes. Rows reach it through the recipe's taskset (`swebench:verified`, `swebench:multilingual`,
+`swebench:pro`, `swebench:multimodal` or `swebench:multimodal_test`).
+All three harnesses receive the Multimodal issue images as prompt images.
 
 The `opencode_legacy_agent.yaml` recipes of Verified, Multilingual, Pro and Multimodal are deprecated. They run
 `opencode_sandboxed_agent` through the `legacy_agent` relay, and that agent
