@@ -18,18 +18,20 @@ holds the authoritative capture, so a lost worker loses no training evidence.
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import os
 import shlex
 import sys
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from time import time
 from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 from fastapi import Body, HTTPException, Request
-from nooa_bench.gym import GymEpisode, resource_tools, run_gym_episode
+from nooa_bench.gym import GymEpisode
+from nooa_bench.gym_worker import run_payload
 from pydantic import Field
 
 from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
@@ -359,34 +361,40 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 raise RuntimeError(f"{text}\n[exit {result.return_code}]")
             return f"{text}\n[exit 0]"
 
-        module_name, _, class_name = self.config.agent.partition(":")
-        agent_cls = getattr(importlib.import_module(module_name), class_name)
-        resource_cookies = dict(state.tool_access.cookies) if state.tool_access else {}
-        extra_tools = (
-            resource_tools(
-                [t.model_dump(mode="json", exclude_none=True) for t in body.tools],
-                base_url=str(state.tool_access.base_url),
-                headers=dict(state.tool_access.headers),
-                cookies=resource_cookies,
+        # The same payload and the same NOOA code as the sandboxed worker; only the shell differs.
+        with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-") as directory:
+            return await run_payload(
+                self._payload(state, task, model_url, body),
+                Path(directory) / "result.json",
+                run_command=run_command,
+                handle_sigterm=False,
             )
-            if body.tools and state.tool_access
-            else []
-        )
-        episode = await run_gym_episode(
-            lambda llm: agent_cls(
-                llm=llm, run_command=run_command, extra_tools=extra_tools, workdir=workdir, **self.config.agent_kwargs
-            ),
-            lambda agent: agent.solve(task),
-            model_url=model_url,
-            max_policy_calls=self.config.max_policy_calls,
-            cookies=state.model_cookies,
-            resource_cookies=resource_cookies,
-            context_window=self.config.context_window,
-            replay_reasoning=self.config.replay_reasoning,
-            media_inputs=self.config.media_inputs,
-        )
-        episode.runtime = {"python": sys.executable, "version": sys.version.split()[0]}
-        return episode
+
+    def _payload(
+        self, state: NOOAThinSession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
+    ) -> dict[str, Any]:
+        """What ``nooa_bench.gym_worker`` needs for one episode, in either execution mode."""
+        return {
+            "task": task,
+            "agent": self.config.agent,
+            "agent_kwargs": self.config.agent_kwargs,
+            "context_window": self.config.context_window,
+            "replay_reasoning": self.config.replay_reasoning,
+            "media_inputs": list(self.config.media_inputs),
+            "model_url": model_url,
+            "max_policy_calls": self.config.max_policy_calls,
+            "shell_timeout_seconds": self.config.shell_timeout_seconds,
+            "workdir": state.workdir,
+            "cookies": state.model_cookies,
+            "tools": [t.model_dump(mode="json", exclude_none=True) for t in body.tools or []],
+            "tool_access": {
+                "base_url": str(state.tool_access.base_url),
+                "headers": dict(state.tool_access.headers),
+                "cookies": dict(state.tool_access.cookies),
+            }
+            if state.tool_access
+            else None,
+        }
 
     async def _run_sandboxed(
         self,
@@ -402,27 +410,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         inputs, result = f"{session.session_dir}/input.json", f"{session.session_dir}/result.json"
 
         async def stage() -> SandboxCommand:
-            payload = {
-                "task": task,
-                "agent": self.config.agent,
-                "agent_kwargs": self.config.agent_kwargs,
-                "context_window": self.config.context_window,
-                "replay_reasoning": self.config.replay_reasoning,
-                "media_inputs": list(self.config.media_inputs),
-                "model_url": model_url,
-                "max_policy_calls": self.config.max_policy_calls,
-                "shell_timeout_seconds": self.config.shell_timeout_seconds,
-                "workdir": state.workdir,
-                "cookies": state.model_cookies,
-                "tools": [t.model_dump(mode="json", exclude_none=True) for t in body.tools or []],
-                "tool_access": {
-                    "base_url": str(state.tool_access.base_url),
-                    "headers": dict(state.tool_access.headers),
-                    "cookies": dict(state.tool_access.cookies),
-                }
-                if state.tool_access
-                else None,
-            }
+            payload = self._payload(state, task, model_url, body)
             await upload_text(state.sandbox, path=inputs, text=json.dumps(payload))
             return SandboxCommand(argv=[python, "-I", "-m", "nooa_bench.gym_worker", inputs, result])
 
