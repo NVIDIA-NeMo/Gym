@@ -276,3 +276,65 @@ def test_the_agent_context_is_what_the_agent_session_accepts() -> None:
 
     context = AgentContext.model_validate(row["agent_context"]["agent"])
     assert ApexAgentContext.model_validate(context.fields()).world_id == "world_" + "a" * 32
+
+
+def test_failed_prefetch_does_not_publish_current_rows_and_retry_prepares_world(monkeypatch, tmp_path: Path) -> None:
+    tasks = [
+        {
+            "task_id": "task_a",
+            "world_id": "world-kept",
+            "task_input_files": "snap_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "prompt": "Do it",
+            "rubric": [],
+        }
+    ]
+    source = tmp_path / "hub"
+    source.mkdir()
+    (source / "tasks_and_rubrics.json").write_text(json.dumps(tasks), encoding="utf-8")
+    (source / "world_descriptions.json").write_text(json.dumps([{"world_id": "world-kept"}]), encoding="utf-8")
+    (source / "task_files" / "task_a").mkdir(parents=True)
+
+    world_attempts = 0
+
+    def flaky_hf_hub_download(**kwargs):
+        nonlocal world_attempts
+        if kwargs["filename"] == "world_files_zipped/world-kept.zip":
+            world_attempts += 1
+            if world_attempts == 1:
+                raise RuntimeError("interrupted world download")
+            cached = Path(kwargs["cache_dir"]) / "world-kept.zip"
+            cached.write_bytes(b"zip-bytes")
+            return str(cached)
+        return str(source / kwargs["filename"])
+
+    def fake_snapshot_download(**kwargs):
+        return str(source)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", flaky_hf_hub_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
+
+    output = tmp_path / "data" / "rows.jsonl"
+    world_cache_dir = tmp_path / "worlds"
+    task_files_cache_dir = tmp_path / "task_files"
+
+    with pytest.raises(RuntimeError, match="interrupted world download"):
+        prepare(
+            output=output,
+            world_cache_dir=world_cache_dir,
+            task_files_cache_dir=task_files_cache_dir,
+        )
+
+    assert not output.exists()
+    assert not is_prepared_data_current(output)
+
+    prepare(
+        output=output,
+        world_cache_dir=world_cache_dir,
+        task_files_cache_dir=task_files_cache_dir,
+    )
+
+    assert world_attempts == 2
+    assert (world_cache_dir / "world-kept.zip").is_file()
+    assert is_prepared_data_current(output)
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert [row["task_id"] for row in rows] == ["task_a"]

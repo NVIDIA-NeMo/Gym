@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -237,14 +238,26 @@ def prepare(
         tasks_path = Path(hf_hub_download(filename="tasks_and_rubrics.json", **download_kwargs))
         worlds_path = Path(hf_hub_download(filename="world_descriptions.json", **download_kwargs))
 
-    count = prepare_rows(tasks_path, worlds_path, output, limit=limit, revision=revision)
-    print(f"wrote {count} Apex Agents rows from {DATASET_REPO}@{revision} to {output}")
     world_count = prefetch_worlds(worlds_path, cache_dir=world_cache_dir, hf_token=hf_token, revision=revision)
     print(f"cached {world_count} Apex Agents world ZIPs")
     task_file_count = prefetch_task_files(
         tasks_path, cache_dir=task_files_cache_dir, hf_token=hf_token, revision=revision
     )
     print(f"cached attachments for {task_file_count} Apex Agents tasks")
+    # Publish prepared rows only after both offline caches are populated, and swap atomically so an
+    # interrupted download or write cannot leave a file that is_prepared_data_current() mistakes for ready.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=output.parent, prefix=f".{output.name}.", suffix=".tmp", delete=False
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        count = prepare_rows(tasks_path, worlds_path, tmp_path, limit=limit, revision=revision)
+        tmp_path.replace(output)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    print(f"wrote {count} Apex Agents rows from {DATASET_REPO}@{revision} to {output}")
     return output
 
 
