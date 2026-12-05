@@ -377,6 +377,8 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         return {
             "task": task,
             "agent": self.config.agent,
+            # Gym's model server holds every request; the result need not repeat them.
+            "omit_requests": True,
             "agent_kwargs": self.config.agent_kwargs,
             "context_window": self.config.context_window,
             "replay_reasoning": self.config.replay_reasoning,
