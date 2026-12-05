@@ -69,6 +69,7 @@ from nemo_gym.config.global_config import (
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
 from nemo_gym.rollouts.rollout_collection import (
+    NG_ENVIRONMENT_SERVER_KEY,
     NG_RESULT_TYPE_KEY,
     _coverage_report,
     _get_max_rollout_attempts,
@@ -1552,7 +1553,9 @@ def _settled_count(output: Path) -> int:
     return sum(REJUDGE_OPERATION_ID_KEY in row for row in store.selected("success")) if store is not None else 0
 
 
-async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path) -> int:
+async def rejudge_saved_judge_failures(
+    run_config: Dict[str, Any], output: Path, *, helper: "RolloutReverificationHelper | None" = None
+) -> int:
     """Re-judge the saved judge failures of the run ``output`` in place; return how many rollouts it settled.
 
     The saved results whose grading failed for a judge or verify-transport cause, or was never recorded, are graded
@@ -1564,7 +1567,8 @@ async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path)
     manifest before its judge call and spends one of the rollout's saved failure attempts, so an interrupted pass is
     not judged twice, and a rollout that has spent them keeps its masked row. The judged rows are kept under
     ``reverification/<pass>/`` beside the run, and each settled row names its admission and the failure it settles.
-    A run with no due judge failure returns 0 and judges nothing.
+    A run with no due judge failure returns 0 and judges nothing. A caller that passes ``helper`` reads from it what
+    the pass saved, also after the pass raised (``RolloutReverificationHelper.settled_environment_servers``).
     """
     if not due_judge_failures(output):
         return 0
@@ -1582,7 +1586,7 @@ async def rejudge_saved_judge_failures(run_config: Dict[str, Any], output: Path)
             "disable_aggregation": True,
         }
     )
-    await RolloutReverificationHelper().run_from_config(config)
+    await (RolloutReverificationHelper() if helper is None else helper).run_from_config(config)
     return _settled_count(output) - settled_before
 
 
@@ -1595,7 +1599,8 @@ def settle_rejudgments(source: Path, judged: List[Dict], binding: Dict[str, Any]
     result that binds the same saved answer and attempt (``is_rejudgment_of``); one whose re-verification answered
     without a grade or a parsed abstention keeps its saved row, and its admission is withdrawn.
 
-    Each settlement is recorded in ``binding["settled_operations"]`` (this pass's admission operation ids) as soon as
+    Each settlement is recorded in ``binding["settled_operations"]`` (this pass's admission operation ids) and, by
+    rollout, the environment server of its saved outcome in ``binding["settled_environment_servers"]`` as soon as
     it is fsynced, and each completed withdrawal in ``binding["withdrawn_operations"]``, so a pass that raises
     afterwards, for example on the Store's exit-time coverage write, still counts them, each once. Settling again
     after such an error (the failed pass's exit callback) skips what this pass already settled or withdrew, closes a
@@ -1680,6 +1685,10 @@ def settle_rejudgments(source: Path, judged: List[Dict], binding: Dict[str, Any]
             if store.record_rejudgment(failure, result):
                 settled += 1
                 settled_operations.add(operation_id)  # fsynced: it counts even if a later write raises
+                # The saved outcome keeps each field of the failure that the result does not set.
+                binding.setdefault("settled_environment_servers", {})[logical_rollout_id(result)] = result.get(
+                    NG_ENVIRONMENT_SERVER_KEY, failure.get(NG_ENVIRONMENT_SERVER_KEY)
+                )
             store.close_rejudgment(logical_rollout_id(result), operation_id)
         for identity, operation_id in withdrawn:
             store.withdraw_rejudgment(identity, operation_id, unsaved_judge_failure=identity not in saved_results)
@@ -1834,10 +1843,15 @@ class RolloutReverificationHelper(BaseModel):
     # What the last ``settle_into_source`` pass did, in the counts ``write_settle_receipt`` records; None before a
     # pass settled, or when the pass does not settle into its source.
     settlement: Optional[Dict[str, Any]] = None
+    # The environment server of each rollout whose re-judged outcome the last ``settle_into_source`` pass saved, by
+    # rollout (None for an outcome that names none). Filled as each outcome is saved, so a pass that raises still
+    # names those it saved first.
+    settled_environment_servers: dict[str, str | None] = Field(default_factory=dict)
 
     async def run_from_config(self, config: RolloutReverificationConfig) -> List[Dict]:
         # With settle_into_source the source run lock is held from binding through judging to settlement, so a second
         # re-judgment of the same run is refused (non-blocking flock) instead of judging against the same budget.
+        self.settled_environment_servers = {}
         with ExitStack() as settle_lock:
             return await self._run_from_config(config, settle_lock)
 
@@ -1945,6 +1959,8 @@ class RolloutReverificationHelper(BaseModel):
                         skip_spent=config.skip_spent_judge_failures,
                         withdraw_unresolved=config.withdraw_unresolved_admissions,
                     )
+                    # Settlement fills the helper's own record, so it holds what was saved however the pass ends.
+                    settle_binding["settled_environment_servers"] = self.settled_environment_servers
                     await _drop_unsupported_saved_results(settle_binding)
                 reverify_source_fpath = failures_path_for(rollouts_jsonl_fpath)
                 saved_results = settle_binding["saved_results"] if config.settle_into_source else set()

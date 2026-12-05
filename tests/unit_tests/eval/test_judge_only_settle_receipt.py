@@ -301,8 +301,7 @@ def test_an_incomplete_strict_pass_rewrites_the_quality_summary_from_the_rows_it
     summary_path = output.parent / "quality_summary.json"
     assert json.loads(summary_path.read_text())["run"]["artifacts"]["scored"] == 1
 
-    async def settle_for_real(config, source):
-        helper = RolloutReverificationHelper()
+    async def settle_for_real(config, source, *, helper):
         await helper.run_from_config(_job_config(source))
         raise ServerDisconnectedError()
 

@@ -149,6 +149,7 @@ from nemo_gym.rollouts.rollout_collection import (
     is_terminal_failure,
     loads_jsonl_line,
     refresh_agent_complete_files,
+    remove_agent_complete_files,
 )
 from nemo_gym.rollouts.rollout_health import health_check_run_dir
 from nemo_gym.rollouts.rollout_perf import NG_PERF_KEY, DispatchLatencyTracker, _attach_ng_perf, _build_ng_perf
@@ -2023,6 +2024,27 @@ class TestRolloutCollection:
         assert alpha["completed_at"] != "2026-01-01T00:00:00+00:00"
         assert (complete_dir / "beta.json").read_bytes() == beta_before
         assert not (complete_dir / "gamma.json").exists()
+
+    def test_only_the_completion_files_of_the_regraded_servers_are_removed(self, tmp_path: Path) -> None:
+        """A re-judge that leaves a strict run incomplete removes the files of the environment servers whose re-grades
+        it saved. Each file is named after its agent, as the collector names it with one environment server per
+        agent, so only the server each file names can match it."""
+        output = tmp_path / "rollouts.jsonl"
+        complete_dir = tmp_path / "rollouts_agent_complete"
+        complete_dir.mkdir()
+        for agent in ("alpha_agent", "beta_agent"):
+            (complete_dir / f"{agent}.json").write_bytes(
+                orjson.dumps(
+                    {
+                        AGENT_REF_KEY_NAME: {"name": agent},
+                        NG_ENVIRONMENT_SERVER_KEY: agent.replace("_agent", "_environment_server"),
+                    }
+                )
+            )
+
+        remove_agent_complete_files(output, {"alpha_environment_server"})
+
+        assert sorted(path.name for path in complete_dir.iterdir()) == ["beta_agent.json"]
 
     @pytest.mark.parametrize(
         "resume_from_cache, existing_rollouts",
