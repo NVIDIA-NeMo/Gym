@@ -30,11 +30,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
+import yaml
+from fastapi.testclient import TestClient
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.client import ServerClient
-from nemo_gym.config import OBSERVABILITY_ENABLED_KEY_NAME, TOKEN_CAPTURE_BLOCK
+from nemo_gym.config import OBSERVABILITY_ENABLED_KEY_NAME, TOKEN_CAPTURE_BLOCK, BaseServerConfig
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
 from nemo_gym.sandbox import ApptainerProvider, DockerProvider
 from nemo_gym.sandbox.providers.apptainer import provider as apptainer_provider
@@ -739,6 +742,145 @@ class TestGetRunCommand:
 
 def _sandbox_result(return_code: int = 0, error_type: str | None = None) -> SimpleNamespace:
     return SimpleNamespace(stdout="", stderr="", return_code=return_code, error_type=error_type)
+
+
+FAKE_POLICY_KEY = "fake-policy-key-anyterminal-0001"  # pragma: allowlist secret
+
+
+def _resolved_agent_config(config_name: str) -> dict:
+    """Resolve a shipped config the way a run does, with a fake policy key in the global config."""
+    path = Path(__file__).parents[1] / "configs" / f"{config_name}.yaml"
+    raw = yaml.safe_load(path.read_text())
+    globals_ = {
+        "policy_api_key": FAKE_POLICY_KEY,
+        "policy_base_url": "https://policy.example.test/v1",
+        "policy_model_name": "policy-model",
+        "sandbox": {"docker": {}},
+    }
+    resolved = OmegaConf.to_container(OmegaConf.create({**globals_, **raw}), resolve=True)
+    return resolved[config_name]["responses_api_agents"]["anyterminal_agent"]
+
+
+class TestShippedConfigsKeepPolicyKeyOutOfSandbox:
+    @pytest.mark.parametrize(
+        "config_name,expected_model",
+        [
+            ("anyterminal_claude_code", "policy-model"),
+            ("anyterminal_hermes", "policy-model"),
+            ("anyterminal_nemo_fabric", "gym-policy-model"),
+            ("anyterminal_openclaw", "model"),
+        ],
+    )
+    def test_public_responses_delivers_only_model_server_settings_to_the_sandbox(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config_name: str, expected_model: str
+    ) -> None:
+        block = _resolved_agent_config(config_name)
+        block.pop("datasets")
+        task = tmp_path / "task"
+        (task / "tests").mkdir(parents=True)
+        (task / "tests" / "test.sh").write_text("exit 0\n")
+        calls, uploads = [], []
+        reply = {
+            "id": "response-sandbox",
+            "created_at": 0,
+            "object": "response",
+            "model": "policy-model",
+            "output": [
+                {
+                    "id": "message-done",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "task complete", "annotations": []}],
+                }
+            ],
+            "parallel_tool_calls": False,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+
+        class Sandbox:
+            def __init__(self, provider: object, spec: object) -> None:
+                pass
+
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+            async def exec(self, command: str, **kwargs: object) -> SimpleNamespace:
+                calls.append((command, kwargs))
+                return _sandbox_result()
+
+            async def upload(self, source: Path, target: str) -> None:
+                uploads.append((target, Path(source).read_bytes()))
+
+            async def download(self, source: str, target: Path) -> None:
+                Path(target).write_text(json.dumps(reply) if source.endswith("response.json") else "1.0")
+
+        async def run_worker(params: dict) -> bool:
+            return await RunTerminalAgent(
+                config=AnyTerminalInstanceConfig.model_validate(params)
+            ).process_single_datapoint()
+
+        # Ray and the remote sandbox are external execution boundaries; the request, setup and worker stay real.
+        remote = MagicMock()
+        remote.options.return_value.remote = run_worker
+        monkeypatch.setattr(app, "_run_remote", remote)
+        monkeypatch.setattr(app, "AsyncSandbox", Sandbox)
+        server_client = ServerClient(
+            head_server_config=BaseServerConfig(host="127.0.0.1", port=11000),
+            global_config_dict=OmegaConf.create(
+                {
+                    "policy_model_name": "policy-model",
+                    "observability_enabled": False,
+                    "policy_model": {
+                        "responses_api_models": {
+                            "vllm_model": {
+                                "host": "model.example.test",
+                                "port": 8000,
+                                "entrypoint": "app.py",
+                            }
+                        }
+                    },
+                }
+            ),
+        )
+        agent = AnyTerminalAgent(
+            config=AnyTerminalAgentConfig(
+                **{
+                    **block,
+                    "host": "127.0.0.1",
+                    "port": 8080,
+                    "name": "anyterminal_agent",
+                    "sandbox_provider": {"opensandbox": {}},
+                    "agent_runtime_source": "baked",
+                    "sandbox_model_base_url": None,
+                    "results_dir": tmp_path / "results",
+                }
+            ),
+            server_client=server_client,
+        )
+        result = TestClient(agent.setup_webserver()).post(
+            "/v1/responses",
+            json={
+                "input": "solve this task",
+                "model": "policy-model",
+                "metadata": {"task_name": "fixture", "task_dir": str(task), "docker_image": "fixture-image"},
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["output"][0]["content"][0]["text"] == "task complete"
+        assert json.loads(result.json()["metadata"]["metrics"])["resolved"] is True
+        agent_calls = [kwargs for command, kwargs in calls if "agent_runner.py" in command]
+        assert len(agent_calls) == 1
+        env = agent_calls[0]["env"]
+        delivered = json.dumps(calls).encode() + b"".join(content for _, content in uploads)
+        assert FAKE_POLICY_KEY.encode() not in delivered
+        assert b"policy.example.test" not in delivered
+        assert env["NGTB_MODEL_URL"] == "http://model.example.test:8000"
+        assert env["NGTB_MODEL_NAME"] == expected_model
 
 
 class TestRunAgentEnv:
