@@ -50,13 +50,13 @@ import hashlib
 import json
 import re
 import shutil
-import sqlite3
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from benchmarks.birdbench.build_db_values import DbHandle
+from resources_servers.bird_sql.eval_utils import connect_sqlite_readonly
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 
 
@@ -235,9 +235,8 @@ def load_version_entries(version: str) -> List[Dict[str, Any]]:
 
 def sqlite_schema_dump(db_path: Path) -> str:
     """The database's ``CREATE TABLE`` statements in creation order, wrapped as a SQL dump."""
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = connect_sqlite_readonly(db_path)
     try:
-        conn.text_factory = lambda b: b.decode(errors="ignore")
         rows = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL"
         ).fetchall()
@@ -363,8 +362,7 @@ def prepare(
     for db_id in db_ids:
         print(f"Indexing {db_id} ...")
         db_path = databases_dir / db_id / f"{db_id}.sqlite"
-        conn = sqlite3.connect(str(db_path))
-        conn.text_factory = lambda b: b.decode(errors="ignore")
+        conn = connect_sqlite_readonly(db_path)
         db_handles[db_id] = DbHandle(
             conn.cursor(),
             databases_dir / db_id / "database_description",

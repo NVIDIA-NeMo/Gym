@@ -21,7 +21,6 @@ Run: ``python -m benchmarks.birdbench.spark_gold_check <out_dir> [--limit N]``.
 import argparse
 import json
 import re
-import sqlite3
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -30,14 +29,13 @@ from typing import Any, Dict
 
 import sqlglot
 
-from resources_servers.bird_sql.eval_utils import normalize_rows, result_sets_match
+from resources_servers.bird_sql.eval_utils import connect_sqlite_readonly, normalize_rows, result_sets_match
 from resources_servers.bird_sql.setup_bird_spark import ensure_bird_spark
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql
 
 
 def _run_sqlite(dev_databases_dir: Path, db_id: str, sql: str) -> list:
-    conn = sqlite3.connect(str(dev_databases_dir / db_id / f"{db_id}.sqlite"))
-    conn.text_factory = lambda b: b.decode(errors="ignore")
+    conn = connect_sqlite_readonly(dev_databases_dir / db_id / f"{db_id}.sqlite")
     try:
         return conn.execute(sql).fetchall()
     finally:

@@ -37,6 +37,27 @@ _OUTER_TIMEOUT_BUFFER_S = 10.0
 _PROGRESS_HANDLER_INTERVAL = 1000
 
 
+def connect_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open a BIRD SQLite database read-only and immutable, decoding text the way BIRD's eval does.
+
+    BIRD databases are never written, and they often live on read-only shared storage. A plain ``sqlite3.connect``
+    of a WAL-mode database (BIRD dev's ``card_games.sqlite``) needs to create its ``-shm`` side file, so on such a
+    mount without ``-wal``/``-shm`` files the first query fails with ``OperationalError``. ``immutable=1`` reads the
+    file without any locking or side files. It also ignores the ``-wal`` and ``-journal`` files, so a database with a
+    non-empty one, which the read would get wrong, is refused. A query cannot write: the database is read-only, and
+    no other database can be attached (which also stops ``VACUUM INTO``).
+    """
+    db_path = Path(db_path).resolve()  # SQLite keeps the side files next to the symlink's target
+    for suffix in ("-wal", "-journal"):
+        side = Path(f"{db_path}{suffix}")
+        if side.is_file() and side.stat().st_size > 0:
+            raise sqlite3.OperationalError(f"{side} holds changes not yet in {db_path}; checkpoint the database first")
+    conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+    conn.text_factory = lambda b: b.decode(errors="ignore")
+    return conn
+
+
 def execute_sqlite(db_path: Path, sql: str, timeout_s: Optional[float] = None) -> Optional[ResultSet]:
     """Execute SQL against a SQLite database file and return all rows.
 
@@ -52,8 +73,7 @@ def execute_sqlite(db_path: Path, sql: str, timeout_s: Optional[float] = None) -
     conn = None
     timed_out = False
     try:
-        conn = sqlite3.connect(str(db_path))
-        conn.text_factory = lambda b: b.decode(errors="ignore")
+        conn = connect_sqlite_readonly(db_path)
         if timeout_s is not None:
             start = time.monotonic()
 

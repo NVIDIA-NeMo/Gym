@@ -34,6 +34,7 @@ from resources_servers.bird_sql.app import (
 )
 from resources_servers.bird_sql.eval_utils import (
     SparkUnavailableError,
+    connect_sqlite_readonly,
     execute_and_compare,
     execute_and_compare_spark,
     execute_spark,
@@ -104,6 +105,35 @@ def tiny_db(tmp_path) -> Path:
     conn.commit()
     conn.close()
     return db
+
+
+@pytest.fixture
+def readonly_wal_db(tmp_path) -> Path:
+    """A WAL-mode database, like BIRD dev's ``card_games.sqlite``, on read-only storage without ``-wal``/``-shm``."""
+    db_dir = tmp_path / "card_games"
+    db_dir.mkdir()
+    db = db_dir / "card_games.sqlite"
+    conn = sqlite3.connect(str(db))
+    assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    conn.execute("CREATE TABLE cards (id INTEGER, name TEXT, price REAL)")
+    conn.executemany("INSERT INTO cards VALUES (?, ?, ?)", [(1, "a", 0.5), (2, "b", 1.25)])
+    conn.commit()
+    conn.close()  # the last connection checkpoints the WAL and removes both side files
+    assert [p.name for p in db_dir.iterdir()] == ["card_games.sqlite"]
+    db.chmod(0o444)
+    db_dir.chmod(0o555)
+    try:
+        plain = sqlite3.connect(str(db))
+        try:
+            plain.execute("SELECT * FROM cards").fetchall()
+            pytest.skip("this user can write to a read-only directory (for example root), so the failure cannot occur")
+        except sqlite3.OperationalError:
+            pass  # a plain connection cannot create the -shm file it needs: the failure the code must avoid
+        finally:
+            plain.close()
+        yield db
+    finally:
+        db_dir.chmod(0o755)
 
 
 @pytest.fixture
@@ -931,6 +961,72 @@ class TestSparkTableNames:
 
         with pytest.raises(ValueError, match="table-name collision in 'shop'"):
             spark_table_names("shop", pair)
+
+
+class TestReadOnlyDatabase:
+    """BIRD databases are opened read-only and immutable, so read-only storage works and queries cannot write."""
+
+    def test_execute_sqlite_reads_it(self, readonly_wal_db):
+        assert execute_sqlite(readonly_wal_db, "SELECT * FROM cards ORDER BY id") == [(1, "a", 0.5), (2, "b", 1.25)]
+
+    def test_spark_loader_reads_it(self, readonly_wal_db):
+        from resources_servers.bird_sql.setup_bird_spark import _typed_tables, spark_column_types
+
+        [(table, df, fallbacks)] = list(_typed_tables(readonly_wal_db))
+        assert (table, fallbacks) == ("cards", [])
+        assert df.to_dict("list") == {"id": [1, 2], "name": ["a", "b"], "price": [0.5, 1.25]}
+        assert spark_column_types(readonly_wal_db) == {"cards": {"id": "BIGINT", "name": "STRING", "price": "DOUBLE"}}
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "DELETE FROM t",
+            "DELETE FROM t RETURNING x",
+            "DROP TABLE t",
+            "CREATE TABLE u (y INTEGER)",
+            "ATTACH '{out}' AS other",
+            "VACUUM INTO '{out}'",
+        ],
+    )
+    def test_a_query_cannot_write(self, tiny_db, tmp_path, sql):
+        out = tmp_path / "written.sqlite"
+        assert execute_sqlite(tiny_db, sql.format(out=out)) is None
+        assert not out.exists()
+        assert execute_sqlite(tiny_db, "SELECT name FROM sqlite_master") == [("t",)]
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
+
+    @pytest.mark.parametrize("through_symlink", [False, True])
+    def test_changes_left_in_the_wal_are_refused(self, tmp_path, through_symlink):
+        # The table is in the database file and the row only in the -wal file, which an immutable read ignores:
+        # without the check, the read would silently return no rows.
+        db = tmp_path / "pending.sqlite"
+        link = tmp_path / "link.sqlite"
+        link.symlink_to(db)
+        opened = link if through_symlink else db
+        writer = sqlite3.connect(str(db))
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("CREATE TABLE t (x INTEGER)")
+            writer.commit()
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("INSERT INTO t VALUES (1)")
+            writer.commit()
+            with pytest.raises(sqlite3.OperationalError, match="checkpoint the database first"):
+                connect_sqlite_readonly(opened)
+            assert execute_sqlite(opened, "SELECT x FROM t") is None
+        finally:
+            writer.close()
+        assert execute_sqlite(opened, "SELECT x FROM t") == [(1,)]  # closing the last connection checkpointed it
+
+    def test_a_leftover_rollback_journal_is_refused(self, tiny_db):
+        # An immutable read skips the rollback a hot journal needs, so it could see a half-written transaction.
+        journal = Path(f"{tiny_db}-journal")
+        journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + bytes(504))
+        with pytest.raises(sqlite3.OperationalError, match="checkpoint the database first"):
+            connect_sqlite_readonly(tiny_db)
+        journal.unlink()
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
 
 
 requires_spark = pytest.mark.skipif(
