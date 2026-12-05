@@ -33,7 +33,14 @@ from nemo_gym.agents import (
 )
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import MediaFile, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.sandbox import SandboxExecResult, read_text, stage_media, upload_text
+from nemo_gym.sandbox import (
+    SandboxExecResult,
+    SandboxTransferError,
+    SandboxUnavailableError,
+    read_text,
+    stage_media,
+    upload_text,
+)
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, TrajectoryRecord
 from responses_api_agents.opencode_agent.artifacts import parse_opencode_observations
 from responses_api_agents.opencode_agent.observability import scope_opencode_activation
@@ -513,6 +520,29 @@ class OpenCodeSandboxSession(AgentSessionState):
             text=json.dumps({"gen": self.relay_gen, "upstream": upstream}),
         )
 
+    async def _copy_prompt_media(
+        self, staged: Sequence[str], media: Sequence[MediaFile], *, name: str, directory: str
+    ) -> list[str]:
+        """Copy each staged prompt image to ``<directory>/<name>.<ext>`` (later ones ``<name>_<n>.<ext>``).
+
+        Raises:
+            SandboxUnavailableError: The sandbox did not run the copy.
+            SandboxTransferError: The copy failed inside the sandbox.
+        """
+        targets = [
+            f"{directory.rstrip('/')}/{name if index == 1 else f'{name}_{index}'}.{file.extension}"
+            for index, file in enumerate(media, start=1)
+        ]
+        command = " && ".join(f"cp -f -- {quote(source)} {quote(target)}" for source, target in zip(staged, targets))
+        result = await self.session.sandbox.exec(command, cwd="/")
+        if result.error_type:
+            raise SandboxUnavailableError(
+                f"The sandbox could not copy the prompt media: {result.error_type}: {result.stderr or ''}"
+            )
+        if result.return_code:
+            raise SandboxTransferError(f"Cannot copy the prompt media into {directory}: {result.stderr or ''}")
+        return targets
+
     async def stage_activation(
         self, payload: dict[str, JsonValue], *, media: Sequence[MediaFile] = ()
     ) -> SandboxCommand:
@@ -549,9 +579,14 @@ class OpenCodeSandboxSession(AgentSessionState):
         await upload_text(self.session.sandbox, path=f"{directory}/prompt.txt", text=payload["prompt"])
         command = list(payload["command"])
         # OpenCode shows each attached file's path to the model, so stage_media names files by content:
-        # rollouts of one task then get the same prompt.
+        # rollouts of one task then get the same prompt. prompt_media_name gives the same with a short name.
         if media:
-            for path in await stage_media(self.session.sandbox, media):
+            paths = await stage_media(self.session.sandbox, media)
+            if payload.get("prompt_media_name"):
+                paths = await self._copy_prompt_media(
+                    paths, media, name=payload["prompt_media_name"], directory=payload["cwd"]
+                )
+            for path in paths:
                 command.extend(["--file", path])
         if payload.get("reprompt") is not None:
             # The request body reprompt_opencode.sh re-posts: the saved last user message, with no new parts.

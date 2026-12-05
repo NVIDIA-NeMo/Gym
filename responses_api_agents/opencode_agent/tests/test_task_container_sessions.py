@@ -92,6 +92,58 @@ def test_request_settings_reach_the_session_provider(setup):
     assert sandbox.files[plugin] == (PACKAGE / REMAINING_CONTEXT_PLUGIN).read_text()
 
 
+def test_task_chat_template_kwargs_reach_every_model_call(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, forward_task_chat_template_kwargs=True)
+    kwargs = json.dumps({"reasoning_effort": "medium"})
+    request = {"input": "Fix the code", "metadata": {"chat_template_kwargs": kwargs}}
+    response, payload, _ = run_session(agent, sandbox, request=request)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    model = config["provider"]["nemo_gym"]["models"]["deepseek-flash"]
+    # Sent verbatim as request metadata, where the vLLM model server reads metadata.chat_template_kwargs.
+    assert model["options"] == {"metadata": {"chat_template_kwargs": kwargs}}
+
+
+def test_a_task_without_chat_template_kwargs_sends_no_request_metadata(setup):
+    agent, sandbox = setup
+    configure_task_container(agent, forward_task_chat_template_kwargs=True)
+    response, payload, _ = run_session(agent, sandbox)
+    assert response.status_code == 200, response.text
+    config = json.loads(payload["env"]["OPENCODE_CONFIG_CONTENT"])
+    assert "options" not in config["provider"]["nemo_gym"]["models"]["deepseek-flash"]
+
+
+def test_task_chat_template_kwargs_are_refused_unless_forwarded(setup):
+    agent, sandbox = setup
+    configure_task_container(agent)
+    body = seed()
+    request = {"input": "Fix the code", "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "low"})}}
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post(ROLLOUT, json=request)
+        assert response.status_code == 422, response.text
+        assert "request field metadata" in response.text
+        client.post("/v1/agent_sessions/close", json=close_body(body.agent_session_id))
+    sandbox.launch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("value", ["not json", json.dumps(["high"])])
+def test_task_chat_template_kwargs_must_be_a_json_object(setup, value):
+    agent, sandbox = setup
+    configure_task_container(agent, forward_task_chat_template_kwargs=True)
+    body = seed()
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+        assert created.status_code == 200, created.text
+        response = client.post(ROLLOUT, json={"input": "Fix the code", "metadata": {"chat_template_kwargs": value}})
+        assert response.status_code == 422, response.text
+        assert "chat_template_kwargs must be a JSON object" in response.text
+        client.post("/v1/agent_sessions/close", json=close_body(body.agent_session_id))
+    sandbox.launch.assert_not_awaited()
+
+
 def test_default_request_settings_keep_the_declared_limits(setup):
     agent, sandbox = setup
     response, payload, _ = run_session(agent, sandbox)

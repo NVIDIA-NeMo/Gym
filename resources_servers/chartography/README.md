@@ -99,6 +99,7 @@ Two settings share this server and its grading:
 | --- | --- | --- | --- |
 | No tools | `configs/chartography.yaml` | `simple_agent` | none |
 | OpenCode | `configs/chartography_opencode.yaml` | `opencode_agent` in a sandbox lent by this server | OpenCode's own (`bash`, `read`, `glob`, `grep`, `write`, `edit`, `todowrite`) |
+| OpenCode, training | `configs/chartography_opencode_training.yaml` | as OpenCode, with the controls below | as OpenCode |
 
 The server implements the session state hooks, so the base class serves `/seed_session` and `/close_session`.
 In the no-tools setting a session holds nothing. With `sandbox_provider` set (the OpenCode setting), an episode's
@@ -114,8 +115,25 @@ several workers are not tested with lent sandboxes. The no-tools setting runs wi
 complete (any response status but `completed`: OpenCode's timeout, an output cap, a context limit, or a failed run that
 the outcome policy still sends to verify) scores 0 without a judge call in the OpenCode setting
 (`score_unfinished_as_zero: true`), as in `visual_coding_opencode`. The no-tools setting keeps upstream's behavior and
-grades it on its last assistant message. The sandbox image is `visual_coding_opencode`'s
+grades it on its last assistant message. A `failed` run whose agent outcome (`ng_agent_outcome`) is not a model
+failure, such as a sandbox killed at its memory limit (`provider_oom_killed`) or an unreachable sandbox, is masked with
+that failure kind in either setting: the infrastructure, not the model, ended it. An outcome that names no cause is
+masked as `agent_run_error`. The sandbox image is `visual_coding_opencode`'s
 (`resources_servers/visual_coding_opencode/sandbox_image`); `benchmarks/chartography_opencode/README.md` covers the run.
+
+The training setting grades as the OpenCode setting, with the benchmark's own judge prompt, in the same sandbox image,
+and changes only the harness:
+
+- OpenCode's system prompt is its own `default.txt` (the prompt the model sees in the OpenCode setting) without the three
+  sentences that cap the answer's length (both "fewer than 4 lines" rules and "One word answers are best"), which conflict with
+  questions that ask for a list, and with one line naming the sandbox's Python libraries;
+- the chart's path: `prompt_media_name: chart` attaches it as `<workdir>/chart.<ext>`;
+- `report_agent_sandbox_oom` and `raise_oom_score_adj`, so a memory kill takes OpenCode's processes and the rollout is
+  masked rather than scored 0;
+- `forward_task_chat_template_kwargs`, so a row's `metadata.chat_template_kwargs` (such as a per-task reasoning
+  effort) reaches every model call.
+
+The benchmark keeps the OpenCode setting, whose prompt matches the published protocol.
 
 ## Licensing
 

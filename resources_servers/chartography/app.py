@@ -61,15 +61,19 @@ from pathlib import Path
 from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, Request
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PrivateAttr, ValidationError
 
+from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
     MODEL_CONTEXT_LIMIT,
+    FailureClass,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
+    classify_failure,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.sandbox import SandboxAccess, SandboxConfig
@@ -179,6 +183,27 @@ class ChartographyVerifyResponse(BaseVerifyResponse):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def unmeasurable_failure_kind(response: NeMoGymResponse) -> str | None:
+    """The failure kind of a failed run that the model did not cause, or None.
+
+    A ``failed`` response whose agent outcome (``AGENT_OUTCOME_METADATA_KEY``) classifies as anything but a model
+    failure, such as a sandbox killed at its memory limit (``provider_oom_killed``) or an unreachable sandbox, says
+    nothing about the answer: its run was cut short by the infrastructure. An outcome that does not parse, or names
+    no cause (``unknown``), is reported as ``agent_run_error``. A failed response without an outcome, and every other
+    status, is the model's own result.
+    """
+    raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
+    if response.status != "failed" or raw is None:
+        return None
+    try:
+        outcome = AgentOutcome.model_validate_json(raw)
+    except ValidationError:
+        return AGENT_RUN_ERROR
+    if classify_failure(failure_kind=outcome.failure_kind, http_status=outcome.status_code) == FailureClass.MODEL:
+        return None
+    return AGENT_RUN_ERROR if outcome.failure_kind == "unknown" else outcome.failure_kind
 
 
 def extract_final_answer(response: NeMoGymResponse) -> str:
@@ -348,6 +373,15 @@ class ChartographyResourcesServer(SimpleResourcesServer):
         if (body.response.metadata or {}).get("nemo_gym_context_window_exceeded") == "true":
             result.failure_kind = MODEL_CONTEXT_LIMIT
             result.failure_reason = "the policy model rejected the prompt for its context window"
+            return result
+
+        # A run the infrastructure cut short (for example a sandbox OOM kill) is masked, never scored 0: the answer
+        # it left, or the lack of one, is not the model's.
+        unmeasurable = unmeasurable_failure_kind(body.response)
+        if unmeasurable is not None:
+            result.mask_sample = True
+            result.failure_kind = unmeasurable
+            result.failure_reason = "the agent's run ended on a failure the model did not cause"
             return result
 
         if self.config.score_unfinished_as_zero and body.response.status != "completed":
