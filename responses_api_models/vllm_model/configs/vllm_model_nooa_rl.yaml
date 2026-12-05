@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Policy model for NOOA RL with receipt-mode token capture.
+#
+# The training framework's vLLM workers stage the tokens, so the run also sets
+#   token_id_capture: {enabled: true, external_staging: true, rebuild_response: false}
+# Serve the engine with --reasoning-parser nemotron_v3 --tool-call-parser qwen3_coder.
+policy_model:
+  responses_api_models:
+    vllm_model:
+      entrypoint: app.py
+      base_url: ${policy_base_url}
+      api_key: ${policy_api_key}
+      model: ${policy_model_name}
+      # The worker keeps the tokens; none come back over HTTP.
+      return_token_id_information: false
+      uses_reasoning_parser: true
+      # A full context must reach the agent as an error and end the episode.
+      # An empty completion instead would be echoed and break the token chain.
+      propagate_context_overflow_errors: true
+      # Keep reasoning in history so the rendered history matches the generated tokens.
+      chat_template_kwargs:
+        truncate_history_thinking: false

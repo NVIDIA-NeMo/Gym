@@ -137,6 +137,13 @@ is retained in `resources_servers/visgym/vendor_licenses/gymnasium-v1.1.1-LICENS
 for the inherited Gymnasium code. The source pin and installation checks prevent
 confusing the fork with the similarly named stock Gymnasium distribution.
 
+## MLE-bench task instructions
+
+`responses_api_agents/nooa_agent/sandbox/instructions.txt` copies `environment/instructions.txt` unchanged from
+[openai/mle-bench](https://github.com/openai/mle-bench), revision `a0e3b23ac1cdab36de3ee903104f119f05880d6b`,
+under MIT. The NOOA window-RL worker adapts it at run time. The license and notice are in
+`responses_api_agents/nooa_agent/sandbox/third-party-notices.md`.
+
 ## Python Package Dependencies
 
 | Component | Version | License | URL |

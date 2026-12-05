@@ -163,5 +163,12 @@ What [model-call capture](/main/model-server/model-call-capture) writes for each
 | **GRPO (Group Relative Policy Optimization)** | Online RL that compares groups of rollouts on the same task relative to each other. See [Training Tutorials](/tutorials/training-tutorials) (e.g. [NeMo RL GRPO](/tutorials/training-tutorials/nemo-rl-grpo)). |
 | **Demonstration data** | SFT examples from successful (high-reward) rollouts. |
 | **Preference pairs** | DPO data: same task, high-reward vs low-reward rollouts (preferred vs dispreferred). |
+| **Window** | A NOOA window-RL training unit: the policy calls between two changes of a task's submission file. Its reward is the change in file value; the windows of one episode add up to the final file's value minus the start file's. |
+| **Window RL** | RL on windows instead of whole episodes: `nooa_agent` with `window_rl: true` returns one window per long-poll `/run`. See the `nooa_agent` README. |
+| **File value** | The value of a submission file in window RL: -0.2 without credit, else -0.2 plus its grade `q` above 0.05, with `q` capped at 3.0. |
+| **Level bonus** | Optional window-RL reward for reaching a new best file: `window_level_weight` times its file value, for at most `window_level_max_windows` windows. |
+| **Final tail** | The policy calls after an episode's last file change. Masked (not trained) when the file changed earlier in the episode. |
+| **Strict chain** | Window RL's one chain of policy calls per episode, one call per NOOA turn; other calls are served but not trained. |
+| **Fragment root** | A token-capture root a harness declares with the `x-ng-capture-fragment-root` header when its request does not extend an earlier call. |
 
 Responses API and Chat Completions are listed in the mapping table above; see [Architecture](/about/architecture) and [Model Server](/model-server).

@@ -78,7 +78,7 @@ from nemo_gym.models.token_capture.protocols import (
     installed_token_sink,
 )
 from nemo_gym.models.token_capture.records import UNCOMMITTED_CALL_REASON, CallIdentity, ModelRef, agent_kind_of
-from nemo_gym.models.token_capture.sink import CaptureContext, reset_token_sink, set_token_sink
+from nemo_gym.models.token_capture.sink import FRAGMENT_ROOT_HEADER, CaptureContext, reset_token_sink, set_token_sink
 from nemo_gym.models.token_capture.store import make_token_store
 from nemo_gym.server_runtime.request_handling.rollout_context import scope_with_routed_path
 
@@ -1487,6 +1487,9 @@ class _CaptureMiddleware:
                 parent_resolution_mode=self._parent_resolution_mode,
                 allow_system_suffix=self._allow_system_suffix,
                 admitted_at=time.time(),
+                fragment_root_reason=_unique_request_header(
+                    scope.get("headers") or [], FRAGMENT_ROOT_HEADER.encode("ascii")
+                ),
                 agent_instance=agent_instance,
                 model_ref=self._model_ref,
             )
