@@ -33,7 +33,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
 from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.server_utils import SESSION_ID_KEY
 
 
 def _load(name: str, path: Path):
@@ -218,9 +220,23 @@ def _bare_agent(**config):
     )
     agent = AGENT.PrefixPassKAgent.__new__(AGENT.PrefixPassKAgent)
     object.__setattr__(agent, "config", SimpleNamespace(**(defaults | config)))
-    object.__setattr__(agent, "_session_id_to_sandbox", {})
-    object.__setattr__(agent, "_session_id_to_stats", {})
     return agent
+
+
+def _sandbox_turn(agent, request, body, sandbox):
+    """One session turn through `sandbox`: replay the row's prefix (carried here on request state) and hand over.
+
+    Returns (response, stats), as the session's `responses` gets them from `_run_turn`.
+    """
+    spec = (getattr(request.state, "_ng_prefix_pass_k_row", None) or {}).get("prefix_pass_k") or {}
+    return asyncio.run(agent._run_turn(request, body, sandbox, spec, agent._max_forwards(spec)))
+
+
+# What an Environment Server lends a sandbox session.
+SANDBOX_ACCESS = SandboxAccess(
+    connection=DirectSandboxConnection(provider_config_ref="sandbox", descriptor={"sandbox_id": "sb"}),
+    workdir="/testbed",
+)
 
 
 def _result(stdout="", stderr=None, return_code=0, error_type=None):
@@ -336,7 +352,6 @@ class TestFunctionCallingReplay:
         # the next sample sees exactly the transcript the failed one saw.
         agent = _bare_agent()
         sandbox = FakeSandbox(_result(stdout="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"))
-        agent._session_id_to_sandbox["s"] = sandbox
         submit = _call("c", "bash", '{"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}')
         replies = iter([({"content": '[{"name": "bash", "argu'}, "length"), ({"tool_calls": [submit]}, "tool_calls")])
         seen = []
@@ -347,7 +362,7 @@ class TestFunctionCallingReplay:
 
         object.__setattr__(agent, "_generate_chat", fake_generate_chat)
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
         body = SimpleNamespace(
@@ -358,10 +373,9 @@ class TestFunctionCallingReplay:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
 
         assert seen[0] == seen[1] == [{"role": "user", "content": "task"}]
-        stats = agent._session_id_to_stats["s"]
         assert (stats["forwards"], stats["unparsed_forwards"], stats["truncated_forwards"]) == (2, 1, 1)
         assert stats["submitted"] is True
         # Both forwards are kept, the unparseable one included, so the rollout replays without the model.
@@ -374,7 +388,7 @@ class TestFunctionCallingReplay:
         # A post-trained model is relayed mini's own request, and mini keeps a
         # reply with no tool call and answers it with its tool-call error.
         agent = _bare_agent(relay=True)
-        agent._session_id_to_sandbox["s"] = FakeSandbox(_result(stdout="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"))
+        sandbox = FakeSandbox(_result(stdout="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"))
         submit = _call("c", "bash", '{"command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"}')
         replies = iter(
             [
@@ -390,7 +404,7 @@ class TestFunctionCallingReplay:
 
         object.__setattr__(agent, "_generate_chat", fake_generate_chat)
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
         body = SimpleNamespace(
@@ -400,19 +414,18 @@ class TestFunctionCallingReplay:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
 
         assert seen[1] == [
             {"role": "user", "content": "task"},
             {"role": "assistant", "content": "Let me look first."},
             {"role": "user", "content": AGENT.tool_call_error_observation()},
         ]
-        stats = agent._session_id_to_stats["s"]
         assert (stats["forwards"], stats["unparsed_forwards"], stats["submitted"]) == (2, 1, True)
 
     def test_relay_drops_the_thinking_a_chat_server_folds_into_the_reply(self):
         agent = _bare_agent(relay=True)
-        agent._session_id_to_sandbox["s"] = FakeSandbox(_result(stdout="ok\n"))
+        sandbox = FakeSandbox(_result(stdout="ok\n"))
         look = _call("c1", "bash", '{"command": "ls"}')
         replies = iter(
             [({"content": "<think>the bug is in x</think>Checking.", "tool_calls": [look]}, "tool_calls")]
@@ -426,7 +439,7 @@ class TestFunctionCallingReplay:
 
         object.__setattr__(agent, "_generate_chat", fake_generate_chat)
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
         body = SimpleNamespace(
@@ -436,13 +449,13 @@ class TestFunctionCallingReplay:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
 
         # What the model sees next carries the replies, never the thinking.
         assert seen[1][1] == {"role": "assistant", "content": "Checking.", "tool_calls": [look]}
         assert seen[2][3] == {"role": "assistant", "content": ""}
         # The record keeps the raw reply, so nothing is lost for analysis.
-        assert agent._session_id_to_stats["s"]["candidate_turns"][0]["content"].startswith("<think>")
+        assert stats["candidate_turns"][0]["content"].startswith("<think>")
 
     def test_relay_sends_the_tool_schema(self):
         tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
@@ -520,7 +533,7 @@ class TestFunctionCallingReplay:
 
     def test_backticks_forwards_are_recorded(self):
         agent = _bare_agent(wire="backticks")
-        agent._session_id_to_sandbox["s"] = FakeSandbox(_result(stdout="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"))
+        sandbox = FakeSandbox(_result(stdout="COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"))
         texts = iter(["no fence here", "```mswea_bash_command\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```"])
 
         async def fake_generate(request, messages, body):
@@ -528,7 +541,7 @@ class TestFunctionCallingReplay:
 
         object.__setattr__(agent, "_generate", fake_generate)
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
         body = SimpleNamespace(
@@ -538,9 +551,8 @@ class TestFunctionCallingReplay:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
 
-        stats = agent._session_id_to_stats["s"]
         assert stats["candidate_turns"] == [
             {"content": "no fence here"},
             {"content": "```mswea_bash_command\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```"},
@@ -552,7 +564,6 @@ class TestFunctionCallingReplay:
         # retry, so the rollout stops and is graded on the prefix's state.
         agent = _bare_agent()
         sandbox = FakeSandbox(_result())
-        agent._session_id_to_sandbox["s"] = sandbox
         posts = []
 
         async def post(**kwargs):
@@ -567,7 +578,7 @@ class TestFunctionCallingReplay:
         object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
         monkeypatch.setattr(AGENT, "raise_for_status", overflowing)
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             cookies={},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
@@ -581,16 +592,15 @@ class TestFunctionCallingReplay:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
 
-        stats = agent._session_id_to_stats["s"]
         assert len(posts) == 1 and sandbox.commands == []
         assert (stats["forwards"], stats["context_overflow"], stats["unparsed_forwards"]) == (1, True, 0)
 
     def test_other_model_errors_still_fail_the_rollout(self, monkeypatch):
         # An outage must surface, not be scored as a quiet prefix-only 0.
         agent = _bare_agent()
-        agent._session_id_to_sandbox["s"] = FakeSandbox(_result())
+        sandbox = FakeSandbox(_result())
 
         async def post(**kwargs):
             return SimpleNamespace()
@@ -603,7 +613,7 @@ class TestFunctionCallingReplay:
         object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
         monkeypatch.setattr(AGENT, "raise_for_status", failing)
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             cookies={},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
@@ -618,7 +628,7 @@ class TestFunctionCallingReplay:
             parallel_tool_calls=True,
         )
         with pytest.raises(AGENT.ClientResponseError):
-            asyncio.run(agent.responses(request, body))
+            _sandbox_turn(agent, request, body, sandbox)
 
 
 class TestBacktickContextOverflow:
@@ -636,7 +646,7 @@ class TestBacktickContextOverflow:
     @staticmethod
     def _request():
         return SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             cookies={},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 1, "prefix": []}}),
         )
@@ -648,7 +658,6 @@ class TestBacktickContextOverflow:
     def test_context_overflow_ends_the_rollout(self, monkeypatch):
         agent = _bare_agent(wire="backticks", relay=True)
         sandbox = FakeSandbox(_result())
-        agent._session_id_to_sandbox["s"] = sandbox
         posts = []
 
         async def post(**kwargs):
@@ -659,9 +668,8 @@ class TestBacktickContextOverflow:
         monkeypatch.setattr(
             AGENT, "raise_for_status", self._refusal(b"This model's maximum context length is 128000 tokens.")
         )
-        asyncio.run(agent.responses(self._request(), self._body()))
+        _, stats = _sandbox_turn(agent, self._request(), self._body(), sandbox)
 
-        stats = agent._session_id_to_stats["s"]
         assert len(posts) == 1 and sandbox.commands == []
         assert (stats["forwards"], stats["context_overflow"], stats["unparsed_forwards"]) == (1, True, 0)
         assert stats["candidate_turns"] == [{"context_overflow": True}]
@@ -669,7 +677,7 @@ class TestBacktickContextOverflow:
     def test_other_model_errors_still_fail_the_rollout(self, monkeypatch):
         # An outage must surface, not be scored as a quiet prefix-only 0.
         agent = _bare_agent(wire="backticks", relay=True)
-        agent._session_id_to_sandbox["s"] = FakeSandbox(_result())
+        sandbox = FakeSandbox(_result())
 
         async def post(**kwargs):
             return SimpleNamespace()
@@ -677,51 +685,7 @@ class TestBacktickContextOverflow:
         object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
         monkeypatch.setattr(AGENT, "raise_for_status", self._refusal(b"503 no active backend is ready"))
         with pytest.raises(AGENT.ClientResponseError):
-            asyncio.run(agent.responses(self._request(), self._body()))
-
-    def test_overflowing_rollout_is_still_graded(self, monkeypatch):
-        """Through run(): the overflow reaches /verify with the rollout's patch instead of failing the attempt."""
-        helper = TestSandboxIsReleasedOnEveryExit()
-        verified = []
-
-        def verify(params):
-            verified.append(params)
-            return params | {"reward": 0.0}
-
-        agent, stops, request, body = helper._agent(monkeypatch, None, verify)
-        agent.config.wire = "backticks"
-        agent.config.relay = True
-        server_post = agent.server_client.post
-        refuse = self._refusal(b"the model's context length is only 8192 tokens")
-
-        async def worktree_patch(sandbox, base):
-            return "diff --git a/f b/f"
-
-        async def responses(req, params):
-            return await AGENT.PrefixPassKAgent.responses(agent, req, params)
-
-        async def post(server_name, url_path, json, cookies):
-            if url_path.endswith("/v1/responses"):
-                return "model"
-            return await server_post(server_name, url_path, json, cookies)
-
-        async def raise_for_status(response):
-            if response == "model":
-                await refuse(response)
-
-        object.__setattr__(agent, "_worktree_patch", worktree_patch)
-        object.__setattr__(agent, "responses", responses)
-        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
-        monkeypatch.setattr(AGENT, "raise_for_status", raise_for_status)
-        body = AGENT.PrefixPassKRunRequest.model_validate(
-            body.model_dump() | {"prefix_pass_k": {"target_turn": 1, "prefix": []}}
-        )
-        result = asyncio.run(agent.run(request, body))
-
-        assert len(verified) == 1
-        assert (result.context_overflow, result.forwards, result.mask_sample) == (True, 1, False)
-        assert result.worktree_patch == "diff --git a/f b/f"
-        helper._assert_released(agent, stops)
+            _sandbox_turn(agent, self._request(), self._body(), sandbox)
 
 
 class TestHandover:
@@ -733,7 +697,6 @@ class TestHandover:
     def _rollout(self, **config):
         agent = _bare_agent(wire="backticks", **config)
         sandbox = FakeSandbox(_result(stdout="ok\n"))
-        agent._session_id_to_sandbox["s"] = sandbox
         seen = []
 
         async def fake_generate(request, messages, body):
@@ -742,9 +705,7 @@ class TestHandover:
 
         object.__setattr__(agent, "_generate", fake_generate)
         row = {"prefix_pass_k": {"target_turn": 6, "prefix": self.PREFIX, "target": self.TARGET}}
-        request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"}, state=SimpleNamespace(_ng_prefix_pass_k_row=row)
-        )
+        request = SimpleNamespace(session={SESSION_ID_KEY: "s"}, state=SimpleNamespace(_ng_prefix_pass_k_row=row))
         body = SimpleNamespace(
             input=[{"role": "user", "content": "task"}],
             model=None,
@@ -752,9 +713,9 @@ class TestHandover:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
         replayed = [c for c in sandbox.commands if "echo step" in c or "echo target" in c]
-        return agent._session_id_to_stats["s"], replayed, seen
+        return stats, replayed, seen
 
     def test_target_replays_the_whole_prefix_and_keeps_the_budget(self):
         stats, replayed, seen = self._rollout()
@@ -1032,7 +993,6 @@ class TestExecErrors:
         # the candidate is never asked for a turn.
         agent = _bare_agent(wire="backticks")
         sandbox = Resetting(ok=1)
-        agent._session_id_to_sandbox["s"] = sandbox
 
         async def must_not_generate(*args, **kwargs):
             raise AssertionError("the candidate ran after the sandbox failed")
@@ -1040,7 +1000,7 @@ class TestExecErrors:
         object.__setattr__(agent, "_generate", must_not_generate)
         prefix = [{"turn": i, "action": f"echo {i}", "content": f"cmd {i}"} for i in (1, 2, 3)]
         request = SimpleNamespace(
-            session={AGENT.SESSION_ID_KEY: "s"},
+            session={SESSION_ID_KEY: "s"},
             state=SimpleNamespace(_ng_prefix_pass_k_row={"prefix_pass_k": {"target_turn": 4, "prefix": prefix}}),
         )
         body = SimpleNamespace(
@@ -1050,295 +1010,64 @@ class TestExecErrors:
             tools=[],
             parallel_tool_calls=True,
         )
-        asyncio.run(agent.responses(request, body))
+        _, stats = _sandbox_turn(agent, request, body, sandbox)
 
-        stats = agent._session_id_to_stats["s"]
         assert len(sandbox.commands) == 2
         assert (stats["exec_errors"], stats["forwards"], stats["failure_kind"]) == (1, 0, "transport_peer_drop")
 
 
-class TestAbortedAttemptIsMasked:
-    """The review's case: a reset must not reach pass@k as an ordinary 0 (or a lucky 1)."""
+def _split_block(row, output):
+    """The row's whole `prefix_pass_k` block, from the prefix file its agent_context names.
 
-    def _run(self, monkeypatch, verify, *, exec_result: SandboxExecResult | None = None):
-        agent = _bare_agent(
-            wire="backticks",
-            resources_server=SimpleNamespace(name="rs"),
-            record_git_state=True,
-            commit_worktree=False,
-            uncommit_worktree=False,
-            offline=False,
+    The row itself keeps the block without its replayed steps.
+    """
+    from benchmarks.prefix_pass_k.prepare import PREFIX_BODY_KEYS, prefix_dir_for
+
+    path = row["agent_context"]["agent"]["artifacts"]["prefix_pass_k"]["path"]
+    assert path.startswith(f"{prefix_dir_for(output).name}/")
+    block = json.loads((output.parent / path).read_text())
+    assert row["prefix_pass_k"] == {key: value for key, value in block.items() if key not in PREFIX_BODY_KEYS}
+    assert "prefix" in block and "prefix" not in row["prefix_pass_k"]
+    return block
+
+
+def test_two_pools_in_one_data_directory_each_load_their_own_prefixes(tmp_path):
+    """Rows of two pools built side by side, materialized as the Environment Server does, read their own prefixes."""
+    from collections import Counter
+
+    from benchmarks.prefix_pass_k.prepare import write_rows
+    from nemo_gym.server_runtime import SingleAgentTurnTaskInput
+
+    def row(trial, command):
+        return {
+            "responses_create_params": {"input": [{"role": "user", "content": "task"}]},
+            "prefix_pass_k": {
+                "trial": trial,
+                "target_turn": 2,
+                "prefix": [{"turn": 1, "action": command, "content": f"```mswea_bash_command\n{command}\n```"}],
+                "target": {"turn": 2, "action": "pwd", "content": "```mswea_bash_command\npwd\n```"},
+            },
+        }
+
+    pools = {
+        "prefix_pass_k_deepswe_benchmark.jsonl": [row("broad120-task__trial", "ls broad120")],
+        "prefix_pass_k_deepswe_v2_benchmark.jsonl": [row("v2-task__trial", "ls v2")],
+    }
+    for name, rows in pools.items():
+        write_rows(rows, Counter(), tmp_path / name)
+    agent = _bare_agent(wire="backticks", agent_context_root=str(tmp_path))
+    for name, rows in pools.items():
+        (written,) = [json.loads(line) for line in (tmp_path / name).read_text().splitlines()]
+        task = SingleAgentTurnTaskInput.model_validate(written)
+        seed = AGENT.AgentSeedSessionRequest(
+            agent_session_id="s",
+            episode_id={"rollout_id": "r"},
+            task_id={"taskset": "t", "task_id": "0"},
+            agent_context=task.agent_seed_context.model_dump(mode="json"),
         )
-        sandbox = SimpleNamespace(stop=None, commands=[])
-
-        async def stop():
-            sandbox.commands.append("stop")
-
-        sandbox.stop = stop
-
-        async def connect(seed):
-            return sandbox
-
-        async def must_not_touch_git(*args, **kwargs):
-            raise AssertionError("git step ran on the failed sandbox")
-
-        async def head(sb):
-            return "abc"
-
-        async def exec_command(command, timeout_s=None):
-            if exec_result is not None:
-                return exec_result
-            raise ConnectionResetError("Connection reset by peer")
-
-        sandbox.exec = exec_command
-
-        async def must_not_generate(*args, **kwargs):
-            raise AssertionError("the candidate ran after the sandbox failed")
-
-        class Reply:
-            cookies = {}
-
-            async def json(self):
-                return {"sandbox_handle": "sb"}
-
-        async def post(server_name, url_path, json, cookies):
-            if url_path == "/verify":
-                return verify(json)
-            return Reply()
-
-        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
-        object.__setattr__(agent, "_connect_sandbox", connect)
-        object.__setattr__(agent, "_head", head)
-        object.__setattr__(agent, "_git_state", must_not_touch_git)
-        object.__setattr__(agent, "_worktree_patch", must_not_touch_git)
-        object.__setattr__(agent, "_generate", must_not_generate)
-
-        async def ok(response):
-            return None
-
-        async def as_json(response):
-            return response
-
-        monkeypatch.setattr(AGENT, "raise_for_status", ok)
-        monkeypatch.setattr(AGENT, "get_response_json", as_json)
-        body = AGENT.PrefixPassKRunRequest.model_validate(
-            {
-                "responses_create_params": {"input": [{"role": "user", "content": "task"}]},
-                "prefix_pass_k": {"prefix": [{"action": "ls", "content": "captured action"}]},
-            }
-        )
-        request = SimpleNamespace(cookies={}, session={AGENT.SESSION_ID_KEY: "s"}, state=SimpleNamespace())
-        result = asyncio.run(agent.run(request, body))
-        return result, sandbox
-
-    def test_a_verified_zero_is_masked(self, monkeypatch):
-        result, sandbox = self._run(monkeypatch, lambda req: req | {"reward": 0.0})
-        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, "transport_peer_drop")
-        assert result.exec_errors == 1
-        assert sandbox.commands == ["stop"]
-
-    def test_a_lucky_pass_is_masked_too(self, monkeypatch):
-        result, _ = self._run(monkeypatch, lambda req: req | {"reward": 1.0})
-        assert (result.reward, result.mask_sample) == (0.0, True)
-
-    @pytest.mark.parametrize("reward", [0.0, 1.0])
-    def test_a_returned_sandbox_error_aborts_and_masks(self, monkeypatch, reward: float) -> None:
-        result, sandbox = self._run(
-            monkeypatch,
-            lambda req: req | {"reward": reward},
-            exec_result=SandboxExecResult(None, "execd failed to launch", 125, "sandbox"),
-        )
-        assert (result.exec_errors, result.forwards, result.reward, result.mask_sample) == (1, 0, 0.0, True)
-        assert result.failure_kind == "agent_run_error"
-        assert "execd failed to launch" in result.failure_reason
-        assert sandbox.commands == ["stop"]
-
-    def test_a_verifier_that_fails_on_the_broken_sandbox_still_yields_a_masked_sample(self, monkeypatch):
-        def fails(req):
-            raise RuntimeError("could not extract the patch")
-
-        result, sandbox = self._run(monkeypatch, fails)
-        assert (result.reward, result.mask_sample, result.failure_kind) == (0.0, True, "transport_peer_drop")
-        assert sandbox.commands == ["stop"]
-
-
-class TestSandboxIsReleasedOnEveryExit:
-    """Fault injection: whatever ends an attempt, its sandbox is stopped and the session forgotten."""
-
-    def _agent(self, monkeypatch, responses, verify):
-        agent = _bare_agent(
-            resources_server=SimpleNamespace(name="rs"),
-            record_git_state=False,
-            commit_worktree=False,
-            uncommit_worktree=False,
-            offline=False,
-        )
-        stops = []
-
-        class Sandbox:
-            async def stop(self):
-                stops.append("stop")
-
-        sandbox = Sandbox()
-
-        async def connect(seed):
-            return sandbox
-
-        async def head(sb):
-            return "abc"
-
-        async def worktree_patch(sb, base):
-            return ""
-
-        class Reply:
-            cookies = {}
-
-            async def json(self):
-                return {"sandbox_handle": "sb"}
-
-        async def post(server_name, url_path, json, cookies):
-            return verify(json) if url_path == "/verify" else Reply()
-
-        async def ok(response):
-            return None
-
-        async def as_json(response):
-            return response
-
-        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
-        object.__setattr__(agent, "_connect_sandbox", connect)
-        object.__setattr__(agent, "_head", head)
-        object.__setattr__(agent, "_worktree_patch", worktree_patch)
-        object.__setattr__(agent, "responses", responses)
-        monkeypatch.setattr(AGENT, "raise_for_status", ok)
-        monkeypatch.setattr(AGENT, "get_response_json", as_json)
-        body = AGENT.PrefixPassKRunRequest.model_validate(
-            {"responses_create_params": {"input": [{"role": "user", "content": "task"}]}}
-        )
-        request = SimpleNamespace(cookies={}, session={AGENT.SESSION_ID_KEY: "s"}, state=SimpleNamespace())
-        return agent, stops, request, body
-
-    @staticmethod
-    def _response():
-        return AGENT.NeMoGymResponse(
-            id="r",
-            created_at=0,
-            model="m",
-            object="response",
-            output=[],
-            tool_choice="auto",
-            tools=[],
-            parallel_tool_calls=True,
-        )
-
-    def _assert_released(self, agent, stops):
-        assert stops == ["stop"]
-        assert agent._session_id_to_sandbox == {} and agent._session_id_to_stats == {}
-
-    def test_a_model_error(self, monkeypatch):
-        async def responses(request, params):
-            agent._session_id_to_stats["s"] = {"forwards": 1}
-            raise RuntimeError("model server 500")
-
-        agent, stops, request, body = self._agent(monkeypatch, responses, lambda req: req)
-        with pytest.raises(RuntimeError, match="model server 500"):
-            asyncio.run(agent.run(request, body))
-        self._assert_released(agent, stops)
-
-    def test_a_failed_verifier_request(self, monkeypatch):
-        async def responses(request, params):
-            return self._response()
-
-        def verify(req):
-            raise RuntimeError("verifier unreachable")
-
-        agent, stops, request, body = self._agent(monkeypatch, responses, verify)
-        with pytest.raises(RuntimeError, match="verifier unreachable"):
-            asyncio.run(agent.run(request, body))
-        self._assert_released(agent, stops)
-
-    def test_a_cancelled_rollout(self, monkeypatch):
-        async def responses(request, params):
-            await asyncio.sleep(3600)
-
-        agent, stops, request, body = self._agent(monkeypatch, responses, lambda req: req)
-
-        async def cancel_mid_rollout():
-            task = asyncio.ensure_future(agent.run(request, body))
-            await asyncio.sleep(0.05)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-
-        asyncio.run(cancel_mid_rollout())
-        self._assert_released(agent, stops)
-
-    def test_a_completed_attempt(self, monkeypatch):
-        async def responses(request, params):
-            return self._response()
-
-        agent, stops, request, body = self._agent(monkeypatch, responses, lambda req: req | {"reward": 1.0})
-        result = asyncio.run(agent.run(request, body))
-        assert result.reward == 1.0
-        self._assert_released(agent, stops)
-
-
-@pytest.mark.parametrize(
-    "failure,kind",
-    [
-        (_result(stderr="provider error", error_type="sandbox"), "provider_request_failed"),
-        (_result(stderr="empty provider error marker", error_type=""), "provider_request_failed"),
-        (_result(stderr="timed out", error_type="timeout"), "provider_io_timeout"),
-        (ConnectionResetError("peer reset"), "transport_peer_drop"),
-        (RuntimeError("provider error"), "provider_request_failed"),
-        (TimeoutError("commit timed out"), "provider_io_timeout"),
-    ],
-)
-def test_failed_required_commit_masks_attempt_and_releases_sandbox(monkeypatch, failure, kind):
-    """A failed commit never produces an ordinary score, including a lucky pass."""
-    helper = TestSandboxIsReleasedOnEveryExit()
-
-    async def responses(request, params):
-        """Complete generation before the required commit is attempted."""
-        return helper._response()
-
-    agent, stops, request, body = helper._agent(monkeypatch, responses, lambda req: req | {"reward": 1.0})
-    agent.config.commit_worktree = True
-    agent.config.uncommit_worktree = True
-    connect = agent._connect_sandbox
-
-    async def exec_command(command, timeout_s=None):
-        """Inject a provider failure into the required commit command."""
-        assert "git add -A" in command
-        assert timeout_s == 300
-        if isinstance(failure, Exception):
-            raise failure
-        return failure
-
-    async def connect_with_exec(seed):
-        """Attach the failing command transport to the tracked sandbox."""
-        sandbox = await connect(seed)
-        sandbox.exec = exec_command
-        return sandbox
-
-    async def must_not_uncommit(*args):
-        """Reject further Git mutations after a required commit fails."""
-        raise AssertionError("uncommit ran after a failed required commit")
-
-    object.__setattr__(agent, "_connect_sandbox", connect_with_exec)
-    object.__setattr__(agent, "_uncommit_worktree", must_not_uncommit)
-    result = asyncio.run(agent.run(request, body))
-    assert (result.reward, result.mask_sample, result.exec_errors, result.failure_kind) == (0.0, True, 1, kind)
-    assert "worktree commit failed" in result.failure_reason
-    helper._assert_released(agent, stops)
-
-
-def test_successful_required_commit_completes():
-    """A successful commit remains available to committed-only collectors."""
-    sandbox = FakeSandbox(_result())
-    asyncio.run(_bare_agent()._commit_worktree(sandbox))
-    assert len(sandbox.commands) == 1
-    assert "git add -A" in sandbox.commands[0]
+        spec, _ = agent._seed_prefix(seed)
+        assert spec["trial"] == rows[0]["prefix_pass_k"]["trial"]
+        assert spec["prefix"] == rows[0]["prefix_pass_k"]["prefix"]
 
 
 def _write_decisive_capture(root, batch, bisect, traces):
@@ -1400,7 +1129,7 @@ def test_backticks_builders_join_tasks_and_exclude_decisive_turn(tmp_path, monke
     for row, label in zip(rows, ("a", "b"), strict=True):
         assert (row["repo"], row["base_commit"]) == (f"repo/{label}", f"base-{label}")
         assert row["responses_create_params"]["input"][-1]["content"] == f"task {label}"
-        block = row["prefix_pass_k"]
+        block = _split_block(row, output)
         assert (block["target_turn"], block["n_prefix_turns"], block["n_prefix_actions"]) == (4, 2, 1)
         assert [step["turn"] for step in block["prefix"]] == [1, 3]
         assert block["prefix"][0]["action"] == "ls"
@@ -1449,82 +1178,13 @@ def test_deepswe_builder_joins_full_task_names_and_preserves_multicall_observati
             {"label": label},
         )
         assert row["responses_create_params"]["input"] == [{"role": "user", "content": f"task {label}"}]
-        block = row["prefix_pass_k"]
+        block = _split_block(row, output)
         assert (block["target_turn"], block["n_prefix_turns"], block["n_prefix_actions"]) == (4, 2, 2)
         assert [step["turn"] for step in block["prefix"]] == [1, 3]
         assert block["prefix"][0]["tool_calls"] == calls
         assert block["prefix"][0]["captured_observations"] == [f"ls {label}", f"pwd {label}"]
         assert block["prefix"][1]["observation"] == f"format error {label}"
         assert block["target"]["action"] == "DECISIVE"
-
-
-@pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
-@pytest.mark.parametrize("reject_commit", [False, True])
-@pytest.mark.parametrize("verify_fails", [False, True])
-def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit, verify_fails):
-    """Score Git rejection as an unmasked zero and successful commits with the verifier reward."""
-    repo = RepoSandbox(tmp_path)
-    initialized = repo.run("git init -q && printf base > tracked && git add tracked && git commit -qm base")
-    assert initialized.returncode == 0, initialized.stderr
-    assert repo.run("git config user.name seed && git config user.email seed@example.com").returncode == 0
-    repo.ENV = {"PATH": os.environ["PATH"]}
-    helper = TestSandboxIsReleasedOnEveryExit()
-    verified = []
-
-    async def responses(request, params):
-        """Apply candidate edits and optionally invalidate the repository's Git identity."""
-        (tmp_path / "tracked").write_text("candidate change")
-        (tmp_path / "new-file").write_text("untracked change")
-        staged = repo.run("git add tracked")
-        assert staged.returncode == 0
-        if reject_commit:
-            assert repo.run("git config --local user.name ''").returncode == 0
-        return helper._response()
-
-    def verify(params):
-        """Read committed files as a committed-only collector would."""
-        verified.append(repo.run("git show HEAD:tracked").stdout)
-        if verify_fails:
-            raise RuntimeError("verifier failed after commit rejection")
-        return params | {"reward": 1.0}
-
-    agent, stops, request, body = helper._agent(monkeypatch, responses, verify)
-    agent.config.commit_worktree = True
-    agent.config.uncommit_worktree = True
-    connect = agent._connect_sandbox
-    commands = []
-
-    async def exec_command(command, timeout_s=None):
-        """Execute the required commit in a real Git repository."""
-        commands.append(command)
-        return await repo.exec(command, timeout_s=timeout_s)
-
-    async def connect_with_exec(seed):
-        """Attach real Git execution while retaining the sandbox cleanup recorder."""
-        sandbox = await connect(seed)
-        sandbox.exec = exec_command
-        return sandbox
-
-    async def uncommit(sandbox, base):
-        """Ensure only successful commits permit later Git mutations."""
-        assert not reject_commit
-
-    object.__setattr__(agent, "_connect_sandbox", connect_with_exec)
-    object.__setattr__(agent, "_uncommit_worktree", uncommit)
-    if verify_fails and not reject_commit:
-        with pytest.raises(RuntimeError, match="verifier failed"):
-            asyncio.run(agent.run(request, body))
-    else:
-        result = asyncio.run(agent.run(request, body))
-        assert (result.reward, result.mask_sample) == (0.0 if reject_commit else 1.0, False)
-        if reject_commit:
-            assert result.failure_kind == "git_worktree_commit_rejected"
-            assert "worktree commit rejected" in result.failure_reason
-        else:
-            assert repo.run("git show HEAD:new-file").stdout == "untracked change"
-    assert verified == ["base" if reject_commit else "candidate change"]
-    assert len(commands) == 1
-    helper._assert_released(agent, stops)
 
 
 @pytest.mark.parametrize("return_code", [1, 128])
@@ -1534,214 +1194,6 @@ def test_plain_git_exit_is_not_evidence_of_infrastructure_failure(return_code):
         asyncio.run(_bare_agent()._commit_worktree(FakeSandbox(_result(return_code=return_code))))
     assert caught.value.failure_kind == "git_worktree_commit_rejected"
     assert caught.value.stage == "verification"
-
-
-def _commit_policy_config(**overrides):
-    """Validate a real prefix-agent configuration with optional policy overrides."""
-    return AGENT.PrefixPassKAgentConfig(
-        name="agent",
-        host="127.0.0.1",
-        port=0,
-        entrypoint="app.py",
-        sandbox_provider="sandbox",
-        resources_server={"type": "resources_servers", "name": "resources"},
-        model_server={"type": "responses_api_models", "name": "model"},
-        **overrides,
-    )
-
-
-def _run_commit_attempt(monkeypatch, failure, *, policy=None, verify_report=None):
-    """Run generation, a failed required commit and verifier cleanup through the real agent method."""
-    from nemo_gym.core import FailureReportRow, RequestFailureLog
-
-    helper = TestSandboxIsReleasedOnEveryExit()
-    verified = []
-
-    async def responses(request, params):
-        """Return a completed candidate turn before commit preparation."""
-        return helper._response()
-
-    def verify(params):
-        """Offer a stale passing score and retain independent verifier evidence."""
-        verified.append(params)
-        return params | {"reward": 1.0} | (FailureReportRow.fields(verify_report) if verify_report else {})
-
-    agent, stops, request, body = helper._agent(monkeypatch, responses, verify)
-    agent.config.commit_worktree = True
-    agent.config.uncommit_worktree = True
-    agent.config.outcome_policy = policy or _commit_policy_config().outcome_policy
-    connect = agent._connect_sandbox
-    commands = []
-
-    async def exec_command(command, timeout_s=None):
-        """Return or raise the supplied commit failure without fabricating a verifier result."""
-        commands.append(command)
-        if isinstance(failure, Exception):
-            raise failure
-        return failure
-
-    async def connect_with_exec(seed):
-        """Attach command execution to the sandbox whose release the fixture records."""
-        sandbox = await connect(seed)
-        sandbox.exec = exec_command
-        return sandbox
-
-    async def uncommit(*args):
-        """Reject mutations following any failed commit, independent of the selected outcome."""
-        raise AssertionError("uncommit after a failed required commit")
-
-    object.__setattr__(agent, "_connect_sandbox", connect_with_exec)
-    object.__setattr__(agent, "_uncommit_worktree", uncommit)
-    with RequestFailureLog.capture() as log:
-        result = asyncio.run(agent.run(request, body))
-    helper._assert_released(agent, stops)
-    assert len(verified) == len(commands) == 1
-    saved = AGENT.PrefixPassKVerifyResponse.model_validate_json(result.model_dump_json())
-    return saved, log.report
-
-
-@pytest.mark.parametrize("action,masked", [("count_as_zero", False), ("fail", True)])
-def test_commit_rejection_policy_is_saved_with_failure_report(monkeypatch, action, masked):
-    """A configured rejection decision survives JSON persistence and never accepts the stale pass."""
-    from nemo_gym.core import FailureReportRow
-
-    policy = _commit_policy_config(
-        outcome_policy={
-            "by_stage": {"verification": {"by_failure_kind": {"git_worktree_commit_rejected": action}}},
-        }
-    ).outcome_policy
-    result, observed = _run_commit_attempt(
-        monkeypatch, _result(return_code=128, stderr="identity rejected"), policy=policy
-    )
-    assert (result.reward, result.mask_sample, result.failure_outcome_action) == (0.0, masked, action)
-    assert result.failure_outcome_attribution == "model"
-    row = result.model_dump(mode="json")
-    report = FailureReportRow.report(row)
-    event = report.events[report.failure_id]
-    assert (event.boundary, event.failure_kind, event.stage, event.operation) == (
-        "agent",
-        "git_worktree_commit_rejected",
-        "verification",
-        "agent.git_worktree_commit",
-    )
-    assert event.failure_reason.endswith("identity rejected")
-    assert observed.events[event.event_id] == event
-
-
-def test_rejection_attribution_is_independent_of_action(monkeypatch):
-    """A benchmark may keep the counted zero while explicitly declining responsibility attribution."""
-    policy = _commit_policy_config(
-        outcome_policy={
-            "classification": {
-                "by_stage": {"verification": {"by_failure_kind": {"git_worktree_commit_rejected": "unknown"}}}
-            },
-        }
-    ).outcome_policy
-    result, _ = _run_commit_attempt(monkeypatch, _result(return_code=1), policy=policy)
-    assert (result.reward, result.mask_sample) == (0.0, False)
-    assert (result.failure_outcome_action, result.failure_outcome_attribution) == ("count_as_zero", "unknown")
-
-
-@pytest.mark.parametrize("stage", [None, "agent", "seed", "verification"])
-def test_provider_commit_failure_preserves_identity_stage_and_explicit_causes(monkeypatch, stage):
-    """Forwarded provider events keep their identity and causes in successful HTTP result bodies."""
-    from nemo_gym.core import (
-        FailureBoundary,
-        FailureReportRow,
-        NgFailureEvent,
-        SandboxFailureDetails,
-        failure_report_for,
-    )
-
-    cause = NgFailureEvent(
-        boundary=FailureBoundary.SANDBOX,
-        failure_kind="provider_io_timeout",
-        failure_reason="status read timed out",
-        operation="status",
-        stage=stage,
-    )
-    provider = NgFailureEvent(
-        boundary=FailureBoundary.SANDBOX,
-        failure_kind="provider_unavailable",
-        http_status=503,
-        failure_reason="backend unavailable",
-        operation="exec",
-        stage=stage,
-        details=SandboxFailureDetails(provider="docker", sandbox_id="sandbox-id", provider_status_reason="missing"),
-    )
-    provider.__cause__ = cause
-    verifier = NgFailureEvent(
-        boundary=FailureBoundary.RESOURCES_SERVER,
-        failure_kind="verifier_error",
-        failure_reason="verifier observed the lost sandbox",
-        stage="verification",
-    )
-    original = failure_report_for(provider)
-    result, observed = _run_commit_attempt(monkeypatch, provider, verify_report=failure_report_for(verifier))
-    assert (result.reward, result.mask_sample, result.failure_outcome_action) == (0.0, True, "fail")
-    assert result.failure_kind == "provider_unavailable"
-    assert result.failure_outcome_attribution == "evaluation"
-    report = FailureReportRow.report(result.model_dump(mode="json"))
-    root = report.events[report.failure_id]
-    assert (root.boundary, root.operation, root.stage, root.cause_id) == (
-        "agent",
-        "agent.git_worktree_commit",
-        stage or "verification",
-        provider.event_id,
-    )
-    for event_id, event in original.events.items():
-        assert report.events[event_id] == observed.events[event_id] == event
-    assert verifier.event_id in report.events
-    assert provider.__cause__ is cause and provider.stage == stage
-
-
-def test_known_origin_selects_agent_policy_instead_of_verification_policy(monkeypatch):
-    """An agent-stage event caught during commit preparation still uses its originating policy."""
-    from nemo_gym.core import NgFailureEvent
-
-    policy = _commit_policy_config(
-        outcome_policy={
-            "by_stage": {"agent": {"by_failure_kind": {"provider_unavailable": "count_as_zero"}}},
-        }
-    ).outcome_policy
-    failure = NgFailureEvent(
-        boundary="sandbox",
-        failure_kind="provider_unavailable",
-        failure_reason="agent operation failed",
-        stage="agent",
-    )
-    result, _ = _run_commit_attempt(monkeypatch, failure, policy=policy)
-    assert (result.reward, result.mask_sample, result.failure_outcome_action) == (0.0, False, "count_as_zero")
-    assert result.failure_outcome_attribution == "evaluation"
-
-
-@pytest.mark.parametrize("stage", ["agent", "seed", "verification", "cleanup"])
-@pytest.mark.parametrize("action", ["retry", "verify"])
-def test_commit_policy_rejects_unsupported_actions(stage, action):
-    """The commit boundary cannot retry uncertain commands or select an unimplemented action."""
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError, match="supports only fail and count_as_zero"):
-        _commit_policy_config(outcome_policy={"by_stage": {stage: {"default_action": action}}})
-
-
-def test_default_commit_policy_does_not_inherit_verifier_or_oom_retry_rules(monkeypatch):
-    """An empty or partial override retains commit defaults instead of shared verifier retries."""
-    from nemo_gym.core import NgFailureEvent
-
-    policy = _commit_policy_config(
-        outcome_policy={"classification": {"by_status_code": {429: "unknown"}}}
-    ).outcome_policy
-    failure = NgFailureEvent(
-        boundary="sandbox",
-        failure_kind="provider_oom_killed",
-        failure_reason="OOM during preparation",
-        stage="verification",
-    )
-    result, _ = _run_commit_attempt(monkeypatch, failure, policy=policy)
-    assert (result.failure_outcome_action, result.mask_sample) == ("fail", True)
-    rejection, _ = _run_commit_attempt(monkeypatch, _result(return_code=128), policy=policy)
-    assert (rejection.failure_outcome_action, rejection.failure_outcome_attribution) == ("count_as_zero", "model")
 
 
 def test_typed_commit_failure_is_not_replaced_or_mutated():
@@ -2128,7 +1580,8 @@ class TestAgentSession:
     @pytest.mark.parametrize(
         "seed_kwargs, config, match",
         [
-            ({}, {"tool_executor": "sandbox"}, "only with tool_executor: resources_server"),
+            ({}, {"tool_executor": "sandbox"}, "needs the task's sandbox"),
+            ({"sandbox_access": SANDBOX_ACCESS}, {}, "does not support sandbox access"),
             ({"tool_accesses": []}, {}, "exactly one direct_http tool grant"),
             (
                 {"tool_accesses": [_grant(), _grant(name="other.direct_http")]},
@@ -2151,12 +1604,12 @@ class TestAgentSession:
         with pytest.raises((AGENT.AgentSeedRejectedError, ValueError), match=match):
             asyncio.run(agent._seed_agent_session_state(_seed(**seed_kwargs)))
 
-    @pytest.mark.parametrize("executor", ["resources_server", "sandbox"])
-    def test_a_lent_sandbox_is_refused_in_the_words_the_compliance_probe_reads(self, prefix_root, executor):
+    def test_a_lent_sandbox_is_refused_in_the_words_the_compliance_probe_reads(self, prefix_root):
+        # The resources server executor runs no sandbox; the sandbox executor borrows one (TestSandboxSession).
         seed = _seed()
         # Any lent sandbox: the refusal comes before the agent looks at it.
         object.__setattr__(seed, "sandbox_access", object())
-        agent = _session_agent(prefix_root, tool_executor=executor)
+        agent = _session_agent(prefix_root, tool_executor="resources_server")
         with pytest.raises(AGENT.AgentSeedRejectedError, match="does not support sandbox access"):
             asyncio.run(agent._seed_agent_session_state(seed))
 
@@ -2212,11 +1665,6 @@ class TestAgentSession:
             {"session": "renewed"},
         )
 
-    def test_the_agents_own_run_refuses_the_resources_server_executor(self):
-        with pytest.raises(AGENT.HTTPException) as error:
-            asyncio.run(_tool_agent().run(SimpleNamespace(), SimpleNamespace()))
-        assert error.value.status_code == 422 and "single_agent_turn_legacy" in error.value.detail
-
     def test_the_agent_declares_session_support(self):
         assert AGENT.PrefixPassKAgent.supports_agent_sessions()
 
@@ -2228,7 +1676,6 @@ def _executor_config(**overrides):
         host="127.0.0.1",
         port=0,
         entrypoint="app.py",
-        sandbox_provider="sandbox",
         resources_server={"type": "resources_servers", "name": "resources"},
         model_server={"type": "responses_api_models", "name": "model"},
     )
@@ -2236,27 +1683,626 @@ def _executor_config(**overrides):
 
 
 class TestToolExecutorConfig:
-    def test_the_sandbox_executor_needs_a_provider(self):
-        with pytest.raises(ValueError, match="sandbox_provider"):
-            _executor_config(sandbox_provider=None)
-
     def test_the_resources_server_executor_needs_function_calling(self):
         with pytest.raises(ValueError, match="function_calling"):
-            _executor_config(tool_executor="resources_server", sandbox_provider=None)
+            _executor_config(tool_executor="resources_server")
 
     @pytest.mark.parametrize("option", ["commit_worktree", "uncommit_worktree", "record_git_state", "offline"])
     def test_sandbox_options_are_refused_without_a_sandbox(self, option):
         with pytest.raises(ValueError, match=option):
-            _executor_config(
-                tool_executor="resources_server", wire="function_calling", sandbox_provider=None, **{option: True}
-            )
+            _executor_config(tool_executor="resources_server", wire="function_calling", **{option: True})
 
     def test_a_resources_server_config_validates(self):
-        config = _executor_config(
-            tool_executor="resources_server", wire="function_calling", sandbox_provider=None, max_forwards=None
-        )
+        config = _executor_config(tool_executor="resources_server", wire="function_calling", max_forwards=None)
         assert (config.tool_executor, config.max_forwards, config.on_unparsed_forward) == (
             "resources_server",
             None,
             "resample",
         )
+
+
+# --- tool_executor: sandbox, in agent sessions ------------------------------------
+# The SWE arms: the resources server starts the task sandbox, the Environment Server
+# lends it with the seed, and the agent borrows it for the turn and releases it at close.
+
+SUBMIT = "```mswea_bash_command\necho COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n```"
+BACKTICKS_SPEC = {
+    "target_turn": 2,
+    "n_prefix_turns": 1,
+    "prefix": [{"turn": 1, "action": "ls", "content": "```mswea_bash_command\nls\n```"}],
+    "target": {"turn": 2, "action": "pwd", "content": "```mswea_bash_command\npwd\n```"},
+}
+
+
+class LentSandbox(FakeSandbox):
+    """A sandbox an Environment Server lends: commands run, and the agent only disconnects."""
+
+    def __init__(self, *results):
+        super().__init__(*results)
+        self.disconnects = 0
+
+    async def disconnect(self):
+        self.disconnects += 1
+
+
+class LentRepo(RepoSandbox):
+    """A real git repository, lent."""
+
+    async def disconnect(self):
+        pass
+
+
+def _sandbox_seed(path="row-0.json", sandbox_access=SANDBOX_ACCESS, tool_accesses=()):
+    return AGENT.AgentSeedSessionRequest(
+        agent_session_id="agent-session-0",
+        episode_id={"rollout_id": "r-0"},
+        task_id={"taskset": "prefix_pass_k_verified", "task_id": "0"},
+        tool_accesses=list(tool_accesses),
+        sandbox_access=sandbox_access,
+        agent_context={"artifacts": {"prefix_pass_k": {"path": path}}},
+    )
+
+
+@pytest.fixture
+def sandbox_prefix_root(tmp_path):
+    (tmp_path / "row-0.json").write_text(json.dumps(BACKTICKS_SPEC))
+    (tmp_path / "no-content.json").write_text(json.dumps(BACKTICKS_SPEC | {"prefix": [{"action": "ls"}]}))
+    (tmp_path / "bad-action.json").write_text(
+        json.dumps(BACKTICKS_SPEC | {"prefix": [{"action": ["ls"], "content": ""}]})
+    )
+    return tmp_path
+
+
+def _sandbox_agent(monkeypatch, root, sandbox, **config):
+    """A backticks agent whose sessions borrow `sandbox`; returns it and the accesses it borrowed with."""
+    agent = _bare_agent(
+        **(
+            dict(
+                wire="backticks",
+                agent_context_root=str(root),
+                record_git_state=False,
+                commit_worktree=False,
+                uncommit_worktree=False,
+                offline=False,
+            )
+            | config
+        )
+    )
+    borrowed = []
+
+    async def fake_borrow(access):
+        borrowed.append(access)
+        return sandbox
+
+    monkeypatch.setattr(AGENT, "borrow", fake_borrow)
+    monkeypatch.setattr(AGENT, "BorrowedSandbox", (LentSandbox, LentRepo))
+    return agent, borrowed
+
+
+def _seed_sandbox_session(agent, seed=None):
+    return asyncio.run(agent._seed_agent_session_state(seed or _sandbox_seed()))
+
+
+def _activate_sandbox(agent, state, texts=(SUBMIT,), before_generate=None):
+    """The session's one activation, with the model replaced by `texts`; returns the response."""
+    texts = iter(texts)
+
+    async def fake_generate(request, messages, body):
+        if before_generate is not None:
+            before_generate()
+        return next(texts), False
+
+    object.__setattr__(agent, "_generate", fake_generate)
+    object.__setattr__(agent, "_agent_session_id_from_request", lambda request: "agent-session-0")
+    object.__setattr__(agent, "_require_agent_session", lambda session_id: state)
+    body = AGENT.NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
+    return asyncio.run(agent.responses(SimpleNamespace(cookies={}), body))
+
+
+def _stats(response):
+    return json.loads(response.metadata["prefix_pass_k"])
+
+
+class TestSandboxSession:
+    def test_the_seed_borrows_the_lent_sandbox_and_reads_the_rows_prefix(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result("abc\n"))
+        agent, borrowed = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        state = _seed_sandbox_session(agent)
+        assert borrowed == [SANDBOX_ACCESS] and state.tools is sandbox
+        assert (state.spec, state.max_forwards, state.initial_head) == (BACKTICKS_SPEC, 3, "abc")
+        assert sandbox.commands == ["git rev-parse HEAD"]
+
+    @pytest.mark.parametrize(
+        "seed_kwargs, config, match",
+        [
+            ({"sandbox_access": None}, {}, "needs the task's sandbox"),
+            ({"tool_accesses": [_grant()]}, {}, "takes no required tool grant"),
+            ({"path": "no-content.json"}, {}, "has no content"),
+            ({"path": "bad-action.json"}, {}, "not a command"),
+            ({}, {"agent_context_root": None}, "no agent_context_root"),
+        ],
+    )
+    def test_a_seed_this_agent_cannot_run_is_refused_before_borrowing(
+        self, monkeypatch, sandbox_prefix_root, seed_kwargs, config, match
+    ):
+        agent, borrowed = _sandbox_agent(monkeypatch, sandbox_prefix_root, LentSandbox(_result()), **config)
+        with pytest.raises(AGENT.AgentSeedRejectedError, match=match):
+            _seed_sandbox_session(agent, _sandbox_seed(**seed_kwargs))
+        assert borrowed == []
+
+    def test_offline_cuts_name_resolution_before_reading_the_head(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result(), _result("abc\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, offline=True)
+        state = _seed_sandbox_session(agent)
+        assert AGENT.RESOLV_CONF in sandbox.commands[0] and sandbox.commands[1] == "git rev-parse HEAD"
+        assert state.initial_head == "abc"
+
+    def test_a_seed_that_fails_after_borrowing_releases_the_sandbox(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result(stderr="read-only file system", return_code=1))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, offline=True)
+        with pytest.raises(RuntimeError, match="could not take the sandbox offline"):
+            _seed_sandbox_session(agent)
+        assert sandbox.disconnects == 1
+
+    def test_one_activation_replays_samples_then_prepares_the_worktree(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(
+            _result("abc\n"),
+            _result("file\n"),
+            _result("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n"),
+            _result("abc\n M f\n"),
+            _result("diff --git a/f b/f\n"),
+        )
+        agent, _ = _sandbox_agent(
+            monkeypatch,
+            sandbox_prefix_root,
+            sandbox,
+            record_git_state=True,
+            commit_worktree=True,
+            uncommit_worktree=True,
+        )
+        state = _seed_sandbox_session(agent)
+        uncommitted = []
+
+        async def uncommit(sb, base):
+            uncommitted.append(base)
+
+        object.__setattr__(agent, "_uncommit_worktree", uncommit)
+        response = _activate_sandbox(agent, state)
+        stats = _stats(response)
+        assert response.status != "failed"
+        assert (stats["forwards"], stats["submitted"], stats["worktree_patch"]) == (1, True, "diff --git a/f b/f\n")
+        head, replay, submit, git_state, patch, commit = sandbox.commands
+        assert (head, "ls" in replay, "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in submit) == (
+            "git rev-parse HEAD",
+            True,
+            True,
+        )
+        assert git_state.startswith("git rev-parse HEAD && git status") and "git diff --cached" in patch
+        assert "commit -q --no-verify" in commit and uncommitted == ["abc"]
+        with pytest.raises(AGENT.AgentSessionConflictError, match="one activation"):
+            _activate_sandbox(agent, state)
+
+    @pytest.mark.parametrize(
+        "failure, kind",
+        [
+            (ConnectionResetError("Connection reset by peer"), "transport_peer_drop"),
+            (SandboxExecResult(None, "execd failed to launch", 125, "sandbox"), "agent_run_error"),
+        ],
+    )
+    def test_a_sandbox_failure_fails_the_turn_before_any_git_step(
+        self, monkeypatch, sandbox_prefix_root, failure, kind
+    ):
+        """A command the sandbox could not run leaves a state no grade measures: the turn fails, unscored."""
+
+        class Failing(LentSandbox):
+            async def exec(self, command, timeout_s=None):
+                self.commands.append(command)
+                if command == "git rev-parse HEAD":
+                    return _result("abc\n")
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+
+        sandbox = Failing()
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox, record_git_state=True)
+        state = _seed_sandbox_session(agent)
+
+        async def must_not_touch_git(*args, **kwargs):
+            raise AssertionError("git step ran on the failed sandbox")
+
+        object.__setattr__(agent, "_git_state", must_not_touch_git)
+        object.__setattr__(agent, "_worktree_patch", must_not_touch_git)
+        with pytest.raises(AGENT.SandboxExecError) as error:
+            _activate_sandbox(agent, state, texts=())
+        assert error.value.failure_kind == kind
+
+    def test_close_releases_the_lent_sandbox_and_leaves_it_running(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result("abc\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        close = asyncio.run(agent._close_agent_session_state(_seed_sandbox_session(agent)))
+        assert (close.agent_session_id, close.cleanup_confirmed, close.resources_cookies) == (
+            "agent-session-0",
+            True,
+            None,
+        )
+        assert sandbox.disconnects == 1
+
+    def test_close_during_a_turn_stops_it_before_confirming_cleanup(self, monkeypatch, sandbox_prefix_root):
+        """A pending model call is cancelled and joined: no model call or git step runs after the close."""
+        sandbox = LentSandbox(_result("abc\n"), _result("file\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        state = _seed_sandbox_session(agent)
+        calls = []
+
+        async def scenario():
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def pending_generate(request, messages, body):
+                calls.append("model")
+                entered.set()
+                await release.wait()
+                return SUBMIT, False
+
+            object.__setattr__(agent, "_generate", pending_generate)
+            object.__setattr__(agent, "_agent_session_id_from_request", lambda request: "agent-session-0")
+            object.__setattr__(agent, "_require_agent_session", lambda session_id: state)
+            body = AGENT.NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
+            turn = asyncio.ensure_future(agent.responses(SimpleNamespace(cookies={}), body))
+            await entered.wait()
+            commands_at_close = list(sandbox.commands)
+            close = await agent._close_agent_session_state(state)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+            await asyncio.sleep(0)
+            return close, commands_at_close
+
+        close, commands_at_close = asyncio.run(scenario())
+        assert close.cleanup_confirmed is True and sandbox.disconnects == 1
+        assert calls == ["model"] and sandbox.commands == commands_at_close
+        again = asyncio.run(agent._close_agent_session_state(state))
+        assert again.cleanup_confirmed is True and sandbox.disconnects == 1
+        with pytest.raises(AGENT.AgentSessionConflictError, match="closing"):
+            _activate_sandbox(agent, state)
+
+    def test_a_turn_that_will_not_stop_leaves_cleanup_unconfirmed(self, monkeypatch, sandbox_prefix_root):
+        sandbox = LentSandbox(_result("abc\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        state = _seed_sandbox_session(agent)
+        monkeypatch.setattr(AGENT, "TURN_STOP_TIMEOUT_S", 0.05)
+
+        async def scenario():
+            async def stubborn():
+                while True:
+                    try:
+                        await asyncio.sleep(1)
+                    except asyncio.CancelledError:
+                        continue
+
+            state.turn = asyncio.ensure_future(stubborn())
+            await asyncio.sleep(0)
+            close = await agent._close_agent_session_state(state)
+            return close
+
+        loop = asyncio.new_event_loop()
+        try:
+            close = loop.run_until_complete(scenario())
+        finally:
+            for task in asyncio.all_tasks(loop):
+                task.cancel()
+            loop.close()
+        assert close.cleanup_confirmed is False and sandbox.disconnects == 1
+
+    def test_outside_a_session_the_agent_refuses(self):
+        agent = _bare_agent()
+        object.__setattr__(agent, "_agent_session_id_from_request", lambda request: None)
+        with pytest.raises(AGENT.HTTPException) as error:
+            asyncio.run(agent.responses(SimpleNamespace(), SimpleNamespace()))
+        assert error.value.status_code == 400 and "only in agent sessions" in error.value.detail
+
+    def test_a_context_overflow_is_still_verified(self, monkeypatch, sandbox_prefix_root):
+        """The overflow ends the turn on the rollout's state, which the Environment Server then grades."""
+        sandbox = LentSandbox(_result("abc\n"), _result("file\n"), _result("diff --git a/f b/f\n"))
+        agent, _ = _sandbox_agent(monkeypatch, sandbox_prefix_root, sandbox)
+        state = _seed_sandbox_session(agent)
+
+        async def post(**kwargs):
+            return SimpleNamespace()
+
+        async def refuse(response):
+            error = AGENT.ClientResponseError(request_info=None, history=(), status=400)
+            error.response_content = b"the model's context length is only 8192 tokens"
+            raise error
+
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=post))
+        object.__setattr__(agent, "url_path_for_request", lambda path, request: path)
+        monkeypatch.setattr(AGENT, "raise_for_status", refuse)
+        object.__setattr__(agent, "_agent_session_id_from_request", lambda request: "agent-session-0")
+        object.__setattr__(agent, "_require_agent_session", lambda session_id: state)
+        body = AGENT.NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
+        response = asyncio.run(agent.responses(SimpleNamespace(cookies={}), body))
+        stats = _stats(response)
+        assert response.status != "failed"
+        assert (stats["context_overflow"], stats["forwards"], stats["worktree_patch"]) == (
+            True,
+            1,
+            "diff --git a/f b/f\n",
+        )
+
+
+@pytest.mark.skipif(shutil.which("git") is None or shutil.which("bash") is None, reason="needs git and bash")
+@pytest.mark.parametrize("prior_commit", [False, True])
+@pytest.mark.parametrize("reject_commit", [False, True])
+def test_required_commit_with_real_git(tmp_path, monkeypatch, reject_commit, prior_commit):
+    """A successful commit leaves the candidate's work committed; a rejected one is declared a counted zero.
+
+    `prior_commit`: the candidate committed a fix itself before the required commit was rejected. A
+    committed-only verifier would pass it, so the counted zero must not depend on what HEAD holds.
+    """
+    repo = LentRepo(tmp_path / "repo")
+    repo.cwd.mkdir()
+    initialized = repo.run("git init -q && printf base > tracked && git add tracked && git commit -qm base")
+    assert initialized.returncode == 0, initialized.stderr
+    assert repo.run("git config user.name seed && git config user.email seed@example.com").returncode == 0
+    repo.ENV = {"PATH": os.environ["PATH"]}
+    prefixes = tmp_path / "prefixes"
+    prefixes.mkdir()
+    (prefixes / "row-0.json").write_text(json.dumps(BACKTICKS_SPEC))
+    agent, _ = _sandbox_agent(monkeypatch, prefixes, repo, commit_worktree=True, uncommit_worktree=True)
+    state = _seed_sandbox_session(agent)
+
+    def edit():
+        """The candidate's work: a staged edit and a new file, maybe its own commit, maybe a broken identity."""
+        (repo.cwd / "tracked").write_text("candidate change")
+        if prior_commit:
+            assert repo.run("git commit -qam fix").returncode == 0
+        (repo.cwd / "new-file").write_text("untracked change")
+        if reject_commit:
+            assert repo.run("git config --local user.name ''").returncode == 0
+
+    async def uncommit(sandbox, base):
+        """Only a successful commit permits later Git mutations."""
+        assert not reject_commit
+
+    object.__setattr__(agent, "_uncommit_worktree", uncommit)
+    response = _activate_sandbox(agent, state, before_generate=edit)
+    stats = _stats(response)
+    if reject_commit:
+        assert response.status == "failed"
+        assert response.model_extra["failure_outcome_action"] == "count_as_zero"
+        assert json.loads(response.metadata[AGENT.AGENT_OUTCOME_METADATA_KEY])["failure_kind"] == (
+            "git_worktree_commit_rejected"
+        )
+        assert "worktree commit rejected" in stats["failure_reason"]
+    else:
+        assert response.status != "failed" and "failure_kind" not in stats
+        assert repo.run("git show HEAD:tracked").stdout == "candidate change"
+        assert repo.run("git show HEAD:new-file").stdout == "untracked change"
+
+
+@pytest.mark.parametrize(
+    "failure,kind",
+    [
+        (_result(stderr="provider error", error_type="sandbox"), "provider_request_failed"),
+        (_result(stderr="empty provider error marker", error_type=""), "provider_request_failed"),
+        (_result(stderr="timed out", error_type="timeout"), "provider_io_timeout"),
+        (ConnectionResetError("peer reset"), "transport_peer_drop"),
+        (RuntimeError("provider error"), "provider_request_failed"),
+        (TimeoutError("commit timed out"), "provider_io_timeout"),
+    ],
+)
+def test_failed_required_commit_reports_a_classified_failure(monkeypatch, tmp_path, failure, kind):
+    """A failed commit never produces an ordinary score: the turn fails with its cause, for the outcome policy."""
+    response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, failure)
+    assert response.status == "failed"
+    assert json.loads(response.metadata[AGENT.AGENT_OUTCOME_METADATA_KEY])["failure_kind"] == kind
+    assert (stats["exec_errors"], stats["failure_kind"], stats["failure_outcome_action"]) == (1, kind, "fail")
+    assert "worktree commit failed" in stats["failure_reason"]
+    report = response.model_extra["failure_report"]
+    selected = report["events"][report["failure_id"]]
+    # The event an Environment Server checks against the outcome: same kind, the agent's commit operation.
+    assert (selected["boundary"], selected["operation"], selected["failure_kind"]) == (
+        "agent",
+        "agent.git_worktree_commit",
+        kind,
+    )
+    assert "failure_outcome_action" not in response.model_extra
+
+
+def test_successful_required_commit_completes():
+    """A successful commit remains available to committed-only collectors."""
+    sandbox = FakeSandbox(_result())
+    asyncio.run(_bare_agent()._commit_worktree(sandbox))
+    assert len(sandbox.commands) == 1
+    assert "git add -A" in sandbox.commands[0]
+
+
+def _commit_policy_config(**overrides):
+    """Validate a real prefix-agent configuration with optional policy overrides."""
+    return AGENT.PrefixPassKAgentConfig(
+        name="agent",
+        host="127.0.0.1",
+        port=0,
+        entrypoint="app.py",
+        resources_server={"type": "resources_servers", "name": "resources"},
+        model_server={"type": "responses_api_models", "name": "model"},
+        **overrides,
+    )
+
+
+def _run_commit_attempt(monkeypatch, root, failure, *, policy=None):
+    """A session turn whose required commit fails with `failure`; returns (response, stats, observed report)."""
+    from nemo_gym.core import RequestFailureLog
+
+    (root / "row-0.json").write_text(json.dumps(BACKTICKS_SPEC))
+    commits = []
+
+    class Committing(LentSandbox):
+        async def exec(self, command, timeout_s=None):
+            self.commands.append(command)
+            if "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT" in command:
+                return _result("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT\n")
+            if "commit -q --no-verify" not in command:
+                return _result("abc\n" if command == "git rev-parse HEAD" else "")
+            commits.append(command)
+            if isinstance(failure, Exception):
+                raise failure
+            return failure
+
+    agent, _ = _sandbox_agent(
+        monkeypatch,
+        root,
+        Committing(),
+        commit_worktree=True,
+        uncommit_worktree=True,
+        outcome_policy=policy or _commit_policy_config().outcome_policy,
+    )
+    state = _seed_sandbox_session(agent)
+
+    async def uncommit(*args):
+        """Reject mutations following any failed commit, independent of the selected outcome."""
+        raise AssertionError("uncommit after a failed required commit")
+
+    object.__setattr__(agent, "_uncommit_worktree", uncommit)
+    with RequestFailureLog.capture() as log:
+        response = _activate_sandbox(agent, state)
+    assert len(commits) == 1
+    return response, _stats(response), log.report
+
+
+@pytest.mark.parametrize("action", ["count_as_zero", "fail"])
+def test_commit_rejection_policy_is_saved_with_failure_report(monkeypatch, tmp_path, action):
+    """A configured rejection decision survives JSON persistence, and only count_as_zero is declared."""
+    from nemo_gym.core import FailureReportRow
+
+    policy = _commit_policy_config(
+        outcome_policy={
+            "by_stage": {"verification": {"by_failure_kind": {"git_worktree_commit_rejected": action}}},
+        }
+    ).outcome_policy
+    response, stats, observed = _run_commit_attempt(
+        monkeypatch, tmp_path, _result(return_code=128, stderr="identity rejected"), policy=policy
+    )
+    assert (response.status, stats["failure_outcome_action"]) == ("failed", action)
+    assert response.model_extra.get("failure_outcome_action") == (action if action == "count_as_zero" else None)
+    assert stats["failure_outcome_attribution"] == "model"
+    report = FailureReportRow.report(stats)
+    event = report.events[report.failure_id]
+    assert (event.boundary, event.failure_kind, event.stage, event.operation) == (
+        "agent",
+        "git_worktree_commit_rejected",
+        "verification",
+        "agent.git_worktree_commit",
+    )
+    assert event.failure_reason.endswith("identity rejected")
+    assert observed.events[event.event_id] == event
+
+
+def test_rejection_attribution_is_independent_of_action(monkeypatch, tmp_path):
+    """A benchmark may keep the counted zero while explicitly declining responsibility attribution."""
+    policy = _commit_policy_config(
+        outcome_policy={
+            "classification": {
+                "by_stage": {"verification": {"by_failure_kind": {"git_worktree_commit_rejected": "unknown"}}}
+            },
+        }
+    ).outcome_policy
+    response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, _result(return_code=1), policy=policy)
+    assert response.model_extra["failure_outcome_action"] == "count_as_zero"
+    assert response.model_extra["failure_outcome_attribution"] == "unknown"
+    assert (stats["failure_outcome_action"], stats["failure_outcome_attribution"]) == ("count_as_zero", "unknown")
+
+
+@pytest.mark.parametrize("stage", [None, "agent", "seed", "verification"])
+def test_provider_commit_failure_preserves_identity_stage_and_explicit_causes(monkeypatch, tmp_path, stage):
+    """Forwarded provider events keep their identity and causes in the failed turn's report."""
+    from nemo_gym.core import FailureBoundary, FailureReport, NgFailureEvent, SandboxFailureDetails, failure_report_for
+
+    cause = NgFailureEvent(
+        boundary=FailureBoundary.SANDBOX,
+        failure_kind="provider_io_timeout",
+        failure_reason="status read timed out",
+        operation="status",
+        stage=stage,
+    )
+    provider = NgFailureEvent(
+        boundary=FailureBoundary.SANDBOX,
+        failure_kind="provider_unavailable",
+        http_status=503,
+        failure_reason="backend unavailable",
+        operation="exec",
+        stage=stage,
+        details=SandboxFailureDetails(provider="docker", sandbox_id="sandbox-id", provider_status_reason="missing"),
+    )
+    provider.__cause__ = cause
+    original = failure_report_for(provider)
+    response, stats, observed = _run_commit_attempt(monkeypatch, tmp_path, provider)
+    assert (response.status, stats["failure_outcome_action"], stats["failure_kind"]) == (
+        "failed",
+        "fail",
+        "provider_unavailable",
+    )
+    assert stats["failure_outcome_attribution"] == "evaluation"
+    report = FailureReport.model_validate(response.model_extra["failure_report"])
+    root = report.events[report.failure_id]
+    assert (root.boundary, root.operation, root.stage, root.cause_id) == (
+        "agent",
+        "agent.git_worktree_commit",
+        stage or "verification",
+        provider.event_id,
+    )
+    for event_id, event in original.events.items():
+        assert report.events[event_id] == observed.events[event_id] == event
+    assert provider.__cause__ is cause and provider.stage == stage
+
+
+def test_known_origin_selects_agent_policy_instead_of_verification_policy(monkeypatch, tmp_path):
+    """An agent-stage event caught during commit preparation still uses its originating policy."""
+    from nemo_gym.core import NgFailureEvent
+
+    policy = _commit_policy_config(
+        outcome_policy={
+            "by_stage": {"agent": {"by_failure_kind": {"provider_unavailable": "count_as_zero"}}},
+        }
+    ).outcome_policy
+    failure = NgFailureEvent(
+        boundary="sandbox",
+        failure_kind="provider_unavailable",
+        failure_reason="agent operation failed",
+        stage="agent",
+    )
+    response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, failure, policy=policy)
+    assert (response.model_extra["failure_outcome_action"], stats["failure_outcome_action"]) == (
+        "count_as_zero",
+        "count_as_zero",
+    )
+    assert stats["failure_outcome_attribution"] == "evaluation"
+
+
+@pytest.mark.parametrize("stage", ["agent", "seed", "verification", "cleanup"])
+@pytest.mark.parametrize("action", ["retry", "verify"])
+def test_commit_policy_rejects_unsupported_actions(stage, action):
+    """The commit boundary cannot retry uncertain commands or select an unimplemented action."""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="supports only fail and count_as_zero"):
+        _commit_policy_config(outcome_policy={"by_stage": {stage: {"default_action": action}}})
+
+
+def test_default_commit_policy_does_not_inherit_verifier_or_oom_retry_rules(monkeypatch, tmp_path):
+    """An empty or partial override retains commit defaults instead of shared verifier retries."""
+    from nemo_gym.core import NgFailureEvent
+
+    policy = _commit_policy_config(
+        outcome_policy={"classification": {"by_status_code": {429: "unknown"}}}
+    ).outcome_policy
+    failure = NgFailureEvent(
+        boundary="sandbox",
+        failure_kind="provider_oom_killed",
+        failure_reason="OOM during preparation",
+        stage="verification",
+    )
+    response, stats, _ = _run_commit_attempt(monkeypatch, tmp_path, failure, policy=policy)
+    assert (response.status, stats["failure_outcome_action"]) == ("failed", "fail")
+    rejection, rejected, _ = _run_commit_attempt(monkeypatch, tmp_path, _result(return_code=128), policy=policy)
+    assert (rejected["failure_outcome_action"], rejected["failure_outcome_attribution"]) == ("count_as_zero", "model")
