@@ -13,6 +13,10 @@ Invalid credential configuration is rejected separately from scoring. When the e
 model fails (the sandbox does not start, a task tool is missing, or a service has quota/TLS/server errors),
 the rollout still runs but its verify response
 sets ``mask_sample`` with a ``mcp_atlas:<kind>`` ``failure_kind``.
+
+With ``expose_tools_over_mcp`` the same tool route is also served over MCP, for harnesses that take their tools
+from an MCP grant: every tool of ``tool_catalog_path``, with its description and input schema, and each rollout's
+token lists only its task's ``enabled_tools``.
 """
 
 from __future__ import annotations
@@ -22,10 +26,11 @@ import contextlib
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, Any, ClassVar, Literal
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr
+from pydantic import BeforeValidator, ConfigDict, Field, PositiveFloat, PositiveInt, PrivateAttr, field_validator
 
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import ModelServerRef
@@ -88,6 +93,9 @@ else:
 logger = logging.getLogger(__name__)
 
 DEFAULT_BACKEND = "scale_live"
+SERVER_DIR = Path(__file__).resolve().parent
+# The catalog prepare.py builds the scale_live rows from: every tool the agent-environment image serves.
+BUNDLED_TOOL_CATALOG = SERVER_DIR / "tool_catalog.json"
 EMPTY_RESULT = "success"
 # Failure kinds, most severe first. The first group means the rollout had no working environment and is
 # always masked; the second is masked when mask_service_errors is set. The third is recorded in
@@ -125,6 +133,10 @@ class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
     # a program that never ends, for example one that waits on its standard input, holds the call until this.
     tool_call_timeout_s: PositiveFloat = 60
     max_tool_calls: PositiveInt = 100
+    # The tools served over MCP when expose_tools_over_mcp is set: a catalog of {name, description, inputSchema}
+    # entries under "tools", as tool_catalog.json. Unset or blank is the bundled catalog; a relative path is
+    # resolved against the Gym checkout, not the server's working directory.
+    tool_catalog_path: Optional[str] = None
     judge_model_server: ModelServerRef
     judge_max_tokens: PositiveInt | None = None
     judge_max_concurrency: PositiveInt = 64
@@ -136,6 +148,12 @@ class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
     reward_mode: Literal["pass", "coverage"] = "pass"
     mask_service_errors: bool = True
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
+
+    @field_validator("tool_catalog_path")
+    @classmethod
+    def _blank_catalog_is_unset(cls, value: Optional[str]) -> Optional[str]:
+        # A blank ${oc.env:...} would otherwise name the working directory.
+        return value if value is None or value.strip() else None
 
 
 class MCPAtlasSeedSessionRequest(BaseSeedSessionRequest):
@@ -201,6 +219,18 @@ def tool_output_text(body: Any) -> str:
 SAVED_ENVIRONMENT_KEY = "mcp_atlas_environment"
 
 
+def tool_catalog_file(path: Optional[str]) -> Path:
+    """The catalog file ``tool_catalog_path`` names: the bundled one when unset, else an existing file."""
+    if path is None:
+        return BUNDLED_TOOL_CATALOG
+    candidate = Path(path).expanduser()
+    if not candidate.is_absolute():
+        candidate = SERVER_DIR.parents[1] / candidate
+    if not candidate.is_file():
+        raise ValueError(f"mcp_atlas tool_catalog_path {path!r} is not a file (resolved to {candidate})")
+    return candidate
+
+
 def saved_environment(
     body: MCPAtlasVerifyRequest,
 ) -> tuple[list[tuple[str, str]], int, dict[str, Any] | None] | None:
@@ -258,6 +288,21 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
         # Registered last, so the protocol routes above match first.
         app.post("/{tool_name}")(self.call_tool)
         return app
+
+    def mcp_tools(self, harvested: list[Any], catchall: Any) -> list[Any]:
+        """Serve the catalog's tools over MCP through the tool route, with their descriptions and input schemas."""
+        if catchall is None:
+            return []
+        catalog = json.loads(tool_catalog_file(self.config.tool_catalog_path).read_text())
+        return [
+            catchall.tool(tool["name"], tool.get("inputSchema") or None, tool.get("description") or "")
+            for tool in catalog["tools"]
+        ]
+
+    def mcp_allowed_tools_for_session(self, seed_body: dict[str, Any]) -> Optional[list[str]]:
+        """A rollout's MCP token lists only its task's tools; a row without them gets none."""
+        tools = (seed_body.get("verifier_metadata") or {}).get("enabled_tools")
+        return [tool for tool in tools if isinstance(tool, str)] if isinstance(tools, list) else []
 
     async def _start_reaper(self) -> None:
         if self._reaper is None:
