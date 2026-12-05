@@ -33,6 +33,8 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
     `AGENTS.md`. Atom re-reads `AGENTS.md` whenever the file changes, so a change made while a session runs is
     visible to that session.
   - Gym's result describes the last session: its response id, output items and conversation.
+  - The response metadata reports `harness_phases_run` and `harness_between_phases_calls`, so the harness's
+    own actions can be checked from Gym's records.
 
 ## Execution modes
 
@@ -96,6 +98,9 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
   uv pip install --python .venv-host/bin/python --no-deps \
       -e <labs-OO-Agents>/packages/nooa-bench -e <labs-OO-Agents>/packages/nooa-atom
   ```
+
+  Gym builds each server's own environment from the pins when it starts the servers (`gym env start`,
+  `gym eval run`), so install the two packages into that environment as well, not only into `.venv-host`.
 
   Those two are enough for embedded mode when the checkout is on the pinned NOOA commit. For sandboxed mode with the
   built runtime, install all four NOOA packages from the one checkout (add the repository root and
