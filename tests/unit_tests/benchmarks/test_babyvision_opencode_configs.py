@@ -15,12 +15,11 @@ from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServer,
     SingleAgentTurnLegacyEnvironmentServerConfig,
 )
-from nemo_gym.client import ServerClient
+from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ConfigMissingValuesError
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.data import TrainDataProcessor
-from nemo_gym.data.dataset_preparation import TrainDataProcessorConfig
+from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
+from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
 from responses_api_agents.pi_agent.app import PiAgent, PiAgentConfig
 
 
