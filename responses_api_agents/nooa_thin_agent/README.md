@@ -1,0 +1,92 @@
+# nooa_thin_agent
+
+A thin agent server that runs any NOOA agent in a NeMo Gym rollout. Gym owns the sandbox, the model server and its
+capture, the task data, verification and deadlines. NOOA owns the episode: the agent server writes one payload, NOOA's
+own worker (`nooa_bench.gym_worker`) runs the agent, and the agent server reads one result.
+
+This is a spike, built next to `nooa_agent` for comparison. It is not on Gym main.
+
+## Choosing the agent
+
+The agent is configuration. `agent` is `module:Class` of a NOOA agent; `agent_kwargs` go to its constructor.
+
+```yaml
+agent: nooa_bench.gym:ShellAgent          # a plain NOOA agent with one shell tool
+agent: nooa_atom.gym:AtomHarness          # Atom, one session per rollout
+agent: nooa_atom.gym:AtomPhases           # Atom, one fresh session per phase of the task, on one workspace
+agent_kwargs: {turn_method: handle_batch}
+```
+
+An agent needs a constructor that takes `llm`, and an `async def solve(self, task: str)` method. The constructor also
+receives `run_command` (a shell into the task workspace) and `workdir` when it names them.
+
+- **`AtomHarness`** runs under Atom's benchmark policy when `agent_kwargs` carries `benchmark_policy`,
+  `experimental_done_reflection` and `benchmark_allow_session_titles`. The policy receipt is written next to the
+  result.
+- **`AtomPhases`** splits the task text at `separator` (default `\n---PHASE---\n`). A later session starts with an
+  empty conversation and sees only what earlier sessions left in the workspace. It runs without a benchmark policy.
+
+## Execution modes
+
+| Mode | Where NOOA runs | Shell commands |
+|---|---|---|
+| `embedded` | In the agent server's process | Through Gym's sandbox `exec` |
+| `sandboxed` | In the task sandbox, as `python -m nooa_bench.gym_worker` on a staged runtime | Locally in the sandbox |
+
+Both modes build the same payload and run the same NOOA code (`nooa_bench.gym_worker.run_payload`).
+
+## Environment tools
+
+A resources server's tools reach the agent as direct HTTP tool grants. The worker turns them into one NOOA skill, a
+method per tool:
+
+- a tool-calling agent such as `ShellAgent` gets them as function tools;
+- a code-writing agent such as Atom calls them from its cells: `await self.gym.<tool>(...)`.
+
+Under Atom's benchmark policy the receipt names the tools. A tool that cannot be bound is refused, never dropped.
+
+## What Gym gets back
+
+- **Model calls:** every call goes to Gym's model server with the rollout's session header, so Gym's capture is the
+  record. The response carries the root agent's last completed response id.
+- **Tool calls:** one observation per tool call or code cell. A cell's output is the result the model was shown.
+- **Context compaction:** one `ContextCompactionObservation` per collapse of an agent's history: a summarizer's
+  (linked to its helper model call, which is not a policy turn), the agent's own `self.events.collapse()`, or a runtime
+  policy.
+- **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
+
+## Setup
+
+- Python 3.13.14 or later, and uv 0.13.4 or later.
+- `uv sync --no-dev` in this directory builds the environment from `pyproject.toml` and `uv.lock`. The lock keeps
+  fastapi 0.165.0 with OpenTelemetry 1.45.2; fastapi 0.165.1 with OpenTelemetry 1.46 fails at request time.
+- A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
+  `exclude-newer` setting breaks Gym's install.
+- **Spike only:** the worker changes this agent needs are on the local NOOA branch `spike/gym-worker-compaction`,
+  not on NOOA main. Install them over the pinned packages:
+
+  ```bash
+  uv pip install --python .venv-host/bin/python --no-deps \
+      -e <labs-OO-Agents>/packages/nooa-bench -e <labs-OO-Agents>/packages/nooa-atom
+  ```
+
+## Checks
+
+```bash
+# unit tests
+.venv-host/bin/python -m pytest responses_api_agents/nooa_thin_agent/tests \
+    --ignore=responses_api_agents/nooa_thin_agent/tests/test_budget_stop.py
+
+# conformance, from the repository root; use a new output directory each time
+.venv-host/bin/python -m scripts.run_harness_conformance --harness nooa_thin --gate-tier P1 --output <new dir>
+NOOA_THIN_CONFORMANCE_AGENT=atom        ...   # Atom
+NOOA_THIN_CONFORMANCE_AGENT=atom_tools  ...   # Atom with only the environment's HTTP tool
+```
+
+Each of the three passes all nine scenarios at gate P1 in embedded mode.
+
+## Not done yet
+
+- Conformance in `sandboxed` mode, and `tests/test_budget_stop.py`, which predates Gym's shell process supervisor.
+- The result file stores every request body, so it grows with the square of the rollout's length.
+- A cluster comparison against `nooa_agent`, and a check that training capture (token ids) is complete.
