@@ -14,6 +14,8 @@ from pathlib import Path
 from string import ascii_letters, digits
 from typing import Iterator
 
+from nemo_gym.trajectory.row_media import restore_row_media, row_media_dirs
+
 from . import __version__
 from .checker import NAMES, PROFILE, EvidenceScope, PayloadsUnresolved, inspect_record, unresolved_payload_refs
 from .contracts import SCHEMA_VERSION
@@ -90,6 +92,10 @@ def inspect_bundle(
             )
         bundle = matches[0]
     sources = [bundle]
+    # Images a row keeps by reference (`row_media: reference`) come back from the capture dir given, or from the
+    # directories the run's saved config names; requests it keeps by reference only from the capture dir given, whose
+    # capture files are part of this report's sources.
+    media_capture_dirs = [capture_dir] if capture_dir is not None else row_media_dirs(bundle)[0]
     capture_dirs: list[Path] = []
     if capture_dir is not None:
         if not capture_dir.is_dir():
@@ -117,6 +123,12 @@ def inspect_bundle(
         with (temporary / "evidence_results.jsonl").open("w") as handle:
             for line, record in json_rows(bundle):
                 record = _with_resolved_payloads(record, capture_dirs)
+                # A row written with `row_media: reference` gets its images back from the run's blob directories.
+                # Each blob is checked against the SHA-256 the row names, so the rollouts file's hash in `sources`
+                # binds the media too: other or changed media fails here instead of reusing this report id.
+                record = restore_row_media(
+                    record, capture_dirs=media_capture_dirs, rollouts_dir=bundle.parent, in_place=True
+                )
                 try:
                     result = inspect_record(record, source=f"{bundle.name}:{line}", scope=scope)
                 except PayloadsUnresolved as exc:

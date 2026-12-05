@@ -33,7 +33,6 @@ import hashlib
 import logging
 import math
 import os
-import re
 import threading
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -41,6 +40,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 import orjson
+
+from nemo_gym.utils.data_url_blobs import (  # noqa: F401  (BLOB_DIR_NAME, BLOB_MIN_CHARS: this module's interface)
+    BLOB_DIR_NAME,
+    BLOB_MIN_CHARS,
+    DATA_URL_PATTERN,
+    SHA256_HEX_PATTERN,
+    extract_data_urls,
+    make_blob_names_durable,
+    write_blob,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -50,9 +59,6 @@ CaptureFormat = Literal["full", "delta"]
 CAPTURE_FORMAT_KEY = "capture_format"
 # Starts at 2: captures written by this format before it was upstreamed already carry it, and stay readable.
 DELTA_FORMAT_VERSION = 2
-BLOB_DIR_NAME = "blobs"
-# Shorter data URLs (icons, tiny crops) are cheaper inline than as a file.
-BLOB_MIN_CHARS = 1024
 # The request fields that hold a conversation's history, by dialect: Responses, then Chat and Messages.
 HISTORY_KEYS = ("input", "messages")
 
@@ -66,8 +72,6 @@ _RECENT_ROLLOUTS = 1024
 _DIGEST_SIZE = 16
 # Request fields other than the history are inherited from the base when equal and at least this long.
 _INHERIT_MIN_CHARS = 256
-_DATA_URL = re.compile(r"data:[\w.+-]+/[\w.+-]+[;,]")
-_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class CaptureDecodeError(ValueError):
@@ -176,12 +180,12 @@ class DeltaCaptureWriter:
             if inherited:
                 spec["inherited_keys"] = inherited
         blobs: list[list[Any]] = []
-        line = _extract_blobs(line, [], blobs)
+        line = extract_data_urls(line, [], blobs)
         if blobs:
             directory = self._blob_root / rollout_id
             for _, digest, text in blobs:
-                _write_blob(directory, digest, text)
-            _make_blob_names_durable(directory)
+                write_blob(directory, digest, text)
+            make_blob_names_durable(directory)
             spec["blobs"] = [[path, digest] for path, digest, _ in blobs]
         line[CAPTURE_FORMAT_KEY] = spec
         return orjson.dumps(line, default=str, option=orjson.OPT_APPEND_NEWLINE)
@@ -249,92 +253,6 @@ def _line_starts_with_call(fd: int, call: _WrittenCall) -> bool:
     except OSError:
         return False
     return head.startswith(b"{") and orjson.dumps(call.model_call_id) in head
-
-
-def _extract_blobs(value: Any, path: list[Any], blobs: list[list[Any]]) -> Any:
-    """``value`` with large data URLs replaced by ``None``; appends ``[path, sha256, text]`` per replacement.
-
-    Containers are copied only where something inside them changed, so the caller's exchange is never modified.
-    """
-    if isinstance(value, str):
-        if len(value) >= BLOB_MIN_CHARS and _DATA_URL.match(value):
-            blobs.append([list(path), hashlib.sha256(value.encode("utf-8")).hexdigest(), value])
-            return None
-        return value
-    if isinstance(value, dict):
-        changed: dict[str, Any] | None = None
-        for key, item in value.items():
-            if not isinstance(item, (str, dict, list)):
-                continue
-            path.append(key)
-            replaced = _extract_blobs(item, path, blobs)
-            path.pop()
-            if replaced is not item:
-                changed = changed if changed is not None else dict(value)
-                changed[key] = replaced
-        return changed if changed is not None else value
-    if isinstance(value, list):
-        changed_list: list[Any] | None = None
-        for index, item in enumerate(value):
-            if not isinstance(item, (str, dict, list)):
-                continue
-            path.append(index)
-            replaced = _extract_blobs(item, path, blobs)
-            path.pop()
-            if replaced is not item:
-                changed_list = changed_list if changed_list is not None else list(value)
-                changed_list[index] = replaced
-        return changed_list if changed_list is not None else value
-    return value
-
-
-def _write_blob(directory: Path, digest: str, text: str) -> bool:
-    """Write a blob once and atomically; True when this call wrote it.
-
-    The blob's own data is fsynced here. Its name is durable once the caller fsyncs ``directory`` and its parents
-    (``_make_blob_names_durable``), which it does before writing a line that names the blob, so such a line never
-    names a partial or missing file.
-    """
-    target = directory / digest
-    if target.exists():
-        return False
-    temporary = directory / f".{digest}.{os.getpid()}.{threading.get_ident()}.tmp"
-    try:
-        handle = temporary.open("wb")
-    except FileNotFoundError:
-        # The rollout's first blob: create its directory only then.
-        directory.mkdir(parents=True, exist_ok=True)
-        handle = temporary.open("wb")
-    try:
-        with handle:
-            handle.write(text.encode("utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    return True
-
-
-def _make_blob_names_durable(directory: Path) -> None:
-    """Fsync a rollout's blob directory and its two parents before a line names its blobs.
-
-    Every time, whatever this writer did before: a blob found already there may be left by a write whose directory
-    fsync failed, and the directory itself may be new (deleted and recreated for a retry, or created by a writer that
-    crashed before its own fsyncs). A failed fsync raises, so the line is not appended.
-    """
-    _fsync_directory(directory.parent.parent)
-    _fsync_directory(directory.parent)
-    _fsync_directory(directory)
-
-
-def _fsync_directory(directory: Path) -> None:
-    directory_fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
 
 
 class CaptureReader:
@@ -432,7 +350,7 @@ class CaptureReader:
         return line
 
     def _blob(self, digest: Any) -> str:
-        if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+        if not isinstance(digest, str) or not SHA256_HEX_PATTERN.fullmatch(digest):
             raise CaptureDecodeError(f"malformed blob digest {digest!r}")
         text = self._blobs.get(digest)
         if text is None:
@@ -537,7 +455,7 @@ def _value_key(value: Any) -> str:
 def _media_as_digests(value: Any) -> Any:
     """``value`` with each data URL a delta line would store as a blob replaced by ``sha256:<digest>``."""
     if isinstance(value, str):
-        if len(value) >= BLOB_MIN_CHARS and _DATA_URL.match(value):
+        if len(value) >= BLOB_MIN_CHARS and DATA_URL_PATTERN.match(value):
             return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
         return value
     if isinstance(value, dict):
@@ -596,7 +514,7 @@ class CaptureOpeningReader:
                 path, digest = entry
                 if not all(isinstance(step, str) or type(step) is int for step in path):
                     raise CaptureDecodeError(f"malformed blob path {path!r}")
-                if not isinstance(digest, str) or not _SHA256_HEX.fullmatch(digest):
+                if not isinstance(digest, str) or not SHA256_HEX_PATTERN.fullmatch(digest):
                     raise CaptureDecodeError(f"malformed blob digest {digest!r}")
                 if _in_opening(path, request, extended=key if shared else None):
                     # The image counts by the digest its blob is named by, as ``opening_key`` counts it inline.
