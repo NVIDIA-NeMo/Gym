@@ -22,6 +22,7 @@ from nemo_gym.environment.in_process import (
     plan_benchmark,
     planning,
     serve_benchmark,
+    serving,
     task_runner,
 )
 from nemo_gym.environment.in_process import overrides as override_checks
@@ -33,6 +34,13 @@ from nemo_gym.server_runtime.supervisor.server_supervisor import ServerSpinupTim
 
 
 HEAD = BaseServerConfig(host="127.0.0.1", port=4242)
+
+
+@pytest.fixture(autouse=True)
+def benchmarks_compose_their_own_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests name benchmark config files that do not exist; Harbor-backed ones are in test_in_process_harbor."""
+    monkeypatch.setattr(planning, "resolve_harbor_benchmark", lambda benchmark: None)
+    monkeypatch.setattr(serving, "resolve_harbor_benchmark", lambda benchmark: None)
 
 
 def _row(task_id: str, prompt: str = "solve it") -> dict:
@@ -805,6 +813,13 @@ class TestServeBenchmark:
         }
         assert _FakeServerSupervisor.shut_down == 1
         assert sys.argv == ["gym", "unrelated=1"]
+
+    def test_an_artifacts_dir_is_refused_for_a_benchmark_without_a_harbor_target(self, tmp_path: Path) -> None:
+        with pytest.raises(ConfigError, match="artifacts_dir applies to a Harbor-backed benchmark"):
+            with serve_benchmark("bench", artifacts_dir=tmp_path):
+                pass
+
+        assert _FakeServerSupervisor.started_with is None
 
     def test_the_registry_port_is_set_in_the_config(self) -> None:
         with serve_benchmark("bench", registry_port=5555):

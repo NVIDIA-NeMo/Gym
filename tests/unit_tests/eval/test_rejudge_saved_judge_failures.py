@@ -13,7 +13,9 @@ import pytest
 from nemo_gym import rollout_reverification
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.eval.rollout_reverification import (
+    OutputPaths,
     RolloutReverificationConfig,
+    _prepare_payloads,
     bind_judge_failures,
     due_judge_failures,
     rejudge_saved_judge_failures,
@@ -27,6 +29,7 @@ from nemo_gym.rollouts.rollout_records import (
 )
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for
 from nemo_gym.rollouts.rollout_store import RolloutStore
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 from tests.unit_tests.rollouts.test_rollout_store import snapshot
 
 
@@ -162,6 +165,60 @@ def test_a_rejudgment_that_fails_again_spends_a_failure_attempt(tmp_path, classe
     assert RolloutStore.read(output)._state.failure_count(identity) == spent + 1
 
 
+def test_a_rejudgment_that_fails_again_is_saved_once_without_inline_media(tmp_path):
+    media = {"ng_agent_observations": {"records": [{"conversation": [{"content": [{"image_url": DATA_URL}]}]}]}}
+    output, _ = _run(tmp_path, judge_failures=1, evidence=media)
+    # The judge failure as the run saved it, which is what a re-judging pass binds.
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["ng_agent_observations"]["records"][0]["conversation"][0]["content"][0]["image_url"] == REFERENCE
+    identity = logical_rollout_id(failure)
+    with RolloutStore.open_for_rejudgment(output) as store:
+        pending = store.admit_rejudgment(failure)
+        # The verifier's reply echoes the task's request, image included.
+        again = failure | {
+            "_ng_failure_id": "judge-0-again",
+            "responses_create_params": request_with(DATA_URL),
+            "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+            "_ng_rejudge_operation_id": pending.operation_id,
+            "_ng_rejudge_admitted_at": pending.admitted_at,
+        }
+        assert store.record_rejudgment(failure, again)
+        # A pass that runs again after an interruption finds the settlement already saved.
+        assert store.record_rejudgment(failure, again) is False
+        store.close_rejudgment(identity, pending.operation_id)
+
+    [settled] = RolloutStore.read(output).failures()
+    assert settled["_ng_failure_id"] == "judge-0-again"
+    assert settled["responses_create_params"] == request_with(REFERENCE)
+
+
+def test_a_judge_failure_is_judged_again_with_its_full_input(tmp_path):
+    # A judge that reads the task's image gets it from the materialized inputs, not from the shortened failure row.
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    output = tmp_path / "rollouts.jsonl"
+    with RolloutStore.start_or_resume(
+        output, lambda: (rows, RunManifest.create(source, rows, {}, {})), resume=False
+    ) as store:
+        [row] = store.pending()
+        store.record_dispatch(row)
+        store.record_outcome(row | {"_ng_failure_class": "judge_failed", "_ng_failure_id": "j-0", "response": ANSWER})
+    [failure] = RolloutStore.read(output).failures()
+    assert failure["responses_create_params"] == request_with(REFERENCE)
+
+    [payload] = _prepare_payloads(
+        materialized_path_for(output),
+        output,
+        OutputPaths(output=tmp_path / "out.jsonl", failures=tmp_path / "out_failures.jsonl"),
+        resume_from_cache=False,
+        selected_rollouts=[failure],
+    )
+
+    assert payload["responses_create_params"] == request_with(DATA_URL)
+    assert payload["response"] == ANSWER
+
+
 @pytest.mark.parametrize("classes", JUDGE_CLASSES)
 def test_a_spent_judge_failure_is_refused_whichever_class_names_it(tmp_path, monkeypatch, classes):
     """The budget check is the binding's other single-field comparison, which neither case above reaches."""
@@ -294,6 +351,61 @@ def test_a_judge_failure_of_either_class_binds_its_rejudgment_and_a_repeat_failu
     assert is_rejudgment_failure_of(failure, again)
     classless = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")}
     assert not is_rejudgment_failure_of(classless, again)  # a classless saved result is not a judge failure
+
+
+# A saved answer with usage, as the response schema of the collecting run wrote it.
+USAGE_ANSWER = ANSWER | {
+    "usage": {"input_tokens": 3, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 2}
+}
+
+
+def _reparsed(answer: dict) -> dict:
+    """``answer`` as a newer response schema parses it again: two fields the saved answer lacks, with no value."""
+    details = answer["usage"]["input_tokens_details"] | {"cache_write_tokens": None}
+    return answer | {"prompt_cache_options": None, "usage": answer["usage"] | {"input_tokens_details": details}}
+
+
+def test_a_rejudgment_binds_its_saved_answer_when_the_schema_adds_or_drops_empty_fields(tmp_path):
+    _, (first, *_) = _run(tmp_path, judge_failures=1, failure_fields={"response": USAGE_ANSWER | {"user": None}})
+    failure = first | {"_ng_run_id": "run-1", "_ng_attempt_index": 0}
+    scored = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | {
+        "failure_kind": None,
+        "mask_sample": False,
+        "reward": 1.0,
+        "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+    }
+    again = failure | {"_ng_failure_id": "judge-again", "_ng_rejudged_failure_id": failure["_ng_failure_id"]}
+    saved = failure["response"]
+    # Fields added with no value, and an empty field dropped, leave the saved answer as it was.
+    for same in (_reparsed(saved), {k: v for k, v in saved.items() if k != "user"}):
+        assert is_rejudgment_of(failure, scored | {"response": same})
+        assert is_rejudgment_failure_of(failure, again | {"response": same})
+    # A field added with a value, a changed value or a dropped value is another answer.
+    for other in (
+        _reparsed(saved) | {"prompt_cache_options": {"key": "k"}},
+        saved | {"id": "resp_other"},
+        {k: v for k, v in saved.items() if k != "usage"},
+        saved | {"output": [{"type": "message"}]},
+    ):
+        assert not is_rejudgment_of(failure, scored | {"response": other})
+        assert not is_rejudgment_failure_of(failure, again | {"response": other})
+
+
+async def test_a_grade_returned_with_a_newer_response_schema_settles_the_judge_failure(tmp_path, monkeypatch):
+    output, [failure] = _run(tmp_path, judge_failures=1, failure_fields={"response": USAGE_ANSWER})
+
+    async def reply(task, json):
+        # The resources server parses the saved answer with its own response schema and returns it with the grade.
+        return json | {"response": _reparsed(json["response"]), "reward": 1.0}
+
+    posted = _verifier(monkeypatch, reply)
+
+    assert await rejudge_saved_judge_failures({"output_jsonl_fpath": str(output)}, output) == 1
+
+    assert posted == [failure["_ng_task_index"]]
+    scored, failed, pending = _state(output)
+    assert scored[logical_rollout_id(failure)] == 1.0 and failed == [] and pending == {}
+    assert due_judge_failures(output) == []
 
 
 async def test_a_run_without_due_judge_failures_judges_nothing(tmp_path, monkeypatch):

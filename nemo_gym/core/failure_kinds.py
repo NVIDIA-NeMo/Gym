@@ -91,6 +91,9 @@ AGENT_COMMAND_NOT_ALLOWED = "agent_command_not_allowed"
 AGENT_LIMIT = "agent_limit"
 AGENT_INVALID_OUTPUT = "agent_invalid_output"
 GIT_WORKTREE_COMMIT_REJECTED = "git_worktree_commit_rejected"
+# The harness runtime cannot run in the task's sandbox image (for example a compiled helper needs a newer C
+# library than the image has), so every attempt on that image fails the same way.
+AGENT_RUNTIME_UNSUPPORTED = "agent_runtime_unsupported"
 
 # --- model: requests made to a model endpoint ---------------------------------------- #
 # Preserve the upstream HTTP status separately; it is not a retry policy.
@@ -288,6 +291,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         AGENT_LIMIT,
         AGENT_INVALID_OUTPUT,
         GIT_WORKTREE_COMMIT_REJECTED,
+        AGENT_RUNTIME_UNSUPPORTED,
         MODEL_REQUEST_ERROR,
         MODEL_TRANSPORT_ERROR,
         MODEL_POLICY_RESPONSE_TIMEOUT,

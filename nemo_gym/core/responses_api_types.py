@@ -26,6 +26,7 @@ from typing import (
     Union,
     get_args,
 )
+from urllib.parse import urlsplit
 
 from openai.types.chat import (
     ChatCompletion,
@@ -127,9 +128,13 @@ from openai.types.responses.response_create_params import (
 )
 from openai.types.responses.response_create_params import PromptCacheOptions as ResponsesPromptCacheOptions
 from openai.types.responses.response_function_call_output_item_list_param import (
-    ResponseFunctionCallOutputItemListParam,
+    ResponseFunctionCallOutputItemListParam as ResponseFunctionCallOutputItemListParam,
+)
+from openai.types.responses.response_function_call_output_item_list_param import (
+    ResponseFunctionCallOutputItemParam,
 )
 from openai.types.responses.response_function_tool_call import Caller as FunctionToolCallCaller
+from openai.types.responses.response_function_tool_call_output_item import OutputOutputContentList
 from openai.types.responses.response_function_web_search import ActionFind, ActionOpenPage, ActionSearch
 from openai.types.responses.response_input_content_param import ResponseInputContentParam
 from openai.types.responses.response_input_item import (
@@ -190,6 +195,7 @@ from pydantic import (
     JsonValue,
     Tag,
     field_serializer,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -380,6 +386,57 @@ NeMoGymResponseInputContentPart: TypeAlias = Annotated[
 NeMoGymResponseInputContentList: TypeAlias = List[NeMoGymResponseInputContentPart]
 
 
+def _tool_video_source(source: object) -> str:
+    url = source.get("url") if isinstance(source, dict) else source
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("A tool video requires a non-empty URL")
+    # Validate the transport envelope without reading a local file or decoding/copying the media.
+    if url.startswith("data:"):
+        comma = url.find(",")
+        if (
+            not url.startswith("data:video/")
+            or comma < 0
+            or not url.endswith(";base64", 0, comma)
+            or comma + 1 == len(url)
+        ):
+            raise ValueError("A tool video data URL requires a video MIME type and a base64 payload")
+    elif url.startswith("file:"):
+        parts = urlsplit(url)
+        if parts.netloc not in ("", "localhost") or not parts.path.startswith("/") or parts.path == "/":
+            raise ValueError("A tool video file URL requires an absolute local file path")
+    return url
+
+
+def chat_content_part_to_responses(value: dict) -> dict:
+    """Map Chat text and media parts to their Responses spelling for replay."""
+    if value.get("type") == "text":
+        return {**value, "type": "input_text"}
+    if value.get("type") == "image_url":
+        image = value.get("image_url")
+        if not isinstance(image, dict) or not isinstance(image.get("url"), str) or not image["url"].strip():
+            raise ValueError("image_url requires a non-empty URL")
+        return {"type": "input_image", "image_url": image["url"], "detail": image.get("detail", "auto")}
+    if value.get("type") == "video_url":
+        source = value.get("video_url")
+        return {"type": "input_video", "video_url": source.get("url") if isinstance(source, dict) else source}
+    return value
+
+
+def _normalize_tool_output_part(value: object) -> object:
+    if not isinstance(value, dict):
+        return value
+    value = chat_content_part_to_responses(value)
+    if value.get("type") == "input_video":
+        _validate_input_video_part(value)
+        _tool_video_source(value.get("video_url", value.get("video")))
+    return value
+
+
+type _ToolOutputPart[SDKPart] = Annotated[
+    SDKPart | NeMoGymInputVideoPart, BeforeValidator(_normalize_tool_output_part)
+]
+
+
 class NeMoGymEasyInputMessage(BaseModel):
     content: Union[str, NeMoGymResponseInputContentList]
     role: Literal["user", "assistant", "system", "developer"]
@@ -403,7 +460,7 @@ class NeMoGymFunctionCallOutput(BaseModel):
 
     call_id: str
     caller: Optional[FunctionCallOutputCaller] = None
-    output: Union[str, ResponseFunctionCallOutputItemListParam]
+    output: str | list[_ToolOutputPart[ResponseFunctionCallOutputItemParam]]
     type: Literal["function_call_output"] = "function_call_output"
     id: Optional[str] = None
     status: Optional[Literal["in_progress", "completed", "incomplete"]] = None
@@ -1100,6 +1157,8 @@ def _require_response_output_item_type(value: Any) -> Any:
 class NeMoGymResponseFunctionCallOutput(ResponseFunctionToolCallOutputItem):
     """Provider output for a function call result."""
 
+    output: str | list[_ToolOutputPart[OutputOutputContentList]]
+
 
 NeMoGymResponseOutputItem = Annotated[
     Union[
@@ -1360,6 +1419,15 @@ class NeMoGymChatCompletionContentPartVideoUrlParam(TypedDict, total=False):
     type: Required[Literal["video_url"]]
 
 
+def _tool_video_url(value: object) -> object:
+    if isinstance(value, dict) and value.get("type") == "video_url":
+        source = value.get("video_url")
+        url = _tool_video_source(source)
+        if isinstance(source, str):
+            return {**value, "video_url": {"url": url}}
+    return value
+
+
 NeMoGymChatCompletionContentPartParam = Union[
     NeMoGymChatCompletionContentPartTextParam,
     NeMoGymChatCompletionContentPartImageParam,
@@ -1457,13 +1525,13 @@ class NeMoGymChatCompletionAssistantMessageForTrainingParam(
 
 
 class NeMoGymChatCompletionToolMessageParam(ChatCompletionToolMessageParam):
-    # Override the iterable which is annoying to work with. Unlike the OpenAI SDK type, the content may also hold image
-    # parts: a vision tool may return the image it loaded for a vision-capable model to see, and vLLM parses a tool
-    # message's content parts like any other message's, leaving their rendering to the chat template.
+    # Engines with multimodal tool templates can render these parts inside their own tool result.
     content: Required[
-        Union[
-            str,
-            List[Union[NeMoGymChatCompletionContentPartTextParam, NeMoGymChatCompletionContentPartImageParam]],
+        str
+        | list[
+            NeMoGymChatCompletionContentPartTextParam
+            | NeMoGymChatCompletionContentPartImageParam
+            | Annotated[NeMoGymChatCompletionContentPartVideoUrlParam, BeforeValidator(_tool_video_url)]
         ]
     ]
     # Not in the OpenAI SDK type. OpenHands' Message serializer includes name
@@ -1632,6 +1700,32 @@ class NeMoGymChatCompletionCreateParamsNonStreaming(BaseModel):
             messages.append(message)
         value["messages"] = messages
         return value
+
+    @field_validator("messages")
+    @classmethod
+    def order_parallel_video_results(
+        cls, messages: list[NeMoGymChatCompletionMessageParam]
+    ) -> list[NeMoGymChatCompletionMessageParam]:
+        """Templates can identify parallel results by position even when tools finish out of order."""
+        for i, message in enumerate(messages):
+            calls = message.get("tool_calls") if message["role"] == "assistant" else None
+            if not calls:
+                continue
+            end = i + 1
+            while end < len(messages) and messages[end]["role"] == "tool":
+                end += 1
+            results = messages[i + 1 : end]
+            if not any(
+                isinstance(result["content"], list) and any(part["type"] == "video_url" for part in result["content"])
+                for result in results
+            ):
+                continue
+            order = {call["id"]: index for index, call in enumerate(calls)}
+            ids = [result["tool_call_id"] for result in results]
+            if len(order) != len(calls) or len(set(ids)) != len(ids) or any(call_id not in order for call_id in ids):
+                raise ValueError("Parallel video tool results must reference distinct declared tool calls")
+            messages[i + 1 : end] = sorted(results, key=lambda result: order[result["tool_call_id"]])
+        return messages
 
     messages: List[NeMoGymChatCompletionMessageParam]
     model: Optional[Union[str, ChatModel]] = None

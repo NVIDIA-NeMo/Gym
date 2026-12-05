@@ -71,6 +71,7 @@ from nemo_gym.sandbox.providers.base import (
     SandboxEndpoint,
     SandboxExecResult,
     SandboxHandle,
+    SandboxProviderOptionTypeError,
     SandboxSnapshotError,
     SandboxSnapshotInfo,
     SandboxSnapshotNotFoundError,
@@ -694,7 +695,7 @@ class E2BProvider:
     def _provider_options(self, spec: SandboxSpec) -> Mapping[str, Any]:
         options = spec.provider_options or {}
         if not isinstance(options, Mapping):
-            raise TypeError("E2B provider_options must be a mapping")
+            raise SandboxProviderOptionTypeError("E2B provider_options must be a mapping")
         unknown = set(options) - _PROVIDER_OPTION_KEYS
         if unknown:
             raise ValueError(
@@ -703,7 +704,9 @@ class E2BProvider:
             )
         requests = options.get("resource_requests")
         if requests is not None and requests != "limits" and not isinstance(requests, Mapping):
-            raise TypeError("E2B provider option 'resource_requests' must be a mapping or 'limits'")
+            raise SandboxProviderOptionTypeError(
+                "E2B provider option 'resource_requests' must be a mapping or 'limits'"
+            )
         return options
 
     def _check_resources(self, spec: SandboxSpec, template: str) -> None:

@@ -39,6 +39,7 @@ from nemo_gym.rollouts.rollout_recovery import (
 )
 from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
 from nemo_gym.utils.path_utils import failures_path_for, rerun_masked_journal_path_for
+from tests.unit_tests.artifacts.test_rollout_rows import DATA_URL, REFERENCE, request_with
 
 
 @pytest.fixture
@@ -82,6 +83,60 @@ def test_invalid_outcomes_are_rejected_before_appending_bytes(prepared_run):
                 store.record_outcome(invalid)
             assert snapshot(output) == before
     assert RolloutStore.read(output).selected("success") == [result]
+
+
+def test_a_failure_row_is_saved_without_inline_media_and_a_scored_row_keeps_it(prepared_run):
+    output, prepare = prepared_run
+    answer = {"output": [], "_ng_trajectory": request_with(DATA_URL)}
+    evidence = {"ng_trajectory": {"model_calls": [{"request": request_with(*[DATA_URL] * i)} for i in (1, 2, 3)]}}
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        scored, failed = store.pending(3)
+        store.record_dispatches([scored, failed])
+        store.record_outcome(scored | {"reward": 1.0, "response": answer} | evidence)
+        store.record_outcome(
+            failed | {"_ng_failure_class": "agent_run_error", "_ng_failure_partial_response": answer} | evidence
+        )
+
+    saved = RolloutStore.read(output)
+    [failure] = saved.failures()
+    assert failure["ng_trajectory"] == {
+        "model_calls": [{"request": request_with(*[REFERENCE] * i)} for i in (1, 2, 3)]
+    }
+    assert failure["_ng_failure_partial_response"] == answer
+    # One copy of the image is left in the failures file: the saved answer's.
+    assert failures_path_for(output).read_text().count(DATA_URL) == 1
+    assert saved.selected("success") == [scored | {"reward": 1.0, "response": answer} | evidence]
+
+
+def test_a_failed_rollout_runs_again_with_its_full_input(tmp_path):
+    # A retry takes its request from the run's materialized inputs, never from the shortened failure row.
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "responses_create_params": request_with(DATA_URL)}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(orjson.dumps(rows[0]) + b"\n")
+    output = tmp_path / "rollouts.jsonl"
+
+    def prepare():
+        return rows, RunManifest.create(source, rows, {}, {})
+
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        [row] = store.pending(3)
+        store.record_dispatch(row)
+        store.record_outcome(row | {"_ng_failure_class": "agent_run_error"})
+    assert RolloutStore.read(output).failures()[0]["responses_create_params"] == request_with(REFERENCE)
+
+    with RolloutStore.start_or_resume(output, prepare, resume=True) as store:
+        [retry] = store.pending(3)
+    assert retry["responses_create_params"] == request_with(DATA_URL)
+
+
+def test_an_unstarted_row_is_saved_without_inline_media(prepared_run):
+    output, prepare = prepared_run
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        row = store.pending(3)[0]
+        store.record_unstarted(row | {"_ng_omitted_rollout": True, "responses_create_params": request_with(DATA_URL)})
+
+    [line] = failures_path_for(output).read_bytes().splitlines()
+    assert orjson.loads(line)["responses_create_params"] == request_with(REFERENCE)
 
 
 def test_a_fresh_run_does_not_inherit_an_earlier_runs_rerun_approvals(prepared_run):
