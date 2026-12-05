@@ -34,10 +34,9 @@ from nooa_bench.gym import GymEpisode
 from nooa_bench.gym_worker import run_payload
 from pydantic import Field
 
-from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
 from nemo_gym.agent_utils.sandbox_session import SandboxCommand, SandboxSession
 from nemo_gym.agent_utils.task_timeout import resolve_agent_timeout
+from nemo_gym.agents.agent_outcome import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 from nemo_gym.base_responses_api_agent import (
     AgentCloseSessionResponse,
     AgentSeedSessionRequest,
@@ -48,6 +47,7 @@ from nemo_gym.base_responses_api_agent import (
     assert_model_url_reachable_from_sandbox,
 )
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
+from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
 from nemo_gym.global_config import get_global_config_dict
 from nemo_gym.openai_utils import (
     NeMoGymResponse,
@@ -538,6 +538,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             )
             for t in episode.tool_calls
         ]
+
         # Every collapse of an agent's history is a compaction event: a summarizer's (with its helper
         # model call, which Gym joins by the served response id and never counts as a policy turn),
         # the agent's own `self.events.collapse()`, or a runtime policy.

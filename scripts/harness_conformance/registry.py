@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,6 +88,20 @@ def _prepare_crewai() -> None:
 
     _build_crewai_sandbox_runtime()
 
+
+_NOOA_THIN_ATOM = {
+    "probe": ".nooa_thin:AtomProbe",
+    "harness_overrides": {
+        "execution_mode": "embedded",
+        "agent": "nooa_atom.gym:AtomHarness",
+        "agent_kwargs": {
+            "turn_method": "handle_batch",
+            "benchmark_policy": "no_reflection_no_titles_v1",
+            "experimental_done_reflection": False,
+            "benchmark_allow_session_titles": False,
+        },
+    },
+}
 
 HARNESSES = {
     "simple": HarnessDefinition(
@@ -375,8 +390,10 @@ HARNESSES = {
     "nooa_thin": HarnessDefinition(
         agent="NOOAThinAgent",
         runtime_metadata={"execution_mode": "embedded"},
+        # NOOA_THIN_CONFORMANCE_AGENT=atom runs Atom instead of the shell agent, with the same adapter.
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"timeout": timeout, "execution_mode": "embedded"},
+            **(_NOOA_THIN_ATOM if os.environ.get("NOOA_THIN_CONFORMANCE_AGENT") == "atom" else {}),
         },
         scenario_settings={
             # NOOA's TokenBudgetSummarizer compacts once a request's reported input passes the budget.

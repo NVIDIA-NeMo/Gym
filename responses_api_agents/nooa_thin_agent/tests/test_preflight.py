@@ -196,7 +196,7 @@ def test_atom_requests_downconvert_to_chat_completions(tmp_path, monkeypatch):
     assert (workdir / "hello.txt").read_text() == "hello gym"
     # Every executed cell is a tool record; the finishing one is also recorded as return_result.
     names = {t.name for t in episode.tool_calls}
-    assert names == {"python_cell", "return_result"}, names
+    assert names == {"python_cell"}, names  # return_result is validated inside its cell, not a tool call
 
 
 # A 1x1 PNG. Atom's show() attaches it to the cell's output; the next request must carry it.
