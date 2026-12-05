@@ -7,10 +7,11 @@ import subprocess
 import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from responses_api_agents.hermes_agent.model_kwargs import _model_api_kwargs
+from responses_api_agents.hermes_agent.model_kwargs import _model_api_kwargs, configure_model_calls
 
 
 @pytest.mark.parametrize("source", ["extra_body", "metadata"])
@@ -74,3 +75,31 @@ def test_standalone_runner_loads_shared_helper_without_gym_on_path(tmp_path):
     assert completed.returncode == 2
     assert "usage: sandbox_runner.py" in completed.stderr
     assert "ImportError" not in completed.stderr
+
+
+def test_rewritten_row_keeps_hermes_text() -> None:
+    """A row that Hermes rewrites after storing it (a merged compression summary) goes with Hermes' text."""
+    sent: list = []
+    transport = SimpleNamespace(normalize_response=lambda response, **_: SimpleNamespace(provider_data=None))
+    agent = SimpleNamespace(
+        api_mode="chat_completions",
+        max_tokens=None,
+        _get_transport=lambda api_mode=None: transport,
+        _build_api_kwargs=lambda api_messages, tools_for_api=None: sent.append(api_messages) or {},
+        _build_assistant_message=lambda message, finish_reason: {"role": "assistant", "content": message.content},
+        _handle_max_iterations=lambda messages, api_call_count: "",
+    )
+    configure_model_calls(agent, preserve_reasoning_history=False)
+    served = SimpleNamespace(content="<think>\nR\n</think>\n\nTurn 5.\n", model_extra={})
+    normalized = agent._get_transport().normalize_response(SimpleNamespace(choices=[SimpleNamespace(message=served)]))
+    normalized.content = "Turn 5."
+    kept = agent._build_assistant_message(normalized, "tool_calls")
+    merged = agent._build_assistant_message(normalized, "tool_calls")
+    merged["content"] = "[PRIOR CONTEXT]\nTurn 5.\n\nSUMMARY of turns 0-4"
+
+    agent._build_api_kwargs([dict(kept), dict(merged)])
+
+    assert [message["content"] for message in sent[-1]] == [
+        "<think>\nR\n</think>\n\nTurn 5.\n",
+        "[PRIOR CONTEXT]\nTurn 5.\n\nSUMMARY of turns 0-4",
+    ]

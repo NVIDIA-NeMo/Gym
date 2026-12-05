@@ -554,6 +554,9 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "checkpoints": {
                 "enabled": self.config.checkpoints_enabled,
             },
+            # A Gym session needs no title. Hermes titles a session only when it has a session database, which the
+            # runner does not pass, so this keeps titles off if that changes.
+            "auxiliary": {"title_generation": {"enabled": False}},
         }
         if mcp_accesses:
             # A grant is for tools, so Hermes' resource and prompt helper tools stay off.
