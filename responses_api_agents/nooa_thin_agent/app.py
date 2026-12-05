@@ -22,6 +22,7 @@ import functools
 import importlib.metadata
 import json
 import shlex
+import tarfile
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,6 +95,11 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
     runtime_python: str | None = None
     runtime_install_timeout: float = Field(default=1800, gt=0)
+    # Host directory for NOOA's own trace of each sandboxed rollout, as <artifacts_dir>/<rollout_id>/.
+    # None collects nothing. Gym's model-call capture is the record either way; this is for debugging.
+    artifacts_dir: Path | None = None
+    artifact_trace_jsonl: bool = True
+    artifact_atif: bool = False
     timeout: float = Field(default=900, gt=0)
     close_timeout: float = Field(default=30, gt=0)
     max_policy_calls: int | None = Field(default=None, gt=0)
@@ -118,6 +124,7 @@ class NOOAThinSession(AgentSessionState):
     execution: asyncio.Task[NeMoGymResponse] | None = None
     episode: GymEpisode | None = None
     failure: str | None = None
+    artifact_failure: str | None = None
 
 
 def _text(content: Any, role: str) -> str:
@@ -404,8 +411,16 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         assert python is not None
         inputs, result = f"{session.session_dir}/input.json", f"{session.session_dir}/result.json"
 
+        artifacts = f"{session.session_dir}/artifacts" if self.config.artifacts_dir else None
+
         async def stage() -> SandboxCommand:
             payload = self._payload(state, task, model_url, body)
+            if artifacts:
+                payload.update(
+                    artifacts_dir=artifacts,
+                    trace_jsonl=self.config.artifact_trace_jsonl,
+                    atif=self.config.artifact_atif,
+                )
             await upload_text(state.sandbox, path=inputs, text=json.dumps(payload))
             return SandboxCommand(argv=[python, "-I", "-m", "nooa_bench.gym_worker", inputs, result])
 
@@ -426,11 +441,33 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 raise RuntimeError(
                     "NOOA worker reported a budget stop, but the supervisor did not stop it at the budget"
                 )
+            if artifacts:
+                await self._collect_artifacts(state, artifacts)
             return episode
 
         return await session.execute(
             stage_activation=stage, collect=collect, timeout=budget, close_timeout=self.config.close_timeout
         )
+
+    async def _collect_artifacts(self, state: NOOAThinSession, directory: str) -> None:
+        """Copy NOOA's trace files out of the sandbox. A failure is recorded as a gap, never as the run's failure."""
+        assert state.sandbox is not None and self.config.artifacts_dir is not None
+        target = self.config.artifacts_dir / state.request.episode_id.capture_key
+        archive = f"{directory}.tar.gz"
+        try:
+            packed = await state.sandbox.exec(
+                f"tar -czf {shlex.quote(archive)} -C {shlex.quote(directory)} .", cwd="/", timeout_s=300
+            )
+            if packed.return_code != 0 or packed.error_type is not None:
+                raise RuntimeError(packed.error_type or packed.stderr or "tar failed")
+            with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-artifacts-") as scratch:
+                local = Path(scratch) / "artifacts.tar.gz"
+                await state.sandbox.download(archive, local)
+                target.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(local) as bundle:
+                    bundle.extractall(target, filter="data")
+        except Exception as error:
+            state.artifact_failure = f"{type(error).__name__}: {error}"
 
     # -- projection -------------------------------------------------------------------------------
 
@@ -504,6 +541,8 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             return AgentObservationBundle(schema_version="2.0", source="nooa", gaps=gaps)
         if episode.error:
             gaps.append(ObservationGap(code=episode.stop_reason, detail=episode.error))
+        if state.artifact_failure:
+            gaps.append(ObservationGap(code="trace_artifacts_unavailable", detail=state.artifact_failure))
         status = (
             "completed"
             if episode.stop_reason == "completed"

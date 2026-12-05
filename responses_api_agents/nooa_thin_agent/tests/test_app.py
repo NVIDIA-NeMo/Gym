@@ -498,3 +498,52 @@ def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeyp
         asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
     assert state.failure.startswith("RuntimeError: NOOA worker reported a budget stop")
     assert _agent()._evidence(state).gaps[0].code == "observation_capture_failed"
+
+
+# -- trace artifacts ------------------------------------------------------------------------------
+
+
+def _artifact_agent(tmp_path) -> NOOAThinAgent:
+    config = NOOAThinAgentConfig(
+        host="127.0.0.1",
+        port=1,
+        entrypoint="app.py",
+        name="nooa_thin_agent",
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    return NOOAThinAgent.model_construct(config=config)
+
+
+def test_trace_artifacts_are_copied_out_under_the_rollout_id(tmp_path):
+    import io
+    import tarfile
+
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            with tarfile.open(local_path, "w:gz") as bundle:
+                data = b'{"span": 1}\n'
+                member = tarfile.TarInfo("traces/run.jsonl")
+                member.size = len(data)
+                bundle.addfile(member, io.BytesIO(data))
+
+    state = NOOAThinSession(request=_seed_request(), sandbox=Sandbox(), workdir="/app")
+    asyncio.run(_artifact_agent(tmp_path)._collect_artifacts(state, "/tmp/session/artifacts"))
+    assert state.artifact_failure is None
+    assert (tmp_path / "artifacts" / "r-0" / "traces" / "run.jsonl").read_text() == '{"span": 1}\n'
+
+
+def test_a_failed_trace_copy_is_a_gap_not_a_failed_run(tmp_path):
+    class Sandbox(_Sandbox):
+        async def download(self, remote_path, local_path):
+            raise ConnectionError("provider gone")
+
+    agent = _artifact_agent(tmp_path)
+    state = NOOAThinSession(request=_seed_request(), sandbox=Sandbox(), workdir="/app")
+    asyncio.run(agent._collect_artifacts(state, "/tmp/session/artifacts"))
+    assert state.artifact_failure == "ConnectionError: provider gone"
+    state.episode = _episode()
+    gaps = agent._evidence(state).gaps
+    assert [(gap.code, gap.detail) for gap in gaps] == [
+        ("trace_artifacts_unavailable", "ConnectionError: provider gone")
+    ]

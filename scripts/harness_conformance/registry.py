@@ -143,6 +143,9 @@ def _nooa_thin_settings(timeout: float) -> dict:
     # NOOA_THIN_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
     if os.environ.get("NOOA_THIN_CONFORMANCE_RUNTIME") != "staged":
         overrides["runtime_python"] = sys.executable
+    # NOOA_THIN_CONFORMANCE_ARTIFACTS=<dir> also collects NOOA's own trace of each sandboxed rollout there.
+    if os.environ.get("NOOA_THIN_CONFORMANCE_ARTIFACTS"):
+        overrides["artifacts_dir"] = os.environ["NOOA_THIN_CONFORMANCE_ARTIFACTS"]
     merged = OmegaConf.merge(agent, {"harness_overrides": overrides})
     return OmegaConf.to_container(merged)
 

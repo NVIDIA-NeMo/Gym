@@ -60,6 +60,9 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
   (linked to its helper model call, which is not a policy turn), the agent's own `self.events.collapse()`, or a runtime
   policy.
 - **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
+- **NOOA's own trace, for debugging:** with `artifacts_dir` set, a sandboxed rollout's trace files are copied to
+  `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL; ATIF with `artifact_atif: true`). A failed copy is recorded as
+  the gap `trace_artifacts_unavailable` and does not fail the rollout.
 
 ## Setup
 
