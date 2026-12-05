@@ -70,17 +70,33 @@ def component_search_roots(*, sys_path: List[Path] | None = None) -> List[Path]:
     install root to the end. Non-editable installs preserve existing entry order and append cwd and the
     install root only when missing: moving a shared install root behind cwd would shadow dependencies,
     while demoting an explicit server path could break sibling imports. File lookup (no ``sys_path``)
-    remains extra roots, cwd, then the install root in either mode.
+    remains extra roots, cwd, then the install root in either mode. An editable checkout already
+    on ``sys_path`` keeps its position when another Gym installation is present, so initializing
+    the checkout does not switch its component imports to that installation. Explicit extra roots do
+    not count as another installation. Neither does cwd, which initialization itself adds as a fallback.
     """
+    extra_roots = _extra_roots()
     if _is_editable_install:
-        # Keep source-checkout precedence: cwd and built-ins are searched last, in that order.
+        # Keep cwd overrides for a single checkout without demoting it behind another Gym copy.
+        existing = list(sys_path or [])
         trailing_resolved = {Path.cwd().resolve(), PARENT_DIR.resolve()}
-        middle = [entry for entry in (sys_path or []) if entry.resolve() not in trailing_resolved]
+        # Explicit roots and cwd may have been added by a previous augmentation. They must not
+        # turn that fallback ordering into a second-installation override on the next call.
+        explicit_resolved = {root.resolve() for root in extra_roots}
+        # An earlier checkout must stay ahead of a second Gym installation on sys.path.
+        # Otherwise importing this checkout's nemo_gym switches its components to that install.
+        if any(
+            entry.resolve() not in explicit_resolved | trailing_resolved
+            and (entry / "nemo_gym" / "__init__.py").is_file()
+            for entry in existing
+        ):
+            trailing_resolved.discard(PARENT_DIR.resolve())
+        middle = [entry for entry in existing if entry.resolve() not in trailing_resolved]
     else:
         # Wheels and --target installs share their root with dependencies. Preserve their position,
         # including server directories explicitly placed ahead of them via PYTHONPATH.
         middle = list(sys_path or [])
-    candidates = [*_extra_roots(), *middle, Path.cwd(), PARENT_DIR]
+    candidates = [*extra_roots, *middle, Path.cwd(), PARENT_DIR]
     roots: List[Path] = []
     seen: set[Path] = set()
     for root in candidates:
@@ -125,6 +141,7 @@ def _augment_sys_path() -> None:
 
     Extra roots go to the front. Editable installs move cwd/``PARENT_DIR`` (the built-ins) to the end;
     non-editable installs preserve existing import order and append those roots only when missing.
+    A checkout already on the path stays in place when another Gym installation is present.
     Use explicit extra roots (or ``--search-dir``) to override both files and modules of an installed
     built-in, since cwd-first file lookup does not necessarily match non-editable import precedence.
     Idempotent; reads ``NEMO_GYM_EXTRA_ROOTS`` at call time, so it can be re-run after ``--search-dir`` folds
