@@ -41,7 +41,7 @@ from responses_api_agents.anyswe_agent.app import (
     SWEBenchMetrics,
     _classify_agent_error,
     _dataset_family,
-    _masked_failure_kind,
+    _failure_kind,
     _model_url_for_rollout,
     _r2e_resolved,
     _safe_config_json,
@@ -326,35 +326,29 @@ class TestSandboxAPI:
         assert _classify_agent_error("ContextWindowExceeded") == "context_window"
         assert _classify_agent_error("") is None
 
-    def test_masking_matches_swe_agents(self) -> None:
-        assert not _should_mask_sample(False, None, False, None)
-        assert not _should_mask_sample(False, "max_iteration", False, None)
-        assert _should_mask_sample(True, "max_iteration", False, None)
-        assert _should_mask_sample(True, "context_window", False, None)
-        assert not _should_mask_sample(True, "other", False, None)
-        assert _should_mask_sample(False, None, True, None)
-        assert _should_mask_sample(False, None, False, "eval_timeout")
-        assert _should_mask_sample(False, None, False, "sandbox")
-        assert not _should_mask_sample(False, None, False, "eval_error")
-
+    # The rows mirror swe_agents' failure table; its app needs packages this agent's environment does not install.
     @pytest.mark.parametrize(
-        "args,kind",
+        "args,kind,masked",
         [
-            ((False, None, False, "sandbox"), "provider_unavailable"),
-            ((False, None, False, "sandbox", "provider_command_outcome_unknown"), "provider_command_outcome_unknown"),
-            ((False, None, True, None), "agent_timeout"),
-            ((False, None, False, "eval_timeout"), "anyswe_agent:eval_timeout"),
-            ((True, "max_iteration", False, None), "agent_limit"),
-            ((True, "context_window", False, None), "model_context_limit"),
-            ((False, None, False, None), None),
-            ((True, "other", False, None), None),
-            ((False, "max_iteration", False, "eval_error"), None),
+            # The reward was not measured: masked, and named ahead of an agent limit.
+            ((None, False, "sandbox"), "provider_unavailable", True),
+            ((None, False, "sandbox", "provider_command_outcome_unknown"), "provider_command_outcome_unknown", True),
+            ((None, True, None), "agent_timeout", True),
+            ((None, False, "eval_timeout"), "anyswe_agent:eval_timeout", True),
+            (("max_iteration", False, "sandbox"), "provider_unavailable", True),
+            (("max_iteration", True, None), "agent_timeout", True),
+            (("context_window", False, "eval_timeout"), "anyswe_agent:eval_timeout", True),
+            # A run that reached a limit was measured: it keeps its name, and its reward counts, resolved or not.
+            (("max_iteration", False, None), "agent_limit", False),
+            (("context_window", False, None), "model_context_limit", False),
+            ((None, False, None), None, False),
+            (("stuck_in_loop", False, None), None, False),
+            (("other", False, None), None, False),
         ],
     )
-    def test_a_masked_sample_names_its_failure_kind(self, args, kind) -> None:
-        assert _masked_failure_kind(*args) == kind
-        # A kind is named exactly when the sample is masked.
-        assert (kind is not None) is _should_mask_sample(*args[:4])
+    def test_masking_matches_swe_agents(self, args, kind, masked) -> None:
+        assert _failure_kind(*args) == kind
+        assert _should_mask_sample(*args[1:3]) is masked
 
     def test_dataset_routes(self) -> None:
         assert _dataset_family("princeton-nlp/SWE-bench_Verified") == "swebench"
@@ -786,16 +780,9 @@ class TestSandboxGradingFailures:
 
 
 class TestReturnedGradingFailures:
-    @pytest.mark.parametrize(
-        "returned,failure_kind,reason_part",
-        [
-            ("eval_timeout", "anyswe_agent:eval_timeout", "timed out"),
-            ("sandbox", "provider_unavailable", "sandbox"),
-        ],
-    )
-    async def test_returned_grading_failure_has_an_evaluation_reason(
-        self, tmp_path, monkeypatch, returned, failure_kind, reason_part
-    ) -> None:
+    @staticmethod
+    async def _run(tmp_path, monkeypatch, *, graded, agent_output=""):
+        """Run an episode whose agent command prints ``agent_output`` and whose patch is graded as ``graded``."""
         with patch.object(AnySweAgent, "model_post_init", lambda self, context: None):
             agent = AnySweAgent(config=_config(), server_client=MagicMock(spec=ServerClient))
         agent._server = AnySweServerConfig(
@@ -819,7 +806,7 @@ class TestReturnedGradingFailures:
                 return SimpleNamespace(
                     return_code=1 if command == "test -f /trajectories_mount/response.json" else 0,
                     error_type=None,
-                    stdout="",
+                    stdout=agent_output if "agent_runner.py" in command else "",
                     stderr="",
                 )
 
@@ -827,16 +814,48 @@ class TestReturnedGradingFailures:
                 local.write_bytes(b"diff --git a/test.py b/test.py\n")
 
         monkeypatch.setattr("responses_api_agents.anyswe_agent.app.AsyncSandbox", lambda *args: Sandbox())
-        monkeypatch.setattr(AnySweAgent, "_grade_sandbox_patch", AsyncMock(return_value=(False, returned)))
+        monkeypatch.setattr(AnySweAgent, "_grade_sandbox_patch", AsyncMock(return_value=graded))
         body = AnySweRunRequest(
             responses_create_params={"input": "fix it", "metadata": {"instance_id": "repo__repo-1"}}
         )
+        return await agent.run(body)
 
-        response = await agent.run(body)
+    # An unmeasured reward comes first, also for a run that reached an agent limit.
+    @pytest.mark.parametrize("agent_output", ["", "maximum iteration reached"], ids=["no_limit", "max_iteration"])
+    @pytest.mark.parametrize(
+        "returned,failure_kind,reason_part",
+        [
+            ("eval_timeout", "anyswe_agent:eval_timeout", "timed out"),
+            ("sandbox", "provider_unavailable", "sandbox"),
+        ],
+    )
+    async def test_returned_grading_failure_has_an_evaluation_reason(
+        self, tmp_path, monkeypatch, returned, failure_kind, reason_part, agent_output
+    ) -> None:
+        response = await self._run(tmp_path, monkeypatch, graded=(False, returned), agent_output=agent_output)
 
         assert response.mask_sample is True
         assert response.failure_kind == failure_kind
         assert reason_part in response.failure_reason
+        assert "resolved" not in response.failure_reason
+
+    @pytest.mark.parametrize(
+        "agent_output,failure_kind",
+        [("maximum iteration reached", "agent_limit"), ("ContextWindowExceeded", "model_context_limit")],
+        ids=["max_iteration", "context_window"],
+    )
+    @pytest.mark.parametrize(("resolved", "reward"), [(False, 0.0), (True, 1.0)], ids=["unresolved", "resolved"])
+    async def test_agent_limit_counts_the_measured_reward(
+        self, tmp_path, monkeypatch, agent_output, failure_kind, resolved, reward
+    ) -> None:
+        response = await self._run(tmp_path, monkeypatch, graded=(resolved, None), agent_output=agent_output)
+
+        # The run was graded: its reward counts, resolved or not, and it keeps its name.
+        assert response.reward == reward
+        assert response.mask_sample is False
+        assert response.instance_config["mask_sample"] is False
+        assert response.failure_kind == failure_kind
+        assert response.failure_reason
         assert "resolved" not in response.failure_reason
 
 
