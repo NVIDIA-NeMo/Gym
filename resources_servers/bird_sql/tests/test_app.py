@@ -34,6 +34,7 @@ from resources_servers.bird_sql.app import (
 )
 from resources_servers.bird_sql.eval_utils import (
     SparkUnavailableError,
+    connect_sqlite_readonly,
     execute_and_compare,
     execute_and_compare_spark,
     execute_spark,
@@ -962,8 +963,8 @@ class TestSparkTableNames:
             spark_table_names("shop", pair)
 
 
-class TestReadOnlyWalDatabase:
-    """BIRD databases are read in place, possibly from read-only storage, without writing any side file."""
+class TestReadOnlyDatabase:
+    """BIRD databases are opened read-only and immutable, so read-only storage works and queries cannot write."""
 
     def test_execute_sqlite_reads_it(self, readonly_wal_db):
         assert execute_sqlite(readonly_wal_db, "SELECT * FROM cards ORDER BY id") == [(1, "a", 0.5), (2, "b", 1.25)]
@@ -975,7 +976,29 @@ class TestReadOnlyWalDatabase:
         assert (table, fallbacks) == ("cards", [])
         assert df.to_dict("list") == {"id": [1, 2], "name": ["a", "b"], "price": [0.5, 1.25]}
         assert spark_column_types(readonly_wal_db) == {"cards": {"id": "BIGINT", "name": "STRING", "price": "DOUBLE"}}
-        assert [p.name for p in readonly_wal_db.parent.iterdir()] == ["card_games.sqlite"]
+
+    @pytest.mark.parametrize("sql", ["DELETE FROM t", "DROP TABLE t", "CREATE TABLE u (y INTEGER)"])
+    def test_a_query_cannot_write(self, tiny_db, sql):
+        assert execute_sqlite(tiny_db, sql) is None
+        assert execute_sqlite(tiny_db, "SELECT name FROM sqlite_master") == [("t",)]
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x") == [(1,), (2,), (3,)]
+
+    def test_changes_left_in_the_wal_are_refused(self, tmp_path):
+        # An immutable read ignores the -wal file, so it would silently miss these committed rows.
+        db = tmp_path / "pending.sqlite"
+        writer = sqlite3.connect(str(db))
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE t (x INTEGER)")
+            writer.execute("INSERT INTO t VALUES (1)")
+            writer.commit()
+            with pytest.raises(sqlite3.OperationalError, match="checkpoint the database first"):
+                connect_sqlite_readonly(db)
+            assert execute_sqlite(db, "SELECT x FROM t") is None
+        finally:
+            writer.close()
+        assert execute_sqlite(db, "SELECT x FROM t") == [(1,)]  # closing the last connection checkpointed it
 
 
 requires_spark = pytest.mark.skipif(

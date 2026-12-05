@@ -95,6 +95,14 @@ gym eval run --no-serve \
 
 For a full BIRD dev run, see `benchmarks/birdbench/README.md`.
 
+## Database access
+
+Every BIRD SQLite database is opened read-only and immutable (`mode=ro&immutable=1`): by the
+grader in every dialect and by the Spark and PostgreSQL loaders. The databases can therefore
+sit on read-only storage, even a WAL-mode one such as `card_games.sqlite` without its
+`-wal`/`-shm` files. A model query that writes scores as a pred error. The databases must not
+change while the server runs, and one whose `-wal` file still holds changes is refused.
+
 ## Verification flow
 
 1. Extract SQL from the model output (last ` ```sql ... ``` ` code block, with

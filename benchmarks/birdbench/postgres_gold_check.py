@@ -25,7 +25,6 @@ Run: ``python -m benchmarks.birdbench.postgres_gold_check <out_dir> --dsn <reade
 import argparse
 import asyncio
 import json
-import sqlite3
 import time
 from collections import Counter
 from pathlib import Path
@@ -36,7 +35,7 @@ import sqlglot
 from psycopg import sql as pgsql
 from sqlglot import exp
 
-from resources_servers.bird_sql.eval_utils import PostgresPool, execute_and_compare_postgres
+from resources_servers.bird_sql.eval_utils import PostgresPool, connect_sqlite_readonly, execute_and_compare_postgres
 from resources_servers.bird_sql.setup_bird_postgres import (
     check_bird_postgres,
     ensure_bird_postgres,
@@ -51,7 +50,7 @@ def catalog_names(sqlite_path: Path) -> Dict[str, Dict[str, str]]:
     Tables and columns are kept apart: a table and a column can share a name in different case (``tags`` vs
     ``posts.Tags`` in codebase_community).
     """
-    conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    conn = connect_sqlite_readonly(sqlite_path)
     try:
         tables = [
             t
