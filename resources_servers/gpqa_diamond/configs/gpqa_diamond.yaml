@@ -40,5 +40,5 @@ gpqa_diamond_environment_server:
       agent_server:
         type: responses_api_agents
         name: gpqa_diamond_simple_agent
-      resources_tool_transports:
-      - direct_http
+      # Answer-only pairing: no tool grant and no sandbox provider. The grader runs no model-written code.
+      resources_tool_transports: []
