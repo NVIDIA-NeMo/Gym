@@ -89,11 +89,16 @@ def test_the_trained_agents_activation_carries_the_episodes_sampling_values(toke
     sampling = ModelCallSampling(temperature=0.6, top_p=0.95, max_output_tokens=64)
     capture = "/training-token-capture" if token_capture else ""
 
-    path = environment_server._agent_responses_path(_request().model_copy(update={"model_sampling": sampling}))
+    path = environment_server.agent_responses_path(
+        _request().model_copy(update={"model_sampling": sampling}), environment_server.config.agent_server.name
+    )
 
     assert path == f"/ng-rollout/rollout-a2{capture}/ng-sampling/{encode_model_sampling(sampling)}/v1/responses"
     # Gym-only evaluation sends no values and gets the path it always had.
-    assert environment_server._agent_responses_path(_request()) == f"/ng-rollout/rollout-a2{capture}/v1/responses"
+    assert (
+        environment_server.agent_responses_path(_request(), environment_server.config.agent_server.name)
+        == f"/ng-rollout/rollout-a2{capture}/v1/responses"
+    )
 
 
 async def test_an_episode_with_sampling_values_runs_and_its_agent_carries_them() -> None:
@@ -1313,7 +1318,7 @@ async def test_an_agent_that_returns_during_a_checkpoint_parks_at_close_agent_an
     participant = EnvironmentParticipant(mode="exported")
     environment_server._checkpoint = participant
     controller = ParticipantControlPlane(participant, instance_name="environment", lease_grace_seconds=60)
-    client.slow_path = environment_server._agent_responses_path(_request())
+    client.slow_path = environment_server.agent_responses_path(_request(), environment_server.config.agent_server.name)
     running = asyncio.create_task(environment_server.run_request(_request()))
     # The agent call is under way before the checkpoint opens.
     async with asyncio.timeout(5):
@@ -1532,7 +1537,7 @@ async def test_an_agent_failure_during_a_checkpoint_closes_the_agent_only_after_
     # The agent call takes no scripted reply; the close and the final resources close follow it.
     client.responses = [*client.responses[:2], _Response(close_body), client.responses[5]]
     running = asyncio.create_task(environment_server.run_request(_request()))
-    agent_path = environment_server._agent_responses_path(_request())
+    agent_path = environment_server.agent_responses_path(_request(), environment_server.config.agent_server.name)
     async with asyncio.timeout(5):
         while not any(path == agent_path for _, path, _ in client.calls):
             await asyncio.sleep(0.01)

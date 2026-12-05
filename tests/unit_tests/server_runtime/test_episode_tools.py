@@ -6,7 +6,14 @@ import asyncio
 import pytest
 from pydantic import BaseModel, ValidationError
 
-from nemo_gym.server_runtime.episode_tools import ToolArgumentsError, ToolResult, ToolSpec, TypedToolset, episode_tool
+from nemo_gym.server_runtime.episode_tools import (
+    ToolArgumentsError,
+    ToolResult,
+    ToolSpec,
+    TypedToolset,
+    check_episode_tool_names,
+    episode_tool,
+)
 
 
 class _Amount(BaseModel):
@@ -144,3 +151,27 @@ def test_each_class_builds_its_tools_once() -> None:
     first, second = TypedToolset(_Counter()), TypedToolset(_Counter())
 
     assert [spec is other for spec, other in zip(first.specs(), second.specs())] == [True, True]
+
+
+@pytest.mark.parametrize(
+    ("names", "transports", "message"),
+    [
+        (["read", "read"], ["direct_http"], "must be unique"),
+        (["read", "run"], ["direct_http"], "cannot take the names of the server's routes: run"),
+        (
+            ["file.read", "a b"],
+            ["direct_http", "mcp"],
+            "MCP tool names may use only letters, digits, _ and -: a b, file.read",
+        ),
+    ],
+)
+def test_check_episode_tool_names_refuses_what_no_grant_can_serve(
+    names: list[str], transports: list[str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message.replace(".", r"\.")):
+        check_episode_tool_names(names, route_names={"run", "docs"}, tool_transports=transports)
+
+
+def test_check_episode_tool_names_allows_a_dot_over_direct_http() -> None:
+    # Only MCP clients refuse the dot; a direct HTTP grant carries any name a ToolSpec takes.
+    check_episode_tool_names(["file.read"], route_names={"run"}, tool_transports=["direct_http"])
