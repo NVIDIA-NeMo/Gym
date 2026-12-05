@@ -25,7 +25,7 @@ def observer_module_name() -> str:
     return "nooa_conformance_observer_" + hashlib.sha256(OBSERVER.read_bytes()).hexdigest()[:16]
 
 
-OmegaConf.register_new_resolver("harness_conformance.nooa_observer", observer_module_name, replace=True)
+OmegaConf.register_resolver("harness_conformance.nooa_observer", observer_module_name, replace=True)
 
 
 async def install_observer(sandbox: AsyncSandbox) -> None:
