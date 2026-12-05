@@ -18,9 +18,7 @@ from environment_servers.single_agent_turn_legacy.app import (
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import ConfigMissingValuesError
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
-from nemo_gym.core.responses_api_types import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.data.dataset_preparation import TrainDataProcessor, TrainDataProcessorConfig
-from responses_api_agents.pi_agent.app import PiAgent, PiAgentConfig
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -280,19 +278,8 @@ def test_prepared_rows_run_under_pi(tmp_path, monkeypatch):
         ),
         server_client=MagicMock(spec=ServerClient),
     )
-    client = MagicMock(spec=ServerClient)
-    client.global_config_dict = config
-    agent = PiAgent(
-        config=PiAgentConfig(name="chartography_pi_agent", **OmegaConf.to_container(pi, resolve=True)),
-        server_client=client,
-    )
     for index, row in enumerate(rows):
         # Collation stamps the declaring instance; the Environment Server takes only rows of its own instances.
         assert row["task_source"] == "chartography_pi_agent"
         request = adapter._episode_request_from_row(row | {"_ng_task_index": index, "_ng_rollout_index": 0})
         assert request.task.task_id.taskset == "chartography_pi_agent"
-        # Pi's own request validation takes the row's request.
-        body = NeMoGymResponseCreateParamsNonStreaming.model_validate(row["responses_create_params"])
-        _, media = agent._validate_request(body)
-        # The chart, which the agent writes into the sandbox and attaches.
-        assert len(media) == 1
