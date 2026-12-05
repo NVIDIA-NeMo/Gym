@@ -133,7 +133,8 @@ For code execution benchmarks, see `references/patterns.md` § "Subprocess Execu
 Critical rules:
 - Return `reward` as 0.0 or 1.0 (binary)
 - Handle empty/missing model output gracefully — return 0.0, don't crash
-- For an environment failure (sandbox down, judge unreachable), do not score 0.0. Return `mask_sample`, `failure_kind` (as `<server>:<kind>`) and `failure_reason` so the row leaves the aggregate. Add one test case that masks a row
+- For an environment failure (sandbox down, judge unreachable), do not score 0.0. Raise a typed failure, or return `mask_sample`, `failure_kind` (as `<server>:<kind>`) and `failure_reason` so the row leaves the aggregate. Add one test case that masks a row
+- Never write `except Exception: return reward 0.0` in `verify()`: sort each failure first (the model's own: score it; not the model's: raise or mask; must carry on: keep the reward and call `observe_scored_despite_failure`). See "When verification fails" in the Verification Patterns docs page
 - Decide who records the grade before you write `verify()`: see Step 7b, "Failure-handling conformance"
 - Must handle 4k-65k concurrent requests without crashing
 - Use `asyncio.Semaphore` for subprocess concurrency control
