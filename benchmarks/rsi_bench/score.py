@@ -6,9 +6,9 @@ Each task's raw reward (its own metric: a loss, a pass rate, a speedup) is put o
 `task.toml` declares under `[metadata.reward]`: 0 is `baseline_test.mean`, 100 is `theoretical_best`. The rules are RSI
 Bench's (`tools/metric/metric.py` upstream), applied to Gym's rollout fields:
 
-1. infra: the sample is masked (a Gym-side failure), the verifier left no reward dict, it set
-   `infrastructure_error` / `infrastructure_failure`, or its output (`test-stdout.txt` in the rollout's
-   `verifier_logs_dir`) names an `InfraError`. Any infra attempt makes the task N/A.
+1. infra: the sample is masked (a Gym-side failure), the rollout failed (the run's `_failures.jsonl` sidecar), the
+   verifier left no reward dict, or it set `infrastructure_error` / `infrastructure_failure`. Any infra attempt makes
+   the task N/A. The verifier's stdout is not read: some verifiers print the submission's own logs there.
 2. invalid: the verifier's `invalid` is non-zero, whatever the reward. The attempt scores the baseline, 0.
 3. infra: no numeric `reward` (with `invalid` zero or missing).
 4. invalid: `invalid` is missing.
@@ -21,7 +21,8 @@ modal_vm_runtime = true`) unless `--vm-runtime` says the sandboxes have it, or a
 verifiers report the missing runtime or GPU as `invalid`, which would otherwise score 0.
 
 A task's score is the mean over its attempts (and the best of them), the overall score the mean over scored tasks,
-each task weighted equally.
+each task weighted equally. A run's attempts are the ones Gym selects: the latest outcome of each rollout, so a masked
+attempt that a resume ran again counts once, as its rerun.
 
     python -m benchmarks.rsi_bench.score results/.../rollouts.jsonl [--gpu-type H100] [--vm-runtime] [--json out.json]
 """
@@ -29,15 +30,15 @@ each task weighted equally.
 import argparse
 import json
 import math
-import re
 import statistics
 import tomllib
 from pathlib import Path
 
+from nemo_gym.rollouts.rollout_store import RolloutStore
+
 
 ENTRY_DIR = Path(__file__).resolve().parents[2] / "environments" / "harbor" / "rsi_bench"
 INFRA_FLAGS = ("infrastructure_error", "infrastructure_failure")
-INFRA_ERROR = re.compile(r"\bInfraError\b")
 
 
 def _number(value: object) -> float | None:
@@ -82,18 +83,27 @@ def unmet(requirement: dict | None, *, gpu_type: str | None, vm_runtime: bool) -
     return None
 
 
-def verifier_output(row: dict) -> str:
+def verifier_record(row: dict) -> dict | None:
+    """The verifier's reward dict. Harbor's parser drops a `reward.json` with a null reward or a non-numeric field
+    (`verifier_rewards` None), so that file is read as the grader wrote it, as upstream reads it."""
+    rewards = row.get("verifier_rewards")
+    if isinstance(rewards, dict):
+        return rewards
     logs = row.get("verifier_logs_dir")
-    path = Path(logs) / "test-stdout.txt" if isinstance(logs, str) else None
-    return path.read_text(errors="replace") if path is not None and path.is_file() else ""
+    path = Path(logs) / "reward.json" if isinstance(logs, str) else None
+    try:
+        record = json.loads(path.read_text()) if path is not None and path.is_file() else None
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def classify(row: dict) -> tuple[str, float | None]:
     """One rollout as ``("infra" | "invalid" | "valid", raw reward or None)``."""
-    rewards = row.get("verifier_rewards")
+    rewards = verifier_record(row)
     if row.get("mask_sample") or not isinstance(rewards, dict):
         return "infra", None
-    if any(_number(rewards.get(flag)) for flag in INFRA_FLAGS) or INFRA_ERROR.search(verifier_output(row)):
+    if any(_number(rewards.get(flag)) for flag in INFRA_FLAGS):
         return "infra", None
     reward = _number(rewards.get("reward"))
     invalid = rewards.get("invalid")
@@ -106,6 +116,26 @@ def classify(row: dict) -> tuple[str, float | None]:
 
 def normalized(reward: float, baseline: float, best: float) -> float:
     return 100.0 * max(-1.0, (reward - baseline) / (best - baseline))
+
+
+def read_rows(path: Path) -> list[dict]:
+    """A run's attempts as Gym selects them: each rollout's latest success, and the latest failure (from the
+    `_failures.jsonl` sidecar) of each rollout that has none. A file without a run manifest is read line by line,
+    a truncated last line (a run still writing) left out."""
+    store = RolloutStore.read(path)
+    if store is not None:
+        return store.selected("success") + store.failures()
+    lines = path.read_text().splitlines()
+    rows = []
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            if index < len(lines) - 1:
+                raise
+    return rows
 
 
 def task_id(row: dict) -> str:
@@ -166,7 +196,7 @@ def main() -> None:
     parser.add_argument("--vm-runtime", action="store_true", help="The sandboxes have the Modal VM runtime.")
     parser.add_argument("--json", type=Path, help="Also write the scores here.")
     args = parser.parse_args()
-    rows = [json.loads(line) for path in args.rollouts for line in path.read_text().splitlines() if line.strip()]
+    rows = [row for path in args.rollouts for row in read_rows(path)]
     requirements = read_requirements(args.entry_dir)
     result = score(
         rows, read_anchors(args.entry_dir), requirements, gpu_type=args.gpu_type, vm_runtime=args.vm_runtime

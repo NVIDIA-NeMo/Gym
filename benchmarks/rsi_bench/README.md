@@ -28,7 +28,7 @@ python -m benchmarks.rsi_bench.score <run>/rollouts.jsonl --gpu-type H100 --json
 - **Episode deadline.** Most tasks give the agent 8-12 hours plus up to 6 hours of verification (37 of the 45 declare more
   than 6 hours in all), above the harbor server's default `default_episode_timeout_seconds` (21600). Raise it for the run,
   e.g. `++harbor_environment_server.environment_servers.harbor.default_episode_timeout_seconds=64800`, or long attempts end
-  as `Episode timed out` and are dropped from the score.
+  as `Episode timed out`, an infrastructure failure that makes the task N/A.
 - **Shared memory.** A container sandbox's `/dev/shm` defaults to 64 MB. `biomedical-tinyclip-data-curation`'s verifier
   trains with DataLoader workers that need more, and it dies with a `Bus error` ("out of shared memory") otherwise. Harbor
   single-container tasks cannot request `shm_size` (only Compose services can), so on an OpenSandbox deployment that reads a
@@ -43,14 +43,17 @@ python -m benchmarks.rsi_bench.score <run>/rollouts.jsonl --gpu-type H100 --json
 `score.py` applies RSI Bench's own rules (`tools/metric/metric.py` upstream) to Gym's rollout fields: an attempt is
 `100 * max(-1, (reward - baseline) / (best - baseline))` against the task's `[metadata.reward]` anchors, 0 when the
 verifier marks it `invalid`, and an infrastructure failure makes the task N/A. A task's score is the mean of its
-attempts, the overall score the mean over scored tasks.
+attempts, the overall score the mean over scored tasks. The attempts are the ones Gym selects from the run: each
+rollout's latest outcome (a masked attempt that a resume ran again counts once, as its rerun), and the rollouts that
+failed, from the run's `_failures.jsonl` sidecar.
 
 N/A is a fixed test, applied to every attempt, passes included:
 
-1. The attempt is infra when the sample is masked, the verifier left no reward dict, it set
-   `infrastructure_error` or `infrastructure_failure`, or its `test-stdout.txt` names an `InfraError`. A non-zero
-   `invalid` is checked next and scores 0 with or without a reward (a model output that crashed the grader), and only
-   then does a missing numeric reward count as infra, in upstream's order.
+1. The attempt is infra when the sample is masked, the rollout failed, the verifier left no reward dict, or it set
+   `infrastructure_error` or `infrastructure_failure`. Its stdout is not read, as upstream does not read it (some
+   verifiers print the submission's own logs there). A non-zero `invalid` is checked next and scores 0 with or without
+   a reward (a model output that crashed the grader, read from the `reward.json` the grader wrote when Harbor's parser
+   drops it for a null reward), and only then does a missing numeric reward count as infra, in upstream's order.
 2. The task is N/A when it declares the Modal VM runtime (`required_backend = "modal-vm"` or
    `modal_vm_runtime = true`) and the run does not pass `--vm-runtime`.
 3. The task is N/A when its verifier declares GPU types that do not include `--gpu-type`.

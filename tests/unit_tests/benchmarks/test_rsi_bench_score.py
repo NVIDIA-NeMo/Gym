@@ -1,10 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import json
+import sys
 from pathlib import Path
+from unittest.mock import Mock
 
+import orjson
 import pytest
 
+from benchmarks.rsi_bench import score as score_module
 from benchmarks.rsi_bench.score import classify, read_anchors, read_requirements, score
+from environment_servers.harbor.verifier import INVALID_REWARD_KIND, parse_reward_file
+from nemo_gym.rollouts.rollout_collection import _episode_record
+from nemo_gym.rollouts.rollout_recovery import RunManifest
+from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.utils.path_utils import failures_path_for
 
 
 def write_task(root: Path, name: str, *, baseline: float, best: float, direction: str = "higher_better") -> None:
@@ -83,11 +93,126 @@ def test_a_deployment_that_lacks_a_declared_runtime_or_gpu_makes_the_task_na_wha
     assert with_vm["tasks"]["a100"]["normalized_mean"] == pytest.approx(45)
 
 
-def test_an_infra_error_in_the_verifier_output_makes_the_attempt_infra(tmp_path):
-    logs = tmp_path / "session"
+TASK_ID = {"taskset": "rsi_bench", "task_id": "t"}
+
+
+def test_an_attempt_left_in_the_failures_sidecar_makes_the_task_na(tmp_path, monkeypatch):
+    """An attempt in the failures sidecar (here an episode timeout) is an infra attempt in upstream's terms."""
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    rows = [
+        {"_ng_task_index": 0, "_ng_rollout_index": i, "_ng_task_id": TASK_ID, "agent_ref": {"name": "agent"}}
+        for i in range(3)
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+    prepare = Mock(
+        side_effect=lambda: (
+            rows,
+            RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}}),
+        )
+    )
+    output = tmp_path / "run" / "rollouts.jsonl"
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        pending = store.pending()
+        store.record_dispatches(pending)
+        for row in pending[:2]:
+            store.record_outcome(row | {"reward": 0.5, "verifier_rewards": {"reward": 0.5, "invalid": 0.0}})
+        # The third attempt: the episode deadline fired, a handled failure the collector routes to the sidecar.
+        failure = _episode_record(
+            {
+                "task_id": TASK_ID,
+                "failure": {
+                    "failure_kind": "environment_episode_failed",
+                    "failure_reason": "Episode timed out",
+                    "terminal": True,
+                    "stage": "agent",
+                },
+            }
+        )
+        store.record_outcome(pending[2] | failure)
+    assert len(failures_path_for(output).read_text().splitlines()) == 1
+
+    out = tmp_path / "scores.json"
+    monkeypatch.setattr(sys, "argv", ["score", str(output), "--entry-dir", str(entry), "--json", str(out)])
+    score_module.main()
+    task = json.loads(out.read_text())["tasks"]["t"]
+    assert task["n_attempts"] == 3, task
+    assert task["normalized_mean"] is None and task["na_reason"], task
+
+
+def test_submission_text_in_verifier_stdout_does_not_make_a_graded_attempt_infra(tmp_path):
+    """Some test.sh files echo the submission's own logs (nanoswe-speedrun: `tail -n 20 train.log`), and upstream
+    never reads stdout, so an `InfraError` printed there leaves a graded attempt as the verifier scored it."""
+    logs = tmp_path / "verifier"
     logs.mkdir()
-    (logs / "test-stdout.txt").write_text("t1eval.runtime.InfraError: dockerd is not available\n")
-    assert classify(row("t", 0.0, invalid=1.0, verifier_logs_dir=str(logs))) == ("infra", None)
-    (logs / "test-stdout.txt").write_text("invalid: submission has no wanda_task/ folder\n")
-    assert classify(row("t", 0.0, invalid=1.0, verifier_logs_dir=str(logs))) == ("invalid", 0.0)
-    assert classify(row("t", 0.5, verifier_logs_dir=str(tmp_path / "missing"))) == ("valid", 0.5)
+    (logs / "test-stdout.txt").write_text(
+        "test.sh: last lines of train.log:\n"
+        "step 900 loss 2.01\n"
+        "my_trainer.InfraError: retrying shard fetch\n"  # printed by the agent's own training script
+        "step 1000 loss 1.98\n"
+    )
+    graded = row("t", 2.0, invalid=0.0, verifier_logs_dir=str(logs))
+    assert classify(graded) == ("valid", 2.0)
+
+    write_task(tmp_path / "entry", "t", baseline=4.0, best=0.0, direction="lower_better")
+    result = score([graded], read_anchors(tmp_path / "entry"))
+    assert result["tasks"]["t"]["na_reason"] is None
+    assert result["tasks"]["t"]["normalized_mean"] == 50.0
+
+
+def test_a_rerun_supersedes_the_masked_attempt_it_replaced(tmp_path, monkeypatch):
+    """rollouts.jsonl keeps both rows of a masked attempt that a resume ran again, and only the rerun counts."""
+    entry = tmp_path / "entry"
+    write_task(entry, "t", baseline=0.0, best=1.0)
+    rows = [{"_ng_task_index": 0, "_ng_rollout_index": 0, "_ng_task_id": TASK_ID, "agent_ref": {"name": "agent"}}]
+    source = tmp_path / "source.jsonl"
+    source.write_bytes(b"".join(orjson.dumps(r) + b"\n" for r in rows))
+    prepare = Mock(
+        side_effect=lambda: (
+            rows,
+            RunManifest.create(source, rows, {}, {"agent": {"responses_api_agents": {"impl": {}}}}),
+        )
+    )
+    output = tmp_path / "run" / "rollouts.jsonl"
+    with RolloutStore.start_or_resume(output, prepare, resume=False) as store:
+        (row,) = store.pending()
+        store.record_dispatch(row)
+        # The verifier sandbox was lost: the harbor server masks the sample (an infrastructure kind).
+        store.record_outcome(row | {"reward": 0.0, "mask_sample": True, "failure_kind": "provider_unavailable"})
+        assert store.masked_retryable(row)
+        (rerun,) = store.pending()  # the resume runs it again
+        store.record_dispatch(rerun)
+        store.record_outcome(rerun | {"reward": 0.5, "verifier_rewards": {"reward": 0.5, "invalid": 0.0}})
+        (selected,) = store.selected("success")
+        assert selected["reward"] == 0.5
+    assert len(output.read_text().splitlines()) == 2  # both rows stay in the raw file
+
+    out = tmp_path / "scores.json"
+    monkeypatch.setattr(sys, "argv", ["score", str(output), "--entry-dir", str(entry), "--json", str(out)])
+    score_module.main()
+    task = json.loads(out.read_text())["tasks"]["t"]
+    assert (task["n_attempts"], task["n_infra"]) == (1, 0), task
+    assert task["na_reason"] is None and task["normalized_mean"] == 50.0, task
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"reward": None, "invalid": 1}, {"invalid": 1, "reason": "submission has no model/ folder"}],
+    ids=["null-reward", "string-reason"],
+)
+def test_an_invalid_grade_with_a_null_reward_or_a_reason_is_invalid(tmp_path, payload):
+    """Harbor's parser drops such a reward.json, but a non-zero `invalid` decides whatever the reward (rule 2)."""
+    logs = tmp_path / "verifier"
+    logs.mkdir()
+    (logs / "reward.json").write_text(json.dumps(payload))
+    rewards, problem = parse_reward_file(logs)
+    # What the harbor server's `_score` stores for this file: a measured 0 with no reward dict.
+    assert rewards is None and problem is not None
+    stored = {
+        "_ng_task_id": {"taskset": "rsi_bench", "task_id": "t"},
+        "reward": 0.0,
+        "failure_kind": INVALID_REWARD_KIND,
+        "verifier_logs_dir": str(logs.resolve()),
+    }
+    assert classify(stored)[0] == "invalid"
