@@ -210,6 +210,13 @@ class TestPrepareBuilds:
         (task,) = prepared.tasks
         assert f"/hb__{digest}@" in task.image and task.overlay == ()
         assert load_task(folder / "o").image == task.image
+        # The record is keyed by the hash of environment/: once the Dockerfile changes the old build is not this
+        # task's, so the loader goes back to overlay mode (its RUN lines replayed at seed) and never runs a stale image.
+        (folder / "o" / "environment" / "Dockerfile").write_text(
+            "FROM ubuntu:24.04\nRUN echo changed > /baked\nWORKDIR /app\n"
+        )
+        changed = load_task(folder / "o")
+        assert changed.image != task.image and changed.overlay
 
     def test_a_sidecar_named_verifier_is_built_like_any_service_and_not_refused_before_the_build(
         self, tmp_path, fake_builder, monkeypatch

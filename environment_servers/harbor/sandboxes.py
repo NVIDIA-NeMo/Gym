@@ -217,10 +217,12 @@ class HarborSandboxMixin:
         """
         global_config_dict = get_global_config_dict()
         if environment is None:
-            # The agent's sandbox: Dockerfile ENV recorded by the loader, under the host-resolved `[environment.env]`,
-            # and the agent phase's network policy, which it keeps for its whole life.
+            # The task's own environment (the agent's sandbox, or a separate verifier that grades in the task image):
+            # Dockerfile ENV recorded by the loader, under the host-resolved `[environment.env]`. The agent's sandbox
+            # gets the agent phase's network policy, which it keeps for its whole life. A verifier keeps its own
+            # (`network_policy`, None when public), never the agent phase's.
             environment, task_env = task.config.environment, _task_sandbox_env(task)
-            if network_policy is None:
+            if network_policy is None and role == "agent":
                 network_policy = self._agent_network_policy(task)
         else:
             # A separate verifier in its own image: only its `[verifier.environment].env`, host-resolved.
