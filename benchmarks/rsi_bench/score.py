@@ -34,7 +34,8 @@ import statistics
 import tomllib
 from pathlib import Path
 
-from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.rollouts import RolloutStore, logical_rollout_id, materialized_path_for
+from nemo_gym.utils import failures_path_for
 
 
 ENTRY_DIR = Path(__file__).resolve().parents[2] / "environments" / "harbor" / "rsi_bench"
@@ -95,7 +96,10 @@ def verifier_record(row: dict) -> dict | None:
         record = json.loads(path.read_text()) if path is not None and path.is_file() else None
     except (OSError, ValueError):
         return None
-    return record if isinstance(record, dict) else None
+    if not isinstance(record, dict):
+        return None
+    # JSON booleans as the numbers Harbor's parser would have read: a true infra flag counts, a false `invalid` is 0.
+    return {key: float(value) if isinstance(value, bool) else value for key, value in record.items()}
 
 
 def classify(row: dict) -> tuple[str, float | None]:
@@ -118,14 +122,10 @@ def normalized(reward: float, baseline: float, best: float) -> float:
     return 100.0 * max(-1.0, (reward - baseline) / (best - baseline))
 
 
-def read_rows(path: Path) -> list[dict]:
-    """A run's attempts as Gym selects them: each rollout's latest success, and the latest failure (from the
-    `_failures.jsonl` sidecar) of each rollout that has none. A file without a run manifest is read line by line,
-    a truncated last line (a run still writing) left out."""
-    store = RolloutStore.read(path)
-    if store is not None:
-        return store.selected("success") + store.failures()
-    lines = path.read_text().splitlines()
+def _read_jsonl(path: Path) -> list[dict]:
+    """Rows split on newlines only (orjson leaves U+2028 and U+0085 raw in strings), a truncated last line (a run still
+    writing) left out."""
+    lines = path.read_text().split("\n")
     rows = []
     for index, line in enumerate(lines):
         if not line.strip():
@@ -138,8 +138,34 @@ def read_rows(path: Path) -> list[dict]:
     return rows
 
 
+def _infra_attempt(row: dict) -> dict:
+    """An attempt with no verifier result, for the task ``row`` names: infra, as upstream counts such a trial."""
+    return {"_ng_task_id": row.get("_ng_task_id") or row.get("task_id"), "mask_sample": True}
+
+
+def read_rows(path: Path) -> list[dict]:
+    """A run's attempts, one per rollout it expected: the rollout's latest success (a masked attempt that a resume ran
+    again counts once, as its rerun), else an infra attempt for its task (the rollout failed, was omitted, or has no
+    outcome yet). A `gym eval aggregate` merged file is scored from the shard runs its `_sources.json` names. Any other
+    file without a run manifest is read as written, with the rows of a `_failures.jsonl` sidecar beside it as infra
+    attempts."""
+    store = RolloutStore.read(path)
+    expected = materialized_path_for(path)
+    sources = path.with_name(f"{path.stem}_sources.json")
+    if store is None and sources.is_file():
+        return [
+            row for shard, *_ in json.loads(sources.read_text())["shards"] for row in read_rows(path.parent / shard)
+        ]
+    if store is None or not expected.is_file():
+        sidecar = failures_path_for(path)
+        failed = _read_jsonl(sidecar) if sidecar.is_file() else []
+        return _read_jsonl(path) + [_infra_attempt(row) for row in failed]
+    succeeded = {logical_rollout_id(row): row for row in store.selected("success")}
+    return [succeeded.get(logical_rollout_id(row)) or _infra_attempt(row) for row in _read_jsonl(expected)]
+
+
 def task_id(row: dict) -> str:
-    task = row.get("_ng_task_id")
+    task = row.get("_ng_task_id") or row.get("task_id")
     return task["task_id"] if isinstance(task, dict) else str(task)
 
 
