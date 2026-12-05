@@ -30,7 +30,7 @@ import yaml
 from fastapi import HTTPException
 
 from environment_servers.harbor.entrypoint import is_keepalive_entrypoint
-from environment_servers.harbor.network_policy import phase_network_policy
+from environment_servers.harbor.network_policy import phase_network_policy, verifier_phase_network
 from environment_servers.harbor.overlay import HarborOverlayError
 from environment_servers.harbor.session import HarborSession, _task_sandbox_env, resolve_env_templates
 from environment_servers.harbor.users import _creation_user, _is_root
@@ -182,12 +182,6 @@ def _discard_private_document(done: "asyncio.Task[tuple[dict[str, Any], Path]]")
     shutil.rmtree(path.parent, ignore_errors=True)
 
 
-def _narrower_policy(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
-    """Deny by default, allowing only the hosts both egress policies allow."""
-    allowed = {rule["target"] for rule in second["egress"]}
-    return {"defaultAction": "deny", "egress": [rule for rule in first["egress"] if rule["target"] in allowed]}
-
-
 class HarborSandboxMixin:
     """Provision the sandboxes an episode runs in.
 
@@ -318,8 +312,8 @@ class HarborSandboxMixin:
             )
 
     def _verifier_network_policy(self, task: HarborTask) -> dict[str, Any] | None:
-        """The separate verifier's egress policy: ``[verifier]``'s ``network_mode`` and ``allowed_hosts``, narrowed by
-        ``[environment]``'s when the verifier's environment is a copy of it, ``None`` when both are public.
+        """The separate verifier's egress policy from :func:`verifier_phase_network` (``[verifier]``'s, or the
+        ``[environment]`` restriction its sandbox starts under), ``None`` when public.
 
         Harbor switches the environment's policy for the verify phase and back (``_phase_network_policy``);
         OpenSandbox cannot change a running sandbox's ``defaultAction`` (its egress API only patches rules
@@ -328,20 +322,10 @@ class HarborSandboxMixin:
         separate-mode tasks only; here the provider is checked (:func:`phase_network_policy` fails closed for
         every provider but OpenSandbox) and the entries are turned into egress rules. Raises ``ValueError``.
         """
-        verifier, environment = task.config.verifier, task.config.environment
-        restricted = [verifier] if verifier.network_mode not in (None, "public") or verifier.allowed_hosts else []
-        if verifier.environment is None and (
-            environment.network_mode not in (None, "public") or environment.allowed_hosts
-        ):
-            # Harbor's effective verifier environment is then a copy of [environment], whose baseline the verifier's
-            # sandbox starts under: it keeps that restriction, the narrower of the two when [verifier] names one too,
-            # and never takes the [agent] phase's.
-            restricted.append(environment)
-        if not restricted:
+        network_mode, allowed_hosts = verifier_phase_network(task)
+        if network_mode in (None, "public") and not allowed_hosts:
             return None  # the common case: no provider lookup for a public verifier
-        provider = self._task_provider_name(task)
-        policies = [phase_network_policy(provider, phase.network_mode, phase.allowed_hosts) for phase in restricted]
-        policy = policies[0] if len(policies) == 1 else _narrower_policy(*policies)
+        policy = phase_network_policy(self._task_provider_name(task), network_mode, allowed_hosts)
         # The task's policy replaces the deployment's for the verifier's sandbox, so under a deny-by-default
         # deployment an allowlist would open hosts the operator closed. Refused rather than intersected (no host
         # matching to get subtly wrong), whatever the deployment's own rules allow: such a task needs an

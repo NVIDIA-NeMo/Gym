@@ -198,3 +198,105 @@ async def test_a_verifier_in_the_task_image_keeps_the_environment_no_network_pol
     assert spec.image == "org/agent:1"
     # The verifier runs the agent's submission in a copy of [environment]: it keeps that no-network baseline.
     assert spec.provider_options.get("network_policy") == deny_all, spec.provider_options
+
+
+VERIFIER_ALLOWLIST_TOML = """
+schema_version = "1.4"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+network_mode = "allowlist"
+allowed_hosts = ["judge.example.com"]
+
+[agent]
+timeout_sec = 120.0
+
+[environment]
+docker_image = "org/agent:1"
+cpus = 1
+network_mode = "no-network"
+"""
+
+
+WILDCARD_ALLOWLIST_TOML = """
+schema_version = "1.4"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+network_mode = "allowlist"
+allowed_hosts = ["api.example.com"]
+
+[agent]
+timeout_sec = 120.0
+
+[environment]
+docker_image = "org/agent:1"
+cpus = 1
+network_mode = "allowlist"
+allowed_hosts = ["*.example.com"]
+"""
+
+
+@pytest.mark.parametrize(
+    "toml", [VERIFIER_ALLOWLIST_TOML, WILDCARD_ALLOWLIST_TOML], ids=["allowlist-vs-no-network", "host-vs-wildcard"]
+)
+async def test_a_verifier_policy_that_differs_from_its_environment_copy_is_refused_at_seed(
+    tmp_path, monkeypatch, toml
+):
+    """A verifier without `[verifier.environment]` starts under `[environment]`'s policy, and Harbor would switch to a
+    different `[verifier]` one for grading. A sandbox keeps its creation policy, so the task is refused at the seed
+    precheck (terminal), never graded under a policy narrowed or widened from the one it declares."""
+    agent = AgentSandbox()
+    server, task, _, _ = make_server(tmp_path, monkeypatch, agent)
+    (task.path / "task.toml").write_text(toml)
+    task = load_task(task.path)
+    server.config.tasksets["ds"].tasks["hello"] = task.digest
+    assert task.config.verifier.environment is None and task.verifier_image is None
+    monkeypatch.setattr(
+        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+    )
+    with pytest.raises(ValueError, match=r"differs from the restricted \[environment\] one"):
+        server._verifier_network_policy(task)
+
+    response = await run_episode(server, task)
+
+    assert response.result is None and response.failure is not None
+    assert response.failure.stage == "seed" and response.failure.terminal
+    assert "differs from the restricted [environment] one" in response.failure.failure_reason
+    assert agent.execs == []
+
+
+async def test_a_deny_all_task_image_verifier_is_not_reported_public(tmp_path, monkeypatch):
+    """A verifier in the task image under a no-network `[environment]` runs deny-all, and the row reports it so."""
+    agent = AgentSandbox()
+    server, task, _, _ = make_server(tmp_path, monkeypatch, agent)
+    (task.path / "task.toml").write_text(IN_TASK_IMAGE_NO_NETWORK_TOML)
+    task = load_task(task.path)
+    server.config.tasksets["ds"].tasks["hello"] = task.digest
+    assert task.config.verifier.environment is None and task.config.verifier.network_mode is None
+    monkeypatch.setattr(
+        "environment_servers.harbor.sandboxes.get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}}
+    )
+    verifier = FakeSandbox()
+    specs: list[SandboxSpec] = []
+
+    async def start_with_pull_retries(task, *, key, what, make, start):
+        class Starter:
+            async def start(self, spec):
+                specs.append(spec)
+
+        await start(Starter())
+        server._sandboxes[key] = verifier
+        return verifier
+
+    monkeypatch.setattr(server, "_start_with_pull_retries", start_with_pull_retries)
+    response = await run_episode(server, task)
+    result = response.result
+    assert result is not None, response.failure
+    (spec,) = specs
+    # The verifier's sandbox really is deny-all ...
+    assert spec.provider_options.get("network_policy") == {"defaultAction": "deny", "egress": []}
+    # ... so the reported verifier network must say so.
+    assert result.verifier_network == "no-network", (result.verifier_mode, result.verifier_network)
