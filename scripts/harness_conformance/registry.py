@@ -138,6 +138,7 @@ HARNESSES = {
         },
         scenario_settings={
             "context_compaction": lambda scenario: {
+                "probe": ".probes:OpenCodeCompactionProbe",
                 "harness_overrides": {"context_window": 32768, "max_output_tokens": 8192},
                 "probe_overrides": {
                     "responses": [

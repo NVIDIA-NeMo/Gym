@@ -105,8 +105,8 @@ def test_invalid_task_environment_cannot_acknowledge_hook_initialization(tmp_pat
     assert not (tmp_path / "task-environment.ready").exists()
 
 
-@pytest.mark.parametrize("task_environment", ["valid", "missing", "malformed", "plugin_error"])
-def test_pinned_cli_reports_whether_required_plugin_initialized(tmp_path: Path, task_environment: str) -> None:
+@pytest.fixture(scope="module")
+def pinned_cli_with_plugin_dependencies(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, Path]:
     configured_binary = os.environ.get("GYM_TEST_OPENCODE_BINARY")
     binary = configured_binary or shutil.which("opencode")
     if binary is None:
@@ -115,6 +115,24 @@ def test_pinned_cli_reports_whether_required_plugin_initialized(tmp_path: Path, 
     if configured_binary is None and (version.returncode != 0 or version.stdout.strip() != OPENCODE_VERSION):
         pytest.skip(f"PATH OpenCode is not {OPENCODE_VERSION}; set GYM_TEST_OPENCODE_BINARY to the pinned executable")
     assert version.returncode == 0 and version.stdout.strip() == OPENCODE_VERSION
+    npm = shutil.which("npm")
+    if npm is None:
+        pytest.skip("npm is required to install the OpenCode plugin dependencies")
+    # OpenCode installs this package on startup when its private config has no matching lockfile.
+    dependencies = tmp_path_factory.mktemp("opencode-plugin-deps")
+    (dependencies / "package.json").write_text(json.dumps({"dependencies": {"@opencode-ai/plugin": OPENCODE_VERSION}}))
+    subprocess.run(
+        [npm, "install", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=dependencies, check=True, timeout=180
+    )
+    return binary, dependencies
+
+
+@pytest.mark.parametrize("task_environment", ["valid", "missing", "malformed", "plugin_error"])
+def test_pinned_cli_reports_whether_required_plugin_initialized(
+    tmp_path: Path, task_environment: str, pinned_cli_with_plugin_dependencies: tuple[str, Path]
+) -> None:
+    binary, dependencies = pinned_cli_with_plugin_dependencies
+    shutil.copytree(dependencies, tmp_path / "config" / "opencode", symlinks=True)
     plugin = tmp_path / "task_environment.mjs"
     shutil.copyfile(PLUGIN, plugin)
     env = {
