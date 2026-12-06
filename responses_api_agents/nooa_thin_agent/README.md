@@ -67,8 +67,12 @@ method per tool:
   model learns its API:
   - `task_tools_presentation: prefix` (default): a `task_tools` context block lists each tool's signature and
     description in every prompt.
+  - `task_tools_presentation: index`: one line in every prompt names the skill and its tools and says how to read
+    the API.
   - `task_tools_presentation: skill`: the prompt only names `task_tools` among the active skills; the agent reads
     the API with `self.skills.doc('task_tools')`.
+  - `task_tools_presentation: deferred`: the skill is not active and not named. The prompt says that the task
+    provides tools and that `self.skills.search(...)` finds them.
 
 The tool schemas come from the task row's `responses_create_params.tools`. The agent accepts at most one direct HTTP
 tool grant per rollout, so the tools must come from one resources server, and the environment server needs
