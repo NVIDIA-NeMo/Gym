@@ -218,7 +218,12 @@ judges it separately.
 
 This profile pins the policy client to one upstream attempt, disables the agent's
 model retries and both output-budget refitting options, and rejects sampling
-overrides. The collector does not replay a disconnected `/run`. A policy dispatch
+overrides. The collector does not replay a disconnected `/run`. A policy call that
+the endpoint answered with HTTP 408 or 5xx is a used attempt: its receipt records the
+status, the task advances to its next scheduled attempt and the run continues. Nothing
+is sent again, and a task that completes no later attempt stays unscored.
+`raw_receipt.yaml`'s transport advances the same way after HTTP 429 or 5xx, once its
+three tries are spent. Any other policy dispatch
 with no observed response requires reconciliation before resume; it cannot advance
 the schedule or generate another answer automatically.
 
@@ -228,6 +233,7 @@ Only a separate copy is projected for judging. These are explicitly marked Gym
 Responses receipts, not raw upstream HTTP receipts. Model-call and token capture
 remain owned by the standard client. This changes delivery transport and its
 proof format; it is not a claim of historical score reproduction. Transport failures with no Responses delivery
+and no HTTP 408 or 5xx answer from the endpoint
 remain uncertain and require reconciliation; the driver does not resend them.
 
 `native.yaml` uses ordinary single-turn Gym collection and any compatible standard
@@ -266,7 +272,8 @@ gym eval run --benchmark agentic_if_realworld --model-type vllm_model --split be
 
 Repeat the final command with `--resume` and the same paths to resume generation
 and judging independently. Preserve saved response hashes and receipts.
-`--concurrency N` runs up to N tasks at once, each with its own journal. A returned incomplete Responses delivery advances the bounded schedule. A failed
+`--concurrency N` runs up to N tasks at once, each with its own journal. A returned incomplete Responses delivery advances the bounded schedule.
+So does a policy call the endpoint answered with HTTP 408 or 5xx. Any other failed
 agent/model call without a response has an uncertain dispatch outcome: preserve
 its receipt and reconcile it before resume. There is no automatic regeneration
 of a saved complete answer. The older SSE-specific transport and connection

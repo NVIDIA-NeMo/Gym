@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from resources_servers.agentic_if_realworld.benchmark.core import Dataset
@@ -35,8 +36,13 @@ def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, mo
 
     monkeypatch.setattr(app, "wire_call", generate)
     monkeypatch.setenv("SYNTHETIC", "synthetic")
+    # The real config: an effort it does not accept fails here, before any request.
     model = app.TextModel.model_construct(
-        config=SimpleNamespace(
+        config=app.TextModelConfig(
+            host="",
+            port=0,
+            name="policy_model",
+            entrypoint="app.py",
             model="synthetic-policy",
             endpoint="http://synthetic.invalid",
             api_key_env="SYNTHETIC",
@@ -62,6 +68,20 @@ def test_adapter_preserves_usage_and_does_not_invent_missing_counts(tmp_path, mo
     with pytest.raises(ValueError, match="additional prompt"):
         asyncio.run(model.responses(body))
     assert len(requests) == 1
+
+
+def test_config_refuses_an_effort_the_benchmark_does_not_run(tmp_path):
+    with pytest.raises(ValidationError, match="reasoning_effort"):
+        app.TextModelConfig(
+            host="",
+            port=0,
+            name="policy_model",
+            entrypoint="app.py",
+            model="synthetic-policy",
+            endpoint="http://synthetic.invalid",
+            receipt_dir=str(tmp_path / "receipts"),
+            reasoning_effort="low",
+        )
 
 
 def test_adapter_refuses_to_start_without_its_key(tmp_path, monkeypatch):

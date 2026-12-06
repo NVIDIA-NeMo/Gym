@@ -35,28 +35,91 @@ from responses_api_models.agentic_if_text.app import TextModel, TextModelConfig
 from responses_api_models.vllm_model.app import VLLMModel, VLLMModelConfig
 
 
+def endpoint_failure(receipt_id: str, status: int | None) -> dict:
+    """A failed model call as the Environment Server returns it: the agent's failed response and the recorded cause."""
+    request = {"boundary": "model", "failure_kind": "model_request_error", "operation": "model_request"}
+    if status is not None:
+        request["http_status"] = status
+    episode = {
+        "boundary": "environment",
+        "failure_kind": "model_request_error",
+        "operation": "episode",
+        "stage": "agent",
+        "cause_id": "request",
+    }
+    return {
+        "_ng_failure_class": "model_request_error",
+        "_ng_failure_kind": "model_request_error",
+        "_ng_failure_terminal": False,
+        "_ng_failure_stage": "agent",
+        "_ng_failure_id": "episode",
+        "_ng_failure_events": {"episode": episode, "request": request},
+        "_ng_failure_partial_response": {"status": "failed", "metadata": {"receipt_id": receipt_id}},
+    }
+
+
 @pytest.mark.parametrize(
-    "observed,connection_failures,incomplete_first,text,stream_failure,standard,effort_field,effort,limit",
+    "status,receipt_id,expected",
     [
-        (True, 0, False, "OK.", None, False, None, None, None),
-        (False, 0, False, "OK.", None, False, None, None, None),
-        (True, 1, False, "OK.", None, False, None, None, None),
-        (True, 2, False, "OK..", None, False, None, None, None),
-        (True, 1, True, "OK.", None, False, None, None, None),
-        (True, 0, True, "OK.", SocketTimeoutError, False, None, None, None),
-        (True, 0, True, "OK.", ServerDisconnectedError, False, None, None, None),
-        (True, 0, True, "OK.", ClientPayloadError, False, None, None, None),
-        (True, 0, False, "OK.", None, True, "chat_template_kwargs", "max", None),
-        (False, 0, False, "OK.", None, True, "chat_template_kwargs", "max", None),
-        (True, 0, True, "OK.", None, True, "chat_template_kwargs", "max", None),
-        (True, 0, False, "OK..", None, True, "chat_template_kwargs", "max", None),
-        (True, 0, False, "context-overflow", None, True, "chat_template_kwargs", "max", None),
-        (True, 0, False, "OK.", None, True, "chat_template_kwargs", "medium", None),
-        (True, 0, False, "OK.", None, True, None, None, None),
+        (503, "receipt", 503),
+        (500, "receipt", 500),
+        (408, "receipt", 408),
+        # Refused before it was served, or a request the endpoint does not accept.
+        (429, "receipt", None),
+        (404, "receipt", None),
+        # No reply at all: a dropped connection or a timeout.
+        (None, "receipt", None),
+        # The kept response names another attempt.
+        (503, "another", None),
+    ],
+)
+def test_policy_error_status_is_the_endpoint_answer_to_this_attempt(status, receipt_id, expected):
+    assert rollout_driver.policy_error_status(endpoint_failure(receipt_id, status), "receipt") == expected
+
+
+def test_policy_error_status_needs_the_whole_recorded_cause():
+    failure = endpoint_failure("receipt", 503)
+    assert rollout_driver.policy_error_status({**failure, "_ng_failure_events_omitted": True}, "receipt") is None
+    # A failed /run keeps no agent response and no cause.
+    failed_run = {"_ng_failure_class": "agent_run_error", "_ng_failure_http_status": 500}
+    assert rollout_driver.policy_error_status(failed_run, "receipt") is None
+    # The kept response is not a failed one.
+    answered = {**failure, "_ng_failure_partial_response": {"status": "completed", "metadata": {"receipt_id": "r"}}}
+    assert rollout_driver.policy_error_status(answered, "r") is None
+    # The episode failed for a reason of its own, not for the model request.
+    del failure["_ng_failure_events"]["episode"]["cause_id"]
+    assert rollout_driver.policy_error_status(failure, "receipt") is None
+
+
+@pytest.mark.parametrize(
+    "observed,connection_failures,incomplete_first,text,stream_failure,standard,effort_field,effort,limit,"
+    "endpoint_status",
+    [
+        (True, 0, False, "OK.", None, False, None, None, None, None),
+        (False, 0, False, "OK.", None, False, None, None, None, None),
+        (True, 1, False, "OK.", None, False, None, None, None, None),
+        (True, 2, False, "OK..", None, False, None, None, None, None),
+        (True, 1, True, "OK.", None, False, None, None, None, None),
+        (True, 0, True, "OK.", SocketTimeoutError, False, None, None, None, None),
+        (True, 0, True, "OK.", ServerDisconnectedError, False, None, None, None, None),
+        (True, 0, True, "OK.", ClientPayloadError, False, None, None, None, None),
+        (True, 0, False, "OK.", None, True, "chat_template_kwargs", "max", None, None),
+        (False, 0, False, "OK.", None, True, "chat_template_kwargs", "max", None, None),
+        (True, 0, True, "OK.", None, True, "chat_template_kwargs", "max", None, None),
+        (True, 0, False, "OK..", None, True, "chat_template_kwargs", "max", None, None),
+        (True, 0, False, "context-overflow", None, True, "chat_template_kwargs", "max", None, None),
+        (True, 0, False, "OK.", None, True, "chat_template_kwargs", "medium", None, None),
+        (True, 0, False, "OK.", None, True, None, None, None, None),
         # An endpoint that refuses chat_template_kwargs reads the request's own reasoning_effort.
-        (True, 0, False, "OK.", None, True, "extra_body", "high", None),
+        (True, 0, False, "OK.", None, True, "extra_body", "high", None, None),
         # The second attempt asks for the model's output-token limit, not the schedule's 65536.
-        (True, 0, True, "OK.", None, True, "extra_body", "max", 40000),
+        (True, 0, True, "OK.", None, True, "extra_body", "max", 40000, None),
+        # The endpoint answers the first attempt with HTTP 503: the attempt is used and the second one is judged.
+        (True, 0, True, "OK.", None, True, "extra_body", "max", None, 503),
+        # The endpoint answers every attempt with HTTP 503: the task uses its five attempts and stays unscored.
+        (True, 0, False, "OK.", None, True, "extra_body", "max", None, 503),
+        # A call refused with another status and no response stays uncertain: the run stops.
+        (True, 0, True, "OK.", None, True, "extra_body", "max", None, 429),
     ],
 )
 def test_http_resume_and_connection_recovery(
@@ -71,6 +134,7 @@ def test_http_resume_and_connection_recovery(
     effort_field,
     effort,
     limit,
+    endpoint_status,
 ):
     # Other CI workers change source files while installing and testing components.
     # Keep this synthetic run stable; exercise a deliberate runtime change below.
@@ -251,6 +315,11 @@ def test_http_resume_and_connection_recovery(
                 row = copy.deepcopy(rows[0])
                 identity = maybe_rollout_id_from_run_body(row)
                 dispatched.append(row)
+                # With incomplete_first only the first attempt meets the endpoint's error; without it, every attempt.
+                if endpoint_status and (len(dispatched) == 1 or not incomplete_first):
+                    params = row["responses_create_params"]
+                    policy_calls.append((int(params["metadata"]["seed"]), params["max_output_tokens"]))
+                    return row, endpoint_failure(params["metadata"]["receipt_id"], endpoint_status)
                 agent, client = _make_agent(observed)
                 agent.config.model_server.name = "policy_model"
 
@@ -298,9 +367,32 @@ def test_http_resume_and_connection_recovery(
                 if path.is_file()
             }
             config.resume_from_cache = True
+        if endpoint_status == 429:
+            with pytest.raises(ValueError, match="Ambiguous upstream dispatch"):
+                asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+            receipt_id = dispatched[0]["responses_create_params"]["metadata"]["receipt_id"]
+            assert core.read(receipts / "model" / (receipt_id + ".json"))["dispatch_status"] == "unknown"
+            assert len(policy_calls) == 1 and not judge_calls
+            return
         asyncio.run(rollout_driver.run_rollout_collection(config, settings))
         assert all(path.read_bytes() == value for path, value in preserved.items())
         phases = core.schedule(limit)
+        if endpoint_status and not incomplete_first:
+            assert policy_calls == list(phases) and not judge_calls
+            journal = core.read(next((receipts / "cells").glob("*.json")))
+            assert [attempt["reason"] for attempt in journal["attempts"]] == [f"HTTP_{endpoint_status}"] * 5
+            assert journal["result"] == core.unscored(journal["item_id"], "incomplete_delivery_budget_exhausted")
+            record = core.read(tmp_path / "out.jsonl")
+            assert record["mask_sample"] is True and record["scoring_status"] == "not_scored"
+            # As for any last attempt that came back without a response, the row keeps the failed call beside it.
+            assert "response" not in record and record["_ng_failure_class"] == "model_request_error"
+            assert core.read(tmp_path / "out.summary.json")["not_scored"] == 1
+            health = run_health_checks(tmp_path / "out.jsonl", workers=1).summary["run"]["artifacts"]
+            assert health["expected"] == 1 and health["missing"] == 0 and health["healthy"]
+            config.resume_from_cache = True
+            asyncio.run(rollout_driver.run_rollout_collection(config, settings))
+            assert len(policy_calls) == 5 and not judge_calls and core.read(tmp_path / "out.jsonl") == record
+            return
         assert policy_calls == [phases[0]] * (connection_failures + 1) + ([phases[1]] if incomplete_first else [])
         if text == "context-overflow":
             assert not judge_calls
@@ -331,7 +423,7 @@ def test_http_resume_and_connection_recovery(
             assert output[-1]["prompt_token_ids"] == [1, 2]
             assert output[-1]["generation_token_ids"] == [3, 4]
             assert output[-1]["generation_log_probs"] == [-0.1, -0.2]
-            assert len(list((receipts / "model").glob("*.response.json"))) == len(dispatched)
+            assert len(list((receipts / "model").glob("*.response.json"))) == len(dispatched) - bool(endpoint_status)
         inventory = materialized_path_for(tmp_path / "out.jsonl")
         assert len(inventory.read_text().splitlines()) == 1
         health = run_health_checks(tmp_path / "out.jsonl", workers=1).summary["run"]["artifacts"]
@@ -369,6 +461,13 @@ def test_http_resume_and_connection_recovery(
             assert failed["dispatch_status"] == "response_received"
             assert failed["response_body_complete"] is False
             assert b'"partial"' in Path(failed["raw_attempts"][0]["path"]).read_bytes()
+        if endpoint_status:
+            failed = core.read(receipts / "model" / (receipt_ids[0] + ".json"))
+            assert failed["status"] == "delivery_error" and "dispatch_status" not in failed
+            assert failed["http_status"] == endpoint_status and failed["reason"] == f"HTTP_{endpoint_status}"
+            used, selected = core.read(next((receipts / "cells").glob("*.json")))["attempts"]
+            assert not used["complete"] and not used["model_responded"] and not used["terminal"]
+            assert selected["complete"]
         if observed and connection_failures == 0 and not incomplete_first:
             journal_path = next((receipts / "cells").glob("*.json"))
             journal = core.read(journal_path)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, AggregateMetrics, AggregateMetricsRequest
-from nemo_gym.core import JUDGE_FAILED
+from nemo_gym.core import JUDGE_FAILED, FailureBoundary, FailureReportRow
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
 from nemo_gym.verification import judge_provider_stopped
@@ -282,6 +282,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                             response=gym_response_completion(response),
                             raw_attempts=[{"path": str(response_path), "sha256": digest(response_path)}],
                         )
+                    elif (http_status := policy_error_status(rollout, receipt_id)) is not None:
+                        # The endpoint took this call and failed it: the attempt is used and nothing is sent again.
+                        receipt.update(status="delivery_error", http_status=http_status, reason=f"HTTP_{http_status}")
                     else:
                         receipt.update(
                             status="delivery_error", dispatch_status="unknown", reason="missing_gym_response"
@@ -467,6 +470,32 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                         report.replace(output.parent / report.name)
     finally:
         lock.close()
+
+
+def policy_error_status(rollout: dict, receipt_id: str) -> int | None:
+    """Return the HTTP status when the policy endpoint answered an attempt's model call with 408 or 5xx, else None.
+
+    The Environment Server returns such a call as a failure that keeps the agent's failed response, which names the
+    attempt's receipt. The failure's recorded cause must end at the model request, with the status the endpoint
+    answered. A call that got no reply has no status there, and any other status does not say that the endpoint
+    took the call and failed to serve it: both stay uncertain.
+    """
+    answer = rollout.get("_ng_failure_partial_response") or {}
+    report = FailureReportRow.report(rollout)
+    event = report.events.get(report.failure_id)
+    while event is not None and event.cause_id is not None:  # A valid report has no cycle and no missing cause.
+        event = report.events[event.cause_id]
+    if (
+        answer.get("status") != "failed"
+        or (answer.get("metadata") or {}).get("receipt_id") != receipt_id
+        or report.omitted
+        or event is None
+        or event.boundary != FailureBoundary.MODEL
+        or event.operation != "model_request"
+    ):
+        return None
+    status = event.http_status
+    return status if status is not None and (status == 408 or status >= 500) else None
 
 
 def model_responded(receipt: dict, rollout: dict) -> bool:
