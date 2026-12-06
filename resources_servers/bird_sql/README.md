@@ -156,13 +156,9 @@ and the metric is the accuracy of the winning query (0 when nothing executed):
 
 - `pass@1[mv-of-k]/accuracy` — the most common execution result wins (results are equal when their row sets are, as
   BIRD grades)
-- `pass@1[weighted-mv-of-k]/accuracy` — the result with the highest summed soft similarity to all candidates wins:
-  the per-column value-overlap score of Arctic-Text2SQL-R1's self-consistency evaluation, with columns paired by
-  position
-- `pass@1[mv-nonempty-of-k]/accuracy`, `pass@1[weighted-mv-nonempty-of-k]/accuracy` — the same, with results that have
-  no rows left out of the vote
+- `pass@1[mv-nonempty-of-k]/accuracy` — the same, with results that have no rows left out of the vote
 
 A tie counts the mean accuracy of the tied choices. `majority@k/accuracy` is a different vote: over the extracted SQL
 text, failing queries included. `verify` records what the vote needs on each rollout (`pred_result_digest`,
-`pred_result_row_count`, `pred_result_value_counts`), so rollouts verified before these fields existed report no vote
+`pred_result_row_count`), so rollouts verified before these fields existed report no vote
 until they are reverified.

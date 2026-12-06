@@ -196,7 +196,6 @@ class BirdSqlVerifyResponse(BaseVerifyResponse):
     # the query executed.
     pred_result_digest: str | None = None
     pred_result_row_count: int | None = None
-    pred_result_value_counts: list[dict[str, int]] | None = None
 
 
 # Execution failures that are logged as they happen, with running totals, so a bad run can be spotted and stopped.
