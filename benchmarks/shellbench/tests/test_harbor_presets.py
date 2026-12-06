@@ -74,3 +74,11 @@ def test_claude_code_preset_runs_the_policy_model_in_the_sandbox(tmp_path: Path)
     assert OmegaConf.to_container(agent.model_server) == {"type": "responses_api_models", "name": "policy_model"}
     assert OmegaConf.to_container(agent)["model"] == "${policy_model_name}"
     assert OmegaConf.to_container(agent)["anthropic_api_key"] == "${policy_api_key}"
+
+
+@pytest.mark.parametrize(("preset", "_harness"), PRESETS)
+def test_preset_grants_the_tasks_mcp_servers(tmp_path: Path, preset: str, _harness: str) -> None:
+    """e9e3a3's agent drives its browser through the task's `computer` MCP server, which the Harbor environment server
+    hands to the agent only when it grants task MCP servers; the default (`off`) refuses the task for any harness."""
+    config = _merged_config(tmp_path, preset, [])
+    assert config.harbor_environment_server.environment_servers.harbor.task_mcp_grants == "required"

@@ -15,4 +15,12 @@ codex_agent:
       inherit_sandbox_environment: true
       timeout: 1800
 
+# e9e3a3-denver-reimbursement-correction's agent drives a browser through the task's `computer` MCP server
+# (streamable HTTP on its computer-mcp sidecar). The server grants it to the agent's session; with `required`, an
+# agent that cannot connect fails its seed instead of running without the browser.
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      task_mcp_grants: required
+
 num_repeats: 3

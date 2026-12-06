@@ -42,9 +42,10 @@ its files are not checked against the release manifest and its executable bits a
 
 When the agent finishes, the task's `tests/test.sh` grades the sandbox state. Time limits vary by task.
 
-19 of the 20 tasks grade with an LLM judge. Their `[verifier].env` reads the judge from the
-environment of the process that runs `gym eval run` (or `gym dataset validate`), so export these in
-that shell:
+18 of the 20 tasks grade with an LLM judge; `b6e11d-calculate-total-shipping-emissions` and
+`e4ecde-t2-browser-form-fix` are graded by their own `pytest` checks only. The judged tasks'
+`[verifier].env` reads the judge from the environment of the process that runs `gym eval run` (or
+`gym dataset validate`), so export these in that shell:
 
 - `AGENT_JUDGE_API_KEY` (required: without it those tasks' verifiers fail)
 - `AGENT_JUDGE_API_URL` and `AGENT_JUDGE_MODEL` (set both or neither; with neither, the judge calls
@@ -57,3 +58,21 @@ Each preset runs three rollouts per task (`num_repeats: 3`). Override with `--nu
 
 Tasks that require internet access (`allow_internet: true` in `task.toml`) need an
 internet-capable sandbox. All 20 public tasks set this flag.
+
+## The browser task
+
+`e9e3a3-denver-reimbursement-correction` is the one Compose task: the agent drives a browser in its
+`computer-mcp` service through the task's `computer` MCP server, and the `finance-app` service holds the
+state the verifier grades. It needs more than the other 19:
+
+- **OpenSandbox.** Its services share named volumes, which Gym supports only on OpenSandbox with
+  `networking.enabled: true` and `shared_storage.host_path`. `computer-mcp` adds `NET_ADMIN` for its
+  firewall, so the deployment must grant it and the provider block needs a
+  `runtime_requirements.capability_probes.NET_ADMIN` command. The Docker sandbox leaves the task out. See
+  [Run on OpenSandbox](../../fern/versions/latest/pages/data/task-folders/compose-tasks.mdx).
+- **A model server that keeps the Responses API end to end**, such as `--model-type openai_model` against an
+  endpoint that serves `/v1/responses`. The browser returns screenshots as tool results, and a server that
+  converts to Chat Completions (`vllm_model`) cannot carry an image in a tool message, so the episode fails.
+
+Both presets set `task_mcp_grants: required`, so the agent's session is granted the `computer` server and an
+agent that cannot connect fails its seed instead of running without the browser.
