@@ -124,11 +124,12 @@ def filter_inputs(
     num_repeats: int | None = None,
     allow_partial_rollouts: bool = False,
 ) -> dict[str, object]:
-    """Write a filtered dataset and audit reports, returning the summary counts.
+    """Write a filtered dataset and audit reports, returning counts and mean reward.
 
     A task with no measured rewards is excluded, never treated as reward zero.
     Duplicate rollout identities, invalid rewards, and unknown tasks are errors.
     The rollout file is streamed; full trajectories are not retained in memory.
+    The filtered mean weights each measured rollout from retained tasks equally.
     """
     if not math.isfinite(low_threshold) or not math.isfinite(high_threshold) or low_threshold >= high_threshold:
         raise ValueError("thresholds must be finite and low_threshold < high_threshold")
@@ -249,6 +250,12 @@ def filter_inputs(
             }
         )
 
+    kept_measured_rollouts = sum(len(tasks[task_index].rewards) for task_index in kept)
+    filtered_mean_reward = (
+        math.fsum(reward / kept_measured_rollouts for task_index in kept for reward in tasks[task_index].rewards)
+        if kept_measured_rollouts
+        else None
+    )
     summary: dict[str, object] = {
         "input_jsonl": str(input_jsonl.resolve()),
         "rollouts_jsonl": str(rollouts_jsonl.resolve()),
@@ -261,6 +268,7 @@ def filter_inputs(
         "input_tasks": len(tasks),
         "kept_rows": sum(task_index in kept for task_index, _ in inputs),
         "kept_tasks": decisions["kept"],
+        "filtered_mean_reward": filtered_mean_reward,
         "rejected_low_tasks": decisions["rejected_low"],
         "rejected_high_tasks": decisions["rejected_high"],
         "no_measured_reward_tasks": decisions["no_measured_rewards"],
@@ -283,6 +291,8 @@ def filter_inputs(
         file=sys.stderr,
         flush=True,
     )
+    mean_display = f"{filtered_mean_reward:.6f}" if filtered_mean_reward is not None else "N/A (no retained rewards)"
+    print(f"Average reward after filtering (measured rollouts): {mean_display}", file=sys.stderr, flush=True)
     return summary
 
 
