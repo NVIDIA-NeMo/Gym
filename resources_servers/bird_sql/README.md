@@ -149,3 +149,16 @@ Per-difficulty subsets (via `compute_subset_metrics(field="difficulty")`):
 - `simple/pass@1[avg-of-k]/accuracy`
 - `moderate/pass@1[avg-of-k]/accuracy`
 - `challenging/pass@1[avg-of-k]/accuracy`
+
+Execution majority vote (`majority_vote.py`), for every k up to the rollouts per task, overall and per difficulty.
+For each task, the first k rollouts whose query executed vote (no SQL, a failing query or a timeout never votes),
+and the metric is the accuracy of the winning query (0 when nothing executed):
+
+- `pass@1[mv-of-k]/accuracy` — the most common execution result wins (results are equal when their row sets are, as
+  BIRD grades)
+- `pass@1[mv-nonempty-of-k]/accuracy` — the same, with results that have no rows left out of the vote
+
+A tie counts the mean accuracy of the tied choices. `majority@k/accuracy` is a different vote: over the extracted SQL
+text, failing queries included. `verify` records what the vote needs on each rollout (`pred_result_digest`,
+`pred_result_row_count`), so rollouts verified before these fields existed report no vote
+until they are reverified.
