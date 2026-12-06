@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/current_sota_aga.yaml
+- benchmarks/nemotron_3.5_super/build_container_configs/nt4_runtime.yaml
+
+input_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa.sqsh
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa-bf16.sqsh
+
+vllm:
+  branch: bxyu/v0.32.0-nt4-optim
+  precompiled_wheel_sha: 5df63a7203cdb9328d824a27b682e77c7b9928be
+  dependency_excludes:
+    - flashinfer-python
+    - flashinfer-cubin
+    - flashinfer-jit-cache
+
+flashinfer:
+  branch: bxyu/v0.7.0.post1-nt4-optim
+  # Recompile the routing helpers and BF16 NT4 MoE implementation.
+  invalidate_modules:
+    - trtllm_gen_routing
+    - fused_moe_trtllm_sm100
+
+shared_run_warmup_env_vars:
+  MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16.sh
+  SEGMENT: 4
+
+num_samples_in_parallel: 256
+
+warmup:
+  env:
+    # Decode DP8/EP8 spans two nodes with four GPUs each, including during warmup.
+    NUM_DECODE_NODES: 2
+
+run:
+  env:
+    # AGA sets this independently; keep warmup and serving on the same checkpoint.
+    MODEL: ${shared_run_warmup_env_vars.MODEL}
+    NUM_PREFILL_NODES: 2
+    NUM_DECODE_NODES: 2
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-p2d2
+    SBATCH_TIMELIMIT: "04:00:00"
+  args: |
+    --config responses_api_models/vllm_model/configs/vllm_model.yaml \
+    --config benchmarks/swebench/verified/opencode.yaml \
+    ++swebench_verified_opencode_agent.responses_api_agents.opencode_agent.timeout=2700 \
+    ++num_samples_in_parallel=${num_samples_in_parallel}
