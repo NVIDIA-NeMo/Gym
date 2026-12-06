@@ -2603,16 +2603,14 @@ def test_reading_referenced_openings_keeps_none_of_the_first_messages(tmp_path: 
 
 
 @pytest.mark.parametrize("dialect", ["chat", "responses"])
-@pytest.mark.parametrize("opening", ["You play the customer.", None], ids=["another_conversation", "no_request"])
-def test_an_answer_outside_the_overflowing_conversation_does_not_excuse_it(tmp_path, dialect, opening):
+def test_an_answer_in_another_conversation_does_not_excuse_an_overflow(tmp_path, dialect):
     """tau2 can serve its user simulator from the policy's own model server, and the simulator speaks first. Its
-    answer says nothing of whether the agent's request fit, and neither does an answer whose request was not
-    captured."""
+    answer says nothing of whether the agent's request fit."""
     answered = _call(
         model_call_id="simulator",
         started_at=1.0,
         model_ref=_POLICY_REF,
-        request=_conversation(dialect, opening, "hello") if opening else None,
+        request=_conversation(dialect, "You play the customer.", "hello"),
     )
     overflow = _call(
         model_call_id="agent",
@@ -2630,6 +2628,30 @@ def test_an_answer_outside_the_overflowing_conversation_does_not_excuse_it(tmp_p
 
     assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
+
+
+@pytest.mark.parametrize("dialect", ["chat", "responses"])
+def test_an_answer_whose_request_was_not_captured_leaves_the_overflow_unobserved(tmp_path, dialect):
+    """An answer whose request the row does not hold and names no capture line for may or may not continue the
+    overflow's conversation: the comparison is unobserved, never a finding."""
+    answered = _call(model_call_id="simulator", started_at=1.0, model_ref=_POLICY_REF, request=None)
+    overflow = _call(
+        model_call_id="agent",
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        request=_conversation(dialect, "You are an agent.", "task"),
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    rollout_path = _write_fixture(tmp_path, [(_unreferenced_failure_record([]), [answered, overflow])])
+
+    result = run_health_checks(rollout_path, workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" in digest.unobserved
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 0
 
 
 @pytest.mark.parametrize(
@@ -2670,6 +2692,35 @@ def test_a_session_tells_apart_conversations_that_open_alike(tmp_path, harness_s
 
     assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
+
+
+def test_a_session_tells_conversations_apart_without_their_requests(tmp_path):
+    """A row merged without payloads holds neither request, but two captured sessions already say the answer belongs
+    to another conversation: the overflow stays a failure."""
+    answered = _call(
+        model_call_id="first", started_at=1.0, model_ref=_POLICY_REF, client_session_id="s1", request=None
+    )
+    overflow = _call(
+        model_call_id="second",
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=0,
+        model_ref=_POLICY_REF,
+        client_session_id="s2",
+        request=None,
+        **CONTEXT_OVERFLOWS["propagated"],
+    )
+    record = _unreferenced_failure_record([])
+    record["ng_trajectory"]["invocations"] = [
+        {"kind": "agent_invocation", "invocation_id": session, "status": "completed"} for session in ("s1", "s2")
+    ]
+    rollout_path = _write_fixture(tmp_path, [(record, [answered, overflow])])
+
+    result = run_health_checks(rollout_path, workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}
+    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == 1
 
 
 def test_an_empty_overflow_turn_stays_hollow_when_no_other_check_accounts_for_it(tmp_path: Path) -> None:
