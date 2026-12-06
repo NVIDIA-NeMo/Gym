@@ -833,11 +833,15 @@ def _conversation_head(call: dict[str, Any]) -> str | None:
     (``opening_key``).
 
     Calls of one conversation share it; another conversation on the same model server, such as a user simulator's,
-    opens differently. A call whose request was not captured has none. A request the row only references is read
-    from its capture; when that is not possible, ``PayloadUnavailable`` leaves the asking check unobserved.
+    opens differently. A request the row only references is read from its capture. A call whose request the row does
+    not hold and names no capture line for, such as one from a row merged without payloads, cannot be compared:
+    ``PayloadUnavailable`` leaves the asking check unobserved rather than reading the missing request as another
+    conversation.
     """
     request = call.get("request")
-    if request is None and call.get("payload_ref") is not None:
+    if request is None:
+        if call.get("payload_ref") is None:
+            raise PayloadUnavailable(f"request of model call {call.get('model_call_id')} was not captured")
         read_head = REFERENCED_CONVERSATION_HEADS.get()
         if read_head is None:
             raise PayloadUnavailable(f"request of model call {call.get('model_call_id')} is only referenced")
@@ -846,11 +850,13 @@ def _conversation_head(call: dict[str, Any]) -> str | None:
 
 
 def _same_conversation(call: dict[str, Any], other: dict[str, Any]) -> bool:
-    """Whether two calls continue one conversation: their requests open the same way, and no captured session
-    tells them apart. Two agents can share instructions, so a session only ever separates calls."""
-    head = _conversation_head(call)
+    """Whether two calls continue one conversation: no captured session tells them apart, and their requests open
+    the same way. Two agents can share instructions, so a session only ever separates calls."""
     sessions = {call.get("session"), other.get("session")} - {None}
-    return head is not None and head == _conversation_head(other) and len(sessions) <= 1
+    if len(sessions) > 1:
+        return False
+    head = _conversation_head(call)
+    return head is not None and head == _conversation_head(other)
 
 
 def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
@@ -872,7 +878,10 @@ def _chain_ended_on_failure(chain: Sequence[dict[str, Any]]) -> bool:
     session's, says nothing of whether this request fit. Before any answer the request never fit the deployment (a
     prompt or output budget too large for it), which is a failure like any
     other. An unordered chain of only failures has no answer and ended on one of
-    them, so it is flagged.
+    them, so it is flagged. When the row holds no request for a successful call
+    and names no capture line to read it from, the conversations cannot be
+    compared: ``PayloadUnavailable`` leaves the check unobserved rather than
+    flagging the overflow.
     """
     if not chain:
         return False
@@ -894,7 +903,8 @@ def _ended_on_failed_call(calls: Sequence[dict[str, Any]]) -> bool:
     """Whether any model's own last call failed, as ``rollout_ended_on_failed_model_call`` would flag it.
 
     A model whose conversations cannot be compared (a request the row only references, with no capture to read it
-    from) leaves that check unobserved, so it is left out here too.
+    from, or a row merged without payloads that holds no request) leaves that check unobserved, so it is left out
+    here too.
     """
     for chain in _model_chains(calls).values():
         try:
