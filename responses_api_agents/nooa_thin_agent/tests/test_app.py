@@ -90,6 +90,37 @@ def _body() -> NeMoGymResponseCreateParamsNonStreaming:
     return NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "task"}])
 
 
+def test_response_drops_token_ids_when_the_model_server_captures_them():
+    # Token ids on the output would make Gym keep it as it is, covering one call, instead of rebuilding
+    # the whole chain of calls from the model server's records.
+    response = _agent()._response(_episode(), _body(), "r-0", captured=True)
+    assert [item.type for item in response.output] == ["function_call", "function_call_output", "message"]
+    assert all(getattr(item, "generation_token_ids", None) is None for item in response.output)
+
+
+def test_model_url_keeps_the_prefix_segments_in_the_order_the_model_server_reads(monkeypatch):
+    from nemo_gym.core.correlation import parse_path
+    from responses_api_agents.nooa_thin_agent import app as app_module
+
+    agent = _agent()
+    asked = {}
+
+    def resolve(name, **kwargs):
+        asked.update(kwargs)
+        return "http://model:8000/v1"
+
+    object.__setattr__(agent, "resolve_model_base_url", resolve)
+    trace = "00-" + "a" * 32 + "-" + "b" * 16 + "-01"
+    monkeypatch.setattr(app_module, "trace_context_path_segment", lambda: f"/ng-trace/{trace}")
+    url = agent._model_url("/ng-rollout/3-0/training-token-capture/ng-sampling/abc/v1/responses")
+    # The base must carry no segment of its own: the route already has this rollout's.
+    assert asked == {"trace_context": False}
+    context, rest = parse_path(url.removeprefix("http://model:8000"))
+    assert (context.capture_key, context.token_capture, context.model_sampling) == ("3-0", True, "abc")
+    assert context.trace_parent == trace and rest == "/v1"
+    assert agent._model_url("/v1/responses").startswith("http://model:8000/ng-trace/")
+
+
 def test_response_passes_training_fields_and_sums_usage():
     response = _agent()._response(_episode(), _body(), "r-0")
     assert response.status == "completed" and response.error is None
@@ -263,7 +294,9 @@ def seeding(monkeypatch, tmp_path):
     monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(app_module, "create_provider", lambda cfg: provider)
     monkeypatch.setattr(app_module, "AsyncSandbox", _FakeAsyncSandbox)
-    monkeypatch.setattr(NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None: urls["model"])
+    monkeypatch.setattr(
+        NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: urls["model"]
+    )
     monkeypatch.setattr(NOOAThinAgent, "effective_tool_accesses", lambda self, body: [])
     return agent, provider, sandbox, urls, monkeypatch
 
@@ -375,7 +408,9 @@ def worker_without_result(monkeypatch):
 
     monkeypatch.setattr(app_module, "upload_text", upload_text)
     monkeypatch.setattr(app_module, "read_text", read_text)
-    monkeypatch.setattr(NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None: "http://h:1/v1")
+    monkeypatch.setattr(
+        NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
 
 
 def test_a_timed_out_worker_is_a_504_with_the_log_tail(worker_without_result):
@@ -399,7 +434,9 @@ def test_a_timed_out_worker_that_checkpointed_is_graded_as_incomplete(monkeypatc
 
     monkeypatch.setattr(app_module, "upload_text", upload_text)
     monkeypatch.setattr(app_module, "read_text", read_text)
-    monkeypatch.setattr(NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None: "http://h:1/v1")
+    monkeypatch.setattr(
+        NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
     state = _sandboxed_state(_Session(_Sandbox(), timed_out=True))
     response = asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))
     assert response.status == "incomplete" and response.error is None
@@ -492,7 +529,9 @@ def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeyp
 
     monkeypatch.setattr(app_module, "upload_text", upload_text)
     monkeypatch.setattr(app_module, "read_text", read_text)
-    monkeypatch.setattr(NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None: "http://h:1/v1")
+    monkeypatch.setattr(
+        NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
     state = _sandboxed_state(_Session(_Sandbox(), timed_out=False))
     with pytest.raises(RuntimeError, match="supervisor did not stop it at the budget"):
         asyncio.run(_agent()._execute(state, "task", _body(), "/ng-rollout/r-0/v1/responses"))

@@ -48,9 +48,12 @@ from nemo_gym.base_responses_api_agent import (
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
 )
+from nemo_gym.client import trace_context_path_segment
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
+from nemo_gym.core.correlation import TOKEN_CAPTURE_PATH_SEGMENT
 from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
 from nemo_gym.global_config import get_global_config_dict
+from nemo_gym.models.token_capture.records import TOKEN_FIELDS
 from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -326,8 +329,14 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         return await asyncio.shield(execution)
 
     def _model_url(self, route: str) -> str:
-        base = self.resolve_model_base_url(self.config.model_server.name).removesuffix("/v1")
-        return base + route.removesuffix("/responses")
+        """The model server URL NOOA calls for this rollout.
+
+        ``route`` carries the rollout prefix, the training segment and the sampling segment the request
+        arrived with. The trace segment, present while traces export, goes after them and before the API
+        version: the model server refuses a prefix whose segments are out of order.
+        """
+        base = self.resolve_model_base_url(self.config.model_server.name, trace_context=False).removesuffix("/v1")
+        return base + route.removesuffix("/v1/responses") + trace_context_path_segment() + "/v1"
 
     async def _execute(
         self, state: NOOAThinSession, task: str, body: NeMoGymResponseCreateParamsNonStreaming, route: str
@@ -345,7 +354,8 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         except Exception as error:
             state.failure = f"{type(error).__name__}: {error}"
             raise
-        return self._response(state.episode, body, state.request.episode_id.capture_key)
+        captured = f"/{TOKEN_CAPTURE_PATH_SEGMENT}/" in route
+        return self._response(state.episode, body, state.request.episode_id.capture_key, captured=captured)
 
     async def _run_embedded(
         self, state: NOOAThinSession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
@@ -472,9 +482,24 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
     # -- projection -------------------------------------------------------------------------------
 
     def _response(
-        self, episode: GymEpisode, body: NeMoGymResponseCreateParamsNonStreaming, rollout_id: str
+        self,
+        episode: GymEpisode,
+        body: NeMoGymResponseCreateParamsNonStreaming,
+        rollout_id: str,
+        *,
+        captured: bool = False,
     ) -> NeMoGymResponse:
         output = list(episode.output_items)
+        if captured:
+            # The model server recorded every call's token ids for training. Token ids on these items
+            # would make Gym keep them as they are, covering only part of the rollout, instead of
+            # rebuilding the verified chain of calls from its own records.
+            output = [
+                {key: value for key, value in item.items() if key not in TOKEN_FIELDS}
+                if isinstance(item, dict)
+                else item
+                for item in output
+            ]
         last = output[-1] if output else None
         if episode.return_value is not None and not (isinstance(last, dict) and last.get("type") == "message"):
             output.append(

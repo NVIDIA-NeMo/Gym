@@ -210,7 +210,9 @@ async def _collect_through_the_agent(run: _Supervised, monkeypatch) -> tuple[NOO
 
     monkeypatch.setattr(app_module, "upload_text", upload_text)
     monkeypatch.setattr(app_module, "read_text", read_text)
-    monkeypatch.setattr(NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None: "http://h:1/v1")
+    monkeypatch.setattr(
+        NOOAThinAgent, "resolve_model_base_url", lambda self, name, rollout_id=None, **kwargs: "http://h:1/v1"
+    )
     state = NOOAThinSession(request=_seed_request(), sandbox=_Sandbox(), workdir="/app")
     state.session = _Session(state.sandbox, run)
     body = NeMoGymResponseCreateParamsNonStreaming.model_validate({"input": [{"role": "user", "content": "write hi"}]})

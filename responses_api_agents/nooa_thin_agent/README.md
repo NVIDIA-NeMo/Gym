@@ -88,6 +88,15 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
 - **Context compaction:** one `ContextCompactionObservation` per collapse of an agent's history: a summarizer's
   (linked to its helper model call, which is not a policy turn), the agent's own `self.events.collapse()`, or a runtime
   policy.
+- **Training tokens:** with `token_id_capture: true` on this agent and capture enabled for the run, every policy
+  call goes to the model server under the rollout's training prefix, and the agent returns its output without
+  token ids, so Gym rebuilds the verified chain of calls from its own records. Checked by
+  `tests/test_training_capture.py` against a fake engine behind the real `vllm_model` server: one chain,
+  delivered whole, in both modes.
+  - A rollout that compacts its history is masked by Gym's local rebuild: after a collapse the next request no
+    longer continues the call before it. Training through a collapse needs the framework-owned
+    `source_history` mode.
+  - With `AtomPhases`, each session starts its own chain, and Gym delivers the last session's.
 - **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
 - **NOOA's own trace, for debugging:** with `artifacts_dir` set, a sandboxed rollout's trace files are copied to
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL; ATIF with `artifact_atif: true`). A failed copy is recorded as
@@ -136,4 +145,6 @@ sandbox is Gym's local provider, so sandboxed mode there uses the host's Python 
 
 - A run in a remote sandbox: the runtime is built and installed locally, but not yet in a cluster pod.
 - The result file stores every request body, so it grows with the square of the rollout's length.
-- A cluster comparison against `nooa_agent`, and a check that training capture (token ids) is complete.
+- A cluster comparison against `nooa_agent`.
+- Training capture against a real vLLM server: the local check uses a fake engine, so it cannot show that a real
+  model's chat template renders each prompt as an exact extension of the tokens before it.
