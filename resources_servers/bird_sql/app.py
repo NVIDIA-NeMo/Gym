@@ -15,6 +15,10 @@ gold query's result set. The gold SQL is never transpiled.
 ``setup_bird_postgres.py``); the model's query runs in a read-only transaction with a server-side timeout, on one of
 ``max_concurrency`` pooled connections.
 
+``dialect: mysql`` runs the model's query on a MySQL server holding one database per ``db_id`` (see
+``setup_bird_mysql.py``), also read-only with a server-side timeout. For now it needs ``mysql_gold``: the gold is
+itself MySQL and the data is loaded beforehand. BIRD itself is not loaded into MySQL at startup.
+
 Only the model's query is scored. When the verifier itself cannot measure it (the
 database is missing or corrupt, the gold query cannot run, the executor crashes)
 the row keeps the model's answer, is masked and names ``failure_kind``
@@ -63,6 +67,7 @@ from resources_servers.bird_sql.eval_utils import (
     PostgresPool,
     SparkUnavailableError,
     execute_and_compare,
+    execute_and_compare_mysql,
     execute_and_compare_postgres,
     execute_and_compare_spark,
 )
@@ -158,7 +163,7 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
     name: str = "bird_sql"
     bird_sql_dir: str = "resources_servers/bird_sql/.bird_sql"
-    dialect: Literal["sqlite", "spark", "postgres"] = "sqlite"
+    dialect: Literal["sqlite", "spark", "postgres", "mysql"] = "sqlite"
     # Which BIRD split's databases to verify against. ``train`` uses a different db_id set than dev, so pair it with
     # its own ``spark_warehouse_dir`` when ``dialect`` is ``spark``.
     split: Literal["dev", "train"] = "dev"
@@ -169,6 +174,15 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     # ``max_concurrency`` connections, so the server needs ``max_connections`` above that times the processes.
     postgres_dsn: str = "postgresql://bird_reader@127.0.0.1:5432/bird"  # password via the DSN or PGPASSWORD
     postgres_admin_dsn: Optional[str] = None
+    # ``dialect: postgres`` only. True when the gold SQL is itself PostgreSQL (a dataset written per dialect) and
+    # runs on the same schema as the model's SQL; the data is loaded beforehand, so startup neither downloads BIRD
+    # nor loads SQLite files, it only checks that ``_bird_meta.loaded`` lists some db_ids.
+    postgres_gold: bool = False
+    # ``dialect: mysql``: the grader connects with ``mysql_dsn`` (``mysql://user[:password]@host:port``, a SELECT-only
+    # user). ``mysql_gold``, required for now, means the gold SQL is itself MySQL (a dataset written per dialect)
+    # and runs on the same database as the model's SQL; the data is loaded beforehand (``setup_bird_mysql``).
+    mysql_dsn: str = "mysql://bird_reader@127.0.0.1:3306"
+    mysql_gold: bool = False
     max_concurrency: int = 32
     sql_execution_timeout_s: float = 30.0
     # Run the gold and the model's SQL in a fresh provider sandbox per verification instead of on this host. Names a
@@ -247,6 +261,16 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
 
     def model_post_init(self, context: Any) -> None:
         super().model_post_init(context)
+        if self.config.dialect == "mysql" and not self.config.mysql_gold:
+            raise ValueError("dialect: mysql needs mysql_gold: true (BIRD is not loaded into MySQL)")
+        if self.config.postgres_gold and self.config.dialect != "postgres":
+            raise ValueError("postgres_gold needs dialect: postgres")
+        if self.config.mysql_gold and self.config.dialect != "mysql":
+            raise ValueError("mysql_gold needs dialect: mysql")
+        gold_on_server = self.config.postgres_gold or self.config.mysql_gold
+        if self.config.sandbox_provider is not None and gold_on_server:
+            # TODO: the image needs a MySQL server, and data loaded from each dialect's own dumps.
+            raise ValueError("sandbox_provider does not support postgres_gold or mysql_gold yet")
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
         self._spark_sessions: Dict[str, Any] = {}
         self._verified_count = 0
@@ -257,6 +281,20 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             self._databases_dir: Optional[Path] = None
             return
         base_dir = self._resolve_dir(self.config.bird_sql_dir)
+        if gold_on_server:
+            # The gold and the model's SQL both run on a server loaded beforehand: BIRD is neither downloaded nor
+            # loaded, startup only checks that the server holds some db_ids.
+            self._databases_dir = base_dir  # unused
+            if self.config.mysql_gold:
+                from resources_servers.bird_sql.setup_bird_mysql import check_mysql_loaded
+
+                check_mysql_loaded(self.config.mysql_dsn)
+            else:
+                from resources_servers.bird_sql.setup_bird_postgres import check_postgres_loaded
+
+                check_postgres_loaded(self.config.postgres_dsn)
+                self._postgres = PostgresPool(self.config.postgres_dsn, self.config.max_concurrency)
+            return
         if self.config.split == "train":
             self._databases_dir = ensure_bird_train(base_dir) / "train_databases"
         else:
@@ -408,7 +446,10 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
             return await self._verify_in_sandbox(body, extracted_sql, _response, _verifier_failure)
 
         db_path = self._db_path(body.db_id)
-        if not db_path.is_file():
+        # BIRD's gold always runs on SQLite; a gold written in PostgreSQL or MySQL runs on that server and needs no
+        # file.
+        gold_on_sqlite = not (self.config.postgres_gold or self.config.mysql_gold)
+        if gold_on_sqlite and not db_path.is_file():
             # Checked before connecting: sqlite3.connect would create an empty database at this
             # path and then report the gold query as broken, hiding the missing data behind a
             # per-row execution error.
@@ -436,6 +477,18 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                     pred_sql=extracted_sql,
                     semaphore=self._semaphore,
                     timeout_s=self.config.sql_execution_timeout_s,
+                    gold_on_postgres=self.config.postgres_gold,
+                )
+            elif self.config.dialect == "mysql":
+                match, _gold, _pred, err = await execute_and_compare_mysql(
+                    db_path=db_path,
+                    dsn=self.config.mysql_dsn,
+                    db_id=body.db_id,
+                    gold_sql=body.gt_sql,
+                    pred_sql=extracted_sql,
+                    semaphore=self._semaphore,
+                    timeout_s=self.config.sql_execution_timeout_s,
+                    gold_on_mysql=self.config.mysql_gold,
                 )
             else:
                 match, _gold, _pred, err = await execute_and_compare(

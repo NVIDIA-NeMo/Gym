@@ -162,6 +162,25 @@ def check_bird_postgres(databases_dir: Path, reader_dsn: str) -> List[str]:
     return db_ids
 
 
+def check_postgres_loaded(reader_dsn: str) -> List[str]:
+    """Raise unless ``_bird_meta.loaded`` lists at least one db_id. Returns them.
+
+    For data loaded outside this module (a dataset with its own PostgreSQL dumps), where there are no
+    SQLite files to compare against.
+    """
+    with psycopg.connect(reader_dsn) as conn:
+        db_ids = [
+            db_id
+            for (db_id,) in conn.execute(
+                sql.SQL("SELECT db_id FROM {}.loaded ORDER BY db_id").format(sql.Identifier(_META_SCHEMA))
+            )
+        ]
+    if not db_ids:
+        raise RuntimeError("No db_ids recorded in _bird_meta.loaded; load the data first")
+    logger.info("PostgreSQL holds %d loaded db_ids", len(db_ids))
+    return db_ids
+
+
 def ensure_bird_postgres(databases_dir: Path, admin_dsn: str, reader_dsn: str) -> List[str]:
     """Load every ``<db_id>/<db_id>.sqlite`` under ``databases_dir`` into PostgreSQL (idempotent). Returns the db_ids.
 

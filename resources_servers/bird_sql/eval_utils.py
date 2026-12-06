@@ -333,6 +333,94 @@ async def execute_postgres_async(
             return None
 
 
+# MySQL errors that mean the server or connection failed, not the query: every client-side error (2000-2999) and the
+# server's out-of-resources, connection-limit and shutdown errors.
+_MYSQL_INFRA_ERRNOS = {
+    1037,
+    1038,
+    1040,
+    1041,
+    1053,
+    1077,
+    1081,
+    1129,
+    1130,
+    1152,
+    1153,
+    1154,
+    1155,
+    1156,
+    1157,
+    1158,
+    1159,
+    1160,
+    1161,
+    1203,
+    1226,
+}
+_MYSQL_TIMEOUT_ERRNO = 3024  # max_execution_time exceeded
+
+
+def _run_mysql(dsn: str, db_id: str, sql: str, timeout_s: float) -> Optional[ResultSet]:
+    """Run one query on MySQL database ``db_id`` in a read-only transaction with a server-side time limit.
+
+    The connection does not allow multiple statements, so ``COMMIT; ...`` is a syntax error rather than a way out of
+    the read-only transaction. ``max_execution_time`` (SELECT only, which is all the read-only user can run) raises
+    ``TimeoutError``; any other error caused by the query returns ``None``. Connection and server failures raise, so
+    they are not scored as the model's mistake. ``read_timeout`` ends the worker thread if the server stops answering.
+    """
+    import pymysql
+
+    from resources_servers.bird_sql.setup_bird_mysql import connect
+
+    conn = connect(dsn, database=db_id, autocommit=False, read_timeout=int(timeout_s + _OUTER_TIMEOUT_BUFFER_S))
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET SESSION max_execution_time = %s", (int(timeout_s * 1000),))
+            cur.execute("START TRANSACTION READ ONLY")
+            try:
+                cur.execute(sql)
+            except pymysql.err.MySQLError as e:
+                errno = e.args[0] if e.args and isinstance(e.args[0], int) else None
+                if errno == _MYSQL_TIMEOUT_ERRNO:
+                    raise TimeoutError(f"MySQL query exceeded {timeout_s}s") from None
+                if errno is None or 2000 <= errno < 3000 or errno in _MYSQL_INFRA_ERRNOS:
+                    raise
+                return None
+            if cur.description is None:  # e.g. SET: no result set to compare
+                return None
+            return normalize_rows(list(cur.fetchall()))
+    finally:
+        try:
+            conn.rollback()
+        finally:
+            conn.close()
+
+
+async def execute_mysql_async(
+    dsn: str,
+    db_id: str,
+    sql: str,
+    semaphore: asyncio.Semaphore,
+    timeout_s: float = 30.0,
+    raise_on_timeout: bool = False,
+) -> Optional[ResultSet]:
+    """Execute SQL on MySQL database ``db_id`` in a worker thread, bounded by semaphore.
+
+    Returns ``None`` on timeout (unless ``raise_on_timeout`` is True) or query error. ``timeout_s`` is enforced by the
+    server (``max_execution_time``); the outer ``wait_for`` is a backstop.
+    """
+    async with semaphore:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_run_mysql, dsn, db_id, sql, timeout_s), timeout=timeout_s + _OUTER_TIMEOUT_BUFFER_S
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            if raise_on_timeout:
+                raise asyncio.TimeoutError from None
+            return None
+
+
 Runner = Callable[[str], Awaitable[Optional[ResultSet]]]
 
 
@@ -421,19 +509,52 @@ async def execute_and_compare_postgres(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
+    gold_on_postgres: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's PostgreSQL on PostgreSQL, then compare. Same return as above.
 
-    No gold transpilation: the gold stays the original SQLite query and only its result set is compared.
+    No gold transpilation: the gold stays the original SQLite query and only its result set is compared. With
+    ``gold_on_postgres`` the gold is itself PostgreSQL (a dataset written per dialect) and runs on the same schema as
+    the model's SQL. ``gold_rows`` is a SQLite result, so it is not used then.
     """
 
     async def run_gold(sql: str) -> Optional[ResultSet]:
+        if gold_on_postgres:
+            return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
         rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
 
-    if gold_rows is not None:
+    if gold_rows is not None and not gold_on_postgres:
         run_gold = _known_rows(normalize_rows(gold_rows))
+    return await _compare(run_gold, run_pred, gold_sql, pred_sql)
+
+
+async def execute_and_compare_mysql(
+    db_path: Path,
+    dsn: str,
+    db_id: str,
+    gold_sql: str,
+    pred_sql: str,
+    semaphore: asyncio.Semaphore,
+    timeout_s: float = 30.0,
+    gold_on_mysql: bool = False,
+) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
+    """Run the gold SQL and the model's MySQL, then compare. Same return as above.
+
+    No gold transpilation. With ``gold_on_mysql`` the gold is itself MySQL (a dataset written per dialect) and runs on
+    the same database as the model's SQL; otherwise it is the original SQLite query, run on SQLite.
+    """
+
+    async def run_gold(sql: str) -> Optional[ResultSet]:
+        if gold_on_mysql:
+            return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        return None if rows is None else normalize_rows(rows)
+
+    async def run_pred(sql: str) -> Optional[ResultSet]:
+        return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
+
     return await _compare(run_gold, run_pred, gold_sql, pred_sql)
