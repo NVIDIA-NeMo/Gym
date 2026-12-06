@@ -21,6 +21,7 @@ import asyncio
 import functools
 import importlib.metadata
 import json
+import os
 import shlex
 import tarfile
 import tempfile
@@ -677,6 +678,10 @@ async def stage_runtime(sandbox: AsyncSandbox, *, timeout_s: float) -> str:
     network and no Python of its own.
     """
     runtime = nooa_runtime()
+    # A NOOA checkout names its sibling packages as uv workspace sources, which uv installs as links back
+    # to the checkout. Those links point nowhere inside a sandbox, so the build must ignore sources and
+    # copy every package from the requirement this server recorded.
+    os.environ.setdefault("UV_NO_SOURCES", "1")
     if not await runtime.is_installed(sandbox):
         await runtime.install(sandbox, timeout_s=timeout_s)
     return runtime.python

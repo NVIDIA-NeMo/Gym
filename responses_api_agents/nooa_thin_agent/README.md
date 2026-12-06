@@ -53,6 +53,8 @@ policy model server.
 In sandboxed mode Gym's shared `SandboxPythonRuntime` builds the runtime on the agent server host for the sandbox's
 architecture and C library, and installs it at seed: a pinned CPython plus the NOOA packages this server runs. The
 sandbox needs no network and no Python of its own. Set `runtime_python` to use an interpreter that is already there.
+The build ignores uv workspace sources (`UV_NO_SOURCES=1`), so a NOOA installed from a local checkout is
+copied into the runtime and not linked back to the checkout, which a remote sandbox cannot see.
 Built on an aarch64 host for x86_64 glibc and x86_64 musl in about 30 seconds each. aarch64 musl does not build:
 `tree-sitter-typescript`, which `nooa-cli[ast]` needs, publishes no wheel for it.
 
