@@ -22,6 +22,11 @@ path loads it (its password, if any, in ``PGPASSWORD``); Spark has no host compa
 ``--predictions stored`` the outcome is also compared with the row's stored ``reward``, which checks any dialect
 against a rollout file graded on a host.
 
+As the server does, it uses a gold result stored in the image when there is one (``--run-gold`` runs every gold
+query instead), so a host comparison then also checks the stored results against gold queries run on this host.
+A row whose gold query times out on this host but is graded in the sandbox from a stored result is listed apart
+and does not fail the check.
+
 ``--dialect spark`` or ``postgres`` runs the prediction on that engine in the sandbox; the gold query is SQLite in
 every dialect. ``gold`` and ``mixed`` then feed SQLite queries to the other engine, so use ``stored``.
 
@@ -44,6 +49,7 @@ from omegaconf import OmegaConf
 from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
 from resources_servers.bird_sql.eval_utils import PostgresPool, execute_and_compare, execute_and_compare_postgres
+from resources_servers.bird_sql.gold_results import gold_result_path
 from resources_servers.bird_sql.sandbox_execution import (
     DEFAULT_WORK_DIR,
     execute_and_compare_in_sandbox,
@@ -105,6 +111,7 @@ async def run_check(
     dialect: str = "sqlite",
     dialect_settings: Optional[dict[str, str]] = None,
     host_postgres_dsn: Optional[str] = None,
+    sandbox_gold_results_dir: Optional[str] = None,
 ) -> dict[str, Any]:
     """Grade ``rows`` in sandboxes (and on the host when ``host_databases_dir`` is given) and summarize."""
     gate = asyncio.Semaphore(concurrency)
@@ -127,6 +134,11 @@ async def run_check(
                     work_dir=work_dir,
                     dialect=dialect,
                     db_id=row["db_id"],
+                    gold_result_path=(
+                        gold_result_path(sandbox_gold_results_dir, row["db_id"], row["gt_sql"])
+                        if sandbox_gold_results_dir
+                        else None
+                    ),
                     **(dialect_settings or {}),
                 )
             except SandboxVerificationError as e:
@@ -155,11 +167,15 @@ async def run_check(
     graded = [r for r in results if "sandbox" in r]
     failures = [r for r in results if "sandbox_failure" in r]
     outcomes = collections.Counter("match" if r["sandbox"][0] else (r["sandbox"][1] or "mismatch") for r in graded)
-    differs_from_host = [
+    differs = [
         {"id": r["id"], "db_id": r["db_id"], "sandbox": list(r["sandbox"]), "host": list(r["host"])}
         for r in graded
         if "host" in r and tuple(r["host"]) != tuple(r["sandbox"])
     ]
+    # With a gold result stored in the image, the sandbox can grade a row whose gold query timed out on this host.
+    # That is the stored result doing its job, not a disagreement about an answer.
+    host_gold_timed_out = [d for d in differs if d["host"][1] == "gold_sql_timeout" and sandbox_gold_results_dir]
+    differs_from_host = [d for d in differs if d not in host_gold_timed_out]
     stored = {row["id"]: row.get("stored_reward") for row in rows}
     differs_from_stored = [
         {"id": r["id"], "db_id": r["db_id"], "sandbox_match": r["sandbox"][0], "stored_reward": stored[r["id"]]}
@@ -178,6 +194,7 @@ async def run_check(
         "outcomes": dict(outcomes),
         "compared_with_host": sum("host" in r for r in graded),
         "differs_from_host": differs_from_host,
+        "graded_from_a_stored_gold_result_where_the_host_gold_timed_out": host_gold_timed_out,
         "compared_with_stored_reward": sum(stored[r["id"]] is not None for r in graded),
         "differs_from_stored_reward": differs_from_stored,
         "seconds_per_verification": _percentiles([r["seconds"] for r in results]) if results else {},
@@ -208,6 +225,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--dialect", choices=("sqlite", "spark", "postgres"), default="sqlite")
     parser.add_argument("--sandbox-databases-dir", default="/data/bird_sql/databases")
     parser.add_argument("--sandbox-spark-warehouse-dir", default="/data/bird_sql/spark_warehouse")
+    parser.add_argument("--sandbox-gold-results-dir", default="/data/bird_sql/gold_results")
+    parser.add_argument("--run-gold", action="store_true", help="run every gold query; ignore results in the image")
     parser.add_argument("--sandbox-postgres-data-dir", default="/data/bird_sql/pgdata")
     parser.add_argument("--sandbox-postgres-dsn", default="postgresql://bird_reader@/bird?host=/var/run/postgresql")
     parser.add_argument("--host-databases-dir", type=Path, default=None, help="also grade on this host and compare")
@@ -258,6 +277,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             expect_all_match=args.predictions == "gold",
             dialect=args.dialect,
             host_postgres_dsn=args.host_postgres_dsn,
+            sandbox_gold_results_dir=None if args.run_gold else args.sandbox_gold_results_dir,
             dialect_settings={
                 "spark_warehouse_dir": args.sandbox_spark_warehouse_dir,
                 "postgres_data_dir": args.sandbox_postgres_data_dir,

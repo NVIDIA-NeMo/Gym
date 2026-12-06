@@ -103,3 +103,39 @@ def test_limit_spreads_over_the_file(tmp_path) -> None:
     picked = _load_rows(_write_rows(tmp_path, rows), "gold", 10)
     assert [row["id"] for row in picked] == list(range(0, 100, 10))
     assert len({row["db_id"] for row in picked}) == 10
+
+
+def test_a_stored_gold_result_is_used_and_a_host_gold_timeout_is_listed_apart(tmp_path, databases_dir, capsys) -> None:
+    from resources_servers.bird_sql.gold_results import encode_rows, gold_result_path
+
+    runaway = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c"
+    gold_dir = tmp_path / "gold"
+    for gold_sql, rows in ((runaway, [(7,)]), ("SELECT count(*) FROM t", [(3,)])):
+        stored = Path(gold_result_path(str(gold_dir), "TestDB", gold_sql))
+        stored.parent.mkdir(parents=True, exist_ok=True)
+        stored.write_text(encode_rows(rows))
+    rows = [
+        {"id": 0, "db_id": "TestDB", "gt_sql": "SELECT count(*) FROM t", "extracted_sql": "SELECT 3", "reward": 1.0},
+        # Too slow to run on the host within the limit, but its result is stored.
+        {"id": 1, "db_id": "TestDB", "gt_sql": runaway, "extracted_sql": "SELECT 7", "reward": 0.0},
+    ]
+    code, summary = _run(
+        tmp_path,
+        databases_dir,
+        capsys,
+        rows,
+        "--predictions",
+        "stored",
+        "--host-databases-dir",
+        str(databases_dir),
+        "--sandbox-gold-results-dir",
+        str(gold_dir),
+        "--timeout-s",
+        "0.5",
+    )
+    assert code == 0 and summary["ok"] is True
+    assert summary["outcomes"] == {"match": 2}
+    assert summary["differs_from_host"] == []
+    assert summary["graded_from_a_stored_gold_result_where_the_host_gold_timed_out"] == [
+        {"id": 1, "db_id": "TestDB", "sandbox": [True, None], "host": [False, "gold_sql_timeout"]}
+    ]
