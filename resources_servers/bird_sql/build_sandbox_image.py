@@ -5,8 +5,9 @@
     python -m resources_servers.bird_sql.build_sandbox_image \\
         --split dev --image <registry>/bird-sql-verifier:<tag> --push
 
-The image holds Python and the databases, so a sandbox has them on its disk when it starts and nothing is downloaded
-per verification. Prompts and task rows are not part of it: the server sends each verification its two queries.
+The image holds the engines and the databases, so a sandbox has them on its disk when it starts and nothing is
+downloaded or converted per verification. Prompts and task rows are not part of it: the server sends each
+verification its two queries.
 
 Databases come from ``--split`` (BIRD ``dev`` or ``train``, downloaded once to ``--bird-sql-dir`` if missing) and
 from ``--databases-dir`` (any folder laid out as ``<db_id>/<db_id>.sqlite``); both can be given more than once. Only
@@ -14,11 +15,19 @@ the ``.sqlite`` files are taken. They are hard-linked into a temporary build con
 space, next to a ``MANIFEST.json`` that lists every ``db_id`` with its size and SHA-256. The image holds them at
 ``/data/bird_sql/databases``.
 
-``--dry-run`` stages the databases and prints the manifest summary and the docker commands without running them.
+While the image builds, the server's own loaders write the other dialects' copies from those SQLite files
+(``sandbox/load_database_copies.py``): Parquet tables for Spark at ``/data/bird_sql/spark_warehouse`` and a loaded
+PostgreSQL data directory at ``/data/bird_sql/pgdata``. ``--sqlite-only`` skips them. The image's Python packages are
+pinned to this server's ``uv.lock``, so the sandbox runs the versions the host path does.
 
-TODO: the other dialects. Spark needs a JDK, pyspark and the Parquet copy ``setup_bird_spark`` writes; PostgreSQL
-needs a server and a data directory loaded by ``setup_bird_postgres``. Both are built from these same SQLite files,
-so they belong in this step.
+``--gold-queries`` takes task files (JSONL rows with ``db_id`` and ``gt_sql``). The image then also holds each gold
+query's result at ``/data/bird_sql/gold_results``, computed while it builds, and a verification of such a row runs
+only the model's query (``gold_results.py``). Only the two fields are read; prompts never enter the build context.
+
+The context is one ordinary folder, so the legacy docker builder works as well as BuildKit. ``--dry-run`` stages
+the context and prints the manifest summary and the docker commands without running them.
+
+TODO: MySQL, once bird_sql has that dialect.
 """
 
 import argparse
@@ -30,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import Optional
 
@@ -37,7 +47,59 @@ from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bi
 
 
 _BIRD_SQL_DIR = Path(__file__).parent
-_DOCKERFILE_DIR = _BIRD_SQL_DIR / "sandbox"
+_SANDBOX_DIR = _BIRD_SQL_DIR / "sandbox"
+# The folder of the build context that the Dockerfile copies into the image.
+DATABASES_DIR_NAME = "databases"
+# What the image's Python needs: the runner's engines (pyspark, sqlglot, psycopg and its pool) and the loaders'
+# libraries (pandas, pyarrow). Each is installed at the version this server's uv.lock holds.
+_IMAGE_PACKAGES = ("pyspark", "sqlglot", "psycopg", "psycopg-binary", "psycopg-pool", "pandas", "pyarrow")
+# The server's modules that run inside the image while it builds (the scripts in sandbox/ import them).
+_BUILD_MODULES = ("setup_bird_spark.py", "setup_bird_postgres.py", "eval_utils.py", "gold_results.py")
+_BUILD_SCRIPTS = ("load_database_copies.py", "precompute_gold_results.py")
+GOLD_QUERIES_NAME = "gold_queries.jsonl"
+
+
+def locked_requirements(lock_path: Path = _BIRD_SQL_DIR / "uv.lock") -> str:
+    """``requirements.txt`` content pinning the image's packages to the versions in the server's ``uv.lock``."""
+    # Local packages (this server, an editable nemo-gym) are listed without a version.
+    packages = tomllib.loads(lock_path.read_text())["package"]
+    versions = {package["name"]: package["version"] for package in packages if "version" in package}
+    missing = sorted(set(_IMAGE_PACKAGES) - set(versions))
+    if missing:
+        raise ValueError(f"{lock_path} does not lock: {', '.join(missing)}")
+    return "".join(f"{name}=={versions[name]}\n" for name in _IMAGE_PACKAGES)
+
+
+def gold_queries(task_files: list[Path]) -> list[dict[str, str]]:
+    """The distinct ``{"db_id", "gt_sql"}`` pairs of the task files, sorted; no other field of a row is read."""
+    pairs = set()
+    for task_file in task_files:
+        for line in task_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                row = json.loads(line)
+                pairs.add((row["db_id"], row["gt_sql"]))
+    return [{"db_id": db_id, "gt_sql": gt_sql} for db_id, gt_sql in sorted(pairs)]
+
+
+def write_build_context(context: Path, task_files: Optional[list[Path]] = None) -> int:
+    """Everything the Dockerfile copies except the databases. Returns the number of gold queries written.
+
+    That is the Dockerfile itself, the pinned requirements, the build scripts with the server modules they import,
+    and the gold queries to precompute (an empty file without ``task_files``).
+    """
+    shutil.copyfile(_SANDBOX_DIR / "Dockerfile", context / "Dockerfile")
+    (context / "requirements.txt").write_text(locked_requirements())
+    package_dir = context / "build" / "resources_servers" / "bird_sql"
+    package_dir.mkdir(parents=True)
+    for script in _BUILD_SCRIPTS:
+        shutil.copyfile(_SANDBOX_DIR / script, context / "build" / script)
+    for module in _BUILD_MODULES:
+        shutil.copyfile(_BIRD_SQL_DIR / module, package_dir / module)
+    queries = gold_queries(task_files or [])
+    (context / GOLD_QUERIES_NAME).write_text("".join(json.dumps(query) + "\n" for query in queries))
+    return len(queries)
+
+
 MANIFEST_NAME = "MANIFEST.json"
 
 
@@ -78,20 +140,13 @@ def stage_databases(sources: list[Path], staging: Path) -> dict[str, dict[str, o
     return manifest
 
 
-def docker_commands(image: str, staging: Path, *, platform: str, push: bool) -> list[list[str]]:
-    commands = [
-        [
-            "docker",
-            "build",
-            "--platform",
-            platform,
-            "--build-context",
-            f"databases={staging}",
-            "-t",
-            image,
-            str(_DOCKERFILE_DIR),
-        ]
-    ]
+def docker_commands(
+    image: str, context: Path, *, platform: str, push: bool, sqlite_only: bool = False
+) -> list[list[str]]:
+    build = ["docker", "build", "--platform", platform]
+    if sqlite_only:
+        build += ["--build-arg", "LOAD_COPIES=0"]
+    commands = [[*build, "-t", image, str(context)]]
     if push:
         commands.append(["docker", "push", image])
         # The digest is what a config should name: a tag can be pushed again with other content.
@@ -106,6 +161,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--databases-dir", action="append", type=Path, default=[], help="<db_id>/<db_id>.sqlite")
     parser.add_argument("--bird-sql-dir", type=Path, default=_BIRD_SQL_DIR / ".bird_sql", help="BIRD download folder")
     parser.add_argument("--platform", default="linux/amd64")
+    parser.add_argument("--sqlite-only", action="store_true", help="skip the Spark and PostgreSQL copies")
+    parser.add_argument("--gold-queries", action="append", type=Path, default=[], help="task JSONL to precompute")
     parser.add_argument("--push", action="store_true", help="push the image and print its digest reference")
     parser.add_argument("--dry-run", action="store_true", help="print the docker commands without running them")
     args = parser.parse_args(argv)
@@ -123,17 +180,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             parser.error(f"not a folder: {source}")
 
     # Next to the first source, so the hard links stay on one filesystem.
-    staging = Path(tempfile.mkdtemp(prefix=".sandbox_image_context_", dir=sources[0].resolve().parent))
+    context = Path(tempfile.mkdtemp(prefix=".sandbox_image_context_", dir=sources[0].resolve().parent))
     try:
+        gold_count = write_build_context(context, args.gold_queries)
+        staging = context / DATABASES_DIR_NAME
+        staging.mkdir()
         manifest = stage_databases(sources, staging)
         total_gb = sum(int(entry["bytes"]) for entry in manifest.values()) / 1e9
         print(f"Staged {len(manifest)} databases, {total_gb:.2f} GB, from {len(sources)} source(s)")
-        for command in docker_commands(args.image, staging, platform=args.platform, push=args.push):
+        print(f"Gold queries to precompute: {gold_count}")
+        commands = docker_commands(
+            args.image, context, platform=args.platform, push=args.push, sqlite_only=args.sqlite_only
+        )
+        for command in commands:
             print("+ " + shlex.join(command), flush=True)
             if not args.dry_run:
                 subprocess.run(command, check=True)
     finally:
-        shutil.rmtree(staging)
+        shutil.rmtree(context)
     return 0
 
 

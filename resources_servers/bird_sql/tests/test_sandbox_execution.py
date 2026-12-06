@@ -20,6 +20,7 @@ from nemo_gym.verification import RUNNER_FILE, SandboxVerificationConfig, Sandbo
 from resources_servers.bird_sql import sandbox_execution
 from resources_servers.bird_sql.app import BirdSqlResourcesServer, BirdSqlResourcesServerConfig, FailureCode
 from resources_servers.bird_sql.eval_utils import execute_and_compare
+from resources_servers.bird_sql.gold_results import encode_rows, gold_result_path
 from resources_servers.bird_sql.sandbox_execution import (
     exec_timeout_s,
     execute_and_compare_in_sandbox,
@@ -105,6 +106,7 @@ class TestRequest:
         assert set(provider.uploads) == {
             f"{prefix}/{RUNNER_FILE}",
             f"{prefix}/eval_utils.py",
+            f"{prefix}/gold_results.py",
             f"{prefix}/request.json",
         }
         assert json.loads(provider.uploads[f"{prefix}/request.json"]) == {
@@ -212,6 +214,42 @@ class TestLocalProvider:
         assert await self._grade_locally(
             tmp_path, databases_dir, pred_sql, gold_sql=gold_sql, timeout_s=timeout_s
         ) == (match, error)
+
+    @pytest.mark.parametrize(
+        "pred_sql, expected",
+        [
+            ("SELECT x FROM t ORDER BY x DESC", (True, None)),
+            ("SELECT x FROM t WHERE x > 1", (False, None)),
+            ("SELECT nope FROM t", (False, "pred_sql_error")),
+            (_RUNAWAY, (False, "pred_sql_timeout")),
+        ],
+    )
+    async def test_a_stored_gold_result_gives_the_same_outcome_without_running_the_gold_query(
+        self, tmp_path, databases_dir, pred_sql, expected
+    ) -> None:
+        stored = Path(gold_result_path(str(tmp_path / "gold"), "TestDB", _GOLD))
+        stored.parent.mkdir(parents=True)
+        stored.write_text(encode_rows([(1,), (2,), (3,)]))
+        timeout_s = 0.3 if pred_sql == _RUNAWAY else 10.0
+        # The gold query sent is broken: the outcome can only be right if the stored rows were used instead.
+        outcome = await self._grade_locally(
+            tmp_path,
+            databases_dir,
+            pred_sql,
+            gold_sql="SELECT nope FROM t",
+            timeout_s=timeout_s,
+            gold_result_path=str(stored),
+        )
+        assert outcome == expected
+        # Removed before the model's query ran: it holds this task's answer.
+        assert not stored.exists()
+
+    async def test_without_a_stored_result_the_gold_query_runs(self, tmp_path, databases_dir) -> None:
+        missing = gold_result_path(str(tmp_path / "gold"), "TestDB", _GOLD)
+        assert await self._grade_locally(tmp_path, databases_dir, _GOLD, gold_result_path=missing) == (True, None)
+        assert await self._grade_locally(
+            tmp_path, databases_dir, _GOLD, gold_sql="SELECT nope FROM t", gold_result_path=missing
+        ) == (False, "gold_sql_error")
 
     async def test_runner_removes_the_request_before_running_sql(self, tmp_path, databases_dir) -> None:
         request = tmp_path / "request.json"
@@ -364,8 +402,87 @@ class TestSandboxedServer:
         assert [r.reward for r in responses] == [1.0, 0.0] * 8
         assert not any(r.mask_sample for r in responses)
 
-    def test_other_dialects_are_rejected_for_now(self) -> None:
-        with pytest.raises(ValueError, match="sqlite only"):
-            BirdSqlResourcesServerConfig(
-                host="127.0.0.1", port=20099, entrypoint="", dialect="postgres", sandbox_provider={"local": {}}
-            )
+    @pytest.mark.parametrize("dialect", ["postgres", "spark"])
+    async def test_other_dialects_start_nothing_on_the_host_and_send_their_settings(
+        self, tmp_path, monkeypatch, databases_dir, dialect
+    ) -> None:
+        # _sandbox_server fails the test if the server downloads databases; a Spark session or a PostgreSQL pool
+        # on the host would need pyspark, a JVM or a reachable server, none of which this test has.
+        server = _sandbox_server(tmp_path, monkeypatch, databases_dir, dialect=dialect)
+        calls = _failing_sandbox(monkeypatch, failures=0)
+        resp = await server.verify(_make_verify_request(_sql_block(_GOLD), gt_sql=_GOLD))
+        assert (resp.reward, resp.mask_sample) == (1.0, False)
+        (call,) = calls
+        assert (call["dialect"], call["db_id"]) == (dialect, "TestDB")
+        assert call["db_path"] == sandbox_db_path(str(databases_dir), "TestDB")
+        assert call["spark_warehouse_dir"] == "/data/bird_sql/spark_warehouse"
+        assert call["postgres_data_dir"] == "/data/bird_sql/pgdata"
+        assert call["postgres_dsn"] == "postgresql://bird_reader@/bird?host=/var/run/postgresql"
+        # Where the image would hold this gold query's stored result; the runner uses it only if it is there.
+        assert call["gold_result_path"] == gold_result_path("/data/bird_sql/gold_results", "TestDB", _GOLD)
+
+
+class TestOtherDialectRequests:
+    async def test_postgres(self) -> None:
+        provider = _FakeProvider()
+        await _grade(
+            provider,
+            dialect="postgres",
+            db_id="TestDB",
+            postgres_data_dir="/data/pgdata",
+            postgres_dsn="postgresql://reader@/bird",
+        )
+        prefix = next(iter(provider.uploads)).rsplit("/", 1)[0]
+        # PostgreSQL needs no file beyond the SQLite path's: the runner starts the image's server itself.
+        assert set(provider.uploads) == {
+            f"{prefix}/{RUNNER_FILE}",
+            f"{prefix}/eval_utils.py",
+            f"{prefix}/gold_results.py",
+            f"{prefix}/request.json",
+        }
+        assert json.loads(provider.uploads[f"{prefix}/request.json"]) == {
+            "dialect": "postgres",
+            "db_path": "/data/db/TestDB/TestDB.sqlite",
+            "gold_sql": _GOLD,
+            "pred_sql": _GOLD,
+            "timeout_s": 30.0,
+            "db_id": "TestDB",
+            "postgres_data_dir": "/data/pgdata",
+            "postgres_dsn": "postgresql://reader@/bird",
+        }
+        # The server's start (120 s) on top of the SQLite deadline.
+        assert provider.execs[0][1] == exec_timeout_s(30.0, "postgres") == 260.0
+
+    async def test_spark(self) -> None:
+        provider = _FakeProvider()
+        await _grade(provider, dialect="spark", db_id="TestDB", spark_warehouse_dir="/data/warehouse")
+        prefix = next(iter(provider.uploads)).rsplit("/", 1)[0]
+        assert set(provider.uploads) == {
+            f"{prefix}/{RUNNER_FILE}",
+            f"{prefix}/eval_utils.py",
+            f"{prefix}/gold_results.py",
+            f"{prefix}/setup_bird_spark.py",
+            f"{prefix}/request.json",
+        }
+        request = json.loads(provider.uploads[f"{prefix}/request.json"])
+        assert (request["dialect"], request["db_id"], request["spark_warehouse_dir"]) == (
+            "spark",
+            "TestDB",
+            "/data/warehouse",
+        )
+        assert "postgres_dsn" not in request
+        assert provider.execs[0][1] == exec_timeout_s(30.0, "spark") == 380.0
+
+    @pytest.mark.parametrize(
+        "dialect, settings, missing",
+        [
+            ("spark", {"db_id": "TestDB"}, "spark_warehouse_dir"),
+            ("postgres", {"db_id": "TestDB", "postgres_dsn": "postgresql://reader@/bird"}, "postgres_data_dir"),
+            ("postgres", {"postgres_data_dir": "/data/pgdata"}, "db_id, postgres_dsn"),
+        ],
+    )
+    async def test_a_dialect_without_its_settings_starts_no_sandbox(self, dialect, settings, missing) -> None:
+        provider = _FakeProvider()
+        with pytest.raises(ValueError, match=f"needs: {missing}"):
+            await _grade(provider, dialect=dialect, **settings)
+        assert provider.specs == []

@@ -21,9 +21,9 @@ the row keeps the model's answer, is masked and names ``failure_kind``
 ``verifier_error`` instead of entering the score as a wrong answer.
 
 With ``sandbox_provider`` set, the two queries run in a fresh provider sandbox per verification instead of on this
-server's host (``sandbox_execution.py``): the server then needs no databases of its own, only an image that holds
-them. A sandbox that cannot start or a runner that fails masks the row in the same way, after ``sandbox_retries``
-further attempts. SQLite only for now.
+server's host (``sandbox_execution.py``), in any of the dialects: the server then needs no databases, Spark or
+PostgreSQL server of its own, only an image that holds them. A sandbox that cannot start or a runner that fails
+masks the row in the same way, after ``sandbox_retries`` further attempts.
 """
 
 import asyncio
@@ -33,7 +33,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field
 
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
@@ -66,6 +66,7 @@ from resources_servers.bird_sql.eval_utils import (
     execute_and_compare_postgres,
     execute_and_compare_spark,
 )
+from resources_servers.bird_sql.gold_results import gold_result_path
 from resources_servers.bird_sql.sandbox_execution import execute_and_compare_in_sandbox, sandbox_db_path
 from resources_servers.bird_sql.setup_bird_sql import ensure_bird_sql, ensure_bird_train
 
@@ -172,22 +173,26 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     sql_execution_timeout_s: float = 30.0
     # Run the gold and the model's SQL in a fresh provider sandbox per verification instead of on this host. Names a
     # top-level sandbox block, such as `sandbox` from nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml,
-    # or is an inline provider mapping. The server then downloads and opens no database itself: ``bird_sql_dir`` and
-    # ``split`` are not used, and ``max_concurrency`` caps the sandboxes running at once.
+    # or is an inline provider mapping. The server then downloads and opens no database itself and starts no Spark
+    # session or PostgreSQL pool: ``bird_sql_dir``, ``split``, ``spark_warehouse_dir`` and the ``postgres_*`` DSNs are
+    # not used, and ``max_concurrency`` caps the sandboxes running at once.
     sandbox_provider: Optional[Union[str, Dict[str, Any]]] = None
     sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
     # Where the sandbox (its image, or a volume mounted into it) holds the databases:
-    # ``<sandbox_databases_dir>/<db_id>/<db_id>.sqlite``.
+    # ``<sandbox_databases_dir>/<db_id>/<db_id>.sqlite``, which the gold query runs on in every dialect.
     sandbox_databases_dir: str = "/data/bird_sql/databases"
+    # ``dialect: spark``: the image's Parquet copy, ``<sandbox_spark_warehouse_dir>/<db_id>/<table>/data.parquet``.
+    sandbox_spark_warehouse_dir: str = "/data/bird_sql/spark_warehouse"
+    # ``dialect: postgres``: the image's loaded PostgreSQL data directory, which the runner starts a server on, and
+    # the read-only login the model's query runs as (the server listens on its local socket only).
+    sandbox_postgres_data_dir: str = "/data/bird_sql/pgdata"
+    sandbox_postgres_dsn: str = "postgresql://bird_reader@/bird?host=/var/run/postgresql"
+    # Where the image holds gold results stored ahead of time (``build_sandbox_image.py --gold-queries``). A row
+    # whose gold query has one runs only the model's query; any other row runs both, as without this setting.
+    sandbox_gold_results_dir: str = "/data/bird_sql/gold_results"
     # Further attempts, each in a new sandbox, after a sandbox or its runner fails. The row is masked only when the
     # last attempt fails too. The queries are read from the row again, so a retry cannot change the outcome.
     sandbox_retries: int = Field(default=2, ge=0)
-
-    @model_validator(mode="after")
-    def _check_sandbox(self) -> "BirdSqlResourcesServerConfig":
-        if self.sandbox_provider is not None and self.dialect != "sqlite":
-            raise ValueError(f"sandbox_provider supports dialect: sqlite only for now, got {self.dialect!r}")
-        return self
 
 
 class BirdSqlVerifyRequest(BaseVerifyRequest):
@@ -305,6 +310,7 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         ``ValueError`` when ``db_id`` cannot name a database.
         """
         db_path = sandbox_db_path(self.config.sandbox_databases_dir, body.db_id)
+        gold_path = gold_result_path(self.config.sandbox_gold_results_dir, body.db_id, body.gt_sql)
         provider, metadata = self._resolve_sandbox_target()
         attempts = self.config.sandbox_retries + 1
         for attempt in range(1, attempts + 1):
@@ -319,6 +325,12 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                         provider=provider,
                         config=self.config.sandbox_config,
                         metadata=metadata,
+                        dialect=self.config.dialect,
+                        db_id=body.db_id,
+                        spark_warehouse_dir=self.config.sandbox_spark_warehouse_dir,
+                        postgres_data_dir=self.config.sandbox_postgres_data_dir,
+                        postgres_dsn=self.config.sandbox_postgres_dsn,
+                        gold_result_path=gold_path,
                     )
             except SandboxVerificationError as e:
                 if attempt == attempts:

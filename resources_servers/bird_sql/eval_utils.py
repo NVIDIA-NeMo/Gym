@@ -357,19 +357,33 @@ async def _compare(
     return result_sets_match(gold_rows, pred_rows), gold_rows, pred_rows, None
 
 
+def _known_rows(rows: ResultSet) -> Runner:
+    """A gold runner for a result that is already known, so the gold query is not run again."""
+
+    async def run(_sql: str) -> Optional[ResultSet]:
+        return rows
+
+    return run
+
+
 async def execute_and_compare(
     db_path: Path,
     gold_sql: str,
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
+    gold_rows: Optional[ResultSet] = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
-    """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag)."""
+    """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag).
+
+    ``gold_rows`` is the gold query's result on SQLite when it is already known (the rows ``execute_sqlite``
+    returned for it): only the model's query runs then. The Spark and PostgreSQL variants take it the same way.
+    """
 
     async def run(sql: str) -> Optional[ResultSet]:
         return await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
 
-    return await _compare(run, run, gold_sql, pred_sql)
+    return await _compare(run if gold_rows is None else _known_rows(gold_rows), run, gold_sql, pred_sql)
 
 
 async def execute_and_compare_spark(
@@ -379,6 +393,7 @@ async def execute_and_compare_spark(
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
+    gold_rows: Optional[ResultSet] = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's Spark SQL on Spark, then compare. Same return as above.
 
@@ -392,6 +407,8 @@ async def execute_and_compare_spark(
     async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_spark_async(session, sql, semaphore, timeout_s, raise_on_timeout=True)
 
+    if gold_rows is not None:
+        run_gold = _known_rows(normalize_rows(gold_rows))
     return await _compare(run_gold, run_pred, gold_sql, pred_sql)
 
 
@@ -403,6 +420,7 @@ async def execute_and_compare_postgres(
     pred_sql: str,
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
+    gold_rows: Optional[ResultSet] = None,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's PostgreSQL on PostgreSQL, then compare. Same return as above.
 
@@ -416,4 +434,6 @@ async def execute_and_compare_postgres(
     async def run_pred(sql: str) -> Optional[ResultSet]:
         return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
 
+    if gold_rows is not None:
+        run_gold = _known_rows(normalize_rows(gold_rows))
     return await _compare(run_gold, run_pred, gold_sql, pred_sql)

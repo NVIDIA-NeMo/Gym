@@ -17,7 +17,13 @@ Every row needs ``gt_sql`` and ``db_id``. The query graded against the gold is c
 - ``stored``: the row's ``extracted_sql`` (a rollout file). Rows without one are skipped.
 
 With ``--host-databases-dir`` each row is also graded on this host with the same code, and any row whose outcome
-differs is listed. With ``--predictions stored`` the outcome is also compared with the row's stored ``reward``.
+differs is listed. For ``--dialect postgres`` that also needs ``--host-postgres-dsn``, a server loaded as the host
+path loads it (its password, if any, in ``PGPASSWORD``); Spark has no host comparison here. With
+``--predictions stored`` the outcome is also compared with the row's stored ``reward``, which checks any dialect
+against a rollout file graded on a host.
+
+``--dialect spark`` or ``postgres`` runs the prediction on that engine in the sandbox; the gold query is SQLite in
+every dialect. ``gold`` and ``mixed`` then feed SQLite queries to the other engine, so use ``stored``.
 
 Prints one JSON summary (counts, the sandbox failures, the disagreements, seconds per verification) and exits
 nonzero when a sandbox failed, an outcome differs from the host's, or a ``gold`` row does not match. It prints
@@ -37,7 +43,7 @@ from omegaconf import OmegaConf
 
 from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
-from resources_servers.bird_sql.eval_utils import execute_and_compare
+from resources_servers.bird_sql.eval_utils import PostgresPool, execute_and_compare, execute_and_compare_postgres
 from resources_servers.bird_sql.sandbox_execution import (
     DEFAULT_WORK_DIR,
     execute_and_compare_in_sandbox,
@@ -96,10 +102,14 @@ async def run_check(
     concurrency: int,
     work_dir: str = DEFAULT_WORK_DIR,
     expect_all_match: bool = False,
+    dialect: str = "sqlite",
+    dialect_settings: Optional[dict[str, str]] = None,
+    host_postgres_dsn: Optional[str] = None,
 ) -> dict[str, Any]:
     """Grade ``rows`` in sandboxes (and on the host when ``host_databases_dir`` is given) and summarize."""
     gate = asyncio.Semaphore(concurrency)
     host_gate = asyncio.Semaphore(1)
+    host_pool = PostgresPool(host_postgres_dsn, 1) if dialect == "postgres" and host_databases_dir else None
 
     async def grade(row: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {"id": row["id"], "db_id": row["db_id"]}
@@ -115,23 +125,31 @@ async def run_check(
                     config=config,
                     metadata=metadata,
                     work_dir=work_dir,
+                    dialect=dialect,
+                    db_id=row["db_id"],
+                    **(dialect_settings or {}),
                 )
             except SandboxVerificationError as e:
                 out["sandbox_failure"] = f"{e.failure_kind}: {str(e)[:300]}"
             out["seconds"] = time.monotonic() - start
         if host_databases_dir is not None:
-            match, _gold, _pred, error = await execute_and_compare(
-                host_databases_dir / row["db_id"] / f"{row['db_id']}.sqlite",
-                gold_sql=row["gt_sql"],
-                pred_sql=row["pred_sql"],
-                semaphore=host_gate,
-                timeout_s=timeout_s,
-            )
+            host_db = host_databases_dir / row["db_id"] / f"{row['db_id']}.sqlite"
+            queries = {"gold_sql": row["gt_sql"], "pred_sql": row["pred_sql"], "semaphore": host_gate}
+            if host_pool is not None:
+                match, _gold, _pred, error = await execute_and_compare_postgres(
+                    db_path=host_db, pool=host_pool, db_id=row["db_id"], timeout_s=timeout_s, **queries
+                )
+            else:
+                match, _gold, _pred, error = await execute_and_compare(host_db, timeout_s=timeout_s, **queries)
             out["host"] = (match, error)
         return out
 
     started = time.monotonic()
-    results = await asyncio.gather(*(grade(row) for row in rows))
+    try:
+        results = await asyncio.gather(*(grade(row) for row in rows))
+    finally:
+        if host_pool is not None:
+            await host_pool.close()
     wall_s = time.monotonic() - started
 
     graded = [r for r in results if "sandbox" in r]
@@ -152,6 +170,7 @@ async def run_check(
         {"id": r["id"], "db_id": r["db_id"], "error": r["sandbox"][1]} for r in graded if not r["sandbox"][0]
     ]
     summary = {
+        "dialect": dialect,
         "rows": len(rows),
         "databases": len({row["db_id"] for row in rows}),
         "graded_in_sandbox": len(graded),
@@ -186,8 +205,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--provider", required=True, help="a provider config file with a `sandbox` block, or `local`")
     parser.add_argument("--image", default=None, help="the sandbox image (not used by the local provider)")
     parser.add_argument("--python", default="python3", help="the interpreter inside the sandbox")
+    parser.add_argument("--dialect", choices=("sqlite", "spark", "postgres"), default="sqlite")
     parser.add_argument("--sandbox-databases-dir", default="/data/bird_sql/databases")
+    parser.add_argument("--sandbox-spark-warehouse-dir", default="/data/bird_sql/spark_warehouse")
+    parser.add_argument("--sandbox-postgres-data-dir", default="/data/bird_sql/pgdata")
+    parser.add_argument("--sandbox-postgres-dsn", default="postgresql://bird_reader@/bird?host=/var/run/postgresql")
     parser.add_argument("--host-databases-dir", type=Path, default=None, help="also grade on this host and compare")
+    parser.add_argument("--host-postgres-dsn", default=None, help="the host path's server, for --dialect postgres")
     parser.add_argument("--predictions", choices=("gold", "mixed", "stored"), default="mixed")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=8)
@@ -199,6 +223,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--allow-network", action="store_true", help="do not send OpenSandbox's deny-all egress policy"
     )
     args = parser.parse_args(argv)
+    if args.host_databases_dir is not None:
+        if args.dialect == "spark":
+            parser.error("Spark has no host comparison here; use --predictions stored")
+        if args.dialect == "postgres" and not args.host_postgres_dsn:
+            parser.error("--dialect postgres with --host-databases-dir also needs --host-postgres-dsn")
 
     provider, metadata = _provider_from(args.provider)
     # The local provider runs on this host and has no network policy to set.
@@ -227,6 +256,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             concurrency=args.concurrency,
             work_dir=args.work_dir,
             expect_all_match=args.predictions == "gold",
+            dialect=args.dialect,
+            host_postgres_dsn=args.host_postgres_dsn,
+            dialect_settings={
+                "spark_warehouse_dir": args.sandbox_spark_warehouse_dir,
+                "postgres_data_dir": args.sandbox_postgres_data_dir,
+                "postgres_dsn": args.sandbox_postgres_dsn,
+            },
         )
     )
     print(json.dumps(summary, indent=2))

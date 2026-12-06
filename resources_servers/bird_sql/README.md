@@ -74,7 +74,10 @@ dialect never imports them.
 
 By default the gold and the model's SQL run on the server's own host. Set `sandbox_provider` to run them in a fresh
 sandbox per verification from any [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
-instead, so model-written SQL stays off the machine that runs Gym (for RL, the training cluster). SQLite only for now.
+instead, so model-written SQL stays off the machine that runs Gym (for RL, the training cluster). It works for every
+dialect: the gold query runs on the image's SQLite file, and the model's query on SQLite, on a PostgreSQL server the
+runner starts inside the sandbox, or on a local Spark session over the image's Parquet tables. The server then needs
+no databases, JDK, pyspark or PostgreSQL server of its own.
 
 Where each part runs:
 
@@ -82,24 +85,41 @@ Where each part runs:
 |---|---|
 | `sandbox/sandbox_runner.py` | Only in the sandbox; uploaded with every verification. |
 | `eval_utils.py` | Runs the queries and compares the results: on the host by default, or uploaded next to the runner when `sandbox_provider` is set. |
-| `sandbox/Dockerfile` | Builds the sandbox image (Python and the databases); not uploaded. |
+| `gold_results.py` | Reads and writes gold results stored in the image; uploaded next to the runner. |
+| `setup_bird_spark.py` | Opens the Spark session: on the host by default, or uploaded for `dialect: spark` when `sandbox_provider` is set. |
+| `sandbox/Dockerfile` | Builds the sandbox image (the engines and the databases); not uploaded. |
+| `sandbox/load_database_copies.py` | Runs once inside the image while it builds: writes the Spark and PostgreSQL copies of the databases with the server's own loaders. |
+| `sandbox/precompute_gold_results.py` | Runs once inside the image while it builds, with `--gold-queries`: stores each gold query's result. |
 | Everything else, including `app.py` (SQL extraction, reward, metrics) and `sandbox_execution.py` (the upload) | Only in the Gym server. |
 
-1. Build and push the image. `build_sandbox_image.py` downloads the BIRD split if it is missing, puts its `.sqlite`
-   files and a manifest (every `db_id` with its size and SHA-256) into the image at `/data/bird_sql/databases`, and
-   prints the image's digest reference after the push. A sandbox therefore starts with the databases on its disk
-   and downloads nothing per verification. Prompts and task rows are not in the image:
+1. Build and push the image. `build_sandbox_image.py` downloads the BIRD split if it is missing and builds an image
+   that holds every database three ways under `/data/bird_sql`: the `.sqlite` files with a manifest (every `db_id`
+   with its size and SHA-256) in `databases/`, Parquet tables for Spark in `spark_warehouse/`, and a loaded
+   PostgreSQL data directory in `pgdata/`. The Spark and PostgreSQL copies are written while the image builds, by
+   the same loaders the host path uses. It prints the image's digest reference after the push. A sandbox therefore
+   starts with the databases on its disk and downloads or converts nothing per verification. Prompts and task rows
+   are not in the image:
 
    ```bash
    python -m resources_servers.bird_sql.build_sandbox_image \
        --split dev --image <registry>/bird-sql-verifier:<tag> --push
    ```
 
-   `--split train` adds BIRD train (about 34 GB of databases), `--databases-dir` adds any folder laid out as
-   `<db_id>/<db_id>.sqlite`, and `--dry-run` prints the docker commands without running them.
+   `--split train` adds BIRD train (about 34 GB of SQLite files before the other copies), `--databases-dir` adds any
+   folder laid out as `<db_id>/<db_id>.sqlite`, `--sqlite-only` skips the Spark and PostgreSQL copies, and
+   `--dry-run` prints the docker commands without running them. The BIRD dev image is about 7 GB.
 
-   TODO: the image holds SQLite only. The Spark and PostgreSQL copies of the databases, and their engines, are not
-   in it yet.
+   The image's Python, pyspark, sqlglot and psycopg are the versions in this server's `uv.lock`, and its PostgreSQL
+   is the official 16 image the host path documents, so both paths run the same engines.
+
+   Add `--gold-queries <tasks.jsonl>` (repeatable) to store the gold queries' results in the image as well. Each
+   gold query of those rows runs once while the image builds, on the image's own SQLite, and a verification of such
+   a row then runs only the model's query. This removes the gold query's time from every verification, and a gold
+   query that needs longer than `sql_execution_timeout_s` (up to 600 s at build time) becomes usable where the
+   host path masks its rows. Only `db_id` and `gt_sql` are read from the file; a row whose gold query is not in the
+   image is graded as before, by running it.
+
+   TODO: MySQL, once the server has that dialect.
 
 2. Add a provider config and enable the sandbox path:
 
@@ -117,6 +137,9 @@ With `sandbox_provider` set:
 - The server downloads and opens no database. `bird_sql_dir` and `split` are not used; the image decides which
   databases exist, at `sandbox_databases_dir` (default `/data/bird_sql/databases`).
 - `max_concurrency` caps the sandboxes running at once, so size it to what the provider can run, not to this host.
+- Set `dialect` as before. For `spark`, give the sandbox room for a JVM: `sandbox_config.resources` of about 4 CPUs
+  and 6144 MiB. The host settings `spark_warehouse_dir`, `postgres_dsn` and `postgres_admin_dsn` are not used; the
+  image's locations are `sandbox_spark_warehouse_dir`, `sandbox_postgres_data_dir` and `sandbox_postgres_dsn`.
 - The reward is unchanged: the sandbox runs the same `eval_utils.execute_and_compare` with the same
   `sql_execution_timeout_s`, and a response without a SQL block still scores 0 without starting a sandbox.
 - A failure of the sandbox itself, not of a query, is retried in a new sandbox `sandbox_retries` times (default 2).
@@ -149,6 +172,10 @@ and the sandbox failures, lists every row whose outcome differs from the host's,
 verification (sandbox start, upload, both queries, stop). The exit code is nonzero when a sandbox failed or an
 outcome differs. `--provider local` runs the same path on this host with no isolation and no image, which checks the
 runner and the comparison but not the image.
+
+`--dialect spark` or `--dialect postgres` runs the prediction on that engine. Use `--predictions stored` with a
+rollout file of that dialect, since the other choices would feed SQLite queries to the engine. For PostgreSQL,
+`--host-postgres-dsn` adds the comparison with a server loaded as the host path loads it.
 
 ## Example usage
 

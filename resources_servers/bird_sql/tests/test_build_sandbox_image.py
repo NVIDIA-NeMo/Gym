@@ -9,7 +9,13 @@ from pathlib import Path
 import pytest
 
 from resources_servers.bird_sql import build_sandbox_image
-from resources_servers.bird_sql.build_sandbox_image import MANIFEST_NAME, docker_commands, main, stage_databases
+from resources_servers.bird_sql.build_sandbox_image import (
+    MANIFEST_NAME,
+    docker_commands,
+    locked_requirements,
+    main,
+    stage_databases,
+)
 
 
 def _databases(root: Path, **contents: bytes) -> Path:
@@ -67,11 +73,86 @@ def test_stage_without_any_database_is_an_error(tmp_path) -> None:
 
 def test_docker_commands(tmp_path) -> None:
     build, push, digest = docker_commands("registry/bird-sql-verifier:v1", tmp_path, platform="linux/amd64", push=True)
-    assert build[:4] == ["docker", "build", "--platform", "linux/amd64"]
-    assert f"databases={tmp_path}" in build and build[-1].endswith("resources_servers/bird_sql/sandbox")
+    # One ordinary build context and no BuildKit-only option, so the legacy builder can build it too.
+    assert build == [
+        "docker",
+        "build",
+        "--platform",
+        "linux/amd64",
+        "-t",
+        "registry/bird-sql-verifier:v1",
+        str(tmp_path),
+    ]
     assert push == ["docker", "push", "registry/bird-sql-verifier:v1"]
     assert digest[:2] == ["docker", "inspect"]
     assert len(docker_commands("registry/bird-sql-verifier:v1", tmp_path, platform="linux/amd64", push=False)) == 1
+
+
+def test_the_build_context_holds_the_dockerfile_and_the_databases_it_copies(tmp_path, monkeypatch) -> None:
+    source = _databases(tmp_path / "databases", movies=b"movies-db")
+    seen = {}
+
+    def fake_run(command, check):
+        context = Path(command[-1])
+        seen["files"] = sorted(p.relative_to(context).as_posix() for p in context.rglob("*") if p.is_file())
+        seen["dockerfile"] = (context / "Dockerfile").read_text()
+        seen["gold_queries"] = (context / "gold_queries.jsonl").read_text()
+
+    monkeypatch.setattr(build_sandbox_image.subprocess, "run", fake_run)
+    assert main(["--image", "registry/bird-sql-verifier:v1", "--databases-dir", str(source)]) == 0
+    assert seen["files"] == [
+        "Dockerfile",
+        "build/load_database_copies.py",
+        "build/precompute_gold_results.py",
+        "build/resources_servers/bird_sql/eval_utils.py",
+        "build/resources_servers/bird_sql/gold_results.py",
+        "build/resources_servers/bird_sql/setup_bird_postgres.py",
+        "build/resources_servers/bird_sql/setup_bird_spark.py",
+        f"databases/{MANIFEST_NAME}",
+        "databases/movies/movies.sqlite",
+        "gold_queries.jsonl",
+        "requirements.txt",
+    ]
+    assert seen["gold_queries"] == ""  # no --gold-queries: an empty file, so the Dockerfile's COPY still works
+    # Every path the Dockerfile copies from the context is in it, and nothing needs a BuildKit-only named context.
+    for line in seen["dockerfile"].splitlines():
+        if line.startswith("COPY ") and "--from=" not in line:
+            assert any(f.startswith(line.split()[1].rstrip("/")) for f in seen["files"]), line
+    assert "--from=databases" not in seen["dockerfile"]
+
+
+def test_requirements_pin_the_servers_locked_versions(tmp_path) -> None:
+    lines = locked_requirements().splitlines()
+    assert [line.split("==")[0] for line in lines] == [
+        "pyspark",
+        "sqlglot",
+        "psycopg",
+        "psycopg-binary",
+        "psycopg-pool",
+        "pandas",
+        "pyarrow",
+    ]
+    assert all(line.split("==")[1][0].isdigit() for line in lines)
+
+    lock = tmp_path / "uv.lock"
+    lock.write_text('[[package]]\nname = "pandas"\nversion = "3.0.0"\n')
+    with pytest.raises(ValueError, match="does not lock: psycopg"):
+        locked_requirements(lock)
+
+
+def test_sqlite_only_skips_the_other_copies(tmp_path) -> None:
+    (build,) = docker_commands("img:v1", tmp_path, platform="linux/amd64", push=False, sqlite_only=True)
+    assert build == [
+        "docker",
+        "build",
+        "--platform",
+        "linux/amd64",
+        "--build-arg",
+        "LOAD_COPIES=0",
+        "-t",
+        "img:v1",
+        str(tmp_path),
+    ]
 
 
 def test_dry_run_prints_the_commands_runs_nothing_and_leaves_no_staging_folder(tmp_path, monkeypatch, capsys) -> None:
@@ -87,7 +168,7 @@ def test_dry_run_prints_the_commands_runs_nothing_and_leaves_no_staging_folder(t
 
     out = capsys.readouterr().out
     assert "Staged 1 databases" in out
-    assert "+ docker build --platform linux/amd64 --build-context databases=" in out
+    assert "+ docker build --platform linux/amd64 -t registry/bird-sql-verifier:v1 " in out
     assert "+ docker push registry/bird-sql-verifier:v1" in out
     assert [p.name for p in tmp_path.iterdir()] == ["databases"]
     assert (source / "movies" / "movies.sqlite").read_bytes() == b"movies-db"
@@ -97,3 +178,26 @@ def test_a_source_is_required(capsys) -> None:
     with pytest.raises(SystemExit):
         main(["--image", "registry/bird-sql-verifier:v1"])
     assert "give at least one --split or --databases-dir" in capsys.readouterr().err
+
+
+def test_gold_queries_keep_only_the_database_and_the_query(tmp_path, monkeypatch) -> None:
+    source = _databases(tmp_path / "databases", movies=b"movies-db")
+    tasks = tmp_path / "tasks.jsonl"
+    rows = [
+        {"db_id": "movies", "gt_sql": "SELECT 2", "question": "private prompt text", "id": 1},
+        {"db_id": "movies", "gt_sql": "SELECT 1", "question": "another prompt", "id": 2},
+        {"db_id": "movies", "gt_sql": "SELECT 2", "question": "a repeat of the first query", "id": 3},
+    ]
+    tasks.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    seen = {}
+    monkeypatch.setattr(
+        build_sandbox_image.subprocess,
+        "run",
+        lambda command, check: seen.update(text=(Path(command[-1]) / "gold_queries.jsonl").read_text()),
+    )
+    assert main(["--image", "img:v1", "--databases-dir", str(source), "--gold-queries", str(tasks)]) == 0
+    assert [json.loads(line) for line in seen["text"].splitlines()] == [
+        {"db_id": "movies", "gt_sql": "SELECT 1"},
+        {"db_id": "movies", "gt_sql": "SELECT 2"},
+    ]
+    assert "prompt" not in seen["text"]
