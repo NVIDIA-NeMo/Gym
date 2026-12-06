@@ -911,3 +911,29 @@ def test_an_unreported_kill_ends_the_turn_with_the_providers_failure(monkeypatch
     assert failure.events[failure.failure_id].cause_id == kill.event_id
     assert closed["agent_observations"]["records"] == []
     remote.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("target_kind", ["directory", "existing_link", "dangling_link"])
+def test_session_transcript_copy_preserves_links_and_refuses_a_linked_target(tmp_path, target_kind):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "conversation.jsonl").write_text("conversation")
+    outside = tmp_path / "outside"
+    outside.write_text("trusted")
+    (source / "link").symlink_to(outside)
+    target = tmp_path / "target"
+    destination = tmp_path / "destination"
+    if target_kind == "existing_link":
+        destination.mkdir()
+    if target_kind != "directory":
+        target.symlink_to(destination, target_is_directory=True)
+    copied = subprocess.run(["sh", "-c", adapter._COPY_SCRIPT, "sh", str(source), str(target), "5"])
+    if target_kind != "directory":
+        assert copied.returncode != 0
+        assert not (destination / "conversation.jsonl").exists()
+        assert target.is_symlink()
+    else:
+        assert copied.returncode == 0
+        assert (target / "conversation.jsonl").read_text() == "conversation"
+        assert (target / "link").is_symlink()
+    assert outside.read_text() == "trusted"
