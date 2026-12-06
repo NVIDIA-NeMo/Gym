@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+name: shellbench/claude_code
+version: 0.1.0
+experimental: true
+kind: benchmark
+integration_profile: custom-gym-agent-loop
+domain: agent
+description: The 20 public ShellBench tasks (everyday agentic workflows such as file management, inbox triage,
+  billing calculations and form-filling) in their Harbor task folders, run by Claude Code 2.1.261 agent sessions through
+  the Harbor environment server and graded by each task's own tests.
+modality:
+- text
+licensing: Apache-2.0
+authors:
+- OpenClaw Foundation
+maintainers:
+- Lewington-pitsos
+capabilities:
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+- tool_and_computer_use/file_operations
+- tool_and_computer_use/multi_step_tool_use
+- tool_and_computer_use/env_feedback_interpretation
+- planning_and_autonomy
+- planning_and_autonomy/task_planning
+- planning_and_autonomy/self_verification
+- instruction_and_format_following
+- instruction_and_format_following/instruction_following
+- instruction_and_format_following/structured_output
+- data_analysis
+- data_analysis/data_transformation
+- data_analysis/tabular_data_analysis
+- reasoning
+- reasoning/quantitative_reasoning
+- coding
+- coding/code_generation
+domains:
+- general
+- business_management
+- finance
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: public
+reward:
+  range:
+  - 0.0
+  - 1.0
+  higher_is_better: true
+determinism: unknown
+config_path: ../claude_code.yaml
+harbor_target: shellbench
+resources_server: null
+agent_server: claude_code_agent
+datasets: []
+model_server: policy_model
+canonical_split: benchmark
+prompt_source: prepared
+adopted_from:
+  source: https://huggingface.co/datasets/OpenClaw/ShellBench
+  ref: e823fefcd509c7767df7f63b4733b9fb3df1b5aa  # pragma: allowlist secret
+  reconciled: '2026-12-03'
+lifecycle: active
