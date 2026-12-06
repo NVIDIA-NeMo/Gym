@@ -18,14 +18,16 @@ vllm:
 
 flashinfer:
   branch: bxyu/v0.7.0.post1-nt4-optim
-  # Recompile the routing helpers and BF16 NT4 MoE implementation.
+  # Include the _nt4 module retained in the input image's compiled caches.
   invalidate_modules:
     - trtllm_gen_routing
-    - fused_moe_trtllm_sm100
+    - "fused_moe_trtllm_sm100*"
 
 shared_run_warmup_env_vars:
   MODEL: /scratch/fsw/portfolios/nemotron/projects/nemotron_n4_post/users/guyueh/sft-runs/nt4-super-sa-576n-20261120T071714Z-2026428/checkpoints/step_30000_hf
   VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16.sh
+  # One TP4+EP prefill engine uses all four GPUs on each node.
+  VLLM_PREFILL_ENGINES_PER_NODE: 1
   SEGMENT: 4
 
 num_samples_in_parallel: 256

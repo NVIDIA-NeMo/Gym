@@ -37,8 +37,7 @@ export VLLM_USE_RUST_FRONTEND=1
 
 export VLLM_MAMBA_EVICT_ON_DIRECT_DESCENDANT=1
 
-# Load the ~811 GiB BF16 checkpoint layerwise for DWDP local expert selection;
-# the multithreaded whole-shard loader bypasses that selection. Keep experts in BF16.
+# Load the ~811 GiB checkpoint layerwise and keep experts in BF16.
 # @bxyu-nvidia: We set --prefix-match-unit 128 because the Mooncake store prefill lookup gets more expensive the smaller this number is
 # and caused prefill bottlenecks as a result when using Mooncake.
 VLLM_COMMON_ARGS=(
@@ -61,7 +60,6 @@ VLLM_COMMON_ARGS=(
     --mamba-ssm-cache-dtype float32
     --model-loader-extra-config '{"enable_multithread_load": false}'
     --skip-mm-profiling
-    --tensor-parallel-size 1
     --api-server-count 1
     --enable-mamba-shared-prefix-checkpoint
     --prefix-match-unit 128
@@ -71,16 +69,16 @@ VLLM_COMMON_ARGS=(
 )
 # @bxyu-nvidia: Lease duration is set to 180s since to give nodes a chance to pick up the request. Helps with resilience.
 # @bxyu-nvidia: We set num_speculative_tokens_per_batch_size to 0 here since prefill does not need to speculate any tokens, it just needs to know that we are speculating.
-# Four independent TP1/DP1 engines share expert weights on each prefill node.
-# The launcher assigns DWDP rank 0..3; merge_free reads resident shards directly.
-# Start with eager execution; graph-enabled DWDP is still experimental.
+# One TP4+EP engine per prefill node avoids DWDP's full-layer staging buffers.
+# Prims BF16 supports only TP1/DP1/EP1; use TRTLLM for this sharded layout.
 # @bxyu-nvidia: max-num-batched-tokens=33920 tradesoff. Not clear yet why larger batch is not strictly faster.
 VLLM_PREFILL_ARGS=(
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS},\"num_speculative_tokens_per_batch_size\":[[1,1024,0]]}"
     --data-parallel-size 1
     --data-parallel-size-local 1
-    --moe-backend flashinfer_prims
-    --dwdp-config '{"world_size":4,"port":29590,"timeout_seconds":3600,"merge_free":true}'
+    --tensor-parallel-size 4
+    --enable-expert-parallel
+    --moe-backend flashinfer_trtllm
     --compilation-config '{"mode":3,"cudagraph_mode":"NONE"}'
     --kv-transfer-config '{
         "kv_connector": "MultiConnector",
@@ -114,6 +112,7 @@ VLLM_PREFILL_ARGS=(
 # @bxyu-nvidia: We set "enable_lookup": false for the Mooncake store connector because the prefill worker handles the prefix cache lookup and decode just needs to receive the transferred kv cache.
 VLLM_DECODE_ARGS=(
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}}"
+    --tensor-parallel-size 1
     --data-parallel-size 8
     --data-parallel-size-local 4
     --enable-expert-parallel
