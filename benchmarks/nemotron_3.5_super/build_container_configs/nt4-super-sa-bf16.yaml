@@ -36,7 +36,7 @@ mooncake: null
 
 warmup:
   env:
-    # Decode DP8/EP8 spans two nodes with four GPUs each, including during warmup.
+    NUM_PREFILL_NODES: 2
     NUM_DECODE_NODES: 2
 
 run:
