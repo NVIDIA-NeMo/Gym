@@ -10,12 +10,16 @@ Usage:
     python -m benchmarks.shellbench.prepare
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import stat
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from huggingface_hub import snapshot_download
 
@@ -81,31 +85,76 @@ def fetch_release() -> Path:
     return tasks_dir
 
 
+def _folder_state(folder: Path) -> dict[str, tuple[str, bool]]:
+    """Every file under ``folder`` by relative path: its SHA-256 and whether its owner may execute it."""
+    return {
+        path.relative_to(folder).as_posix(): (_sha256(path), bool(path.stat().st_mode & stat.S_IXUSR))
+        for path in folder.rglob("*")
+        if path.is_file()
+    }
+
+
+@contextmanager
+def _prepare_lock() -> Iterator[None]:
+    """Serialise preparation runs that share this checkout, so two never replace the same task folder at once."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with (DATA_DIR / ".prepare.lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def prepare() -> Path:
-    """Replace the entry's task folders with the pinned release's, keeping the entry's committed files.
+    """Bring the entry's task folders in line with the pinned release, touching only the folders that differ.
+
+    A task folder whose files and executable bits already match the release is left in place, so an evaluation
+    reading it is not disturbed. A changed task folder is staged in full, then swapped in with renames. Only the
+    release's task folders are ever replaced: everything else in the entry (README.md, dataset.toml, the records
+    Gym writes beside the tasks such as manifest.toml and the image records, and any other task folder) is kept.
 
     SHELLBENCH_TASKS_DIR points at an already-downloaded tasks/ folder instead, which is copied unverified.
     """
-    source_override = os.environ.get("SHELLBENCH_TASKS_DIR")
-    tasks_dir = Path(source_override).expanduser().resolve() if source_override else fetch_release()
-    task_dirs = sorted(path for path in tasks_dir.iterdir() if (path / "task.toml").is_file())
-    if len(task_dirs) != NUM_TASKS:
-        raise ValueError(f"Expected {NUM_TASKS} ShellBench tasks in {tasks_dir}, found {len(task_dirs)}")
+    with _prepare_lock():
+        source_override = os.environ.get("SHELLBENCH_TASKS_DIR")
+        tasks_dir = Path(source_override).expanduser().resolve() if source_override else fetch_release()
+        task_dirs = sorted(path for path in tasks_dir.iterdir() if (path / "task.toml").is_file())
+        if len(task_dirs) != NUM_TASKS:
+            raise ValueError(f"Expected {NUM_TASKS} ShellBench tasks in {tasks_dir}, found {len(task_dirs)}")
 
-    staging = DATA_DIR / ".shellbench.staging"
-    if staging.exists():
-        shutil.rmtree(staging)
-    staging.mkdir(parents=True)
-    for task_dir in task_dirs:
-        shutil.copytree(task_dir, staging / task_dir.name)
-    for name in ENTRY_FILES:
-        if (HARBOR_ENTRY / name).is_file():
-            shutil.copy2(HARBOR_ENTRY / name, staging / name)
-    if HARBOR_ENTRY.exists():
-        shutil.rmtree(HARBOR_ENTRY)
-    staging.rename(HARBOR_ENTRY)
+        HARBOR_ENTRY.mkdir(parents=True, exist_ok=True)
+        wanted = {task_dir.name for task_dir in task_dirs}
+        changed = [
+            task_dir
+            for task_dir in task_dirs
+            if not (HARBOR_ENTRY / task_dir.name).is_dir()
+            or _folder_state(HARBOR_ENTRY / task_dir.name) != _folder_state(task_dir)
+        ]
+        stale = sorted(
+            path for path in HARBOR_ENTRY.iterdir() if (path / "task.toml").is_file() and path.name not in wanted
+        )
 
-    print(f"Wrote {len(task_dirs)} ShellBench tasks to {HARBOR_ENTRY.relative_to(GYM_ROOT)}")
+        if changed:
+            staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=DATA_DIR))
+            try:
+                for task_dir in changed:
+                    shutil.copytree(task_dir, staging / task_dir.name)
+                for task_dir in changed:
+                    target = HARBOR_ENTRY / task_dir.name
+                    if target.exists():
+                        target.rename(staging / f"{task_dir.name}.old")
+                    (staging / task_dir.name).rename(target)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
+    entry = HARBOR_ENTRY.relative_to(GYM_ROOT)
+    print(f"{entry}: {len(task_dirs) - len(changed)} ShellBench tasks already up to date, {len(changed)} written")
+    if stale:
+        print(
+            f"Warning: {entry} also holds task folders the release does not have, left in place: "
+            f"{', '.join(path.name for path in stale)}. Remove them by hand if they should not be evaluated."
+        )
     return HARBOR_ENTRY
 
 
