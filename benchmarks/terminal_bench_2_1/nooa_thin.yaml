@@ -45,8 +45,12 @@ terminal_bench_2_1_nooa_thin_agent:
         name: terminal_bench_2_1_nooa_thin_resources_server
       agent: nooa_atom.gym:AtomHarness
       agent_kwargs:
-        # Same turn method as the thick nooa_agent comparison arms.
-        turn_method: handle_orchestrate
+        # Same settings as the thick nooa_agent comparison arm (benchmarks/*/atom.yaml). Atom runs
+        # under its benchmark policy, which AtomHarness requires in a Gym run.
+        turn_method: handle_batch
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
       execution_mode: sandboxed
       # Same as the thick nooa_agent runs, so both arms budget and compact identically.
       context_window: 1048576
