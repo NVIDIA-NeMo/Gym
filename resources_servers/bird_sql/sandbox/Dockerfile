@@ -44,13 +44,18 @@ RUN uv venv --python 3.13.14 /opt/venv \
 COPY databases/ /data/bird_sql/databases/
 
 # The Spark and PostgreSQL copies, written once here by the server's own loaders. The data directory is outside
-# the base image's declared volume (/var/lib/postgresql/data), so it stays in this image's layers.
+# the base image's declared volume (/var/lib/postgresql/data), so it stays in this image's layers. Each copy is
+# its own layer: registries cap a layer's size, and a large set of databases would not fit both in one.
 # LOAD_COPIES=0 skips them for an image that only serves SQLite.
 ARG LOAD_COPIES=1
 COPY build/ /opt/bird_sql_build/
 RUN if [ "$LOAD_COPIES" = "1" ]; then \
         PYTHONPATH=/opt/bird_sql_build python /opt/bird_sql_build/load_database_copies.py \
-            /data/bird_sql/databases /data/bird_sql/spark_warehouse /data/bird_sql/pgdata; \
+            spark /data/bird_sql/databases /data/bird_sql/spark_warehouse; \
+    fi
+RUN if [ "$LOAD_COPIES" = "1" ]; then \
+        PYTHONPATH=/opt/bird_sql_build python /opt/bird_sql_build/load_database_copies.py \
+            postgres /data/bird_sql/databases /data/bird_sql/pgdata; \
     fi
 
 # The gold queries' results, when the build was given gold queries (the file is empty otherwise). The queries are

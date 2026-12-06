@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build step of the sandbox image: write the Spark and PostgreSQL copies of the image's SQLite databases.
 
-Usage: ``python load_database_copies.py DATABASES_DIR SPARK_WAREHOUSE_DIR POSTGRES_DATA_DIR``
+Usage: ``python load_database_copies.py spark|postgres DATABASES_DIR TARGET_DIR``
 
-Runs once, inside the image while it is built (see ``Dockerfile``), with the same loaders the server uses on its
-own host, so a sandbox finds every ``db_id`` already loaded and converts nothing per verification:
+Runs inside the image while it is built (see ``Dockerfile``), once per copy so each is its own image layer, with
+the same loaders the server uses on its own host. A sandbox then finds every ``db_id`` already loaded and converts
+nothing per verification:
 
 - Spark: ``setup_bird_spark.sqlite_to_parquet`` writes ``<warehouse>/<db_id>/<table>/data.parquet``. Spark itself is
   not started; the runner registers one database's tables when it grades.
@@ -81,17 +82,19 @@ def load_postgres(databases_dir: Path, data_dir: Path) -> int:
     return len(db_ids)
 
 
-def main(databases_dir: Path, warehouse_dir: Path, data_dir: Path) -> None:
+def main(copy: str, databases_dir: Path, target_dir: Path) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     sqlite_count = len(list(databases_dir.glob("*/[!.]*.sqlite")))
     if not sqlite_count:
         raise SystemExit(f"No <db_id>/<db_id>.sqlite under {databases_dir}")
-    spark_count = load_spark(databases_dir, warehouse_dir)
-    postgres_count = load_postgres(databases_dir, data_dir)
-    if not sqlite_count == spark_count == postgres_count:
-        raise SystemExit(f"Copies differ: {sqlite_count} SQLite, {spark_count} Spark, {postgres_count} PostgreSQL")
-    logger.info("Loaded %d databases into Spark (Parquet) and PostgreSQL", sqlite_count)
+    loaders = {"spark": load_spark, "postgres": load_postgres}
+    if copy not in loaders:
+        raise SystemExit(f"Unknown copy {copy!r}: expected one of {sorted(loaders)}")
+    loaded = loaders[copy](databases_dir, target_dir)
+    if loaded != sqlite_count:
+        raise SystemExit(f"The {copy} copy holds {loaded} databases, expected {sqlite_count}")
+    logger.info("Loaded %d databases into the %s copy", loaded, copy)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]))
+    main(sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3]))

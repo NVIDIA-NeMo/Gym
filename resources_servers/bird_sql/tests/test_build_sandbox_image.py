@@ -201,3 +201,8 @@ def test_gold_queries_keep_only_the_database_and_the_query(tmp_path, monkeypatch
         {"db_id": "movies", "gt_sql": "SELECT 2"},
     ]
     assert "prompt" not in seen["text"]
+
+
+def test_extra_docker_build_options_are_passed_through(tmp_path) -> None:
+    (build,) = docker_commands("img:v1", tmp_path, platform="linux/amd64", push=False, build_options=("--memory=48g",))
+    assert build == ["docker", "build", "--platform", "linux/amd64", "--memory=48g", "-t", "img:v1", str(tmp_path)]

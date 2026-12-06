@@ -141,9 +141,15 @@ def stage_databases(sources: list[Path], staging: Path) -> dict[str, dict[str, o
 
 
 def docker_commands(
-    image: str, context: Path, *, platform: str, push: bool, sqlite_only: bool = False
+    image: str,
+    context: Path,
+    *,
+    platform: str,
+    push: bool,
+    sqlite_only: bool = False,
+    build_options: tuple[str, ...] = (),
 ) -> list[list[str]]:
-    build = ["docker", "build", "--platform", platform]
+    build = ["docker", "build", "--platform", platform, *build_options]
     if sqlite_only:
         build += ["--build-arg", "LOAD_COPIES=0"]
     commands = [[*build, "-t", image, str(context)]]
@@ -163,6 +169,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--platform", default="linux/amd64")
     parser.add_argument("--sqlite-only", action="store_true", help="skip the Spark and PostgreSQL copies")
     parser.add_argument("--gold-queries", action="append", type=Path, default=[], help="task JSONL to precompute")
+    parser.add_argument(
+        "--docker-build-option",
+        action="append",
+        default=[],
+        help="an extra option for docker build, such as --docker-build-option=--memory=48g",
+    )
     parser.add_argument("--push", action="store_true", help="push the image and print its digest reference")
     parser.add_argument("--dry-run", action="store_true", help="print the docker commands without running them")
     args = parser.parse_args(argv)
@@ -190,7 +202,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Staged {len(manifest)} databases, {total_gb:.2f} GB, from {len(sources)} source(s)")
         print(f"Gold queries to precompute: {gold_count}")
         commands = docker_commands(
-            args.image, context, platform=args.platform, push=args.push, sqlite_only=args.sqlite_only
+            args.image,
+            context,
+            platform=args.platform,
+            push=args.push,
+            sqlite_only=args.sqlite_only,
+            build_options=tuple(args.docker_build_option),
         )
         for command in commands:
             print("+ " + shlex.join(command), flush=True)
