@@ -89,6 +89,20 @@ from nemo_gym.utils.path_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _repair_surrogates(value: Any) -> Any:
+    """Combine UTF-16 pairs and replace isolated surrogates in an otherwise JSON-shaped outcome."""
+    if isinstance(value, str):
+        return value.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    if isinstance(value, dict):
+        repaired = {_repair_surrogates(key): _repair_surrogates(item) for key, item in value.items()}
+        if len(repaired) != len(value):
+            raise ValueError("Unicode repair would merge distinct rollout keys")
+        return repaired
+    if isinstance(value, (list, tuple)):
+        return [_repair_surrogates(item) for item in value]
+    return value
+
+
 def _record_output_write(started: float, raw: bytes) -> None:
     """Measure the persisted outcome bytes, including their JSONL newline."""
     observer = driver_metrics()
@@ -621,9 +635,15 @@ class RolloutStore:
         self._require_open()
         if result.get("_ng_failure_class") is not None:
             result = _without_inline_media(result)
+        try:
+            raw = orjson.dumps(result) + b"\n"
+        except orjson.JSONEncodeError as error:
+            if "surrogates not allowed" not in str(error):
+                raise
+            result = _repair_surrogates(result)
+            raw = orjson.dumps(result) + b"\n"
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
-        raw = orjson.dumps(result) + b"\n"
         stat = os.fstat(file.fileno())
         record = RolloutRecord(Path(file.name), file.tell(), len(raw), file_identity=(stat.st_dev, stat.st_ino))
         write_started = perf_counter()
