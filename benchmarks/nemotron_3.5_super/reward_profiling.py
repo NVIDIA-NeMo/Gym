@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -215,6 +216,9 @@ def filter_inputs(
     profiles: list[dict[str, object]] = []
     kept: set[int] = set()
     decisions: Counter[str] = Counter()
+    reward_bucket_edges = [index / 10 for index in range(1, 10)]
+    reward_buckets: Counter[int] = Counter()
+    kept_reward_buckets: Counter[int] = Counter()
     progress = tqdm(tasks.items(), desc="Filtering tasks", unit="tasks")
     for task_index, task in progress:
         mean = _mean_reward(task)
@@ -229,6 +233,12 @@ def filter_inputs(
         decisions[decision] += 1
         if decision == "kept":
             kept.add(task_index)
+        if mean is not None:
+            # Keep arbitrary numeric rewards visible without stretching the 0–1 bins.
+            bucket = -1 if mean < 0 else 10 if mean > 1 else bisect_right(reward_bucket_edges, mean)
+            reward_buckets[bucket] += 1
+            if decision == "kept":
+                kept_reward_buckets[bucket] += 1
         progress.set_postfix(
             kept_tasks=len(kept),
             rejected_low=decisions["rejected_low"],
@@ -293,6 +303,27 @@ def filter_inputs(
     )
     mean_display = f"{filtered_mean_reward:.6f}" if filtered_mean_reward is not None else "N/A (no retained rewards)"
     print(f"Average reward after filtering (measured rollouts): {mean_display}", file=sys.stderr, flush=True)
+    print(
+        "Task mean reward buckets (percentages within each column; tasks without measured rewards excluded):",
+        file=sys.stderr,
+    )
+    print(f"{'Reward bucket':<16} {'All tasks':>12} {'Pct':>8} {'Kept tasks':>12} {'Pct':>8}", file=sys.stderr)
+    measured_tasks = reward_buckets.total()
+    for bucket in range(-1, 11):
+        if bucket in (-1, 10) and not reward_buckets[bucket]:
+            continue
+        if bucket == -1:
+            label = "< 0.0"
+        elif bucket == 10:
+            label = "> 1.0"
+        else:
+            closing = "]" if bucket == 9 else ")"
+            label = f"[{bucket / 10:.1f}, {(bucket + 1) / 10:.1f}{closing}"
+        count = reward_buckets[bucket]
+        kept_count = kept_reward_buckets[bucket]
+        pct = f"{100 * count / measured_tasks:.2f}%" if measured_tasks else "N/A"
+        kept_pct = f"{100 * kept_count / len(kept):.2f}%" if kept else "N/A"
+        print(f"{label:<16} {count:>12,} {pct:>8} {kept_count:>12,} {kept_pct:>8}", file=sys.stderr)
     return summary
 
 
