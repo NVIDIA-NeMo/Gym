@@ -188,11 +188,13 @@ class ChartographyVerifyResponse(BaseVerifyResponse):
 def unmeasurable_failure_kind(response: NeMoGymResponse) -> str | None:
     """The failure kind of a failed run that the model did not cause, or None.
 
-    A ``failed`` response whose agent outcome (``AGENT_OUTCOME_METADATA_KEY``) classifies as anything but a model
-    failure, such as a sandbox killed at its memory limit (``provider_oom_killed``) or an unreachable sandbox, says
-    nothing about the answer: its run was cut short by the infrastructure. An outcome that does not parse, or names
-    no cause (``unknown``), is reported as ``agent_run_error``. A failed response without an outcome, and every other
-    status, is the model's own result.
+    A ``failed`` response whose agent outcome (``AGENT_OUTCOME_METADATA_KEY``) classifies, at the agent stage, as
+    anything but a model failure, such as an unreachable sandbox (``provider_unavailable``), says nothing about the
+    answer: its run was cut short by the infrastructure. The outcome comes from the agent's run, so it is classified
+    at the ``agent`` stage, where a sandbox killed at its memory limit (``provider_oom_killed``) is the model's
+    failure: the commands it ran filled the sandbox. An outcome that does not parse, or names no cause (``unknown``),
+    is reported as ``agent_run_error``. A failed response without an outcome, and every other status, is the
+    model's own result.
     """
     raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
     if response.status != "failed" or raw is None:
@@ -201,7 +203,10 @@ def unmeasurable_failure_kind(response: NeMoGymResponse) -> str | None:
         outcome = AgentOutcome.model_validate_json(raw)
     except ValidationError:
         return AGENT_RUN_ERROR
-    if classify_failure(failure_kind=outcome.failure_kind, http_status=outcome.status_code) == FailureClass.MODEL:
+    if (
+        classify_failure(failure_kind=outcome.failure_kind, stage="agent", http_status=outcome.status_code)
+        == FailureClass.MODEL
+    ):
         return None
     return AGENT_RUN_ERROR if outcome.failure_kind == "unknown" else outcome.failure_kind
 

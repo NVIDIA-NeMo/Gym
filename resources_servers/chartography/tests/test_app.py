@@ -34,6 +34,7 @@ from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     PROVIDER_OOM_KILLED,
     PROVIDER_UNAVAILABLE,
+    SESSION_LOST,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymChatCompletionMessage,
@@ -352,7 +353,7 @@ class TestFailedRuns:
     """A run the infrastructure cut short is masked; a run that failed through the model scores 0."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("kind", [PROVIDER_OOM_KILLED, PROVIDER_UNAVAILABLE])
+    @pytest.mark.parametrize("kind", [PROVIDER_UNAVAILABLE, SESSION_LOST])
     async def test_infrastructure_failure_is_masked(self, config: ChartographyConfig, kind: str) -> None:
         server = ChartographyResourcesServer(
             config=config.model_copy(update={"score_unfinished_as_zero": True}),
@@ -386,6 +387,21 @@ class TestFailedRuns:
         )
         mock = _mock_judge(server, _judge_content(1))
         outcome = AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=400).model_dump_json(exclude_none=True)
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.reward, result.failure_kind) == (False, 0.0, None)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_a_memory_kill_while_the_agent_ran_scores_zero(self, config: ChartographyConfig) -> None:
+        """The agent's own commands filled the sandbox, so the kill is the model's failure, as at Gym's agent stage."""
+        server = ChartographyResourcesServer(
+            config=config.model_copy(update={"score_unfinished_as_zero": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        mock = _mock_judge(server, _judge_content(1))
+        outcome = AgentOutcome(failure_kind=PROVIDER_OOM_KILLED).model_dump_json(exclude_none=True)
         result = await server.verify(
             verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
         )

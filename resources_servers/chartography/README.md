@@ -117,9 +117,10 @@ complete (any response status but `completed`: OpenCode's timeout, an output cap
 the outcome policy still sends to verify) scores 0 without a judge call in the OpenCode setting
 (`score_unfinished_as_zero: true`), as in `visual_coding_opencode`. The no-tools setting keeps upstream's behavior and
 grades it on its last assistant message. A `failed` run whose agent outcome (`ng_agent_outcome`) is not a model
-failure, such as a sandbox killed at its memory limit (`provider_oom_killed`) or an unreachable sandbox, is masked with
-that failure kind in either setting: the infrastructure, not the model, ended it. An outcome that names no cause is
-masked as `agent_run_error`. The sandbox image is `visual_coding_opencode`'s
+failure at the agent stage, such as an unreachable sandbox (`provider_unavailable`), is masked with that failure kind in
+either setting: the infrastructure, not the model, ended it. A sandbox killed at its memory limit while the agent ran
+(`provider_oom_killed`) is the model's failure at that stage (its commands filled the sandbox), so that run scores 0. An
+outcome that names no cause is masked as `agent_run_error`. The sandbox image is `visual_coding_opencode`'s
 (`resources_servers/visual_coding_opencode/sandbox_image`); `benchmarks/chartography_opencode/README.md` covers the run.
 
 The training setting grades as the OpenCode setting, with the benchmark's own judge prompt, in the same sandbox image,
@@ -130,7 +131,7 @@ and changes only the harness:
   questions that ask for a list, and with one line naming the sandbox's Python libraries;
 - the chart's path: `prompt_media_name: chart` attaches it as `<workdir>/chart.<ext>`;
 - `report_agent_sandbox_oom` and `raise_oom_score_adj`, so a memory kill takes OpenCode's processes and the rollout is
-  masked rather than scored 0;
+  verified, and scored 0, rather than ending the episode with an error;
 - `forward_task_chat_template_kwargs`, so a row's `metadata.chat_template_kwargs` (such as a per-task reasoning
   effort) reaches every model call.
 
