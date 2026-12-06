@@ -249,6 +249,7 @@ below apply to groups without video.
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `base_url` | `str` or `list[str]` | — | **Required.** vLLM server endpoint(s). Supports list for load balancing. |
+| `session_assignment` | `str` | `hash` | How a new session picks its endpoint when `base_url` lists several: `hash` (a hash of the session key) or `fewest_calls_in_flight` (the endpoint with the fewest engine calls in flight when the session makes its first call). Either way the session keeps that endpoint. `fewest_calls_in_flight` needs a single worker process. With `route_around_failing_endpoints`, a failed endpoint takes a new session only as its trial call, and a session moved off it returns to the endpoint it was first given. |
 | `api_key` | `str` | — | **Required.** API key matching vLLM's `--api-key` flag. |
 | `model` | `str` | — | **Required.** Model name as registered in vLLM. |
 | `return_token_id_information` | `bool` | — | **Required.** Set `true` for training (token IDs + log probs), `false` for inference only. When rollouts are stored, see [Keep token metadata once in a rollout](/main/model-server/model-call-capture#keep-token-metadata-once-in-a-rollout). |
@@ -353,6 +354,8 @@ base_url:
 1. **Initial assignment**: New sessions are assigned to endpoints using round-robin (session 1 → endpoint 1, session 2 → endpoint 2, etc.)
 2. **Session affinity**: Once assigned, a session always uses the same endpoint (tracked via HTTP session cookies)
 3. **Why affinity?** Multi-turn conversations and agentic workflows that call the model multiple times in one trajectory need to hit the same model endpoint in order to hit the prefix cache, which significantly speeds up the prefill phase of model inference.
+
+Sessions last for different times, so an even split of sessions is not an even split of work. To assign by load, set `session_assignment: fewest_calls_in_flight`: a new session goes to the endpoint with the fewest engine calls in flight, and keeps it.
 
 ## Use VLLMModel through a Dynamo frontend
 
