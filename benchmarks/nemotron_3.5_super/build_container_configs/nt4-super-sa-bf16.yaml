@@ -30,6 +30,10 @@ shared_run_warmup_env_vars:
 
 num_samples_in_parallel: 256
 
+gym: null
+vllm_router: null
+mooncake: null
+
 warmup:
   env:
     # Decode DP8/EP8 spans two nodes with four GPUs each, including during warmup.
