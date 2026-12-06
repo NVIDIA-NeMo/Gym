@@ -90,13 +90,13 @@ def _text(content: object) -> str:
 
 @dataclass
 class AtomToolProbe(AtomProbe):
-    """Atom reaches the task only through the environment's ``bash`` tool, called from its cells as ``self.gym``."""
+    """Atom reaches the task only through the environment's ``bash`` tool, called from its cells as ``self.task_tools``."""
 
     def _tool(self, body: dict) -> tuple[str, dict, dict]:
         name, arguments, namespaces = Probe._tool(self, body)
         command = self.tool_calls[-1]["arguments"]["code"].split("await self.shell.run(", 1)[1].split(")\n", 1)[0]
         arguments["code"] = (
-            f"reply = await self.gym.bash(command={command})\n"
+            f"reply = await self.task_tools.bash(command={command})\n"
             "print(reply['stdout'], end='')\n"
             "if reply['exit_code']:\n"
             "    raise RuntimeError(f\"shell exited with code {reply['exit_code']}\")"

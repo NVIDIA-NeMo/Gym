@@ -62,8 +62,13 @@ A resources server's tools reach the agent as direct HTTP tool grants. The worke
 method per tool:
 
 - a tool-calling agent such as `ShellAgent` gets them as function tools;
-- a code-writing agent such as Atom calls them from its cells: `await self.gym.<tool>(...)`. Atom is told about
-  them in an `environment_tools` context block that lists each tool's signature and description.
+- a code-writing agent such as Atom calls them from its cells: `await self.task_tools.<tool>(...)`. The skill is
+  registered in Atom's Skills as `task_tools` and is active from the first turn. `agent_kwargs` chooses how the
+  model learns its API:
+  - `task_tools_presentation: prefix` (default): a `task_tools` context block lists each tool's signature and
+    description in every prompt.
+  - `task_tools_presentation: skill`: the prompt only names `task_tools` among the active skills; the agent reads
+    the API with `self.skills.doc('task_tools')`.
 
 The tool schemas come from the task row's `responses_create_params.tools`. The agent accepts at most one direct HTTP
 tool grant per rollout, so the tools must come from one resources server, and the environment server needs
