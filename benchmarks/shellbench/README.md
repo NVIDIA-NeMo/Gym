@@ -25,8 +25,15 @@ Replace `shellbench/codex` with `shellbench/claude_code` to use the Claude Code 
 `python -m benchmarks.shellbench.prepare` downloads the public release from the Hugging Face Hub
 ([`OpenClaw/ShellBench`](https://huggingface.co/datasets/OpenClaw/ShellBench)) at the revision it
 pins, checks every file against the release manifest's SHA-256, restores the executable bits
-recorded in `task-modes.json`, and writes the 20 task folders into `environments/harbor/shellbench/`
-unchanged. The download is cached under `benchmarks/shellbench/data/` (gitignored). To use a
+recorded in `task-modes.json`, and writes the 20 task folders into `environments/harbor/shellbench/`.
+Only task folders that differ from the release are replaced, and nothing else in that folder is
+removed. The task files are written as released, except for one Compose file: in
+`e9e3a3-denver-reimbursement-correction`, `prepare.py` (`COMPOSE_PATCHES`) removes `internal: true`
+from `browser-net` and `host_ip` from `computer-mcp`'s published ports. Gym runs a task's services on
+one shared network and refuses both settings on every sandbox provider. Neither isolates anything
+here: every service also joins the non-internal `agent-net`, and the browser's egress block is
+`computer-mcp`'s own firewall rules, which still apply. The download is cached under
+`benchmarks/shellbench/data/` (gitignored). To use a
 different release, update `SOURCE_REVISION` and `RELEASE_MANIFEST_SHA256` in `prepare.py`, or point
 `SHELLBENCH_TASKS_DIR` at a local `tasks/` folder. A `SHELLBENCH_TASKS_DIR` folder is copied as it is:
 its files are not checked against the release manifest and its executable bits are not restored.

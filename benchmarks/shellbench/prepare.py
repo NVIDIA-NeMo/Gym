@@ -4,7 +4,8 @@
 
 The tasks come from the official public release on the Hugging Face Hub (OpenClaw/ShellBench), pinned to one
 revision. Every downloaded file is checked against the release manifest's SHA-256, and the executable bits the
-Hub does not preserve are restored from the release's task-modes.json. The task folders are used as published.
+Hub does not preserve are restored from the release's task-modes.json. The task folders are used as published,
+apart from the Compose edits in COMPOSE_PATCHES, which drop settings Gym's sandbox groups cannot honour.
 
 Usage:
     python -m benchmarks.shellbench.prepare
@@ -37,6 +38,19 @@ SOURCE_REPO = "OpenClaw/ShellBench"
 SOURCE_REVISION = "e823fefcd509c7767df7f63b4733b9fb3df1b5aa"
 RELEASE_MANIFEST_SHA256 = "510d7d66c7c4c33a80b6df045a756dc04f86797a2bf30f706629d58af0e69195"
 NUM_TASKS = 20
+
+# Lines removed from a task's Compose file as it is written, with the number of times each must occur in the release.
+# Gym runs a task's services as one sandbox group on a single shared network, so it refuses `internal: true` and a
+# published port's `host_ip` on every sandbox provider. In e9e3a3 neither isolates anything Gym needs: every service
+# also joins the non-internal agent-net, so `internal: true` on browser-net blocks no egress, and the browser's own
+# isolation is computer-mcp's iptables rules (BLOCK_EXTERNAL_EGRESS with NET_ADMIN), which Gym keeps. The ports
+# publish MCP and VNC for watching the browser from the host; the agent reaches computer-mcp by its service name.
+COMPOSE_PATCHES: dict[str, tuple[tuple[str, int], ...]] = {
+    "e9e3a3-denver-reimbursement-correction/environment/docker-compose.yaml": (
+        ("    internal: true\n", 1),
+        ("      host_ip: 127.0.0.1\n", 2),
+    ),
+}
 
 
 def _sha256(path: Path) -> str:
@@ -94,6 +108,32 @@ def _folder_state(folder: Path) -> dict[str, tuple[str, bool]]:
     }
 
 
+def _patched(task_name: str, relative: str, data: bytes) -> bytes:
+    """``data`` with the lines COMPOSE_PATCHES removes from ``task_name``'s file ``relative``; unchanged otherwise."""
+    removals = COMPOSE_PATCHES.get(f"{task_name}/{relative}")
+    if removals is None:
+        return data
+    text = data.decode()
+    for line, count in removals:
+        if text.count(line) != count:
+            raise ValueError(
+                f"{task_name}/{relative} holds {line.strip()!r} {text.count(line)} times, not {count}: the release "
+                "changed, so review COMPOSE_PATCHES in benchmarks/shellbench/prepare.py"
+            )
+        text = text.replace(line, "")
+    return text.encode()
+
+
+def _expected_state(task_dir: Path) -> dict[str, tuple[str, bool]]:
+    """``_folder_state`` of ``task_dir`` as prepare writes it: with its COMPOSE_PATCHES applied."""
+    state = _folder_state(task_dir)
+    for relative, (_, executable) in state.items():
+        if f"{task_dir.name}/{relative}" in COMPOSE_PATCHES:
+            patched = _patched(task_dir.name, relative, (task_dir / relative).read_bytes())
+            state[relative] = (hashlib.sha256(patched).hexdigest(), executable)
+    return state
+
+
 @contextmanager
 def _prepare_lock() -> Iterator[None]:
     """Serialise preparation runs that share this checkout, so two never replace the same task folder at once."""
@@ -109,10 +149,11 @@ def _prepare_lock() -> Iterator[None]:
 def prepare() -> Path:
     """Bring the entry's task folders in line with the pinned release, touching only the folders that differ.
 
-    A task folder whose files and executable bits already match the release is left in place, so an evaluation
-    reading it is not disturbed. A changed task folder is staged in full, then swapped in with renames. Only the
-    release's task folders are ever replaced: everything else in the entry (README.md, dataset.toml, the records
-    Gym writes beside the tasks such as manifest.toml and the image records, and any other task folder) is kept.
+    A task folder whose files and executable bits already match the release, with COMPOSE_PATCHES applied, is left
+    in place, so an evaluation reading it is not disturbed. A changed task folder is staged in full, then swapped in
+    with renames. Only the release's task folders are ever replaced: everything else in the entry (README.md,
+    dataset.toml, the records Gym writes beside the tasks such as manifest.toml and the image records, and any other
+    task folder) is kept.
 
     SHELLBENCH_TASKS_DIR points at an already-downloaded tasks/ folder instead, which is copied unverified.
     """
@@ -129,7 +170,7 @@ def prepare() -> Path:
             task_dir
             for task_dir in task_dirs
             if not (HARBOR_ENTRY / task_dir.name).is_dir()
-            or _folder_state(HARBOR_ENTRY / task_dir.name) != _folder_state(task_dir)
+            or _folder_state(HARBOR_ENTRY / task_dir.name) != _expected_state(task_dir)
         ]
         stale = sorted(
             path for path in HARBOR_ENTRY.iterdir() if (path / "task.toml").is_file() and path.name not in wanted
@@ -140,6 +181,11 @@ def prepare() -> Path:
             try:
                 for task_dir in changed:
                     shutil.copytree(task_dir, staging / task_dir.name)
+                    for key in COMPOSE_PATCHES:
+                        name, _, relative = key.partition("/")
+                        if name == task_dir.name:
+                            target = staging / name / relative
+                            target.write_bytes(_patched(name, relative, target.read_bytes()))
                 for task_dir in changed:
                     target = HARBOR_ENTRY / task_dir.name
                     if target.exists():
