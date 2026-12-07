@@ -792,7 +792,7 @@ print(context_compressor.call_llm(task='compression', messages=[{'role':'user','
         )
     assert response.strip().endswith("done")
     assert server.requests[-1]["messages"] == [{"role": "user", "content": "Summarize"}]
-    assert all(request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in server.requests)
+    assert all("ng_capture_parent_resolution" not in (request.get("metadata") or {}) for request in server.requests)
     config = yaml.safe_load((tmp_path / "hermes-home/config.yaml").read_text())
     assert config["auxiliary"]["compression"]["base_url"] == server.base_url
     assert config["auxiliary"]["compression"]["model"] == "policy_model"

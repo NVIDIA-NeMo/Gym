@@ -50,15 +50,6 @@ def _install_summary_capture(compressor: Any) -> None:
         return
 
     def observed(**kwargs: Any) -> Any:
-        if kwargs.get("task") == COMPRESSION_TASK:
-            # Auxiliary clients accept metadata through the SDK's extra_body. The Model Server
-            # consumes this capture requirement before forwarding the inference request.
-            extra_body = dict(kwargs.get("extra_body") or {})
-            extra_body["metadata"] = {
-                **(extra_body.get("metadata") or {}),
-                "ng_capture_parent_resolution": "source_history",
-            }
-            kwargs = {**kwargs, "extra_body": extra_body}
         response = original(**kwargs)
         capture = _SUMMARY_CAPTURE.get()
         if capture is not None and kwargs.get("task") == COMPRESSION_TASK:
@@ -210,21 +201,6 @@ class SandboxHermesObserver:
             try:
                 # The SDK preserves this on HTTP retries, including attempts without a response ID.
                 api_kwargs = dict(args[0] if args else kwargs["api_kwargs"])
-                api_kwargs["metadata"] = {
-                    **(api_kwargs.get("metadata") or {}),
-                    "ng_capture_parent_resolution": "source_history",
-                }
-                extra_body = api_kwargs.get("extra_body")
-                if extra_body is not None and "metadata" in extra_body:
-                    # The SDK lets extra_body shadow top-level metadata. Preserve that precedence
-                    # and every original value, adding only the capture requirement to both carriers.
-                    api_kwargs["extra_body"] = {
-                        **extra_body,
-                        "metadata": {
-                            **(extra_body["metadata"] or {}),
-                            "ng_capture_parent_resolution": "source_history",
-                        },
-                    }
                 api_kwargs["extra_headers"] = {
                     **(api_kwargs.get("extra_headers") or {}),
                     "x-session-id": invocation_id,

@@ -75,7 +75,7 @@ def test_failed_model_call_carries_its_invocation_without_mutating_headers(
 
     invocation_id = "root.child-1" if child_call else "root"
     assert caller.request_headers == {**(headers or {}), "x-session-id": invocation_id}
-    assert caller.request_metadata == {"trace_id": "episode", "ng_capture_parent_resolution": "source_history"}
+    assert caller.request_metadata == {"trace_id": "episode"}
     assert api_kwargs == {"extra_headers": headers, "metadata": {"trace_id": "episode"}}
     invocation = next(
         item for item in observer.finish(None, None)["invocations"] if item["invocation_id"] == invocation_id
@@ -242,7 +242,7 @@ def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
     assert tool["status"] == "completed"
 
 
-def test_compression_requires_source_history_without_changing_inference_kwargs():
+def test_compression_observation_preserves_inference_kwargs():
     from responses_api_agents.hermes_agent.sandbox_observer import _install_summary_capture
 
     received = []
@@ -252,15 +252,7 @@ def test_compression_requires_source_history_without_changing_inference_kwargs()
     extra_body = {"metadata": {"trace_id": "summary"}, "other_setting": 17}
     kwargs = {"task": "compression", "messages": messages, "temperature": 0.3, "extra_body": extra_body}
     compressor.call_llm(**kwargs)
-    assert received == [
-        {
-            **kwargs,
-            "extra_body": {
-                **extra_body,
-                "metadata": {"trace_id": "summary", "ng_capture_parent_resolution": "source_history"},
-            },
-        }
-    ]
+    assert received == [kwargs]
     assert extra_body == {"metadata": {"trace_id": "summary"}, "other_setting": 17}
     compressor.call_llm(task="other", messages=messages)
     assert received[-1] == {"task": "other", "messages": messages}
@@ -268,7 +260,7 @@ def test_compression_requires_source_history_without_changing_inference_kwargs()
 
 @pytest.mark.parametrize("child", [False, True])
 @pytest.mark.parametrize("extra_metadata", [None, {"trace_id": "extra", "other": "preserved"}])
-def test_model_requirement_preserves_extra_body_metadata_precedence(child, extra_metadata):
+def test_observation_preserves_extra_body_metadata_precedence(child, extra_metadata):
     class RecordingAgent(_Agent):
         def _interruptible_api_call(self, api_kwargs):
             self.received = api_kwargs
@@ -291,14 +283,11 @@ def test_model_requirement_preserves_extra_body_metadata_precedence(child, extra
     caller._interruptible_api_call(kwargs)
     received = caller.received
     assert kwargs == before
-    assert received["metadata"] == {**kwargs["metadata"], "ng_capture_parent_resolution": "source_history"}
-    assert received["extra_body"] == {
-        **kwargs["extra_body"],
-        "metadata": {**(extra_metadata or {}), "ng_capture_parent_resolution": "source_history"},
-    }
+    assert received["metadata"] == kwargs["metadata"]
+    assert received["extra_body"] == kwargs["extra_body"]
     # Match the SDK's top-level extra_body merge; top-level-only keys must not leak into its override.
     merged = {**received, **received["extra_body"]}
-    assert merged["metadata"] == {**(extra_metadata or {}), "ng_capture_parent_resolution": "source_history"}
+    assert merged["metadata"] == extra_metadata
     assert {key: merged[key] for key in ("messages", "tools", "temperature")} == {
         key: kwargs[key] for key in ("messages", "tools", "temperature")
     }

@@ -187,25 +187,32 @@ model requests. Gym preserves that actual history. Model-call and token capture 
 response separately. If a tool row's call IDs, names, arguments, or call count changed, Gym does not attach the
 original sample's token arrays to that row.
 
-For the existing forest training integration, configure `forest_training: true` and
-`selection_policy: all_captured` with `token_id_capture.parent_resolution: source_history`. Each usable captured
-response remains a whole sampled response, including unused outputs and retries that the framework's existing
-`all_captured` policy selects. This deliberately does not implement retained-only selection. The worker exports
-a genuine `terminal_response_id`, used as the agent response's existing `id`, only when it witnesses the actual
+Capture mode is a run-level choice. Gym does not change it for Hermes:
+
+- With `token_id_capture.parent_resolution: fingerprint`, the existing matcher verifies continuations. A rewrite
+  it cannot match can invalidate capture and cause the framework to mask the rollout. Hermes still performs its
+  normal repairs and replay; permitting the mode does not relax its matching checks.
+- To retain rewritten contexts with the existing forest training integration, explicitly configure
+  `forest_training: true` and `token_id_capture.parent_resolution: source_history`. Choose the training selection
+  policy explicitly. `all_captured` includes eligible original responses even when Hermes discards them, including
+  retries and captured compression calls; those generations share the rollout's advantage. The default strict
+  `returned_history` policy instead requires correspondence with the returned output and can reject a rewritten
+  turn. The adapter does not select either policy or add retained-only selection that tolerates rewrites.
+
+The worker exports a genuine `terminal_response_id`, used as the agent response's existing `id`, only when it
+witnesses the actual
 retained final assistant object and its served model response. This also covers inline thinking that Hermes
 separates into reasoning and visible answer. Unknown, copied, synthesized or later rewritten rows keep a local
 response ID; selection can then fail closed unless a genuine explicit terminal identity is available. Delegated
 calls never supply their parent's terminal identity. Later rewritten prompts remain separate text roots; they
 do not reuse sampled tokens for different model-visible text.
-The strict default returned-history policy may reject rewritten output and is not changed automatically.
 
-Every policy and compression call declares `ng_capture_parent_resolution: source_history` in request metadata.
-The vLLM Model Server consumes this bookkeeping field and rejects fingerprint capture with HTTP 422 before
-inference. It also rejects inline training-token requests without a correlated source-history capture, so
-rewritten tool turns cannot silently lose their original samples. For evaluation without capture, set
-`return_token_id_information: false`. The current segment integration cannot
-retain both rewritten prompts and earlier sampled tokens, so segment training is unsupported for this harness.
-The existing forest path is verified with scripted sampled calls and the actual local training planner/finalizer;
+Hermes does not inject a capture-mode requirement into policy or compression requests. A bound model that returns
+inline training-token arrays requires actual correlated Gym token capture, in either configured capture mode;
+otherwise the adapter rejects the activation before launching the worker. That preserves the original sampled
+tool turns even when their rewritten history rows cannot carry the arrays. For inference without capture, set
+`return_token_id_information: false`. Other multi-row capture integrations require their own qualification for
+Hermes rewrites. The forest path is verified with scripted sampled calls and the local training planner/finalizer;
 real-model and external-worker qualification remain pending.
 
 The Hermes runner and the model's terminal tool execute as the same user in the same sandbox. The host reads the final result, including token IDs, from `/tmp/nemo-gym-hermes-sessions/<session-id>/output.json`; commands issued by the model can also write that file. Sandbox mode is suitable for evaluation, but it must not be used to produce RL training data until results are returned through a channel the model cannot modify.

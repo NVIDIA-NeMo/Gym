@@ -76,7 +76,7 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps([summary, rows, messages[0],
     for body in model.requests:
         NeMoGymChatCompletionCreateParamsNonStreaming.model_validate(body)
         assert not body.get("stream")
-        assert body["metadata"]["ng_capture_parent_resolution"] == "source_history"
+        assert "ng_capture_parent_resolution" not in (body.get("metadata") or {})
     owner = "root.child-1" if delegated else "root"
     assert [h.get("x-session-id") for h in model.request_headers] == [owner] * len(responses)
     by_id = {row["invocation_id"]: row for row in rows}
