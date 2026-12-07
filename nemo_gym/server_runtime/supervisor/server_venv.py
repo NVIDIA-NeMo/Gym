@@ -192,13 +192,13 @@ def _get_nemo_gym_version_spec() -> str:
         return ""
 
 
-def _get_nemo_gym_install_spec() -> str:
-    """Use the parent's resolved Git commit when recorded, otherwise use its version."""
+def _get_nemo_gym_git_spec() -> str | None:
+    """Return a direct reference suffix for the parent's recorded Git commit."""
     try:
         direct_url = importlib.metadata.distribution("nemo-gym").read_text("direct_url.json")
         source = json.loads(direct_url or "{}")
     except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
-        return _get_nemo_gym_version_spec()
+        return None
 
     vcs = source.get("vcs_info") if isinstance(source, dict) else None
     if isinstance(vcs, dict) and vcs.get("vcs") == "git":
@@ -208,7 +208,7 @@ def _get_nemo_gym_install_spec() -> str:
             subdirectory = source.get("subdirectory")
             fragment = f"#subdirectory={subdirectory}" if isinstance(subdirectory, str) and subdirectory else ""
             return f" @ git+{url}@{commit}{fragment}"
-    return _get_nemo_gym_version_spec()
+    return None
 
 
 def get_venv_path(dir_path: Path, global_config_dict: DictConfig) -> Path:
@@ -370,22 +370,29 @@ def _legacy_setup_env_command(dir_path: Path, global_config_dict: DictConfig, pr
                 install_cmd = f"""uv pip install {server_uv_flags}{verbose_flag}{uv_pip_python_flag}{constraint_flag}{target} {head_server_dep_args}"""
             else:
                 extras = _nemo_gym_extras(metadata.get("project", {}).get("dependencies", []))
+                version_spec = _get_nemo_gym_version_spec()
+                git_spec = None if parent_gym_checkout else _get_nemo_gym_git_spec()
                 if parent_gym_checkout:
                     gym_install = shlex.quote(f"-e {PARENT_DIR}{extras}")
-                    gym_requirement = f"nemo-gym{extras}{_get_nemo_gym_version_spec()}"
                 else:
-                    gym_requirement = f"nemo-gym{extras}{_get_nemo_gym_install_spec()}"
+                    gym_requirement = f"nemo-gym{extras}{git_spec or version_spec}"
                     gym_install = f"{_get_nemo_gym_install_flags()}{shlex.quote(gym_requirement)}"
                 # Only Gym's own source is replaced; the server's other sources, such as a local helper, still apply.
                 no_sources = "--no-sources " if bundled_in_wheel else "--no-sources-package nemo-gym "
-                # Dropping Gym's source leaves a pinned `nemo-gym==...` dependency to the package index, which would
-                # replace the Gym just installed. Overriding it with the parent's requirement keeps that install, and the
-                # server's extras stay on the override, since uv applies an override's extras instead of the pin's.
-                gym_override = shlex.quote(gym_requirement)
+                # The version override replaces the server's pin and carries its extras. A Git constraint keeps
+                # the parent's source while letting uv honor an explicit URL in the server's overrides.
+                gym_override = shlex.quote(f"nemo-gym{extras}{version_spec}")
+                gym_constraint = ""
+                if git_spec:
+                    # An explicit --constraint replaces UV_CONSTRAINT. Forward its files when the parent
+                    # hasn't already set a CLI constraint.
+                    env_constraints = [] if head_server_constraints else environ.get("UV_CONSTRAINT", "").split()
+                    gym_constraint = "".join(f"--constraint={shlex.quote(path)} " for path in env_constraints)
+                    gym_constraint += f"--constraint <(printf '%s\\n' {shlex.quote(f'nemo-gym{git_spec}')}) "
                 install_cmd = (
                     f"""uv pip install {server_uv_flags}{verbose_flag}{uv_pip_python_flag}{constraint_flag}{gym_install} && """
                     f"""uv pip install {server_uv_flags}{verbose_flag}{uv_pip_python_flag}{constraint_flag}{no_sources}"""
-                    f"""--overrides <(printf '%s\\n' {gym_override}) {target} {head_server_dep_args}"""
+                    f"""--overrides <(printf '%s\\n' {gym_override}) {gym_constraint}{target} {head_server_dep_args}"""
                 )
         elif has_requirements_txt:
             has_overrides_txt = (dir_path / "overrides.txt").exists()
@@ -407,7 +414,8 @@ def _legacy_setup_env_command(dir_path: Path, global_config_dict: DictConfig, pr
                     gym_requirement = shlex.quote(f"-e {PARENT_DIR}{extras}")
                     install_flags = ""
                 else:
-                    gym_requirement = shlex.quote(f"nemo-gym{extras}{_get_nemo_gym_install_spec()}")
+                    install_spec = _get_nemo_gym_git_spec() or _get_nemo_gym_version_spec()
+                    gym_requirement = shlex.quote(f"nemo-gym{extras}{install_spec}")
                     install_flags = _get_nemo_gym_install_flags()
                 install_cmd = (
                     f"""(echo {gym_requirement} && {other_requirements}) | """

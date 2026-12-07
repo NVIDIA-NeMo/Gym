@@ -32,7 +32,11 @@ from pytest import MonkeyPatch, raises
 import nemo_gym.server_runtime.supervisor.server_venv
 import nemo_gym.utils.venv_setup
 from nemo_gym import PARENT_DIR
-from nemo_gym.config.global_config import UV_VENV_DIR_KEY_NAME
+from nemo_gym.config.global_config import (
+    HEAD_SERVER_CONSTRAINTS_KEY_NAME,
+    HEAD_SERVER_DEPS_KEY_NAME,
+    UV_VENV_DIR_KEY_NAME,
+)
 from nemo_gym.server_runtime.supervisor.server_venv import (
     _NEMO_GYM_REQUIREMENT_ERE,
     _NEMO_GYM_REQUIREMENT_RE,
@@ -47,6 +51,7 @@ from nemo_gym.server_runtime.supervisor.server_venv import (
 )
 from nemo_gym.utils.venv_setup import SETUP_COMPLETE_MARKER, setup_environment
 from tests.unit_tests.config.test_global_config import TestGlobalConfig as _TestGlobalConfig
+from tests.unit_tests.server_runtime.supervisor.test_component_compatibility import _wheel
 
 
 # The filter for a server outside the install root: only its Gym requirement lines are replaced.
@@ -1198,7 +1203,10 @@ class TestIsGymCheckout:
             "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": commit},
             "subdirectory": "gym+subdir",
         }
-        with patch("importlib.metadata.distribution") as distribution:
+        with (
+            patch("importlib.metadata.distribution") as distribution,
+            patch("importlib.metadata.version", return_value="0.7.0rc0"),
+        ):
             distribution.return_value.read_text.return_value = json.dumps(source)
             command = self._install_command(server_dir, tmp_path)
         requirement = f"nemo-gym[sandbox] @ git+{url}@{commit}#subdirectory=gym+subdir"
@@ -1207,8 +1215,96 @@ class TestIsGymCheckout:
             assert "--override overrides.txt" in command
         else:
             quoted = shlex.quote(requirement)
+            constraint = shlex.quote(requirement.replace("[sandbox]", "", 1))
             assert f"{quoted} && uv pip install" in command
-            assert f"--no-sources-package nemo-gym --overrides <(printf '%s\\n' {quoted}) '-e .'" in command
+            assert (
+                "--no-sources-package nemo-gym --overrides <(printf '%s\\n' 'nemo-gym[sandbox]==0.7.0rc0')" in command
+            )
+            assert f"--constraint <(printf '%s\\n' {constraint}) '-e .'" in command
+
+    @pytest.mark.skipif(not shutil.which("uv") or not shutil.which("git"), reason="needs uv and git")
+    @pytest.mark.parametrize("constrained", [False, True])
+    def test_git_parent_respects_server_url_override_and_user_constraints(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, constrained: bool
+    ) -> None:
+        server_dir = tmp_path / "resources_servers" / "sample"
+        server_dir.mkdir(parents=True)
+        helper = _wheel(tmp_path, "helper", "1")
+        override = _wheel(tmp_path, "nemo-gym", "0.7.0rc0")
+        git_source = tmp_path / "gym"
+        git_source.mkdir()
+        gym_wheel = _wheel(git_source, "nemo-gym", "0.7.0rc0")
+        (git_source / "pyproject.toml").write_text(
+            '[project]\nname = "nemo-gym"\nversion = "0.7.0rc0"\n'
+            '[build-system]\nrequires = []\nbackend-path = ["."]\nbuild-backend = "backend"\n'
+        )
+        (git_source / "backend.py").write_text(
+            "from pathlib import Path\nfrom shutil import copyfile\n"
+            "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n"
+            f"    filename = {gym_wheel.name!r}\n"
+            "    copyfile(Path(__file__).with_name(filename), Path(wheel_directory) / filename)\n"
+            "    return filename\n"
+        )
+        subprocess.run(["git", "init", "-q", str(git_source)], check=True)
+        subprocess.run(["git", "add", "."], cwd=git_source, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Gym Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Gym source",
+            ],
+            cwd=git_source,
+            check=True,
+        )
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=git_source, text=True).strip()
+        (server_dir / "pyproject.toml").write_text(
+            '[project]\nname = "sample"\nversion = "1"\n'
+            f'dependencies = ["nemo-gym==0.7.0", "helper @ {helper.as_uri()}"]\n'
+            f'[tool.uv]\npackage = false\noverride-dependencies = ["nemo-gym @ {override.as_uri()}"]\n'
+        )
+        constraints = tmp_path / "constraints.txt"
+        constraints.write_text("helper==2\n" if constrained else "")
+        monkeypatch.setenv("UV_CONSTRAINT", str(constraints))
+        monkeypatch.setenv("UV_NO_INDEX", "1")
+        monkeypatch.setattr(nemo_gym, "_is_editable_install", False)
+        source = {
+            "url": git_source.as_uri(),
+            "vcs_info": {"vcs": "git", "commit_id": commit},
+        }
+        config = _TestGlobalConfig._default_global_config_dict_values.fget(None) | {
+            HEAD_SERVER_CONSTRAINTS_KEY_NAME: [],
+            HEAD_SERVER_DEPS_KEY_NAME: [],
+            UV_VENV_DIR_KEY_NAME: str(tmp_path),
+        }
+        with (
+            patch("importlib.metadata.distribution") as distribution,
+            patch("importlib.metadata.version", return_value="0.7.0rc0"),
+        ):
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            command = shlex.split(setup_env_command(server_dir, config, "sample"))
+        install = command[command.index("--command") + 1].rsplit(" && uv pip install ", 1)[1]
+        venv = tmp_path / "venv"
+        subprocess.run(["uv", "venv", "--python", sys.executable, str(venv)], cwd=server_dir, check=True)
+        result = subprocess.run(
+            ["bash", "-c", f"uv pip install --python {shlex.quote(str(venv / 'bin/python'))} {install}"],
+            cwd=server_dir,
+            capture_output=True,
+            text=True,
+        )
+        if constrained:
+            assert result.returncode != 0
+            assert "helper==2" in result.stderr
+        else:
+            assert result.returncode == 0, result.stderr
+            [provenance] = venv.glob("lib/python*/site-packages/nemo_gym-*.dist-info/direct_url.json")
+            assert json.loads(provenance.read_text())["url"] == override.as_uri()
 
     def test_a_built_in_server_in_a_wheel_install_still_drops_every_parent_path(
         self, tmp_path: Path, monkeypatch: MonkeyPatch
