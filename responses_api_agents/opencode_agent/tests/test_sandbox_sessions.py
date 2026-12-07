@@ -1755,6 +1755,68 @@ def test_optional_reported_usage_stays_unknown_across_root_and_subagent_calls(un
         )
 
 
+@pytest.mark.parametrize(
+    ("step", "stopped"),
+    [
+        ({"finish": "tool-calls", "time": {"created": 1, "completed": 2}}, False),
+        # Process killed while the step's tools were running: OpenCode never reached step-finish or cleanup.
+        ({"time": {"created": 1}}, True),
+        # Stopped and cleaned up: the message has time.completed and a MessageAbortedError, but no finish.
+        ({"time": {"created": 1, "completed": 2}, "error": {"name": "MessageAbortedError"}}, True),
+        # A failed model call has no usage to store, so its zero counters count as measured.
+        ({"time": {"created": 1, "completed": 2}, "error": {"name": "APIError"}}, False),
+        # In an export without step fields, the counters are included in the usage sum.
+        ({}, False),
+    ],
+)
+def test_a_step_stopped_before_step_finish_leaves_the_usage_unknown(step, stopped):
+    infos = [
+        {
+            "role": "assistant",
+            "finish": "stop",
+            "time": {"created": 0, "completed": 1},
+            "tokens": {"input": 10, "output": 3, "reasoning": 2, "cache": {"read": 4, "write": 1}},
+        },
+        {"role": "assistant", "tokens": {"input": 7, "output": 5, "reasoning": 1, "cache": {"read": 2}}, **step},
+    ]
+    usage = OpenCodeAgent._session_usage({"usage_messages": infos})
+    if stopped:
+        assert usage is None
+    else:
+        assert (usage.input_tokens, usage.output_tokens) == (24, 11)
+    assert [OpenCodeAgent._stopped_before_usage(info) for info in infos] == [False, stopped]
+
+
+def test_session_http_reports_a_stopped_step_as_usage_unavailable(setup, tmp_path):
+    agent, sandbox = setup
+    export = json.loads(sandbox.events)
+    # The agent timeout, for example, stopped a subagent's step while its tool was running, so the step's message
+    # kept OpenCode's placeholder zeros. Usage messages include subagent sessions as well and have no IDs of their own.
+    stopped = {
+        "role": "assistant",
+        "time": {"created": 101},
+        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    export["usage_messages"] = [message["info"] for message in export["messages"]] + [stopped]
+    export["activation_message_ids"] = ["msg_user", "msg_answer", "msg_stopped"]
+    sandbox.events = json.dumps(export)
+    capture_observations(sandbox, tmp_path)
+    with TestClient(agent.setup_webserver()) as client:
+        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
+        created.raise_for_status()
+        activated = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        activated.raise_for_status()
+        response = activated.json()
+        closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
+        closed.raise_for_status()
+    assert response["status"] == "completed"
+    assert response["usage"] is None
+    gaps = closed.json()["agent_observations"]["gaps"]
+    assert [gap["detail"] for gap in gaps if gap["code"] == "model_call_usage_unavailable"] == [
+        "msg_stopped: step stopped before OpenCode stored its usage"
+    ]
+
+
 @pytest.mark.parametrize("cache,reasoning", [(0, 0), (4, 0), (0, 2), (4, 2)])
 def test_session_http_usage_gaps_follow_persisted_optional_counter_availability(setup, tmp_path, cache, reasoning):
     agent, sandbox = setup
@@ -1862,15 +1924,17 @@ def test_task_repository_project_config_follows_the_session_setting(setup, proje
     assert "OPENCODE_CONFIG_CONTENT" in payload["env"]
 
 
-@pytest.mark.parametrize("kind", ["error", "timeout", "length"])
+@pytest.mark.parametrize("kind", ["error", "timeout", "length", "timeout_after_length"])
 def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     if kind == "error":
         export["messages"][-1]["info"]["error"] = {"message": "model rejected request"}
-    elif kind == "timeout":
+    elif kind.startswith("timeout"):
         sandbox.result["timed_out"] = True
         sandbox.result["return_code"] = -9
+        if kind == "timeout_after_length":
+            export["messages"][-1]["info"]["finish"] = "length"
     else:
         export["messages"][-1]["info"]["finish"] = "length"
     sandbox.events = json.dumps(export)
@@ -1884,6 +1948,11 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             assert "model rejected request" in result.json()["detail"]
         else:
             assert result.json()["status"] == "incomplete"
+            # The Responses API has a reason for the output-token limit and none for a time limit, and a time limit
+            # takes precedence over a last reply that ended at the output-token limit.
+            assert result.json()["incomplete_details"] == (
+                {"reason": "max_output_tokens"} if kind == "length" else None
+            )
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert closed.status_code == 200
@@ -1891,6 +1960,7 @@ def test_partial_output_survives_model_failure_and_timeout(setup, kind, tmp_path
             record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "agent_invocation"
         )
         assert invocation["status"] == ("failed" if kind == "error" else "incomplete")
+        assert invocation.get("error_type") == {"error": "server_error", "length": None}.get(kind, "timeout")
         assert invocation["conversation"][-1]["content"][0]["text"] == "Fixed"
         retry = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         assert retry.json() == closed.json()
@@ -2024,18 +2094,18 @@ def test_model_error_does_not_hide_independent_execution_failures(setup, tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("finish", "expected"),
+    ("finish", "expected", "reason"),
     [
-        ("stop", "completed"),
-        ("length", "incomplete"),
-        ("content-filter", "incomplete"),
-        ("tool-calls", "incomplete"),
-        ("error", "failed"),
-        ("unknown", "failed"),
-        (None, "failed"),
+        ("stop", "completed", None),
+        ("length", "incomplete", "max_output_tokens"),
+        ("content-filter", "incomplete", "content_filter"),
+        ("tool-calls", "incomplete", None),
+        ("error", "failed", None),
+        ("unknown", "failed", None),
+        (None, "failed", None),
     ],
 )
-def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected):
+def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, expected, reason):
     agent, sandbox = setup
     export = json.loads(sandbox.events)
     export["messages"][-1]["info"]["finish"] = finish
@@ -2050,6 +2120,7 @@ def test_completed_model_turn_is_not_always_terminal(setup, tmp_path, finish, ex
         else:
             assert result.status_code == 200
             assert result.json()["status"] == expected
+            assert result.json()["incomplete_details"] == (None if reason is None else {"reason": reason})
             assert result.json()["output"][-1]["content"][0]["text"] == "Fixed"
         closed = client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
         assert closed.status_code == 200
@@ -2936,6 +3007,8 @@ async def test_context_limit_preserves_partial_work_without_hiding_cleanup_failu
     else:
         response = await task
         assert response.status == "incomplete"
+        # A context overflow has no reason in the Responses API: the root invocation names it below.
+        assert response.incomplete_details is None
         assert response.error is None
         assert response.output
         assert response.usage.total_tokens > 0

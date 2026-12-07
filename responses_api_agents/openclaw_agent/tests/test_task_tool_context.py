@@ -149,7 +149,7 @@ def test_task_mcp_servers_and_skills_reach_openclaw(setup):  # noqa: F811
     body = seed().model_dump(mode="json")
     body["tool_accesses"] = [grant("task_tools", required=True)]
     probes = install_probe_fake(sandbox, set(), "exit")
-    with TestClient(agent.setup_webserver()) as client:
+    with _client(agent) as client:
         created = client.post("/v1/agent_sessions", json=body)
         assert created.status_code == 200, created.text
         assert created.json()["supports_task_tool_context"] is True
@@ -158,6 +158,7 @@ def test_task_mcp_servers_and_skills_reach_openclaw(setup):  # noqa: F811
         assert state.task_skills == ["claims", "pdf-forms"]
         result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert result.status_code == 200, result.text
+        assert FailureHeader.decode(result.headers) is None
         # Every server the task declares is probed before the agent runs, as a required grant is.
         assert [probe["name"] for probe in probes] == ["task_tools", "playwright", "file-tools", "search"]
         config = json.loads(sandbox.files[f"{state.session.session_dir}/home/.openclaw/openclaw.json"])
@@ -235,71 +236,42 @@ def _selected_failure(reply) -> FailureEvent:
     return report.events[report.failure_id]
 
 
-def test_a_task_server_that_does_not_connect_stops_the_run_before_the_model(setup):  # noqa: F811
+@pytest.mark.parametrize("operation", ["mcp_probe", "mcp_startup"])
+def test_a_required_task_server_failure_names_the_operation(setup, operation):  # noqa: F811
     agent, sandbox = setup
     declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
-    install_probe_fake(sandbox, {"playwright"}, "diagnostic")
+    install_probe_fake(sandbox, {"playwright"} if operation == "mcp_probe" else set(), "diagnostic")
+    if operation == "mcp_startup":
+        # OpenClaw can log a startup failure and exit 0 despite running without the required tools.
+        wait_exit = sandbox.wait_exit
+
+        async def run_without_the_server():
+            result = await wait_exit()
+            sandbox.files[f"{sandbox.directory}/stderr.log"] = (
+                'bundle-mcp: failed to start server "playwright" (http://playwright-mcp:3080/sse)\n'
+            )
+            return result
+
+        sandbox.wait_exit = run_without_the_server
     with _client(agent) as client:
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 200, created.text
         result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
         assert result.status_code == 502
         assert "playwright" in result.json()["detail"]
-        sandbox.launch.assert_not_awaited()
-        # The reply names the harness operation that stopped the activation, apart from another gateway error.
+        if operation == "mcp_probe":
+            sandbox.launch.assert_not_awaited()
+        else:
+            sandbox.launch.assert_awaited_once()
+            assert result.json()["detail"] == "Required Gym MCP tools did not connect in the agent run: playwright"
         failure = _selected_failure(result)
         assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
             "harness",
             "agent_route_failed",
             "agent",
-            "openclaw.mcp_probe",
+            f"openclaw.{operation}",
         )
         assert failure.failure_reason == result.json()["detail"]
-        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
-
-
-def test_a_task_server_that_fails_to_start_in_the_agent_run_names_that_operation(setup):  # noqa: F811
-    """OpenClaw logs a server that fails at agent startup, runs on without its tools and exits 0."""
-    agent, sandbox = setup
-    declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
-    install_probe_fake(sandbox, set(), "diagnostic")
-    wait_exit = sandbox.wait_exit
-
-    async def run_without_the_server():
-        result = await wait_exit()
-        sandbox.files[f"{sandbox.directory}/stderr.log"] = (
-            'bundle-mcp: failed to start server "playwright" (http://playwright-mcp:3080/sse)\n'
-        )
-        return result
-
-    sandbox.wait_exit = run_without_the_server
-    with _client(agent) as client:
-        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
-        assert result.status_code == 502
-        assert result.json()["detail"] == "Required Gym MCP tools did not connect in the agent run: playwright"
-        sandbox.launch.assert_awaited_once()
-        failure = _selected_failure(result)
-        assert (failure.boundary, failure.failure_kind, failure.stage, failure.operation) == (
-            "harness",
-            "agent_route_failed",
-            "agent",
-            "openclaw.mcp_startup",
-        )
-        client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
-
-
-def test_a_task_server_that_connects_reports_no_failure(setup):  # noqa: F811
-    agent, sandbox = setup
-    declare(sandbox, {"mcp_servers": [CONTEXT["mcp_servers"][0]]})
-    install_probe_fake(sandbox, set(), "diagnostic")
-    with _client(agent) as client:
-        created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        result = client.post("/ng-rollout/openclaw-smoke-a2/v1/responses", json={"input": "task"})
-        assert result.status_code == 200, result.text
-        assert FailureHeader.decode(result.headers) is None
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"]))
 
 

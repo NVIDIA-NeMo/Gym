@@ -75,7 +75,7 @@ python resources_servers/deepswe/validate_golden.py +concurrency=113
 
 ## Run OpenCode rollouts
 
-`benchmarks/deepswe/opencode.yaml` runs `opencode_agent` through the `single_agent_turn_legacy` Environment Server.
+`benchmarks/deepswe/opencode.yaml` runs `opencode_agent` through the `single_agent_turn` Environment Server, routed by the `deepswe` taskset.
 For each row the Environment Server seeds this resources server, which starts the agent sandbox and lends it to the
 agent as `sandbox_access`. It then opens an OpenCode session in that sandbox, runs the task prompt within a
 three-hour budget, and closes the agent session, which stops OpenCode's processes and captures its transcript.

@@ -52,6 +52,7 @@ from nemo_gym.core import (
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
 from nemo_gym.server_runtime import DirectHTTPToolAccess, MCPStreamableHTTPConnection, MCPToolAccess
 from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle
+from responses_api_agents.hermes_agent import runtime
 from responses_api_agents.hermes_agent.app import (
     HermesAgent,
     HermesAgentConfig,
@@ -545,6 +546,7 @@ class TestSanity:
         assert runner_input["model_base_url"] == f"http://model-server:1/ng-rollout/{seed.episode_id.capture_key}/v1"
         assert runner_input["user_message"] == "fix bug"
         assert response.metadata["harness_execution"] == "sandbox"
+        assert response.metadata["hermes_commit"] == runtime.HERMES_COMMIT
 
     async def test_model_call_dropped_and_retried_by_hermes_is_reported_with_the_completed_answer(
         self, monkeypatch
@@ -1338,6 +1340,21 @@ def test_host_and_sandbox_share_an_immutable_runtime_source():
     assert HERMES_SOURCE.endswith("@" + HERMES_COMMIT)
 
 
+def test_baked_hermes_manifest_rejects_another_requested_source(tmp_path, monkeypatch):
+    from responses_api_agents.hermes_agent import runtime
+
+    bundled = tmp_path / "hermes-runtime"
+    bundled.mkdir()
+    selected = "git+https://github.com/team/hermes.git@" + "b" * 40
+    (bundled / "hermes-source").write_text(
+        json.dumps({"default": runtime.HERMES_DEFAULT_SOURCE, "source": runtime.HERMES_DEFAULT_SOURCE})
+    )
+    monkeypatch.setattr(runtime.sys, "prefix", str(tmp_path))
+    monkeypatch.setenv("HERMES_SPEC", selected)
+    with pytest.raises(RuntimeError, match="different source"):
+        runtime._host_python.__wrapped__()
+
+
 class TestSplitInputToUserAndHistory:
     def test_string_input_is_the_user_message(self) -> None:
         assert _split_input_to_user_and_history("fix bug") == ("fix bug", [], None)
@@ -1471,7 +1488,7 @@ class TestTrajectoryToOutputItems:
 
 
 class TestRolloutCorrelation:
-    def test_responses_applies_rollout_prefix(self, monkeypatch) -> None:
+    def test_responses_applies_rollout_prefix(self, monkeypatch, tmp_path) -> None:
         from fastapi.testclient import TestClient
 
         import nemo_gym.agents.base_responses_api_agent as base_agent
@@ -1483,6 +1500,19 @@ class TestRolloutCorrelation:
         server_client._build_server_base_url = lambda _cfg: "http://h:1"
         agent = HermesAgent(config=_config(), server_client=server_client)
         monkeypatch.setattr(agent, "_ensure_sigterm_handler", lambda: None)
+        revision = "e" * 40
+        bundle = tmp_path / "hermes-runtime"
+        bundle.mkdir()
+        (bundle / "hermes-source").write_text(
+            json.dumps(
+                {
+                    "default": runtime.HERMES_DEFAULT_SOURCE,
+                    "source": f"git+https://github.com/test/fork.git@{revision}",
+                }
+            )
+        )
+        monkeypatch.setattr(runtime.sys, "prefix", str(tmp_path))
+        monkeypatch.delenv("HERMES_SPEC", raising=False)
 
         seen: dict = {}
 
@@ -1497,6 +1527,7 @@ class TestRolloutCorrelation:
         assert seen["base_url"] == "http://h:1/ng-rollout/rid/v1"
 
         direct = asyncio.run(agent.responses(request=None, body=NeMoGymResponseCreateParamsNonStreaming(input="hi")))
+        assert direct.metadata["hermes_commit"] == revision
         assert seen["base_url"] == "http://h:1/v1"
         assert "_ng_agent_observations" not in direct.model_dump(mode="json")
 

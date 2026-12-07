@@ -58,6 +58,15 @@ _RecordingAsyncSandbox.raise_on_start = False
 def make_server(monkeypatch):
     def make(*, enforce=True, provider="opensandbox", model_url="http://10.1.2.3:8000", sandbox_config=None):
         monkeypatch.setattr(app, "AsyncSandbox", _RecordingAsyncSandbox)
+
+        def new_task_sandbox(self, session_id, spec):
+            # A session's sandbox is made on the provider the server's task sandboxes share; register it as the real
+            # one does, so a failed seed still stops it.
+            sandbox = _RecordingAsyncSandbox(None)
+            self._session_id_to_sandbox[session_id] = sandbox
+            return sandbox
+
+        monkeypatch.setattr(app.SWEGymResourcesServer, "new_task_sandbox", new_task_sandbox)
         monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
         monkeypatch.setattr(app, "resolve_provider_config", lambda *_: {provider: {}})
         monkeypatch.setattr(app, "resolve_provider_metadata", lambda *_: {})

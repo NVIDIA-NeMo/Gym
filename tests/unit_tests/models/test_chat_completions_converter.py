@@ -675,6 +675,31 @@ def inlining_converter() -> ChatCompletionsConverter:
     return ChatCompletionsConverter(return_token_id_information=False, inline_tool_output_images=True)
 
 
+@pytest.mark.parametrize(
+    ("inline_tool_output_images", "expected_part"),
+    [
+        (False, {"type": "text", "text": "[image omitted from tool output]"}),
+        (True, {"type": "image_url", "image_url": {"url": PNG_URL, "detail": "high"}}),
+    ],
+)
+def test_format_function_call_output_defaults_to_converter_image_policy(
+    inline_tool_output_images: bool, expected_part: dict
+) -> None:
+    converter = ChatCompletionsConverter(
+        return_token_id_information=False, inline_tool_output_images=inline_tool_output_images
+    )
+    state = ChatCompletionsConverterState(return_token_id_information=False)
+    output = [{"type": "input_image", "image_url": PNG_URL, "detail": "high"}]
+
+    converter._format_function_call_output(
+        {"type": "function_call_output", "call_id": "call_1", "output": output},
+        state,
+        drop_unrepresentable_request_fields=True,
+    )
+
+    assert state.messages == [{"role": "tool", "tool_call_id": "call_1", "content": [expected_part]}]
+
+
 def test_inline_tool_output_images_keeps_each_image_in_the_tool_message(inlining_converter: ChatCompletionsConverter):
     params = inlining_converter.responses_to_chat_completion_create_params(
         _tool_output_params(
@@ -1777,6 +1802,75 @@ def test_chat_tool_image_parts_round_trip_through_responses_items(inlining_conve
         )
     )
     assert params.messages == [tool_message]
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_parallel_tool_videos_round_trip_in_call_order(converter: ChatCompletionsConverter, drop: bool) -> None:
+    file_url = "file:///shared/original.mp4"
+    child_url = "data:video/mp4;base64,Y2xpcA=="
+    other_url = "file:///shared/other.mp4"
+    user = {"role": "user", "content": [{"type": "video_url", "video_url": {"url": file_url}}]}
+    calls = [
+        {"type": "function", "id": name, "function": {"name": "inspect", "arguments": "{}"}}
+        for name in ("clip", "frame", "other")
+    ]
+    assistant = {"role": "assistant", "content": None, "tool_calls": calls}
+    screenshot = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,c2NyZWVu", "detail": "high"}}
+    clip = {
+        "role": "tool",
+        "tool_call_id": "clip",
+        "content": [
+            {"type": "text", "text": "clip"},
+            {"type": "video_url", "video_url": {"url": child_url}},
+            screenshot,
+            {"type": "text", "text": "end"},
+        ],
+    }
+    frame = {"role": "tool", "tool_call_id": "frame", "content": [screenshot]}
+    other = {
+        "role": "tool",
+        "tool_call_id": "other",
+        "content": [{"type": "video_url", "video_url": {"url": other_url}}],
+    }
+    arrival = [user, assistant, other, frame, clip]
+    expected = [user, assistant, clip, frame, other]
+    assert NeMoGymChatCompletionCreateParamsNonStreaming(messages=arrival).messages == expected
+    assert arrival[-1] == clip
+
+    # Feed arrival order through the inverse converter too, before Chat validation can order the results.
+    history = converter.chat_completions_messages_to_responses_items(arrival)
+    assert [item.call_id for item in history if isinstance(item, NeMoGymFunctionCallOutput)] == [
+        "other",
+        "frame",
+        "clip",
+    ]
+    result = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(input=history), drop_unrepresentable_request_fields=drop
+    )
+    assert result.messages == expected
+
+
+def test_video_result_keeps_the_previous_image_only_turn_policy(converter: ChatCompletionsConverter) -> None:
+    image = {"type": "input_image", "image_url": PNG_URL}
+    history = [
+        {"type": "function_call_output", "call_id": "previous", "output": [image]},
+        {"type": "function_call", "name": "cut", "call_id": "clip", "arguments": "{}"},
+        {"call_id": "clip", "output": [image, {"type": "input_video", "video": "file:///shared/clip.mp4"}]},
+    ]
+    messages = converter.responses_to_chat_completion_create_params(
+        NeMoGymResponseCreateParamsNonStreaming(input=history), drop_unrepresentable_request_fields=True
+    ).messages
+    assert messages[0]["content"] == [{"type": "text", "text": "[image omitted from tool output]"}]
+    assert [p["type"] for p in messages[2]["content"]] == ["image_url", "video_url"]
+
+
+@pytest.mark.parametrize("ids", [("a", "a"), ("a", "unknown")])
+def test_parallel_video_results_require_unambiguous_call_ids(ids: tuple[str, str]) -> None:
+    calls = [{"type": "function", "id": c, "function": {"name": "cut", "arguments": "{}"}} for c in ("a", "b")]
+    part = {"type": "video_url", "video_url": {"url": "file:///shared/clip.mp4"}}
+    results = [{"role": "tool", "tool_call_id": c, "content": [part]} for c in ids]
+    with pytest.raises(ValidationError, match="distinct declared tool calls"):
+        NeMoGymChatCompletionCreateParamsNonStreaming(messages=[{"role": "assistant", "tool_calls": calls}, *results])
 
 
 def test_chat_messages_to_responses_items_unrecognized_role_raises(converter: ChatCompletionsConverter):

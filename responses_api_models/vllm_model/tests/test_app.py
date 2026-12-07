@@ -127,6 +127,7 @@ from responses_api_models.vllm_model.app import (
     _transport_images,
     _transport_log_context,
     apply_sampling_overrides,
+    fold_nonleading_system_messages,
     merge_chat_extra_body,
 )
 
@@ -158,6 +159,25 @@ def test_strip_hosted_only_tool_fields_pops_strict() -> None:
     VLLMModel._strip_hosted_only_tool_fields({})
 
 
+def test_tokenize_chat_body_omits_null_message_fields() -> None:
+    """A tool-call-only assistant turn reaches /tokenize without `content`, not with `content: None`."""
+    tool_call = {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+    body = VLLMModel._get_tokenize_chat_body(
+        {
+            "model": "m",
+            "temperature": 0.5,
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            ],
+        }
+    )
+    assert body == {
+        "model": "m",
+        "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": [tool_call]}],
+    }
+
+
 def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: MonkeyPatch) -> None:
     server = TestApp()._setup_server(monkeypatch)
     body_dict = {
@@ -166,6 +186,61 @@ def test_preprocess_chat_completion_create_params_strips_strict(monkeypatch: Mon
     }
     body_dict = server._preprocess_chat_completion_create_params(MagicMock(), body_dict)
     assert "strict" not in body_dict["tools"][0]["function"]
+
+
+@mark.parametrize("route", ["/v1/chat/completions", "/v1/responses"])
+def test_tool_subvideo_and_screenshot_reach_chat_engine(monkeypatch: MonkeyPatch, route: str) -> None:
+    server = TestApp()._setup_server(monkeypatch)
+    engine = MagicMock(spec=NeMoGymAsyncOpenAI)
+    engine.create_chat_completion = AsyncMock(return_value=TestApp._served_completion("done"))
+    server._clients = [engine]
+    original = "file:///videos/original.mp4"
+    clip = "data:video/mp4;base64,Y2xpcA=="
+    frame = "data:image/jpeg;base64,ZnJhbWU="
+    tool_message = {
+        "role": "tool",
+        "tool_call_id": "cut-1",
+        "content": [
+            {"type": "video_url", "video_url": {"url": clip}},
+            {"type": "image_url", "image_url": {"url": frame, "detail": "high"}},
+        ],
+    }
+    if route == "/v1/responses":
+        body = {
+            "input": [
+                {"role": "user", "content": [{"type": "input_video", "video_url": original}]},
+                {"type": "function_call", "call_id": "cut-1", "name": "cut", "arguments": "{}"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "cut-1",
+                    "output": [
+                        {"type": "input_video", "video_url": clip},
+                        {"type": "input_image", "image_url": frame, "detail": "high"},
+                    ],
+                },
+            ]
+        }
+    else:
+        body = {
+            "messages": [
+                {"role": "user", "content": [{"type": "video_url", "video_url": {"url": original}}]},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"type": "function", "id": "cut-1", "function": {"name": "cut", "arguments": "{}"}}
+                    ],
+                },
+                tool_message,
+            ]
+        }
+    response = TestClient(server.setup_webserver()).post(route, json=body)
+    assert response.status_code == 200, response.text
+    engine.create_chat_completion.assert_awaited_once()
+    messages = engine.create_chat_completion.await_args.kwargs["messages"]
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+    assert messages[0]["content"] == [{"type": "video_url", "video_url": {"url": original}}]
+    assert messages[1]["tool_calls"][0]["id"] == "cut-1"
+    assert messages[2] == tool_message
 
 
 def test_transport_io_writer_keeps_full_payload(monkeypatch: MonkeyPatch, tmp_path) -> None:
@@ -4933,6 +5008,69 @@ class TestChatCompletionsConverter:
         assert "chat_template_kwargs" not in captured_kwargs
         assert "chat_template_kwargs" not in caplog.text
 
+    @mark.parametrize(
+        "enabled,request_fields,expected_effort,expected_thinking",
+        [
+            (True, {"reasoning_effort": "none"}, None, False),
+            (True, {"chat_template_kwargs": {"reasoning_effort": "none"}}, None, False),
+            (
+                True,
+                {
+                    "reasoning_effort": "none",
+                    "metadata": {
+                        "chat_template_kwargs": json.dumps({"reasoning_effort": "high", "enable_thinking": True})
+                    },
+                },
+                None,
+                False,
+            ),
+            (True, {"reasoning_effort": "medium"}, "medium", True),
+            (True, {}, None, True),
+            (False, {"reasoning_effort": "none"}, "none", True),
+        ],
+    )
+    def test_translate_explicit_none_reasoning_effort(
+        self, enabled: bool, request_fields: dict, expected_effort: str | None, expected_thinking: bool
+    ) -> None:
+        config = {"translate_none_reasoning_effort": True} if enabled else {}
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            chat_template_kwargs={"enable_thinking": True, "baseline_only": 1},
+            forward_request_chat_template_kwargs=True,
+            **config,
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], **request_fields},
+        )
+
+        assert response.status_code == 200, response.text
+        if expected_effort is None:
+            assert "reasoning_effort" not in captured_kwargs
+        else:
+            assert captured_kwargs["reasoning_effort"] == expected_effort
+        assert captured_kwargs["chat_template_kwargs"] == {
+            "enable_thinking": expected_thinking,
+            "baseline_only": 1,
+        }
+
+    @mark.parametrize("stream", [False, True])
+    def test_translate_none_reasoning_effort_preserves_sampling_defaults(self, stream):
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            translate_none_reasoning_effort=True,
+            sampling_overrides={"chat_template_kwargs": {"reasoning_effort": "none", "enable_thinking": True}},
+        )
+        request = {"messages": [{"role": "user", "content": "hi"}], "stream": stream}
+
+        response = client.post("/v1/chat/completions", json=request)
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == {"enable_thinking": False}
+
+        response = client.post("/v1/chat/completions", json={**request, "reasoning_effort": "medium"})
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["reasoning_effort"] == "medium"
+        assert captured_kwargs["chat_template_kwargs"] == {"reasoning_effort": "none", "enable_thinking": True}
+
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
         client, captured_kwargs = self._chat_client_capturing_upstream()
@@ -8413,7 +8551,9 @@ class TestPrefixSupply:
     """
 
     @staticmethod
-    def _server(monkeypatch: MonkeyPatch, *, enabled: bool) -> VLLMModel:
+    def _server(
+        monkeypatch: MonkeyPatch, *, enabled: bool, match_chat_tool_reasoning: bool = False, **config_overrides: Any
+    ) -> VLLMModel:
         config = VLLMModelConfig(
             host="0.0.0.0",
             port=8081,
@@ -8423,8 +8563,10 @@ class TestPrefixSupply:
             entrypoint="",
             name="",
             return_token_id_information=enabled,
-            uses_reasoning_parser=False,
+            uses_reasoning_parser=match_chat_tool_reasoning,
+            match_chat_tool_reasoning=match_chat_tool_reasoning,
             supply_prefix_token_ids=enabled,
+            **config_overrides,
         )
         get_global_config_dict_mock = MagicMock(return_value={})
         monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", get_global_config_dict_mock)
@@ -8452,6 +8594,45 @@ class TestPrefixSupply:
                 return_token_id_information=False,
                 uses_reasoning_parser=False,
                 supply_prefix_token_ids=True,
+            )
+
+    @mark.parametrize(
+        ("enabled", "dialect", "extra_body", "expected"),
+        [
+            (False, "chat", None, False),
+            (True, "chat", None, True),
+            (True, "chat", "{}", True),
+            (True, "chat", '{"seed": 1}', True),
+            (True, "chat", '{"messages": []}', True),
+            (True, "responses", None, False),
+        ],
+    )
+    def test_reasoning_equivalence_capture_is_opt_in_for_chat(
+        self, monkeypatch, tmp_path, enabled, dialect, extra_body, expected
+    ) -> None:
+        server = self._server(monkeypatch, enabled=False, match_chat_tool_reasoning=enabled)
+        context = self._armed("reasoning", tmp_path)
+        if dialect == "chat":
+            body = NeMoGymChatCompletionCreateParamsNonStreaming(
+                messages=[{"role": "user", "content": "Use a tool"}],
+                metadata={"extra_body": extra_body} if extra_body is not None else None,
+            )
+        else:
+            body = NeMoGymResponseCreateParamsNonStreaming(input="Use a tool")
+        token = set_token_sink(context)
+        try:
+            server._validate_capture_request(body)
+            assert context.match_chat_tool_reasoning is expected
+        finally:
+            reset_token_sink(token)
+
+    def test_reasoning_equivalence_rejects_message_replacement_by_sampling_overrides(self, monkeypatch):
+        with raises(ValueError, match="no messages override"):
+            self._server(
+                monkeypatch,
+                enabled=False,
+                match_chat_tool_reasoning=True,
+                sampling_overrides={"messages": [{"role": "user", "content": "Replacement"}]},
             )
 
     def test_rejects_completions_api_prefix_supply(self) -> None:
@@ -9181,6 +9362,78 @@ class TestPreserveEnvelopeIdFollowsCaptureContext:
             reset_token_sink(token)
 
 
+class TestFoldNonleadingSystemMessages:
+    @staticmethod
+    def _model(**overrides: Any) -> VLLMModel:
+        config = VLLMModelConfig(
+            host="0.0.0.0",
+            port=8080,
+            entrypoint="",
+            name="vllm_model",
+            base_url="http://localhost:9999/v1",
+            api_key="dummy_key",  # pragma: allowlist secret
+            model="dummy-model",
+            return_token_id_information=False,
+            uses_reasoning_parser=False,
+            **overrides,
+        )
+        return VLLMModel(config=config, server_client=MagicMock(spec=ServerClient))
+
+    @staticmethod
+    def _messages() -> list[dict[str, Any]]:
+        # The Responses conversion merges `instructions` and the leading system/developer messages into one system
+        # message; a harness adds the later ones after a tool turn.
+        return [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": "Fix the bug."},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "Bash", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "system", "content": "Background task finished."},
+        ]
+
+    def test_leading_system_block_kept_later_system_becomes_user(self) -> None:
+        messages = fold_nonleading_system_messages(self._messages())
+
+        assert [m["role"] for m in messages] == ["system", "user", "assistant", "tool", "user", "user"]
+        assert messages[-1]["content"] == "Background task finished."  # only the role changes
+
+    def test_without_leading_system_every_system_message_is_folded(self) -> None:
+        messages = [{"role": "user", "content": "hi"}, {"role": "system", "content": "note"}]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["user", "user"]
+
+    def test_leading_system_and_developer_messages_are_kept(self) -> None:
+        # A Chat Completions request is not converted, so it can reach the fold with several leading messages.
+        messages = [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "developer", "content": "Prefer small diffs."},
+            {"role": "user", "content": "Fix the bug."},
+        ]
+        assert [m["role"] for m in fold_nonleading_system_messages(messages)] == ["system", "developer", "user"]
+
+    def test_preprocess_applies_fold_only_when_enabled(self) -> None:
+        default = self._model()._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in default["messages"]][-1] == "system"
+
+        folded = self._model(fold_nonleading_system_messages=True)._preprocess_chat_completion_create_params(
+            MagicMock(), {"messages": self._messages()}
+        )
+        assert [m["role"] for m in folded["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_fold_runs_after_developer_to_system_replacement(self) -> None:
+        model = self._model(fold_nonleading_system_messages=True, replace_developer_role_with_system=True)
+        result = model._preprocess_chat_completion_create_params(MagicMock(), {"messages": self._messages()})
+        assert [m["role"] for m in result["messages"]] == ["system", "user", "assistant", "tool", "user", "user"]
+
+    def test_responses_native_rejects_fold(self) -> None:
+        with raises(ValueError, match="fold_nonleading_system_messages applies to the Chat Completions conversion"):
+            self._model(fold_nonleading_system_messages=True, is_responses_native=True)
+
+
 def _control_url_config(**overrides: Any) -> VLLMModelConfig:
     return VLLMModelConfig(
         **{
@@ -9217,6 +9470,24 @@ def test_a_backend_without_a_control_url_fails_its_cut_instead_of_guessing_a_roo
 # ──────────────────────────────────────────────────────────────────────────────
 # Codex CLI requests on the chat-backed Responses path
 # ──────────────────────────────────────────────────────────────────────────────
+
+
+# Codex's tools for subagents, which a chat engine is offered as `collaboration__<name>`.
+COLLABORATION_TOOLS = {
+    "type": "namespace",
+    "name": "collaboration",
+    "description": "Tools for spawning and managing subagents.",
+    "tools": [
+        {
+            "type": "function",
+            "name": name,
+            "description": "Manage a subagent.",
+            "strict": False,
+            "parameters": {"type": "object", "properties": {}},
+        }
+        for name in ("spawn_agent", "wait_agent")
+    ],
+}
 
 
 class TestCodexRequests:
@@ -9788,6 +10059,120 @@ class TestCodexRequests:
         assert response.status_code == 200
         assert self._events(response.text)[-1]["type"] == "response.failed"
         client.create_chat_completion.assert_not_awaited()
+
+    SPAWN_CALL = {
+        "type": "function_call",
+        "call_id": "call_spawn",
+        "namespace": "collaboration",
+        "name": "spawn_agent",
+        "arguments": json.dumps({"task_name": "check", "message": "Check the result."}),
+    }
+    SPAWN_OUTPUT = {"type": "function_call_output", "call_id": "call_spawn", "output": '{"task_name":"/root/check"}'}
+    WAIT_CALL = {
+        "type": "function_call",
+        "call_id": "call_wait",
+        "namespace": "collaboration",
+        "name": "wait_agent",
+        "arguments": "{}",
+    }
+    WAIT_OUTPUT = {
+        "type": "function_call_output",
+        "call_id": "call_wait",
+        "output": '{"message":"Wait completed.","timed_out":false}',
+    }
+    # The reasoning item of a response whose tool call Codex discarded, as Codex sends it back.
+    WAIT_REASONING = {
+        "type": "reasoning",
+        "id": "rs_wait",
+        "summary": [{"type": "summary_text", "text": "I wait for the subagent."}],
+        "content": None,
+        "encrypted_content": None,
+    }
+    TASK_TEXT = "Message Type: NEW_TASK\nTask name: /root/check\nSender: /root\nPayload:\nCheck the result."
+    # The task as Codex sends it: the payload is the `message` argument of the spawn call.
+    TASK = {
+        "type": "agent_message",
+        "author": "/root",
+        "recipient": "/root/check",
+        "content": [
+            {"type": "input_text", "text": TASK_TEXT.removesuffix("Check the result.")},
+            {"type": "encrypted_content", "encrypted_content": "Check the result."},
+        ],
+    }
+    ANSWER_TEXT = "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/check\nPayload:\nThe result holds."
+    ANSWER = {
+        "type": "agent_message",
+        "author": "/root/check",
+        "recipient": "/root",
+        "content": [{"type": "input_text", "text": ANSWER_TEXT}],
+    }
+
+    @staticmethod
+    def _developer(text: str) -> dict[str, Any]:
+        """Return a developer message that holds ``text`` in one ``input_text`` part."""
+        return {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}
+
+    def _chat_messages(self, server: VLLMModel, client: MagicMock, input_items: list[dict[str, Any]]) -> list[dict]:
+        """Send a Codex request with the subagent tools and return the messages that reach the engine."""
+        client.create_chat_completion = AsyncMock(
+            return_value=self._completion({"role": "assistant", "content": "done"})
+        )
+        body = {**self._codex_body(input_items), "tools": [COLLABORATION_TOOLS]}
+        response = TestClient(server.setup_webserver()).post("/v1/responses", json=body)
+        assert response.status_code == 200
+        assert self._events(response.text)[-1]["type"] == "response.completed"
+        return client.create_chat_completion.await_args.kwargs["messages"]
+
+    @mark.parametrize(
+        ("settings", "role"),
+        [({}, "developer"), ({"replace_developer_role_with_system": True}, "system")],
+        ids=["default", "developer-as-system"],
+    )
+    def test_subagent_request_ends_with_its_task(self, settings: dict[str, bool], role: str) -> None:
+        """A spawned agent's first request holds its parent's conversation, which Codex passes on by default.
+
+        Codex's developer messages follow that conversation. They reach the engine with the developer role, or
+        as system messages when that role is replaced.
+        """
+        server, client = self._server(**self.CODEX_FIELDS, **settings)
+        inherited = [self.USER, self.SPAWN_CALL, {**self.SPAWN_OUTPUT, "output": "aborted"}]
+        developer_messages = [
+            self._developer("You are now a newly spawned child agent."),
+            self._developer("Report to /root."),
+        ]
+
+        messages = self._chat_messages(server, client, [*inherited, *developer_messages, self.TASK])
+
+        assert [message["role"] for message in messages] == ["system", "user", "assistant", "tool", role, role, "user"]
+        assert messages[2]["tool_calls"][0]["function"]["name"] == "collaboration__spawn_agent"
+        assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": self.TASK_TEXT}]}
+
+    def _messages_since_the_spawn(self, later_items: list[dict[str, Any]]) -> list[dict]:
+        """Return the messages that a parent's later request adds to those of its request after the spawn."""
+        server, client = self._server(**self.CODEX_FIELDS)
+        thread = [self.USER, self.SPAWN_CALL, self.SPAWN_OUTPUT]
+        before = self._chat_messages(server, client, thread)
+        after = self._chat_messages(server, client, [*thread, *later_items])
+        # The later items extend the thread: the earlier messages reach the engine unchanged.
+        assert after[: len(before)] == before
+        return after[len(before) :]
+
+    def test_parent_request_carries_the_answer_after_the_wait(self) -> None:
+        added = self._messages_since_the_spawn([self.WAIT_CALL, self.WAIT_OUTPUT, self.ANSWER])
+
+        assert [message["role"] for message in added] == ["assistant", "tool", "user"]
+        assert added[-1] == {"role": "user", "content": [{"type": "text", "text": self.ANSWER_TEXT}]}
+
+    def test_parent_request_carries_the_answer_after_a_discarded_response(self) -> None:
+        """Codex discards the tool call of a parent response that it reads while the answer arrives."""
+        added = self._messages_since_the_spawn([self.WAIT_REASONING, self.ANSWER])
+
+        # The reasoning that Codex keeps is an assistant turn of its own, without text and without a call.
+        reasoning = self.WAIT_REASONING["summary"][0]["text"]
+        assert added == [
+            {"role": "assistant", "content": "", "reasoning": reasoning, "reasoning_content": reasoning},
+            {"role": "user", "content": [{"type": "text", "text": self.ANSWER_TEXT}]},
+        ]
 
 
 def _custom_tool_config(**overrides: Any) -> VLLMModelConfig:
@@ -10877,6 +11262,62 @@ def test_messages_repetition_capture_does_not_invent_a_bound_response(tmp_path: 
     digest = _health_for_messages_call(tmp_path, call, bound=False)
     assert digest.responses is None
     assert "model_call_runaway_generation" in digest.unobserved
+
+
+@mark.parametrize("forwarded", [True, False])
+def test_messages_request_forwards_the_effort_of_output_config_when_configured(forwarded: bool) -> None:
+    server, client = TestCodexRequests._server(forward_anthropic_reasoning_effort=forwarded)
+    client.create_chat_completion = AsyncMock(
+        return_value=TestCodexRequests._completion({"role": "assistant", "content": "ok"})
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_chat_completion.await_args.kwargs.get("reasoning_effort") == ("xhigh" if forwarded else None)
+
+
+def test_forwarding_the_effort_of_a_messages_request_is_refused_when_completions_serve_it() -> None:
+    # /v1/completions has no reasoning_effort, so the forwarded effort would be dropped silently.
+    with raises(ValueError, match="forward_anthropic_reasoning_effort is not supported: .*/v1/completions"):
+        TestCodexRequests._server(forward_anthropic_reasoning_effort=True, use_completions_api=True)
+
+
+def test_native_responses_route_forwards_the_effort_of_a_messages_request_with_use_completions_api() -> None:
+    # is_responses_native serves a Messages request from /v1/responses, which use_completions_api does not change.
+    server, client = TestCodexRequests._server(
+        forward_anthropic_reasoning_effort=True, is_responses_native=True, use_completions_api=True
+    )
+    client.create_response = AsyncMock(
+        return_value={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": FIXED_TIME,
+            "model": "served-model",
+            "output": [],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        }
+    )
+    body = {
+        "model": "m",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+        "output_config": {"effort": "xhigh"},
+    }
+
+    response = TestClient(server.setup_webserver()).post("/v1/messages", json=body)
+
+    assert response.status_code == 200
+    assert client.create_response.await_args.kwargs["reasoning"] == {"effort": "xhigh"}
+    client.create_completion.assert_not_called()
 
 
 @mark.parametrize(

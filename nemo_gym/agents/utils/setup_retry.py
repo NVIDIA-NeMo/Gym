@@ -10,6 +10,7 @@ is idempotent (a read, a ``mkdir -p``, an install that skips what is present) re
 
 import asyncio
 import logging
+from collections.abc import Callable
 from time import monotonic
 
 from nemo_gym.core.failure_transport import observe_failure
@@ -30,6 +31,7 @@ async def exec_idempotent(
     cwd: str | None = None,
     env: dict[str, str] | None = None,
     timeout_s: int | float | None = None,
+    give_up: Callable[[Exception], bool] | None = None,
 ) -> SandboxExecResult:
     """Run ``command``, retrying when ``sandbox.exec`` raises; a returned result, any exit code, ends the retries.
 
@@ -43,6 +45,9 @@ async def exec_idempotent(
     An error a retry replaces is recorded for the request being served (``observe_failure``), so a command that
     succeeds on a later attempt still reports the failures before it; the error that ends the retries is raised
     instead and is the caller's to report.
+
+    ``give_up`` names the errors that no later attempt can change, such as a sandbox that its provider reports
+    killed. Such an error is raised at once, without another attempt.
 
     Use only for commands that are safe to run twice, and at the same time: the error can arrive after the command
     started, so a retry may begin while the first attempt is still running in the sandbox.
@@ -60,6 +65,8 @@ async def exec_idempotent(
             if budget.expired():
                 break
             last_error = error
+            if give_up is not None and give_up(error):
+                raise
             wait = delay_s * 2 ** (attempt - 1)
             if attempt == attempts or (deadline is not None and monotonic() + wait >= deadline):
                 raise
