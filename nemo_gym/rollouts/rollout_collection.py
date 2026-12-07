@@ -5194,7 +5194,13 @@ executions → not run again (left to recovery)
                     time_taken_s = time.time() - start_time
                     time_taken = timedelta(seconds=int(time_taken_s))
                     rollouts_per_min = completed_count / (time_taken_s / 60)
-                    print_str = f"Finished {completed_count} / {len(input_rows)} rollouts ({int(current_pct)}%) in {time_taken} ({rollouts_per_min:.2f} rollouts/min). "
+                    masked_rollouts = sum(counts["masked"] for counts in agent_name_to_scored.values())
+                    omitted_rollouts = sum(counts["omitted"] for counts in agent_name_to_dropped.values())
+                    print_str = (
+                        f"Finished {completed_count} / {len(input_rows)} rollouts ({int(current_pct)}%) "
+                        f"in {time_taken} ({rollouts_per_min:.2f} rollouts/min). "
+                        f"Masked: {masked_rollouts}; omitted: {omitted_rollouts}. "
+                    )
 
                     top_left = counts_left.most_common()
                     top_left_str = "\n".join(f"{i + 1}. {k}: {v}" for i, (k, v) in enumerate(top_left))
