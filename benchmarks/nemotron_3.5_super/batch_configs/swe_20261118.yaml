@@ -13,10 +13,38 @@ config_paths:
   - benchmarks/nemotron_3.5_super/sandbox_utils.yaml
 
 environment_routing_mode: agent
+# Give each worker a listening socket so a startup burst is distributed across workers.
+uvicorn_reuse_port: true
 input_jsonl_fpath: data/swe_20261118.jsonl
 num_repeats: 8
 retain_results_in_memory: false
 disable_aggregation: true
+
+# Sandbox startup at this batch size needs multiple resources-server event loops.
+swe_rebench_resources_server:
+  resources_servers:
+    swe_rebench:
+      num_workers: 8
+
+scale_swe_resources_server:
+  resources_servers:
+    scale_swe:
+      num_workers: 8
+
+swemer_v1_resources_server:
+  resources_servers:
+    swemer_v1:
+      num_workers: 8
+
+swemer_v2_resources_server:
+  resources_servers:
+    swemer_v2:
+      num_workers: 8
+
+swe_next_resources_server:
+  resources_servers:
+    swe_next:
+      num_workers: 8
 
 opencode_agent:
   responses_api_agents:
@@ -27,6 +55,7 @@ deepswe_external1_opencode_resources_server:
   _inherit_from: deepswe_external1_resources_server
   resources_servers:
     deepswe_external1:
+      num_workers: 8
       sandbox_model_server: {type: responses_api_models, name: policy_model}
       allowed_agents: [opencode_agent]
       datasets: []
@@ -48,6 +77,7 @@ deepswe_external1_environment_server:
 swemer_ultra_resources_server:
   resources_servers:
     swemer_ultra:
+      num_workers: 8
       allowed_agents: [opencode_agent]
       datasets: []
 
@@ -68,6 +98,7 @@ swemer_ultra_environment_server:
 r2e_gym_resources_server:
   resources_servers:
     r2e_gym:
+      num_workers: 8
       allowed_agents: [opencode_agent]
       datasets: []
 
@@ -88,6 +119,7 @@ r2e_gym_environment_server:
 swe_gym_resources_server:
   resources_servers:
     swe_gym:
+      num_workers: 8
       allowed_agents: [opencode_agent]
       datasets: []
 
@@ -108,6 +140,7 @@ swe_gym_environment_server:
 swemer_oml_resources_server:
   resources_servers:
     swemer_oml:
+      num_workers: 8
       allowed_agents: [opencode_agent]
       datasets: []
 
@@ -128,6 +161,7 @@ swemer_oml_environment_server:
 swe_internal_v1_resources_server:
   resources_servers:
     swe_internal_v1:
+      num_workers: 8
       allowed_agents: [opencode_agent]
       datasets: []
 
