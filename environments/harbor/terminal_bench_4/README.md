@@ -1,10 +1,14 @@
-# Terminal Bench 4 on the Harbor task shape
+# Terminal-Bench 4.1 on the Harbor task shape
 
-The 66 Terminal Bench 4 tasks also run as plain Harbor task folders through the generic `harbor` environment
+The 66 Terminal-Bench 4.1 tasks also run as plain Harbor task folders through the generic `harbor` environment
 server, without the `terminal_bench_4` benchmark's own server. The dataset comes from Harbor's package store,
 pinned by tag (`@4.1.0`); the pull records each task's content hash in `manifest.toml` and refuses a task
 folder that no longer matches it. The `terminal_bench_4/miniswe` benchmark runs this entry with mini-SWE at the Artificial
 Analysis settings (`gym eval run --benchmark terminal_bench_4/miniswe`; see `benchmarks/terminal_bench_4/README.md`).
+
+The directory and CLI entry retain `terminal_bench_4` so existing commands and configuration paths keep working.
+They run TB4.1. Setting `name = "terminal_bench_4_1"` in the `[gym]` table of `dataset.toml` makes that version
+explicit in generated dataset entries and rollout `task_source`; it changes no task or verifier contents.
 
 ```sh
 gym dataset pull terminal_bench_4
@@ -23,9 +27,10 @@ reference itself lands here too, and the two commands above resolve the entry na
 before this entry declared it holds `environments/harbor/terminal-bench-4.0.0/` as well: nothing reads it any more
 (the pull says so while it is there), so move it aside or delete it; a `dataset.toml` written into that old folder
 (the `nextjs-performance` override an earlier version of this README placed there) is no longer gitignored and shows
-as untracked, so move its keys below the `[gym]` table here and delete it. Runs through the entry name use
-`terminal_bench_4` as the taskset, as the rows' `task_source` and in the `results/harbor/terminal_bench_4/` path, and
-their dataset digest covers this folder's `dataset.toml`, so they differ from runs of the bare reference made before.
+as untracked, so move its keys below the `[gym]` table here and delete it. Runs through the entry name keep
+`terminal_bench_4` as the taskset and in the `results/harbor/terminal_bench_4/` path, while their dataset name and
+rows' `task_source` are `terminal_bench_4_1`. Their dataset digest covers this folder's `dataset.toml`, so they
+differ from runs of the bare reference made before.
 To pull another version, change `source` here, delete only the pulled task folders and `manifest.toml` in this
 folder, and pull again.
 
