@@ -505,7 +505,7 @@ Masking follows static config references to their source values, including share
 - **Why:** code in a sandbox can often reach the servers over the network, and a caller's address does not tell it apart from the run's own servers: a provider's port forwarder can make sandbox traffic arrive from loopback.
 - **Routes it covers:**
   - Agent servers: `/run`, `/aggregate_metrics`, `/v1/agent_sessions` (with `/close` and `/capabilities`), and `/rollouts/{rollout_id}/stop`.
-  - Resources servers: `/seed_session`, `/prepare_sandbox`, `/close_session`, `/verify`, `/aggregate_metrics`, and `/reverify_mode`.
+  - Resources servers: `/seed_session`, `/prepare_sandbox`, `/close_session`, `/verify`, `/aggregate_metrics`, `/reverify_mode`, and, on a server whose tools run in a tool sidecar, `/tool_sidecar/import_state`.
   - Environment servers: `/run` and `/aggregate_metrics`.
 
   A call without the token gets HTTP 401. Routes that code in a sandbox calls with a credential of its own stay open: tool routes (session cookie), `/mcp` (MCP session token), an Environment Server's tool routes (episode token), model inference, an agent's own routes and health checks. A server adds routes of its own through `run_token_routes()`. A server class whose routes code in a sandbox can reach can require the token in every run with `requires_run_token = True`.
