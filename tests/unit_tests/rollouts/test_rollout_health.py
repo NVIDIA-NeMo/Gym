@@ -2313,126 +2313,94 @@ def test_the_agents_typed_event_does_not_excuse_another_models_cancelled_ending(
     assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == 0
 
 
-@pytest.mark.parametrize(
-    ("judge_last", "flagged"), [(True, True), (False, False)], ids=["judge-cancelled-last", "agent-cut-last"]
-)
-def test_a_judge_on_the_agents_model_server_is_judged_by_its_own_conversation(tmp_path, judge_last, flagged):
-    """A judge that shares the agent's model server opens its own conversation: the agent's timeout event does not
-    excuse the judge's cancelled call, and still excuses the agent's own cut when that call ends the chain."""
+_JUDGE = {"request": {"input": "grade this answer"}, "client_session_id": "judge"}
+_SIMULATOR = {"request": {"input": "you are the user"}, "client_session_id": "simulator"}
+_SHARED_OPENING = "You are a careful assistant."
+
+
+def _another_caller_on_the_agents_server(case: str) -> tuple[list[dict], list[dict], list[str]]:
+    """The agent's calls its turns own, every call on the agent's model server, and the calls a verifier owns."""
     policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
-    judge = {"request": {"input": "grade this answer"}, "client_session_id": "judge"}
-    agent_calls = [
-        _call(model_call_id="p1", started_at=1.0, **policy),
-        _call(
-            model_call_id="p2",
-            started_at=4.0 if not judge_last else 2.0,
-            tokens_in=None,
-            tokens_out=None,
-            **policy,
-            **BUDGET_CUT,
-        ),
-    ]
-    judge_calls = [
-        _call(model_call_id="j1", started_at=3.0 if not judge_last else 3.0, response_id="r2", **policy, **judge),
-        _call(
-            model_call_id="j2",
-            started_at=5.0 if judge_last else 2.5,
-            tokens_in=None,
-            tokens_out=None,
-            **policy,
-            **judge,
-            **BUDGET_CUT,
-        ),
-    ]
-    record = _owned_attempts(*agent_calls) | {"timeouts": [BUDGET_EVENT]}
-    result = run_health_checks(_write_fixture(tmp_path, [(record, agent_calls + judge_calls)]), workers=1)
-    [digest] = result.rollouts
-
-    assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
-    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
-    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
+    cut = {"tokens_in": None, "tokens_out": None, **BUDGET_CUT}
+    if case == "verifier-judge-with-the-agents-instructions":
+        agent = policy | {"request": {"instructions": _SHARED_OPENING, "input": "solve the task"}}
+        judge = policy | {"request": {"instructions": _SHARED_OPENING, "input": "grade this answer"}}
+        first, last = (
+            _call(model_call_id="p1", started_at=1.0, **agent),
+            _call(model_call_id="p2", started_at=2.0, **agent, **cut),
+        )
+        others = [
+            _call(model_call_id="j1", started_at=3.0, response_id="r2", **judge),
+            _call(model_call_id="j2", started_at=4.0, **judge, **cut),
+        ]
+        return [first, last], [first, last, *others], ["j1", "j2"]
+    first = _call(model_call_id="p1", started_at=1.0, **policy)
+    others = {
+        "judge-cancelled-last": [
+            _call(model_call_id="j1", started_at=3.0, response_id="r2", **policy, **_JUDGE),
+            _call(model_call_id="j2", started_at=4.0, **policy, **_JUDGE, **cut),
+        ],
+        "judge-answered-before-the-cut": [
+            _call(model_call_id="j1", started_at=2.0, response_id="r2", **policy, **_JUDGE),
+        ],
+        "judge-503-retried-before-the-cut": [
+            _call(model_call_id="j1", started_at=2.0, tokens_in=None, tokens_out=None, **policy, **_JUDGE, **HTTP_503),
+            _call(model_call_id="j2", started_at=2.5, response_id="r2", **policy, **_JUDGE),
+        ],
+        "simulator-overflow-after-an-answer": [
+            _call(model_call_id="s1", started_at=2.0, response_id="r2", **policy, **_SIMULATOR),
+            _call(
+                model_call_id="s2",
+                started_at=2.5,
+                tokens_in=None,
+                tokens_out=None,
+                **policy,
+                **_SIMULATOR,
+                **CONTEXT_OVERFLOWS["propagated"],
+            ),
+        ],
+    }[case]
+    last = _call(model_call_id="p2", started_at=3.0 if case != "judge-cancelled-last" else 2.0, **policy, **cut)
+    return [first, last], [first, *others, last], []
 
 
 @pytest.mark.parametrize(
-    ("judge_recovers", "flagged"), [(False, True), (True, False)], ids=["judge-503-unresolved", "judge-503-retried"]
+    "case",
+    [
+        "judge-cancelled-last",
+        "judge-answered-before-the-cut",
+        "judge-503-retried-before-the-cut",
+        "simulator-overflow-after-an-answer",
+        "verifier-judge-with-the-agents-instructions",
+    ],
 )
-def test_a_judge_failure_before_the_agents_cut_keeps_its_own_ending(tmp_path, judge_recovers, flagged):
-    """Each conversation on the agent's model server keeps its own ending: the agent's cut, last in the chain, does
-    not excuse a judge call that failed earlier and was never retried."""
-    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
-    judge = {"request": {"input": "grade this answer"}, "client_session_id": "judge"}
-    retried = (
-        [_call(model_call_id="j3", started_at=3.5, response_id="r3", **policy, **judge)] if judge_recovers else []
-    )
-    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
-    agent_cut = _call(model_call_id="p2", started_at=4.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
-    calls = [
-        agent_first,
-        _call(model_call_id="j1", started_at=2.0, response_id="r2", **policy, **judge),
-        _call(model_call_id="j2", started_at=3.0, tokens_in=None, tokens_out=None, **policy, **judge, **HTTP_503),
-        *retried,
-        agent_cut,
-    ]
-    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+def test_another_caller_on_the_agents_model_server_leaves_the_cut_unexcused(tmp_path, case):
+    """The event excuses a chain that is all the agent's. When a judge, a user simulator or a verifier-owned call
+    shares the agent's model server, the rollout is judged as without the event; the timeout itself still counts."""
+    owned, calls, verifier_calls = _another_caller_on_the_agents_server(case)
+    record = _owned_attempts(*owned) | {"timeouts": [BUDGET_EVENT]}
+    if verifier_calls:
+        record["ng_trajectory"]["verifier_invocations"] = [
+            {"invocation_id": "verify-0", "model_calls": [{"model_call_id": call_id} for call_id in verifier_calls]}
+        ]
     result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
     [digest] = result.rollouts
 
-    failed_endings = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
-    assert bool(failed_endings) is flagged
-    if flagged:
-        # The finding names the judge's failed call, not the agent's excused cut.
-        assert failed_endings[0].detail["status"] == 503
-        assert failed_endings[0].detail["error_category"] == "upstream_error"
-    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
-    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
-
-
-@pytest.mark.parametrize(
-    ("simulator_answered", "flagged"),
-    [(True, False), (False, True)],
-    ids=["overflow-after-an-answer", "overflow-first"],
-)
-def test_a_simulators_overflow_on_the_agents_server_keeps_its_own_rule(tmp_path, simulator_answered, flagged):
-    """A user simulator on the agent's model server that overflowed its context after answering ended on its own
-    result, so the agent's cut is still excused; an overflow before any answer never fit and stays a failure."""
-    policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}}
-    simulator = {"request": {"input": "you are the user"}, "client_session_id": "simulator"}
-    answered = (
-        [_call(model_call_id="s1", started_at=2.0, response_id="r2", **policy, **simulator)]
-        if simulator_answered
-        else []
-    )
-    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
-    overflow = _call(
-        model_call_id="s2",
-        started_at=3.0,
-        tokens_in=None,
-        tokens_out=None,
-        **policy,
-        **simulator,
-        **CONTEXT_OVERFLOWS["propagated"],
-    )
-    agent_cut = _call(model_call_id="p2", started_at=4.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
-    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
-    calls = [agent_first, *answered, overflow, agent_cut]
-    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
-    [digest] = result.rollouts
-
-    assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
-    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_error"] == int(flagged)
-    assert result.summary["run"]["stats"]["model_call_errors"]["ended_on_model_outcome"] == int(not flagged)
+    [finding] = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
+    assert finding.detail["error_category"] == "cancelled"
+    assert digest.ended_on_error is True
+    assert digest.ended_on_model_outcome is False
+    assert result.summary["run"]["stats"]["timeouts"]["timed_out"] == 1
 
 
 def test_an_agent_cut_its_turn_binds_is_excused_without_request_payloads(tmp_path):
     """A row saved without request payloads (`enrich_run_result(..., include_payloads=False)`) has no openings to
-    compare. The call a turn of the agent binds is still the agent's own, and an unbound judge call that answered on
-    the same server opens a conversation of its own."""
+    compare. The calls a turn of the agent binds are still the agent's own."""
     policy = {"model_ref": {"type": "responses_api_models", "name": "policy"}, "request": None}
     agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
-    judge = _call(model_call_id="j1", started_at=2.0, response_id="r2", client_session_id="judge", **policy)
     agent_cut = _call(model_call_id="p2", started_at=3.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
     record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
-    result = run_health_checks(_write_fixture(tmp_path, [(record, [agent_first, judge, agent_cut])]), workers=1)
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [agent_first, agent_cut])]), workers=1)
     [digest] = result.rollouts
 
     assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
@@ -2700,100 +2668,6 @@ def _referenced_call(call: dict, index: int) -> dict:
 
 
 _SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
-
-
-def test_a_verifier_owned_judge_call_sharing_the_agents_instructions_stays_flagged(tmp_path: Path) -> None:
-    """A judge on the agent's model server with the agent's own instructions and no session opens like the agent's
-    conversation. Its verifier invocation owns its calls, so its cancelled last call is never the agent's cut."""
-    opening = "You are a careful assistant."
-    agent = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "solve the task"}}
-    judge = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "grade this answer"}}
-    agent_first = _call(model_call_id="p1", started_at=1.0, **agent)
-    agent_cut = _call(model_call_id="p2", started_at=2.0, tokens_in=None, tokens_out=None, **agent, **BUDGET_CUT)
-    judge_first = _call(model_call_id="j1", started_at=3.0, response_id="r2", **judge)
-    judge_cut = _call(model_call_id="j2", started_at=4.0, tokens_in=None, tokens_out=None, **judge, **BUDGET_CUT)
-    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
-    record["ng_trajectory"]["verifier_invocations"] = [
-        {"invocation_id": "verify-0", "model_calls": [{"model_call_id": "j1"}, {"model_call_id": "j2"}]}
-    ]
-    calls = [agent_first, agent_cut, judge_first, judge_cut]
-    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
-    [digest] = result.rollouts
-
-    [finding] = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
-    assert finding.detail["error_category"] == "cancelled"
-    assert digest.ended_on_error is True
-    assert digest.ended_on_model_outcome is False
-
-
-@pytest.mark.parametrize(
-    ("judge_answered", "flagged"), [(False, True), (True, False)], ids=["first-overflow", "overflow-after-an-answer"]
-)
-def test_the_agents_answer_never_counts_for_a_verifier_owned_judge_overflow(
-    tmp_path: Path, judge_answered: bool, flagged: bool
-) -> None:
-    """A judge that shares the agent's instructions on its model server and overflows its context on its first call
-    never fit, whatever the agent answered; once the judge itself has answered, its overflow is its own end."""
-    opening = "You are a careful assistant."
-    agent = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "solve the task"}}
-    judge = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "grade this answer"}}
-    agent_first = _call(model_call_id="p1", started_at=1.0, **agent)
-    answered = [_call(model_call_id="j0", started_at=1.5, response_id="r2", **judge)] if judge_answered else []
-    overflow = _call(
-        model_call_id="j1", started_at=2.0, tokens_in=None, tokens_out=None, **judge, **CONTEXT_OVERFLOWS["propagated"]
-    )
-    agent_cut = _call(model_call_id="p2", started_at=3.0, tokens_in=None, tokens_out=None, **agent, **BUDGET_CUT)
-    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
-    record["ng_trajectory"]["verifier_invocations"] = [
-        {
-            "invocation_id": "verify-0",
-            "model_calls": [{"model_call_id": call["model_call_id"]} for call in (*answered, overflow)],
-        }
-    ]
-    calls = [agent_first, *answered, overflow, agent_cut]
-    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
-    [digest] = result.rollouts
-
-    assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
-    assert digest.ended_on_error is flagged
-    assert digest.ended_on_model_outcome is not flagged
-
-
-@pytest.mark.parametrize("ending", ["retried-503", "overflow-after-an-answer"])
-def test_a_judge_call_without_a_session_joins_its_retry_with_one(tmp_path: Path, ending: str) -> None:
-    """As in `_same_conversation`, only two known sessions tell calls apart: a judge call without a session and its
-    retry with one are one conversation, so a recovered 503 and an overflow after an answer are not flagged."""
-    policy = {"model_ref": _POLICY_REF}
-    judge = {"model_ref": _POLICY_REF, "request": {"input": "grade this answer"}}
-    if ending == "retried-503":
-        judge_calls = [
-            _call(model_call_id="j1", started_at=2.0, tokens_in=None, tokens_out=None, **judge, **HTTP_503),
-            _call(model_call_id="j2", started_at=2.5, response_id="r2", client_session_id="judge", **judge),
-        ]
-    else:
-        judge_calls = [
-            _call(model_call_id="j1", started_at=2.0, response_id="r2", client_session_id="judge", **judge),
-            _call(
-                model_call_id="j2",
-                started_at=2.5,
-                tokens_in=None,
-                tokens_out=None,
-                **judge,
-                **CONTEXT_OVERFLOWS["propagated"],
-            ),
-        ]
-    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
-    agent_cut = _call(model_call_id="p2", started_at=3.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
-    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
-    record["ng_trajectory"]["verifier_invocations"] = [
-        {"invocation_id": "verify-0", "model_calls": [{"model_call_id": "j1"}, {"model_call_id": "j2"}]}
-    ]
-    result = run_health_checks(_write_fixture(tmp_path, [(record, [agent_first, *judge_calls, agent_cut])]), workers=1)
-    [digest] = result.rollouts
-
-    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
-    assert digest.ended_on_error is False
-    assert digest.ended_on_model_outcome is True
 
 
 def test_the_exemption_compares_openings_linearly_on_a_long_unbound_chain(monkeypatch) -> None:

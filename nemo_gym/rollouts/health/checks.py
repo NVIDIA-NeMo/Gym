@@ -932,14 +932,14 @@ def _verifier_call_ids(trajectory: dict[str, Any]) -> frozenset[str]:
 
 def _agent_call_test(
     chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]], verifier_call_ids: frozenset[str]
-) -> tuple[Callable[[dict[str, Any]], bool], Callable[[dict[str, Any]], Any]]:
-    """A test of whether a call is the agent's own, and the key of the conversation a call continues, over one chain.
+) -> Callable[[dict[str, Any]], bool]:
+    """A test of whether a call of one chain is the agent's own.
 
     A call a verifier invocation owns is never the agent's. Otherwise a call is the agent's own when one of its turns
     binds it, when it continues a conversation the agent's turns own (`_same_conversation`), or when its model's chain
-    holds one conversation and no verifier call. A judge or user simulator on the agent's model server opens another.
-    A bound call needs no opening, so a row saved without request payloads keeps it. Each call's opening is read at
-    most once, and the agent's openings and the one-conversation answer are worked out once per chain.
+    holds one conversation and no verifier call. A bound call needs no opening, so a row saved without request
+    payloads keeps it. Each call's opening is read at most once, and the agent's openings and the one-conversation
+    answer are worked out once per chain.
     """
     owned_ids = {id(call) for call in owned_calls}
     heads: dict[int, Any] = {}
@@ -979,34 +979,7 @@ def _agent_call_test(
             )
         return one_conversation
 
-    known_sessions: dict[tuple[str, Any], set[Any]] | None = None
-
-    def role(call: dict[str, Any]) -> str:
-        return "agent" if is_agent(call) else "verifier" if is_verifier(call) else "other"
-
-    def conversation(call: dict[str, Any]) -> Any:
-        """The conversation a call continues: the agent's own calls are one; a verifier's and any other caller's are
-        told apart by role, opening and session. As in `_same_conversation`, only two known sessions tell calls apart,
-        so a call without one joins the session its opening has, when that opening has a single one. A call without
-        an opening stands alone."""
-        nonlocal known_sessions
-        if role(call) == "agent":
-            return ("agent",)
-        opening = head(call)
-        if opening is None:
-            return ("unknown", id(call))
-        if known_sessions is None:
-            known_sessions = defaultdict(set)
-            for other in chain:
-                if role(other) != "agent" and other.get("session") is not None and head(other) is not None:
-                    known_sessions[(role(other), head(other))].add(other.get("session"))
-        session = call.get("session")
-        if session is None:
-            sessions = known_sessions.get((role(call), opening), set())
-            session = next(iter(sessions)) if len(sessions) == 1 else None
-        return (role(call), opening, session)
-
-    return is_agent, conversation
+    return is_agent
 
 
 def _unexcused_ending(
@@ -1016,14 +989,13 @@ def _unexcused_ending(
     verifier_call_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """The failed call a chain ended on that the row's typed events do not account for, or None when they account for
-    every failed ending.
+    it.
 
     The events account for the agent's own call cancelled when a model-outcome limit fired; a call with an HTTP error
-    status, such as a 5xx, stays a failure. Every other conversation on the model keeps its own ending, judged as
-    `_chain_ended_on_failure` judges a chain's: a judge that failed and was never retried stays a failure, and a
-    context overflow after an answer in the same conversation is that conversation's own end. Without timestamps on
-    every call the chain has no known order, so each of its failed calls must be a cut of the agent's. When the
-    requests needed to tell conversations apart cannot be read, the chain is judged as without the events.
+    status, such as a 5xx, stays a failure. They speak only for a chain that is all the agent's: when a judge, a user
+    simulator or any other caller shares the agent's model server, or the requests needed to tell them apart cannot be
+    read, the chain is judged as without the events. Without timestamps on every call the chain has no known order,
+    so each of its failed calls must be such a cut.
     """
     ordered = all(call.get("started_at") is not None for call in chain)
     last = _last_call(chain)
@@ -1033,35 +1005,11 @@ def _unexcused_ending(
     for call in [last] if ordered else chain:
         if _is_failed(call) and not _is_cancelled_cut(call):
             return call
-    is_agent, conversation = _agent_call_test(chain, owned_calls, verifier_call_ids)
+    is_agent = _agent_call_test(chain, owned_calls, verifier_call_ids)
     try:
-        if ordered:
-            # The last call of the agent's own calls, and of each other conversation.
-            agent_last: dict[str, Any] | None = None
-            others: dict[Any, dict[str, Any]] = {}
-            for call in sorted(chain, key=_time_order):
-                if is_agent(call):
-                    agent_last = call
-                else:
-                    others.pop(conversation(call), None)
-                    others[conversation(call)] = call
-            endings = [agent_last, *others.values()] if agent_last is not None else list(others.values())
-        else:
-            endings = list(chain)
-        # Only an overflow needs the conversations that answered, so their openings are read only then.
-        answered: set[Any] | None = None
-        for call in endings:
-            if not _is_failed(call) or (_is_cancelled_cut(call) and is_agent(call)):
-                continue
-            if _is_context_overflow_rejection(call):
-                if answered is None:
-                    answered = {conversation(other) for other in chain if _is_successful(other)}
-                if conversation(call) in answered:
-                    continue
-            return call
+        return None if all(is_agent(call) for call in chain) else last
     except PayloadUnavailable:
         return last
-    return None
 
 
 def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record: dict[str, Any]) -> frozenset[Any]:
