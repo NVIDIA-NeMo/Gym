@@ -167,6 +167,7 @@ async def run_verification_in_sandbox(
     env: Mapping[str, str] | None = None,
     isolated_python: bool = False,
     clean_work_dir: bool = False,
+    test_sh: str | None = None,
 ) -> T:
     """Grade one submission in a sandbox the caller already holds, and return the parsed result.
 
@@ -189,6 +190,7 @@ async def run_verification_in_sandbox(
         env: Environment for the runner, on top of the sandbox's own.
         isolated_python: Start Python with -I to ignore user packages and Python environment overrides.
         clean_work_dir: Remove the per-call files before returning the sandbox to its owner.
+        test_sh: Optional trusted shell entrypoint, staged as test.sh and passed the configured Python interpreter.
 
     Raises:
         SandboxVerificationError: ``provider_unavailable`` if the files could not be uploaded, ``verifier_error`` if
@@ -196,6 +198,8 @@ async def run_verification_in_sandbox(
     """
     if RUNNER_FILE not in files:
         raise ValueError(f"files must include {RUNNER_FILE}")
+    if test_sh is not None:
+        files = {**files, "test.sh": test_sh}
     work_dir = _call_dir(work_dir)
     async with _request_directory(sandbox, work_dir, clean=clean_work_dir):
         try:
@@ -217,6 +221,7 @@ async def run_verification_in_sandbox(
             work_dir=work_dir,
             python=python,
             isolated_python=isolated_python,
+            use_test_sh=test_sh is not None,
             env=dict(env) if env else None,
             exec_timeout_s=exec_timeout_s,
             parse_result=parse_result,
@@ -265,14 +270,17 @@ async def _grade(
     exec_timeout_s: float,
     parse_result: Callable[[str], T],
     isolated_python: bool = False,
+    use_test_sh: bool = False,
 ) -> T:
     """Run the uploaded runner in ``work_dir`` and parse its result; the caller stops the sandbox, if it owns it."""
     try:
         # A submission may share the runner's stdout, so all output stays in the sandbox.
-        interpreter = shlex.quote(python) + (" -I" if isolated_python else "")
-        command = (
-            f"cd {shlex.quote(work_dir)} && {interpreter} {RUNNER_FILE} request.json result.json > runner.log 2>&1"
-        )
+        if use_test_sh:
+            runner = f"bash test.sh {shlex.quote(python)}"
+        else:
+            interpreter = shlex.quote(python) + (" -I" if isolated_python else "")
+            runner = f"{interpreter} {RUNNER_FILE} request.json result.json"
+        command = f"cd {shlex.quote(work_dir)} && {runner} > runner.log 2>&1"
         try:
             execution = await sandbox.exec(command, timeout_s=exec_timeout_s, env=env)
         except (ConnectionError, TimeoutError) as error:
