@@ -23,7 +23,6 @@ constraints = [
 ]
 overrides = [
     { name = "gprof2dot", marker = "sys_platform == 'never'" },
-    { name = "openai", specifier = "==2.45.0" },
     { name = "opencv-python-headless", marker = "sys_platform == 'never'" },
     { name = "pathspec", marker = "sys_platform == 'never'" },
     { name = "pycountry", marker = "sys_platform == 'never'" },

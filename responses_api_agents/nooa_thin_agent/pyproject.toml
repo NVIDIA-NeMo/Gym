@@ -34,7 +34,6 @@ override-dependencies = [
     "pycountry; sys_platform == 'never'",
     "gprof2dot; sys_platform == 'never'",
     "pathspec; sys_platform == 'never'",
-    "openai==2.45.0",
 ]
 exclude-dependencies = [
     "fasttext-wheel",
