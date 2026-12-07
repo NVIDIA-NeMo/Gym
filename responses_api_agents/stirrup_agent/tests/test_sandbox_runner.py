@@ -748,6 +748,11 @@ class TestLocalShell:
 
         assert (result.exit_code, result.stdout.strip()) == (0, str(len(body) + 1))
 
+    def test_a_command_ending_in_a_line_continuation_runs_as_with_bash_c(self, shell):
+        result = self._run(shell, "printf '%s\\n' artifact \\\n")
+
+        assert (result.exit_code, result.stdout) == (0, "artifact\n")
+
     def test_the_command_sees_what_bash_c_would_show(self, shell):
         result = self._run(shell, 'echo "$0 $#"; ls /proc/self/fd/3 2>/dev/null; foo_not_a_cmd')
 
