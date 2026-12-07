@@ -26,7 +26,7 @@ The dataset is in preparation and the example data can be found in `data/example
 - Failed test cases result in a reward of 0.0 with detailed error information
 
 ### Test execution
-Every candidate runs in a fresh provider sandbox using the LiveCodeBench harness: a per-test
+Every candidate runs in a sandbox using the LiveCodeBench harness: a per-test
 timer of the time limit, 4 GiB `RLIMIT_DATA` and `RLIMIT_STACK`, and disabled destructive builtins.
 The stack limit cannot exceed the provider's hard limit. The overall deadline is
 `(time_limit + 1) * num_tests + 5` seconds, plus one time limit for compilation when the task sets `time_limit_s`.
@@ -36,6 +36,9 @@ applies. The response then reports `limits.time_limit_s` as null. An explicit ta
 A task's `memory_limit_mb` also caps address space (`RLIMIT_AS`) at the grading process's size before grading
 (harness, NumPy and test inputs) plus `memory_limit_mb`. The harness's per-test stdin copies, about 11 times the
 input, count against it. `metadata.memory` records the baseline and cap; without Linux's `/proc` the sample is masked.
+A fresh sandbox of this server's own gets the task's `memory_limit_mb` plus 2 GiB; the verifier's group the
+Environment Server lends has the memory its pairing's `verifier_sandbox.resources` sets, so set it above the largest
+task's.
 
 Confirmed timeouts return `-3`. `metadata.stage` identifies `compilation` (including module initialization),
 `test`, `preparation`, or the overall `grading` deadline. A worker that exits early without a result returns
@@ -53,8 +56,27 @@ the sandbox interpreter uses `-O`, `-OO`, or `PYTHONOPTIMIZE`. Results use the h
 
 ### Running unit tests in a sandbox
 Configure a [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
-and a runtime image before starting the server. Both `sandbox_provider` and `sandbox_config.image`
-are required. `num_processes` caps concurrent sandboxes.
+and a runtime image before starting the server. Set `sandbox_provider` and `sandbox_config.image` on the
+code_gen Resources Server. It declares that image for the Environment Server's verifier group and uses the
+same image for direct verification.
+The shipped Environment Server admits up to 8 episodes per worker (`max_concurrent_episodes`), so at most 8
+verifier groups per worker can grade at once. Excess episodes wait at admission for up to 6 hours. Size the
+limit for the CPUs and memory available to concurrent grades, including any other Environment Server workers.
+`num_processes` separately limits fresh sandboxes that a code_gen worker starts for direct verification.
+
+For a custom tool-free pairing, replace the Environment Server's `sandbox_provider` and `sandbox_config`
+with `verifier_sandbox`. Put the provider in `verifier_sandbox.provider` and the grader's CPU, memory, and
+TTL in the same block. The stock Simple Agent calls the model from the Agent Server process. Use tool-free
+rows and omit tool grants and agent context. The Environment Server starts one group immediately before
+`/verify` and stops it after grading. The provider must be able to lend the group and enforce the verifier's
+fixed `no_network` policy. Docker, OpenSandbox, and E2B advertise this policy. The shipped pairing rejects
+providers that cannot enforce it, including Enroot, Apptainer, and bwrap.
+The group starts even for an empty response that would score zero. A provider startup failure at this point
+makes the episode retryable. With checkpointing enabled, an unfinished episode with a planned group replays from
+its input after a crash. Verification retries must preserve the resources session cookie to reach the same worker.
+For a lent sandbox, a retry waits for the original grade or reuses its result until the owner closes the
+resources session. A late request for a closed or missing session is masked. Cancelling an HTTP request
+leaves the original grade running. `unit_tests_time_taken` includes borrowing and any wait on the original grade.
 
 **Migration from Ray:** the Ray execution backend and dependency have been removed. Existing
 `app.py` configurations must supply a sandbox provider and image; there is no local-worker fallback.
@@ -113,8 +135,8 @@ Where each part runs:
 
    Keys left out keep the server's defaults below.
 
-   `num_processes` then caps concurrent sandboxes, so size it to what the provider can run at once
-   rather than to Ray CPUs. The default `sandbox_config` allows up to 1 CPU and 6 GiB of memory,
+   `num_processes` then caps the sandboxes code_gen starts itself, so size it to what the provider
+   can run at once rather than to Ray CPUs. The default `sandbox_config` allows up to 1 CPU and 6 GiB of memory,
    above the 4 GiB `RLIMIT_DATA`, so a memory-hungry candidate fails its test instead of getting the
    whole sandbox killed. Unlike a Ray task's CPU, that CPU is a limit, not a reservation, and the
    per-test time limits are wall-clock. The default `sandbox_config.provider_options.network_policy`

@@ -1623,9 +1623,11 @@ def _trajectory_kinds(observed: Any) -> list[str]:
     """The kinds of trajectory evidence a trial lacks: its recorded gaps, and its agent invocations' own shape.
 
     Recorded gap codes other than ``resolution_unavailable`` (for example ``sandbox_lifecycle_timing_unavailable``,
-    ``conversation_unavailable``, ``model_call_ownership_unavailable``), then ``invocation_unavailable`` or
-    ``multiple_invocations``, ``in_session_unrecorded`` and ``invocation_<status>`` for an invocation that did not
-    record a completed status. Empty when none of these is named.
+    ``conversation_unavailable``, ``model_call_ownership_unavailable``), then ``model_call_requests_referenced``
+    when a model call's request is only named by its ``payload_ref`` (``model_call_payloads: reference`` or
+    ``none``): its input items stay in the run's capture, so its tool results cannot be joined here. Then
+    ``invocation_unavailable`` or ``multiple_invocations``, ``in_session_unrecorded`` and ``invocation_<status>`` for
+    an invocation that did not record a completed status. Empty when none of these is named.
     """
     if not isinstance(observed, dict):
         return ["trajectory_unavailable"]
@@ -1637,6 +1639,12 @@ def _trajectory_kinds(observed: Any) -> list[str]:
             if isinstance(gap, dict) and isinstance(gap.get("code"), str) and gap["code"] != "resolution_unavailable"
         }
     )
+    calls = observed.get("model_calls")
+    if any(
+        isinstance(call, dict) and call.get("request_referenced") is True
+        for call in (calls if isinstance(calls, list) else [])
+    ):
+        kinds.append("model_call_requests_referenced")
     invocations = observed.get("invocations")
     if not isinstance(invocations, list) or not invocations:
         return kinds + ["invocation_unavailable"]

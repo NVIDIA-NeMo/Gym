@@ -579,6 +579,23 @@ def _redacted_error_repr(error: ClientResponseError) -> str:
     )
 
 
+def fold_nonleading_system_messages(messages: list[dict]) -> list[dict]:
+    """Re-role system/developer messages that appear after the leading system block as ``user`` (in place).
+
+    The leading run of system/developer messages is left alone; every later one becomes a user message
+    with identical content. See ``VLLMModelConfig.fold_nonleading_system_messages``.
+    """
+    leading = True
+    for message in messages:
+        role = message.get("role")
+        if leading and role in ("system", "developer"):
+            continue
+        leading = False
+        if role in ("system", "developer"):
+            message["role"] = "user"
+    return messages
+
+
 ReasoningFieldMode = Literal["both", "reasoning", "reasoning_content"]
 
 
@@ -734,6 +751,13 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "whose renderer treats the two forms equivalently. Model requests and replies keep their wire format."
         ),
     )
+    match_hermes_parallel_tool_ids: bool = Field(
+        default=False,
+        description=(
+            "Match Hermes's deterministic vLLM tool ID aliases with `fingerprint` parent resolution. "
+            "Enable only on an ID-insensitive renderer after qualifying the tool-result bindings."
+        ),
+    )
     # Keep reconstructed assistant history byte-for-byte in ``content`` for
     # models whose validated direct-vLLM contract includes <think> tags.
     # Response parsing remains controlled independently by
@@ -742,6 +766,11 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Serve reasoning_content separately on the Chat Completions route.
     separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
+    # Turn system/developer messages that come after the leading system block into user messages.
+    # Some harnesses inject such messages mid-conversation (e.g. Claude Code appends background-task
+    # notices as role=system after tool turns), and chat templates that only admit a system message at
+    # the start reject the whole request. Only the role changes; the text stays in chronological position.
+    fold_nonleading_system_messages: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
         default=False,
@@ -754,7 +783,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "`auto` or `all_turns`: the conversion passes every reasoning item the request carries to the "
             "engine and leaves what is rendered to its chat template. An image part in a tool's output is "
             "replaced with the text placeholder `[image omitted from tool output]`, so the model does not "
-            "see that image, unless `inline_tool_output_images` is on. Every other unrepresentable field, a "
+            "see that image, unless `inline_tool_output_images` is on or the tool results include a video. "
+            "Every other unrepresentable field, a "
             "`current_turn` reasoning context included, "
             "is still refused. The setting has no effect when `is_responses_native` is on, because that path "
             "skips the conversion."
@@ -778,7 +808,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "the request or, with `drop_unrepresentable_request_fields`, replacing the image with a text "
             "placeholder. OpenAI's chat tool messages carry text only, but vLLM accepts image parts there and "
             "a vision model sees the image inside the tool result. Detail `original`, which chat lacks, is "
-            "sent as `high`. Requires `is_responses_native: false`."
+            "sent as `high`. Tool results that include a video keep the images in the same batch of results "
+            "regardless of this setting. Requires `is_responses_native: false`."
         ),
     )
     tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(
@@ -811,6 +842,13 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     is_responses_native: bool = False
 
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    translate_none_reasoning_effort: bool = Field(
+        default=False,
+        description=(
+            "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
+            "for model templates that use a separate thinking switch."
+        ),
+    )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
     # configured baseline (below per-request metadata overrides). Off by default:
     # agents such as Stirrup attach ``enable_thinking`` on every call, so
@@ -922,12 +960,24 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # client uses text first, which some audio model chat templates distinguish.
     audio_content_order: Literal["before_text", "after_text"] = "before_text"
 
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        # A Messages request takes the route of a Responses request: /v1/responses with is_responses_native,
+        # and otherwise the Chat Completions conversion, whose request use_completions_api sends to /v1/completions.
+        if self.use_completions_api and not self.is_responses_native:
+            return (
+                "use_completions_api=true without is_responses_native=true sends a Messages request to "
+                "/v1/completions, which has no reasoning_effort"
+            )
+        return None
+
     @model_validator(mode="after")
     def _validate_chat_conversion_options(self) -> "VLLMModelConfig":
         if self.is_responses_native:
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
+                "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
+                "translate_none_reasoning_effort",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -941,6 +991,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "forward_unvalidated_reasoning_effort requires use_completions_api=false: /v1/completions has no "
                 "reasoning_effort, so the effort would be dropped"
             )
+        if self.translate_none_reasoning_effort and self.use_completions_api:
+            raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -951,6 +1003,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the thinking blocks on"
             )
+        if self.match_hermes_parallel_tool_ids and not self.match_chat_tool_reasoning:
+            raise ValueError("match_hermes_parallel_tool_ids requires match_chat_tool_reasoning=true")
         if self.match_chat_tool_reasoning and (
             self.use_completions_api
             or self.is_responses_native
@@ -1126,6 +1180,11 @@ class VLLMModel(SimpleResponsesAPIModel):
             return
         context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
             body, NeMoGymChatCompletionCreateParamsNonStreaming
+        )
+        context.match_hermes_parallel_tool_ids = (
+            self.config.match_hermes_parallel_tool_ids
+            and context.match_chat_tool_reasoning
+            and context.parent_resolution_mode == "fingerprint"
         )
         if context.parent_resolution_mode != "source_history":
             return
@@ -1712,6 +1771,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             for message_dict in body_dict["messages"]:
                 if message_dict.get("role") == "developer":
                     message_dict["role"] = "system"
+        if self.config.fold_nonleading_system_messages:
+            fold_nonleading_system_messages(body_dict["messages"])
 
         body_dict["model"] = self.config.model
 
@@ -1825,6 +1886,15 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
+        if self.config.translate_none_reasoning_effort:
+            template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
+            effort = body_dict.get("reasoning_effort")
+            if effort is None:
+                effort = template_kwargs.get("reasoning_effort")
+            if effort == "none":
+                body_dict.pop("reasoning_effort", None)
+                template_kwargs.pop("reasoning_effort", None)
+                body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
         self._validate_single_choice_token_request(body_dict)
         if self._external_capture_handler is not None:
             body_dict = self._external_capture_handler.prepare_request(body_dict)
