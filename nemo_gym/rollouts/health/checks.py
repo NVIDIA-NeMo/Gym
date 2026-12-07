@@ -919,40 +919,79 @@ def _is_cancelled_cut(call: dict[str, Any]) -> bool:
     }
 
 
-def _agent_call_test(
-    chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]]
-) -> tuple[Callable[[dict[str, Any]], bool], Callable[[dict[str, Any], dict[str, Any]], bool]]:
-    """Two tests over one chain: whether a call is the agent's own, and whether two calls continue one conversation
-    (`_same_conversation`), reading each call's opening at most once.
+def _verifier_call_ids(trajectory: dict[str, Any]) -> frozenset[str]:
+    """The model calls the trajectory's verifier invocations own (`exclude_verifier_model_calls`)."""
+    return frozenset(
+        str(reference["model_call_id"])
+        for invocation in trajectory.get("verifier_invocations") or []
+        if isinstance(invocation, dict)
+        for reference in invocation.get("model_calls") or []
+        if isinstance(reference, dict) and reference.get("model_call_id")
+    )
 
-    A call is the agent's own when one of its turns binds it, when it continues a conversation the agent's turns own,
-    or when its model's chain holds no other conversation. A judge or user simulator on the agent's model server opens
-    another. A bound call needs no opening, so a row saved without request payloads keeps it.
+
+def _agent_call_test(
+    chain: Sequence[dict[str, Any]], owned_calls: Sequence[dict[str, Any]], verifier_call_ids: frozenset[str]
+) -> tuple[Callable[[dict[str, Any]], bool], Callable[[dict[str, Any]], Any]]:
+    """A test of whether a call is the agent's own, and the key of the conversation a call continues, over one chain.
+
+    A call a verifier invocation owns is never the agent's. Otherwise a call is the agent's own when one of its turns
+    binds it, when it continues a conversation the agent's turns own (`_same_conversation`), or when its model's chain
+    holds one conversation and no verifier call. A judge or user simulator on the agent's model server opens another.
+    A bound call needs no opening, so a row saved without request payloads keeps it. Each call's opening is read at
+    most once, and the agent's openings and the one-conversation answer are worked out once per chain.
     """
     owned_ids = {id(call) for call in owned_calls}
     heads: dict[int, Any] = {}
+    agent_openings: dict[Any, set[Any]] | None = None
+    one_conversation: bool | None = None
 
     def head(call: dict[str, Any]) -> Any:
         if id(call) not in heads:
             heads[id(call)] = _conversation_head(call)
         return heads[id(call)]
 
-    def same(call: dict[str, Any], other: dict[str, Any]) -> bool:
-        sessions = {call.get("session"), other.get("session")} - {None}
-        return head(call) is not None and head(call) == head(other) and len(sessions) <= 1
+    def is_verifier(call: dict[str, Any]) -> bool:
+        return call.get("model_call_id") is not None and str(call["model_call_id"]) in verifier_call_ids
 
     def is_agent(call: dict[str, Any]) -> bool:
-        return (
-            id(call) in owned_ids
-            or any(same(call, owned) for owned in owned_calls)
-            or all(same(call, other) for other in chain)
-        )
+        nonlocal agent_openings, one_conversation
+        if is_verifier(call):
+            return False
+        if id(call) in owned_ids:
+            return True
+        if agent_openings is None:
+            agent_openings = defaultdict(set)
+            for owned in owned_calls:
+                if (opening := head(owned)) is not None:
+                    agent_openings[opening].add(owned.get("session"))
+        opening, session = head(call), call.get("session")
+        sessions = agent_openings.get(opening) if opening is not None else None
+        if sessions is not None and (session is None or None in sessions or session in sessions):
+            return True
+        if one_conversation is None:
+            first = head(chain[0])
+            one_conversation = (
+                first is not None
+                and not any(is_verifier(other) for other in chain)
+                and all(head(other) == first for other in chain)
+                and len({other.get("session") for other in chain} - {None}) <= 1
+            )
+        return one_conversation
 
-    return is_agent, same
+    def conversation(call: dict[str, Any]) -> Any:
+        """Calls of another conversation share its opening and session; a call without an opening stands alone."""
+        opening = head(call)
+        return (opening, call.get("session")) if opening is not None else ("unknown", id(call))
+
+    return is_agent, conversation
 
 
 def _unexcused_ending(
-    chain: Sequence[dict[str, Any]], timed_out: bool, owned_calls: Sequence[dict[str, Any]]
+    chain: Sequence[dict[str, Any]],
+    timed_out: bool,
+    owned_calls: Sequence[dict[str, Any]],
+    verifier_call_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any] | None:
     """The failed call a chain ended on that the row's typed events do not account for, or None when they account for
     every failed ending.
@@ -972,26 +1011,26 @@ def _unexcused_ending(
     for call in [last] if ordered else chain:
         if _is_failed(call) and not _is_cancelled_cut(call):
             return call
-    is_agent, same = _agent_call_test(chain, owned_calls)
+    is_agent, conversation = _agent_call_test(chain, owned_calls, verifier_call_ids)
     try:
         if ordered:
             # The last call of the agent's own calls, and of each other conversation.
             agent_last: dict[str, Any] | None = None
-            others: list[dict[str, Any]] = []
+            others: dict[Any, dict[str, Any]] = {}
             for call in sorted(chain, key=_time_order):
                 if is_agent(call):
                     agent_last = call
                 else:
-                    others = [other for other in others if not same(other, call)] + [call]
-            endings = [agent_last, *others] if agent_last is not None else others
+                    others.pop(conversation(call), None)
+                    others[conversation(call)] = call
+            endings = [agent_last, *others.values()] if agent_last is not None else list(others.values())
         else:
             endings = list(chain)
+        answered = {conversation(call) for call in chain if _is_successful(call)}
         for call in endings:
             if not _is_failed(call) or (_is_cancelled_cut(call) and is_agent(call)):
                 continue
-            if _is_context_overflow_rejection(call) and any(
-                _is_successful(other) and same(other, call) for other in chain
-            ):
+            if _is_context_overflow_rejection(call) and conversation(call) in answered:
                 continue
             return call
     except PayloadUnavailable:
@@ -1013,7 +1052,12 @@ def _agent_models(owned: _CallBindings, calls: Sequence[dict[str, Any]], record:
     return frozenset({_model_key(call) for call in owned.matched_calls} | named)
 
 
-def _failed_endings(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> list[bool]:
+def _failed_endings(
+    calls: Sequence[dict[str, Any]],
+    record: dict[str, Any],
+    owned: _CallBindings,
+    verifier_call_ids: frozenset[str] = frozenset(),
+) -> list[bool]:
     """For each model chain that ended on a failed call, whether the row's typed events account for that call.
 
     A model whose conversations cannot be compared (a request the row only references, with no capture to read it
@@ -1026,26 +1070,37 @@ def _failed_endings(calls: Sequence[dict[str, Any]], record: dict[str, Any], own
         try:
             if _chain_ended_on_failure(chain):
                 endings.append(
-                    key in agent_models and _unexcused_ending(chain, timed_out, owned.matched_calls) is None
+                    key in agent_models
+                    and _unexcused_ending(chain, timed_out, owned.matched_calls, verifier_call_ids) is None
                 )
         except PayloadUnavailable:
             continue
     return endings
 
 
-def _ended_on_failed_call(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> bool:
+def _ended_on_failed_call(
+    calls: Sequence[dict[str, Any]],
+    record: dict[str, Any],
+    owned: _CallBindings,
+    verifier_call_ids: frozenset[str] = frozenset(),
+) -> bool:
     """Whether any model's own last call failed, as ``rollout_ended_on_failed_model_call`` would flag it: other than
     one the row's typed events account for, and leaving out a model whose conversations cannot be compared."""
-    return not all(_failed_endings(calls, record, owned))
+    return not all(_failed_endings(calls, record, owned, verifier_call_ids))
 
 
-def _ended_on_model_outcome(calls: Sequence[dict[str, Any]], record: dict[str, Any], owned: _CallBindings) -> bool:
+def _ended_on_model_outcome(
+    calls: Sequence[dict[str, Any]],
+    record: dict[str, Any],
+    owned: _CallBindings,
+    verifier_call_ids: frozenset[str] = frozenset(),
+) -> bool:
     """Whether the rollout ended on failed calls that the row's typed events all account for.
 
     A rollout with another model's untyped failed ending counts under ``ended_on_error`` only, so the two counts
     partition the rollouts that ended on a failed call.
     """
-    endings = _failed_endings(calls, record, owned)
+    endings = _failed_endings(calls, record, owned, verifier_call_ids)
     return bool(endings) and all(endings)
 
 
@@ -1078,6 +1133,7 @@ def _rollout_ended_on_failed_model_call(
     calls = _normalized_trajectory_calls(trajectory)
     owned = _bind_policy_call_views(trajectory, calls)[1]
     agent_models = _agent_models(owned, calls, record)
+    verifier_calls = _verifier_call_ids(trajectory)
     for key, chain in _model_chains(calls).items():
         try:
             if not _chain_ended_on_failure(chain):
@@ -1086,7 +1142,11 @@ def _rollout_ended_on_failed_model_call(
             unavailable = error
             continue
         # The call to report: the chain's last, or the failed ending of another conversation the events do not cover.
-        last = _unexcused_ending(chain, timed_out, owned.matched_calls) if key in agent_models else _last_call(chain)
+        last = (
+            _unexcused_ending(chain, timed_out, owned.matched_calls, verifier_calls)
+            if key in agent_models
+            else _last_call(chain)
+        )
         if last is None:
             continue
         findings.append(

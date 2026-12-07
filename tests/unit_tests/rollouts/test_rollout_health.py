@@ -2702,6 +2702,58 @@ def _referenced_call(call: dict, index: int) -> dict:
 _SIMULATOR_REF = {"type": "responses_api_models", "name": "user_simulator"}
 
 
+def test_a_verifier_owned_judge_call_sharing_the_agents_instructions_stays_flagged(tmp_path: Path) -> None:
+    """A judge on the agent's model server with the agent's own instructions and no session opens like the agent's
+    conversation. Its verifier invocation owns its calls, so its cancelled last call is never the agent's cut."""
+    opening = "You are a careful assistant."
+    agent = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "solve the task"}}
+    judge = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "grade this answer"}}
+    agent_first = _call(model_call_id="p1", started_at=1.0, **agent)
+    agent_cut = _call(model_call_id="p2", started_at=2.0, tokens_in=None, tokens_out=None, **agent, **BUDGET_CUT)
+    judge_first = _call(model_call_id="j1", started_at=3.0, response_id="r2", **judge)
+    judge_cut = _call(model_call_id="j2", started_at=4.0, tokens_in=None, tokens_out=None, **judge, **BUDGET_CUT)
+    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    record["ng_trajectory"]["verifier_invocations"] = [
+        {"invocation_id": "verify-0", "model_calls": [{"model_call_id": "j1"}, {"model_call_id": "j2"}]}
+    ]
+    calls = [agent_first, agent_cut, judge_first, judge_cut]
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    [finding] = [finding for finding in digest.findings if finding.check == "rollout_ended_on_failed_model_call"]
+    assert finding.detail["error_category"] == "cancelled"
+    assert digest.ended_on_error is True
+    assert digest.ended_on_model_outcome is False
+
+
+def test_the_exemption_compares_openings_linearly_on_a_long_unbound_chain(monkeypatch) -> None:
+    """A long chain with no bound calls, as a named-policy row has, is judged with a linear number of opening
+    comparisons: whether the chain holds one conversation is worked out once, not once per call."""
+    from nemo_gym.rollouts.health import checks
+
+    comparisons = []
+
+    class Opening:
+        def __init__(self, key: str) -> None:
+            self.key = key
+
+        def __eq__(self, other: object) -> bool:
+            comparisons.append(1)
+            return isinstance(other, Opening) and self.key == other.key
+
+        def __hash__(self) -> int:
+            return hash(self.key)
+
+    monkeypatch.setattr(checks, "_conversation_head", lambda call: Opening("agent"))
+    chain = [_call(model_call_id=f"c{index}", call_index=index, started_at=float(index)) for index in range(299)]
+    chain.append(
+        _call(model_call_id="cut", call_index=299, started_at=299.0, tokens_in=None, tokens_out=None, **BUDGET_CUT)
+    )
+
+    assert checks._unexcused_ending(chain, True, ()) is None
+    assert len(comparisons) <= 4 * len(chain)
+
+
 @pytest.mark.parametrize("judge_last", [True, False], ids=["judge-503-last", "judge-503-before-cut"])
 def test_an_unreadable_judge_request_never_hides_its_http_failure(tmp_path: Path, judge_last: bool) -> None:
     """The judge's request is only referenced and no capture holds it. The agent's timeout event never turns the
