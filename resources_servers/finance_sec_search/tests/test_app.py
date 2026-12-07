@@ -2328,3 +2328,135 @@ class TestRubricReward:
             "coverage/measured_tasks": 0,
             "coverage/fully_masked_tasks": 1,
         }
+
+
+class TestToolErrorAndRetrievalUsageHeaders:
+    """Observability headers attached by finance_sec_search HTTP middleware."""
+
+    def test_headers_for_unknown_tool_empty_search_and_retrieve_usage(self, tmp_path) -> None:
+        from fastapi.testclient import TestClient
+
+        from resources_servers.finance_sec_search.app import (
+            _RETRIEVAL_USAGE_HEADER,
+            _TOOL_ERROR_TYPE_HEADER,
+        )
+
+        tickers_file = tmp_path / "tickers.json"
+        tickers_file.write_text(json.dumps({"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}))
+        prompt_dir = Path(__file__).resolve().parents[1] / "prompt_templates"
+        server = FinanceAgentResourcesServer(
+            config=FinanceAgentResourcesServerConfig(
+                host="0.0.0.0",
+                port=8080,
+                entrypoint="",
+                name="finance_sec_search_test",
+                cache_dir=str(tmp_path),
+                use_cache=True,
+                judge_prompt_template_fpath=str(prompt_dir / "finance_sec_search_judge.yaml"),
+                retrieval_system_prompt_fpath=str(prompt_dir / "finance_sec_search_retrieval.yaml"),
+                retrieval_model_server=ModelServerRef(type="responses_api_models", name="ret_model"),
+            ),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        server._get_company_filings = AsyncMock(return_value={})
+        client = TestClient(server.setup_webserver())
+        assert client.post("/seed_session", json={}).status_code == 200
+
+        # Unknown tool -> invalid_tool
+        r_unknown = client.post("/not_a_tool", json={})
+        assert r_unknown.headers.get(_TOOL_ERROR_TYPE_HEADER) == "invalid_tool"
+
+        # Unknown ticker -> invalid_args
+        r_bad_ticker = client.post("/sec_filing_search", json={"ticker": "ZZZZZ"})
+        assert r_bad_ticker.headers.get(_TOOL_ERROR_TYPE_HEADER) == "invalid_args"
+
+        # Valid ticker with empty filings -> none (normal search result, not a tool error)
+        r_empty = client.post("/sec_filing_search", json={"ticker": "AAPL"})
+        assert r_empty.headers.get(_TOOL_ERROR_TYPE_HEADER) == "none"
+
+        # retrieve_information missing {{key}} -> tool_usage_error
+        r_no_braces = client.post("/retrieve_information", json={"prompt": "What is revenue?"})
+        assert r_no_braces.headers.get(_TOOL_ERROR_TYPE_HEADER) == "tool_usage_error"
+        assert _RETRIEVAL_USAGE_HEADER not in r_no_braces.headers
+
+        # retrieve_information with stored key -> emits retrieval usage header
+        session_id = next(iter(server._data_storage))
+        server._data_storage[session_id]["filing1"] = "Revenue was $391B."
+
+        ok_resp = MagicMock(ok=True, status=200)
+        ok_resp.read = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "id": "resp_ret_sec",
+                    "created_at": 1.0,
+                    "model": "ret_model",
+                    "object": "response",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "m1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "$391B", "annotations": []}],
+                        }
+                    ],
+                    "tools": [],
+                    "parallel_tool_calls": False,
+                    "tool_choice": "auto",
+                    "usage": {
+                        "input_tokens": 600,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens": 150,
+                        "output_tokens_details": {"reasoning_tokens": 90},
+                        "total_tokens": 750,
+                    },
+                }
+            ).encode()
+        )
+        server.server_client.post = AsyncMock(return_value=ok_resp)
+
+        r_ret = client.post("/retrieve_information", json={"prompt": "Read {{filing1}}"})
+        assert r_ret.status_code == 200
+        assert r_ret.headers.get(_TOOL_ERROR_TYPE_HEADER) == "none"
+        assert json.loads(r_ret.headers[_RETRIEVAL_USAGE_HEADER]) == {
+            "calls": 1,
+            "input_tokens": 600,
+            "output_tokens": 150,
+            "reasoning_tokens": 90,
+        }
+
+        # Truncated empty retrieval reply -> external_error, still records spent tokens
+        empty_resp = MagicMock(ok=True, status=200)
+        empty_resp.read = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "id": "resp_ret_empty",
+                    "created_at": 2.0,
+                    "model": "ret_model",
+                    "object": "response",
+                    "output": [],
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "tools": [],
+                    "parallel_tool_calls": False,
+                    "tool_choice": "auto",
+                    "usage": {
+                        "input_tokens": 700,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens": 1024,
+                        "output_tokens_details": {"reasoning_tokens": None},
+                        "total_tokens": 1724,
+                    },
+                }
+            ).encode()
+        )
+        server.server_client.post = AsyncMock(return_value=empty_resp)
+
+        r_trunc = client.post("/retrieve_information", json={"prompt": "Read {{filing1}}"})
+        assert r_trunc.headers.get(_TOOL_ERROR_TYPE_HEADER) == "external_error"
+        assert json.loads(r_trunc.headers[_RETRIEVAL_USAGE_HEADER]) == {
+            "calls": 1,
+            "input_tokens": 700,
+            "output_tokens": 1024,
+            "reasoning_tokens": None,
+        }

@@ -1829,3 +1829,307 @@ class TestResourcesServerRetries:
         with pytest.raises(ClientResponseError, match="^502"):
             await agent._post_resources_server("/verify", {}, {})
         assert agent.server_client.post.await_count == 1
+
+
+class TestObservabilityAndTokenAccounting:
+    """Shadow-mode tool error classification and main-vs-retrieval token accounting."""
+
+    def test_validate_args_against_schema(self) -> None:
+        from responses_api_agents.finance_agent.app import _validate_args_against_schema
+
+        schema = {
+            "type": "object",
+            "required": ["ticker", "limit"],
+            "properties": {
+                "ticker": {"type": "string"},
+                "limit": {"type": "integer"},
+                "forms": {"type": "array", "items": {"type": "string"}},
+                "mode": {"type": "string", "enum": ["fast", "deep"]},
+                "opt": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            },
+        }
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": 5, "opt": None}, schema) is None
+        assert _validate_args_against_schema({"ticker": "AAPL"}, schema) is not None  # missing required
+        assert _validate_args_against_schema({"ticker": None, "limit": 5}, schema) is not None  # null required
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": "5"}, schema) is not None  # wrong type
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": True}, schema) is not None  # bool != int
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": 5, "extra": 1}, schema) is not None
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": 5, "mode": "bad"}, schema) is not None
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": 5, "forms": [123]}, schema) is not None
+        assert _validate_args_against_schema(["not", "a", "dict"], schema) is not None
+
+        open_schema = {**schema, "additionalProperties": True}
+        assert _validate_args_against_schema({"ticker": "AAPL", "limit": 5, "extra": 1}, open_schema) is None
+
+    @pytest.mark.asyncio
+    async def test_shadow_observability_separates_agent_and_retrieval_tokens_and_classifies_errors(self) -> None:
+        from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
+        from responses_api_agents.finance_agent.app import (
+            _RETRIEVAL_USAGE_HEADER,
+            _TOOL_ERROR_TYPE_HEADER,
+            FinanceAgentRunRequest,
+            compute_rollout_observability,
+        )
+
+        agent, _ = _make_agent_and_client()
+        tools = [
+            {
+                "type": "function",
+                "name": "retrieve_information",
+                "strict": False,
+                "parameters": {
+                    "type": "object",
+                    "required": ["prompt"],
+                    "properties": {"prompt": {"type": "string"}},
+                },
+            },
+            {
+                "type": "function",
+                "name": "edgar_search",
+                "strict": False,
+                "parameters": {
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {"query": {"type": "string"}},
+                },
+            },
+            {
+                "type": "function",
+                "name": "submit_final_result",
+                "strict": False,
+                "parameters": {
+                    "type": "object",
+                    "required": ["final_result"],
+                    "properties": {"final_result": {"type": "string"}},
+                },
+            },
+        ]
+
+        # Turn 1: undeclared tool + invalid JSON args + schema-mismatched call + unknown server error
+        turn1 = {
+            "id": "resp_1",
+            "created_at": 1.0,
+            "model": "test-model",
+            "object": "response",
+            "output": [
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_undeclared",
+                    "name": "nonexistent_tool",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_2",
+                    "call_id": "call_bad_json",
+                    "name": "edgar_search",
+                    "arguments": "{bad json",
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_3",
+                    "call_id": "call_usage_err",
+                    "name": "retrieve_information",
+                    "arguments": json.dumps({"prompt": "missing braces"}),
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_4",
+                    "call_id": "call_unknown_err",
+                    "name": "edgar_search",
+                    "arguments": json.dumps({"query": "AAPL"}),
+                },
+            ],
+            "tools": tools,
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 60,
+                "output_tokens_details": {"reasoning_tokens": 40},
+                "total_tokens": 160,
+            },
+        }
+        # Turn 2: two retrieval calls (with retrieval usage headers) + leaked markup text + submit_final_result
+        turn2 = {
+            "id": "resp_2",
+            "created_at": 2.0,
+            "model": "test-model",
+            "object": "response",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "<tool_call>oops</tool_call>", "annotations": []}],
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_5",
+                    "call_id": "call_ret_1",
+                    "name": "retrieve_information",
+                    "arguments": json.dumps({"prompt": "Read {{doc1}}"}),
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_6",
+                    "call_id": "call_ret_2",
+                    "name": "retrieve_information",
+                    "arguments": json.dumps({"prompt": "Read {{doc2}}"}),
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_7",
+                    "call_id": "call_done",
+                    "name": "submit_final_result",
+                    "arguments": json.dumps({"final_result": "$10B"}),
+                },
+            ],
+            "tools": tools,
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "usage": {
+                "input_tokens": 200,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 80,
+                "output_tokens_details": {"reasoning_tokens": 50},
+                "total_tokens": 280,
+            },
+        }
+
+        def _tool_reply(body_str: str, *, error_type: str, retrieval_usage: dict | None = None) -> MagicMock:
+            resp = MagicMock()
+            resp.ok = True
+            resp.status = 200
+            resp.cookies = {}
+            headers = {_TOOL_ERROR_TYPE_HEADER: error_type}
+            if retrieval_usage is not None:
+                headers[_RETRIEVAL_USAGE_HEADER] = json.dumps(retrieval_usage)
+            resp.headers = headers
+            resp.content = MagicMock()
+            resp.content.read = AsyncMock(return_value=body_str.encode())
+            return resp
+
+        model_replies = iter([_dotjson_mock(turn1), _dotjson_mock(turn2)])
+        tool_replies = iter(
+            [
+                _tool_reply(json.dumps({"results": "ERROR: missing key"}), error_type="tool_usage_error"),
+                _tool_reply(
+                    json.dumps({"results": json.dumps({"error": "weird failure"})}), error_type="unknown_error"
+                ),
+                _tool_reply(
+                    json.dumps({"results": "extracted 1"}),
+                    error_type="none",
+                    retrieval_usage={"calls": 1, "input_tokens": 500, "output_tokens": 120, "reasoning_tokens": 80},
+                ),
+                _tool_reply(
+                    json.dumps({"results": "extracted 2"}),
+                    error_type="none",
+                    retrieval_usage={"calls": 1, "input_tokens": 400, "output_tokens": 90, "reasoning_tokens": 30},
+                ),
+                _tool_reply(json.dumps({"results": json.dumps({"success": True})}), error_type="none"),
+            ]
+        )
+
+        async def _fake_post(server_name, url_path, json=None, cookies=None):
+            if url_path == "/v1/responses":
+                if server_name == agent.config.name:
+                    # Simulate self-call inside run() by directly executing agent.responses()
+                    req = MagicMock()
+                    req.cookies = cookies or {}
+                    req.headers = {}
+                    res = MagicMock()
+                    res.set_cookie = MagicMock()
+                    out = await agent.responses(req, res, json)
+                    return _dotjson_mock(out.model_dump(mode="json"))
+                return next(model_replies)
+            if url_path == "/seed_session":
+                return _dotjson_mock({})
+            if url_path == "/verify":
+                return _dotjson_mock({**json, "reward": 1.0})
+            return next(tool_replies)
+
+        agent.server_client.post = AsyncMock(side_effect=_fake_post)
+
+        run_req = FinanceAgentRunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(
+                model="test-model",
+                input="What was revenue?",
+                tools=tools,
+            )
+        )
+        request = MagicMock()
+        request.cookies = {}
+        result = await agent.run(request, run_req)
+
+        # Shadow mode: reward is untouched
+        assert result.reward == 1.0
+        # Tool errors classified cleanly
+        assert result.tool_calls_total == 7
+        assert result.tool_err_invalid_tool == 1
+        assert result.tool_err_invalid_args == 1
+        assert result.tool_err_usage == 1
+        assert result.tool_err_unknown == 1
+        assert result.tool_err_external == 0
+        assert result.tool_err_budget_limit == 0
+        # unknown_error is excluded from model error total (fail-safe)
+        assert result.tool_err_model_total == 3
+        assert result.has_model_tool_error is True
+        assert result.has_unknown_tool_error is True
+        assert result.positive_reward_with_model_tool_error is True
+        assert result.tool_call_markup_leak_turns == 1
+
+        # Main agent tokens strictly exclude retrieval LLM tokens
+        assert result.agent_input_tokens == 300
+        assert result.agent_output_tokens == 140
+        assert result.agent_reasoning_tokens == 90
+        assert result.agent_non_reasoning_tokens == 50
+        assert result.agent_reasoning_tokens_available is True
+
+        # Retrieval tokens accumulated separately
+        assert result.retrieval_calls == 2
+        assert result.retrieval_input_tokens == 900
+        assert result.retrieval_output_tokens == 210
+        assert result.retrieval_reasoning_tokens == 110
+        assert result.retrieval_non_reasoning_tokens == 100
+        assert result.retrieval_reasoning_tokens_available is True
+
+        # When reasoning_tokens is omitted (None), *_reasoning_tokens_available stays False
+        no_reas_response = NeMoGymResponse(
+            id="resp_nr",
+            created_at=0.0,
+            model="m",
+            object="response",
+            output=[],
+            tools=[],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            usage={
+                "input_tokens": 50,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 25,
+                "output_tokens_details": {"reasoning_tokens": None},
+                "total_tokens": 75,
+            },
+            metadata={
+                "retrieval_usage": json.dumps(
+                    {
+                        "calls": 1,
+                        "input_tokens": 100,
+                        "output_tokens": 40,
+                        "reasoning_tokens": 0,
+                        "reasoning_tokens_available": False,
+                    }
+                )
+            },
+        )
+        obs = compute_rollout_observability(no_reas_response, reward=0.0)
+        assert obs["agent_reasoning_tokens_available"] is False
+        assert obs["agent_reasoning_tokens"] == 0
+        assert obs["agent_non_reasoning_tokens"] == 25
+        assert obs["retrieval_reasoning_tokens_available"] is False
+        assert obs["retrieval_reasoning_tokens"] == 0
+        assert obs["retrieval_non_reasoning_tokens"] == 40

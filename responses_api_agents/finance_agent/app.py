@@ -33,9 +33,9 @@ import logging
 import re
 import time
 from enum import Enum
-from typing import Any, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientResponseError
 from fastapi import Request, Response
 from pydantic import ConfigDict, Field
 
@@ -133,6 +133,300 @@ class ErrorCause(str, Enum):
     MODEL_CALL_FAILED = "model_call_failed"
     CONTEXT_OVERFLOW = "context_overflow"
     TOOL_ABORTED = "tool_aborted"
+
+
+class ToolErrorType(str, Enum):
+    """Rule-based classification of tool call errors for RL/eval observability.
+
+    Unrecognized errors fall back to ``UNKNOWN_ERROR`` (fail-safe: monitored, never
+    misattributed as a model schema mistake).
+    """
+
+    NONE = "none"
+    INVALID_TOOL = "invalid_tool"
+    INVALID_ARGS = "invalid_args"
+    TOOL_USAGE_ERROR = "tool_usage_error"
+    EXTERNAL_ERROR = "external_error"
+    BUDGET_LIMIT = "budget_limit"
+    UNKNOWN_ERROR = "unknown_error"
+
+
+_TOOL_ERROR_HEADER = "x-nemo-gym-tool-error"
+_TOOL_ERROR_TYPE_HEADER = "x-nemo-gym-tool-error-type"
+_RETRIEVAL_USAGE_HEADER = "x-nemo-gym-retrieval-usage"
+_VALID_TOOL_ERROR_TYPES = frozenset(member.value for member in ToolErrorType)
+_TOOL_MARKUP_LEAK_RE = re.compile(r"</?(?:tool_call|parameter)\b", re.IGNORECASE)
+
+
+def _extract_declared_tool_schemas(tools: Any) -> Dict[Tuple[Optional[str], str], Dict[str, Any]]:
+    """Map ``(namespace, tool_name)`` to each declared function tool's JSON Schema."""
+    schemas: Dict[Tuple[Optional[str], str], Dict[str, Any]] = {}
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        if tool.get("type") == "function" and isinstance(tool.get("name"), str):
+            params = tool.get("parameters")
+            schemas[(None, tool["name"])] = params if isinstance(params, dict) else {}
+        elif tool.get("type") == "namespace" and isinstance(tool.get("name"), str):
+            ns = tool["name"]
+            for function in tool.get("tools") or []:
+                if (
+                    isinstance(function, dict)
+                    and function.get("type") == "function"
+                    and isinstance(function.get("name"), str)
+                ):
+                    params = function.get("parameters")
+                    schemas[(ns, function["name"])] = params if isinstance(params, dict) else {}
+    return schemas
+
+
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "object":
+        return isinstance(value, dict)
+    if expected_type == "null":
+        return value is None
+    return True
+
+
+def _matches_property_schema(value: Any, prop_schema: Dict[str, Any]) -> bool:
+    if "anyOf" in prop_schema and isinstance(prop_schema["anyOf"], list):
+        return any(
+            isinstance(branch, dict) and _matches_property_schema(value, branch) for branch in prop_schema["anyOf"]
+        )
+    if "oneOf" in prop_schema and isinstance(prop_schema["oneOf"], list):
+        return any(
+            isinstance(branch, dict) and _matches_property_schema(value, branch) for branch in prop_schema["oneOf"]
+        )
+    schema_type = prop_schema.get("type")
+    if isinstance(schema_type, str):
+        if not _matches_json_type(value, schema_type):
+            return False
+    elif isinstance(schema_type, list):
+        if not any(isinstance(t, str) and _matches_json_type(value, t) for t in schema_type):
+            return False
+    if "enum" in prop_schema and isinstance(prop_schema["enum"], list):
+        if value not in prop_schema["enum"]:
+            return False
+    if isinstance(value, list) and isinstance(prop_schema.get("items"), dict):
+        item_schema = prop_schema["items"]
+        if any(not _matches_property_schema(item, item_schema) for item in value):
+            return False
+    return True
+
+
+def _validate_args_against_schema(args: Any, schema: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Validate decoded tool arguments against a function tool's JSON Schema.
+
+    Returns a short diagnostic reason when invalid, or ``None`` when valid (or when
+    the tool declares an empty/unconstrained schema).
+    """
+    if not isinstance(args, dict):
+        return "arguments must be a JSON object"
+    if not schema or not isinstance(schema, dict):
+        return None
+
+    properties = schema.get("properties")
+    prop_map = properties if isinstance(properties, dict) else {}
+
+    required = schema.get("required")
+    if isinstance(required, list):
+        for key in required:
+            if not isinstance(key, str):
+                continue
+            if key not in args:
+                return f"missing required argument '{key}'"
+            if args[key] is None and key in prop_map and isinstance(prop_map[key], dict):
+                if not _matches_property_schema(None, prop_map[key]):
+                    return f"required argument '{key}' cannot be null"
+
+    if prop_map and schema.get("additionalProperties") is not True:
+        for key in args:
+            if key not in prop_map:
+                return f"unexpected argument '{key}'"
+
+    for key, val in args.items():
+        prop_schema = prop_map.get(key)
+        if not isinstance(prop_schema, dict):
+            continue
+        if not _matches_property_schema(val, prop_schema):
+            return f"argument '{key}' does not match declared schema"
+    return None
+
+
+def _parse_retrieval_usage_header(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Decode per-call retrieval token usage emitted via ``x-nemo-gym-retrieval-usage``."""
+    if not raw:
+        return None
+    payload = _decoded_object(raw)
+    if payload is None:
+        return None
+    calls = payload.get("calls", 1)
+    inp = payload.get("input_tokens")
+    outp = payload.get("output_tokens")
+    reas = payload.get("reasoning_tokens")
+    if not isinstance(calls, int) or isinstance(calls, bool) or calls <= 0:
+        return None
+    if not isinstance(inp, int) or isinstance(inp, bool):
+        inp = 0
+    if not isinstance(outp, int) or isinstance(outp, bool):
+        outp = 0
+    if reas is not None and (not isinstance(reas, int) or isinstance(reas, bool)):
+        reas = None
+    return {
+        "calls": calls,
+        "input_tokens": max(0, inp),
+        "output_tokens": max(0, outp),
+        "reasoning_tokens": max(0, reas) if reas is not None else None,
+    }
+
+
+def _accumulate_retrieval_usage(acc: Optional[Dict[str, Any]], delta: Dict[str, Any]) -> Dict[str, Any]:
+    """Sum retrieval LLM token usage across ``retrieve_information`` calls in one rollout."""
+    if acc is None:
+        reas = delta["reasoning_tokens"]
+        return {
+            "calls": delta["calls"],
+            "input_tokens": delta["input_tokens"],
+            "output_tokens": delta["output_tokens"],
+            "reasoning_tokens": reas if reas is not None else 0,
+            "reasoning_tokens_available": reas is not None,
+        }
+    reas = delta["reasoning_tokens"]
+    available = bool(acc["reasoning_tokens_available"]) and (reas is not None)
+    return {
+        "calls": acc["calls"] + delta["calls"],
+        "input_tokens": acc["input_tokens"] + delta["input_tokens"],
+        "output_tokens": acc["output_tokens"] + delta["output_tokens"],
+        "reasoning_tokens": (acc["reasoning_tokens"] + reas) if available else 0,
+        "reasoning_tokens_available": available,
+    }
+
+
+def _count_tool_call_markup_leaks(outputs: List[Any]) -> int:
+    """Count assistant text turns that leaked raw tool-call markup into plain text."""
+    leaks = 0
+    for item in outputs:
+        if getattr(item, "type", None) != "message" or getattr(item, "role", None) != "assistant":
+            continue
+        text = "".join(
+            getattr(part, "text", "") or ""
+            for part in (getattr(item, "content", None) or [])
+            if isinstance(getattr(part, "text", None), str)
+        )
+        if text and _TOOL_MARKUP_LEAK_RE.search(text):
+            leaks += 1
+    return leaks
+
+
+def compute_rollout_observability(response: NeMoGymResponse, reward: float) -> Dict[str, Any]:
+    """Build flat numeric/boolean observability fields for NeMo-RL and Gym metrics.
+
+    Every rollout emits the exact same key set (defaulting to 0 / False) so trainers
+    that inspect only the first rollout's keys (e.g. NeMo-RL rollout_manager) never
+    drop a metric on clean batches. Main-agent token counts come strictly from
+    ``response.usage``; ``retrieve_information`` tokens are tracked separately via
+    ``response.metadata["retrieval_usage"]``.
+    """
+    outputs = list(getattr(response, "output", None) or [])
+    metadata = getattr(response, "metadata", None) or {}
+
+    tool_calls_total = sum(1 for item in outputs if getattr(item, "type", None) == "function_call")
+    markup_leaks = _count_tool_call_markup_leaks(outputs)
+
+    error_counts = {
+        ToolErrorType.INVALID_TOOL.value: 0,
+        ToolErrorType.INVALID_ARGS.value: 0,
+        ToolErrorType.TOOL_USAGE_ERROR.value: 0,
+        ToolErrorType.EXTERNAL_ERROR.value: 0,
+        ToolErrorType.BUDGET_LIMIT.value: 0,
+        ToolErrorType.UNKNOWN_ERROR.value: 0,
+    }
+    raw_error_types = metadata.get("tool_call_error_types")
+    parsed_error_types = _decoded_object(raw_error_types) if isinstance(raw_error_types, str) else None
+    if parsed_error_types:
+        for err_type in parsed_error_types.values():
+            if err_type in error_counts:
+                error_counts[err_type] += 1
+            elif isinstance(err_type, str) and err_type != ToolErrorType.NONE.value:
+                error_counts[ToolErrorType.UNKNOWN_ERROR.value] += 1
+
+    model_err_total = (
+        error_counts[ToolErrorType.INVALID_TOOL.value]
+        + error_counts[ToolErrorType.INVALID_ARGS.value]
+        + error_counts[ToolErrorType.TOOL_USAGE_ERROR.value]
+    )
+
+    # Main agent token usage (excludes retrieve_information LLM calls).
+    usage = getattr(response, "usage", None)
+    agent_input_tokens = int(getattr(usage, "input_tokens", 0) or 0) if usage is not None else 0
+    agent_output_tokens = int(getattr(usage, "output_tokens", 0) or 0) if usage is not None else 0
+    output_details = getattr(usage, "output_tokens_details", None) if usage is not None else None
+    raw_agent_reasoning = getattr(output_details, "reasoning_tokens", None) if output_details is not None else None
+    agent_reasoning_available = raw_agent_reasoning is not None
+    agent_reasoning_tokens = int(raw_agent_reasoning) if agent_reasoning_available else 0
+    agent_non_reasoning_tokens = (
+        max(0, agent_output_tokens - agent_reasoning_tokens) if agent_reasoning_available else agent_output_tokens
+    )
+
+    # Retrieval LLM token usage (retrieve_information only, separated from main agent).
+    raw_retrieval = metadata.get("retrieval_usage")
+    parsed_retrieval = _decoded_object(raw_retrieval) if isinstance(raw_retrieval, str) else None
+    if parsed_retrieval:
+        retrieval_calls = int(parsed_retrieval.get("calls") or 0)
+        retrieval_input_tokens = int(parsed_retrieval.get("input_tokens") or 0)
+        retrieval_output_tokens = int(parsed_retrieval.get("output_tokens") or 0)
+        retrieval_reasoning_available = bool(parsed_retrieval.get("reasoning_tokens_available"))
+        retrieval_reasoning_tokens = (
+            int(parsed_retrieval.get("reasoning_tokens") or 0) if retrieval_reasoning_available else 0
+        )
+        retrieval_non_reasoning_tokens = (
+            max(0, retrieval_output_tokens - retrieval_reasoning_tokens)
+            if retrieval_reasoning_available
+            else retrieval_output_tokens
+        )
+    else:
+        retrieval_calls = 0
+        retrieval_input_tokens = 0
+        retrieval_output_tokens = 0
+        retrieval_reasoning_tokens = 0
+        retrieval_non_reasoning_tokens = 0
+        retrieval_reasoning_available = False
+
+    return {
+        "tool_calls_total": tool_calls_total,
+        "tool_err_invalid_tool": error_counts[ToolErrorType.INVALID_TOOL.value],
+        "tool_err_invalid_args": error_counts[ToolErrorType.INVALID_ARGS.value],
+        "tool_err_usage": error_counts[ToolErrorType.TOOL_USAGE_ERROR.value],
+        "tool_err_external": error_counts[ToolErrorType.EXTERNAL_ERROR.value],
+        "tool_err_budget_limit": error_counts[ToolErrorType.BUDGET_LIMIT.value],
+        "tool_err_unknown": error_counts[ToolErrorType.UNKNOWN_ERROR.value],
+        "tool_err_model_total": model_err_total,
+        "has_model_tool_error": model_err_total > 0,
+        "has_unknown_tool_error": error_counts[ToolErrorType.UNKNOWN_ERROR.value] > 0,
+        "positive_reward_with_model_tool_error": (reward > 0.0) and (model_err_total > 0),
+        "tool_call_markup_leak_turns": markup_leaks,
+        "agent_input_tokens": agent_input_tokens,
+        "agent_output_tokens": agent_output_tokens,
+        "agent_reasoning_tokens": agent_reasoning_tokens,
+        "agent_non_reasoning_tokens": agent_non_reasoning_tokens,
+        "agent_reasoning_tokens_available": agent_reasoning_available,
+        "retrieval_calls": retrieval_calls,
+        "retrieval_input_tokens": retrieval_input_tokens,
+        "retrieval_output_tokens": retrieval_output_tokens,
+        "retrieval_reasoning_tokens": retrieval_reasoning_tokens,
+        "retrieval_non_reasoning_tokens": retrieval_non_reasoning_tokens,
+        "retrieval_reasoning_tokens_available": retrieval_reasoning_available,
+    }
 
 
 class FinanceAgentConfig(BaseResponsesAPIAgentConfig):
@@ -245,6 +539,35 @@ class FinanceAgentVerifyRequest(BaseVerifyRequest):
 class FinanceAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
 
+    # Tool-call error observability (shadow mode; does not modify reward).
+    tool_calls_total: int = 0
+    tool_err_invalid_tool: int = 0
+    tool_err_invalid_args: int = 0
+    tool_err_usage: int = 0
+    tool_err_external: int = 0
+    tool_err_budget_limit: int = 0
+    tool_err_unknown: int = 0
+    tool_err_model_total: int = 0
+    has_model_tool_error: bool = False
+    has_unknown_tool_error: bool = False
+    positive_reward_with_model_tool_error: bool = False
+    tool_call_markup_leak_turns: int = 0
+
+    # Main agent token usage (policy turns only; excludes retrieve_information).
+    agent_input_tokens: int = 0
+    agent_output_tokens: int = 0
+    agent_reasoning_tokens: int = 0
+    agent_non_reasoning_tokens: int = 0
+    agent_reasoning_tokens_available: bool = False
+
+    # Retrieval LLM token usage (retrieve_information only; separated from agent_*).
+    retrieval_calls: int = 0
+    retrieval_input_tokens: int = 0
+    retrieval_output_tokens: int = 0
+    retrieval_reasoning_tokens: int = 0
+    retrieval_non_reasoning_tokens: int = 0
+    retrieval_reasoning_tokens_available: bool = False
+
 
 class FinanceAgent(SimpleResponsesAPIAgent):
     config: FinanceAgentConfig
@@ -341,7 +664,8 @@ class FinanceAgent(SimpleResponsesAPIAgent):
         output_function_call: NeMoGymResponseFunctionToolCall,
         cookies: Any,
         declared_tools: List[Tuple[Optional[str], str]],
-    ) -> Tuple[str, Any, Optional[bool]]:
+        declared_tool_schemas: Optional[Dict[Tuple[Optional[str], str], Dict[str, Any]]] = None,
+    ) -> Tuple[str, Any, Optional[bool], str, Optional[Dict[str, Any]]]:
         """Execute one tool call and render failures as tool outputs.
 
         Only the request's function tools run, each named by its namespace and name: the resources server
@@ -354,25 +678,67 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             tool_output = (
                 error if self.config.tool_error_observation == "error_prefix" else json.dumps({"error": error})
             )
-            return tool_output, None, True if self.config.tool_error_observation == "error_prefix" else None
+            return (
+                tool_output,
+                None,
+                True if self.config.tool_error_observation == "error_prefix" else None,
+                ToolErrorType.INVALID_TOOL.value,
+                None,
+            )
 
         response_cookies = None
         is_error = None
+        error_type = ToolErrorType.NONE.value
+        retrieval_usage: Optional[Dict[str, Any]] = None
+        schema_error: Optional[str] = None
+        http_status: Optional[int] = None
+        header_error_type: Optional[str] = None
         try:
+            parsed_args = json.loads(output_function_call.arguments)
+            schema = (declared_tool_schemas or {}).get(tool)
+            schema_error = _validate_args_against_schema(parsed_args, schema)
             coro = self.server_client.post(
                 server_name=self.config.resources_server.name,
                 url_path=f"/{output_function_call.name}",
-                json=json.loads(output_function_call.arguments),
+                json=parsed_args,
                 cookies=cookies,
             )
             api_response = await asyncio.wait_for(coro, timeout=self.config.tool_call_timeout)
             response_cookies = api_response.cookies
+            raw_status = getattr(api_response, "status", None)
+            http_status = raw_status if isinstance(raw_status, int) and not isinstance(raw_status, bool) else None
+            headers = getattr(api_response, "headers", None) or {}
+            retrieval_usage = _parse_retrieval_usage_header(headers.get(_RETRIEVAL_USAGE_HEADER))
+            raw_error_type = headers.get(_TOOL_ERROR_TYPE_HEADER)
+            if raw_error_type in _VALID_TOOL_ERROR_TYPES:
+                header_error_type = raw_error_type
             if self.config.raise_on_tool_http_error:
                 await raise_for_status(api_response)
             tool_output = (await api_response.content.read()).decode()
-            error_header = api_response.headers.get("x-nemo-gym-tool-error")
+            error_header = headers.get(_TOOL_ERROR_HEADER)
             if error_header in ("true", "false"):
                 is_error = error_header == "true"
+
+            if header_error_type is not None:
+                error_type = header_error_type
+                if schema_error is not None and error_type in (
+                    ToolErrorType.NONE.value,
+                    ToolErrorType.UNKNOWN_ERROR.value,
+                    ToolErrorType.TOOL_USAGE_ERROR.value,
+                ):
+                    error_type = ToolErrorType.INVALID_ARGS.value
+            elif http_status == 422:
+                error_type = ToolErrorType.INVALID_ARGS.value
+            elif http_status == 404:
+                error_type = ToolErrorType.INVALID_TOOL.value
+            elif http_status is not None and (http_status >= 500 or http_status == 429):
+                error_type = ToolErrorType.EXTERNAL_ERROR.value
+            elif schema_error is not None:
+                error_type = ToolErrorType.INVALID_ARGS.value
+            elif self._tool_error_message(tool_output, is_error=is_error) is not None:
+                error_type = ToolErrorType.UNKNOWN_ERROR.value
+            else:
+                error_type = ToolErrorType.NONE.value
         except asyncio.TimeoutError:
             logger.warning(
                 "Tool call '%s' timed out after %ss",
@@ -387,6 +753,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 error if self.config.tool_error_observation == "error_prefix" else json.dumps({"error": error})
             )
             is_error = True if self.config.tool_error_observation == "error_prefix" else None
+            error_type = ToolErrorType.EXTERNAL_ERROR.value
         except Exception as e:
             logger.error(
                 "Tool call '%s' failed: %s: %s",
@@ -402,7 +769,25 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 error if self.config.tool_error_observation == "error_prefix" else json.dumps({"error": error})
             )
             is_error = True if self.config.tool_error_observation == "error_prefix" else None
-        return tool_output, response_cookies, is_error
+            if header_error_type is not None:
+                error_type = header_error_type
+            elif isinstance(e, (json.JSONDecodeError, TypeError)):
+                error_type = ToolErrorType.INVALID_ARGS.value
+            elif http_status == 422 or (isinstance(e, ClientResponseError) and e.status == 422):
+                error_type = ToolErrorType.INVALID_ARGS.value
+            elif http_status == 404 or (isinstance(e, ClientResponseError) and e.status == 404):
+                error_type = ToolErrorType.INVALID_TOOL.value
+            elif (
+                (http_status is not None and (http_status >= 500 or http_status == 429))
+                or (isinstance(e, ClientResponseError) and (e.status >= 500 or e.status == 429))
+                or isinstance(e, (ClientError, OSError))
+            ):
+                error_type = ToolErrorType.EXTERNAL_ERROR.value
+            elif schema_error is not None:
+                error_type = ToolErrorType.INVALID_ARGS.value
+            else:
+                error_type = ToolErrorType.UNKNOWN_ERROR.value
+        return tool_output, response_cookies, is_error, error_type, retrieval_usage
 
     @staticmethod
     def _merge_cookies(cookies: Any, updates: List[Any]) -> Any:
@@ -430,9 +815,12 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             for function in tool.get("tools") or []
             if function.get("type") == "function"
         ]
+        declared_tool_schemas = _extract_declared_tool_schemas(body.tools)
 
         new_outputs: List[Any] = []
         tool_call_error_status: dict[str, bool] = {}
+        tool_call_error_types: dict[str, str] = {}
+        retrieval_usage_acc: Optional[Dict[str, Any]] = None
         final_model_turn_start = 0
         usage = None
         step = 0
@@ -546,15 +934,27 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             aborted = False
             if self.config.tool_call_execution == "concurrent":
                 results = await asyncio.gather(
-                    *(self._execute_tool_call(call, resources_server_cookies, declared_tools) for call in all_fn_calls)
+                    *(
+                        self._execute_tool_call(call, resources_server_cookies, declared_tools, declared_tool_schemas)
+                        for call in all_fn_calls
+                    )
                 )
                 resources_server_cookies = self._merge_cookies(
                     resources_server_cookies,
-                    [cookies for _, cookies, _ in results],
+                    [cookies for _, cookies, _, _, _ in results],
                 )
-                for output_function_call, (tool_output, _, is_error) in zip(all_fn_calls, results):
+                for output_function_call, (
+                    tool_output,
+                    _,
+                    is_error,
+                    call_error_type,
+                    call_retrieval_usage,
+                ) in zip(all_fn_calls, results):
                     if is_error is not None:
                         tool_call_error_status[output_function_call.call_id] = is_error
+                    tool_call_error_types[output_function_call.call_id] = call_error_type
+                    if call_retrieval_usage is not None:
+                        retrieval_usage_acc = _accumulate_retrieval_usage(retrieval_usage_acc, call_retrieval_usage)
                     new_outputs.append(
                         NeMoGymFunctionCallOutput(
                             type="function_call_output",
@@ -571,14 +971,14 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                         not self.config.done_tool_requires_success
                         or self._tool_error_message(tool_output, is_error=is_error) is None
                     )
-                    for call, (tool_output, _, is_error) in zip(all_fn_calls, results)
+                    for call, (tool_output, _, is_error, _, _) in zip(all_fn_calls, results)
                 )
                 if done:
                     stop_reason = StopReason.DONE_TOOL
                 else:
                     aborted = any(
                         self._aborting_error_type(tool_output, is_error=is_error)
-                        for tool_output, _, is_error in results
+                        for tool_output, _, is_error, _, _ in results
                     )
                     if aborted:
                         stop_reason = StopReason.ERROR
@@ -589,15 +989,25 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 continue
 
             for output_function_call in all_fn_calls:
-                tool_output, response_cookies, is_error = await self._execute_tool_call(
+                (
+                    tool_output,
+                    response_cookies,
+                    is_error,
+                    call_error_type,
+                    call_retrieval_usage,
+                ) = await self._execute_tool_call(
                     output_function_call,
                     resources_server_cookies,
                     declared_tools,
+                    declared_tool_schemas,
                 )
                 if response_cookies is not None:
                     resources_server_cookies = response_cookies
                 if is_error is not None:
                     tool_call_error_status[output_function_call.call_id] = is_error
+                tool_call_error_types[output_function_call.call_id] = call_error_type
+                if call_retrieval_usage is not None:
+                    retrieval_usage_acc = _accumulate_retrieval_usage(retrieval_usage_acc, call_retrieval_usage)
 
                 tool_response = NeMoGymFunctionCallOutput(
                     type="function_call_output",
@@ -677,9 +1087,18 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             # Keep explicit provenance for stateless reverification without
             # adding fields to the shared Responses API tool-output type.
             last_model_response.metadata["tool_call_error_status"] = json.dumps(tool_call_error_status)
+        if tool_call_error_types:
+            last_model_response.metadata["tool_call_error_types"] = json.dumps(tool_call_error_types)
+        if retrieval_usage_acc is not None:
+            last_model_response.metadata["retrieval_usage"] = json.dumps(retrieval_usage_acc)
         if stop_reason is StopReason.ASSISTANT_MESSAGE:
             last_model_response.metadata["final_model_turn_start"] = str(final_model_turn_start)
         return last_model_response
+
+    @staticmethod
+    def _attach_observability(verify_response: FinanceAgentVerifyResponse) -> FinanceAgentVerifyResponse:
+        obs = compute_rollout_observability(verify_response.response, float(verify_response.reward))
+        return verify_response.model_copy(update=obs)
 
     async def run(self, request: Request, body: FinanceAgentRunRequest) -> FinanceAgentVerifyResponse:
         try:
@@ -704,10 +1123,12 @@ class FinanceAgent(SimpleResponsesAPIAgent):
                 tool_choice="auto",
                 metadata={"stop_reason": StopReason.ERROR.value},
             )
-            return FinanceAgentVerifyResponse(
-                responses_create_params=body.responses_create_params,
-                response=empty_response,
-                reward=0.0,
+            return self._attach_observability(
+                FinanceAgentVerifyResponse(
+                    responses_create_params=body.responses_create_params,
+                    response=empty_response,
+                    reward=0.0,
+                )
             )
 
     async def _post_resources_server(self, url_path: str, json: Any, cookies: Any) -> Any:
@@ -762,7 +1183,9 @@ class FinanceAgent(SimpleResponsesAPIAgent):
 
         async def verify() -> FinanceAgentVerifyResponse:
             verify_response = await self._post_resources_server("/verify", verify_request_data, cookies)
-            return FinanceAgentVerifyResponse.model_validate(await get_response_json(verify_response))
+            return self._attach_observability(
+                FinanceAgentVerifyResponse.model_validate(await get_response_json(verify_response))
+            )
 
         if not self.config.keep_response_on_verify_failure:
             return await verify()
@@ -776,7 +1199,7 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             result = masked_verify_failure(verify_request_data, failure)
             # NeMo RL versions that predate the top-level field read instance_config.
             result["instance_config"] = {**(result.get("instance_config") or {}), "mask_sample": True}
-            return FinanceAgentVerifyResponse.model_validate(result)
+            return self._attach_observability(FinanceAgentVerifyResponse.model_validate(result))
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Proxy aggregate_metrics to the resources server."""

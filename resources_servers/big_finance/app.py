@@ -29,6 +29,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from typing import Any, ClassVar, Literal, Optional
@@ -497,6 +498,40 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     raise ValueError("judge response did not contain a JSON object")
 
 
+_TOOL_ERROR_HEADER = "x-nemo-gym-tool-error"
+_TOOL_ERROR_TYPE_HEADER = "x-nemo-gym-tool-error-type"
+_BF_TOOL_USAGE_RE = re.compile(
+    r"python_exec timed out|refuses blocked URL|postdates this task's as-of date|"
+    r"Traceback \(most recent call last\)|SyntaxError",
+    re.IGNORECASE,
+)
+_BF_EXTERNAL_ERROR_RE = re.compile(
+    r"timed?\s*out|timeout|HTTP\s*(?:429|5\d\d)\b|status(?:_code)?\s*[=:]?\s*(?:429|5\d\d)\b|"
+    r"rate.?limit|too many requests|connection\s*(?:refused|reset|error|closed)|"
+    r"failed to read the offline copy|temporarily unavailable|service unavailable|bad gateway|"
+    r"not configured|no seeded session",
+    re.IGNORECASE,
+)
+_BF_INVALID_ARGS_RE = re.compile(
+    r"is required|must be non-empty|cannot be empty|missing required|"
+    r"invalid\s+(?:url|date|ticker|form)|unknown ticker|expected\s+YYYY-MM-DD",
+    re.IGNORECASE,
+)
+
+
+def _classify_big_finance_error(message: str, *, exc: Optional[Exception] = None) -> str:
+    """Rule-based classification of BigFinance tool failures (fail-safe to ``unknown_error``)."""
+    if _BF_TOOL_USAGE_RE.search(message):
+        return "tool_usage_error"
+    if exc is not None and isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+        return "external_error"
+    if _BF_EXTERNAL_ERROR_RE.search(message):
+        return "external_error"
+    if _BF_INVALID_ARGS_RE.search(message):
+        return "invalid_args"
+    return "unknown_error"
+
+
 class BigFinanceResourcesServer(SimpleResourcesServer):
     config: BigFinanceResourcesServerConfig
     _tools: dict[str, Any]
@@ -589,7 +624,8 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             session_id = request.session.get(SESSION_ID_KEY)
             if session_id not in self._as_of:
                 return PlainTextResponse(
-                    "no seeded session for this rollout", headers={"x-nemo-gym-tool-error": "true"}
+                    "no seeded session for this rollout",
+                    headers={_TOOL_ERROR_HEADER: "true", _TOOL_ERROR_TYPE_HEADER: "external_error"},
                 )
             args = body if isinstance(body, dict) else {}
             return await self._run(self._tools[name].run(args, as_of=self._as_of[session_id]))
@@ -602,7 +638,7 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             if tool is None:
                 return PlainTextResponse(
                     f"Tool '{name}' is not configured.",
-                    headers={"x-nemo-gym-tool-error": "true"},
+                    headers={_TOOL_ERROR_HEADER: "true", _TOOL_ERROR_TYPE_HEADER: "external_error"},
                 )
             return await self._run(tool.run(body if isinstance(body, dict) else {}))
 
@@ -616,17 +652,25 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
             # model-visible observations identical to the standalone harness.
             return PlainTextResponse(
                 await call,
-                headers={"x-nemo-gym-tool-error": "false"},
+                headers={_TOOL_ERROR_HEADER: "false", _TOOL_ERROR_TYPE_HEADER: "none"},
             )
         except ToolError as exc:
+            message = str(exc)
             return PlainTextResponse(
-                str(exc),
-                headers={"x-nemo-gym-tool-error": "true"},
+                message,
+                headers={
+                    _TOOL_ERROR_HEADER: "true",
+                    _TOOL_ERROR_TYPE_HEADER: _classify_big_finance_error(message, exc=exc),
+                },
             )
         except Exception as exc:  # noqa: BLE001 - tool errors are observations, not HTTP 500s
+            message = f"unexpected tool error: {type(exc).__name__}: {exc}"
             return PlainTextResponse(
-                f"unexpected tool error: {type(exc).__name__}: {exc}",
-                headers={"x-nemo-gym-tool-error": "true"},
+                message,
+                headers={
+                    _TOOL_ERROR_HEADER: "true",
+                    _TOOL_ERROR_TYPE_HEADER: _classify_big_finance_error(message, exc=exc),
+                },
             )
 
     async def _judge(self, body: BigFinanceVerifyRequest, answer: Optional[str]) -> tuple[dict[str, Any], str]:

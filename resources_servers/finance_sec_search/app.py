@@ -628,6 +628,70 @@ def per_worker_rate_limiter(requests_per_second: int, num_workers: int) -> RateL
 
 
 # ============================================================================
+# Tool Error & Retrieval Token Observability Helpers
+# ============================================================================
+
+_TOOL_ERROR_TYPE_HEADER = "x-nemo-gym-tool-error-type"
+_RETRIEVAL_USAGE_HEADER = "x-nemo-gym-retrieval-usage"
+
+_SEC_EXTERNAL_ERROR_RE = re.compile(
+    r"Failed to (?:fetch|download)|temporarily unavailable|timed?\s*out|timeout|"
+    r"HTTP\s*(?:429|5\d\d)\b|rate.?limit|too many requests|connection\s*(?:refused|reset|error|closed)|"
+    r"service unavailable|bad gateway|not available|not configured",
+    re.IGNORECASE,
+)
+_SEC_INVALID_ARGS_RE = re.compile(
+    r"Invalid SEC URL format|Invalid (?:start_date|end_date|date|form)|"
+    r"Expected YYYY-MM-DD|is later than end_date|is required|cannot be empty",
+    re.IGNORECASE,
+)
+
+
+def _set_request_obs(
+    request: Optional[Request],
+    *,
+    error_type: Optional[str] = None,
+    retrieval_usage: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Attach observability metadata to ``request.state`` for the HTTP middleware."""
+    state = getattr(request, "state", None)
+    if state is None:
+        return
+    if error_type is not None:
+        state.tool_error_type = error_type
+    if retrieval_usage is not None:
+        state.retrieval_usage = retrieval_usage
+
+
+def _classify_sec_search_error(message: str, *, exc: Optional[Exception] = None) -> str:
+    """Rule-based error classifier for finance_sec_search with fail-safe ``unknown_error``."""
+    if exc is not None and isinstance(
+        exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError, aiohttp.ClientError)
+    ):
+        return "external_error"
+    if _SEC_EXTERNAL_ERROR_RE.search(message):
+        return "external_error"
+    if _SEC_INVALID_ARGS_RE.search(message):
+        return "invalid_args"
+    return "unknown_error"
+
+
+def _extract_retrieval_usage(llm_response_obj: NeMoGymResponse) -> Optional[Dict[str, Any]]:
+    """Extract token usage from one retrieval LLM Responses API reply."""
+    usage = getattr(llm_response_obj, "usage", None)
+    if usage is None:
+        return None
+    output_details = getattr(usage, "output_tokens_details", None)
+    raw_reasoning = getattr(output_details, "reasoning_tokens", None) if output_details is not None else None
+    return {
+        "calls": 1,
+        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+        "reasoning_tokens": int(raw_reasoning) if raw_reasoning is not None else None,
+    }
+
+
+# ============================================================================
 # Finance SEC Search Resource Server
 # ============================================================================
 
@@ -896,6 +960,17 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
 
         self._load_tickers_or_fail()
 
+        @app.middleware("http")
+        async def attach_observability_headers(request: Request, call_next):
+            response = await call_next(request)
+            error_type = getattr(request.state, "tool_error_type", None)
+            if isinstance(error_type, str):
+                response.headers[_TOOL_ERROR_TYPE_HEADER] = error_type
+            retrieval_usage = getattr(request.state, "retrieval_usage", None)
+            if isinstance(retrieval_usage, dict):
+                response.headers[_RETRIEVAL_USAGE_HEADER] = json.dumps(retrieval_usage)
+            return response
+
         app.post("/sec_filing_search")(self.sec_filing_search)
         app.post("/edgar_search")(self.edgar_search)
         app.post("/parse_html_page")(self.parse_html_page)
@@ -904,7 +979,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         app.post("/web_search")(self.web_search)
 
         @app.post("/{tool_name}")
-        async def handle_unknown_tool(tool_name: str):
+        async def handle_unknown_tool(request: Request, tool_name: str):
+            _set_request_obs(request, error_type="invalid_tool")
             return {
                 "results": json.dumps(
                     {
@@ -1315,14 +1391,17 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         start_date, and end_date filters.
         """
         if timeout_msg := self._check_time_budget(request.session.get(SESSION_ID_KEY, "")):
+            _set_request_obs(request, error_type="budget_limit")
             return FinanceAgentSearchResponse(results=timeout_msg)
         if refusal := self._dated_search_refusal(request):
+            _set_request_obs(request, error_type="external_error")
             return FinanceAgentSearchResponse(results=refusal)
         body = self._capped_at_as_of_date(request, body)
 
         company = await self._resolve_ticker(body.ticker)
 
         if not company:
+            _set_request_obs(request, error_type="invalid_args")
             return FinanceAgentSearchResponse(
                 results=json.dumps(
                     {
@@ -1371,6 +1450,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
             if body.end_date:
                 filters.append(f"end_date={body.end_date}")
             filter_msg = f" with {', '.join(filters)}" if filters else ""
+            # Empty search result for a valid ticker is a normal search outcome, not a tool error.
+            _set_request_obs(request, error_type="none")
             return FinanceAgentSearchResponse(
                 results=json.dumps(
                     {
@@ -1380,6 +1461,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 )
             )
 
+        _set_request_obs(request, error_type="none")
         return FinanceAgentSearchResponse(results=json.dumps(all_results, indent=2))
 
     # ========================================================================
@@ -1389,17 +1471,29 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
     async def edgar_search(self, request: Request, body: EdgarSearchRequest) -> EdgarSearchResponse:
         """Full-text search EDGAR, from the local index or sec-api.io."""
         if timeout_msg := self._check_time_budget(request.session.get(SESSION_ID_KEY, "")):
+            _set_request_obs(request, error_type="budget_limit")
             return EdgarSearchResponse(results=timeout_msg)
 
         if self._edgar_search_service is None:
+            _set_request_obs(request, error_type="external_error")
             return EdgarSearchResponse(
                 results=json.dumps({"error": "edgar_search is not available. edgar_search_mode is not set."})
             )
         if refusal := self._dated_search_refusal(request):
+            _set_request_obs(request, error_type="external_error")
             return EdgarSearchResponse(results=refusal)
 
         body = self._capped_at_as_of_date(request, body)
-        return EdgarSearchResponse(results=await self._edgar_search_service.run(body.model_dump()))
+        result = await self._edgar_search_service.run(body.model_dump())
+        error_type = "none"
+        try:
+            parsed = json.loads(result)
+        except (TypeError, ValueError):
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+            error_type = _classify_sec_search_error(parsed["error"])
+        _set_request_obs(request, error_type=error_type)
+        return EdgarSearchResponse(results=result)
 
     # ========================================================================
     # parse_html_page Endpoint
@@ -1491,12 +1585,15 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         All URLs use the same generic BeautifulSoup parser.
         """
         if timeout_msg := self._check_time_budget(request.session.get(SESSION_ID_KEY, "")):
+            _set_request_obs(request, error_type="budget_limit")
             return ParseHtmlPageResponse(results=timeout_msg)
 
         url, key = body.url, body.key
         if not url:
+            _set_request_obs(request, error_type="invalid_args")
             return ParseHtmlPageResponse(results="ERROR: url is required.")
         if not key:
+            _set_request_obs(request, error_type="invalid_args")
             return ParseHtmlPageResponse(results="ERROR: key is required.")
 
         storage = self._get_session_storage(request.session[SESSION_ID_KEY])
@@ -1510,8 +1607,10 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         except Exception as e:
             error_msg = str(e)
             logger.warning("parse_html_page failed for %s: %s", url, error_msg)
+            _set_request_obs(request, error_type=_classify_sec_search_error(error_msg, exc=e))
             return ParseHtmlPageResponse(results=error_msg)
 
+        _set_request_obs(request, error_type="none")
         return ParseHtmlPageResponse(results=result_msg)
 
     # ========================================================================
@@ -1523,9 +1622,11 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
     ) -> RetrieveInformationResponse:
         """Query stored documents using LLM-based prompting."""
         if timeout_msg := self._check_time_budget(request.session.get(SESSION_ID_KEY, "")):
+            _set_request_obs(request, error_type="budget_limit")
             return RetrieveInformationResponse(results=timeout_msg)
 
         if not self.config.retrieval_model_server:
+            _set_request_obs(request, error_type="external_error")
             return RetrieveInformationResponse(
                 results="ERROR: Retrieval model not configured. Set retrieval_model_server in config."
             )
@@ -1536,6 +1637,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         # Extract {{key}} placeholders from prompt
         keys_in_prompt = re.findall(r"\{\{([^{}]+)\}\}", prompt)
         if not keys_in_prompt:
+            _set_request_obs(request, error_type="tool_usage_error")
             return RetrieveInformationResponse(
                 results="ERROR: Your prompt must include at least one key from data storage "
                 "in the format {{key_name}}. Please try again with the correct format. "
@@ -1546,6 +1648,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         for key in keys_in_prompt:
             if key not in storage:
                 available = ", ".join(storage.keys()) if storage else ""
+                _set_request_obs(request, error_type="tool_usage_error")
                 return RetrieveInformationResponse(
                     results=f"ERROR: The key '{key}' was not found in the data storage. "
                     f"Available keys are: {available}. "
@@ -1588,12 +1691,14 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
             # context with multi-KB error bodies (e.g. vLLM HTML pages).
             if not llm_response.ok:
                 body_text = (await llm_response.text())[:500]
+                _set_request_obs(request, error_type="external_error")
                 return RetrieveInformationResponse(
                     results=f"ERROR: Retrieval LLM HTTP {llm_response.status}: {body_text}"
                 )
 
             llm_response_json = await get_response_json(llm_response)
             llm_response_obj = NeMoGymResponse.model_validate(llm_response_json)
+            _set_request_obs(request, retrieval_usage=_extract_retrieval_usage(llm_response_obj))
 
             result_text = ""
             for output_item in llm_response_obj.output:
@@ -1620,11 +1725,14 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                 if error_field is not None:
                     diagnostic_parts.append(f"error={error_field}")
                 diagnostic = (" (" + ", ".join(diagnostic_parts) + ")") if diagnostic_parts else ""
+                _set_request_obs(request, error_type="external_error")
                 return RetrieveInformationResponse(results=f"ERROR: Retrieval LLM returned no output.{diagnostic}")
 
+            _set_request_obs(request, error_type="none")
             return RetrieveInformationResponse(results=result_text)
 
         except Exception as e:
+            _set_request_obs(request, error_type="external_error")
             return RetrieveInformationResponse(results=f"ERROR: Retrieval LLM call failed: {str(e)}")
 
     # ========================================================================
@@ -1662,19 +1770,23 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
 
         return start_date, end_date
 
-    async def submit_final_result(self, body: SubmitFinalResultRequest) -> SubmitFinalResultResponse:
+    async def submit_final_result(self, request: Request, body: SubmitFinalResultRequest) -> SubmitFinalResultResponse:
         """Accept the agent's final answer submission."""
         final_result = body.final_result
         if not final_result:
+            _set_request_obs(request, error_type="invalid_args")
             return SubmitFinalResultResponse(results="ERROR: final_result is required. Please provide your answer.")
+        _set_request_obs(request, error_type="none")
         return SubmitFinalResultResponse(results=json.dumps({"success": True, "result": final_result}))
 
     async def web_search(self, request: Request, body: WebSearchRequest) -> WebSearchResponse:
         """Search the web using Tavily."""
         if timeout_msg := self._check_time_budget(request.session.get(SESSION_ID_KEY, "")):
+            _set_request_obs(request, error_type="budget_limit")
             return WebSearchResponse(results=timeout_msg)
 
         if self._tavily is None:
+            _set_request_obs(request, error_type="external_error")
             return WebSearchResponse(
                 results=json.dumps(
                     {
@@ -1685,14 +1797,17 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
 
         search_query = body.search_query
         if not search_query or not search_query.strip():
+            _set_request_obs(request, error_type="invalid_args")
             return WebSearchResponse(results=json.dumps({"error": "search_query is required and cannot be empty."}))
         if refusal := self._dated_search_refusal(request):
+            _set_request_obs(request, error_type="external_error")
             return WebSearchResponse(results=refusal)
 
         body = self._capped_at_as_of_date(request, body)
         try:
             _, end_date = self._validate_and_clamp_dates(None, body.end_date)
         except ValueError as e:
+            _set_request_obs(request, error_type="invalid_args")
             return WebSearchResponse(results=json.dumps({"error": str(e)}))
 
         kwargs: Dict[str, Any] = {}
@@ -1700,6 +1815,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
             try:
                 start_date, end_date = self._validate_and_clamp_dates(body.start_date, end_date)
             except ValueError as e:
+                _set_request_obs(request, error_type="invalid_args")
                 return WebSearchResponse(results=json.dumps({"error": str(e)}))
             kwargs["start_date"] = start_date
 
@@ -1720,6 +1836,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                     ),
                 )
                 results = raw.get("results", [])
+                _set_request_obs(request, error_type="none")
                 return WebSearchResponse(results=json.dumps(results, default=str))
             except Exception as e:
                 if attempt < max_retries - 1:
@@ -1727,6 +1844,7 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
                     await asyncio.sleep(2**attempt)
                 else:
                     logger.error(f"web_search failed after {max_retries} attempts: {e}")
+                    _set_request_obs(request, error_type="external_error")
                     return WebSearchResponse(results=json.dumps({"error": str(e)}))
 
     # ========================================================================

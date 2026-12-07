@@ -37,11 +37,13 @@ Tools implement ``async execute(args, state, logger)`` and share a per-session
 """
 
 import asyncio
+import contextvars
 import fcntl
 import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -49,7 +51,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional, Sequence, Union
 
 import yaml
-from fastapi import Body, FastAPI
+from fastapi import Body, FastAPI, Response
 
 # Upstream Vals finance-agent-v2 tool classes (installed from pyproject.toml and uv.lock).
 from finance_agent.tools import (
@@ -211,6 +213,99 @@ _MAX_FAILED_REPLY_SAMPLES = 3
 _FAILED_REPLY_SAMPLE_CHARS = 600
 _SUBMIT_TOOL = "submit_final_result"
 _DATE_CAPPED_TOOLS = frozenset({"web_search", "edgar_search", "price_history"})
+_TOOL_ERROR_TYPE_HEADER = "x-nemo-gym-tool-error-type"
+_RETRIEVAL_USAGE_HEADER = "x-nemo-gym-retrieval-usage"
+
+# Per-call bucket for capturing retrieval LLM usage inside _run_retrieval()
+# without altering the upstream RetrieveInformation tool interface.
+_ACTIVE_RETRIEVAL_USAGE: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar(
+    "_finance_agent_v2_retrieval_usage",
+    default=None,
+)
+
+_EXTERNAL_ERROR_RE = re.compile(
+    r"RetryExhaustedError:|Retrieval LLM HTTP|Retrieval LLM returned no output|"
+    r"HTTP\s*(?:429|5\d\d)\b|status(?:_code)?\s*[=:]?\s*(?:429|5\d\d)\b|"
+    r"rate.?limit|too many requests|timed?\s*out|timeout|connection\s*(?:refused|reset|error|closed)|"
+    r"temporarily unavailable|service unavailable|bad gateway|not configured|is not available|"
+    r"unauthorized|invalid api key",
+    re.IGNORECASE,
+)
+_INVALID_ARGS_RE = re.compile(
+    r"missing\s+\d*\s*required|unexpected keyword argument|takes \d+ positional|"
+    r"invalid\s+(?:start_date|end_date|date|url|form|asset_class|ticker)|"
+    r"expected\s+YYYY-MM-DD|is later than end_date|is required|cannot be empty|"
+    r"asset_class\s+'.+'\s+is not available",
+    re.IGNORECASE,
+)
+_TOOL_USAGE_ERROR_RE = re.compile(
+    r"not found in (?:the )?data storage|must include at least one key|\{\{key|"
+    r"invalid expression|division by zero|ZeroDivisionError|NameNotDefined|"
+    r"FeatureNotAvailable|FunctionNotDefined|InvalidExpression|SyntaxError",
+    re.IGNORECASE,
+)
+
+
+def _extract_tool_error_text(output_obj: Any) -> Optional[str]:
+    """Return error text if an upstream ToolResult represents an error, else None."""
+    raw = getattr(output_obj, "output", "")
+    text = raw if isinstance(raw, str) else str(raw)
+    if text.startswith("ERROR:"):
+        return text
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+        return parsed["error"]
+    if getattr(output_obj, "success", True) is False:
+        return text or "tool returned success=False"
+    return None
+
+
+def _classify_tool_error(error_text: str, *, exc: Optional[Exception] = None) -> str:
+    """Rule-based tool error classifier with fail-safe fallback to ``unknown_error``."""
+    if exc is not None and isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError)):
+        return "external_error"
+    if _EXTERNAL_ERROR_RE.search(error_text):
+        return "external_error"
+    if _TOOL_USAGE_ERROR_RE.search(error_text):
+        return "tool_usage_error"
+    if _INVALID_ARGS_RE.search(error_text):
+        return "invalid_args"
+    if exc is not None and isinstance(exc, TypeError):
+        return "invalid_args"
+    return "unknown_error"
+
+
+def _extract_retrieval_usage(llm_response_obj: NeMoGymResponse) -> Optional[Dict[str, Any]]:
+    """Extract token usage from one retrieval LLM Responses API reply."""
+    usage = getattr(llm_response_obj, "usage", None)
+    if usage is None:
+        return None
+    output_details = getattr(usage, "output_tokens_details", None)
+    raw_reasoning = getattr(output_details, "reasoning_tokens", None) if output_details is not None else None
+    return {
+        "calls": 1,
+        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
+        "reasoning_tokens": int(raw_reasoning) if raw_reasoning is not None else None,
+    }
+
+
+def _merge_retrieval_usages(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Combine one or more retrieval LLM usage records emitted within a single tool call."""
+    calls = sum(int(r.get("calls", 1)) for r in records)
+    inp = sum(int(r.get("input_tokens", 0)) for r in records)
+    outp = sum(int(r.get("output_tokens", 0)) for r in records)
+    all_have_reasoning = all(r.get("reasoning_tokens") is not None for r in records)
+    reas = sum(int(r["reasoning_tokens"]) for r in records) if all_have_reasoning else None
+    return {
+        "calls": calls,
+        "input_tokens": inp,
+        "output_tokens": outp,
+        "reasoning_tokens": reas,
+    }
 
 
 class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
@@ -845,7 +940,8 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         available = ", ".join(sorted(self._tools))
 
         @app.post("/{tool_name}")
-        async def handle_unknown_tool(tool_name: str):
+        async def handle_unknown_tool(tool_name: str, response: Response):
+            response.headers[_TOOL_ERROR_TYPE_HEADER] = "invalid_tool"
             return {
                 "results": json.dumps({"error": f"Tool '{tool_name}' does not exist. Available tools: {available}"})
             }
@@ -853,20 +949,30 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         return app
 
     def _make_tool_handler(self, tool_name: str):
-        async def handler(request: Request, body: dict = Body(default={})):
-            return await self._dispatch_tool(tool_name, request, body)
+        async def handler(request: Request, response: Response, body: dict = Body(default={})):
+            return await self._dispatch_tool(tool_name, request, body, response=response)
 
         return handler
 
-    async def _dispatch_tool(self, tool_name: str, request: Request, args: dict) -> Dict[str, str]:
+    async def _dispatch_tool(
+        self,
+        tool_name: str,
+        request: Request,
+        args: dict,
+        response: Optional[Response] = None,
+    ) -> Dict[str, str]:
         session_id = request.session.get(SESSION_ID_KEY, "")
 
         if timeout_msg := self._check_time_budget(session_id):
+            if response is not None:
+                response.headers[_TOOL_ERROR_TYPE_HEADER] = "budget_limit"
             return {"results": timeout_msg}
 
         if tool_name == _SUBMIT_TOOL:
-            return await self._run_tool(tool_name, session_id, args)
+            return await self._run_tool(tool_name, session_id, args, response=response)
         if limit_error := self._tool_limit_error(session_id):
+            if response is not None:
+                response.headers[_TOOL_ERROR_TYPE_HEADER] = "budget_limit"
             return {"results": limit_error}
         if session_id in self._tool_call_counts:
             self._tool_call_counts[session_id] += 1
@@ -875,7 +981,7 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             args = cap_tool_dates(args, as_of_date)
         self._tool_started(session_id)
         try:
-            return await self._run_tool(tool_name, session_id, args)
+            return await self._run_tool(tool_name, session_id, args, response=response)
         finally:
             self._tool_finished(session_id)
 
@@ -903,9 +1009,17 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             used += time.monotonic() - self._tools_busy_since[session_id]
         return used
 
-    async def _run_tool(self, tool_name: str, session_id: str, args: Any) -> Dict[str, str]:
+    async def _run_tool(
+        self,
+        tool_name: str,
+        session_id: str,
+        args: Any,
+        response: Optional[Response] = None,
+    ) -> Dict[str, str]:
         tool = self._tools.get(tool_name)
         if tool is None:
+            if response is not None:
+                response.headers[_TOOL_ERROR_TYPE_HEADER] = "external_error"
             return {
                 "results": json.dumps(
                     {
@@ -918,12 +1032,28 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         if not isinstance(args, dict):
             args = {}
 
+        retrieval_usages: List[Dict[str, Any]] = []
+        usage_token = _ACTIVE_RETRIEVAL_USAGE.set(retrieval_usages)
         try:
             output = await tool.execute(args, state, logger)
         except Exception as e:  # noqa: BLE001 — surface as a tool error, never 500 the agent
             logger.warning("Tool '%s' raised %s: %s", tool_name, type(e).__name__, e)
-            return {"results": json.dumps({"error": f"{type(e).__name__}: {e}"})}
+            err_msg = f"{type(e).__name__}: {e}"
+            if response is not None:
+                response.headers[_TOOL_ERROR_TYPE_HEADER] = _classify_tool_error(err_msg, exc=e)
+                if retrieval_usages:
+                    response.headers[_RETRIEVAL_USAGE_HEADER] = json.dumps(_merge_retrieval_usages(retrieval_usages))
+            return {"results": json.dumps({"error": err_msg})}
+        finally:
+            _ACTIVE_RETRIEVAL_USAGE.reset(usage_token)
 
+        if response is not None:
+            err_text = _extract_tool_error_text(output)
+            response.headers[_TOOL_ERROR_TYPE_HEADER] = (
+                _classify_tool_error(err_text) if err_text is not None else "none"
+            )
+            if retrieval_usages:
+                response.headers[_RETRIEVAL_USAGE_HEADER] = json.dumps(_merge_retrieval_usages(retrieval_usages))
         return {"results": output.output}
 
     # ------------------------------------------------------------------
@@ -959,6 +1089,11 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
             raise RuntimeError(f"Retrieval LLM HTTP {llm_response.status}: {body_text}")
 
         llm_response_obj = NeMoGymResponse.model_validate(await get_response_json(llm_response))
+        usage_bucket = _ACTIVE_RETRIEVAL_USAGE.get()
+        if usage_bucket is not None:
+            usage_record = _extract_retrieval_usage(llm_response_obj)
+            if usage_record is not None:
+                usage_bucket.append(usage_record)
 
         result_text = ""
         for output_item in llm_response_obj.output:

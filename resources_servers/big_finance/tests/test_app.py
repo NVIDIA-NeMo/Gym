@@ -1220,3 +1220,28 @@ def test_judge_failure_is_excluded_from_aggregate_reward() -> None:
     assert all_failed.group_level_metrics == []
     assert all_failed.agent_metrics["coverage/measured_rollouts"] == 0
     assert all_failed.agent_metrics["coverage/masked_rollouts"] == 1
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected_type"),
+    [
+        (None, "none"),
+        (ToolError("query is required"), "invalid_args"),
+        (ToolError("python_exec timed out after 5.0s"), "tool_usage_error"),
+        (ToolError("fetch_url refuses blocked URL 'http://127.0.0.1'"), "tool_usage_error"),
+        (ToolError("web_search timed out after 30s"), "external_error"),
+        (ToolError("some unrecognized custom error"), "unknown_error"),
+    ],
+)
+def test_big_finance_emits_tool_error_type_header(exc: Exception | None, expected_type: str) -> None:
+    server = _server()
+    if exc is None:
+        server._tools["web_search"].run = AsyncMock(return_value="ok result")
+    else:
+        server._tools["web_search"].run = AsyncMock(side_effect=exc)
+
+    response = TestClient(server.setup_webserver()).post("/web_search", json={"query": "AAPL"})
+
+    assert response.status_code == 200
+    assert response.headers.get("x-nemo-gym-tool-error") == ("false" if exc is None else "true")
+    assert response.headers.get("x-nemo-gym-tool-error-type") == expected_type

@@ -1599,3 +1599,122 @@ class TestAggregateMetrics:
         # Dealbreakers explain most of the gap between weighted and gated scores.
         assert key["rubric/dealbreakers_failed"] == 4
         assert "rubric/parse_failures" not in key
+
+
+class TestToolErrorAndRetrievalUsageHeaders:
+    """Observability headers emitted by finance_agent_v2 for tool errors and retrieval tokens."""
+
+    def test_error_type_headers_for_unknown_unconfigured_and_budget_limit(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from resources_servers.finance_agent_v2.app import _TOOL_ERROR_TYPE_HEADER
+
+        server = _make_server(max_tool_calls=1, tavily_api_key=None)
+        client = TestClient(server.setup_webserver())
+        assert client.post("/seed_session", json={"question": "q"}).status_code == 200
+
+        # Unknown tool -> invalid_tool
+        r_unknown = client.post("/not_a_real_tool", json={})
+        assert r_unknown.headers.get(_TOOL_ERROR_TYPE_HEADER) == "invalid_tool"
+
+        # Unconfigured tool -> external_error (also consumes 1 tool call)
+        r_unconf = client.post("/web_search", json={"search_query": "AAPL"})
+        assert r_unconf.headers.get(_TOOL_ERROR_TYPE_HEADER) == "external_error"
+
+        # Tool call budget exhausted -> budget_limit
+        r_budget = client.post("/calculator", json={"expression": "1+1"})
+        assert r_budget.headers.get(_TOOL_ERROR_TYPE_HEADER) == "budget_limit"
+
+    def test_retrieve_information_emits_retrieval_usage_header_even_on_empty_output(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from resources_servers.finance_agent_v2.app import (
+            _RETRIEVAL_USAGE_HEADER,
+            _TOOL_ERROR_TYPE_HEADER,
+        )
+
+        server = _make_server(
+            retrieval_model_server=ModelServerRef(type="responses_api_models", name="ret_model"),
+        )
+        client = TestClient(server.setup_webserver())
+        assert client.post("/seed_session", json={"question": "q"}).status_code == 200
+        # Seed a stored document for the session
+        session_id = next(iter(server._data_storage))
+        server._data_storage[session_id]["doc1"] = "Revenue was $100B."
+
+        # 1) Normal retrieval response with reasoning_tokens
+        ok_resp = MagicMock(ok=True, status=200)
+        ok_resp.read = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "id": "resp_ret_1",
+                    "created_at": 1.0,
+                    "model": "ret_model",
+                    "object": "response",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "m1",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "Revenue is $100B.", "annotations": []}],
+                        }
+                    ],
+                    "tools": [],
+                    "parallel_tool_calls": False,
+                    "tool_choice": "auto",
+                    "usage": {
+                        "input_tokens": 300,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens": 75,
+                        "output_tokens_details": {"reasoning_tokens": 55},
+                        "total_tokens": 375,
+                    },
+                }
+            ).encode()
+        )
+        server.server_client.post = AsyncMock(return_value=ok_resp)
+
+        r_ok = client.post("/retrieve_information", json={"prompt": "Extract revenue from {{doc1}}"})
+        assert r_ok.status_code == 200
+        assert r_ok.headers.get(_TOOL_ERROR_TYPE_HEADER) == "none"
+        usage_ok = json.loads(r_ok.headers[_RETRIEVAL_USAGE_HEADER])
+        assert usage_ok == {"calls": 1, "input_tokens": 300, "output_tokens": 75, "reasoning_tokens": 55}
+
+        # 2) Empty output (e.g. truncated after reasoning) -> external_error, yet tokens still captured!
+        empty_resp = MagicMock(ok=True, status=200)
+        empty_resp.read = AsyncMock(
+            return_value=json.dumps(
+                {
+                    "id": "resp_ret_2",
+                    "created_at": 2.0,
+                    "model": "ret_model",
+                    "object": "response",
+                    "output": [],
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "tools": [],
+                    "parallel_tool_calls": False,
+                    "tool_choice": "auto",
+                    "usage": {
+                        "input_tokens": 450,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens": 2048,
+                        "output_tokens_details": {"reasoning_tokens": 2048},
+                        "total_tokens": 2498,
+                    },
+                }
+            ).encode()
+        )
+        server.server_client.post = AsyncMock(return_value=empty_resp)
+
+        r_empty = client.post("/retrieve_information", json={"prompt": "Extract revenue from {{doc1}}"})
+        assert r_empty.status_code == 200
+        assert r_empty.headers.get(_TOOL_ERROR_TYPE_HEADER) == "external_error"
+        usage_empty = json.loads(r_empty.headers[_RETRIEVAL_USAGE_HEADER])
+        assert usage_empty == {"calls": 1, "input_tokens": 450, "output_tokens": 2048, "reasoning_tokens": 2048}
+
+        # 3) Missing key -> tool_usage_error, no retrieval usage header
+        r_missing_key = client.post("/retrieve_information", json={"prompt": "Read {{no_such_key}}"})
+        assert r_missing_key.headers.get(_TOOL_ERROR_TYPE_HEADER) == "tool_usage_error"
+        assert _RETRIEVAL_USAGE_HEADER not in r_missing_key.headers
