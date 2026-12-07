@@ -43,8 +43,9 @@ def sha256_hexdigest(source: BinaryIO) -> str:
     cached = _DIGESTS.get(identity[:2])
     if cached is not None and cached[0] == identity:
         return cached[1]
-    digest = hashlib.file_digest(source, "sha256").hexdigest()
+    # Aged before the read starts: a rewrite during a long read must still move the coarse timestamps.
     settled = time.time_ns() - max(identity[3], identity[4]) > _SETTLED_NS
+    digest = hashlib.file_digest(source, "sha256").hexdigest()
     if settled and file_identity(os.fstat(source.fileno())) == identity:
         _DIGESTS[identity[:2]] = (identity, digest)
     return digest

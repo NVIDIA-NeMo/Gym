@@ -91,3 +91,26 @@ def test_a_file_written_just_now_is_read_every_time(
     digest_of(path)
 
     assert reads == ["rollouts.jsonl", "rollouts.jsonl"]
+
+
+def test_a_file_that_settles_only_while_it_is_read_is_read_again(
+    tmp_path: Path, reads: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The read starts before the file is old enough and ends after: a rewrite during it may not move coarse times.
+    path = tmp_path / "rollouts.jsonl"
+    path.write_text('{"reward": 1}\n')
+    written = max(path.stat().st_mtime_ns, path.stat().st_ctime_ns)
+    clock = [written + file_digest._SETTLED_NS // 2]
+    monkeypatch.setattr(file_digest.time, "time_ns", lambda: clock[0])
+    counting_file_digest = file_digest.hashlib.file_digest
+
+    def slow_file_digest(source, digest):
+        clock[0] = written + 2 * file_digest._SETTLED_NS
+        return counting_file_digest(source, digest)
+
+    monkeypatch.setattr(file_digest.hashlib, "file_digest", slow_file_digest)
+
+    digest_of(path)
+    digest_of(path)
+
+    assert reads == ["rollouts.jsonl", "rollouts.jsonl"]
