@@ -775,6 +775,16 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 test_output=combined_output,
             )
         reward = float(reward)
+        if reward == 0.0 and reward_data.get("apply_failed") and not self.config.is_verifying_golden_patch:
+            # The model's patch did not apply, so no test ran and the grader wrote no CTRF report. That is the
+            # benchmark's verdict on the patch, a 0 like failing tests, not a verifier that could not grade.
+            return VerifierResult(
+                evaluation_completed=True,
+                reward=0.0,
+                apply_failed=True,
+                verifier_exit_code=return_code,
+                test_output=combined_output,
+            )
         if not present["ctrf.json"]:
             return VerifierResult(
                 evaluation_completed=False,
