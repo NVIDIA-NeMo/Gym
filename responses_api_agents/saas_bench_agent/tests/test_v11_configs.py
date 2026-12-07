@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Resolve all four presets through Gym's actual config parser."""
 
+from pathlib import Path
+
 import pytest
 from omegaconf import OmegaConf
 
@@ -44,7 +46,10 @@ def test_actual_preset_resolution(monkeypatch, tmp_path, path, purpose, profile,
     resolved = GlobalConfigDictParser().parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(
-                {"config_paths": [path], "error_on_agent_without_environment_server": True}
+                {
+                    "config_paths": [str(Path(__file__).resolve().parents[3] / path)],
+                    "error_on_agent_without_environment_server": True,
+                }
             ),
             skip_load_from_cli=True,
             skip_load_from_dotenv=True,
