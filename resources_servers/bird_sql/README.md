@@ -150,6 +150,24 @@ With `sandbox_provider` set:
   providers need their own setting (Docker's `network: none`), and Daytona, E2B and OpenShell reject the key, so
   remove it for them.
 
+### One environment per dialect
+
+The dialect is a server setting, so each dialect is its own environment, with its own agent name for task rows to
+reference. `configs/bird_sql_sandbox_<dialect>.yaml` defines them, all with `sandbox_provider` set and the image
+taken from `BIRD_SQL_SANDBOX_IMAGE`:
+
+| Config | Agent a task row references | Gold query runs on | Model's query runs on |
+|---|---|---|---|
+| `bird_sql_sandbox_sqlite.yaml` | `bird_sql_sandbox_sqlite_simple_agent` | SQLite | SQLite |
+| `bird_sql_sandbox_postgres.yaml` | `bird_sql_sandbox_postgres_simple_agent` | SQLite | PostgreSQL copy |
+| `bird_sql_sandbox_spark.yaml` | `bird_sql_sandbox_spark_simple_agent` | SQLite | Spark copy |
+| `bird_sql_sandbox_postgres_gold.yaml` | `bird_sql_sandbox_postgres_gold_simple_agent` | PostgreSQL | PostgreSQL |
+| `bird_sql_sandbox_mysql_gold.yaml` | `bird_sql_sandbox_mysql_gold_simple_agent` | MySQL | MySQL |
+
+The first three are for a dataset whose gold queries are SQLite, such as BIRD. The last two are for a dataset
+whose gold queries and databases are written per dialect and loaded from its own dumps. To train on several
+dialects at once, pass several of these files with one provider config; a row's `agent_ref` picks its environment.
+
 ### Checking a sandbox image
 
 `check_sandbox.py` grades rows in sandboxes without a model and compares each outcome with grading on this host, so
