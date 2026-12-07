@@ -186,6 +186,8 @@ Hermes repairs tool names, normalizes tool-call IDs and applies its own call fil
 model requests. Gym preserves that actual history. Model-call and token capture retain the original sampled
 response separately. If a tool row's call IDs, names, arguments, or call count changed, Gym does not attach the
 original sample's token arrays to that row.
+Hermes also collapses duplicate calls to one execution. Capture keeps the full original sampled batch; its token
+arrays are not attached to the shortened history row.
 
 Capture mode is a run-level choice. Gym does not change it for Hermes:
 

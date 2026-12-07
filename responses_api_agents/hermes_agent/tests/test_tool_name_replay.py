@@ -182,3 +182,49 @@ def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_p
     assert [item.name for item in response.output if item.type == "function_call"] == ["delegate_task"]
     assert output["result"]["terminal_response_id"] == "parent-final"
     assert response.id == "parent-final"
+
+
+@pytest.mark.parametrize("reserialized", [False, True])
+@pytest.mark.parametrize("provider_ids", [False, True])
+def test_duplicate_calls_keep_pinned_collapse_without_misattributed_tokens(tmp_path, reserialized, provider_ids):
+    marker = tmp_path / "executions.txt"
+    arguments = {"command": f"printf x >> {shlex.quote(str(marker))}", "timeout": 10}
+    source_ids = ("chatcmpl-tool-a", "chatcmpl-tool-b") if provider_ids else ("call-first", "call-second")
+    calls = [
+        {"id": call_id, "type": "function", "function": {"name": "terminal", "arguments": json.dumps(arguments)}}
+        for call_id in source_ids
+    ]
+    if reserialized:
+        calls[1]["function"]["arguments"] = json.dumps(dict(reversed(list(arguments.items()))), separators=(",", ":"))
+    first = _completion(
+        {
+            "content": None,
+            "tool_calls": calls,
+            "prompt_token_ids": [21],
+            "generation_token_ids": [22, 23],
+            "generation_log_probs": [-0.1, -0.2],
+        }
+    ) | {"id": "sample-duplicate"}
+    final = _completion({"content": "done"}) | {"id": "sample-final"}
+    histories = []
+    for run in (_run_vanilla, _run):
+        with _ModelServer([first, final]) as model:
+            output = run(_payload(model.base_url, max_turns=3), tmp_path)
+        assert marker.read_text() == "x"
+        marker.unlink()
+        assert output["result"]["completed"]
+        assert len(model.requests) == 2
+        histories.append([request["messages"] for request in model.requests])
+    assert histories[0] == histories[1]
+    assistant = next(message for message in histories[1][1] if message.get("tool_calls"))
+    assert len(assistant["tool_calls"]) == 1
+    retained_id = assistant["tool_calls"][0]["id"]
+    results = [message for message in histories[1][1] if message.get("role") == "tool"]
+    assert [message["tool_call_id"] for message in results] == [retained_id]
+    saved = next(message for message in output["result"]["messages"] if message.get("tool_calls"))
+    assert len(saved["tool_calls"]) == 1
+    assert not any(key in saved for key in ("prompt_token_ids", "generation_token_ids", "generation_log_probs"))
+    response = _export_response(output["result"])
+    assert len([item for item in response.output if item.type == "function_call"]) == 1
+    assert len([item for item in response.output if item.type == "function_call_output"]) == 1
+    assert response.id == "sample-final"
