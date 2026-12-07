@@ -42,8 +42,8 @@ def test_stage_links_only_the_sqlite_files_and_writes_a_manifest(tmp_path) -> No
         "shops/shops.sqlite",
     ]
     assert manifest == {
-        "movies": {"bytes": 9, "sha256": hashlib.sha256(b"movies-db").hexdigest()},
-        "shops": {"bytes": 14, "sha256": hashlib.sha256(b"shops-database").hexdigest()},
+        "movies": {"bytes": 9, "sha256": hashlib.sha256(b"movies-db").hexdigest(), "copies": True},
+        "shops": {"bytes": 14, "sha256": hashlib.sha256(b"shops-database").hexdigest(), "copies": True},
     }
     assert json.loads((staging / MANIFEST_NAME).read_text()) == {"databases": manifest}
     # Hard links: staging takes no extra disk space, and the source file is still there when staging is removed.
@@ -216,33 +216,41 @@ def test_extra_docker_build_options_are_passed_through(tmp_path) -> None:
     assert build == ["docker", "build", "--platform", "linux/amd64", "--memory=48g", "-t", "img:v1", str(tmp_path)]
 
 
-def test_a_dataset_with_its_own_dumps_is_not_converted_from_sqlite(tmp_path, monkeypatch) -> None:
-    source = _databases(tmp_path / "databases", movies=b"movies-db")
+def test_a_dataset_with_its_own_dumps_sits_next_to_converted_databases(tmp_path, monkeypatch) -> None:
+    converted = _databases(tmp_path / "bird", movies=b"movies-db")
+    own = _databases(tmp_path / "own", orders=b"orders-db")
     pg = tmp_path / "pg_dumps"
     pg.mkdir()
-    (pg / "movies.sql").write_text("CREATE TABLE film (x int);")
+    (pg / "orders.sql").write_text("CREATE TABLE item (x int);")
     (pg / "notes.txt").write_text("not a dump")
     my = tmp_path / "mysql_dumps"
     my.mkdir()
-    (my / "movies.sql").write_text("CREATE TABLE film (x int);")
-    (my / "shops.sql").write_text("CREATE TABLE sale (x int);")
+    (my / "orders.sql").write_text("CREATE TABLE item (x int);")
     seen = {}
 
     def fake_run(command, check):
         context = Path(command[-1])
         seen["command"] = command
         seen["dumps"] = sorted(p.relative_to(context / "dumps").as_posix() for p in (context / "dumps").rglob("*.sql"))
+        seen["manifest"] = json.loads((context / "databases" / MANIFEST_NAME).read_text())["databases"]
 
     monkeypatch.setattr(build_sandbox_image.subprocess, "run", fake_run)
-    args = ["--image", "img:v1", "--databases-dir", str(source)]
-    assert main([*args, "--postgres-dumps-dir", str(pg), "--mysql-dumps-dir", str(my)]) == 0
-    assert seen["dumps"] == ["mysql/movies.sql", "mysql/shops.sql", "postgres/movies.sql"]
-    # One db_id cannot be both a converted copy and a dump in one server, so the SQLite conversion is skipped.
-    assert "LOAD_COPIES=0" in seen["command"]
+    dumps = ["--postgres-dumps-dir", str(pg), "--mysql-dumps-dir", str(my)]
+    assert (
+        main(["--image", "img:v1", "--databases-dir", str(converted), "--sqlite-databases-dir", str(own), *dumps]) == 0
+    )
+    assert seen["dumps"] == ["mysql/orders.sql", "postgres/orders.sql"]
+    # One db_id cannot be both a converted copy and a dump in one server: the manifest tells the build which
+    # databases to convert, and the dataset with its own dumps is not among them.
+    assert {db_id: entry["copies"] for db_id, entry in seen["manifest"].items()} == {"movies": True, "orders": False}
+    assert "LOAD_COPIES=0" not in seen["command"]
 
+    # Without any database to convert, the conversion steps are skipped altogether.
+    assert main(["--image", "img:v1", "--sqlite-databases-dir", str(own), *dumps]) == 0
+    assert "LOAD_COPIES=0" in seen["command"]
     # Dumps alone are enough: an image for PostgreSQL and MySQL needs no SQLite files.
     assert main(["--image", "img:v1", "--mysql-dumps-dir", str(my)]) == 0
-    assert seen["dumps"] == ["mysql/movies.sql", "mysql/shops.sql"]
+    assert seen["dumps"] == ["mysql/orders.sql"] and seen["manifest"] == {}
 
 
 def test_an_empty_dumps_folder_is_an_error(tmp_path) -> None:

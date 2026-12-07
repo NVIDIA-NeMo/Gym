@@ -18,10 +18,13 @@ The data directory is created by the image's own ``initdb`` under the image's lo
 image does for the server the host path documents.
 """
 
+import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import psycopg
@@ -46,9 +49,23 @@ def _as_postgres(*command: str) -> None:
     subprocess.run(command, check=True)
 
 
+def databases_to_convert(databases_dir: Path) -> list[Path]:
+    """The SQLite files to convert: all of them, minus those the manifest marks ``"copies": false``.
+
+    A database is marked that way when its dataset brings its own dumps for the other dialects, or is SQLite only.
+    """
+    manifest_path = databases_dir / "MANIFEST.json"
+    entries = json.loads(manifest_path.read_text())["databases"] if manifest_path.exists() else {}
+    return [
+        sqlite_path
+        for sqlite_path in sorted(databases_dir.glob("*/[!.]*.sqlite"))
+        if entries.get(sqlite_path.parent.name, {}).get("copies", True)
+    ]
+
+
 def load_spark(databases_dir: Path, warehouse_dir: Path) -> int:
     count = 0
-    for sqlite_path in sorted(databases_dir.glob("*/[!.]*.sqlite")):
+    for sqlite_path in databases_to_convert(databases_dir):
         db_id = sqlite_path.parent.name
         db_dir = warehouse_dir / db_id
         logger.info("Spark: writing %s as Parquet ...", db_id)
@@ -84,23 +101,29 @@ def stop_postgres(data_dir: Path) -> None:
 
 
 def load_postgres(databases_dir: Path, data_dir: Path) -> int:
+    to_convert = databases_to_convert(databases_dir)
+    if not to_convert:
+        return 0
+    # The server's loader takes a folder and loads everything in it, so give it one that holds only these.
+    selected = Path(tempfile.mkdtemp(prefix="bird_sql_convert_"))
+    for sqlite_path in to_convert:
+        (selected / sqlite_path.parent.name).symlink_to(sqlite_path.parent.resolve(), target_is_directory=True)
     start_postgres(data_dir)
     try:
-        db_ids = ensure_bird_postgres(databases_dir, ADMIN_DSN, READER_DSN)
+        db_ids = ensure_bird_postgres(selected, ADMIN_DSN, READER_DSN)
         with psycopg.connect(READER_DSN) as conn:
             loaded = conn.execute('SELECT count(*) FROM "_bird_meta".loaded').fetchone()[0]
         if loaded != len(db_ids):
             raise RuntimeError(f"PostgreSQL holds {loaded} db_ids, expected {len(db_ids)}")
     finally:
         stop_postgres(data_dir)
+        shutil.rmtree(selected)
     return len(db_ids)
 
 
 def main(copy: str, databases_dir: Path, target_dir: Path) -> None:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    sqlite_count = len(list(databases_dir.glob("*/[!.]*.sqlite")))
-    if not sqlite_count:
-        raise SystemExit(f"No <db_id>/<db_id>.sqlite under {databases_dir}")
+    sqlite_count = len(databases_to_convert(databases_dir))
     loaders = {"spark": load_spark, "postgres": load_postgres}
     if copy not in loaders:
         raise SystemExit(f"Unknown copy {copy!r}: expected one of {sorted(loaders)}")

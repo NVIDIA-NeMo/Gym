@@ -29,8 +29,10 @@ the context and prints the manifest summary and the docker commands without runn
 
 ``--postgres-dumps-dir`` and ``--mysql-dumps-dir`` are for a dataset written per dialect (``postgres_gold`` /
 ``mysql_gold``): a folder with one plain dump per database, ``<db_id>.sql``. The image's PostgreSQL and MySQL servers
-are loaded from them while it builds (``sandbox/load_database_dumps.py``). Nothing is converted from SQLite then,
-since the same ``db_id`` cannot be both a converted copy and a dump in one server.
+are loaded from them while it builds (``sandbox/load_database_dumps.py``). Give such a dataset's SQLite files with
+``--sqlite-databases-dir`` instead of ``--databases-dir``: they are then put in the image as they are and not
+converted, since one ``db_id`` cannot be both a converted copy and a dump in one server. One image can hold both
+kinds, for example BIRD (converted) next to a dataset with its own dumps.
 """
 
 import argparse
@@ -149,14 +151,18 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def stage_databases(sources: list[Path], staging: Path) -> dict[str, dict[str, object]]:
-    """Link every ``<db_id>/<db_id>.sqlite`` under ``sources`` into ``staging`` and write its manifest.
+def stage_databases(
+    sources: list[Path], staging: Path, sqlite_only_sources: tuple[Path, ...] = ()
+) -> dict[str, dict[str, object]]:
+    """Link every ``<db_id>/<db_id>.sqlite`` under the sources into ``staging`` and write its manifest.
 
-    Returns ``{db_id: {"bytes": ..., "sha256": ...}}``. Folders without their ``.sqlite`` file are skipped (BIRD's
-    train folder holds one). Raises ``ValueError`` when two sources hold the same ``db_id`` or none holds a database.
+    Returns ``{db_id: {"bytes": ..., "sha256": ..., "copies": ...}}``. ``copies`` says whether the image's build
+    converts the database to the other dialects: true for ``sources``, false for ``sqlite_only_sources``. Folders
+    without their ``.sqlite`` file are skipped (BIRD's train folder holds one). Raises ``ValueError`` when two
+    sources hold the same ``db_id`` or none holds a database.
     """
     manifest: dict[str, dict[str, object]] = {}
-    for source in sources:
+    for source in [*sources, *sqlite_only_sources]:
         for db_dir in sorted(p for p in source.iterdir() if p.is_dir()):
             db_id = db_dir.name
             sqlite_path = db_dir / f"{db_id}.sqlite"
@@ -167,9 +173,14 @@ def stage_databases(sources: list[Path], staging: Path) -> dict[str, dict[str, o
             target = staging / db_id / sqlite_path.name
             target.parent.mkdir(parents=True)
             _link_or_copy(sqlite_path, target)
-            manifest[db_id] = {"bytes": target.stat().st_size, "sha256": _sha256(target)}
-    if sources and not manifest:
-        raise ValueError(f"No <db_id>/<db_id>.sqlite found under: {', '.join(map(str, sources))}")
+            manifest[db_id] = {
+                "bytes": target.stat().st_size,
+                "sha256": _sha256(target),
+                "copies": source not in sqlite_only_sources,
+            }
+    if (sources or sqlite_only_sources) and not manifest:
+        given = ", ".join(map(str, [*sources, *sqlite_only_sources]))
+        raise ValueError(f"No <db_id>/<db_id>.sqlite found under: {given}")
     (staging / MANIFEST_NAME).write_text(json.dumps({"databases": manifest}, indent=1, sort_keys=True) + "\n")
     return manifest
 
@@ -199,6 +210,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--image", required=True, help="the image reference to build, <registry>/<name>:<tag>")
     parser.add_argument("--split", action="append", choices=("dev", "train"), default=[], help="a BIRD split")
     parser.add_argument("--databases-dir", action="append", type=Path, default=[], help="<db_id>/<db_id>.sqlite")
+    parser.add_argument(
+        "--sqlite-databases-dir",
+        action="append",
+        type=Path,
+        default=[],
+        help="<db_id>/<db_id>.sqlite that stay SQLite only: not converted to the other dialects",
+    )
     parser.add_argument("--bird-sql-dir", type=Path, default=_BIRD_SQL_DIR / ".bird_sql", help="BIRD download folder")
     parser.add_argument("--platform", default="linux/amd64")
     parser.add_argument("--sqlite-only", action="store_true", help="skip the Spark and PostgreSQL copies")
@@ -223,24 +241,32 @@ def main(argv: Optional[list[str]] = None) -> int:
             sources.append(ensure_bird_train(args.bird_sql_dir) / "train_databases")
     dumps_dirs = {"postgres": args.postgres_dumps_dir, "mysql": args.mysql_dumps_dir}
     given_dumps = [d for d in dumps_dirs.values() if d is not None]
-    if not sources and not given_dumps:
-        parser.error("give at least one --split, --databases-dir, --postgres-dumps-dir or --mysql-dumps-dir")
-    for source in [*sources, *given_dumps]:
+    sqlite_only_sources = tuple(args.sqlite_databases_dir)
+    everything = [*sources, *sqlite_only_sources, *given_dumps]
+    if not everything:
+        parser.error(
+            "give at least one --split, --databases-dir, --sqlite-databases-dir, --postgres-dumps-dir or --mysql-dumps-dir"
+        )
+    for source in everything:
         if not source.is_dir():
             parser.error(f"not a folder: {source}")
-    # A dataset with its own dumps is not also converted from SQLite: one db_id cannot be both in one server.
-    sqlite_only = args.sqlite_only or bool(given_dumps) or not sources
+    # Nothing to convert without databases that ask for it.
+    sqlite_only = args.sqlite_only or not sources
 
     # Next to the first source, so the hard links stay on one filesystem.
-    anchor = (sources or given_dumps)[0].resolve().parent
+    anchor = everything[0].resolve().parent
     context = Path(tempfile.mkdtemp(prefix=".sandbox_image_context_", dir=anchor))
     try:
         gold_count = write_build_context(context, args.gold_queries)
         staging = context / DATABASES_DIR_NAME
         staging.mkdir()
-        manifest = stage_databases(sources, staging)
+        manifest = stage_databases(sources, staging, sqlite_only_sources)
         total_gb = sum(int(entry["bytes"]) for entry in manifest.values()) / 1e9
-        print(f"Staged {len(manifest)} databases, {total_gb:.2f} GB, from {len(sources)} source(s)")
+        converted = sum(bool(entry["copies"]) for entry in manifest.values())
+        print(
+            f"Staged {len(manifest)} databases, {total_gb:.2f} GB, from {len(sources) + len(sqlite_only_sources)} "
+            f"source(s); {converted} to convert to the other dialects"
+        )
         print(f"Gold queries to precompute: {gold_count}")
         dump_counts = stage_dumps(context, dumps_dirs)
         print(f"Dumps to load: {dump_counts['postgres']} PostgreSQL, {dump_counts['mysql']} MySQL")

@@ -67,3 +67,19 @@ def test_load_spark_fails_the_build_on_a_table_name_collision(tmp_path) -> None:
 def test_open_bird_spark_database_refuses_a_database_that_is_not_loaded(tmp_path) -> None:
     with pytest.raises(FileNotFoundError, match="no loaded copy of db_id='movies'"):
         open_bird_spark_database(tmp_path, "movies")
+
+
+def test_databases_marked_in_the_manifest_are_not_converted(tmp_path) -> None:
+    databases = tmp_path / "databases"
+    _database(databases, "movies", "film")
+    _database(databases, "orders", "item")
+    (databases / "MANIFEST.json").write_text(
+        '{"databases": {"movies": {"copies": true}, "orders": {"copies": false}}}'
+    )
+    loader = _loader()
+    assert [p.parent.name for p in loader.databases_to_convert(databases)] == ["movies"]
+    assert loader.load_spark(databases, tmp_path / "warehouse") == 1
+    assert is_loaded(tmp_path / "warehouse", "movies") and not is_loaded(tmp_path / "warehouse", "orders")
+    # Without a manifest (a folder of databases used directly) everything is converted, as before.
+    (databases / "MANIFEST.json").unlink()
+    assert [p.parent.name for p in loader.databases_to_convert(databases)] == ["movies", "orders"]
