@@ -10,11 +10,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.opencode_search.app import SearchWorkspaceConfig, SearchWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, ModelServerRef
 from nemo_gym.data import materialize_task
 from nemo_gym.eval.rollout_reverification import InputRolloutPair, _build_verify_payload
-from resources_servers.opencode_search.app import SearchResourcesServer, SearchResourcesServerConfig
 
 
 CORRECT = "extracted_final_answer: Paris\nreasoning: same city\ncorrect: yes"
@@ -79,12 +79,12 @@ def _saved_row(saved_as: str, reason: str, kind: str) -> dict[str, Any]:
     }
 
 
-def _server() -> SearchResourcesServer:
+def _server() -> SearchWorkspaces:
     """This server as the session preset sets it up, reading the plugin log, with a judge that answers yes.
 
     The relay preset sets no plugin_log_path, so its verify reads only the body anyway.
     """
-    config = SearchResourcesServerConfig(
+    config = SearchWorkspaceConfig(
         name="opencode_search",
         host="0.0.0.0",
         port=8080,
@@ -96,7 +96,7 @@ def _server() -> SearchResourcesServer:
         plugin_log_path="/tmp/nemo-gym-plugin-receipts.log",
         judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
     )
-    server = SearchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = SearchWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     reply = MagicMock()
     reply.read = AsyncMock(return_value=json.dumps(_response(CORRECT)).encode())
     server.server_client.post = AsyncMock(return_value=reply)

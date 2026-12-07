@@ -15,6 +15,11 @@ from fastapi import HTTPException
 from omegaconf import OmegaConf
 
 from benchmarks.terminal_bench_science import prepare as preparation
+from environment_servers.terminal_bench_4 import environment as environment_module
+from environment_servers.terminal_bench_4 import shared_logs as shared_logs_module
+from environment_servers.terminal_bench_4.environment import Environment
+from environment_servers.terminal_bench_4.sessions import TerminalBench4SessionConfig, TerminalBench4Sessions
+from environment_servers.terminal_bench_4.shared_logs import SharedLogs
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, AggregateMetricsRequest, global_config
 from nemo_gym.core import NeMoGymResponse
@@ -26,18 +31,13 @@ from nemo_gym.sandbox import (
     create_provider,
     resolve_provider_config,
 )
-from resources_servers.terminal_bench_4 import environment as environment_module
-from resources_servers.terminal_bench_4 import shared_logs as shared_logs_module
-from resources_servers.terminal_bench_4.app import TerminalBench4Config, TerminalBench4ResourcesServer
 from resources_servers.terminal_bench_4.compose_config import prebuilt_compose, resolve_compose
-from resources_servers.terminal_bench_4.environment import Environment
 from resources_servers.terminal_bench_4.models import (
     AgentTermination,
     SandboxedVerifyRequest,
     SeedSessionResponse,
     TerminalBench4RunRequest,
 )
-from resources_servers.terminal_bench_4.shared_logs import SharedLogs
 from resources_servers.terminal_bench_4.task import TaskSettings
 
 
@@ -192,7 +192,9 @@ def test_profile_defaults_match_terminal_bench_4_and_harbor():
 def test_verifier_resources_and_timeouts_are_adapted_and_overridable(overrides, from_agent, timeouts):
     config = benchmark_config(**overrides)
     resources = OmegaConf.to_container(config.terminal_bench_science.resources_servers.terminal_bench_4, resolve=True)
-    environment = TerminalBench4Config.model_validate(resources | {"host": "", "port": 0, "name": "tbsci"}).environment
+    environment = TerminalBench4SessionConfig.model_validate(
+        resources | {"host": "", "port": 0, "name": "tbsci"}
+    ).environment
     assert environment.verifier_resources_from_agent is from_agent
     assert environment.verifier_timeout_overrides == timeouts
     names = {task["name"] for task in preparation.load_manifest()["tasks"]}
@@ -212,7 +214,7 @@ def test_image_overrides_reach_the_validated_resources_config(tmp_path):
     assert agent.harness.step_limit == 3
     assert agent.artifacts_dir == str(tmp_path / "jobs/agent")
     resources = OmegaConf.to_container(config.terminal_bench_science.resources_servers.terminal_bench_4, resolve=True)
-    validated = TerminalBench4Config.model_validate(resources | {"host": "", "port": 0, "name": "tbsci"})
+    validated = TerminalBench4SessionConfig.model_validate(resources | {"host": "", "port": 0, "name": "tbsci"})
     by_task = validated.environment.task_images.by_task
     assert {name: refs.model_dump(exclude_defaults=True) for name, refs in by_task.items()} == images
     task = SimpleNamespace(name="terminal-bench-science/leaky-bloch-meep", ref="sha256:" + "c" * 64)
@@ -223,7 +225,7 @@ def test_image_overrides_reach_the_validated_resources_config(tmp_path):
     assert validated.artifacts_dir == tmp_path / "jobs"
 
 
-def test_oracle_runner_builds_a_local_docker_resources_server(tmp_path, monkeypatch):
+def test_oracle_runner_uses_local_docker_environment_sessions(tmp_path, monkeypatch):
     from benchmarks.terminal_bench_science import oracle
 
     monkeypatch.setattr(global_config, "_GLOBAL_CONFIG_DICT", None)
@@ -240,7 +242,7 @@ def test_oracle_runner_builds_a_local_docker_resources_server(tmp_path, monkeypa
         task_cache=tmp_path / "packages",
         local_docker=True,
     )
-    config = oracle.resources_server(args).config
+    config = oracle.environment_sessions(args).config
     assert config.manifest_path == Path("benchmarks/terminal_bench_science/manifest.json")
     assert (config.artifacts_dir, config.task_download_dir) == (tmp_path / "run/resources", tmp_path / "packages")
     assert set(config.environment.sandbox_provider) == {"docker"}
@@ -421,7 +423,9 @@ async def test_every_trial_sandbox_asks_for_single_process_oom_kills(tmp_path, m
         benchmark_config(tbsci_task_images={task: images}).terminal_bench_science.resources_servers.terminal_bench_4,
         resolve=True,
     )
-    config = TerminalBench4Config.model_validate(resources | {"host": "", "port": 0, "name": "tbsci"}).environment
+    config = TerminalBench4SessionConfig.model_validate(
+        resources | {"host": "", "port": 0, "name": "tbsci"}
+    ).environment
     package = tmp_path / "package"
     for directory in ("environment", "tests"):
         (package / directory).mkdir(parents=True)
@@ -489,7 +493,7 @@ async def test_every_trial_sandbox_asks_for_single_process_oom_kills(tmp_path, m
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch) -> TerminalBench4ResourcesServer:
+def server(tmp_path, monkeypatch) -> TerminalBench4Sessions:
     # Servers run from their own directory, so the relative manifest must not depend on the cwd.
     monkeypatch.chdir(tmp_path)
     resources = OmegaConf.to_container(
@@ -498,8 +502,10 @@ def server(tmp_path, monkeypatch) -> TerminalBench4ResourcesServer:
         ).terminal_bench_science.resources_servers.terminal_bench_4,
         resolve=True,
     )
-    config = TerminalBench4Config.model_validate(resources | {"host": "", "port": 0, "name": "terminal_bench_science"})
-    return TerminalBench4ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    config = TerminalBench4SessionConfig.model_validate(
+        resources | {"host": "", "port": 0, "name": "terminal_bench_science"}
+    )
+    return TerminalBench4Sessions(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def seed_body(task_name: str, ref: str, dataset_ref: str = DATASET_REF) -> TerminalBench4RunRequest:
@@ -520,7 +526,7 @@ async def test_seed_accepts_only_pinned_tbsci_identities(server, monkeypatch):
     async def prepared(self, session):
         session.seed_response = SeedSessionResponse(session_id=session.session_id, task_id=session.request.task_name)
 
-    monkeypatch.setattr(TerminalBench4ResourcesServer, "_prepare_session", prepared)
+    monkeypatch.setattr(TerminalBench4Sessions, "_prepare_session", prepared)
     for body in [
         seed_body("terminal-bench/leaky-bloch-meep", ref),
         seed_body("terminal-bench-science/leaky-bloch-meep", "sha256:" + "0" * 64),
@@ -596,7 +602,19 @@ def test_partial_credit_is_reported_beside_the_binary_reward(
     assert (response.infrastructure_error is None) == completed
 
 
-async def test_aggregate_metrics_expose_mean_partial_credit(server):
+async def test_aggregate_metrics_expose_mean_partial_credit():
+    from resources_servers.terminal_bench_4.app import TerminalBench4Config, TerminalBench4ResourcesServer
+
+    server = TerminalBench4ResourcesServer(
+        config=TerminalBench4Config(
+            name="science",
+            host="localhost",
+            port=8000,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
     responses = []
     for task, rows in enumerate([[(1.0, 1.0), (0.0, 0.5), (1.0, 1.0)], [(0.0, 0.25), (0.0, 0.0), (0.0, 0.0)]]):
         for index, (reward, partial_credit) in enumerate(rows):
@@ -627,7 +645,7 @@ async def test_aggregate_metrics_expose_mean_partial_credit(server):
 async def test_finalize_session_runs_the_verifier_with_the_profile_timeout(
     server, tmp_path, monkeypatch, task, package_timeout, applied
 ):
-    from resources_servers.terminal_bench_4 import lifecycle
+    from environment_servers.terminal_bench_4 import lifecycle
 
     run_verifier = AsyncMock(return_value={"rewards": {"reward": 1}})
     monkeypatch.setattr(lifecycle, "run_verifier", run_verifier)
@@ -696,9 +714,11 @@ def test_per_task_settings_must_name_manifest_tasks(tmp_path, monkeypatch, overr
         ).terminal_bench_science.resources_servers.terminal_bench_4,
         resolve=True,
     )
-    config = TerminalBench4Config.model_validate(resources | {"host": "", "port": 0, "name": "terminal_bench_science"})
+    config = TerminalBench4SessionConfig.model_validate(
+        resources | {"host": "", "port": 0, "name": "terminal_bench_science"}
+    )
     with pytest.raises(ValueError, match=f"environment.{setting} names tasks that manifest.json lacks: \\['"):
-        TerminalBench4ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        TerminalBench4Sessions(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def exec_limit_server(tmp_path, monkeypatch, exec_limit_sec):
@@ -710,8 +730,10 @@ def exec_limit_server(tmp_path, monkeypatch, exec_limit_sec):
         resolve=True,
     )
     resources["environment"]["default_exec_timeout_s"] = exec_limit_sec
-    config = TerminalBench4Config.model_validate(resources | {"host": "", "port": 0, "name": "terminal_bench_science"})
-    return TerminalBench4ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    config = TerminalBench4SessionConfig.model_validate(
+        resources | {"host": "", "port": 0, "name": "terminal_bench_science"}
+    )
+    return TerminalBench4Sessions(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 @pytest.mark.parametrize("exec_limit_sec", [7199, 1800])
@@ -733,7 +755,7 @@ def test_server_start_rejects_a_verifier_override_longer_than_the_exec_limit(tmp
 async def test_seed_rejects_a_task_whose_verifier_budget_outlasts_the_exec_limit(
     tmp_path, monkeypatch, exec_limit_sec, package_timeout, rejected
 ):
-    from resources_servers.terminal_bench_4 import lifecycle
+    from environment_servers.terminal_bench_4 import lifecycle
 
     server = exec_limit_server(tmp_path, monkeypatch, exec_limit_sec)
     ref = next(task["ref"] for task in preparation.load_manifest()["tasks"] if task["name"] == "leaky-bloch-meep")

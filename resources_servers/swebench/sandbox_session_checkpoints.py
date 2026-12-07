@@ -149,7 +149,7 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
                 self.shared_provider(),
                 self.config.sandbox_checkpoint,
                 state_dir=state_dir,
-                server_name=self.config.name or type(self).__name__,
+                server_name=self.checkpoint_owner_name or type(self).__name__,
             )
         return self._sandbox_checkpointer
 

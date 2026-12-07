@@ -60,6 +60,7 @@ def test_resources_servers_close_through_the_base_route() -> None:
     # A shared base class, such as SandboxSessionResourcesServer, can serve the close for its subclasses,
     # including through a subclass of its own, such as CheckpointedSandboxSessionResourcesServer.
     classes = [cls for path in _sources("resources_servers") for cls in _classes(path)]
+    classes.extend(_classes(REPO_ROOT / "nemo_gym/server_runtime/workspace_sessions.py"))
     closing_bases = {cls.name for cls in classes if "close_resources_session" in _methods(cls)}
     while inherited := {
         cls.name

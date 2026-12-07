@@ -22,8 +22,9 @@ import uvicorn
 from dotenv import dotenv_values
 from omegaconf import OmegaConf
 
+from environment_servers.terminal_bench_4.app import TerminalBench4Environment, TerminalBench4EnvironmentConfig
 from nemo_gym.client import GlobalAIOHTTPAsyncClientConfig, ServerClient, http_client
-from nemo_gym.config import BaseServerConfig, global_config
+from nemo_gym.config import BaseServerConfig, GlobalConfigDictParser, global_config
 from nemo_gym.rollouts import merge_model_call_capture_into_record, run_health_checks
 from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record
 from resources_servers.terminal_bench_4.app import TerminalBench4Config, TerminalBench4ResourcesServer
@@ -68,10 +69,11 @@ async def main(args):
             "benchmarks/terminal_bench_4/compose-images.json",
             "resources_servers/terminal_bench_4/compose_config.py",
             "resources_servers/terminal_bench_4/app.py",
-            "resources_servers/terminal_bench_4/lifecycle.py",
+            "environment_servers/terminal_bench_4/sessions.py",
+            "environment_servers/terminal_bench_4/lifecycle.py",
             "resources_servers/terminal_bench_4/task.py",
-            "resources_servers/terminal_bench_4/environment.py",
-            "resources_servers/terminal_bench_4/shared_logs.py",
+            "environment_servers/terminal_bench_4/environment.py",
+            "environment_servers/terminal_bench_4/shared_logs.py",
             "resources_servers/terminal_bench_4/transfers.py",
             "resources_servers/terminal_bench_4/collection.py",
             "resources_servers/terminal_bench_4/verifier.py",
@@ -111,11 +113,12 @@ async def main(args):
     config.tb4_agent_artifacts_dir = str(args.output / "agent")
     config.tb4_max_steps = args.steps
     agent_name = "terminal_bench_4_" + args.harness
-    # The legacy /run preset: this runner exercises the TB4 resources server's own sessions.
+    # The legacy mini-SWE harness runs the pinned tasks through the Terminal-Bench Environment Server.
     profile = OmegaConf.load(root / f"{args.harness}_legacy_agent.yaml")
     del profile["config_paths"]
     config = OmegaConf.merge(config, profile)
-    ports = {name: free_port() for name in ["terminal_bench_4", agent_name, "policy_model"]}
+    owner_name = agent_name + "_environment_server"
+    ports = {name: free_port() for name in ["terminal_bench_4", agent_name, "policy_model", owner_name]}
     resource_config = config.terminal_bench_4.resources_servers.terminal_bench_4
     resource_config.task_download_dir = str(args.task_cache)
     resource_config.environment.sandbox_metadata["nemo-gym.nvidia.com/run"] = args.output.name
@@ -132,10 +135,17 @@ async def main(args):
     config.policy_model = {"responses_api_models": {"openai_model": model_config}}
     for name, values in [("terminal_bench_4", resource_config), (agent_name, agent_config)]:
         values.update({"name": name, "host": host, "port": ports[name]})
+    GlobalConfigDictParser()._place_terminal_bench_workspaces(config)
+    owner_config = config[owner_name].environment_servers.terminal_bench_4
+    owner_config.update({"name": owner_name, "host": host, "port": ports[owner_name]})
     config = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
     global_config._GLOBAL_CONFIG_DICT = config
     client = ServerClient(head_server_config=BaseServerConfig(host="127.0.0.1", port=1), global_config_dict=config)
     http = http_client.set_global_aiohttp_client(GlobalAIOHTTPAsyncClientConfig())
+    owner = TerminalBench4Environment(
+        config=TerminalBench4EnvironmentConfig.model_validate(OmegaConf.to_container(owner_config, resolve=True)),
+        server_client=client,
+    )
     resource = TerminalBench4ResourcesServer(
         config=TerminalBench4Config.model_validate(OmegaConf.to_container(resource_config, resolve=True)),
         server_client=client,
@@ -147,7 +157,12 @@ async def main(args):
     model = SimpleModelServer(config=SimpleModelServerConfig.model_validate(model_config), server_client=client)
     servers = [
         uvicorn.Server(uvicorn.Config(instance.setup_webserver(), host=host, port=ports[name], log_level="warning"))
-        for name, instance in [("terminal_bench_4", resource), (agent_name, agent), ("policy_model", model)]
+        for name, instance in [
+            (owner_name, owner),
+            ("terminal_bench_4", resource),
+            (agent_name, agent),
+            ("policy_model", model),
+        ]
     ]
     workers = [asyncio.create_task(s.serve()) for s in servers]
     while not all(s.started for s in servers):
@@ -173,7 +188,7 @@ async def main(args):
             try:
                 async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None)) as session:
                     async with session.post(
-                        f"http://{host}:{ports[agent_name]}/run",
+                        f"http://{host}:{ports[owner_name]}/run",
                         json={
                             "task_id": f"terminal-bench/{task['name']}",
                             "task_name": "terminal-bench/" + task["name"],

@@ -447,7 +447,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swe_gym.app import SWEGymVerifyResponse
+        from environment_servers.swe_repository.swe_gym import SWEGymVerifyResponse
 
         response = SWEGymVerifyResponse.model_validate(
             self._body()
@@ -472,7 +472,7 @@ class TestVerifyResponseShape:
     def test_omitting_the_request_fields_is_rejected(self) -> None:
         import pydantic
 
-        from resources_servers.swe_gym.app import SWEGymVerifyResponse
+        from environment_servers.swe_repository.swe_gym import SWEGymVerifyResponse
 
         with pytest.raises(pydantic.ValidationError, match="responses_create_params|response"):
             SWEGymVerifyResponse.model_validate(
@@ -492,7 +492,7 @@ class TestVerifyResponseShape:
             )
 
     def test_request_accepts_test_lists_as_json_strings(self) -> None:
-        from resources_servers.swe_gym.app import SWEGymInstanceRequest
+        from environment_servers.swe_repository.swe_gym import SWEGymInstanceRequest
 
         body = SWEGymInstanceRequest.model_validate(self._body() | {"FAIL_TO_PASS": '["t::a"]'})
         assert as_list(body.FAIL_TO_PASS) == ["t::a"]
@@ -503,7 +503,7 @@ class TestAgentSandbox:
 
     @staticmethod
     def _source() -> str:
-        return (SERVER_DIR / "app.py").read_text()
+        return (SERVER_DIR.parents[1] / "environment_servers/swe_repository/swe_gym.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -511,9 +511,9 @@ class TestAgentSandbox:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_anti_cheating_by_default(self) -> None:
-        from resources_servers.swe_gym.app import SWEGymResourcesServerConfig
+        from environment_servers.swe_repository.swe_gym import SWEGymWorkspaceConfig
 
-        assert SWEGymResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert SWEGymWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_agent_facing_config_turns_it_on(self) -> None:
         config = yaml.safe_load((SERVER_DIR / "configs" / "swe_gym.yaml").read_text())
@@ -526,7 +526,7 @@ class TestAgentSandbox:
         assert "_create_sandbox(body, session_id=session_id)" in seed and "files=" not in seed
 
     def test_the_testbed_env_is_first_on_path(self) -> None:
-        from resources_servers.swe_gym.app import TESTBED_ENV
+        from environment_servers.swe_repository.swe_gym import TESTBED_ENV
 
         assert TESTBED_ENV["PATH"].startswith("/opt/miniconda3/envs/testbed/bin:")
         assert TESTBED_ENV["CONDA_DEFAULT_ENV"] == "testbed"
@@ -541,7 +541,7 @@ class TestInSandboxCancellation:
     become an incomplete verdict, while a cancellation of the request itself still propagates."""
 
     def test_verify_distinguishes_the_two(self) -> None:
-        source = (SERVER_DIR / "app.py").read_text()
+        source = (SERVER_DIR.parents[1] / "environment_servers/swe_repository/swe_gym.py").read_text()
         verify = source[source.index("async def verify") :]
         assert "except asyncio.CancelledError:" in verify
         assert "asyncio.current_task().cancelling()" in verify and "raise" in verify
@@ -550,9 +550,9 @@ class TestInSandboxCancellation:
 
 class TestMultiWorkerEntrypoint:
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
-        source = (SERVER_DIR / "app.py").read_text()
+        source = (SERVER_DIR.parents[1] / "environment_servers/swe_repository/swe_gym.py").read_text()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SWEGymResourcesServer.run_webserver()" in source
+        assert "app = SWEGymWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_sets_num_workers(self) -> None:
         config = yaml.safe_load((SERVER_DIR / "configs" / "swe_gym.yaml").read_text())

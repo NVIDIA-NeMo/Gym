@@ -17,13 +17,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import uvicorn
+from omegaconf import OmegaConf
 
-import resources_servers.scale_swe.app as scale_swe_app
+import environment_servers.swe_repository.scale_swe as scale_swe_app
+from environment_servers.swe_repository.scale_swe import ScaleSWEWorkspaceConfig, ScaleSWEWorkspaces
 from nemo_gym.client import ServerClient
+from nemo_gym.config import BaseServerConfig
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest
-from resources_servers.scale_swe.app import ScaleSWEResourcesServer, ScaleSWEResourcesServerConfig
+from nemo_gym.server_runtime.workspace_sessions import CheckpointedWorkspaceResourcesConfig
+from resources_servers.scale_swe.app import ScaleSWEResourcesServer
 from resources_servers.scale_swe.verification import TEST_OUTPUT_BEGIN, VerificationResult
 from resources_servers.swebench.testing.checkpoint_conformance import (
     FakeSandboxProvider,
@@ -109,7 +114,7 @@ def graded_patches(grading: AsyncMock) -> list[str]:
     return [call.kwargs["inputs"].patch for call in grading.await_args_list]
 
 
-class _OnProvider(ScaleSWEResourcesServer):
+class _OnProvider(ScaleSWEWorkspaces):
     """The server on the provider a test gives it."""
 
     provider: Any = None
@@ -118,11 +123,11 @@ class _OnProvider(ScaleSWEResourcesServer):
         return self.provider
 
 
-def make_server(provider: Any, global_config: dict, **config: Any) -> ScaleSWEResourcesServer:
+def make_server(provider: Any, global_config: dict, **config: Any) -> ScaleSWEWorkspaces:
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = global_config
     server = _OnProvider(
-        config=ScaleSWEResourcesServerConfig(
+        config=ScaleSWEWorkspaceConfig(
             host="",
             port=0,
             entrypoint="",
@@ -413,3 +418,73 @@ async def test_a_commit_during_the_stop_after_capture_waits_and_snapshots_nothin
     assert committed.status_code == 200, committed.text
     assert provider.snapshots == {}, "a session past its capture exports its capture, not a sandbox"
     await server.shutdown()
+
+
+async def test_a_saved_resources_checkpoint_resumes_through_the_public_interface(
+    tmp_path: Path, graders: FakeSandboxProvider, grading: AsyncMock
+) -> None:
+    state = checkpointing_config(tmp_path / "state")
+    tasks = FakeSnapshotProvider(git_results)
+    previous = make_server(tasks, state)
+    async with http(previous) as old:
+        await seed(old, episode_seed())
+        [original] = tasks.live()
+        marker = "touch work-in-progress"
+        await tasks.exec(await tasks.connect({"sandbox_id": original}), marker)
+        await checkpoint(old, "before", tmp_path / "checkpoint")
+        cookies = dict(old.cookies)
+    await previous.shutdown()
+    assert tasks.live() == []
+
+    owner_name = "scale_swe_workspace_environment"
+    owner = make_server(tasks, state, resources_name="scale_swe")
+    owner.config.name = owner_name
+    worker = uvicorn.Server(uvicorn.Config(owner.setup_webserver(), host="127.0.0.1", port=0, log_level="warning"))
+    serving = asyncio.create_task(worker.serve())
+    try:
+        async with asyncio.timeout(15):
+            while not worker.started:
+                if serving.done():
+                    await serving
+                    pytest.fail("The workspace server stopped before it accepted connections")
+                await asyncio.sleep(0.01)
+        port = worker.servers[0].sockets[0].getsockname()[1]
+        config = OmegaConf.create(
+            {**state, owner_name: {"environment_servers": {"swe_repository": {"host": "127.0.0.1", "port": port}}}}
+        )
+        client = ServerClient(
+            head_server_config=BaseServerConfig(host="127.0.0.1", port=port), global_config_dict=config
+        )
+        public = ScaleSWEResourcesServer(
+            config=CheckpointedWorkspaceResourcesConfig(
+                host="",
+                port=0,
+                entrypoint="app.py",
+                name="scale_swe",
+                workspace_environment={"type": "environment_servers", "name": owner_name},
+            ),
+            server_client=client,
+        )
+        async with http(public) as front, httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as direct:
+            front.cookies.update(cookies)
+            status = "/ng-control/v1/checkpoint/status"
+            assert (await direct.get(status, headers=AUTH)).status_code == 404
+            assert (await front.get(status)).status_code == 401
+            participant = await front.get(status, headers=AUTH)
+            assert participant.status_code == 200, participant.text
+            assert participant.json()["instance"] == "scale_swe"
+            assert participant.json()["kind"] == "resources"
+            await restore(front, tmp_path / "checkpoint")
+            await seed(front, episode_seed(attempt=1))
+            [fork] = tasks.live()
+            assert fork != original and marker in tasks.boxes[fork]["commands"]
+            assert tasks.created_from_image() == 1
+            verdict = await front.post("/ng-rollout/r-a1/verify", json=verify_body())
+            assert verdict.status_code == 200, verdict.text
+            assert verdict.json()["reward"] == 1.0
+            assert graded_patches(grading) == [AGENT_SECTION]
+            assert tasks.live() == graders.live() == []
+    finally:
+        worker.should_exit = True
+        async with asyncio.timeout(15):
+            await serving

@@ -14,6 +14,10 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
+from environment_servers.terminal_bench_4 import lifecycle
+from environment_servers.terminal_bench_4 import sessions as app_module
+from environment_servers.terminal_bench_4.environment import ExecLimitConfigurationError
+from environment_servers.terminal_bench_4.sessions import TerminalBench4SessionConfig, TerminalBench4Sessions
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
@@ -21,10 +25,6 @@ from nemo_gym.server_runtime import (
     ResourcesSessionConflictError,
     check_resources_session_contract,
 )
-from resources_servers.terminal_bench_4 import app as app_module
-from resources_servers.terminal_bench_4 import lifecycle
-from resources_servers.terminal_bench_4.app import TerminalBench4Config, TerminalBench4ResourcesServer
-from resources_servers.terminal_bench_4.environment import ExecLimitConfigurationError
 from resources_servers.terminal_bench_4.models import (
     AgentTermination,
     ResourcesSessionVerifyRequest,
@@ -70,8 +70,8 @@ class Harness:
         merged = OmegaConf.merge(resources, {"resources_servers": {"terminal_bench_4": config_overrides}})
         config = OmegaConf.to_container(merged.resources_servers.terminal_bench_4, resolve=True)
         config |= {"host": "", "port": 0, "name": "terminal_bench_4", "artifacts_dir": str(tmp_path / "jobs")}
-        self.server = TerminalBench4ResourcesServer(
-            config=TerminalBench4Config.model_validate(config), server_client=MagicMock(spec=ServerClient)
+        self.server = TerminalBench4Sessions(
+            config=TerminalBench4SessionConfig.model_validate(config), server_client=MagicMock(spec=ServerClient)
         )
         manifest = json.loads((BENCHMARK_DIR / "manifest.json").read_text())
         self.row = {
@@ -88,9 +88,7 @@ class Harness:
         self.environments: list[FakeEnvironment] = []
         self.release_prepare = asyncio.Event()
         self.release_prepare.set()
-        monkeypatch.setattr(
-            TerminalBench4ResourcesServer, "_prepare_session", lambda server, session: self._prepare(session)
-        )
+        monkeypatch.setattr(TerminalBench4Sessions, "_prepare_session", lambda server, session: self._prepare(session))
         monkeypatch.setattr(lifecycle, "finalize_session", self._finalize)
 
     async def _prepare(self, session) -> None:
@@ -518,7 +516,7 @@ async def test_relative_workdir_fails_provisioning(harness, monkeypatch) -> None
         await harness._prepare(session)
         session.environment.workdir = "relative"
 
-    monkeypatch.setattr(TerminalBench4ResourcesServer, "_prepare_session", prepare_relative)
+    monkeypatch.setattr(TerminalBench4Sessions, "_prepare_session", prepare_relative)
     with pytest.raises(HTTPException) as error:
         await harness.server.seed_session(SimpleNamespace(session={}), harness.seed())
     assert error.value.status_code == 503
@@ -591,7 +589,7 @@ def test_legacy_seed_and_verify_shapes_still_route_to_the_tb4_session_path(harne
     async def tb4_prepare(server, session):
         session.seed_response = SeedSessionResponse(session_id=session.session_id, task_id=session.request.task_name)
 
-    monkeypatch.setattr(TerminalBench4ResourcesServer, "_prepare_session", tb4_prepare)
+    monkeypatch.setattr(TerminalBench4Sessions, "_prepare_session", tb4_prepare)
     legacy = harness.row | {"responses_create_params": {"input": []}, "rollout_id": "rollout-1"}
     with TestClient(harness.server.setup_webserver()) as client:
         response = client.post("/seed_session", json=legacy)

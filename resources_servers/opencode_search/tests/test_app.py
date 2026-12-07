@@ -27,18 +27,19 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from environment_servers.opencode_search.app import (
+    _JUDGE_TEMPLATE_ECHO,
+    SearchVerifyRequest,
+    SearchWorkspaceConfig,
+    SearchWorkspaces,
+    _last_assistant_text,
+    parse_judge_verdict,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.verification import JudgeError
 from resources_servers.browsecomp_advanced_harness.judge_prompt import JUDGE_PROMPT_TEMPLATE
-from resources_servers.opencode_search.app import (
-    _JUDGE_TEMPLATE_ECHO,
-    SearchResourcesServer,
-    SearchResourcesServerConfig,
-    SearchVerifyRequest,
-    _last_assistant_text,
-    parse_judge_verdict,
-)
+from resources_servers.opencode_search.app import SearchResourcesServer, SearchResourcesServerConfig
 from resources_servers.opencode_search.exa_cache import ExaCache
 
 
@@ -164,7 +165,7 @@ class TestJudgeRetryLadder:
     """
 
     def test_ladder_is_fixed_delay_not_exponential(self):
-        cfg = SearchResourcesServerConfig.model_fields
+        cfg = SearchWorkspaceConfig.model_fields
         assert cfg["judge_retry_delay_seconds"].default == 30.0
         assert cfg["judge_max_attempts"].default == 4
 
@@ -175,7 +176,7 @@ class TestJudgeRetryLadder:
         Each attempt is one call_judge, which sends its request up to three times, so a judge that never answers holds
         a rollout longer than this (test_a_dead_judge_holds_a_rollout_for_every_request_of_every_attempt).
         """
-        cfg = SearchResourcesServerConfig.model_fields
+        cfg = SearchWorkspaceConfig.model_fields
         attempts = cfg["judge_max_attempts"].default
         worst_case_s = cfg["judge_timeout_seconds"].default + (attempts - 1) * (
             cfg["judge_retry_delay_seconds"].default + cfg["judge_retry_timeout_seconds"].default
@@ -187,8 +188,8 @@ class TestJudgeRetryLadder:
         """Each of the judge_max_attempts attempts is one call_judge, which sends the request up to three times with
         at most 2 s and then 4 s of backoff: with the defaults, a judge that never answers holds a rollout for
         2,094 s when Gym's client sends each request once, as the comment on judge_max_attempts says."""
-        server = SearchResourcesServer(
-            config=SearchResourcesServerConfig(
+        server = SearchWorkspaces(
+            config=SearchWorkspaceConfig(
                 host="0.0.0.0",
                 port=0,
                 entrypoint="app.py",
@@ -223,12 +224,12 @@ class TestJudgeRetryLadder:
 
     def test_the_dead_judge_breaker_trips_after_25_rollouts_by_default(self):
         """By default verify answers 500 once 25 rollouts in a row are left without a verdict."""
-        assert SearchResourcesServerConfig.model_fields["judge_max_consecutive_failures"].default == 25
+        assert SearchWorkspaceConfig.model_fields["judge_max_consecutive_failures"].default == 25
 
     def test_a_verdict_that_never_parses_scores_0_unless_a_run_masks_it(self):
         """unparseable_verdict_policy is "zero", for evaluation, unless a run sets "mask", as training does; no other
         value is accepted."""
-        assert SearchResourcesServerConfig.model_fields["unparseable_verdict_policy"].default == "zero"
+        assert SearchWorkspaceConfig.model_fields["unparseable_verdict_policy"].default == "zero"
         settings = dict(
             host="0.0.0.0",
             port=0,
@@ -239,10 +240,10 @@ class TestJudgeRetryLadder:
             sandbox_image="image",
             judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
         )
-        masking = SearchResourcesServerConfig(**settings, unparseable_verdict_policy="mask")
+        masking = SearchWorkspaceConfig(**settings, unparseable_verdict_policy="mask")
         assert masking.unparseable_verdict_policy == "mask"
         with pytest.raises(ValidationError, match="unparseable_verdict_policy"):
-            SearchResourcesServerConfig(**settings, unparseable_verdict_policy="drop")
+            SearchWorkspaceConfig(**settings, unparseable_verdict_policy="drop")
 
 
 def _verify_request(**extra) -> SearchVerifyRequest:
@@ -266,9 +267,9 @@ def _verify_request(**extra) -> SearchVerifyRequest:
     )
 
 
-def _server(monkeypatch, reward: float) -> SearchResourcesServer:
-    server = SearchResourcesServer(
-        config=SearchResourcesServerConfig(
+def _server(monkeypatch, reward: float) -> SearchWorkspaces:
+    server = SearchWorkspaces(
+        config=SearchWorkspaceConfig(
             host="0.0.0.0",
             port=0,
             entrypoint="app.py",
@@ -291,7 +292,7 @@ def _server(monkeypatch, reward: float) -> SearchResourcesServer:
         }
 
     monkeypatch.setattr(server, "_judge_answer", judge)
-    monkeypatch.setattr("resources_servers.opencode_search.app._last_assistant_text", lambda _: "an answer")
+    monkeypatch.setattr("environment_servers.opencode_search.app._last_assistant_text", lambda _: "an answer")
     return server
 
 
@@ -381,10 +382,7 @@ def _search_cache_server(exa_cache_root: str) -> SearchResourcesServer:
             port=0,
             entrypoint="app.py",
             name="opencode_search",
-            sandbox_provider="opensandbox",
-            sandbox_config={},
-            sandbox_image="image",
-            judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
+            workspace_environment={"type": "environment_servers", "name": "owner"},
             exa_cache_root=exa_cache_root,
         ),
         server_client=MagicMock(spec=ServerClient),

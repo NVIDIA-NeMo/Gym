@@ -65,6 +65,25 @@ class BorrowedSandbox(AsyncSandbox):
         self._lent: SandboxAccess | None = None
         self.pty = _BorrowedPty(self)
 
+    @classmethod
+    async def from_descriptor(
+        cls, descriptor: dict[str, Any], *, provider_config_ref: str, named_configs: Mapping[str, Any]
+    ) -> "BorrowedSandbox":
+        """Connect to a grant, retaining its working directory and releasing the provider client on failure."""
+        provider = create_provider(resolve_provider_config(provider_config_ref, named_configs))
+        try:
+            sandbox = await cls.connect(descriptor, provider=provider, owns_provider=True)
+        except BaseException:
+            try:
+                with anyio.CancelScope(shield=True), anyio.fail_after(STOP_TIMEOUT_S):
+                    await provider.aclose()
+            except Exception as close_error:
+                LOGGER.warning("the client of a failed borrow was not closed: %r", close_error)
+            raise
+        if not isinstance(sandbox, BorrowedSandbox):
+            raise TypeError(f"connect() built a {type(sandbox).__name__}, not a BorrowedSandbox")
+        return sandbox
+
     def _refuse(self, operation: str) -> NoReturn:
         raise BorrowedSandboxError(
             f"this sandbox is borrowed: only the server that lent it may {operation} it; release the client with "
@@ -148,18 +167,9 @@ async def borrow(access: SandboxAccess, *, named_configs: Mapping[str, Any] | No
         RuntimeError: If the provider cannot reconnect to a sandbox.
     """
     configs = named_configs if named_configs is not None else get_global_config_dict()
-    provider = create_provider(resolve_provider_config(access.connection.provider_config_ref, configs))
-    try:
-        sandbox = await BorrowedSandbox.connect(access.connection.descriptor, provider=provider, owns_provider=True)
-    except BaseException:
-        try:
-            with anyio.CancelScope(shield=True), anyio.fail_after(STOP_TIMEOUT_S):
-                await provider.aclose()
-        except Exception as close_error:
-            LOGGER.warning("the client of a failed borrow was not closed: %r", close_error)
-        raise
-    if not isinstance(sandbox, BorrowedSandbox):
-        raise TypeError(f"connect() built a {type(sandbox).__name__}, not a BorrowedSandbox")
+    sandbox = await BorrowedSandbox.from_descriptor(
+        access.connection.descriptor, provider_config_ref=access.connection.provider_config_ref, named_configs=configs
+    )
     sandbox.set_default_workdir(access.workdir)
     if access.user is not None:
         sandbox.set_default_user(access.user)

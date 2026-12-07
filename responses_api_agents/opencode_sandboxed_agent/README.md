@@ -9,9 +9,9 @@
 > otherwise another such as `pi_agent` or `codex_agent` (SWE-bench Pro). `vibench_agent`, which extends this agent,
 > is replaced by `resources_servers/vibench/configs/vibench.yaml`, which runs `opencode_agent`.
 >
-> Some setups have no session path yet and stay on this agent until they do: the SWE resources servers that
-> return only a `sandbox_handle` (such as `swebench`, `swe_gym` and `r2e_gym`) and the HLE search presets
-> (`tool_servers`). Existing configs keep working; the agent logs a deprecation warning when it starts.
+> Existing legacy recipes receive a workspace from the Environment Server. The harness connects, runs OpenCode
+> and disconnects. When it opened a task session through the public Resources endpoint, it also closes that session
+> there. The Environment Server releases the underlying sandbox, including after a cancelled run.
 
 ```bash
 # In terminal 1
@@ -208,8 +208,7 @@ sandbox-reachable bind address for each model/tool server before starting Gym; c
 not change the server's listening interface. Inherited networking preserves
 loopback addresses for host-network Docker deployments. Remote sandboxes still
 require endpoints reachable from their network.
-Resource-owned sandboxes cannot be used with a restricted policy because the agent
-cannot verify their existing policy. Direct unseeded `/v1/responses` is unsupported
+Configure the restricted policy on the Environment Server that creates the sandbox. Direct unseeded `/v1/responses` is unsupported
 for Pi, and OpenCode requires `/run` when tool servers are configured.
 
 Generation receipts and native logs are written before grading. OpenCode includes

@@ -406,7 +406,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.scale_swe.app import ScaleSWEVerifyResponse
+        from environment_servers.swe_repository.scale_swe import ScaleSWEVerifyResponse
 
         response = ScaleSWEVerifyResponse.model_validate(
             self._body()
@@ -427,7 +427,7 @@ class TestVerifyResponseShape:
     def test_omitting_the_request_fields_is_rejected(self) -> None:
         import pydantic
 
-        from resources_servers.scale_swe.app import ScaleSWEVerifyResponse
+        from environment_servers.swe_repository.scale_swe import ScaleSWEVerifyResponse
 
         with pytest.raises(pydantic.ValidationError, match="responses_create_params|response"):
             ScaleSWEVerifyResponse.model_validate(
@@ -455,7 +455,7 @@ class TestAntiCheating:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/scale_swe.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -463,9 +463,9 @@ class TestAntiCheating:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_it_by_default(self) -> None:
-        from resources_servers.scale_swe.app import ScaleSWEResourcesServerConfig
+        from environment_servers.swe_repository.scale_swe import ScaleSWEWorkspaceConfig
 
-        assert ScaleSWEResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert ScaleSWEWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_seed_session_ensures_a_git_repo_before_scrubbing(self) -> None:
         source = self._source()
@@ -493,12 +493,12 @@ class TestMultiWorkerEntrypoint:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/scale_swe.py").read_text()
 
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = ScaleSWEResourcesServer.run_webserver()" in source
+        assert "app = ScaleSWEWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_still_sets_num_workers(self) -> None:
         """Pins the pair: if num_workers is configured, the entrypoint branch must exist."""

@@ -41,7 +41,7 @@ it keeps these fixed:
 - **Provenance.** The Harbor registry dataset `terminal-bench-science/terminal-bench-science@v0.1`
   (Git tag `v0.1.0`), content hash
   `sha256:91531bf50016a7c64f6cc60794a17c64c6b2c14858a8ae0de39ca16f2abd611a`. `manifest.json`
-  pins all 70 task packages by digest, and the resources server checks each package against its
+  pins all 70 task packages by digest, and the Environment Server checks each package against its
   digest before it allocates a sandbox ([Dataset pin](#dataset-pin)). The Harbor entry pulls the
   same dataset digest and checks each task folder against the content hash its pull recorded.
 - **Task contract.** Gym reads each pinned `task.toml` and `instruction.md` unchanged: the agent
@@ -66,12 +66,12 @@ point to the same version, revision 10, with content hash
 `sha256:91531bf50016a7c64f6cc60794a17c64c6b2c14858a8ae0de39ca16f2abd611a`.
 
 The manifest also records the 70 task package digests. They match the
-`tasks/dataset.toml` of Git tag `v0.1.0` (commit `f81afac4`), and the resources server's
+`tasks/dataset.toml` of Git tag `v0.1.0` (commit `f81afac4`), and the Environment Server's
 content hash reproduces each of them from that tag.
 
 The `/run` profile's `prepare.py` writes identity rows only. The Codex profiles use
 `prepare_codex.py`, which also embeds each package's official instruction as the row's prompt.
-The resources server downloads each package and verifies its digest before it allocates a
+The Environment Server downloads each package and verifies its digest before it allocates a
 sandbox. The mini-SWE preset needs neither script: `gym dataset pull terminal_bench_science`
 fetches the task folders, and the Harbor environment server reads each instruction from its folder.
 
@@ -155,7 +155,7 @@ example, takes about 17 minutes.
 
 ## Execution
 
-The resources server reads each task's budgets and resources from its pinned `task.toml`:
+The Environment Server reads each task's budgets and resources from its pinned `task.toml`:
 
 | Setting | Values across the 70 tasks |
 |---|---|
@@ -411,7 +411,7 @@ compare their scores as the same measurement. `data/example.jsonl` and
 `terminal_bench_science/codex` (`codex.yaml`) runs the Codex CLI inside each task sandbox
 through [`codex_agent`](../../responses_api_agents/codex_agent/README.md), composed with the
 resources server and `single_agent_turn_legacy`, which seeds both, closes Codex before grading,
-then closes the resources session. The resources server lends the task sandbox through
+then closes the task session. The Environment Server lends the task sandbox through
 `SandboxAccess` (see its README); grading, partial credit, artifacts and cleanup are the same
 as for mini-SWE. Defaults:
 
@@ -434,7 +434,7 @@ as for mini-SWE. Defaults:
   OOM kill inside the sandbox picks agent work, not the exec daemon
   (`++tbsci_raise_oom_score_adj=false` turns it off).
 - Codex's session rollouts, with per-call token counts and timestamps, are copied to
-  `/logs/agent/sessions` (`++tbsci_codex_sandbox_logs_dir`). The resources server keeps them in the trial directory
+  `/logs/agent/sessions` (`++tbsci_codex_sandbox_logs_dir`). The Environment Server keeps them in the trial directory
   (`agent/sessions/`), as Harbor keeps them under `/logs/agent`.
 
 Rows carry the official instruction as their prompt. `prepare_codex.py` reads it from the

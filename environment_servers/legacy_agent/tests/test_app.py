@@ -137,6 +137,46 @@ def test_run_lends_and_releases_local_directory_and_resource_session(abort: bool
     assert client.workspace is not None and not client.workspace.exists()
 
 
+def test_provider_overrides_apply_only_to_the_allowlisted_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nemo_gym.sandbox import SandboxSpec
+    from nemo_gym.sandbox.providers.local.provider import LocalProvider
+
+    seen = []
+    create = LocalProvider.create
+
+    async def record(provider, spec: SandboxSpec):
+        seen.append(dict(spec.provider_options))
+        return await create(provider, spec)
+
+    monkeypatch.setattr(LocalProvider, "create", record)
+    client = _WorkspaceClient(
+        head_server_config=BaseServerConfig(host="head", port=1),
+        global_config_dict=OmegaConf.create({"workspaces": {"local": {}}}),
+        calls=[],
+        responses=[],
+    )
+    server = LegacyAgentEnvironmentServer(
+        config=_config(
+            sandbox_provider="workspaces",
+            sandbox_config={"network": "inherit", "ttl_s": 22000},
+            sandbox_row_option_keys=["tag"],
+            resources_server={"type": "resources_servers", "name": "resources"},
+        ),
+        server_client=client,
+    )
+    with TestClient(server.setup_webserver()) as app:
+        assert app.post("/run", json={"sandbox_provider_options": {"network_policy": {}}}).status_code == 422
+        assert client.calls == []
+        assert app.post("/run", json={"sandbox_provider_options": {"tag": "first"}}).status_code == 200
+        assert app.post("/run", json={}).status_code == 200
+    assert [options.get("tag") for options in seen] == ["first", None]
+    assert all(
+        "sandbox_provider_options" not in orjson.loads(kwargs["data"])
+        for _, path, kwargs in client.calls
+        if path == "/run"
+    )
+
+
 class _ReferenceClient(_Client):
     workdir: Path | None = None
 

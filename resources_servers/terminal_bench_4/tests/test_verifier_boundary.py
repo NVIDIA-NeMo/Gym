@@ -25,12 +25,13 @@ from environment_servers.single_agent_turn.tests.test_app import (
     _request,
     _Response,
 )
+from environment_servers.terminal_bench_4 import lifecycle
+from environment_servers.terminal_bench_4.environment import Environment
+from environment_servers.terminal_bench_4.sessions import TerminalBench4Sessions, atomic_json
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.rollouts import RolloutCollectionConfig, RolloutCollectionHelper, RolloutStore
 from nemo_gym.sandbox import SandboxExecResult
-from resources_servers.terminal_bench_4 import lifecycle, verifier
-from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer, atomic_json
-from resources_servers.terminal_bench_4.environment import Environment
+from resources_servers.terminal_bench_4 import verifier
 from resources_servers.terminal_bench_4.models import AgentTermination, SandboxedVerifyRequest
 
 
@@ -166,8 +167,8 @@ async def produce(tmp_path, monkeypatch, case, reward):
         )
         sdk.case = "preparation"
     resource = NS(_session=lambda *_: session, _check_expiry=lambda _: None, _start_fence_expiry=lambda *_: None)
-    resource._verified_response = lambda s, extra: TerminalBench4ResourcesServer._verified_response(resource, s, extra)
-    resource._finalize_session = lambda s: TerminalBench4ResourcesServer._finalize_session(resource, s)
+    resource._verified_response = lambda s, extra: TerminalBench4Sessions._verified_response(resource, s, extra)
+    resource._finalize_session = lambda s: TerminalBench4Sessions._finalize_session(resource, s)
     body = SandboxedVerifyRequest(
         session_id="fixture-session",
         responses_create_params={"input": "task"},
@@ -175,8 +176,8 @@ async def produce(tmp_path, monkeypatch, case, reward):
         termination=session.termination,
         agent_started=True,
     )
-    result = await TerminalBench4ResourcesServer.verify(resource, NS(), body)
-    replay = await TerminalBench4ResourcesServer.verify(resource, NS(), body)
+    result = await TerminalBench4Sessions.verify(resource, NS(), body)
+    replay = await TerminalBench4Sessions.verify(resource, NS(), body)
     assert replay == result
     return result, sdk, session, agent, env
 

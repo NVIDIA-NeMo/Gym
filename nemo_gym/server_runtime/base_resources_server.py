@@ -1040,18 +1040,19 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         app.post("/close_session")(self.close_resources_session)
         if self._prepares_sandbox():
             app.post(PREPARE_SANDBOX_PATH)(self._prepare_sandbox_endpoint)
+        app.post("/verify")(self.verification_endpoint())
+
+    def verification_endpoint(self) -> Callable[..., Any]:
+        """The HTTP verifier and the observations produced where grading runs."""
         config = getattr(self.server_client, "global_config_dict", {})
-        # Wrapped outside judge_failsafe so the span covers the failsafe's own handling too.
-        app.post("/verify")(
-            traced_verify_endpoint(
-                observe_verifier(
-                    judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
-                    enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
-                    verifier_name=self.config.name,
-                    uninstrumented_models=self.grading_may_use_uninstrumented_model,
-                ),
-                static_attributes={"nemo.gym.server.name": self.config.name},
-            )
+        return traced_verify_endpoint(
+            observe_verifier(
+                judge_failsafe(self.verify, placeholder_reward=self.judge_failure_placeholder_reward()),
+                enabled=TypeAdapter(bool).validate_python(config.get("observability_enabled", False)),
+                verifier_name=self.config.name,
+                uninstrumented_models=self.grading_may_use_uninstrumented_model,
+            ),
+            static_attributes={"nemo.gym.server.name": self.config.name},
         )
 
     def judge_failure_placeholder_reward(self) -> float:
@@ -1066,6 +1067,11 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         overrides it.
         """
         return self.checkpoint_mode
+
+    @property
+    def checkpoint_owner_name(self) -> str:
+        """Stable instance name in checkpoint manifests, including after moving execution to another service."""
+        return self.config.name
 
     def setup_resources_checkpoint(self, app: FastAPI) -> None:
         # The declarations are class attributes nothing else checks: a typo would act as a mode of its own.
@@ -1113,7 +1119,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
             num_workers=self.config.num_workers or 1,
             auth_token=settings.control_auth_token,
             lease_grace_seconds=settings.lease_grace_seconds,
-            instance_name=self.config.name,
+            instance_name=self.checkpoint_owner_name,
         )
         # Innermost, so the session middleware has already resolved the cookie session ID.
         mcp_token_claims = self._mcp_token_claims if self.config.expose_tools_over_mcp else None

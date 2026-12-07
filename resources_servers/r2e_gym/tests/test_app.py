@@ -343,7 +343,7 @@ class TestHiddenTestProtection:
         )
 
     def test_the_server_applies_the_drop_to_every_candidate_patch(self) -> None:
-        source = (SERVER_DIR / "app.py").read_text()
+        source = (SERVER_DIR.parents[1] / "environment_servers/swe_repository/r2e_gym.py").read_text()
         inputs = source[source.index("def _inputs") : source.index("async def _create_sandbox")]
         assert "patch=drop_hidden_test_sections(patch)" in inputs
         assert "drop_sections=drop_patch_sections" in source, (
@@ -443,7 +443,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.r2e_gym.app import R2EGymVerifyResponse
+        from environment_servers.swe_repository.r2e_gym import R2EGymVerifyResponse
 
         response = R2EGymVerifyResponse.model_validate(
             self._body()
@@ -466,7 +466,7 @@ class TestVerifyResponseShape:
     def test_omitting_the_request_fields_is_rejected(self) -> None:
         import pydantic
 
-        from resources_servers.r2e_gym.app import R2EGymVerifyResponse
+        from environment_servers.swe_repository.r2e_gym import R2EGymVerifyResponse
 
         with pytest.raises(pydantic.ValidationError, match="responses_create_params|response"):
             R2EGymVerifyResponse.model_validate(
@@ -491,7 +491,7 @@ class TestAgentSandbox:
 
     @staticmethod
     def _source() -> str:
-        return (SERVER_DIR / "app.py").read_text()
+        return (SERVER_DIR.parents[1] / "environment_servers/swe_repository/r2e_gym.py").read_text()
 
     def test_hidden_tests_runner_and_sidecars_are_removed(self) -> None:
         command = hide_from_agent_command()
@@ -526,9 +526,9 @@ class TestAgentSandbox:
         assert "from resources_servers.swebench.anti_cheat import apply_anti_cheat_setup" in source
 
     def test_config_enables_anti_cheating_by_default_and_in_the_agent_config(self) -> None:
-        from resources_servers.r2e_gym.app import R2EGymResourcesServerConfig
+        from environment_servers.swe_repository.r2e_gym import R2EGymWorkspaceConfig
 
-        assert R2EGymResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert R2EGymWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
         config = yaml.safe_load((SERVER_DIR / "configs" / "r2e_gym.yaml").read_text())
         assert config["r2e_gym_resources_server"]["resources_servers"]["r2e_gym"]["apply_anti_cheating"] is True
 
@@ -539,9 +539,9 @@ class TestAgentSandbox:
 
 class TestMultiWorkerEntrypoint:
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
-        source = (SERVER_DIR / "app.py").read_text()
+        source = (SERVER_DIR.parents[1] / "environment_servers/swe_repository/r2e_gym.py").read_text()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = R2EGymResourcesServer.run_webserver()" in source
+        assert "app = R2EGymWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_sets_num_workers(self) -> None:
         config = yaml.safe_load((SERVER_DIR / "configs" / "r2e_gym.yaml").read_text())

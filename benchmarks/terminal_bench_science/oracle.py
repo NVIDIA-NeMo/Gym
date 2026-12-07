@@ -27,11 +27,11 @@ from dotenv import dotenv_values
 from omegaconf import OmegaConf
 
 from benchmarks.terminal_bench_science import prepare as preparation
+from environment_servers.terminal_bench_4.sessions import TerminalBench4SessionConfig, TerminalBench4Sessions
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import BaseServerConfig, global_config
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, create_provider, resolve_provider_config
-from resources_servers.terminal_bench_4.app import TerminalBench4Config, TerminalBench4ResourcesServer
 from resources_servers.terminal_bench_4.models import (
     AgentTermination,
     SandboxedVerifyRequest,
@@ -45,7 +45,7 @@ from resources_servers.terminal_bench_4.transfers import upload_dir
 LOCAL_DOCKER = {"docker": {"create": {"start_timeout_s": 1200, "use_init": True}, "exec": {"default_timeout_s": 600}}}
 
 
-def resources_server(args: argparse.Namespace) -> TerminalBench4ResourcesServer:
+def environment_sessions(args: argparse.Namespace) -> TerminalBench4Sessions:
     overrides = {
         "tbsci_agent_image": args.agent_image,
         "tbsci_verifier_image": args.verifier_image,
@@ -68,8 +68,10 @@ def resources_server(args: argparse.Namespace) -> TerminalBench4ResourcesServer:
     config = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
     global_config._GLOBAL_CONFIG_DICT = config
     data = OmegaConf.to_container(config.terminal_bench_science.resources_servers.terminal_bench_4)
-    return TerminalBench4ResourcesServer(
-        config=TerminalBench4Config.model_validate(data | {"host": "127.0.0.1", "port": 0, "name": "tbsci_oracle"}),
+    return TerminalBench4Sessions(
+        config=TerminalBench4SessionConfig.model_validate(
+            data | {"host": "127.0.0.1", "port": 0, "name": "tbsci_oracle"}
+        ),
         server_client=ServerClient(
             head_server_config=BaseServerConfig(host="127.0.0.1", port=1), global_config_dict=config
         ),
@@ -122,7 +124,7 @@ async def solve(seed: SeedSessionResponse, task: Task, timeout_sec: float) -> di
 
 
 async def run_task(
-    server: TerminalBench4ResourcesServer, loader: PackageLoader, manifest: dict, task: dict, args: argparse.Namespace
+    server: TerminalBench4Sessions, loader: PackageLoader, manifest: dict, task: dict, args: argparse.Namespace
 ) -> dict:
     name = f"{manifest['dataset'].split('/')[0]}/{task['name']}"
     row = {"task": task["name"], "domain": task["domain"], "category": task["category"]}
@@ -205,7 +207,7 @@ async def main(args: argparse.Namespace) -> bool:
     ]
     if not tasks:
         raise SystemExit("The task selection is empty")
-    server = resources_server(args)
+    server = environment_sessions(args)
     loader = PackageLoader(args.task_cache)
     semaphore = asyncio.Semaphore(args.concurrency)
     rows = []

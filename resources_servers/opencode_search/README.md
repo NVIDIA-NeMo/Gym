@@ -5,10 +5,10 @@ judge call rather than test execution.
 
 Two differences from `resources_servers/swebench`, which this server is otherwise shaped like:
 
-* `seed_session` creates ONE general-purpose sandbox from a fixed `sandbox_image`. These tasks ship
+* The Resources Server forwards `seed_session` to the Environment Server, which creates one sandbox using `sandbox_image` and owns its cleanup. These tasks ship
   no repo, so there is no per-instance image to derive, no conda env to activate and no git history
   to scrub.
-* `verify` creates no eval sandbox and runs no tests. It takes the agent's last assistant message
+* `verify` reads the session receipts and takes the agent's last assistant message
   and grades it with the simple-evals BrowseComp grader.
 
 ## Grading semantics
