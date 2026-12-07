@@ -342,6 +342,12 @@ class FinanceAgentV2ResourcesServerConfig(BaseResourcesServerConfig):
         description="Root dir for the tool response cache (used when use_cache is True). "
         "None falls back to ~/.cache/nemo_gym/finance_agent_v2. Relative paths resolve from cwd.",
     )
+    cached_tools: Optional[List[Literal["price_history", "edgar_search", "parse_html_page"]]] = Field(
+        default=None,
+        description="Tools served through the cache when use_cache is True; the others run live. "
+        "None caches all three. [price_history] keeps Tiingo's hourly rate limit at bay while "
+        "edgar_search and sec.gov pages are fetched live.",
+    )
 
     # --- Rollout controls ----------------------------------------------------
     max_rollout_time_seconds: Optional[float] = Field(
@@ -592,7 +598,12 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         # Shared disk cache for pricing / edgar / SEC docs (disabled when use_cache is False).
         self._cache = ToolCache(self.config.cache_dir, use_cache=self.config.use_cache, app_name="finance_agent_v2")
         if self._cache.enabled:
-            logger.info("Tool response cache enabled at %s", self._cache.root)
+            cached_tools = self.config.cached_tools
+            if cached_tools is None:
+                cached_tools = ["price_history", "edgar_search", "parse_html_page"]
+            logger.info(
+                "Tool response cache enabled at %s for %s", self._cache.root, ", ".join(cached_tools) or "no tool"
+            )
 
         # Retrieval system prompt (inline takes priority over file).
         self._retrieval_system_prompt: Optional[str] = None
@@ -653,6 +664,12 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
     # ------------------------------------------------------------------
     # Tool construction
     # ------------------------------------------------------------------
+    def _tool_cache(self, tool: str) -> ToolCache:
+        """The shared cache if ``tool`` is in ``cached_tools`` (or that is unset), else a disabled one."""
+        if self.config.cached_tools is None or tool in self.config.cached_tools:
+            return self._cache
+        return ToolCache(None, use_cache=False)
+
     def _build_tools(self) -> Dict[str, Any]:
         """Instantiate upstream Vals tools, skipping any whose key is missing.
 
@@ -661,17 +678,19 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         than failing to start the server.
         """
         tools: Dict[str, Any] = {}
-        cache = self._cache
 
         # No-key tools: always available. parse_html_page is cached (sec.gov docs
         # only) when the cache is on; behavior/output is otherwise identical.
         tools["calculator"] = Calculator()
         tools["submit_final_result"] = SubmitFinalResult()
 
+        page_cache = self._tool_cache("parse_html_page")
         if self._local_edgar is not None and self.config.sec_dump_path:
-            tools["parse_html_page"] = LocalParseHtmlPage(self._local_edgar, self.config.sec_dump_path, cache=cache)
+            tools["parse_html_page"] = LocalParseHtmlPage(
+                self._local_edgar, self.config.sec_dump_path, cache=page_cache
+            )
         else:
-            tools["parse_html_page"] = CachedParseHtmlPage(cache) if cache.enabled else ParseHtmlPage()
+            tools["parse_html_page"] = CachedParseHtmlPage(page_cache) if page_cache.enabled else ParseHtmlPage()
 
         # Gated on the configured key so availability is deterministic: upstream
         # TavilyWebSearch otherwise falls back to os.getenv and becomes env-dependent.
@@ -689,11 +708,12 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
                 lambda: LocalEDGARSearch(self._local_edgar, max_end_date=MAX_END_DATE),
             )
         else:
+            edgar_cache = self._tool_cache("edgar_search")
             tools["edgar_search"] = self._try_build(
                 "edgar_search",
                 lambda: (
-                    CachedEDGARSearch(sec_api_key=self.config.sec_api_key, cache=cache)
-                    if cache.enabled
+                    CachedEDGARSearch(sec_api_key=self.config.sec_api_key, cache=edgar_cache)
+                    if edgar_cache.enabled
                     else EDGARSearch(sec_api_key=self.config.sec_api_key)
                 ),
             )
@@ -702,11 +722,12 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         if self._local_prices is not None:
             tools["price_history"] = self._local_prices
         elif self.config.pricing_data_api_key:
+            price_cache = self._tool_cache("price_history")
             tools["price_history"] = self._try_build(
                 "price_history",
                 lambda: (
-                    CachedPriceHistory(self.config.pricing_data_api_key, cache)
-                    if cache.enabled
+                    CachedPriceHistory(self.config.pricing_data_api_key, price_cache)
+                    if price_cache.enabled
                     else PriceHistory(self.config.pricing_data_api_key)
                 ),
             )

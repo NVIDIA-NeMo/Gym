@@ -349,7 +349,12 @@ survives across jobs:
 ```yaml
 use_cache: true                            # true = read+write, false = off
 cache_dir: /shared/cache/finance_agent_v2  # null -> ~/.cache/nemo_gym/finance_agent_v2
+cached_tools: null                         # null -> all three; e.g. [price_history]
 ```
+
+`cached_tools` limits the cache to the listed tools; the others run live. To
+call EDGAR and sec.gov live, as the Vals harness does, while staying under
+Tiingo's hourly rate limit, set `cached_tools: [price_history]`.
 
 Cache files are written `0664` and new cache directories `2775`, so users in
 the cache root's group can read and extend a shared cache. Create the root

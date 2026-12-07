@@ -54,6 +54,7 @@ from resources_servers.finance_agent_v2.app import (
     stage_local_edgar_files,
 )
 from resources_servers.finance_agent_v2.cached_tools import (
+    CachedEDGARSearch,
     CachedParseHtmlPage,
     CachedPriceHistory,
 )
@@ -370,6 +371,27 @@ class TestToolSurface:
         assert server._cache.enabled is True
         assert isinstance(server._tools["parse_html_page"], CachedParseHtmlPage)
         assert isinstance(server._tools["price_history"], CachedPriceHistory)
+        assert isinstance(server._tools["edgar_search"], CachedEDGARSearch)
+
+    def test_cached_tools_caches_only_the_listed_tools(self, tmp_path) -> None:
+        server = _make_server(use_cache=True, cache_dir=str(tmp_path), cached_tools=["price_history"])
+        assert isinstance(server._tools["price_history"], CachedPriceHistory)
+        assert not isinstance(server._tools["edgar_search"], CachedEDGARSearch)
+        assert not isinstance(server._tools["parse_html_page"], CachedParseHtmlPage)
+
+    def test_empty_cached_tools_runs_every_tool_live(self, tmp_path) -> None:
+        server = _make_server(use_cache=True, cache_dir=str(tmp_path), cached_tools=[])
+        assert not isinstance(server._tools["price_history"], CachedPriceHistory)
+        assert not isinstance(server._tools["edgar_search"], CachedEDGARSearch)
+        assert not isinstance(server._tools["parse_html_page"], CachedParseHtmlPage)
+
+    def test_cached_tools_does_not_turn_on_a_disabled_cache(self) -> None:
+        server = _make_server(use_cache=False, cached_tools=["price_history"])
+        assert not isinstance(server._tools["price_history"], CachedPriceHistory)
+
+    def test_cached_tools_rejects_an_unknown_tool(self) -> None:
+        with pytest.raises(ValueError):
+            _make_server(cached_tools=["web_search"])
 
 
 # ============================================================================
