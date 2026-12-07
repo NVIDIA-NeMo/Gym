@@ -30,6 +30,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from nemo_gym.client import PermanentEndpointError, ServerClient
 from nemo_gym.core import (
+    FailureHeader,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -1048,6 +1049,30 @@ class TestApp:
 
         transport.assert_awaited_once()
         assert backoff_sleeps == []
+
+    def test_a_refused_key_keeps_its_status_on_later_calls_when_statuses_are_not_forwarded(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        refused = b'{"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}'
+        transport = AsyncMock(
+            return_value=SimpleNamespace(status=403, content=SimpleNamespace(read=AsyncMock(return_value=refused)))
+        )
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", transport)
+        server = self._setup_server(propagate_upstream_http_status_codes=[])
+        app = server.setup_webserver()
+        server.setup_exception_middleware(app)
+        with TestClient(app) as client:
+            replies = [client.post("/v1/responses", json={"input": "hello"}) for _ in range(3)]
+
+        # One request reaches the provider. Every reply is a 500, and each failure still states the provider's 403:
+        # the first names the attempt that tripped the key, the later ones name no attempt.
+        transport.assert_awaited_once()
+        assert [reply.status_code for reply in replies] == [500, 500, 500]
+        selected = [
+            report.events[report.failure_id] for report in map(FailureHeader.decode, (r.headers for r in replies))
+        ]
+        assert [event.http_status for event in selected] == [403, 403, 403]
+        assert selected[0].attempt_id is not None and selected[1].attempt_id is None and selected[2].attempt_id is None
 
     @pytest.mark.parametrize("endpoint", ["responses", "chat_completions"])
     async def test_propagated_spent_key_stops_an_internal_receiving_client(

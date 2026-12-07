@@ -2614,6 +2614,34 @@ def test_a_judge_reply_of_500_is_denied_by_the_provider_status_under_it(cause, d
     assert collection._judge_access_denied_status(row) == denied
 
 
+async def test_a_judge_key_refused_once_is_denied_on_every_later_call(monkeypatch):
+    """After a permanent refusal the model client sends nothing more, yet each later call still carries the 403."""
+    from types import SimpleNamespace
+
+    from nemo_gym.client.openai_client import NeMoGymAsyncOpenAI, PermanentEndpointError
+    from nemo_gym.core.failure_transport import FailureHeader
+    from nemo_gym.core.typed_exceptions import failure_report_for, rebuild_failure
+
+    refused = b'{"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}'
+    reply = SimpleNamespace(status=403, headers={}, content=SimpleNamespace(read=AsyncMock(return_value=refused)))
+    transport = AsyncMock(return_value=reply)
+    monkeypatch.setattr("nemo_gym.client.openai_client.request", transport)
+    client = NeMoGymAsyncOpenAI(api_key="k", base_url="http://judge.test/v1")
+    denied = []
+    for _ in range(3):
+        with pytest.raises(PermanentEndpointError) as raised:
+            await client.create_response(input="grade this")
+        # A judge model server that does not forward the status answers 500 with the failure in its header; the
+        # judge's raise_for_status rebuilds that failure as the cause of the 500.
+        header = FailureHeader.encode(failure_report_for(raised.value))
+        hop = ClientResponseError(MagicMock(), (), status=500, message="Internal Server Error")
+        hop.__cause__ = rebuild_failure(FailureHeader.decode(header))
+        denied.append(collection._judge_access_denied_status(_judge_failed_row(500, cause=hop)))
+
+    transport.assert_awaited_once()
+    assert denied == [403, 403, 403]
+
+
 async def test_a_denied_judge_call_a_later_attempt_recovered_from_does_not_count():
     """Only the selected failure and its causes count; a saved 403 the row recovered from is an observation."""
     from nemo_gym.core.failure_transport import FailureReportRow

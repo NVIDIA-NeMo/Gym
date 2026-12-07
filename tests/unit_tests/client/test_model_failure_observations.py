@@ -440,7 +440,9 @@ async def test_the_error_raised_for_a_final_non_retryable_status_names_that_atte
         pytest.param(429, b'{"error": {"code": "insufficient_quota"}}', id="429-permanent-quota"),
     ],
 )
-async def test_a_permanent_trip_names_the_attempt_that_tripped_it_and_later_calls_name_none(monkeypatch, status, body):
+async def test_a_permanent_trip_names_the_attempt_that_tripped_it_and_later_calls_only_its_status(
+    monkeypatch, status, body
+):
     model, script, server, session = await _scripted_model(monkeypatch, [(status, body, {})])
     try:
         with RequestFailureLog.capture() as log:
@@ -457,8 +459,10 @@ async def test_a_permanent_trip_names_the_attempt_that_tripped_it_and_later_call
 
     [attempt] = report.events.values()
     assert report.failure_id == attempt.event_id and attempt.http_status == status
-    # No request was sent for the later call, so it has no attempt and no cause.
-    assert not script and later_report.failure_id is None and not later_report.events
+    # No request was sent for the later call: it names no attempt, but it states the status the endpoint answered.
+    [stated] = later_report.events.values()
+    assert not script and later_report.failure_id == stated.event_id
+    assert (stated.http_status, stated.attempt_id, stated.cause_id) == (status, None, None)
 
 
 @pytest.mark.parametrize(

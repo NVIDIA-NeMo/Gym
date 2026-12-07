@@ -281,14 +281,16 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     assert bool(exported) is (outcome == "complete")
 
 
-@pytest.mark.parametrize("provider_back", [False, True], ids=["still-refused", "provider-back"])
-def test_a_strict_run_keeps_the_judge_access_stop_while_the_saved_answers_are_still_refused(
-    tmp_path, monkeypatch, provider_back
+@pytest.mark.parametrize("graded", [0, 2, 3], ids=["still-refused", "mixed", "provider-back"])
+def test_a_strict_run_keeps_the_judge_access_stop_only_while_the_judge_still_refuses(
+    tmp_path, monkeypatch, graded
 ) -> None:
-    """A pass that cannot grade past the judge's refusal leaves the stop as raised: exit 76 and its diagnosis."""
+    """The stop stands (exit 76, its diagnosis, its kind for the chain guard) only while the saved-answer pass grades
+    nothing; one grade shows the judge answers again, and the tasks the stop never started stay retryable."""
     import orjson
 
     import nemo_gym.rollouts.rollout_collection as collection
+    from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV, GUARDED_DRIVER_FAILURE_KINDS, record_failure_kind
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
     from tests.unit_tests.rollouts.test_rollout_collection import AsyncMock, FakeResponse, install_fake_server_client
     from tests.unit_tests.rollouts.test_rollout_recovery import _judge_failed_row
@@ -324,18 +326,24 @@ def test_a_strict_run_keeps_the_judge_access_stop_while_the_saved_answers_are_st
     install_fake_server_client(monkeypatch, denied)
 
     async def regrade(self, config):
-        if provider_back:
-            for failure in RolloutStore.read(output, import_legacy=False).failures():
-                _settle(output, failure, 1.0)
+        for failure in RolloutStore.read(output, import_legacy=False).failures()[:graded]:
+            _settle(output, failure, 1.0)
 
     monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", regrade)
+    marker = tmp_path / ".gym_driver_failure.1"
+    monkeypatch.setenv(DRIVER_FAILURE_ENV, str(marker))
 
     with pytest.raises(IncompleteEvaluationError) as raised:
         eval_cli._collect_and_rejudge(collection.RolloutCollectionHelper(), config, run_config, output)
+    record_failure_kind(raised.value)  # what the CLI's exit handler leaves for the next segment's guard
 
     assert denied.await_count == 3 and RolloutStore.read(output, import_legacy=False).coverage()["retryable"] > 0
-    if provider_back:
+    if graded:
+        # No guarded kind is left, so the chain's next segment runs the remaining tasks.
         assert raised.value.exit_code == 75 and "Resume unfinished work" in str(raised.value)
+        assert raised.value.failure_kind is None and not marker.exists()
     else:
-        assert raised.value.exit_code == 76 and raised.value.failure_kind == "provider_credentials_rejected"
-        assert "denied access (HTTP 403)" in str(raised.value) and "Fix the key" in str(raised.value)
+        assert raised.value.exit_code == 76 and "denied access (HTTP 403)" in str(raised.value)
+        assert "Fix the key" in str(raised.value)
+        assert marker.read_text() == "provider_credentials_rejected\n"
+        assert "provider_credentials_rejected" in GUARDED_DRIVER_FAILURE_KINDS

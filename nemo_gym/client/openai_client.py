@@ -628,7 +628,15 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
                     failure_id=cause.event_id,
                 )
             raise error from cause
-        raise error
+        # A later call sends nothing, so it names no attempt; it still states the status the endpoint answered.
+        stated = NgFailureEvent(
+            boundary=FailureBoundary.MODEL,
+            failure_kind=MODEL_REQUEST_ERROR,
+            failure_reason=f"HTTP {status}: not sent, the endpoint answered a permanent HTTP {status} earlier",
+            operation="model_request",
+            http_status=status,
+        )
+        raise error from stated
 
     def _trip_permanent_error(
         self, status: int, content: bytes | str, url: Any, cause: Optional[NgFailureEvent] = None
@@ -639,7 +647,7 @@ class NeMoGymAsyncOpenAI(BaseModel):  # pragma: no cover
             f"[model_retry_stop url={url} status={status} error_msg={body.decode('utf-8', errors='replace')[:200]}]",
             flush=True,
         )
-        # Only the attempt that tripped it is the cause; later calls raise without one (no attempt was made).
+        # Only the attempt that tripped it is the cause; later calls state the status without an attempt.
         self._raise_permanent_error(cause)
 
     def _session_headers(self) -> Dict[str, str]:
