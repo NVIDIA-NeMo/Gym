@@ -1705,13 +1705,6 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 and (capture.token_id_capture.all_agents or self.config.token_id_capture)
                 and self._token_id_capture_enabled()
             )
-            if capture_active and capture.token_id_capture.parent_resolution != "source_history":
-                raise HTTPException(
-                    422,
-                    "OpenClaw token capture requires token_id_capture.parent_resolution='source_history'. "
-                    "OpenClaw rewrites model-visible tool history; configure forest training with an explicit "
-                    "sampled-call selection policy instead of reusing a single token prefix across those rewrites.",
-                )
             bound_model = global_config.get(self.config.model_server.name) if self.config.model_server else None
             model_definitions = bound_model.get("responses_api_models") if isinstance(bound_model, Mapping) else None
             inline_tokens = isinstance(model_definitions, Mapping) and any(
@@ -1719,14 +1712,11 @@ class OpenClawAgent(SimpleResponsesAPIAgent):
                 and TypeAdapter(bool).validate_python(model_config.get("return_token_id_information", False))
                 for model_config in model_definitions.values()
             )
-            if inline_tokens and not (
-                capture_active and capture.token_id_capture.parent_resolution == "source_history"
-            ):
+            if inline_tokens and not capture_active:
                 raise HTTPException(
                     422,
                     "OpenClaw cannot retain inline model token arrays after rewriting tool history. "
-                    "Use source_history token capture with external staging and an explicit forest selection policy, "
-                    "or disable return_token_id_information for uncaptured inference.",
+                    "Enable correlated Gym token capture, or disable return_token_id_information for uncaptured inference.",
                 )
         cfg = copy.deepcopy(base)
         # OpenClaw 2026.11.5 enables tool search by default: it hides MCP and other non-coding tools behind
