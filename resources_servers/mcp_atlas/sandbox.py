@@ -53,6 +53,11 @@ HTTP_REQUEST_FILE_PREFIX = "/tmp/nemo-gym-mcp-atlas-request-"
 # Linux caps one environment string at about 128 KB, so a larger request (a tool argument such as a file's
 # content) is uploaded as a file instead; the common small request keeps the single exec.
 HTTP_REQUEST_INLINE_LIMIT = 64_000
+# Time allowed for the provider to deliver a request into the sandbox and start the helper, on top of the
+# deadline the helper gives the sandbox's server to reply. With it, a reply deadline is reported by the helper
+# from inside the sandbox, and only a provider that stalls ends at the host's own deadline.
+HTTP_EXEC_HEADROOM_S = 10
+HEALTHY_STATUS = "health_and_client_connection_ok"
 SANDBOX_PORT = 1984
 POLL_INTERVAL_S = 2.0
 LIST_TOOLS_ATTEMPTS = 5
@@ -172,17 +177,29 @@ def sandbox_tool_names(expected: list[str], listed: set[str], servers: list[str]
     return names, missing
 
 
+class SandboxReplyTimeoutError(asyncio.TimeoutError):
+    """The request was sent to the sandbox's server and no reply came in time: by the host over the server's
+    own port, or by the helper inside the sandbox.
+
+    Any other ``asyncio.TimeoutError`` from a sandbox request means the host's deadline ended a provider exec,
+    at a stage the host cannot tell: delivering the request, starting the helper, or waiting for the reply."""
+
+
 async def _http_json(method: str, url: str, timeout_s: float, json: Any = None) -> tuple[int, Any]:
     # One try: a tool call may change state, and the callers poll or report failures themselves.
-    response = await request(
-        method=method,
-        url=url,
-        json=json,
-        timeout=ClientTimeout(total=timeout_s),
-        _max_num_tries=1,
-        _resend_after_disconnect=False,
-    )
-    text = await response.text()
+    try:
+        response = await request(
+            method=method,
+            url=url,
+            json=json,
+            timeout=ClientTimeout(total=timeout_s),
+            _max_num_tries=1,
+            _resend_after_disconnect=False,
+        )
+        text = await response.text()
+    except asyncio.TimeoutError as exc:
+        # The host reaches the server's port directly, with no provider step that could stall first.
+        raise SandboxReplyTimeoutError("the sandbox's server did not reply in time") from exc
     try:
         return response.status, json_module.loads(text)
     except ValueError:
@@ -209,7 +226,7 @@ async def _sandbox_http_json(
     try:
         # Socket deadlines alone reset on each read. Bound the whole exec, including provider overhead,
         # while allowing the provider's cancellation cleanup to finish before reporting the timeout.
-        async with asyncio.timeout(timeout_s) as deadline:
+        async with asyncio.timeout(timeout_s + HTTP_EXEC_HEADROOM_S) as deadline:
             if len(envelope.encode("utf-8")) <= HTTP_REQUEST_INLINE_LIMIT:
                 request_env = {HTTP_REQUEST_ENV: envelope}
             else:
@@ -222,7 +239,7 @@ async def _sandbox_http_json(
             result = await box.sandbox.exec(
                 shlex.join(["/agent-environment/.venv/bin/python", HTTP_HELPER_PATH]),
                 env=request_env,
-                timeout_s=timeout_s + 5,
+                timeout_s=timeout_s + HTTP_EXEC_HEADROOM_S + 5,
             )
         if deadline.expired():
             # A provider that consumed cancellation must not turn a late result into a successful call.
@@ -242,7 +259,7 @@ async def _sandbox_http_json(
             return status, response["body"]
     if isinstance(response, dict) and set(response) == {"error", "message"} and isinstance(response["message"], str):
         if response["error"] == "timeout":
-            raise asyncio.TimeoutError("sandbox HTTP request timed out")
+            raise SandboxReplyTimeoutError("the sandbox's server did not reply in time")
         if response["error"] == "transport":
             raise OSError(f"sandbox HTTP request failed: {response['message']}")
     raise SandboxError("sandbox HTTP exec returned an invalid response envelope")
@@ -260,10 +277,22 @@ async def sandbox_server_answers(box: AtlasSandbox, *, timeout_s: float = 10) ->
     return True
 
 
+async def sandbox_tools_healthy(box: AtlasSandbox, *, timeout_s: float = 10) -> bool:
+    """Whether the sandbox's MCP server reports that it and its connection to the tools work: ``/health``
+    answers HTTP 200 with the healthy status. A server that answers anything else, or a probe that fails or
+    cannot tell, is not healthy."""
+    try:
+        status, body = await _sandbox_http_json(box, "GET", "/health", timeout_s)
+    except (ClientError, OSError, SandboxError):
+        return False
+    return status == 200 and isinstance(body, dict) and body.get("status") == HEALTHY_STATUS
+
+
 async def call_sandbox_tool(
     box: AtlasSandbox, name: str, arguments: dict[str, Any], *, timeout_s: float
 ) -> tuple[int, Any]:
-    """Call one tool; returns the sandbox's HTTP status and body. Raises on transport failure or timeout.
+    """Call one tool; returns the sandbox's HTTP status and body. Raises on transport failure or timeout:
+    SandboxReplyTimeoutError when the tool's server got the request and did not reply within ``timeout_s``.
 
     Raises SandboxError for a stopped sandbox: its port may already serve another task's sandbox.
     """
@@ -464,11 +493,7 @@ class SandboxPool:
                     raise CredentialConfigurationError(
                         "MCP-Atlas authentication failed during startup; check credentials/scopes"
                     )
-                healthy = (
-                    status == 200
-                    and isinstance(body, dict)
-                    and body.get("status") == "health_and_client_connection_ok"
-                )
+                healthy = status == 200 and isinstance(body, dict) and body.get("status") == HEALTHY_STATUS
             if not healthy and monotonic() > deadline:
                 raise SandboxError(
                     f"sandbox not healthy after {self.startup_timeout_s:g}s: {await self._log_tail(box)}"
