@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import socket
 import sys
@@ -218,6 +219,20 @@ _READY = "NEMO_GYM_MODEL_SIDECAR_READY"
 # is up.
 _WAITER_START_ATTEMPTS = 4
 _WAITER_START_DELAY_S = 1.0
+# The harness calls the model from the task container, so the start checks that route from there, with python3 or,
+# in an image without it, bash. Any reply but 200 from the model server's /readyz fails the check.
+_ROUTE_FETCH = (
+    "import http.client, sys, urllib.parse; "
+    "url = urllib.parse.urlsplit(sys.argv[1]); "
+    "conn = http.client.HTTPConnection(url.hostname, url.port, timeout=float(sys.argv[2])); "
+    "conn.request('GET', '/readyz'); "
+    "status = conn.getresponse().status; print(status); sys.exit(int(status != 200))"
+)
+_ROUTE_BASH = (
+    'exec 3<>"/dev/tcp/$1/$2" || exit 1; '
+    "printf 'GET /readyz HTTP/1.0\\r\\n\\r\\n' >&3; "
+    'read -r proto status rest <&3 || exit 1; echo "$status"; [ "$status" = 200 ]'
+)
 _CAPTURE_PROBE = """import json, sys
 from nemo_gym.models.model_call_capture import CaptureStore
 store = CaptureStore(sys.argv[1], create=False)
@@ -267,6 +282,26 @@ def _check_exec(result: SandboxExecResult, operation: str) -> None:
         raise ModelSidecarError(f"Model sidecar {operation} failed ({result.error_type or result.return_code})")
 
 
+async def _check_route(sandbox: AsyncSandbox, route: str, *, timeout_s: float) -> None:
+    """Fail unless the task container reaches the model server at ``route``, the origin its harness will call."""
+    url = urlsplit(route)
+    probe = (
+        "if command -v python3 >/dev/null; then "
+        f"python3 -I -c {shlex.quote(_ROUTE_FETCH)} {shlex.quote(route)} {min(10.0, timeout_s):g}; "
+        "elif command -v bash >/dev/null; then "
+        f"bash -c {shlex.quote(_ROUTE_BASH)} probe {shlex.quote(url.hostname or '')} {url.port}; "
+        "else exit 127; fi"
+    )
+    result = await sandbox.exec(probe, cwd="/", timeout_s=timeout_s)
+    if result.error_type is None and result.return_code == 0:
+        return
+    if result.error_type is None and result.return_code == 127:
+        raise ModelSidecarError(f"The task sandbox has neither python3 nor bash to check its route to {route}")
+    lines = (result.stderr or result.stdout or "").strip().splitlines()
+    detail = result.error_type or (lines[-1][:300] if lines else f"exit {result.return_code}")
+    raise ModelSidecarError(f"The task sandbox cannot reach the model sidecar at {route} ({detail})")
+
+
 @dataclass
 class ModelSidecar:
     """A model listener owned by an agent session; ready once ``start_model_sidecar`` returns it."""
@@ -276,6 +311,8 @@ class ModelSidecar:
     rollout_id: str
     _stop: Callable[[], Awaitable[None]] = field(repr=False)
     _run: asyncio.Task[SandboxExecResult] | None = field(default=None, repr=False)
+    # The longest its shutdown may take by its own settings, which a session close allows it. 0 sets no budget.
+    shutdown_budget_s: float = 0.0
     _shutdown_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
     @property
@@ -490,7 +527,12 @@ async def start_model_sidecar(
         if quiesce_error is not None:
             raise quiesce_error
 
-    handle = ModelSidecar(origin or "", config.registry_port or 0, rollout_id, stop)
+    # The stop takes up to shutdown_timeout_s. With records to copy, a stop that gave up waits as long again for the
+    # exit, and the export then takes up to capture_export_timeout_s.
+    budget = config.shutdown_timeout_s
+    if host_store is not None:
+        budget += config.shutdown_timeout_s + config.capture_export_timeout_s
+    handle = ModelSidecar(origin or "", config.registry_port or 0, rollout_id, stop, shutdown_budget_s=budget)
     # The announcement names the registry and model ports, which a loopback sidecar picks only as it starts.
     ready: asyncio.Future[tuple[int, int]] = asyncio.get_running_loop().create_future()
     marker = f"{_READY} {token} "
@@ -580,7 +622,12 @@ async def start_model_sidecar(
                 _check_exec(run.result(), "startup")
                 raise ModelSidecarError("Model sidecar exited before readiness")
             handle.registry_port, model_port = ready.result()
-            handle._origin = origin or f"http://127.0.0.1:{model_port}"
+            route = origin or f"http://127.0.0.1:{model_port}"
+            # Readiness was seen inside the sidecar. A network policy or provider port setting can still block the
+            # task container's route, which would otherwise fail every model call of the rollout instead.
+            steps.enter(f"route check of {route}")
+            await _check_route(sandbox, route, timeout_s=config.start_timeout_s)
+            handle._origin = route
             serving = True
             # Every start reports its time, not only one that timed out, so start_timeout_s can be set from real
             # starts. Server processes may not set up logging, so this goes to stderr like the sidecar's own messages.

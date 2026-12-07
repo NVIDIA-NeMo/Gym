@@ -13,8 +13,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from nemo_gym.agents.utils import supervisor_client
-from nemo_gym.agents.utils.model_sidecar import ModelSidecar, ModelSidecarError
+from nemo_gym.agents.utils import model_sidecar, supervisor_client
+from nemo_gym.agents.utils.model_sidecar import (
+    ModelSidecar,
+    ModelSidecarConfig,
+    ModelSidecarError,
+    start_model_sidecar,
+)
 from nemo_gym.agents.utils.sandbox_session import (
     ExpiryUnsupportedError,
     SandboxCommand,
@@ -1606,6 +1611,47 @@ async def test_a_sidecar_shutdown_is_bounded_by_the_close_timeout(session):
 
     session.sandbox.stop.assert_awaited_once()
     assert session.model_sidecar_gap().code == "model_sidecar_shutdown_failed"
+
+
+class _SlowToExitSidecar:
+    """A model sidecar whose server exits `exit_s` after its stop request reaches it."""
+
+    def __init__(self, exit_s):
+        self.exit_s = exit_s
+        self.stop_requested = asyncio.Event()
+
+    def url(self, port):
+        return f"http://gym-model:{port}"
+
+    async def upload(self, local, remote):
+        pass
+
+    async def exec(self, *argv, timeout_s, on_stdout=None):
+        if on_stdout is not None:
+            on_stdout(f"{model_sidecar._READY} {argv[5]} 19000 19001\n")
+            await self.stop_requested.wait()
+            await asyncio.sleep(self.exit_s)
+        elif argv[2] == model_sidecar._STOP:
+            self.stop_requested.set()
+        return OK
+
+
+async def test_a_close_allows_the_sidecar_the_shutdown_time_its_own_settings_give(session):
+    settled = {"response": "submitted answer", "reward": 0.75}
+    assert await execute(session, collect=AsyncMock(return_value=settled)) is settled
+    sidecar = _SlowToExitSidecar(exit_s=0.5)
+    session.sandbox.sidecar = lambda name: sidecar
+    config = ModelSidecarConfig(image="x", upstream_base_url="http://127.0.0.1:1/v1", shutdown_timeout_s=3)
+    resolved = {"policy_model": {"responses_api_models": {"vllm_model": {"base_url": "http://127.0.0.1:1/v1"}}}}
+    session.model_sidecar = await start_model_sidecar(session.sandbox, resolved, config, rollout_id="ep")
+
+    # The server exits within its own shutdown_timeout_s, though after the session's close timeout.
+    await asyncio.wait_for(session.close(timeout=0.1), timeout=5)
+
+    assert session.model_sidecar_gap() is None
+    assert session.model_sidecar.stopped
+    assert session.closed and session.cleanup_confirmed
+    session.sandbox.disconnect.assert_awaited_once()
 
 
 async def test_a_sidecar_seen_to_exit_after_an_unclean_shutdown_confirms_cleanup(session):
