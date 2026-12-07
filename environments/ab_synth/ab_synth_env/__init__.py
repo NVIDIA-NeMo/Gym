@@ -11,6 +11,8 @@ The dataset owns all text the policy reads: the `wait` tool's text comes from ea
 import asyncio
 import collections
 import copy
+import functools
+import hashlib
 import json
 import logging
 import math
@@ -19,11 +21,13 @@ import re
 import typing
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from automationbench.rubric.registry import AssertionRegistry
 from automationbench.runner import strip_none_values
 from automationbench.schema.world import WorldState
 from automationbench.tools.api.fetch import api_fetch as upstream_api_fetch
+from automationbench.tools.api.search import SCHEMAS_DIR
 
 
 logger = logging.getLogger(__name__)
@@ -89,6 +93,9 @@ PRIMARY_KEYS = {
 }
 # A second field a record is named by: a Jira issue by its key ("OPS-1") as well as its id.
 ALIASES = {("jira", "issues"): "key"}
+# A Mailchimp member is also named by its subscriber hash, the MD5 of its lowercase email, as the Mailchimp API names it.
+MEMBER_HASH = re.compile(r"[0-9a-f]{32}")
+EMAIL = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 # Instructions to the requester model only. The policy sees the requester's replies, never this text.
 REQUESTER_SYSTEM = """You play the person who sent a work request to an assistant that operates business apps for you.
@@ -215,6 +222,8 @@ def _names(world: dict, events: list[dict], sheets=None) -> dict:
         alias = "id" if isinstance(key, tuple) else ALIASES.get((app, collection))  # a sheet row also by its own id
         if alias and record.get(alias) is not None:
             names.setdefault(str(record[alias]), set()).add(tag)
+        if (app, collection) == ("mailchimp", "subscribers") and isinstance(record.get("email"), str):
+            names.setdefault(_member_hash(record["email"]), set()).add(tag)
 
     for (app, collection, key), records in _records(world, sheets).items():
         for record in records if key is not None else ():
@@ -224,6 +233,45 @@ def _names(world: dict, events: list[dict], sheets=None) -> dict:
         if "add" in patch and (key := _key(patch["app"], patch["collection"], patch["add"], sheets)):
             add(patch["app"], patch["collection"], key, patch["add"])
     return names
+
+
+def _member_hash(email: str) -> str:
+    """A Mailchimp member's subscriber hash: the MD5 of its lowercase email. The simulator keys a member it adds by it."""
+    return hashlib.md5(email.lower().encode()).hexdigest()
+
+
+def _email_hashes(world: dict, events: list[dict]) -> set[str]:
+    """The subscriber hash of every email address in the seed and in the records its events add."""
+    found, stack = set(), [world, *(e["patch"].get("add") for e in events)]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            if EMAIL.fullmatch(node.strip()):
+                found.add(_member_hash(node.strip()))
+        elif isinstance(node, dict):
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+@functools.cache
+def _write_calls() -> dict[str, frozenset[str]]:
+    """Per app, the call names of its write endpoints: the last fixed segment of each POST, PUT, PATCH or DELETE path
+    in the simulator's API schemas (`chat.postMessage`, `CampaignMember`)."""
+    calls = collections.defaultdict(set)
+    for path in SCHEMAS_DIR.glob("*.jsonc"):
+        with open(path) as f:
+            schema = json.loads("\n".join(line for line in f if not line.lstrip().startswith("//")))
+        for endpoint in schema.get("endpoints", []):
+            last = str(endpoint.get("path", "")).rstrip("/").rsplit("/", 1)[-1]
+            if endpoint.get("method", "").upper() in WRITE_METHODS and last and "{" not in last:
+                calls[schema["api"]].add(last)
+    return {app: frozenset(names) for app, names in calls.items()}
+
+
+def _url_segments(url: str) -> list[str]:
+    return unquote(urlparse(url).path).split("/")
 
 
 def _sheet_rows(world: dict, ref, sheets) -> dict:
@@ -337,6 +385,8 @@ def resolve_records(info: dict) -> list[str]:
                     f"event-dependent: a dated event changes {a['type']}: set excluded: true to skip it, "
                     "or excluded: false if the agent must make it hold at period_end"
                 )
+    apps = {k for k in info["initial_state"] if k != "meta" and k in WorldState.model_fields}
+    hashes = None
     for a in info.get("assertions", []):
         if a.get("type") not in DAY_ASSERTIONS:
             continue
@@ -346,6 +396,19 @@ def resolve_records(info: dict) -> list[str]:
             # Read rows from the world after the events, so a row an event adds resolves too.
             tabs = _sheet_rows(scratch.model_dump(mode="json"), ref, scratch.google_sheets)
             found = set().union(*tabs.values()) if len(tabs) == 1 else set()
+        if not found and not tabs and "mailchimp" in apps and MEMBER_HASH.fullmatch(name):
+            # A member the agent adds: the hash of an email the row holds names the member that email will have.
+            hashes = _email_hashes(world, info.get("events") or []) if hashes is None else hashes
+            found = {_tag("mailchimp", "subscribers", name)} if name in hashes else set()
+        if (
+            not found
+            and not tabs
+            and a.get("body_contains")
+            and any(name in _write_calls().get(app, ()) for app in apps)
+        ):
+            # A call name with a text names the record that call will create: graded on the writes to it (`call`).
+            a["call"] = name
+            continue
         if len(found) == 1 or (len(tabs) == 1 and found):
             a["targets"] = sorted(found)
         else:
@@ -468,8 +531,18 @@ class Clock:
                 values = params.get(param)
                 for value in values if isinstance(values, list) else [values]:
                     targets |= {t for t in names.get(str(value), ()) if json.loads(t)[:2] == [app, collection]}
+        # The collections the write added a record to (a call check grades the records a call creates).
+        created = sorted({f"{k[0]}.{k[1]}" for k in new if len(new[k]) > len(old.get(k, []))})
         self.log.append(
-            {"at": now.isoformat(), "day": day, "method": method, "url": url, "body": body, "targets": sorted(targets)}
+            {
+                "at": now.isoformat(),
+                "day": day,
+                "method": method,
+                "url": url,
+                "body": body,
+                "targets": sorted(targets),
+                "created": created,
+            }
         )
 
 
@@ -492,13 +565,15 @@ def _body_strings(body: str) -> list[str]:
 
 
 def day_check(log: list[dict], assertion: dict) -> bool:
-    targets, text = set(assertion["targets"]), assertion.get("body_contains")
-    hits = [
-        e
-        for e in log
-        if targets & set(e["targets"])
-        and (not text or text in e["body"] or any(text in s for s in _body_strings(e["body"])))
-    ]
+    """The first write that acted on the assertion's records, or for a `call`, the first write to that call that created
+    a record, counting only writes whose body holds `body_contains`."""
+    text = assertion.get("body_contains")
+    if call := assertion.get("call"):
+        acted = [e for e in log if e.get("created") and call in _url_segments(e["url"])]
+    else:
+        targets = set(assertion["targets"])
+        acted = [e for e in log if targets & set(e["targets"])]
+    hits = [e for e in acted if not text or text in e["body"] or any(text in s for s in _body_strings(e["body"]))]
     if assertion["type"] == "not_acted":
         return not hits
     first = min(hits, key=lambda e: e["at"], default=None)

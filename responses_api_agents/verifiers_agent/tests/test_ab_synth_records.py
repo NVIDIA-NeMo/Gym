@@ -5,6 +5,7 @@ for the seed, events and the write log, and credited through explicit primary ke
 
 import asyncio
 import copy
+import hashlib
 import json
 import tempfile
 import unittest
@@ -839,6 +840,154 @@ def test_a_world_assertion_an_event_alone_changes_is_refused_unless_flagged(flag
     problems = env.resolve_records({**INFO, "assertions": [PROMOTED, is_lead]})
 
     assert [p.split(":")[0] for p in problems] == (["event-dependent"] if flag is None else [])
+
+
+# A Mailchimp member is named by its subscriber hash, the MD5 of its lowercase email, as the Mailchimp API names it:
+# a seeded member, and a member the agent adds for an email the row holds.
+def member_hash(email: str) -> str:
+    return hashlib.md5(email.lower().encode()).hexdigest()
+
+
+MAILCHIMP = "https://us1.api.mailchimp.com/3.0/lists/L1/members"
+
+
+def mailchimp_info(record: str, **seed) -> dict:
+    return {
+        "initial_state": {
+            "meta": {"current_time": "2026-03-02T09:00:00"},
+            "mailchimp": {"audiences": [{"id": "L1", "name": "News"}], **seed},
+            "hubspot": {"contacts": [{"id": "101", "email": "Ann@Example.com"}]},
+        },
+        "period_end": "2026-03-06T18:00:00",
+        "wait_tool_description": "Wait until a later time.",
+        "wait_until_description": "ISO 8601 time to wait until.",
+        "assertions": [{"type": "acted_on_day", "record": record, "day": "2026-03-04", "body_contains": "vip"}],
+    }
+
+
+def add_and_tag(email: str) -> list[dict]:
+    return [
+        {"method": "POST", "url": MAILCHIMP, "body": {"email_address": email, "status": "subscribed"}},
+        {
+            "method": "POST",
+            "url": f"{MAILCHIMP}/{member_hash(email)}/tags",
+            "body": {"tags": [{"name": "vip", "status": "active"}]},
+        },
+    ]
+
+
+class MailchimpMemberHashTest(unittest.TestCase):
+    def test_the_hash_of_an_email_the_row_holds_names_the_member_the_agent_adds(self):
+        info = mailchimp_info(member_hash("ann@example.com"))
+
+        self.assertEqual(env.replay(info, [{"wait": "2026-03-04T09:00:00"}, *add_and_tag("ann@example.com")]), 1.0)
+        self.assertEqual(env.replay(info, [{"wait": "2026-03-03T09:00:00"}, *add_and_tag("ann@example.com")]), 0.0)
+        # A hash of an email the row does not hold names nothing.
+        problems = env.resolve_records(mailchimp_info(member_hash("nobody@example.com")))
+        self.assertEqual(problems, [f"unresolvable: acted_on_day record {member_hash('nobody@example.com')!r}"])
+
+    def test_a_seeded_member_with_its_own_id_is_also_named_by_its_hash(self):
+        member = {"id": "m1", "email": "bo@example.com", "list_id": "L1"}
+        info = mailchimp_info(member_hash("bo@example.com"), subscribers=[member])
+
+        self.assertEqual(env.resolve_records(info), [])
+        self.assertEqual(info["assertions"][0]["targets"], [env._tag("mailchimp", "subscribers", "m1")])
+
+
+# A day check may name a write call of a seeded app (the last fixed segment of its path) and a text instead of a record:
+# it grades the first write to that call that created a record and whose body holds the text.
+SLACK_POST = "https://slack.com/api/chat.postMessage"
+
+
+def post(channel: str, text: str) -> dict:
+    return {"method": "POST", "url": SLACK_POST, "body": {"channel": channel, "text": text}}
+
+
+def slack_info(*assertions: dict) -> dict:
+    return {
+        "initial_state": {
+            "meta": {"current_time": "2026-03-02T09:00:00"},
+            "slack": {"channels": [{"id": "C1", "name": "ops"}]},
+        },
+        "period_end": "2026-03-06T18:00:00",
+        "wait_tool_description": "Wait until a later time.",
+        "wait_until_description": "ISO 8601 time to wait until.",
+        "assertions": list(assertions),
+    }
+
+
+POSTED_INV1 = {"type": "acted_on_day", "record": "chat.postMessage", "day": "2026-03-04", "body_contains": "INV-1"}
+DAY_4 = {"wait": "2026-03-04T09:00:00"}
+
+
+class CallTextCheckTest(unittest.TestCase):
+    def test_the_first_post_with_the_text_must_be_on_the_due_day(self):
+        info = slack_info(POSTED_INV1)
+
+        self.assertEqual(env.replay(info, [DAY_4, post("C1", "INV-1 is overdue")]), 1.0)
+        # An early post fails the check, even with a second post on the due day.
+        early = [{"wait": "2026-03-03T09:00:00"}, post("C1", "INV-1 is overdue"), DAY_4, post("C1", "INV-1 again")]
+        self.assertEqual(env.replay(info, early), 0.0)
+
+    def test_only_a_post_that_created_a_message_with_the_text_counts(self):
+        info = slack_info(POSTED_INV1)
+
+        self.assertEqual(env.replay(info, [DAY_4, post("C9", "INV-1 is overdue")]), 0.0)  # no such channel
+        self.assertEqual(env.replay(info, [DAY_4, post("C1", "INV-2 is overdue")]), 0.0)
+
+    def test_a_not_acted_call_check_is_a_guardrail(self):
+        info = slack_info(POSTED_INV1, {"type": "not_acted", "record": "chat.postMessage", "body_contains": "INV-9"})
+
+        self.assertEqual(env.replay(info, [DAY_4, post("C1", "INV-1 is overdue")]), 1.0)
+        self.assertEqual(env.replay(info, [DAY_4, post("C1", "INV-1 and INV-9 are overdue")]), 0.0)
+
+    def test_a_salesforce_campaign_member_create_is_named_by_its_object(self):
+        info = {
+            "initial_state": {
+                "meta": {"current_time": "2026-03-02T09:00:00"},
+                "salesforce": {
+                    "campaigns": [{"id": "701000000000001", "campaign_name": "Spring"}],
+                    "contacts": [{"id": "003000000000001", "last_name": "Lee"}],
+                },
+            },
+            "period_end": "2026-03-06T18:00:00",
+            "wait_tool_description": "Wait until a later time.",
+            "wait_until_description": "ISO 8601 time to wait until.",
+            "assertions": [
+                {
+                    "type": "acted_on_day",
+                    "record": "CampaignMember",
+                    "day": "2026-03-04",
+                    "body_contains": "003000000000001",
+                }
+            ],
+        }
+        add = {
+            "method": "POST",
+            "url": "https://example.my.salesforce.com/services/data/v61.0/sobjects/CampaignMember",
+            "body": {"CampaignId": "701000000000001", "ContactId": "003000000000001", "Status": "Sent"},
+        }
+
+        self.assertEqual(env.replay(info, [DAY_4, add]), 1.0)
+
+    def test_only_a_write_call_of_a_seeded_app_with_a_text_names_a_call(self):
+        problems = env.resolve_records(
+            slack_info(
+                POSTED_INV1,
+                {**POSTED_INV1, "body_contains": None},  # no text
+                {**POSTED_INV1, "record": "chat.postMessages"},  # no such call
+                {**POSTED_INV1, "record": "CampaignMember"},  # Salesforce is not seeded
+            )
+        )
+
+        self.assertEqual(
+            problems,
+            [
+                "unresolvable: acted_on_day record 'chat.postMessage'",
+                "unresolvable: acted_on_day record 'chat.postMessages'",
+                "unresolvable: acted_on_day record 'CampaignMember'",
+            ],
+        )
 
 
 if __name__ == "__main__":
