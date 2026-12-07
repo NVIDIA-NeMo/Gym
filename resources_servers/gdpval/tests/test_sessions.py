@@ -1068,6 +1068,29 @@ def test_a_recorded_file_removed_before_collection_fails_verification(server, ro
     assert server._sessions["session"].sandbox is not None
 
 
+@pytest.mark.parametrize("tool", [[], {}], ids=["list", "dict"])
+def test_a_record_whose_tool_is_not_a_string_is_scored_as_no_submission(
+    server, root, tmp_path, completion_record, monkeypatch, tool
+):
+    async def judge(**_kwargs):
+        return 1.0, {"score": 1.0}
+
+    monkeypatch.setattr("resources_servers.gdpval.scoring.score_with_rubric_visual", judge)
+    monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
+    server.config.judge_deliverables = True
+    client = TestClient(server.setup_webserver())
+    assert _post_seed(client, _seed(tmp_path)).status_code == 200
+    (root / "report.txt").write_text("finished report")
+    # The model's shell wrote the record. An unhashable tag is its doing, not an infrastructure failure to retry.
+    completion_record.write_text(json.dumps({"tool": tool, "reason": "done", "paths": ["report.txt"]}))
+
+    verified = _verify(client, rubric_json=[{"criterion": "clarity", "score": 1}])
+
+    assert (verified["reward"], verified["mask_sample"]) == (0.0, False)
+    task_dir = tmp_path / "persist" / "task_task-1" / "repeat_1"
+    assert json.loads((task_dir / "finish_params.json").read_text()) is None
+
+
 def test_without_completion_record_a_record_in_the_sandbox_is_not_read(server, root, tmp_path, monkeypatch):
     record = tmp_path / "completion.json"
     monkeypatch.setattr(task_sandbox, "COMPLETION_RECORD_PATH", str(record))

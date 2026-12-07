@@ -51,9 +51,12 @@ def parse_completion_record(text: str) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict):
         raise ValueError("The completion record is not an object")
-    model = {"finish": FinishRequest, "abandon_task_finish": AbandonTaskFinishRequest}.get(data.get("tool"))
+    tool = data.get("tool")
+    # The model's shell can write the record, so a tag that is not a string is an unknown tool, not a lookup error.
+    models = {"finish": FinishRequest, "abandon_task_finish": AbandonTaskFinishRequest}
+    model = models.get(tool) if isinstance(tool, str) else None
     if model is None:
-        raise ValueError(f"The completion record names an unknown tool: {data.get('tool')!r}")
+        raise ValueError(f"The completion record names an unknown tool: {tool!r}")
     try:
         body = model.model_validate(data)
     except ValidationError as error:
