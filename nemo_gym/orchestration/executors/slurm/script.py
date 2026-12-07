@@ -553,20 +553,33 @@ def _places_services(config: SubmitConfig, is_multi_node: bool) -> bool:
     return is_multi_node or any(s.node_pool for s in config.deployed_services.values())
 
 
+def _pool_node_exports(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> dict[str, str]:
+    """Each node pool variable the batch script exports, with the shell expression of its hosts."""
+    if not _places_services(config, is_multi_node):
+        return {}
+    exports = {}
+    offsets = _pool_offsets(compute)
+    for name, (start, count) in offsets.items():
+        if count:
+            exports[pool_nodes_var(name)] = f'"$(IFS=,; echo "${{gym_nodes[*]:{start}:{count}}}")"'
+    for service in config.deployed_services.values():
+        if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
+            start, count = offsets[service.node_pool]
+            exports.update({service.node_host_var(i): f'"${{gym_nodes[{start + i}]}}"' for i in range(count)})
+    return exports
+
+
+def exported_pool_node_vars(config: SubmitConfig, compute: SlurmComputeConfig) -> set[str]:
+    """The node pool variables (``GYM_POOL_*``) that build_sbatch_script exports for ``config`` on ``compute``."""
+    return set(_pool_node_exports(config, compute, _node_totals(compute)[0] > 1))
+
+
 def _render_pool_nodes(config: SubmitConfig, compute: SlurmComputeConfig, is_multi_node: bool) -> str:
     """Declare the allocation's hosts, and export each node pool's, for --nodelist."""
     if not _places_services(config, is_multi_node):
         return ""
-    lines = [_NODE_ARRAY]
-    offsets = _pool_offsets(compute)
-    for name, (start, count) in offsets.items():
-        if count:
-            lines.append(f'export {pool_nodes_var(name)}="$(IFS=,; echo "${{gym_nodes[*]:{start}:{count}}}")"')
-    for service in config.deployed_services.values():
-        if isinstance(service, VllmNodeServiceConfig) and service.server_per_node:
-            start, count = offsets[service.node_pool]
-            lines.extend(f'export {service.node_host_var(i)}="${{gym_nodes[{start + i}]}}"' for i in range(count))
-    return "\n".join(lines)
+    exports = _pool_node_exports(config, compute, is_multi_node)
+    return "\n".join([_NODE_ARRAY, *(f"export {name}={value}" for name, value in exports.items())])
 
 
 def ray_head_address_var(ray_service: str) -> str:
