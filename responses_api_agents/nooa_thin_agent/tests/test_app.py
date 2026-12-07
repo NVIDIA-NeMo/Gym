@@ -397,6 +397,7 @@ def test_seed_keeps_granted_mcp_servers_under_their_own_names(seeding):
         (["docs.v2"], "cannot be an attribute"),
         (["2fa"], "cannot be an attribute"),
         (["class"], "cannot be an attribute"),
+        (["a__b"], "cannot be an attribute"),
         (["a-b", "a_b"], "would both be self.a_b"),
     ],
 )

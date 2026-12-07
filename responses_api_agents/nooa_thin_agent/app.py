@@ -152,11 +152,11 @@ def _mcp_grants(accesses: list[MCPToolAccess]) -> dict[str, dict[str, Any]]:
     attributes: dict[str, str] = {}
     for access in accesses:
         attribute = access.name.replace("-", "_")
-        if not _MCP_ATTRIBUTE.fullmatch(access.name) or keyword.iskeyword(attribute):
+        if not _MCP_ATTRIBUTE.fullmatch(access.name) or keyword.iskeyword(attribute) or "__" in attribute:
             raise HTTPException(
                 422,
                 f"NOOA names an MCP server by its own name; {access.name!r} cannot be an attribute "
-                "(letters, digits, '_' and '-', starting with a letter)",
+                "(letters, digits, '_' and '-', starting with a letter, no '__')",
             )
         if attribute in attributes:
             raise HTTPException(

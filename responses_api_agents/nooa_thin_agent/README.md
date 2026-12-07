@@ -92,7 +92,7 @@ task's instructions refer to its servers by name:
 
 - Atom connects it through its own MCP support and calls it as `await self.<server>.<tool>(...)`.
 - Any other NOOA agent gets it as `agent.<server>`, and a tool-calling agent such as `ShellAgent` also gets each
-  tool as the function `<server>__<tool>`.
+  tool as the function `mcp__<server>__<tool>`, the name Claude Code and Codex give an MCP tool.
 
 A `-` in the name is read as `_`. A name that cannot be an attribute, two names that would be the same attribute,
 and a name the agent already uses are refused, not renamed. A required server that does not connect fails the
