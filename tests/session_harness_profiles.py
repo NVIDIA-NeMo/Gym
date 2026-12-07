@@ -38,6 +38,7 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParserConfig,
     get_first_server_config_dict,
 )
+from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.server_runtime.base_resources_server import ResourcesSeedSessionResponse
 
 
@@ -62,6 +63,9 @@ HARNESSES = {
     "claude_code_agent": ("ClaudeCodeAgent", "ClaudeCodeAgentConfig"),
     "terminus_2_agent": ("Terminus2Agent", "Terminus2AgentConfig"),
 }
+
+
+ENVIRONMENT_OWNED_HARNESSES = {"opencode_agent", "pi_agent", "codex_agent", "claude_code_agent"}
 
 
 def profile_settings(agent: str) -> dict[str, Any]:
@@ -183,8 +187,30 @@ async def seed_through_hle(
     handles.resources_cookies = {"session": "resources"}
     try:
         # HLE's Resources server lends no sandbox.
+        grant = None
+        if agent in ENVIRONMENT_OWNED_HARNESSES:
+            # The fake replaces the provider's create at the environment boundary. The production seed
+            # still plans the episode and passes the returned grant to the deployed adapter.
+            async def start(self, request, attempt, **kwargs):
+                assert attempt.image == IMAGE
+                return SandboxAccess.model_validate(
+                    {
+                        "connection": {
+                            "kind": "direct",
+                            "provider_config_ref": "sandbox",
+                            "descriptor": {"id": "hle"},
+                        },
+                        "workdir": attempt.workdir,
+                    }
+                )
+
+            monkeypatch.setattr(type(environment), "start_attempt_sandbox", start)
+            _, grant = await environment.seed_attempt_sandbox(request, key=handles.agent_session_id)
         await environment._seed_agent(
-            request, handles, ResourcesSeedSessionResponse(resources_session_id="resources-session")
+            request,
+            handles,
+            ResourcesSeedSessionResponse(resources_session_id="resources-session"),
+            sandbox_access=grant,
         )
     except Exception:
         # The agent's reply is read directly; the Environment Server's handling of it is not under test here.
@@ -202,10 +228,10 @@ async def check_hle_seed(agent: str, transports: list[str] | None, monkeypatch: 
     """
     config = compose_profile_on_hle(agent, monkeypatch, transports=transports)
     seed, reply, created_sandbox = await seed_through_hle(agent, config, monkeypatch)
-    assert seed["sandbox_access"] is None
+    assert (seed["sandbox_access"] is not None) == (agent in ENVIRONMENT_OWNED_HARNESSES)
     if transports is None:
         assert seed["tool_accesses"] == []
-        # The agent accepts the seed and goes on to create its own sandbox.
+        # The harness accepts the seed and resolves its provider to connect.
         assert created_sandbox, reply and reply.text
     else:
         # A pairing whose Environment Server grants direct HTTP access, which no session harness can use.

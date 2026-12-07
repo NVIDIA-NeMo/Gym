@@ -15,13 +15,18 @@ from nemo_gym.client import ServerClient, get_response_json, raise_for_status
 from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, create_provider
 from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.server_runtime import ResourcesSeedSessionRequest
+from nemo_gym.server_runtime import (
+    ResourcesPrepareSandboxRequest,
+    ResourcesSeedSessionRequest,
+    ResourcesSeedSessionResponse,
+    SandboxGroupSpec,
+)
 from resources_servers.agentic_if.episode.agent_user import check_agent_user, is_root_agent_user, normalize_agent_user
 from resources_servers.agentic_if.episode.runtime import BoundSandbox
 
 
 class SandboxTaskSession:
-    """SWE and Terminal-Bench 2.1 own their sandboxes through an episode session; the episode only borrows them."""
+    """Bind the nested task session to its actor workspace and forward task verification."""
 
     def __init__(
         self,
@@ -44,6 +49,7 @@ class SandboxTaskSession:
         self.timeout_s = timeout_s
         self.episode_id = episode_id
         self.task_id = task_id
+        self.group: SandboxGroupSpec | None = None
         self.access: SandboxAccess | None = None
         self.sandbox: BoundSandbox | None = None
         self._transport: AsyncSandbox | None = None
@@ -108,8 +114,40 @@ class SandboxTaskSession:
             task_data=self.row,
         )
         seeded = await self._post("/seed_session", seed.model_dump(mode="json"))
+        if seeded.get("sandbox_group") is not None:
+            declaration = ResourcesSeedSessionResponse.model_validate(seeded)
+            if (
+                declaration.resources_session_id != self.client_session_id
+                or declaration.verifier_mode != "shared"
+                or declaration.sandbox_access is not None
+                or declaration.sandbox_group.verifier_only
+            ):
+                raise RuntimeError("The task backend must declare a shared actor workspace")
+            self.group = declaration.sandbox_group
+            return
+        await self.bind_workspace(seeded.get("sandbox_access"))
+
+    async def prepare_in_workspace(self, access: SandboxAccess) -> None:
+        """Prepare the nested task before staging the instruction-following bundle in the same workspace."""
+        if self.group is None:
+            raise RuntimeError("The task backend did not declare an environment-owned workspace")
+        if self.group.prepare:
+            await self._post(
+                "/prepare_sandbox",
+                ResourcesPrepareSandboxRequest(
+                    resources_session_id=self.client_session_id,
+                    episode_id=self.episode_id,
+                    task_id=self.task_id,
+                    task_data=self.row,
+                    sandbox_access=access,
+                ).model_dump(mode="json"),
+            )
+        await self.bind_workspace(access)
+
+    async def bind_workspace(self, access: object) -> None:
+        """Bind the task transport and resolve the command user's working directory and environment."""
         try:
-            self.access = SandboxAccess.model_validate(seeded.get("sandbox_access"))
+            self.access = SandboxAccess.model_validate(access)
             self._provider = create_provider(
                 resolve_provider_config(self.access.connection.provider_config_ref, self.client.global_config_dict)
             )

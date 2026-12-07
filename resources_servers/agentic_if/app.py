@@ -1,12 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The agentic IF Resources Server: it owns each episode's task sandbox, lends it to the harness and grades it.
+"""Prepare the actor workspace, stage the OpenCode plugins, and grade instruction following.
 
-Seed borrows the task sandbox from the row's task backend (Scale-SWE or Terminal-Bench 2.1, through their episode
-sessions), prepares the actor's workspace, stages the IF OpenCode plugins and lends the sandbox to the agent.
-Verify reads what OpenCode and the plugins recorded, has the task backend verify the task, persists the episode and
-grades instruction following against the row's checks. Close releases the task backend's session, which stops the
-sandbox.
+A Terminal-Bench backend declares the workspace that the Environment Server allocates.
+A Scale-SWE session currently lends its task workspace. Both paths stage the same bundle and
+verify the task before grading the episode against the row's IF checks.
 """
 
 import asyncio
@@ -34,6 +32,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyResponse,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
     ResourcesSessionConflictError,
@@ -140,6 +139,7 @@ class AgenticIFVerifyRequest(BaseVerifyRequest):
     # The row's content digest, as collation keeps it beside the task fields.
     task_id: str | None = None
     agentic_if: dict[str, JsonValue]
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
     # The episode's persisted evidence, as a live verify reports it; a verify without a live session re-grades it.
     deliverables_dir: str | None = None
 
@@ -172,6 +172,8 @@ class _Episode:
     response: ResourcesSeedSessionResponse | None = None
     # The sealed task without its identity field and the actor's request; the task backend sees it minus agentic_if.
     content: dict[str, JsonValue] | None = None
+    prepared_access: SandboxAccess | None = None
+    agent_access: SandboxAccess | None = None
     task: SandboxTaskSession | None = None
     # What seed observed and staged: working directory, base tree, baseline diff, replay and bundle receipts.
     seed: dict[str, JsonValue] = field(default_factory=dict)
@@ -184,7 +186,7 @@ class _Episode:
     verification: "AgenticIFVerifyResponse | None" = None
 
     async def release(self) -> None:
-        """Close the task backend's session, which stops the sandbox, and disconnect."""
+        """Close the backend session and disconnect the workspace transport."""
         if self.task is not None:
             await self.task.close()
 
@@ -344,6 +346,47 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
         # Backend episode seed, connection, and the agent_user gate.
         await task.prepare()
         _closing(episode)
+        if task.group is not None:
+            return ResourcesSeedSessionResponse(
+                resources_session_id=body.resources_session_id,
+                sandbox_group=task.group.model_copy(update={"prepare": True}),
+                verifier_mode="shared",
+            )
+        access = await self._stage_episode(episode, spec)
+        return ResourcesSeedSessionResponse(resources_session_id=body.resources_session_id, sandbox_access=access)
+
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> SandboxAccess:
+        """Prepare the nested backend and stage the IF bundle before the Environment Server admits the actor."""
+        episode = self._episodes.get(body.resources_session_id)
+        if episode is None:
+            raise ResourcesSessionConflictError("Unknown agentic IF resources session")
+        async with episode.lock:
+            _closing(episode)
+            seed = episode.request
+            if seed is None or (seed.episode_id, seed.task_id, seed.task_data) != (
+                body.episode_id,
+                body.task_id,
+                body.task_data,
+            ):
+                raise ResourcesSessionConflictError("Task preparation does not match the seeded agentic IF session")
+            if episode.agent_access is not None:
+                if episode.prepared_access != body.sandbox_access:
+                    raise ResourcesSessionConflictError("The task already has another workspace")
+                return episode.agent_access
+            try:
+                _, spec, _ = self._validated_task(seed)
+                assert episode.task is not None
+                await episode.task.prepare_in_workspace(body.sandbox_access)
+                episode.agent_access = await self._stage_episode(episode, spec)
+                episode.prepared_access = body.sandbox_access
+                return episode.agent_access
+            except BaseException:
+                await self._abandon(body.resources_session_id, episode)
+                raise
+
+    async def _stage_episode(self, episode: _Episode, spec: RuntimeSpec) -> SandboxAccess:
+        task = episode.task
+        assert task is not None and task.sandbox is not None and task.access is not None
         sandbox = task.sandbox
         # As the actor: the materialized prompt's working directory, its initial files, the base tree every workspace
         # diff is taken against, and the baseline diff.
@@ -373,14 +416,8 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
             )
         _closing(episode)
         episode.seed["workdir"] = sandbox.workdir
-        return ResourcesSeedSessionResponse(
-            resources_session_id=body.resources_session_id,
-            sandbox_access=SandboxAccess(
-                connection=task.access.connection,
-                workdir=sandbox.workdir,
-                user=agent_user,
-                env=sandbox.execution_env,
-            ),
+        return SandboxAccess(
+            connection=task.access.connection, workdir=sandbox.workdir, user=agent_user, env=sandbox.execution_env
         )
 
     async def _abandon(self, session_id: str, episode: _Episode) -> None:
@@ -398,7 +435,7 @@ class AgenticIFResourcesServer(SimpleResourcesServer):
     # ----------------------------------------------------------------------------------------------------- close
 
     async def close_resources_session(self, body: ResourcesCloseSessionRequest) -> ResourcesCloseSessionResponse:
-        """Release the task backend's session, which stops the sandbox, and refuse a later seed of the same ID.
+        """Release the backend session and refuse a later seed of the same ID.
 
         Closing a closed or never-seeded session succeeds; a failed release raises so the caller can retry it.
         """

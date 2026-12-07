@@ -34,6 +34,7 @@ from platform import python_version
 from random import randint
 from socket import AF_INET, SOCK_DGRAM, gethostbyname, gethostname, socket
 from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Type
+from urllib.parse import urlsplit
 
 import hydra
 import rich
@@ -1546,6 +1547,232 @@ the check."""
             )
         raise AgentCompositionError(message)
 
+    def _place_swe_patch_graders(self, config: DictConfig) -> None:
+        """Give each SWE deployment an independent workspace and session for grading captured patches."""
+        for name, instance in list(config.items_ex(resolve=False)):
+            if not isinstance(instance, DictConfig):
+                continue
+            resource = (instance.get("resources_servers") or {}).get("swebench")
+            if not isinstance(resource, DictConfig) or not resource.get("entrypoint"):
+                continue
+            if (
+                resource.get("is_verifying_golden_patch")
+                or resource.get("submitted_patch_grader")
+                or resource.get("grading_environment_server")
+            ):
+                continue
+            if not resource.get("sandbox_provider"):
+                continue
+            grading_resources = f"{name}_patch_grader"
+            grading_environment = f"{name}_patch_environment"
+            if grading_resources in config or grading_environment in config:
+                raise ConfigError(f"{name}: configure grading_environment_server to use an existing patch grader")
+            # The grader inherits the resolved evaluation recipe. Dataset and runtime bindings belong to
+            # the task service. The two independently deployed servers must never share a worker port.
+            grader = deepcopy(resource)
+            with open_dict(grader):
+                for key in ("datasets", "allowed_agents", "host", "port", "sandbox_checkpoint"):
+                    grader.pop(key, None)
+                grader.submitted_patch_grader = True
+                grader.num_workers = 1  # The prepare and verify calls use one cookie-bound session.
+            with open_dict(config):
+                config[grading_resources] = {"resources_servers": {"swebench": grader}}
+                config[grading_environment] = {
+                    "environment_servers": {
+                        "legacy_agent": {
+                            "entrypoint": "app.py",
+                            "resources_server": {"type": "resources_servers", "name": grading_resources},
+                        }
+                    }
+                }
+            with open_dict(resource):
+                resource.grading_environment_server = {"type": "environment_servers", "name": grading_environment}
+
+    def _place_task_sandboxes(self, config: DictConfig) -> None:
+        """Bind each task image recipe to its Environment Server after composition and CLI overrides."""
+        agents = {agent.name: agent for agent in self._agent_instances(config)}
+        bindings: dict[str, list[tuple[str, str | None]]] = {}
+        environments = []
+        for _, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            for protocol, environment in (value.get("environment_servers") or {}).items():
+                agent = agents.get((environment.get("agent_server") or {}).get("name"))
+                reference = environment.get("resources_server") or (
+                    agent.server_config.get("resources_server") if agent else None
+                )
+                if reference and reference.get("name"):
+                    resource_name = reference.name
+                    bindings.setdefault(resource_name, []).append((protocol, agent.agent_type if agent else None))
+                    environments.append((protocol, environment, reference, resource_name))
+        resources = {}
+        workspace_checkpoints = set()
+        nested_terminal = {}
+        for name, value in config.items_ex(resolve=False):
+            if not isinstance(value, DictConfig):
+                continue
+            entries = value.get("resources_servers") or {}
+            wrapper = entries.get("agentic_if")
+            if wrapper is not None:
+                backend = (wrapper.get("task_resources") or {}).get("tb21")
+                if backend:
+                    nested_terminal[name] = backend.get("name")
+            block = entries.get("terminal_bench_2_1")
+            classic = entries.get("swebench")
+            if block is None and isinstance(classic, DictConfig) and classic.get("sandbox_provider"):
+                pairings = bindings.get(name, [])
+                if classic.get("is_verifying_golden_patch") or classic.get("submitted_patch_grader"):
+                    block = classic
+                elif pairings and all(
+                    (protocol == "legacy_agent" and agent in {"opencode_sandboxed_agent", "prefix_pass_k_agent"})
+                    or protocol in {"single_agent_turn", "single_agent_turn_legacy"}
+                    for protocol, agent in pairings
+                ):
+                    block = classic
+                    workspace_checkpoints.add(name)
+                    with open_dict(classic):
+                        classic.session_ttl_s = (classic.get("sandbox_config") or {}).get("ttl_s")
+            if isinstance(block, DictConfig) and block.get("sandbox_provider"):
+                resources[name] = block
+        if not resources:
+            return
+        for protocol, environment, reference, name in environments:
+            if protocol not in {"single_agent_turn", "single_agent_turn_legacy", "legacy_agent"}:
+                continue
+            resource = resources.get(nested_terminal.get(name, name))
+            if resource is None:
+                continue
+            with open_dict(environment):
+                if protocol == "legacy_agent":
+                    environment.resources_server = reference
+                elif name in workspace_checkpoints:
+                    environment.checkpoint_workspace = "when_supported"
+                    environment.import_resources_workspace_checkpoints = True
+                    if resource.get("sandbox_checkpoint"):
+                        environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
+                if environment.get("sandbox_config") is None:
+                    spec = dict(resource.get("sandbox_config") or {})
+                    spec.pop("image_rewrites", None)
+                    if name in nested_terminal:
+                        spec["only_declared_groups"] = True
+                    spec.setdefault("derive_cpu_env", True)
+                    spec.setdefault("network", "inherit")
+                    deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                    cleanup = environment.get("cleanup_timeout_seconds", 180)
+                    spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                    environment.sandbox_provider = resource.sandbox_provider
+                    environment.sandbox_config = spec
+        for resource in resources.values():
+            with open_dict(resource):
+                spec = resource.pop("sandbox_config", {})
+                if spec.get("image_rewrites"):
+                    resource.image_rewrites = spec.image_rewrites
+                resource.pop("sandbox_provider")
+
+    def _place_session_harness_sandboxes(self, config: DictConfig) -> None:
+        """Apply a swappable harness profile to every environment that runs that harness.
+
+        CLI overrides and benchmark-specific settings have already been composed. The profile supplies
+        defaults for its environment. A benchmark that declares its own group controls the whole group.
+        """
+        harnesses = {
+            agent.name: agent
+            for agent in self._agent_instances(config)
+            if agent.agent_type
+            in {
+                "opencode_agent",
+                "pi_agent",
+                "codex_agent",
+                "claude_code_agent",
+                "pi_sandboxed_agent",
+                "opencode_sandboxed_agent",
+            }
+            and agent.server_config.get("sandbox_provider")
+        }
+        if not harnesses:
+            return
+        bound = set()
+        for _, instance in config.items_ex(resolve=False):
+            if not isinstance(instance, DictConfig):
+                continue
+            for protocol, environment in (instance.get(ENVIRONMENT_SERVER_TYPE_KEY_NAME) or {}).items():
+                agent = harnesses.get((environment.get("agent_server") or {}).get("name"))
+                if agent is None:
+                    continue
+                legacy = agent.agent_type in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}
+                profile = agent.server_config
+                if agent.agent_type == "opencode_sandboxed_agent":
+                    # These host judges can seed a legacy relay without allocating their own sandbox.
+                    reference = (profile.get("resources_server") or {}).get("name")
+                    resource_types = (config.get(reference) or {}).get("resources_servers") if reference else None
+                    if not resource_types or not {"equivalence_llm_judge", "math_with_judge"}.intersection(
+                        resource_types
+                    ):
+                        continue
+                if protocol not in ({"legacy_agent"} if legacy else {"single_agent_turn", "single_agent_turn_legacy"}):
+                    continue
+                bound.add(agent.name)
+                if legacy:
+                    with open_dict(environment):
+                        environment.resources_server = profile.resources_server
+                existing = environment.get("sandbox_config")
+                if existing is not None and not legacy:
+                    continue
+                network = profile.get("network_access", "inherit")
+                block = profile.get("sandbox_config")
+                spec = OmegaConf.to_container(block, resolve=False) if block is not None else {}
+                spec.setdefault("workdir", "/app")
+                spec["network"] = network
+                if network in {"model_only", "model_and_tools"}:
+                    model = (profile.get("model_server") or {}).get("name")
+                    if model is not None:
+                        spec["model_server"] = model
+                    elif agent.agent_type == "claude_code_agent" and network == "model_only":
+                        endpoint = profile.get("anthropic_base_url") or "https://api.anthropic.com"
+                        host = urlsplit(endpoint).hostname
+                        if not host:
+                            raise ConfigError(f"{agent.name}: anthropic_base_url must include a host")
+                        spec.update(network="hosts_only", allowed_hosts=[host])
+                    else:
+                        raise ConfigError(f"{agent.name}: configure a model_server for {network} sandbox egress")
+                if network == "model_and_tools":
+                    if agent.agent_type == "claude_code_agent":
+                        raise ConfigError("Claude Code does not consume remote tool grants")
+                    refs = environment.get("tool_servers")
+                    refs = profile.get("tool_servers", []) if refs is None else refs
+                    tools = [ref["name"] for ref in refs]
+                    if environment.get("resources_tool_transports"):
+                        tools.append(environment.resources_server.name)
+                    if tools:
+                        spec["tool_servers"] = list(dict.fromkeys(tools))
+                    else:
+                        spec["network"] = "model_only"
+                if legacy:
+                    spec.setdefault("derive_cpu_env", True)
+                    if existing is not None:
+                        if network != "inherit" and (
+                            existing.get("network") != spec["network"]
+                            or existing.get("model_server") != spec["model_server"]
+                            or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
+                        ):
+                            raise ConfigError(
+                                f"{agent.name}: the environment must enforce the harness profile's egress"
+                            )
+                        continue
+                # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
+                deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                cleanup = environment.get("cleanup_timeout_seconds", 180)
+                spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                with open_dict(environment):
+                    environment.sandbox_provider = profile.sandbox_provider
+                    environment.sandbox_config = spec
+        for name in bound:
+            with open_dict(harnesses[name].server_config):
+                harnesses[name].server_config.pop("sandbox_provider", None)
+                harnesses[name].server_config.pop("sandbox_config", None)
+                if harnesses[name].agent_type not in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}:
+                    harnesses[name].server_config.pop("network_access", None)
+
     def _front_agents_without_environment_server(self, global_config_dict: DictConfig) -> None:
         """Give every agent an environment server, since rollout collection reaches agents only through one.
 
@@ -1994,6 +2221,9 @@ Pass each config with --config (it builds the list for you), e.g.:
         self._raise_on_ignored_agent_type(global_config_dict, selected_instances)
         # NOTE(martas): this is for catching agents not attached to an environment server
         self._front_agents_without_environment_server(global_config_dict)
+        self._place_swe_patch_graders(global_config_dict)
+        self._place_task_sandboxes(global_config_dict)
+        self._place_session_harness_sandboxes(global_config_dict)
 
         # TODO @bxyu-nvidia: We need a better way of handling dummy model configs
         with open_dict(global_config_dict):

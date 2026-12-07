@@ -16,6 +16,7 @@ import hashlib
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from nemo_gym.core.episode_types import EpisodeId
@@ -69,17 +70,107 @@ class EnvironmentParticipant(CheckpointParticipant):
     kind = "environment"
     record_model = EpisodeRecord
 
-    def __init__(self, *, mode: CheckpointMode, sandbox_owner: Callable[[], "OwnedSandboxes"] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        mode: CheckpointMode,
+        sandbox_owner: Callable[[], "OwnedSandboxes"] | None = None,
+        legacy_workspace_owner: str | None = None,
+    ) -> None:
         super().__init__()
         # The environment server's checkpoint_mode; it decides whether episodes record boundaries or restart.
         self.mode = mode
         self._sandbox_owner = sandbox_owner
+        self.keeps_external_state = sandbox_owner is not None
+        self._legacy_workspace_owner = legacy_workspace_owner
         self._sandbox_keys: dict[str, str] = {}
         self.steps = EpisodeSteps(self.notify)
         self._task_digests: dict[str, str] = {}
         self._restored: dict[str, EpisodeRecord] = {}
         # Set by a restore and cleared by the resume after it.
         self._awaiting_resume = False
+
+    def read_restore_records(
+        self, directory: Path, *, instance: str, scope: set[str]
+    ) -> tuple[dict[str, Any], list[CheckpointRecord], int]:
+        """Adopt task snapshots from the same authenticated checkpoint when upgrading a borrowed SWE workspace."""
+        manifest, records, size = super().read_restore_records(directory, instance=instance, scope=scope)
+        if self._legacy_workspace_owner is None:
+            return manifest, records, size
+        pending: dict[tuple[str, str], EpisodeRecord] = {}
+        for record in records:
+            if (
+                not isinstance(record, EpisodeRecord)
+                or record.sandbox_snapshot is not None
+                or not isinstance(record.boundary, dict)
+            ):
+                continue
+            handles = record.boundary.get("handles") or {}
+            if handles.get("borrowed_sandbox") and record.boundary.get("next") in {
+                "invoke_agent",
+                "close_agent",
+                "verify",
+            }:
+                pending[(record.episode_id.capture_key, handles["resources_session_id"])] = record
+        if not pending:
+            return manifest, records, size
+
+        from nemo_gym.server_runtime._checkpoint.resources import ResourcesSessionRecord
+        from nemo_gym.server_runtime._checkpoint.store import read_participant_state
+        from nemo_gym.server_runtime.attempt_sandbox import AttemptSandbox, SandboxGroupSpec
+        from nemo_gym.server_runtime.owned_sandboxes import SandboxCheckpointState
+
+        def select(raw: dict[str, Any]) -> ResourcesSessionRecord | None:
+            if raw.get("session_id") not in session_ids:
+                return None
+            saved = ResourcesSessionRecord.model_validate(raw)
+            return saved if (saved.episode_id.capture_key, saved.session_id) in pending else None
+
+        session_ids = {key[1] for key in pending}
+        origin, saved_sessions, extra_size = read_participant_state(
+            directory,
+            kind="resources",
+            instance=self._legacy_workspace_owner,
+            select=select,
+        )
+        if origin["checkpoint_id"] != manifest["checkpoint_id"]:
+            raise ValueError("The resource and environment workspace records belong to different checkpoints")
+        for saved in saved_sessions:
+            key = (saved.episode_id.capture_key, saved.session_id)
+            if key not in pending:
+                raise ValueError("Duplicate resource session in the workspace checkpoint")
+            record = pending.pop(key)
+            if saved.episode_id != record.episode_id:
+                raise ValueError("The resource workspace belongs to a different episode attempt")
+            state = saved.state
+            if not isinstance(state, dict) or state.get("version", 1) != 1:
+                raise ValueError("Unsupported legacy task workspace checkpoint")
+            handles = record.boundary["handles"]
+            snapshot = (state.get("sandboxes") or {}).get("task")
+            if snapshot is None:
+                if record.boundary["next"] != "verify" or not state.get("capture_ready"):
+                    raise ValueError(
+                        "The legacy workspace checkpoint has neither a resumable workspace nor a captured patch"
+                    )
+            else:
+                parsed = SandboxCheckpointState.model_validate(snapshot)
+                workdir = state["workdir"]
+                if not isinstance(workdir, str) or not workdir.startswith("/"):
+                    raise ValueError("The saved task workspace requires an absolute working directory")
+                group = SandboxGroupSpec(prepare=True, use_image_workdir=True, rebind_on_restore=True)
+                attempt = AttemptSandbox(
+                    key=f"attempt/{handles['agent_session_id']}",
+                    group=group,
+                    verifier_mode="shared",
+                    image=parsed.spec.get("image"),
+                    workdir=workdir,
+                )
+                handles["attempt_sandbox"] = attempt.model_dump(mode="json")
+                record.sandbox_snapshot = snapshot
+            handles["borrowed_sandbox"] = False
+        if pending:
+            raise ValueError("Missing resources session for a legacy workspace in the requested checkpoint")
+        return manifest, records, size + extra_size
 
     @staticmethod
     def claim_key(record: CheckpointRecord) -> Optional[str]:

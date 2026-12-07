@@ -1235,6 +1235,46 @@ class TestSandboxIsReleasedOnEveryExit:
         assert stops == ["stop"]
         assert agent._session_id_to_sandbox == {} and agent._session_id_to_stats == {}
 
+    def test_an_environment_workspace_is_reused_and_excluded_from_the_grade(self, monkeypatch):
+        calls = []
+
+        async def responses(request, params):
+            return self._response()
+
+        def verify(row):
+            assert "ng_sandbox_access" not in row
+            return row | {"reward": 1.0}
+
+        agent, stops, request, body = self._agent(monkeypatch, responses, verify)
+        grant = AGENT.SandboxAccess.model_validate(
+            {
+                "connection": {"provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "lent"}},
+                "workdir": "/testbed",
+            }
+        )
+
+        async def disconnect():
+            calls.append("disconnect")
+
+        async def borrow(access):
+            assert access == grant
+            calls.append("borrow")
+            return SimpleNamespace(disconnect=disconnect)
+
+        post = agent.server_client.post
+
+        async def grade_only(server_name, url_path, **kwargs):
+            assert url_path == "/verify"
+            assert kwargs["cookies"] == {"session": "prepared"}
+            return await post(server_name, url_path, **kwargs)
+
+        request.cookies = {"session": "prepared"}
+        object.__setattr__(agent, "server_client", SimpleNamespace(post=grade_only))
+        monkeypatch.setattr(AGENT, "borrow", borrow)
+        result = asyncio.run(agent.run(request, body.model_copy(update={"ng_sandbox_access": grant})))
+        assert result.reward == 1.0 and "ng_sandbox_access" not in result.model_dump()
+        assert calls == ["borrow", "disconnect"] and not stops
+
     def test_a_model_error(self, monkeypatch):
         async def responses(request, params):
             agent._session_id_to_stats["s"] = {"forwards": 1}

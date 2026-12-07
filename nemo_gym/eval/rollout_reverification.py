@@ -988,6 +988,10 @@ def _verification_destination(row: dict, resources: str, config: Mapping) -> tup
             owns_verifier = (
                 implementation in {"single_agent_turn", "single_agent_turn_legacy"}
                 and settings.get("verifier_sandbox") is not None
+            ) or (
+                implementation == "legacy_agent"
+                and settings.get("agent_server") is None
+                and settings.get("sandbox_config") is not None
             )
             if name == stamped:
                 return (name, "/reverify") if owns_verifier else (resources, "/verify")

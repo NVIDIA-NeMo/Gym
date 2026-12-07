@@ -1303,7 +1303,7 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
 
         return seed_endpoint
 
-    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> None:
+    async def prepare_sandbox(self, body: ResourcesPrepareSandboxRequest) -> SandboxAccess | None:
         """Prepare the task in the attempt's sandbox group, which the Environment Server started from this seed's
         ``sandbox_group``, before the agent or the verifier borrows it.
 
@@ -1319,8 +1319,8 @@ class SimpleResourcesServer(BaseResourcesServer, AggregateMetricsMixin, SimpleSe
         return type(self).prepare_sandbox is not SimpleResourcesServer.prepare_sandbox
 
     async def _prepare_sandbox_endpoint(self, body: ResourcesPrepareSandboxRequest) -> ResourcesPrepareSandboxResponse:
-        await self.prepare_sandbox(body)
-        return ResourcesPrepareSandboxResponse(resources_session_id=body.resources_session_id)
+        access = await self.prepare_sandbox(body)
+        return ResourcesPrepareSandboxResponse(resources_session_id=body.resources_session_id, agent_access=access)
 
     async def seed_session(
         self,

@@ -23,12 +23,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from nemo_gym.agents import restricted_network_policy
 from nemo_gym.client import ServerClient
 from nemo_gym.trajectory import AgentInvocation, SandboxObservation, ToolCallObservation
 from nemo_gym.utils import IS_NEMO_GYM_FASTAPI_WORKER_KEY_NAME
-from responses_api_agents.pi_agent.app import PiAgentRunRequest, PiMCPServerConfig
+from responses_api_agents.pi_agent.app import PiMCPServerConfig
 from responses_api_agents.pi_sandboxed_agent import app
 from responses_api_agents.pi_sandboxed_agent.app import _RUN, PiSandboxedAgent, PiSandboxedAgentConfig
 
@@ -41,7 +42,6 @@ def response(value):
 
 @pytest.fixture
 def agent(tmp_path, monkeypatch):
-    monkeypatch.setattr(app, "raise_for_status", AsyncMock())
     monkeypatch.setattr(app, "sandbox_server_url", lambda _, **kwargs: "http://model.example:8000")
     client = MagicMock(spec=ServerClient)
 
@@ -78,7 +78,7 @@ def agent(tmp_path, monkeypatch):
     sandbox = SimpleNamespace(
         _handle=SimpleNamespace(sandbox_id="box", provider_name="opensandbox"),
         upload=AsyncMock(),
-        stop=AsyncMock(),
+        disconnect=AsyncMock(),
         exec=AsyncMock(return_value=SimpleNamespace(return_code=0, error_type=None)),
     )
     events = [
@@ -123,7 +123,7 @@ def agent(tmp_path, monkeypatch):
             local.write_text("")
 
     sandbox.download = AsyncMock(side_effect=download)
-    server._start_sandbox = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(app, "borrow", AsyncMock(return_value=sandbox))
     return server, sandbox
 
 
@@ -144,16 +144,32 @@ def test_only_the_main_process_logs_the_deprecation_once(agent, caplog, monkeypa
 
 
 def request_body():
-    return PiAgentRunRequest.model_validate(
-        {"_ng_rollout_id": "pi-rollout", "responses_create_params": {"input": "Compute 2+2"}}
+    return app.PiSandboxedAgentRunRequest.model_validate(
+        {
+            "_ng_rollout_id": "pi-rollout",
+            "responses_create_params": {"input": "Compute 2+2"},
+            "ng_sandbox_access": {
+                "connection": {
+                    "kind": "direct",
+                    "provider_config_ref": "sandbox",
+                    "descriptor": {"sandbox_id": "box"},
+                },
+                "workdir": "/workspace",
+            },
+        }
     )
+
+
+def test_missing_environment_grant_is_rejected():
+    with pytest.raises(ValidationError, match="ng_sandbox_access"):
+        app.PiSandboxedAgentRunRequest.model_validate(request_body().model_dump())
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 async def test_native_execution_preserves_settings_timing_and_verification(agent, cleanup_fails, caplog):
     server, sandbox = agent
     if cleanup_fails:
-        sandbox.stop.side_effect = RuntimeError("cleanup unavailable")
+        sandbox.disconnect.side_effect = RuntimeError("cleanup unavailable")
     staged = {}
 
     async def upload(local, remote):
@@ -174,10 +190,13 @@ async def test_native_execution_preserves_settings_timing_and_verification(agent
     tool = next(r for r in result.ng_agent_observations.records if isinstance(r, ToolCallObservation))
     assert tool.started_at == 10 and tool.completed_at == 11 and tool.sandbox_id == "box"
     assert not any(g.code == "no_sandbox_runtime" for g in result.ng_agent_observations.gaps)
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
     assert _RUN.get() is None
+    app.borrow.assert_awaited_once_with(request_body().ng_sandbox_access)
+    assert "ng_sandbox_access" not in server.server_client.post.await_args.kwargs["json"]
+    assert "ng_sandbox_access" not in (Path(result.pi_results_dir) / "generation.json").read_text()
     if cleanup_fails:
-        assert "Failed to stop Pi sandbox" in caplog.text
+        assert "Failed to disconnect Pi from its workspace" in caplog.text
 
 
 @pytest.mark.parametrize("budget,expected", [(None, 600), ("12.5", 12.5), ("3600", 600)])
@@ -232,11 +251,11 @@ async def test_partial_event_tail_only_recovers_failed_execution(agent, failure,
     else:
         with pytest.raises(json.JSONDecodeError):
             await server.run(SimpleNamespace(cookies={}), request_body())
-    assert server.server_client.post.await_count == (2 if recover else 1)
+    assert server.server_client.post.await_count == int(recover)
     if recover:
         assert server.server_client.post.await_args.kwargs["json"]["response"]["output"] == []
         assert result.response.output  # Retain the original generation for inspection.
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
     assert _RUN.get() is None
 
 
@@ -245,7 +264,7 @@ async def test_partial_event_tail_only_recovers_failed_execution(agent, failure,
 async def test_failures_preserve_cleanup_and_zero_reward_boundary(agent, failure, cleanup_fails):
     server, sandbox = agent
     if cleanup_fails:
-        sandbox.stop.side_effect = RuntimeError("cleanup unavailable")
+        sandbox.disconnect.side_effect = RuntimeError("cleanup unavailable")
     if failure == "exit":
         sandbox.exec.side_effect = [
             SimpleNamespace(return_code=0, error_type=None),
@@ -261,7 +280,7 @@ async def test_failures_preserve_cleanup_and_zero_reward_boundary(agent, failure
     elif failure == "cancel":
         sandbox.exec.side_effect = asyncio.CancelledError()
     else:
-        server.server_client.post.side_effect = [response({}), RuntimeError("judge unavailable")]
+        server.server_client.post.side_effect = RuntimeError("judge unavailable")
     if failure in {"exit", "timeout_result", "timeout_exit"}:
         result = await server.run(SimpleNamespace(cookies={}), request_body())
         assert result.reward == 0 and result.pi_failed
@@ -269,12 +288,12 @@ async def test_failures_preserve_cleanup_and_zero_reward_boundary(agent, failure
         invocation = next(r for r in result.ng_agent_observations.records if isinstance(r, AgentInvocation))
         assert observation.outcome == ("failed" if failure == "exit" else "timeout")
         assert invocation.status == ("failed" if failure == "exit" else "incomplete")
-        assert server.server_client.post.await_count == 2
+        assert server.server_client.post.await_count == 1
         assert server.server_client.post.await_args.kwargs["json"]["response"]["output"] == []
     else:
         with pytest.raises((OSError, RuntimeError, asyncio.CancelledError)):
             await server.run(SimpleNamespace(cookies={}), request_body())
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
     assert _RUN.get() is None
 
 
@@ -346,8 +365,8 @@ async def test_mcp_initialization_failure_is_a_request_failure(agent):
     ]
     with pytest.raises(RuntimeError, match="MCP tools could not be initialized"):
         await server.run(SimpleNamespace(cookies={}), request_body())
-    assert server.server_client.post.await_count == 1
-    sandbox.stop.assert_awaited_once()
+    assert server.server_client.post.await_count == 0
+    sandbox.disconnect.assert_awaited_once()
     assert _RUN.get() is None
 
 
@@ -449,8 +468,8 @@ async def test_untyped_provider_failure_is_a_typed_provider_event_and_never_veri
     assert event.details.exit_code is None
     assert "opensandbox" not in raised.value.failure_reason and "opensandbox" not in event.failure_reason
     assert raised.value.failure_reason == "Agent operation agent.sandbox_exec failed: NgFailureEvent"
-    assert server.server_client.post.await_count == 1  # seed only: the verifier is not called
-    sandbox.stop.assert_awaited_once()
+    assert server.server_client.post.await_count == 0
+    sandbox.disconnect.assert_awaited_once()
     assert _RUN.get() is None
 
 
@@ -475,8 +494,8 @@ async def test_a_typed_provider_failure_is_chained_once_and_not_renormalized(age
         await server.run(SimpleNamespace(cookies={}), request_body())
     cause, event = _sandbox_event_of(raised.value)
     assert cause is typed and event.failure_kind == "provider_unavailable" and event.http_status == 503
-    assert server.server_client.post.await_count == 1
-    sandbox.stop.assert_awaited_once()
+    assert server.server_client.post.await_count == 0
+    sandbox.disconnect.assert_awaited_once()
 
 
 async def test_a_returned_command_deadline_is_still_graded(agent):
@@ -487,7 +506,7 @@ async def test_a_returned_command_deadline_is_still_graded(agent):
     ]
     result = await server.run(SimpleNamespace(cookies={}), request_body())
     assert result.pi_failed and result.pi_error_type == "timeout" and not result.mask_sample
-    assert server.server_client.post.await_count == 2
+    assert server.server_client.post.await_count == 1
 
 
 async def test_a_configured_rule_counts_a_provider_failure_as_a_zero_and_the_result_says_so(agent):
@@ -516,12 +535,12 @@ async def test_a_configured_rule_counts_a_provider_failure_as_a_zero_and_the_res
     kinds = {event.failure_kind for event in log.report.events.values()}
     assert kinds == {"agent_route_failed", "provider_io_timeout"}
     # The selected zero is applied locally: the verifier is not called again on an empty answer.
-    assert server.server_client.post.await_count == 1
+    assert server.server_client.post.await_count == 0
     assert row["pi_failed"] and row["pi_exit_code"] is None
     # A provider timeout is not Pi's own deadline.
     observation = next(r for r in result.ng_agent_observations.records if isinstance(r, SandboxObservation))
     assert observation.outcome == "failed" and observation.error_type is None
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
 
 
 async def test_the_default_policy_counts_an_agent_stage_oom_as_a_zero(agent):
@@ -558,7 +577,7 @@ async def test_a_selected_zero_does_not_depend_on_a_second_grading_call(agent, v
         SimpleNamespace(return_code=0, error_type=None),
         _provider_event("provider_oom_killed"),
     ]
-    sandbox.stop.side_effect = RuntimeError("cleanup unavailable")
+    sandbox.disconnect.side_effect = RuntimeError("cleanup unavailable")
     result = await server.run(SimpleNamespace(cookies={}), request_body())
     row = result.model_dump()
     assert is_policy_counted_zero(row)
@@ -585,8 +604,6 @@ async def test_an_unexpected_exec_exception_text_never_reaches_the_failure_repor
 
 
 def test_the_agent_stage_policy_supports_only_fail_and_count_as_zero():
-    from pydantic import ValidationError
-
     from nemo_gym.core import StageOutcomePolicyConfig
 
     with pytest.raises(ValidationError, match="fail and count_as_zero"):

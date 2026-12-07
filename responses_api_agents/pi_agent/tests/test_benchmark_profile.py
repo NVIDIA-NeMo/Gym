@@ -21,7 +21,7 @@ from tests.session_harness_profiles import REQUIRED_SETTING_VALUES, check_hle_se
 
 
 @pytest.mark.parametrize("transports", [None, ["direct_http"]], ids=["as_shipped", "direct_http_granted"])
-async def test_hle_seed_reaches_the_agents_own_sandbox_unless_a_direct_http_grant_is_required(
+async def test_hle_seed_lends_the_environment_workspace_unless_the_harness_refuses_a_required_tool(
     transports: list[str] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await check_hle_seed("pi_agent", transports, monkeypatch)
@@ -29,9 +29,9 @@ async def test_hle_seed_reaches_the_agents_own_sandbox_unless_a_direct_http_gran
 
 def test_profile_restricts_the_sandbox_to_the_model_server(monkeypatch: pytest.MonkeyPatch) -> None:
     # HLE grades what the model knows, so the profile keeps the harness from looking answers up.
-    settings = get_first_server_config_dict(
-        compose_profile_on_hle("pi_agent", monkeypatch), "hle_equivalence_llm_judge_pi_agent"
-    )
-    assert settings.network_access == "model_only"
+    config = compose_profile_on_hle("pi_agent", monkeypatch)
+    settings = get_first_server_config_dict(config, "hle_equivalence_llm_judge_pi_agent")
+    environment = get_first_server_config_dict(config, "hle_equivalence_llm_judge_environment_server")
+    assert environment.sandbox_config.network == "model_only"
     # Pi cannot download its runtime through that policy, so the profile requires one in the image.
     assert settings.sandbox_runtime_dir == REQUIRED_SETTING_VALUES["sandbox_runtime_dir"]

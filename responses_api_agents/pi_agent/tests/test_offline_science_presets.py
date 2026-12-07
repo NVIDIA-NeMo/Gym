@@ -83,11 +83,12 @@ def test_preset_runs_pi_agent_sessions_through_single_agent_turn_legacy(
     settings = get_first_server_config_dict(config, agent_name)
     agent_config = PiAgentConfig.model_validate(OmegaConf.to_container(settings, resolve=True) | {"name": agent_name})
     assert agent_config.resources_server.name == resources
-    assert agent_config.network_access == network_access
-    assert agent_config.sandbox_config["image"] == IMAGE
+    env = get_first_server_config_dict(config, environment)
+    assert env.sandbox_config.network == network_access
+    assert env.sandbox_config["image"] == IMAGE
     # The seed creates the sandbox and waits up to ready_timeout_s for it; the run budget starts after that.
-    ttl_s = agent_config.sandbox_config["ttl_s"]
-    assert ttl_s >= agent_config.timeout + agent_config.sandbox_config["ready_timeout_s"]
+    ttl_s = env.sandbox_config["ttl_s"]
+    assert ttl_s >= agent_config.timeout + env.sandbox_config["ready_timeout_s"]
     # The pinned Pi in the image, with no output cap on its requests.
     assert agent_config.pi_version == "1.5.2"
     assert agent_config.output_token_policy == "remaining_context"

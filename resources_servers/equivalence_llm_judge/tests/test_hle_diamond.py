@@ -459,6 +459,10 @@ def _resolve(*config_files: str):
     return _resolve_paths([f"benchmarks/hle_diamond/{name}" for name in config_files])
 
 
+def _workspace_owner(resolved):
+    return get_first_server_config_dict(resolved, "hle_diamond_equivalence_llm_judge_environment_server")
+
+
 class TestConfigs:
     def test_listed_benchmarks_resolve_and_the_judge_override_is_not_one(self):
         paths = [p for p in _benchmark_config_paths(BENCHMARKS_DIR) if p.is_relative_to(HLE_DIAMOND_DIR)]
@@ -511,16 +515,19 @@ class TestConfigs:
         assert env_server["single_agent_turn_legacy"]["agent_server"]["name"] == REFERENCE_AGENT
         agent = get_first_server_config_dict(resolved, REFERENCE_AGENT)
         assert agent["tool_servers"] == [{"type": "resources_servers", "name": "web_tools"}]
-        assert (agent["network_access"], agent["sandbox_provider"]) == ("model_and_tools", "sandbox")
+        assert (_workspace_owner(resolved).sandbox_config.network, _workspace_owner(resolved).sandbox_provider) == (
+            "model_and_tools",
+            "sandbox",
+        )
         # The sandbox reaches the tool server by address, so the Resources servers leave loopback too.
         assert list(resolved["absolute_ip_server_types"]) == ["responses_api_models", "resources_servers"]
         assert agent["mcp_tool_timeout_seconds"] == 300  # web_fetch of a long page or PDF
-        assert agent["sandbox_config"]["image"] == "gym-opencode-hle-reference:local"
+        assert _workspace_owner(resolved).sandbox_config.image == "gym-opencode-hle-reference:local"
         note = agent["system_prompt"]
         assert "disabled" in note and "no downloads and no package installation" in note and "Tavily" not in note
         assert "web_search" in note and "web_fetch" in note
         assert "web_tools_web_search" in note and "web_tools_web_fetch" in note  # the names the model sees
-        assert "files" not in agent["sandbox_config"]  # the note is the prompt
+        assert "files" not in _workspace_owner(resolved).sandbox_config  # the note is the prompt
         # The effort travels on the model server's extra_body (TestReasoningEffort), not on an OpenCode option.
         assert "provider" not in agent["opencode_config"]
         assert list(resolved["web_tools"]["resources_servers"]) == ["hle_web_tools"]
@@ -630,8 +637,8 @@ class TestConfigs:
         }
         if with_search:
             assert [server["name"] for server in agent["tool_servers"]] == ["tavily"]
-            assert agent["network_access"] == "model_and_tools"
-            assert "Tavily" in agent["sandbox_config"]["files"]["/tmp/nemo-gym-environment.txt"]
+            assert _workspace_owner(resolved).sandbox_config.network == "model_and_tools"
+            assert "Tavily" in _workspace_owner(resolved).sandbox_config.files["/tmp/nemo-gym-environment.txt"]
             tavily = get_first_server_config_dict(resolved, "tavily")
             assert tavily["exclude_domains_file_path"] == "benchmarks/hle_diamond/search_exclusions.json"
             # opencode_search_full restates the session preset's Tavily server and note; keep the
@@ -643,11 +650,11 @@ class TestConfigs:
 
             assert settings(tavily) == settings(get_first_server_config_dict(search, "tavily"))
             assert (
-                agent["sandbox_config"]["files"]["/tmp/nemo-gym-environment.txt"]
+                _workspace_owner(resolved).sandbox_config.files["/tmp/nemo-gym-environment.txt"]
                 == (get_first_server_config_dict(search, "hle_diamond_opencode_agent")["system_prompt"])
             )
         else:
-            assert "tool_servers" not in agent and agent["network_access"] == "model_only"
+            assert "tool_servers" not in agent and _workspace_owner(resolved).sandbox_config.network == "model_only"
         benchmark = BenchmarkConfig.from_config_path(HLE_DIAMOND_DIR / config_file, strict=False)
         assert (benchmark.name, benchmark.agent_name, benchmark.dataset.prompt_config) == (
             "hle_diamond_opencode_full",
@@ -700,7 +707,8 @@ class TestConfigs:
         assert {
             key for key in set(docker_agent) | set(docker_base) if docker_agent.get(key) != docker_base.get(key)
         } == {"datasets"}
-        assert (docker["sandbox_provider"], docker["network_access"]) == ("sandbox_docker", "inherit")
+        owner = _workspace_owner(_resolve("opencode_hle_tools_full.yaml", "sandbox_docker_local.yaml"))
+        assert (owner.sandbox_provider, owner.sandbox_config.network) == ("sandbox_docker", "inherit")
         benchmark = BenchmarkConfig.from_config_path(HLE_DIAMOND_DIR / "opencode_hle_tools_full.yaml", strict=False)
         assert (benchmark.name, benchmark.agent_name, benchmark.dataset.prompt_config, benchmark.num_repeats) == (
             "hle_diamond_opencode_full",
@@ -854,7 +862,7 @@ SESSION_PRESETS = [
 
 class TestAgentSessions:
     """The text presets run opencode_agent / pi_agent in agent sessions through single_agent_turn_legacy, each
-    session in a sandbox the agent creates under the egress policy of the sandboxed presets they replace."""
+    session in a sandbox the Environment Server creates under the egress policy of the presets they replace."""
 
     @pytest.mark.parametrize(("config_file", "agent_name", "harness"), SESSION_PRESETS)
     def test_session_presets_route_episodes_through_the_environment_server(self, config_file, agent_name, harness):
@@ -874,7 +882,8 @@ class TestAgentSessions:
         assert agent["resources_server"]["name"] == JUDGE_SERVER
         # The sandbox TTL starts at the seed and the run budget after it, so the TTL leaves room for the ready wait;
         # a sandbox lost before the deadline would make the row an execution error instead of a graded run.
-        assert agent["sandbox_config"]["ttl_s"] >= agent["timeout"] + agent["sandbox_config"]["ready_timeout_s"]
+        workspace = _workspace_owner(resolved).sandbox_config
+        assert workspace.ttl_s >= agent["timeout"] + workspace.ready_timeout_s
 
     @pytest.mark.parametrize(("config_file", "agent_name", "harness"), SESSION_PRESETS)
     def test_session_agents_validate_against_their_harness_config(self, config_file, agent_name, harness, monkeypatch):
@@ -953,22 +962,20 @@ class TestLegacyAgentPresets:
         monkeypatch.delenv("OPENCODE_REFERENCE_SANDBOX_IMAGE", raising=False)
         resolved = _resolve("opencode_reference_legacy_agent.yaml")
         reference = get_first_server_config_dict(resolved, REFERENCE_AGENT)
-        search = get_first_server_config_dict(
-            _resolve("opencode_search_legacy_agent.yaml"), "hle_diamond_opencode_agent"
-        )
+        search_preset = _resolve("opencode_search_legacy_agent.yaml")
+        search = get_first_server_config_dict(search_preset, "hle_diamond_opencode_agent")
 
         # The restated block (see the preset header) must not drift from opencode_search_legacy_agent.yaml: the
         # two agents differ only in the image and the environment note (ports are per-instance placeholders).
         reference_dict, search_dict = OmegaConf.to_container(reference), OmegaConf.to_container(search)
         differing = {k for k in set(reference_dict) | set(search_dict) if reference_dict.get(k) != search_dict.get(k)}
-        assert differing - {"port"} == {"sandbox_config"}
-        differing_sandbox = {
-            k
-            for k in set(reference_dict["sandbox_config"]) | set(search_dict["sandbox_config"])
-            if reference_dict["sandbox_config"].get(k) != search_dict["sandbox_config"].get(k)
-        }
-        assert differing_sandbox == {"image", "files"}
-        assert reference["sandbox_config"]["image"] == "gym-opencode-hle-reference:local"
+        assert not differing - {"port"}
+        reference_spec = OmegaConf.to_container(_workspace_owner(resolved).sandbox_config, resolve=False)
+        search_spec = OmegaConf.to_container(_workspace_owner(search_preset).sandbox_config, resolve=False)
+        assert {
+            key for key in set(reference_spec) | set(search_spec) if reference_spec.get(key) != search_spec.get(key)
+        } == {"image", "files"}
+        assert _workspace_owner(resolved).sandbox_config.image == "gym-opencode-hle-reference:local"
         assert resolved["hle_diamond_opencode_agent"] is None
 
     @pytest.mark.parametrize("config_file", LEGACY_PRESETS)
@@ -998,10 +1005,10 @@ class TestLocalDockerOverride:
     )
     def test_override_resolves_to_exactly_the_docker_provider(self, config_file, agent, other_agent):
         resolved = _resolve(config_file, "sandbox_docker_local.yaml")
-        agent_config = get_first_server_config_dict(resolved, agent)
-
-        assert (agent_config["sandbox_provider"], agent_config["network_access"]) == ("sandbox_docker", "inherit")
-        provider = resolve_provider_config(agent_config["sandbox_provider"], resolved)
+        owner = _workspace_owner(resolved)
+        assert owner.agent_server.name == agent
+        assert (owner.sandbox_provider, owner.sandbox_config.network) == ("sandbox_docker", "inherit")
+        provider = resolve_provider_config(owner.sandbox_provider, resolved)
         assert list(provider) == ["docker"]
         assert provider["docker"]["create"]["keepalive_shell"] == "/bin/sh"
         # The preset's OpenSandbox block is still composed, which is why the placeholder env vars exist.
@@ -1022,8 +1029,16 @@ class TestLocalDockerOverride:
         opencode, preset = agents("opencode_search.yaml", "hle_diamond_opencode_agent")
         note = opencode["system_prompt"]
         assert "NOT restricted" in note and "disabled" not in note
+
         # The rest of the inherited sandbox_config and the OpenCode config survive the override.
-        assert opencode["sandbox_config"]["ttl_s"] == preset["sandbox_config"]["ttl_s"]
+        def workspaces(config_file):
+            return (
+                _workspace_owner(_resolve(config_file, "sandbox_docker_local.yaml")).sandbox_config,
+                _workspace_owner(_resolve(config_file)).sandbox_config,
+            )
+
+        docker_spec, preset_spec = workspaces("opencode_search.yaml")
+        assert docker_spec.ttl_s == preset_spec.ttl_s
         assert opencode["opencode_config"] == preset["opencode_config"]
 
         # opencode_hle_tools runs on the reference agent, so it composes only once acknowledged (TestReferencePreset);
@@ -1039,9 +1054,10 @@ class TestLocalDockerOverride:
         assert web_tools["mcp_tool_timeout_seconds"] == preset["mcp_tool_timeout_seconds"]
 
         full, preset = agents("opencode_search_full.yaml", FULL_AGENT)
-        note = full["sandbox_config"]["files"]["/tmp/nemo-gym-environment.txt"]
+        docker_spec, preset_spec = workspaces("opencode_search_full.yaml")
+        note = docker_spec.files["/tmp/nemo-gym-environment.txt"]
         assert "NOT restricted" in note and "disabled" not in note
-        assert full["sandbox_config"]["ttl_s"] == preset["sandbox_config"]["ttl_s"]
+        assert docker_spec.ttl_s == preset_spec.ttl_s
         assert full["opencode_config"] == preset["opencode_config"]
 
         pi, preset = agents("pi_search.yaml", "hle_diamond_pi_agent")
@@ -1076,9 +1092,9 @@ class TestLocalDockerOverride:
 
 
 def _network_access_type():
-    from responses_api_agents.opencode_agent.app import OpenCodeAgentConfig
+    from nemo_gym.server_runtime import AttemptSandboxConfig
 
-    return TypeAdapter(OpenCodeAgentConfig.model_fields["network_access"].annotation)
+    return TypeAdapter(AttemptSandboxConfig.model_fields["network"].annotation)
 
 
 class TestReferencePreset:
@@ -1096,29 +1112,28 @@ class TestReferencePreset:
 
     def test_reference_agent_is_the_search_agent_on_the_reference_image_with_enforced_egress(self, monkeypatch):
         resolved, reference = self._agents(monkeypatch)
-        search = get_first_server_config_dict(_resolve("opencode_search.yaml"), "hle_diamond_opencode_agent")
+        search_preset = _resolve("opencode_search.yaml")
+        search = get_first_server_config_dict(search_preset, "hle_diamond_opencode_agent")
 
         # The restated block (see the preset header) must not drift from opencode_search.yaml: the two agents
         # differ only in the image and the environment note (ports are per-instance placeholders).
         reference_dict, search_dict = OmegaConf.to_container(reference), OmegaConf.to_container(search)
         differing = {k for k in set(reference_dict) | set(search_dict) if reference_dict.get(k) != search_dict.get(k)}
-        assert differing - {"port"} == {"sandbox_config", "system_prompt"}
-        differing_sandbox = {
-            k
-            for k in set(reference_dict["sandbox_config"]) | set(search_dict["sandbox_config"])
-            if reference_dict["sandbox_config"].get(k) != search_dict["sandbox_config"].get(k)
-        }
-        assert differing_sandbox == {"image"}
-        assert (reference["network_access"], reference["sandbox_provider"]) == ("model_and_tools", "sandbox")
+        assert differing - {"port"} == {"system_prompt"}
+        owner = _workspace_owner(resolved)
+        reference_spec = OmegaConf.to_container(owner.sandbox_config, resolve=False)
+        search_spec = OmegaConf.to_container(_workspace_owner(search_preset).sandbox_config, resolve=False)
+        assert {
+            key for key in set(reference_spec) | set(search_spec) if reference_spec.get(key) != search_spec.get(key)
+        } == {"image"}
+        assert (owner.sandbox_config.network, owner.sandbox_provider) == ("model_and_tools", "sandbox")
         assert [t["name"] for t in reference["tool_servers"]] == ["tavily"]
-        assert reference["sandbox_config"]["image"] == "gym-opencode-hle-reference:local"
+        assert _workspace_owner(resolved).sandbox_config.image == "gym-opencode-hle-reference:local"
         # The search presets' image variable never selects the reference image.
         monkeypatch.setenv("OPENCODE_SANDBOX_IMAGE", "gym-opencode-science:local")
         monkeypatch.setenv("OPENCODE_REFERENCE_SANDBOX_IMAGE", "registry/reference@sha256:abc")
         assert (
-            get_first_server_config_dict(_resolve("opencode_reference.yaml"), REFERENCE_AGENT)["sandbox_config"][
-                "image"
-            ]
+            _workspace_owner(_resolve("opencode_reference.yaml")).sandbox_config.image
             == "registry/reference@sha256:abc"
         )
         # Only the reference agent is started: the search preset's agent is removed, the environment server retargeted.
@@ -1142,23 +1157,27 @@ class TestReferencePreset:
     @pytest.mark.parametrize("preset", PRESETS)
     def test_docker_override_refuses_the_reference_presets_unless_egress_is_acknowledged(self, monkeypatch, preset):
         monkeypatch.delenv(ACK_ENV, raising=False)
-        resolved, refused = self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)
+        resolved, _ = self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)
+        refused = _workspace_owner(resolved)
 
-        # Composed onto the Docker provider, but with a network_access the agent config rejects at start.
+        # Composed onto the Docker provider, but with a network policy the owner rejects at start.
         assert list(resolve_provider_config(refused["sandbox_provider"], resolved)) == ["docker"]
-        assert refused["network_access"].startswith("refused") and ACK_ENV in refused["network_access"]
+        assert refused.sandbox_config.network.startswith("refused") and ACK_ENV in refused.sandbox_config.network
         with pytest.raises(ValidationError):
-            _network_access_type().validate_python(refused["network_access"])
+            _network_access_type().validate_python(refused.sandbox_config.network)
         monkeypatch.setenv(ACK_ENV, "yes")  # only the exact label counts
         with pytest.raises(ValidationError):
             _network_access_type().validate_python(
-                self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)[1]["network_access"]
+                _workspace_owner(
+                    self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)[0]
+                ).sandbox_config.network
             )
 
         monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
         resolved, acknowledged = self._agents(monkeypatch, "sandbox_docker_local.yaml", preset=preset)
-        assert _network_access_type().validate_python(acknowledged["network_access"]) == "inherit"
-        assert (acknowledged["sandbox_provider"], acknowledged["sandbox_config"]["image"]) == (
+        owner = _workspace_owner(resolved)
+        assert _network_access_type().validate_python(owner.sandbox_config.network) == "inherit"
+        assert (owner.sandbox_provider, owner.sandbox_config.image) == (
             "sandbox_docker",
             "gym-opencode-hle-reference:local",
         )
@@ -1167,15 +1186,13 @@ class TestReferencePreset:
         assert "Python 3.11" in note and "SageMath" not in note and "Lean" not in note
         # The inherited sandbox_config survives.
         assert (
-            acknowledged["sandbox_config"]["ttl_s"]
-            == self._agents(monkeypatch, preset=preset)[1]["sandbox_config"]["ttl_s"]
+            owner.sandbox_config.ttl_s
+            == _workspace_owner(self._agents(monkeypatch, preset=preset)[0]).sandbox_config.ttl_s
         )
         # The other presets are untouched by the knob: their override block stays unconditional.
         monkeypatch.delenv(ACK_ENV)
-        search = get_first_server_config_dict(
-            _resolve("opencode_search.yaml", "sandbox_docker_local.yaml"), "hle_diamond_opencode_agent"
-        )
-        assert search["network_access"] == "inherit"
+        search = _workspace_owner(_resolve("opencode_search.yaml", "sandbox_docker_local.yaml"))
+        assert search.sandbox_config.network == "inherit"
 
 
 README = HLE_DIAMOND_DIR / "README.md"
@@ -1276,13 +1293,14 @@ class TestDocumentedCommands:
             if agent_name == REFERENCE_AGENT:
                 # The documented Docker pilot of the reference preset exports the acknowledgement; without
                 # it the same command is refused (TestReferencePreset).
-                assert get_first_server_config_dict(resolved, agent_name)["network_access"].startswith("refused")
+                assert _workspace_owner(resolved).sandbox_config.network.startswith("refused")
                 monkeypatch.setenv(ACK_ENV, "egress-not-restricted")
                 resolved = _resolve_paths(paths)
             agent = get_first_server_config_dict(resolved, agent_name)
-            assert (agent["sandbox_provider"], agent["network_access"]) == ("sandbox_docker", "inherit")
-            assert list(resolve_provider_config(agent["sandbox_provider"], resolved)) == ["docker"]
-            note = agent["sandbox_config"].get("files", {}).get(ENVIRONMENT_NOTE) or agent["system_prompt"]
+            owner = _workspace_owner(resolved)
+            assert (owner.sandbox_provider, owner.sandbox_config.network) == ("sandbox_docker", "inherit")
+            assert list(resolve_provider_config(owner.sandbox_provider, resolved)) == ["docker"]
+            note = owner.sandbox_config.get("files", {}).get(ENVIRONMENT_NOTE) or agent["system_prompt"]
             assert "NOT restricted" in note and "disabled" not in note
 
     @pytest.mark.parametrize(
@@ -1304,7 +1322,7 @@ class TestDocumentedCommands:
             assert get_first_server_config_dict(resolved, JUDGE_SERVER)["judge_model_server"]["name"] == "policy_model"
         else:
             agent = get_first_server_config_dict(resolved, "hle_diamond_opencode_agent")
-            assert agent["network_access"] == "model_and_tools"
+            assert _workspace_owner(resolved).sandbox_config.network == "model_and_tools"
             assert "disabled" in agent["system_prompt"]
 
     def test_every_documented_run_line_carries_split_and_the_raw_override_token(self):

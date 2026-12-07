@@ -25,15 +25,17 @@ import pytest
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, TaskId
+from nemo_gym.server_runtime import SandboxGroupSpec
 from resources_servers.vibench.app import (
-    PlanResult,
     VibenchResourcesServer,
     VibenchResourcesServerConfig,
     VibenchSeedSessionRequest,
+    VibenchTaskRequest,
     VibenchVerifyRequest,
     _BuildSession,
-    add_evaluation_tags,
 )
+from resources_servers.vibench.grading import PlanResult, VibenchGrader, VibenchGradingConfig, add_evaluation_tags
+from resources_servers.vibench.tests.grading_client import connect_grader
 
 
 def make_server(tmp_path: Path, **overrides) -> VibenchResourcesServer:
@@ -43,9 +45,23 @@ def make_server(tmp_path: Path, **overrides) -> VibenchResourcesServer:
         entrypoint="",
         name="vibench_resources_server",
         vibench_repo_root=str(tmp_path),
-        **({"sandbox_provider": "sandbox"} | overrides),
+        grading_environment_server={"type": "environment_servers", "name": "env"},
+        **overrides,
     )
-    return VibenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = VibenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    connect_grader(server, make_grader(tmp_path))
+    return server
+
+
+def make_grader(tmp_path: Path, **overrides) -> VibenchGrader:
+    return VibenchGrader(
+        VibenchGradingConfig(
+            vibench_repo_root=str(tmp_path),
+            resources_server={"type": "resources_servers", "name": "vibench_resources_server"},
+            **overrides,
+        ),
+        MagicMock(spec=ServerClient),
+    )
 
 
 def make_verify_request(**overrides) -> VibenchVerifyRequest:
@@ -86,6 +102,55 @@ class TestEvaluationTags:
         assert add_evaluation_tags(plan) == plan
 
 
+async def test_grade_ticket_is_single_use_and_expires_after_failure(tmp_path):
+    from fastapi import HTTPException
+
+    from resources_servers.vibench.grading import GradeTicket
+
+    server = make_server(tmp_path)
+    issued = []
+
+    async def fail_after_claim(*, json, **kwargs):
+        ticket = GradeTicket.model_validate(json)
+        issued.append(ticket)
+        assert not (await server.grade_input(ticket)).archive_present
+        with pytest.raises(HTTPException) as duplicate:
+            await server.grade_input(ticket)
+        assert duplicate.value.status_code == 409
+        raise RuntimeError("grading worker disconnected")
+
+    server.server_client.post.side_effect = fail_after_claim
+    with pytest.raises(RuntimeError, match="grading worker disconnected"):
+        await server.verify(_FakeRequest(), make_verify_request(artifact_path=None))
+    with pytest.raises(HTTPException) as expired:
+        await server.grade_input(issued[0])
+    assert expired.value.status_code == 404
+
+
+async def test_cancelling_a_grader_allows_its_finally_block_to_finish(tmp_path, monkeypatch):
+    grader = make_grader(tmp_path, cleanup_grace_s=3)
+    monkeypatch.setattr(grader, "_grader_env", _const_env({}))
+    script = tmp_path / "grader.py"
+    script.write_text(
+        "import pathlib, time\n"
+        "try:\n"
+        "    pathlib.Path('started').touch()\n"
+        "    time.sleep(60)\n"
+        "finally:\n"
+        "    pathlib.Path('closed').touch()\n"
+    )
+    running = asyncio.create_task(grader._run_vibench_script([sys.executable, str(script)], 30))
+    try:
+        async with asyncio.timeout(5):
+            while not (tmp_path / "started").exists():
+                await asyncio.sleep(0.01)
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+    assert (tmp_path / "closed").exists()
+
+
 class TestPathResolution:
     def test_resolves_relative_to_repo_root(self, tmp_path):
         server = make_server(tmp_path)
@@ -108,14 +173,14 @@ class TestVibenchPython:
     def test_prefers_the_v1_venv(self, tmp_path):
         self._venv_python(tmp_path)
         v1_python = self._venv_python(tmp_path / "v1")
-        assert make_server(tmp_path)._vibench_python == str(v1_python)
+        assert make_grader(tmp_path)._vibench_python == str(v1_python)
 
     def test_falls_back_to_the_root_venv(self, tmp_path):
         python = self._venv_python(tmp_path)
-        assert make_server(tmp_path)._vibench_python == str(python)
+        assert make_grader(tmp_path)._vibench_python == str(python)
 
     def test_falls_back_to_the_gym_interpreter(self, tmp_path):
-        assert make_server(tmp_path)._vibench_python == sys.executable
+        assert make_grader(tmp_path)._vibench_python == sys.executable
 
 
 class TestArtifactUnpacking:
@@ -131,7 +196,7 @@ class TestArtifactUnpacking:
         return archive
 
     def test_unpacks_normal_members(self, tmp_path):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         archive = self._tar_with(tmp_path, "package.json")
         dest = tmp_path / "app"
 
@@ -140,7 +205,7 @@ class TestArtifactUnpacking:
         assert (dest / "package.json").read_text() == "x"
 
     def test_rejects_member_escaping_the_app_dir(self, tmp_path):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         archive = self._tar_with(tmp_path, "../escaped.txt")
         dest = tmp_path / "app"
 
@@ -183,7 +248,7 @@ def _patch_env_creator(monkeypatch, proc: _FakeProc) -> None:
     async def fake_exec(*a, **k):
         return proc
 
-    monkeypatch.setattr("resources_servers.vibench.app.asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("resources_servers.vibench.grading.asyncio.create_subprocess_exec", fake_exec)
 
 
 class TestGraderEnv:
@@ -191,7 +256,7 @@ class TestGraderEnv:
     async def test_env_file_entries_are_loaded(self, tmp_path, monkeypatch):
         env_file = tmp_path / ".env"
         env_file.write_text('# comment\nPROVIDER_KEY="secret-value"\n\nBLANK\n')
-        server = make_server(tmp_path, vibench_env_file=str(env_file))
+        server = make_grader(tmp_path, vibench_env_file=str(env_file))
         _patch_env_creator(monkeypatch, _FakeProc(0, "{}"))
 
         env = await server._grader_env()
@@ -202,7 +267,7 @@ class TestGraderEnv:
     @pytest.mark.asyncio
     async def test_env_creator_output_is_merged(self, tmp_path, monkeypatch):
         """The grader agents get their model and tool list from env_creator, not the .env."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         derived = {
             "AGENT_SEEDING_LLM_MODEL": "some/seeding-model",
             "AGENT_SEEDING_LLM_TOOLS": "TerminalTool,FileEditorTool",
@@ -218,7 +283,7 @@ class TestGraderEnv:
     @pytest.mark.asyncio
     async def test_unset_builder_slot_is_filled_from_seeding(self, tmp_path, monkeypatch):
         """ViBench validates the builder slot even though grading never uses it."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         derived = {"AGENT_SEEDING_LLM_API_KEY": "k", "AGENT_SEEDING_LLM_MODEL": "m"}
         _patch_env_creator(monkeypatch, _FakeProc(0, json.dumps(derived)))
 
@@ -230,7 +295,7 @@ class TestGraderEnv:
     @pytest.mark.asyncio
     async def test_env_creator_failure_raises(self, tmp_path, monkeypatch):
         """Degrading to an empty env sends debugging to credentials instead of here."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         _patch_env_creator(monkeypatch, _FakeProc(1, "", "no such model key"))
 
         with pytest.raises(RuntimeError, match="env_creator failed"):
@@ -238,14 +303,14 @@ class TestGraderEnv:
 
     @pytest.mark.asyncio
     async def test_env_is_derived_once_and_cached(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         calls = []
 
         async def fake_exec(*a, **k):
             calls.append(1)
             return _FakeProc(0, json.dumps({"AGENT_SEEDING_LLM_API_KEY": "k"}))
 
-        monkeypatch.setattr("resources_servers.vibench.app.asyncio.create_subprocess_exec", fake_exec)
+        monkeypatch.setattr("resources_servers.vibench.grading.asyncio.create_subprocess_exec", fake_exec)
 
         await server._grader_env()
         await server._grader_env()
@@ -257,7 +322,7 @@ class TestGraderEnv:
 class TestRedaction:
     def test_grader_credentials_are_scrubbed_from_captured_output(self, tmp_path):
         """Captured output ships in the rollout JSONL, which gets committed."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         env = {"AGENT_SEEDING_LLM_API_KEY": "super-secret-value", "AGENT_SEEDING_LLM_MODEL": "m"}
 
         out = server._redact("connecting with key=super-secret-value now", env)
@@ -266,14 +331,14 @@ class TestRedaction:
         assert "<redacted:AGENT_SEEDING_LLM_API_KEY>" in out
 
     def test_non_secret_values_are_left_alone(self, tmp_path):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         env = {"AGENT_SEEDING_LLM_MODEL": "anthropic/some-model"}
 
         assert server._redact("model anthropic/some-model", env) == "model anthropic/some-model"
 
     def test_short_values_are_not_scrubbed(self, tmp_path):
         """A short key would match everywhere and destroy the log's usefulness."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         assert server._redact("the app is ok", {"AGENT_LLM_API_KEY": "ok"}) == "the app is ok"
 
 
@@ -376,7 +441,7 @@ class TestAggregateMetrics:
 class TestRunVibenchScript:
     @pytest.mark.asyncio
     async def test_returns_code_and_merged_output(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         monkeypatch.setattr(server, "_grader_env", _const_env({}))
         _patch_env_creator(monkeypatch, _FakeProc(0, "hello"))
 
@@ -387,7 +452,7 @@ class TestRunVibenchScript:
     @pytest.mark.asyncio
     async def test_credentials_are_scrubbed_from_the_returned_log(self, tmp_path, monkeypatch):
         """This log is stored on PlanResult.error and ships in the rollout JSONL."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         monkeypatch.setattr(server, "_grader_env", _const_env({"AGENT_SEEDING_LLM_API_KEY": "leaky-secret-key"}))
         _patch_env_creator(monkeypatch, _FakeProc(0, "using leaky-secret-key here"))
 
@@ -397,13 +462,13 @@ class TestRunVibenchScript:
 
     @pytest.mark.asyncio
     async def test_spawn_failure_is_a_failed_grade_not_an_exception(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         monkeypatch.setattr(server, "_grader_env", _const_env({}))
 
         async def boom(*a, **k):
             raise OSError("cannot spawn")
 
-        monkeypatch.setattr("resources_servers.vibench.app.asyncio.create_subprocess_exec", boom)
+        monkeypatch.setattr("resources_servers.vibench.grading.asyncio.create_subprocess_exec", boom)
 
         code, log = await server._run_vibench_script(["/bin/true"], timeout_s=30)
 
@@ -414,7 +479,7 @@ class TestRunVibenchScript:
     async def test_timeout_terminates_the_group_so_compose_cleanup_runs(self, tmp_path, monkeypatch):
         """SIGKILL would skip ViBench's finally-block `docker-compose down`, leaking the
         very stack this timeout exists to reap."""
-        server = make_server(tmp_path, evaluation_timeout_s=1, cleanup_grace_s=0.05)
+        server = make_grader(tmp_path, evaluation_timeout_s=1, cleanup_grace_s=0.05)
         monkeypatch.setattr(server, "_grader_env", _const_env({}))
         signals: list[int] = []
 
@@ -433,9 +498,9 @@ class TestRunVibenchScript:
             assert k.get("start_new_session") is True, "no process group means no group signal"
             return _Hanging()
 
-        monkeypatch.setattr("resources_servers.vibench.app.asyncio.create_subprocess_exec", fake_exec)
-        monkeypatch.setattr("resources_servers.vibench.app.os.getpgid", lambda pid: pid)
-        monkeypatch.setattr("resources_servers.vibench.app.os.killpg", lambda pid, sig: signals.append(sig))
+        monkeypatch.setattr("resources_servers.vibench.grading.asyncio.create_subprocess_exec", fake_exec)
+        monkeypatch.setattr("resources_servers.vibench.grading.os.getpgid", lambda pid: pid)
+        monkeypatch.setattr("resources_servers.vibench.grading.os.killpg", lambda pid, sig: signals.append(sig))
 
         code, log = await server._run_vibench_script(["/bin/sleep", "99"], timeout_s=0.05)
 
@@ -447,7 +512,7 @@ class TestRunVibenchScript:
 
     @pytest.mark.asyncio
     async def test_a_process_that_exits_on_sigint_is_not_escalated(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path, cleanup_grace_s=5)
+        server = make_grader(tmp_path, cleanup_grace_s=5)
         monkeypatch.setattr(server, "_grader_env", _const_env({}))
         signals: list[int] = []
 
@@ -468,9 +533,9 @@ class TestRunVibenchScript:
         async def fake_exec(*a, **k):
             return _Polite()
 
-        monkeypatch.setattr("resources_servers.vibench.app.asyncio.create_subprocess_exec", fake_exec)
-        monkeypatch.setattr("resources_servers.vibench.app.os.getpgid", lambda pid: pid)
-        monkeypatch.setattr("resources_servers.vibench.app.os.killpg", lambda pid, sig: signals.append(sig))
+        monkeypatch.setattr("resources_servers.vibench.grading.asyncio.create_subprocess_exec", fake_exec)
+        monkeypatch.setattr("resources_servers.vibench.grading.os.getpgid", lambda pid: pid)
+        monkeypatch.setattr("resources_servers.vibench.grading.os.killpg", lambda pid, sig: signals.append(sig))
 
         await server._run_vibench_script(["/bin/sleep", "99"], timeout_s=0.05)
 
@@ -482,7 +547,7 @@ class TestPlanFailureIsolation:
 
     @pytest.mark.asyncio
     async def test_truncated_scorecard_zeroes_only_that_plan(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         plan = tmp_path / "prds" / "notes" / "tests" / "mvp" / "test1.txt"
         plan.parent.mkdir(parents=True, exist_ok=True)
         plan.write_text("<step>x</step>")
@@ -506,7 +571,7 @@ class TestPlanFailureIsolation:
 
     @pytest.mark.asyncio
     async def test_unreadable_plan_file_zeroes_only_that_plan(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
 
         r = await server._grade_one_test_plan(
             tmp_path / "app", "prds/notes/tests/mvp/missing.txt", tmp_path / "work", None
@@ -537,7 +602,7 @@ class TestPlanFailureIsolation:
                 duration_s=1.0,
             )
 
-        monkeypatch.setattr(server, "_grade_one_test_plan", flaky)
+        monkeypatch.setattr(server.server_client.grader, "_grade_one_test_plan", flaky)
 
         response = await server.verify(_FakeRequest(), make_verify_request())
 
@@ -556,7 +621,7 @@ class TestBuildContract:
         (app / "setup-environment.sh").write_text("#!/bin/bash\n")
         (app / "start-server.sh").write_text("#!/bin/bash\n")
 
-        assert make_server(tmp_path)._looks_buildable(app) is True
+        assert make_grader(tmp_path)._looks_buildable(app) is True
 
     def test_a_python_app_is_not_penalised_for_having_no_package_json(self, tmp_path):
         app = tmp_path / "app"
@@ -565,23 +630,23 @@ class TestBuildContract:
         (app / "start-server.sh").write_text("#!/bin/bash\n")
         (app / "main.py").write_text("print('hi')")
 
-        assert make_server(tmp_path)._looks_buildable(app) is True
+        assert make_grader(tmp_path)._looks_buildable(app) is True
 
     def test_missing_start_script_is_a_build_failure(self, tmp_path):
         app = tmp_path / "app"
         app.mkdir()
         (app / "setup-environment.sh").write_text("#!/bin/bash\n")
 
-        assert make_server(tmp_path)._looks_buildable(app) is False
+        assert make_grader(tmp_path)._looks_buildable(app) is False
 
     def test_empty_tree_is_a_build_failure(self, tmp_path):
         app = tmp_path / "app"
         app.mkdir()
 
-        assert make_server(tmp_path)._looks_buildable(app) is False
+        assert make_grader(tmp_path)._looks_buildable(app) is False
 
     def test_absent_dir_is_a_build_failure(self, tmp_path):
-        assert make_server(tmp_path)._looks_buildable(tmp_path / "nope") is False
+        assert make_grader(tmp_path)._looks_buildable(tmp_path / "nope") is False
 
 
 class TestGradeOneTestPlan:
@@ -593,7 +658,7 @@ class TestGradeOneTestPlan:
 
     @pytest.mark.asyncio
     async def test_seeding_failure_is_reported_as_such(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         rel = self._plan(tmp_path)
 
         async def fake_run(cmd, timeout_s=None):
@@ -609,7 +674,7 @@ class TestGradeOneTestPlan:
     @pytest.mark.asyncio
     async def test_missing_report_after_seeding_is_an_evaluation_failure(self, tmp_path, monkeypatch):
         """Blaming seeding here sent debugging to the wrong stage once already."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         rel = self._plan(tmp_path)
         work = tmp_path / "work"
 
@@ -628,7 +693,7 @@ class TestGradeOneTestPlan:
 
     @pytest.mark.asyncio
     async def test_parses_a_scorecard_and_counts_passed_steps(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path, keep_evaluation_artifacts=True)
+        server = make_grader(tmp_path, keep_evaluation_artifacts=True)
         rel = self._plan(tmp_path)
         work = tmp_path / "work"
 
@@ -655,7 +720,7 @@ class TestGradeOneTestPlan:
     @pytest.mark.asyncio
     async def test_test_assets_are_passed_only_to_evaluation(self, tmp_path, monkeypatch):
         """The builder must never see them; the evaluation agent needs them."""
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         rel = self._plan(tmp_path)
         work = tmp_path / "work"
         assets = tmp_path / "prds" / "notes" / "test_assets"
@@ -677,7 +742,7 @@ class TestGradeOneTestPlan:
 
     @pytest.mark.asyncio
     async def test_zero_full_points_does_not_divide_by_zero(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path)
+        server = make_grader(tmp_path)
         rel = self._plan(tmp_path)
         work = tmp_path / "work"
 
@@ -701,15 +766,11 @@ class TestLegacyRelay:
 
     @pytest.mark.asyncio
     async def test_seed_returns_the_brief_and_starts_no_sandbox(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path, sandbox_provider=None, artifact_dir=str(tmp_path / "artifacts"))
+        server = make_server(tmp_path, artifact_dir=str(tmp_path / "artifacts"))
         (tmp_path / "prds/notes/prd").mkdir(parents=True)
         (tmp_path / "prds/notes/prd/mvp.txt").write_text("Build a notes app.")
         (tmp_path / "prds/notes/assets").mkdir()
 
-        async def no_sandbox(*args, **kwargs):
-            raise AssertionError("the legacy relay seed must not start a sandbox")
-
-        monkeypatch.setattr(server, "_start_build_sandbox", no_sandbox)
         body = VibenchSeedSessionRequest(
             app="notes",
             prd_files=["prds/notes/prd/mvp.txt"],
@@ -725,11 +786,11 @@ class TestLegacyRelay:
 
     @pytest.mark.asyncio
     async def test_grades_the_tarball_and_removes_it(self, tmp_path, monkeypatch):
-        server = make_server(tmp_path, sandbox_provider=None, artifact_dir=str(tmp_path / "artifacts"))
+        server = make_server(tmp_path, artifact_dir=str(tmp_path / "artifacts"))
         archive = TestArtifactUnpacking()._tar_with(tmp_path, "package.json")
 
         def fake_unpack(artifact: Path, dest: Path):
-            assert artifact == archive.resolve()
+            assert artifact != archive.resolve() and artifact.read_bytes() == archive.read_bytes()
             dest.mkdir(parents=True, exist_ok=True)
             (dest / "setup-environment.sh").write_text("#!/bin/bash\n")
             (dest / "start-server.sh").write_text("#!/bin/bash\n")
@@ -746,8 +807,8 @@ class TestLegacyRelay:
                 duration_s=1.0,
             )
 
-        monkeypatch.setattr(server, "_unpack_artifact", fake_unpack)
-        monkeypatch.setattr(server, "_grade_one_test_plan", fake_grade)
+        monkeypatch.setattr(server.server_client.grader, "_unpack_artifact", fake_unpack)
+        monkeypatch.setattr(server.server_client.grader, "_grade_one_test_plan", fake_grade)
 
         # No live session: the tarball, not a lent sandbox, is what gets graded.
         response = await server.verify(_FakeRequest(), make_verify_request(artifact_path=str(archive)))
@@ -759,7 +820,7 @@ class TestLegacyRelay:
 
     @pytest.mark.asyncio
     async def test_no_tarball_is_a_build_failure_not_a_lost_session(self, tmp_path):
-        server = make_server(tmp_path, sandbox_provider=None, artifact_dir=str(tmp_path / "artifacts"))
+        server = make_server(tmp_path, artifact_dir=str(tmp_path / "artifacts"))
 
         response = await server.verify(_FakeRequest(), make_verify_request(artifact_path=None))
 
@@ -828,7 +889,7 @@ class TestVerifyRewardAggregation:
                 duration_s=1.0,
             )
 
-        monkeypatch.setattr(server, "_grade_one_test_plan", fake_grade)
+        monkeypatch.setattr(server.server_client.grader, "_grade_one_test_plan", fake_grade)
 
         response = await server.verify(_FakeRequest(), make_verify_request())
 
@@ -857,7 +918,7 @@ class TestVerifyRewardAggregation:
                 duration_s=1.0,
             )
 
-        monkeypatch.setattr(server, "_grade_one_test_plan", fake_grade)
+        monkeypatch.setattr(server.server_client.grader, "_grade_one_test_plan", fake_grade)
 
         response = await server.verify(_FakeRequest(), make_verify_request())
 
@@ -877,7 +938,11 @@ def _register_session(server: VibenchResourcesServer, tmp_path: Path, archive: P
     server._sessions["session-1"] = _BuildSession(
         episode_id=EpisodeId(rollout_id="0-0"),
         task_id=TaskId(taskset="vibench:example", task_id="notes-mvp"),
-        sandbox=None,
+        task=VibenchTaskRequest.model_validate(
+            {"app": "notes", "artifact": "mvp", "prd_files": ["prd"], "test_plans": ["plan"]}
+        ),
+        group=SandboxGroupSpec(workdir="/app"),
+        asset_dirs=[],
         scratch_dir=tmp_path / "scratch",
         ready=True,
         harvested=True,
@@ -897,4 +962,4 @@ def _stub_extraction(server: VibenchResourcesServer, monkeypatch) -> None:
     archive = server._repo_root / "app.tar"
     archive.write_bytes(b"")
     _register_session(server, server._repo_root, archive)
-    monkeypatch.setattr(server, "_unpack_artifact", fake_unpack)
+    monkeypatch.setattr(server.server_client.grader, "_unpack_artifact", fake_unpack)

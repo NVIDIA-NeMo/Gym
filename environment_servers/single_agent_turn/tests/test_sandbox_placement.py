@@ -10,11 +10,16 @@ import pytest
 
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import MODEL_HOST, _lending_server
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import _Provider as _ModelOnlyProvider
-from nemo_gym.agents import AGENT_OWNED_SANDBOX_ID_HEADER, AgentSeedSessionRequest
+from nemo_gym.agents import AgentSeedSessionRequest
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError, SandboxHandle, SandboxSpec
-from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, PREPARE_SANDBOX_PATH, ResourcesPrepareSandboxRequest
+from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
+    PREPARE_SANDBOX_PATH,
+    OwnedSandboxes,
+    ResourcesPrepareSandboxRequest,
+)
 from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response, _sandbox_access
 
 
@@ -332,6 +337,41 @@ async def test_the_resources_server_prepares_the_agent_group_before_lending_it(v
     assert provider.running() == []
 
 
+@pytest.mark.parametrize("replace_connection", [False, True])
+async def test_preparation_can_set_command_identity_only_in_its_granted_workspace(
+    replace_connection: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _Provider()
+    server, client = _lending_server(provider)
+    client.responses[0] = _seed_reply(sandbox_group={"prepare": True}, verifier_mode="shared")
+    dispatch = type(client).post
+
+    async def post(self: Any, server_name: str, url_path: str, **kwargs: Any) -> Any:
+        if url_path != PREPARE_SANDBOX_PATH:
+            return await dispatch(self, server_name, url_path, **kwargs)
+        body = ResourcesPrepareSandboxRequest.model_validate(kwargs["json"])
+        grant = body.sandbox_access.model_dump(mode="json") | {
+            "user": 1001,
+            "workdir": "/opt/task",
+            "env": {"HOME": "/home/actor"},
+        }
+        if replace_connection:
+            grant["connection"]["descriptor"]["sandbox_id"] = "another-episode"
+        return _Response({"resources_session_id": body.resources_session_id, "agent_access": grant})
+
+    monkeypatch.setattr(type(client), "post", post)
+    result = await server.run_request(_request())
+    if replace_connection:
+        assert result.failure and "changed the environment-owned workspace connection" in result.failure.failure_reason
+        assert "/v1/agent_sessions" not in _paths(client)
+    else:
+        assert result.failure is None, result.failure
+        granted = _agent_seed(client).sandbox_access
+        assert (granted.user, granted.workdir, granted.env) == (1001, "/opt/task", {"HOME": "/home/actor"})
+        assert granted.connection.descriptor["sandbox_id"] == "sb-1"
+    assert provider.running() == []
+
+
 async def test_a_group_no_attempt_can_start_is_refused_at_seed_before_the_agents_turn() -> None:
     provider = _Provider()
     server, client = _lending_server(provider)
@@ -448,8 +488,6 @@ def test_verifier_only_provider_must_support_restricted_egress_at_startup() -> N
 
 
 def test_verifier_only_cannot_disable_a_configured_agent_sandbox() -> None:
-    with pytest.raises(ValueError, match="choose either"):
-        _lending_server(None, verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200})
     with pytest.raises(ValueError, match="no_network"):
         _lending_server(
             None,
@@ -460,36 +498,41 @@ def test_verifier_only_cannot_disable_a_configured_agent_sandbox() -> None:
 
 
 @pytest.mark.parametrize("agent", ["opencode_agent", "pi_agent"])
-@pytest.mark.parametrize("acknowledged", [True, False])
-async def test_agent_owned_group_requires_an_id_before_activation_then_lends_only_the_grader(
-    agent: str, acknowledged: bool
+@pytest.mark.parametrize("provider_name", ["docker", "local", None])
+async def test_only_the_environment_can_place_agent_and_grader_groups(
+    agent: str,
+    provider_name: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider = _Provider()
     server, client = _lending_server(
         provider,
-        sandbox_config=None,
-        sandbox_provider=None,
-        require_agent_owned_sandbox=True,
         verifier_sandbox={"provider": "attempt_sandboxes", "ttl_s": 25200},
     )
-    _bind_agent(client, agent, sandbox_provider="science")
+    monkeypatch.setattr("environment_servers.single_agent_turn.app.builtin_provider_name", lambda p: provider_name)
+    grader_provider = _Provider()
+    server._owned_sandboxes["verifier_sandbox.provider"] = OwnedSandboxes(
+        grader_provider,
+        state_dir=None,
+        server_name="environment",
+        provider_config_ref="grading",
+        global_config=client.global_config_dict,
+    )
+    _bind_agent(client, agent)
     client.responses[0] = _seed_reply(
         verifier_mode="separate", verifier_group={"image": "grader:1", "workdir": "/grade"}
     )
-    if acknowledged:
-        client.responses[1].headers[AGENT_OWNED_SANDBOX_ID_HEADER] = "science-container"
-    else:
-        client.responses.pop(2)
     result = await server.run_request(_with_tools(_request()))
-    assert _agent_seed(client).sandbox_access is None
-    if acknowledged:
+    if provider_name == "docker":
         assert result.failure is None, result.failure
-        assert _verify_body(client)[NG_SANDBOX_ACCESS_KEY]["workdir"] == "/grade"
-        assert provider.rules == [("no_network", [])]
+        assert _agent_seed(client).sandbox_access.connection.descriptor["sandbox_id"] == "sb-1"
+        grader = _verify_body(client)[NG_SANDBOX_ACCESS_KEY]
+        assert (grader["connection"]["provider_config_ref"], grader["workdir"]) == ("grading", "/grade")
+        assert provider.rules == [("model_only", [MODEL_HOST])]
+        assert grader_provider.rules == [("no_network", [])]
+        assert provider.running() == grader_provider.running() == []
     else:
-        assert (result.failure.stage, result.failure.terminal) == ("seed", True)
-        assert AGENT_PATH not in _paths(client)
-        assert "/verify" not in _paths(client)
+        _assert_refused_before_agent(result, client)
         assert provider.boxes == {}
 
 

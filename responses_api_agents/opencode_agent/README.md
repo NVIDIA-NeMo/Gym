@@ -123,14 +123,12 @@ No additional benchmark preset or taskset materialization is required.
 
 EnvironmentServer seeds Resources, opens the agent session, calls the rollout-scoped
 `/v1/responses`, closes the agent, verifies, and closes Resources. The supplied
-sandbox is borrowed: the agent disconnects, while Resources owns destruction.
-Without access, configure `sandbox_provider` and `sandbox_config` on the agent to
-create an agent-owned sandbox; it is destroyed on close. Verifiers that inspect
-task files must use a Resources-owned sandbox. Missing access and provider is an
-error, never a fallback to local execution.
+workspace belongs to the Environment Server. OpenCode requires a grant on every session seed and disconnects when
+the harness closes. Configure the image and provider on the Environment Server. The benchmark profile supplies
+defaults for those settings when composed onto a benchmark.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model
-server's host; `model_and_tools` also allows the host of each MCP grant. Each
+The workspace's `model_only` rule allows the model server's host. The `model_and_tools` rule also allows the
+configured tool servers. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
 is created, so a session that borrows a task sandbox rejects any value other than
 `inherit` (the default, the provider's network), and it cannot be combined with
@@ -320,7 +318,7 @@ moves to this agent by changing its preset, as HLE and APEX Shortlist do.
 
 `configs/profiles/benchmark.yaml` is a swappable profile for benchmarks whose Resources server supplies no sandbox,
 such as HLE. It leaves `resources_server.name` unset (`???`), so Gym composes this agent onto the benchmark's own
-agent instance, and each session creates its own sandbox through the `sandbox` provider. That sandbox must reach the
+agent instance, and the Environment Server lends each session a workspace through the `sandbox` provider. That sandbox must reach the
 model server by address, so the profile sets `use_absolute_ip: true` and keeps the head server and the agent itself
 on `127.0.0.1`: the head server's config endpoint is unauthenticated, and an unseeded request to the agent runs the
 harness on the Gym host. The profile sets the sandbox's lifetime (`ttl_s`), which OpenSandbox otherwise ends after
