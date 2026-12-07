@@ -21,7 +21,7 @@ from nemo_gym.models.token_capture.completion import (
 from nemo_gym.models.token_capture.config import ExternalStagingBackend
 from nemo_gym.models.token_capture.fingerprint import FINGERPRINT_VERSION, assistant_fingerprint
 from nemo_gym.models.token_capture.protocols import CAPTURE_REFUSAL_HEADER, CaptureLedger
-from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns
+from nemo_gym.models.token_capture.reasoning import capture_chat_tool_turns, hermes_alias_lookup
 from nemo_gym.models.token_capture.records import (
     TOKEN_FIELDS,
     response_finish_reason,
@@ -377,10 +377,17 @@ class _BaseExternalCaptureHandler(ABC):
             completion_replay_items(served_payload) if context.parent_resolution_mode == "source_history" else []
         )
         # Keep the served reply and its output witnesses intact for attribution.
+        alias_fingerprint = alias_context_digest = ""
         if context.match_chat_tool_reasoning:
             request_items = capture_chat_tool_turns(request_items)
             match_response_items = capture_chat_tool_turns(response_items)
             replay_items = capture_chat_tool_turns(replay_items)
+            if context.match_hermes_parallel_tool_ids:
+                alias_fingerprint, alias_context_digest = hermes_alias_lookup(
+                    list(context.request_items or []),
+                    response_items,
+                    assistant_fingerprint(request_items + match_response_items),
+                )
         else:
             match_response_items = response_items
         evidence_items = completion_items(served_payload) if context.parent_resolution_mode == "source_history" else []
@@ -452,6 +459,8 @@ class _BaseExternalCaptureHandler(ABC):
             staging_chain=() if context.parent_resolution_mode == "source_history" else tuple(child_staging_chain),
             request_items=request_items,
             response_items=match_response_items,
+            alias_lookup_fingerprint=alias_fingerprint or None,
+            alias_lookup_context_digest=alias_context_digest or None,
         )
         if context.publish_on_delivery:
             context.deferred_commit = commit
