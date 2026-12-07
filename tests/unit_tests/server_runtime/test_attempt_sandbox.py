@@ -17,9 +17,10 @@ from pydantic import BaseModel, ValidationError
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.core.episode_types import BaseEpisodeRequest, BaseEpisodeResponse, EpisodeId, MaterializedTask, TaskId
-from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
+from nemo_gym.core.failure_kinds import PROVIDER_REQUEST_REJECTED, PROVIDER_SETUP_FAILED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.access import SandboxAccess
+from nemo_gym.sandbox.failures import sandbox_failure
 from nemo_gym.sandbox.providers.base import (
     SandboxCapabilities,
     SandboxCreateError,
@@ -737,6 +738,26 @@ async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_
     assert error.value.episode_evidence == {"partial_response": "kept"}
     assert provider.running() == []
     assert server.sandboxes.keys == []
+
+
+async def test_a_provider_that_refuses_the_sandbox_request_fails_the_attempt_for_good() -> None:
+    provider = _Provider()
+    provider.fail_create = sandbox_failure(
+        operation="create",
+        failure_kind=PROVIDER_REQUEST_REJECTED,
+        provider=provider.name,
+        reason="the sandbox has no egress allow list",
+    )
+    server = _server(provider)
+
+    with pytest.raises(NgFailureEvent) as error:
+        await server.seed_attempt_sandbox(_request(), key="a", verifier_mode="shared")
+
+    # The same request is refused again, so the attempt is not retried.
+    assert _refusal(error) == ("seed", True)
+    assert error.value.failure_kind == PROVIDER_REQUEST_REJECTED
+    assert "no egress allow list" in error.value.failure_reason
+    assert provider.running() == []
 
 
 async def test_a_failed_prepare_is_retried_only_when_the_resources_servers_error_is() -> None:

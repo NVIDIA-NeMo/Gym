@@ -86,7 +86,14 @@ from nemo_gym.data.tasks.harbor import (
     HarborTaskError,
     load_task,
 )
-from nemo_gym.sandbox import CPU_CAP_ENV_VARS, SandboxExecResult, SandboxHandle, SandboxSpec, cpu_cap_env
+from nemo_gym.sandbox import (
+    CPU_CAP_ENV_VARS,
+    SandboxExecResult,
+    SandboxHandle,
+    SandboxSpec,
+    cpu_cap_env,
+    sandbox_failure,
+)
 from nemo_gym.server_runtime import BaseEnvironmentServerConfig
 
 
@@ -564,6 +571,22 @@ class TestEpisode:
         assert setup.failure_kind == (
             "provider_credentials_rejected" if status in (401, 403) else "environment_episode_failed"
         )
+
+    async def test_a_sandbox_request_the_provider_refuses_is_a_terminal_seed_failure_of_its_kind(
+        self, tmp_path, monkeypatch
+    ):
+        server, task, _, _ = make_server(tmp_path, monkeypatch)
+
+        async def refused(task, workdir, *, episode_key):
+            raise sandbox_failure(
+                operation="create", failure_kind=failure_kinds.PROVIDER_REQUEST_REJECTED, reason="no egress allow list"
+            )
+
+        monkeypatch.setattr(server, "_create_sandbox", refused)
+        response = await run_episode(server, task)
+        failure = response.failure
+        assert failure.stage == "seed" and failure.terminal
+        assert failure.failure_kind == failure_kinds.PROVIDER_REQUEST_REJECTED
 
     async def test_shutdown_refuses_new_episodes(self, tmp_path, monkeypatch):
         server, task, _, created = make_server(tmp_path, monkeypatch)
