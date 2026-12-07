@@ -42,6 +42,7 @@ from nemo_gym.trajectory import AgentEpisode, AgentObservationBundle, Observatio
 from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig
 from responses_api_agents.nooa_agent.result import finalize_run_result, is_transient_infrastructure_error
 from responses_api_agents.nooa_agent.runner import InProcessNOOARunner, NOOARunFailure, NOOARunRequest, NOOARunResult
+from responses_api_agents.nooa_agent.task_tools import TaskToolSetupError
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason
 
 
@@ -61,7 +62,8 @@ class SandboxInput(BaseModel):
 
 
 class RunnerError(BaseModel):
-    kind: Literal["transient", "fatal", "cancelled"]
+    # ``setup`` is a task declaration this sandbox can never serve; running the task again would fail the same way.
+    kind: Literal["transient", "fatal", "cancelled", "setup"]
     message: str
 
 
@@ -237,6 +239,8 @@ async def execute(
         kind = (
             "cancelled"
             if isinstance(exc, asyncio.CancelledError)
+            else "setup"
+            if isinstance(exc, TaskToolSetupError)
             else ("transient" if is_transient_infrastructure_error(exc) else "fatal")
         )
         error = RunnerError(kind=kind, message=f"{type(exc).__name__}: {exc}"[:2000])
