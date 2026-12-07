@@ -289,13 +289,28 @@ gaps.
 If a step is stopped before OpenCode stores its usage, as when the agent timeout fires while a tool is
 running, the response has no usage and a `model_call_usage_unavailable` gap records the message ID.
 Reported API errors retain their classified cause for the Environment Server to decide grading and retries; worker and cleanup failures remain execution errors; explicit limits can retain
-gradable partial output. For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
+gradable partial output. A model server whose model request fails after it began its reply reports the failure as an
+SSE error whose message starts with `HTTP <status>: `. The adapter classifies the error by the status in the message,
+like an API error, with and without `verify_after_agent_error`: the response is `failed` and states the outcome
+`model_request_error` with that status. The refusal of a request above the context window states no status in its
+message and is not classified this way.
+For training, enable run-level and agent-level `token_id_capture`: Gym records each call's
 prompt token IDs, generated token IDs and log probabilities at the model server, and a call whose backend returns
 none leaves the capture incomplete. OpenCode’s session store supplies turn and tool evidence. On 1.19.6 and 2.3.2 the
 recorded arrays were checked against the sampler's on single-turn calls; multi-turn lineage was not. Sandbox
 observations use the shared
 `FailureStage` vocabulary: execution is `agent`, while OpenCode’s own setup failure events use `seed`.
 An existing failure stage is preserved when forwarded; scoring and retries belong to the caller’s outcome policy.
+
+An `incomplete` response states `incomplete_details.reason: max_output_tokens` when the last reply ended at the
+output-token limit. With `vllm_model`'s defaults, a request over the context window gets such a reply too: the model
+server answers it with an empty `length` reply, unless `propagate_context_overflow_errors` or token-ID capture with
+`parent_resolution: source_history` makes it forward the engine's refusal. The response of a run that ended at its
+time limit, or on a context overflow that OpenCode reported as an error, has no `incomplete_details`; the root
+invocation of the session's observations names that cause in `error_type`, as `timeout` or `context_limit`. A time
+limit takes precedence over a last reply that ended at the output-token limit. OpenCode 1.17.11, 1.19.6, 2.2.7 and
+2.3.2 record a reply that a content filter ended as an error, so that run fails and its response states no
+`content_filter`. OpenCode 2 also fails a run after its third truncated reply in a row (see [OpenCode 2](#opencode-2)).
 
 For local calls, OpenCode is installed on first use in a shared background-thread
 task, without blocking the event loop. Failed installs can be retried. A configured `repo_dir` is
@@ -347,6 +362,13 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   inner quotes escaped, when it contains a space.
 - `raise_oom_score_adj`: make OpenCode and its tools the memory-cgroup OOM killer's preferred victims
   (`oom_score_adj` 1000, or 0 when the sandbox starts below zero), not the exec daemon or the supervisor.
+- `report_agent_sandbox_oom`: return a `failed` response of the failure kind `provider_oom_killed` for a
+  run whose whole sandbox the provider reports killed at its memory limit while OpenCode ran, so that the
+  Environment Server's `agent_outcome_policy` decides the episode. By default the provider's failure is
+  raised as the run's error, and the episode is not verified. The response has the fields of
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit)
+  and keeps the metadata of OpenCode's other responses. In a continuation session it also holds the
+  activation's observations.
 - `verify_after_agent_error`: return a failed run (a nonzero exit, an error on the last assistant turn, no
   terminal assistant result) as a gradable `failed` response (`incomplete` at the deadline; the error is
   in `metadata.graded_agent_error`), as Harbor grades after any agent exit, when cleanup is confirmed, the
@@ -354,9 +376,10 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
   and were confirmed, a model step ran or OpenCode ran until its time limit, the run's output was captured,
   neither the last assistant turn's error nor an error event OpenCode printed is a transient model-endpoint
   failure (a retryable API error, 429 or 5xx, or a lost connection) and the sandbox still runs and answers
-  a command. A model error OpenCode reported itself (an API error or context overflow on a completed turn)
-  is not graded here: it keeps its classified cause (`ng_agent_outcome`) for the Environment Server's
-  outcome policy. Anything else stays an execution error and the episode is retried.
+  a command. A model error OpenCode reported itself (an API error, a failure that the model server reported
+  inside its reply, or context overflow on a completed turn) is not graded here: it keeps its classified
+  cause (`ng_agent_outcome`) for the Environment Server's outcome policy. Anything else stays an execution
+  error and the episode is retried.
 
 ## Configuration compatibility
 
