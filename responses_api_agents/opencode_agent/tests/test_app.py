@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
@@ -1639,3 +1640,31 @@ def test_session_ending_on_an_unavailable_tool_attributes_the_served_call(
     else:
         assert not verdict.attributed and "item_id_content_mismatch" in verdict.reason
         assert built[MASK_SAMPLE_KEY] is True
+
+
+@pytest.mark.parametrize(
+    "metadata,accepted",
+    [
+        ({"opencode_agent": "bash_only_editor"}, True),
+        ({"agent_timeout_sec": "60", "opencode_agent": "bash_only_editor"}, True),
+        ({"other": "x"}, False),
+    ],
+)
+def test_sandbox_session_accepts_the_agent_name_metadata(metadata: dict, accepted: bool) -> None:
+    agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy_model"))
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task", metadata=metadata)
+    if accepted:
+        agent._session_input(body)
+    else:
+        with pytest.raises(HTTPException) as error:
+            agent._session_input(body)
+        assert error.value.status_code == 422
+
+
+def test_sandbox_session_refuses_an_agent_name_with_replace_mode() -> None:
+    agent = _make_agent()
+    agent.config.system_prompt_mode = "replace"
+    body = NeMoGymResponseCreateParamsNonStreaming(input="task", metadata={"opencode_agent": "bash_only_editor"})
+    with pytest.raises(HTTPException) as error:
+        agent._session_input(body)
+    assert error.value.status_code == 422

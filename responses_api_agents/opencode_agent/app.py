@@ -502,6 +502,10 @@ def _without_empty_tools(opencode_config: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in opencode_config.items() if key != "tools" or value}
 
 
+# A row may name an OpenCode agent (a persona the repository defines) in its request metadata.
+OPENCODE_AGENT_METADATA_KEY = "opencode_agent"
+
+
 @dataclass(frozen=True, kw_only=True)
 class _PinnedFile:
     """A file inside the sandbox that the session must use byte for byte."""
@@ -2549,7 +2553,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             value = getattr(body, key)
             if key in ("stream", "background") and value is False:
                 continue
-            if key == "metadata" and value and set(value) <= {AGENT_TIMEOUT_METADATA_KEY}:
+            if key == "metadata" and value and set(value) <= {AGENT_TIMEOUT_METADATA_KEY, OPENCODE_AGENT_METADATA_KEY}:
+                if value.get(OPENCODE_AGENT_METADATA_KEY) and self.config.system_prompt_mode == "replace":
+                    raise HTTPException(
+                        422,
+                        "a row's OpenCode agent cannot be used with system_prompt_mode replace (which runs 'build')",
+                    )
                 continue
             # Gym agents read a request's max_output_tokens as the limit for each model call (simple_agent copies it
             # into every call), and NeMo RL sets it on every row as its generation limit. OpenCode's own limit for
@@ -3329,8 +3338,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         # Owner-staged plugins load after Gym's; a plugin that matters must fail closed through its own receipt.
         config["plugin"].extend(PurePosixPath(path).as_uri() for path in self.config.plugins)
         command = [f"{state.runtime}/opencode", "run", "--format", "json", "--title", "NeMo Gym"]
+        # A row may name an OpenCode agent (a persona the repository defines) in its metadata.
+        persona = (body.metadata or {}).get(OPENCODE_AGENT_METADATA_KEY)
         if self.config.system_prompt_mode == "replace":
             command.extend(["--agent", "build"])
+        elif persona:
+            command.extend(["--agent", persona])
         if self.config.thinking:
             command.append("--thinking")
         if state.harness_session_id:
