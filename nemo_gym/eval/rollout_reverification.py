@@ -93,7 +93,12 @@ from nemo_gym.rollouts.rollout_records import (
 from nemo_gym.rollouts.rollout_recovery import RunManifest, manifest_path_for, run_lock
 from nemo_gym.rollouts.rollout_store import RolloutStore, raw_outcomes_are_selected
 from nemo_gym.server_runtime.agent_context import AGENT_CONTEXT_KEY_NAME
-from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest, ReverifyMode
+from nemo_gym.server_runtime.base_resources_server import (
+    NG_SANDBOX_ACCESS_KEY,
+    AggregateMetrics,
+    AggregateMetricsRequest,
+    ReverifyMode,
+)
 from nemo_gym.trajectory.atif_json import strict_json_loads
 from nemo_gym.trajectory.atif_reverification import (
     AtifProjectionError,
@@ -400,6 +405,33 @@ def _rs_for_row(
             f"reverify: cannot find a resources server for row (agent_ref.name={agent_name!r}, "
             f"task_source={ts!r}). Known agents: {sorted(agent_to_rs)}."
         ) from None
+
+
+def _reverify_target(
+    row: Dict[str, Any], resources: str, environments: dict[str, tuple[str | None, str | None, bool]]
+) -> tuple[str, str]:
+    """Use the recorded placement, or the agent's configured pairing for an older rollout."""
+    direct = (resources, "/verify")
+    if "saved_model_patch" in row:
+        # The resources server rebuilds its grading workspace from the saved patch.
+        return direct
+    for key in (ENVIRONMENT_SERVER_STAMP_KEY_NAME, TASK_SOURCE_KEY_NAME):
+        name = row.get(key)
+        if isinstance(name, str) and name in environments:
+            bound, _, managed = environments[name]
+            if bound is None or bound == resources:
+                return (name, "/reverify") if managed else direct
+    agent = (row.get(AGENT_REF_KEY_NAME) or {}).get("name")
+    candidates = {
+        name: (paired_agent, managed) for name, (rs, paired_agent, managed) in environments.items() if rs == resources
+    }
+    paired = {name: entry for name, entry in candidates.items() if entry[0] == agent}
+    targets = {(name, "/reverify") if managed else direct for name, (_, managed) in (paired or candidates).items()}
+    if len(targets) > 1:
+        raise ConfigError(
+            f"Ambiguous reverify environment for {resources!r}: {sorted(targets)}. Select the original pairing."
+        )
+    return next(iter(targets), direct)
 
 
 def _build_agent_to_resources_server_mapping(
@@ -982,21 +1014,44 @@ def _run_verification_payloads(
     server_client = setup_server_client()
     agent_to_rs = _build_agent_to_resources_server_mapping(server_client.global_config_dict)
 
+    environments = {
+        str(name): (
+            (impl.get("resources_server") or {}).get("name"),
+            (impl.get("agent_server") or {}).get("name"),
+            kind in ("single_agent_turn", "single_agent_turn_legacy")
+            and (impl.get("verifier_sandbox") is not None or impl.get("sandbox_config") is not None),
+        )
+        for name, block in server_client.global_config_dict.items()
+        if isinstance(block, (dict, DictConfig))
+        for kind, impl in (block.get("environment_servers") or {}).items()
+        if isinstance(impl, (dict, DictConfig))
+    }
+
     async def _post_subroutine(row: Dict) -> Tuple[Dict, Dict]:
         async with semaphore:
             rs_name = _rs_for_row(row, agent_to_rs, server_client.global_config_dict)
             check_saved_patch_replay(row, rs_name, server_client.global_config_dict)
+            server_name, path = _reverify_target(row, rs_name, environments)
             request_row = {
                 key: value
                 for key, value in row.items()
-                if key not in (ATIF_PROVENANCE_KEY, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, AGENT_CONTEXT_KEY_NAME)
+                if key
+                not in (
+                    ATIF_PROVENANCE_KEY,
+                    _SOURCE_RUN_ID_KEY,
+                    _SOURCE_ANSWER_KEY,
+                    AGENT_CONTEXT_KEY_NAME,
+                    NG_SANDBOX_ACCESS_KEY,
+                )
                 and key not in _IDENTITY_KEYS
             }
             # Agent context belongs only to the agent, including when a flat row keeps it in task_data.
             # Filter at the shared HTTP boundary so native and ATIF inputs preserve the same separation.
             if isinstance(request_row.get("task_data"), dict):
                 request_row["task_data"] = {
-                    key: value for key, value in request_row["task_data"].items() if key != AGENT_CONTEXT_KEY_NAME
+                    key: value
+                    for key, value in request_row["task_data"].items()
+                    if key not in (AGENT_CONTEXT_KEY_NAME, NG_SANDBOX_ACCESS_KEY)
                 }
             # A /verify request that may have been delivered is never resent: the verifier may already have graded it
             # (and called its judge). A refused connection is still retried. A lost outcome fails this run; with
@@ -1005,7 +1060,7 @@ def _run_verification_payloads(
             try:
                 async with (deadline := asyncio.timeout(timeout_s)):
                     res = await server_client.post(
-                        server_name=rs_name, url_path="/verify", json=request_row, _resend_after_disconnect=False
+                        server_name=server_name, url_path=path, json=request_row, _resend_after_disconnect=False
                     )
                     try:
                         await raise_for_status(
@@ -1031,7 +1086,8 @@ def _run_verification_payloads(
                 if not deadline.expired():
                     raise  # Not this limit: a transport error keeps its own type and message.
                 raise TimeoutError(
-                    f"The /verify call to resources server {rs_name!r} did not finish within {timeout_s} s "
+                    f"The {path} call to {'resources' if path == '/verify' else 'environment'} server "
+                    f"{server_name!r} did not finish within {timeout_s} s "
                     f"(task {row.get(TASK_INDEX_KEY_NAME)}, rollout {row.get(ROLLOUT_INDEX_KEY_NAME)})"
                 ) from error
             return row, result

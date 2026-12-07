@@ -670,7 +670,7 @@ class TestLentSandbox:
 
     def test_a_request_without_a_loan_is_refused_before_grading(self, server: UGPhysicsJudgeResourcesServer) -> None:
         # This verify calls _verify_answer itself, so it must refuse as math_with_judge's does: HTTP 422 for the
-        # missing field, with nothing graded, while no own_verifier_sandbox is configured.
+        # missing field, with nothing graded, when the caller provides no sandbox.
         from fastapi.testclient import TestClient
 
         row = self._request().model_dump(mode="json")

@@ -105,6 +105,45 @@ async def test_an_offline_verifier_is_returned_after_each_episode_and_replaced_a
     assert provider.running() == []
 
 
+@pytest.mark.parametrize("max_uses", [1, 16], ids=["fresh", "reused"])
+async def test_reverify_grades_the_saved_response_with_the_online_verifier(max_uses: int) -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    seed = _seed_reply(
+        verifier_mode="separate",
+        verifier_group={"image": "grader:1", "workdir": "/grade", "max_verifier_uses": max_uses},
+    )
+    client.responses[0] = seed
+    replies = client.responses.copy()
+    online = await server.run_request(_request())
+    assert online.result.reward == 1
+    live_access = _verify_body(client)[NG_SANDBOX_ACCESS_KEY]
+    client.calls.clear()
+    client.responses = [seed, *replies[-2:]]
+    row = {
+        "response": _agent_response().model_dump(mode="json"),
+        "responses_create_params": {"input": "saved prompt"},
+        "verifier_metadata": {"expected": "saved answer"},
+        NG_SANDBOX_ACCESS_KEY: _sandbox_access("old-loan"),
+        "task_data": {"agent_context": {"private": True}, NG_SANDBOX_ACCESS_KEY: _sandbox_access("old-loan")},
+    }
+    result = await server.reverify(row)
+    assert result["reward"] == 1 and result["benchmark_field"] == "preserved"
+    assert _paths(client) == ["/seed_session", "/verify", "/close_session"]
+    verify = client.calls[1][2]
+    assert verify["json"]["response"] == row["response"]
+    assert verify["json"]["verifier_metadata"] == row["verifier_metadata"]
+    assert client.calls[0][2]["json"]["task_data"] == {"verifier_metadata": row["verifier_metadata"]}
+    assert verify["cookies"] == client.calls[2][2]["cookies"] == {"session": "cookie-value"}
+    assert verify["_resend_after_disconnect"] is False
+    loan = verify["json"][NG_SANDBOX_ACCESS_KEY]
+    assert loan["connection"]["descriptor"]["sandbox_id"] == ("sb-1" if max_uses == 16 else "sb-2")
+    assert (live_access == loan) == (max_uses == 16)
+    assert provider.running() == (["sb-1"] if max_uses == 16 else [])
+    await server.aclose_sandboxes()
+    assert provider.running() == []
+
+
 @pytest.mark.parametrize("tools", [False, True], ids=["no tools", "with tools"])
 async def test_a_separate_verifier_gets_a_fresh_group_after_the_agent_group_stops(tools: bool) -> None:
     provider = _Provider()

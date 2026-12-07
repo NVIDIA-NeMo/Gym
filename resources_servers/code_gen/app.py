@@ -21,11 +21,9 @@ import json
 import logging
 import posixpath
 import zlib
-from asyncio import Semaphore
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 from time import time
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
 from weakref import WeakValueDictionary
 
 from fastapi import Request
@@ -40,7 +38,6 @@ from sandbox_execution import (
 from task_data import AssertionTests, ResourceLimits
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import PROVIDER_UNAVAILABLE
 from nemo_gym.metrics import (
     add_avg_sample_std_dev,
@@ -48,7 +45,7 @@ from nemo_gym.metrics import (
     compute_subset_metrics,
     highest_k_metrics,
 )
-from nemo_gym.sandbox import SandboxAccess, resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -80,15 +77,9 @@ _ASSERTION_MEMORY_LIMIT_MB = 4096
 class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
     REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
 
-    num_processes: int
     unit_test_timeout_secs: int
     debug: bool
     reasoning_format_penalty: float = 0.0
-    # The unit tests run in the sandbox the Environment Server lends /verify. For a caller that lends none, such as a
-    # re-verification, they run in a fresh sandbox per verification from this provider: a top-level sandbox block,
-    # such as `sandbox` from nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml, or an inline provider
-    # mapping.
-    sandbox_provider: Union[str, Dict[str, Any]]
     sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
 
     @model_validator(mode="after")
@@ -117,10 +108,8 @@ class CompCodingRunRequest(BaseRunRequest):
 
 class CompCodingVerifyRequest(CompCodingRunRequest, BaseVerifyRequest):
     verifier_metadata: Optional[Dict[str, Any]] = None
-    # The verifier's sandbox (body key NG_SANDBOX_ACCESS_KEY), lent by the Environment Server that owns it and starts
-    # it right before /verify. The tests run in it instead of in a sandbox of this server's own. Excluded from
-    # dumps, so no response or result carries it.
-    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
+    # Only the Environment Server supplies the loan. Never echo its credentials into a rollout.
+    ng_sandbox_access: SandboxAccess = Field(exclude=True)
 
 
 class CompCodingVerifyResponse(BaseVerifyResponse):
@@ -148,15 +137,11 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     ray_enabled = False
-    # The verifier runs the candidate's code, so its tests always run in a sandbox: a fresh group with no network that
-    # the Environment Server starts right before /verify, from the image verifier_group() declares, and lends it; or,
-    # for a caller that lends none, such as a re-verification, a fresh sandbox of this server's own.
+    # Candidate code runs in a fresh, network-isolated group lent by the Environment Server.
     verifier_mode: ClassVar[VerifierMode] = "separate"
     config: CompCodingResourcesServerConfig
 
     def model_post_init(self, context):
-        self._semaphore: Semaphore = Semaphore(value=self.config.num_processes)
-        self._sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = None
         self._lent_grades: dict[str, LentGrades] = {}
         self._lent_sandbox_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
@@ -176,18 +161,6 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     def verifier_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
         """The verifier's group starts from this server's own image, and a grade writes under its working directory."""
         return SandboxGroupSpec(image=self.config.sandbox_config.image, workdir=posixpath.dirname(DEFAULT_WORK_DIR))
-
-    def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """Provider config and sandbox metadata, resolved once from the global config."""
-        if self._sandbox_target is None:
-            global_config_dict = get_global_config_dict()
-            provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
-            metadata = {
-                **resolve_provider_metadata(self.config.sandbox_provider, global_config_dict),
-                "nemo_gym_server": self.config.name,
-            }
-            self._sandbox_target = (provider, metadata)
-        return self._sandbox_target
 
     @staticmethod
     def _has_reasoning_format_violation(response) -> bool:
@@ -248,21 +221,8 @@ class CompCodingResourcesServer(SimpleResourcesServer):
 
         return key
 
-    async def verify(self, body: CompCodingVerifyRequest, request: Request = None) -> CompCodingVerifyResponse:
-        session_id = request.session[SESSION_ID_KEY] if request is not None else None
-        if body.ng_sandbox_access is None:
-            # Standalone re-verification needs no session. A legacy cookie seed ends with its fresh-sandbox verify.
-            if (
-                session_id is not None
-                and self.has_session_state(session_id)
-                and self.session_identity(session_id) is None
-            ):
-                async with self.verifying(session_id) as verification:
-                    if not verification.is_lost:
-                        verification.retain(None)
-                    return await self._verify(body)
-            return await self._verify(body)
-
+    async def verify(self, body: CompCodingVerifyRequest, request: Request) -> CompCodingVerifyResponse:
+        session_id = request.session.get(SESSION_ID_KEY)
         if session_id is not None:
             queued_at = time()  # Include any wait for another verification on this session.
             async with self.session_lock(session_id):
@@ -274,7 +234,7 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         )
 
     async def _verify(
-        self, body: CompCodingVerifyRequest, *, grades: LentGrades | None = None, session_wait: float = 0.0
+        self, body: CompCodingVerifyRequest, *, grades: LentGrades, session_wait: float = 0.0
     ) -> CompCodingVerifyResponse:
         model_out = body.response.output_text
         difficulty = (body.verifier_metadata or {}).get("difficulty")
@@ -332,55 +292,27 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                 )
             )
 
-        # 4) run in the sandbox lent to /verify, or else in a fresh provider sandbox. num_processes caps only the
-        # sandboxes this server starts: a lent sandbox is its owner's, so its grade does not queue behind them.
-        async with nullcontext() if body.ng_sandbox_access is not None else self._semaphore:
-            """
-            Sample looks like this:
-            ```json
-            {
-                "input_output": "{\"inputs\": [...], ...}",
-            }
-            ```
-            `input_output` looks like this:
-            ```json
-            {
-                "inputs": [
-                    "6\n4 13 2 3 2 6",
-                    ...
-                ],
-                "outputs": [
-                    "4 30 2 13 2 13",
-                    ...
-                ],
-                "fn_name": null
-            }
-            ```
-            """
+        start_time = time()
 
-            start_time = time()
-
-            grade = self._grader(
-                code, tests, timeout=timeout, memory_limit_mb=memory_limit_mb, task_limits=task_limits
+        grade = self._grader(code, tests, timeout=timeout, memory_limit_mb=memory_limit_mb, task_limits=task_limits)
+        try:
+            result, metadata = await self._run_tests(body, grade, grades=grades)
+        except SandboxVerificationError as e:
+            # The environment failed, not the policy: exclude the sample rather than score it.
+            LOG.warning("code_gen sandbox verification failed (%s): %s", e.failure_kind, e)
+            return CompCodingVerifyResponse(
+                **body.model_dump(),
+                reward=0.0,
+                mask_sample=True,
+                failure_kind=e.failure_kind,
+                failure_reason=str(e),
+                extracted_model_output=model_out,
+                extracted_model_code=code,
+                difficulty=difficulty,
+                limits=limits,
             )
-            try:
-                result, metadata = await self._run_tests(body, grade, grades=grades)
-            except SandboxVerificationError as e:
-                # The environment failed, not the policy: exclude the sample rather than score it.
-                LOG.warning("code_gen sandbox verification failed (%s): %s", e.failure_kind, e)
-                return CompCodingVerifyResponse(
-                    **body.model_dump(),
-                    reward=0.0,
-                    mask_sample=True,
-                    failure_kind=e.failure_kind,
-                    failure_reason=str(e),
-                    extracted_model_output=model_out,
-                    extracted_model_code=code,
-                    difficulty=difficulty,
-                    limits=limits,
-                )
 
-            unit_tests_time_taken = time() - start_time + session_wait
+        unit_tests_time_taken = time() - start_time + session_wait
 
         def _grade() -> CompCodingVerifyResponse:
             has_violation = self._has_reasoning_format_violation(body.response)
@@ -442,19 +374,14 @@ class CompCodingResourcesServer(SimpleResourcesServer):
         body: CompCodingVerifyRequest,
         grade: Callable[..., Awaitable[GradeResult]],
         *,
-        grades: LentGrades | None,
+        grades: LentGrades,
     ) -> GradeResult:
         access = body.ng_sandbox_access
-        if access is None:
-            provider, sandbox_metadata = self._resolve_sandbox_target()
-            return await grade(provider=provider, metadata=sandbox_metadata)
-
         # A separate verifier group belongs to one attempt. Re-executing a submission in its used filesystem
         # could change its score, even if the first request only lost its HTTP reply.
         sandbox_id = json.dumps(access.connection.model_dump(mode="json"), sort_keys=True)
         inputs = json.dumps([body.response.output_text, body.verifier_metadata], sort_keys=True)
         key = (sandbox_id, hashlib.sha256(inputs.encode()).digest())
-        assert grades is not None  # The owner seeded this session before lending its sandbox.
         task = grades.get(key)
         if task is None:
 

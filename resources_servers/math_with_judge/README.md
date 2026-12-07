@@ -27,8 +27,8 @@ and removes its request files. The installed runtime and the rest of the contain
 Set `verifier_sandbox_max_uses: 1` on the Resources Server when answers need a fresh container each time.
 
 Select a provider named `sandbox` that enforces `no_network`, such as Docker or OpenSandbox.
-For saved-answer regrading, configure `own_verifier_sandbox` on the Resources Server. It then owns the
-sandboxes and applies the same use limit. A direct `/verify` without either a loan or this block returns HTTP 422.
+For saved answers, run `gym eval reverify` with the same Environment Server configuration. It lends the
+verifier sandbox for the saved response and skips agent execution. A direct `/verify` call must supply a loan.
 
 The OpenMathReasoning download below and `--download` under "Prepare for trajectory collection" fetch from the
 GitLab model registry. They need the `mlflow` extra (`uv sync --extra mlflow`) and `mlflow_tracking_uri` and

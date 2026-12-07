@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run a benchmark's trusted grade(request) in a borrowed or server-owned offline sandbox."""
+"""Run a benchmark's trusted grade(request) in a borrowed offline sandbox."""
 
 import asyncio
 import json
@@ -10,7 +10,7 @@ from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
-from typing import Any, ClassVar, Literal
+from typing import Any, Literal
 
 from nemo_gym.agents.utils.sandbox_python import (
     SandboxPythonRuntime,
@@ -20,15 +20,12 @@ from nemo_gym.agents.utils.sandbox_python import (
 from nemo_gym.config import ConfigError, get_global_config_dict
 from nemo_gym.core.failure_kinds import PROVIDER_REQUEST_FAILED, PROVIDER_UNAVAILABLE, VERIFIER_ERROR
 from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, get_provider_class, resolve_provider_config
-from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
-from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes, is_sandbox_config_error
 from nemo_gym.server_runtime.sandbox_borrow import borrow
 from nemo_gym.verification.sandbox_verification import (
     RUNNER_FILE,
     SandboxVerificationError,
     run_verification_in_sandbox,
 )
-from nemo_gym.verification.verifier_sandbox_pool import VerifierSandboxPool
 
 
 LOG = logging.getLogger(__name__)
@@ -88,9 +85,7 @@ async def _disconnect(sandbox: AsyncSandbox) -> None:
 
 @dataclass
 class PythonVerifier:
-    """One Resources Server's Python grader and replay pool. The grader file must export grade(request)."""
-
-    DEFAULT_MAX_USES: ClassVar[int] = 16
+    """Run a trusted grade(request) module in the verifier sandbox lent by its caller."""
 
     grader: Path
     runtime: SandboxPythonRuntime
@@ -98,11 +93,6 @@ class PythonVerifier:
     _failures: int = field(default=0, init=False)
     _first_failure: float = field(default=0, init=False)
     _last_failure: float | None = field(default=None, init=False)
-    _pool: VerifierSandboxPool = field(default_factory=VerifierSandboxPool, init=False)
-
-    def close(self) -> None:
-        """Prevent new checkouts before the server sweeps its owned sandboxes."""
-        self._pool.close()
 
     @contextmanager
     def _track_outages(self, burst_limit: int) -> Iterator[None]:
@@ -131,57 +121,25 @@ class PythonVerifier:
         self,
         request: Mapping[str, object],
         *,
-        access: SandboxAccess | None = None,
+        access: SandboxAccess,
         validate_result: Callable[[dict[str, Any]], None] | None = None,
         timeout_s: float = 10,
         memory_limit_mb: int | None = None,
         install_timeout_s: float = 900,
         failure_burst_limit: int = 1,
-        own_sandbox: VerifierSandboxConfig | None = None,
-        owner_for: Callable[[], OwnedSandboxes] | None = None,
-        image: str | None = None,
-        work_dir: str = "/workspace",
-        max_uses: int = DEFAULT_MAX_USES,
     ) -> dict[str, Any]:
-        """Grade in a loan, or check out an owned sandbox for a direct/replayed request.
-
-        Returns the JSON object from grade(request). PythonGraderError identifies a timeout, crash, or grader error.
-        An optional validate_result may reject malformed benchmark output before an owned sandbox is reused.
-        For replay, pass the server's owner enforcing no_network and its verifier config. Compatible owned
-        sandboxes are reused up to max_uses times. The lender controls reuse of a borrowed sandbox.
-        A persistent outage exceeding failure_burst_limit becomes a VerifierSetupError.
-        """
+        """Return the validated grade; timeout, crash and grading errors raise PythonGraderError."""
         async with AsyncExitStack() as cleanup:
             cleanup.enter_context(self._track_outages(failure_burst_limit))
-            use = None
-            if access is not None:
-                try:
-                    sandbox = await borrow(access)
-                except Exception as error:
-                    if _borrow_config_error(access.connection.provider_config_ref, error):
-                        raise VerifierSetupError(f"Cannot borrow the sandbox lent to /verify: {error}") from error
-                    raise SandboxVerificationError(
-                        PROVIDER_UNAVAILABLE, f"borrowing the verifier failed: {error}"
-                    ) from error
-                cleanup.push_async_callback(_disconnect, sandbox)
-            else:
-                if own_sandbox is None or owner_for is None:
-                    raise VerifierSetupError(
-                        "Verification requires a borrowed sandbox or an owned verifier configuration"
-                    )
-                try:
-                    owner = owner_for()
-                    spec = owner.spec(
-                        own_sandbox, image=own_sandbox.image or image, workdir=own_sandbox.workdir or work_dir
-                    )
-                    use = await cleanup.enter_async_context(self._pool.checkout(owner, spec, max_uses=max_uses))
-                except Exception as error:
-                    if is_sandbox_config_error(error):
-                        raise VerifierSetupError(f"Cannot start a verifier sandbox: {error}") from error
-                    raise SandboxVerificationError(
-                        PROVIDER_UNAVAILABLE, f"starting the verifier failed: {error}"
-                    ) from error
-                sandbox = use.sandbox
+            try:
+                sandbox = await borrow(access)
+            except Exception as error:
+                if _borrow_config_error(access.connection.provider_config_ref, error):
+                    raise VerifierSetupError(f"Cannot borrow the sandbox lent to /verify: {error}") from error
+                raise SandboxVerificationError(
+                    PROVIDER_UNAVAILABLE, f"borrowing the verifier failed: {error}"
+                ) from error
+            cleanup.push_async_callback(_disconnect, sandbox)
 
             await self._prepare_runtime(sandbox, install_timeout_s)
             try:
@@ -213,8 +171,6 @@ class PythonVerifier:
                     validate_result(result)
             except (KeyError, TypeError, ValueError) as error:
                 raise SandboxVerificationError(VERIFIER_ERROR, f"invalid Python verifier result: {error}") from error
-            if use is not None:
-                use.reusable = True
             return result
 
     async def _prepare_runtime(self, sandbox: AsyncSandbox, timeout_s: float) -> None:

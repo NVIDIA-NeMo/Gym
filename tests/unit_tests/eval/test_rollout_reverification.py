@@ -1647,6 +1647,47 @@ class TestRunVerificationPayloads:
 
         return post
 
+    @pytest.mark.parametrize("stamp", [None, "recorded", "other"])
+    async def test_saved_rows_select_the_verifier_pairing(self, monkeypatch, stamp):
+        def pairing(agent):
+            return {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "resources_server": {"name": "rs"},
+                        "verifier_sandbox": {"provider": "sandbox"},
+                        "agent_server": {"name": agent},
+                    }
+                }
+            }
+
+        client = MagicMock(global_config_dict={"recorded": pairing("agent"), "other": pairing("another")})
+        client.post = AsyncMock(return_value=MagicMock(headers={}))
+        self._patch(monkeypatch, client, {"agent": "rs"})
+        row = self._make_row("agent") | {"ng_sandbox_access": {"stale": True}}
+        if stamp:
+            row["_ng_environment_server"] = stamp
+        await self._collect(_run_verification_payloads([row]))
+        options = client.post.await_args.kwargs
+        assert (options["server_name"], options["url_path"]) == (stamp or "recorded", "/reverify")
+        assert "ng_sandbox_access" not in options["json"]
+        assert options["_resend_after_disconnect"] is False
+
+    async def test_old_rows_refuse_an_ambiguous_sandbox_pairing(self, monkeypatch):
+        config = {
+            "environment_servers": {
+                "single_agent_turn": {
+                    "resources_server": {"name": "rs"},
+                    "agent_server": {"name": "agent"},
+                    "sandbox_config": {},
+                }
+            }
+        }
+        client = MagicMock(global_config_dict={"first": config, "second": config})
+        self._patch(monkeypatch, client, {"agent": "rs"})
+        with pytest.raises(ConfigError, match="Ambiguous reverify environment"):
+            await self._collect(_run_verification_payloads([self._make_row("agent")]))
+        client.post.assert_not_called()
+
     async def test_a_verify_that_outlasts_the_time_limit_fails_the_pass_without_a_resend(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
