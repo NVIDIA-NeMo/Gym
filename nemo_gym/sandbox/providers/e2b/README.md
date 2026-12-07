@@ -139,6 +139,14 @@ metadata.
 
 - Create is not automatically retried because an ambiguous transport failure could leave the
   first, billable sandbox running while a retry creates another one.
+- A snapshot restore has one narrow retry: an AgentENV HTTP 500 that names the failed sandbox
+  in `operation WaitReady failed` and reports `Connection reset by peer`. If a lookup of that
+  sandbox returns HTTP 404, the same restore is retried up to three times, after 5, 15 and
+  30 seconds. Each lookup has a 10-second budget. The snapshot ID, guest-clock setting and
+  sandbox specification are preserved. Other refusals, missing snapshots, uncertain lookup
+  results and transport failures are not replayed; cancellation stops the retry. This rule
+  applies to the direct REST create path used by `create.custom_extension_params` or
+  `snapshots.keep_guest_clock`, not ordinary template creation or the SDK-only create path.
 - Rate-limit responses are returned without automatic retries so callers can choose an
   appropriate backoff window.
 - Close retries transient kill failures and treats an already-deleted sandbox as closed. It

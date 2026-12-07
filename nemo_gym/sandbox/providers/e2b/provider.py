@@ -196,9 +196,26 @@ REACHABLE_PROBE_TIMEOUT_S = 30.0
 REACHABLE_RETRY_DELAY_S = 1.0
 REACHABLE_RETRY_MAX_DELAY_S = 8.0
 
+# Restore refusals can be transient even when retrying immediately would fail again.
+_RESTORE_RETRY_DELAYS_S = (5.0, 15.0, 30.0)
+_FAILED_RESTORE_LOOKUP_TIMEOUT_S = 10.0
+_WAIT_READY_SANDBOX_RE = re.compile(
+    r"sandbox ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) operation WaitReady failed:"
+)
+
 
 class E2BCreateError(SandboxCreateError):
     """Raised when a sandbox cannot be created."""
+
+
+class _E2BWaitReadyError(E2BCreateError):
+    """An explicit readiness refusal naming the sandbox whose initialization failed."""
+
+    status_code = 500
+
+    def __init__(self, message: str, *, sandbox_id: str) -> None:
+        super().__init__(message)
+        self.sandbox_id = sandbox_id
 
 
 class E2BSandboxUnreachableError(RuntimeError):
@@ -813,14 +830,47 @@ class E2BProvider:
         if self._snapshots.keep_guest_clock:
             # The parameters of a create replace the snapshot's, so the configured ones are sent along.
             extension_params = {**(extension_params or {}), "keepGuestClock": True}
+        for attempt in range(len(_RESTORE_RETRY_DELAYS_S) + 1):
+            try:
+                return await self._create_sandbox(spec, snapshot_id, extension_params)
+            except E2BCreateError as error:
+                cause = error.__cause__
+                if _is_not_found(cause, _require_e2b_sdk()) or _is_missing_template(cause):
+                    raise SandboxSnapshotNotFoundError(
+                        f"E2B has no snapshot {snapshot_id!r}: {cause}", snapshot_id=snapshot_id
+                    ) from error
+                # A timeout or lost reply may have created a sandbox. Replay only an explicit readiness refusal,
+                # and only after the failed clone's lookup says it is absent.
+                if (
+                    not isinstance(cause, _E2BWaitReadyError)
+                    or attempt == len(_RESTORE_RETRY_DELAYS_S)
+                    or not await self._failed_restore_is_absent(cause.sandbox_id)
+                ):
+                    raise
+                delay = _RESTORE_RETRY_DELAYS_S[attempt]
+                LOGGER.warning(
+                    "Retrying E2B snapshot restore snapshot=%s attempt=%d/%d delay_s=%g "
+                    "failed_sandbox=%s verified_absent=true reason=WaitReady_connection_reset",
+                    snapshot_id,
+                    attempt + 2,
+                    len(_RESTORE_RETRY_DELAYS_S) + 1,
+                    delay,
+                    cause.sandbox_id,
+                )
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable restore retry loop")
+
+    async def _failed_restore_is_absent(self, sandbox_id: str) -> bool:
+        """An uncertain lookup leaves the restore's original failure with the caller."""
+        e2b = _require_e2b_sdk()
+        config = e2b.ConnectionConfig(**{**self._api_params(), "request_timeout": _FAILED_RESTORE_LOOKUP_TIMEOUT_S})
+        client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
         try:
-            return await self._create_sandbox(spec, snapshot_id, extension_params)
-        except E2BCreateError as error:
-            if _is_not_found(error.__cause__, _require_e2b_sdk()) or _is_missing_template(error.__cause__):
-                raise SandboxSnapshotNotFoundError(
-                    f"E2B has no snapshot {snapshot_id!r}: {error.__cause__}", snapshot_id=snapshot_id
-                ) from error
-            raise
+            async with asyncio.timeout(_FAILED_RESTORE_LOOKUP_TIMEOUT_S):
+                response = await client.get(f"/sandboxes/{sandbox_id}")
+        except Exception:  # noqa: BLE001 - an unknown clone state prohibits replay
+            return False
+        return response.status_code == 404
 
     async def _create_sandbox(
         self, spec: SandboxSpec, template: str, extension_params: Mapping[str, Any] | None = None
@@ -1001,7 +1051,13 @@ class E2BProvider:
         client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
         response = await client.post("/sandboxes", json=body)
         if response.status_code >= 300:
-            error = E2BCreateError(f"POST /sandboxes returned HTTP {response.status_code}: {response.text[:500]}")
+            message = f"POST /sandboxes returned HTTP {response.status_code}: {response.text[:500]}"
+            # Classify the full response before truncating its display text. Only snapshot restores consume this
+            # refusal; ordinary creates and ambiguous transport failures are still never replayed.
+            failed_clone = _WAIT_READY_SANDBOX_RE.search(response.text)
+            if response.status_code == 500 and failed_clone and "Connection reset by peer" in response.text:
+                raise _E2BWaitReadyError(message, sandbox_id=failed_clone.group(1))
+            error = E2BCreateError(message)
             # Read by ``create_from_snapshot`` to tell a missing snapshot from another refusal.
             error.status_code = response.status_code
             raise error
