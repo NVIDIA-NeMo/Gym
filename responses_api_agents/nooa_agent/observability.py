@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
@@ -24,6 +25,7 @@ from time import perf_counter, time
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
+from pydantic import BaseModel
 from pydantic_core import to_json
 
 from nemo_gym.core import (
@@ -47,7 +49,7 @@ from nemo_gym.trajectory import (
     TrajectoryToolCall,
     TrajectoryTurn,
 )
-from responses_api_agents.nooa_agent.gym_llm import GymModelCall, RolloutLLMState
+from responses_api_agents.nooa_agent.gym_llm import GymModelCall, RolloutLLMState, _responses_content_part
 from responses_api_agents.nooa_agent.termination import NOOATerminationReason, policy_termination
 
 
@@ -57,6 +59,25 @@ if TYPE_CHECKING:
 
 def _json_output(value: Any) -> str:
     return value if isinstance(value, str) else to_json(value, serialize_unknown=True).decode()
+
+
+def _feedback_parts(content: Any) -> str | list[Any] | None:
+    """The content of a user message as the model request carries it: its text, or its parts in Responses form."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return [
+            _responses_content_part(part.model_dump(exclude_none=True) if isinstance(part, BaseModel) else part)
+            for part in content
+        ]
+    return None
+
+
+def _feedback_key(content: Any) -> str | None:
+    """A value that is equal for two user messages with the same content, text or parts."""
+    parts = _feedback_parts(content)
+    # Parts are compared by value: a request's validated parts and a rendered message's order their keys differently.
+    return parts if parts is None or isinstance(parts, str) else json.dumps(parts, sort_keys=True, default=str)
 
 
 def _input_items(value: Any) -> list[Any]:
@@ -90,8 +111,10 @@ class GymTraceHooks:
         self._current: ContextVar[str] = ContextVar("gym_nooa_invocation", default="root")
         self._invocations: dict[str, AgentInvocation] = {}
         self._events: list[GymModelCall | _ToolCall] = []
-        self._python_outputs: dict[tuple[str, str], str] = {}
-        self._captured_python_outputs: dict[tuple[str, str], str] = {}
+        # The feedback a cell's output became in a model request: text, or Responses parts when the cell showed
+        # an image.
+        self._python_outputs: dict[tuple[str, str], str | list[Any]] = {}
+        self._captured_python_outputs: dict[tuple[str, str], str | list[Any]] = {}
         self._python_output_gaps: set[tuple[str, str]] = set()
         self._on_progress = on_progress
 
@@ -104,15 +127,15 @@ class GymTraceHooks:
         self._events.append(call)
         # A message build can be rejected by the policy budget before capture.
         # Promote feedback only here so an unsent rerender cannot erase it.
-        visible_text = {
-            item.content
+        visible = {
+            _feedback_key(getattr(item, "content", None))
             for item in _input_items(call.request.input)
-            if getattr(item, "role", None) == "user" and isinstance(getattr(item, "content", None), str)
-        }
+            if getattr(item, "role", None) == "user"
+        } - {None}
         self._captured_python_outputs.update(
             (key, value)
             for key, value in self._python_outputs.items()
-            if key[0] == call.invocation_id and value in visible_text
+            if key[0] == call.invocation_id and _feedback_key(value) in visible
         )
 
     def before_agent_call(self, *, call_id: str, parent_call_id: str | None, **_: Any) -> _AgentCall:
@@ -251,11 +274,11 @@ class GymTraceHooks:
             for event in self._events
             if isinstance(event, _ToolCall)
         }
-        visible_text = {
-            item["content"]
+        visible = {
+            _feedback_key(item.get("content"))
             for item in messages
-            if isinstance(item, dict) and item.get("role") == "user" and isinstance(item.get("content"), str)
-        }
+            if isinstance(item, dict) and item.get("role") == "user"
+        } - {None}
         for event in agent.events.query(type="PythonOutput"):
             if not isinstance(event, PythonOutput):
                 continue
@@ -283,12 +306,11 @@ class GymTraceHooks:
                     event_format_resolver=agent.runtime._event_format_for_event,
                 ).output
                 outputs = [
-                    item["content"]
+                    _feedback_parts(item["content"])
                     for item in rendered
                     if isinstance(item, dict)
                     and item.get("role") == "user"
-                    and isinstance(item.get("content"), str)
-                    and item["content"] in visible_text
+                    and _feedback_key(item.get("content")) in visible
                 ]
             except Exception:
                 # A custom formatter may require the full context. Observability
@@ -420,7 +442,8 @@ class GymTraceHooks:
                     continue
                 result_item = NeMoGymFunctionCallOutput(
                     call_id=record.tool_call_id,
-                    output=_json_output(record.output),
+                    # Feedback that carries an image stays the parts the model was sent, not their JSON text.
+                    output=record.output if key in python_outputs else _json_output(record.output),
                     status="completed" if record.status == "completed" else "incomplete",
                 )
                 # Persist the same serialized evidence as the conversation, not NOOA runtime objects.
