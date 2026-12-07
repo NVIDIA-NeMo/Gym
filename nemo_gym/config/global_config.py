@@ -1557,6 +1557,40 @@ the check."""
         self._place_swe_pro_workspaces(global_config_dict)
         self._place_benchmark_workspaces(global_config_dict)
         self._place_sandbox_trials(global_config_dict)
+        self._bind_wildclaw_agents(global_config_dict)
+
+    def _bind_wildclaw_agents(self, config: DictConfig) -> None:
+        """Give the native agent access to the owner of its paired Resources lease."""
+        for agent in self._agent_instances(config):
+            if agent.agent_type != "wildclawbench_agent" or agent.server_config.get("workspace_environment"):
+                continue
+            names = set()
+            if resource := agent.server_config.get("resources_server"):
+                names.add(resource.name)
+            for _, instance in config.items_ex(resolve=False):
+                if not isinstance(instance, DictConfig):
+                    continue
+                for environment in (instance.get("environment_servers") or {}).values():
+                    if (environment.get("agent_server") or {}).get("name") == agent.name:
+                        if resource := environment.get("resources_server"):
+                            names.add(resource.name)
+            if not names:
+                names.update(
+                    name
+                    for name, instance in config.items_ex(resolve=False)
+                    if isinstance(instance, DictConfig)
+                    and "wildclawbench" in (instance.get("resources_servers") or {})
+                )
+            owners = set()
+            for name in names:
+                resource = config.get(name, {}).get("resources_servers", {}).get("wildclawbench")
+                if resource and resource.get("workspace_environment"):
+                    owners.add(resource.workspace_environment.name)
+            if len(owners) > 1:
+                raise ConfigError(f"{agent.name}: the same native agent cannot execute leases from different owners")
+            if owners:
+                with open_dict(agent.server_config):
+                    agent.server_config.workspace_environment = {"type": "environment_servers", "name": owners.pop()}
 
     def _place_sandbox_trials(self, config: DictConfig) -> None:
         """Keep the public agent endpoints and move whole-trial execution to a separate Environment Server."""
@@ -1601,6 +1635,8 @@ the check."""
                 "skip_verification",
                 "skip_verification_reward",
             }
+            if agent.agent_type == "agentvista_agent":
+                public_keys.update({"model_name", "session_close_retry_window_seconds"})
             if agent.agent_type == "mini_swe_agent":
                 # The app entrypoint may also accept native agent sessions.
                 public_keys.update(
@@ -1760,16 +1796,31 @@ the check."""
                 if resource.get("workspace_environment"):
                     continue
                 if not resource.get("sandbox_provider") and kind not in {
+                    "browsecomp_advanced_harness",
+                    "critpt_custom_grader",
                     "cvdp",
                     "deepcad",
+                    "mcp_atlas",
+                    "osworld",
                     "pdf_analyst_qa",
                     "scicode",
                     "toolathlon_verified",
                     "vision2code",
+                    "wildclawbench",
                 }:
                     continue
-                if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
+                if kind == "wildclawbench" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = kind, "app.py"
+                elif kind == "osworld" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "osworld_desktops", "app.py"
+                elif kind == "misalignment_monitor" and resource.get("entrypoint") == "app.py":
+                    package, entrypoint = "monitor_evidence", "app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "prime_app.py":
+                    package, entrypoint = "partner_if_swe", "prime_app.py"
+                elif kind == "partner_if" and resource.get("entrypoint") == "mock_tools_app.py":
+                    package, entrypoint = "partner_if_swe", "mock_tools_app.py"
                 elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
                     package, entrypoint = "gdp_pdf", "app.py"
                 elif kind in video_resources and resource.get("entrypoint") == "app.py":
@@ -1785,11 +1836,16 @@ the check."""
                 elif (
                     kind
                     in {
+                        "browsecomp_advanced_harness",
+                        "critpt_custom_grader",
                         "cvdp",
                         "enterpriseops_gym",
                         "gdpval",
+                        "litmus_agent",
                         "aa_briefcase_lite",
                         "job_bench",
+                        "mcp_atlas",
+                        "officeenv_sandbox",
                         "pdf_analyst_qa",
                         "scicode",
                         "ui_generation_agentic",
@@ -1822,6 +1878,35 @@ the check."""
                         & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
                     }
                     owner["legacy_resources_class"] = video_resources[kind]
+                if kind == "wildclawbench":
+                    owner = {"execution": settings["execution"]}
+                    public_keys = settings.keys()
+                if kind == "osworld":
+                    public_keys = public | {"require_auth", "auth_token_env"}
+                if kind == "misalignment_monitor":
+                    owner = {key: settings[key] for key in ("sandbox_provider", "sandbox_config") if key in settings}
+                    public_keys = settings.keys() - {"sandbox_provider", "sandbox_config"}
+                if kind == "officeenv_sandbox":
+                    # OfficeEnv owns the world, file API and MCP grants; its private owner receives only execution settings.
+                    owner = {
+                        key: value
+                        for key, value in settings.items()
+                        if key
+                        in {
+                            "sandbox_provider",
+                            "sandbox_config",
+                            "files_api_url",
+                            "num_workers",
+                            "session_close_retry_window_seconds",
+                        }
+                    }
+                    public_keys = settings.keys() - {"sandbox_provider"}
+                if kind == "partner_if" and entrypoint == "mock_tools_app.py":
+                    public_keys = public | {"tasks_path"}
+                if kind == "litmus_agent":
+                    public_keys = public | {"code_exec_tool_name"}
+                if kind == "critpt_custom_grader":
+                    public_keys = public | {"answer_source"}
                 if kind == "swe_atlas_qa":
                     public_keys = public | {"sandbox_model_base_url"}
                 if kind == "opencode_search":
@@ -1836,6 +1921,12 @@ the check."""
                     for key in settings.keys() - public_keys:
                         resource.pop(key)
                     resource.workspace_environment = {"type": "environment_servers", "name": owner_name}
+                    if kind == "partner_if" and entrypoint == "mock_tools_app.py":
+                        resource.entrypoint = "mock_workspace_app.py"
+                    if kind == "litmus_agent":
+                        resource.entrypoint = "workspace_app.py"
+                    if kind == "critpt_custom_grader":
+                        resource.workspace_code_exec = settings.get("agentic_execution") is not None
 
     def _place_swe_pro_workspaces(self, config: DictConfig) -> None:
         """Host each Pro deployment's task allocation, patch capture and verifier retries on one Environment Server."""

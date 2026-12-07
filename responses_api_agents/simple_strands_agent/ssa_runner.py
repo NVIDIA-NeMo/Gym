@@ -83,8 +83,8 @@ def _portable_execute_bash(
 class SandboxEnvironment(Environment):
     """Run SSA's tools in a Gym task sandbox: every command and file operation goes through the sandbox provider.
 
-    The agent loop and its model calls stay in this process; the sandbox is borrowed from the Resources Server (or
-    owned by the agent server), and this process only connects to it.
+    The agent loop and its model calls stay in this process; the Environment Server lends the task sandbox.
+    This process connects to it for tool calls.
     """
 
     def __init__(self, spec: dict[str, Any], workdir: str, default_timeout: float | None):

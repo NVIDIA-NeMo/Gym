@@ -9,6 +9,12 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.browsecomp_advanced_harness import app as harness_app
+from environment_servers.browsecomp_advanced_harness.app import (
+    TavilySearchMetrics,
+    TavilySearchResourcesServer,
+    TavilySearchResourcesServerConfig,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     SESSION_LOST,
@@ -22,12 +28,6 @@ from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
-)
-from resources_servers.browsecomp_advanced_harness import app as harness_app
-from resources_servers.browsecomp_advanced_harness.app import (
-    TavilySearchMetrics,
-    TavilySearchResourcesServer,
-    TavilySearchResourcesServerConfig,
 )
 
 
@@ -102,6 +102,58 @@ def test_episode_sessions_follow_the_session_contract(tmp_path: Path, workspace:
     )
     # Both closed sessions' workspaces are gone from disk, not only from the server's map.
     assert list(tmp_path.iterdir()) == []
+
+
+def test_public_session_preserves_files_across_a_seed_retry_and_closes_on_the_owner(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser, get_first_server_config_dict
+    from nemo_gym.server_runtime.workspace_sessions import CheckpointedWorkspaceResourcesConfig
+    from resources_servers.browsecomp_advanced_harness import app as public
+
+    source = _server(tmp_path, workspace="per_session").config.model_dump(exclude_unset=True, exclude={"name"})
+    source["entrypoint"] = "app.py"
+    config = OmegaConf.create({"published": {"resources_servers": {"browsecomp_advanced_harness": source}}})
+    GlobalConfigDictParser().place_workspace_servers(config)
+    interface = get_first_server_config_dict(config, "published")
+    owner_name = interface.workspace_environment.name
+    private = get_first_server_config_dict(config, owner_name)
+    assert "allow_host_execution" not in interface and private.allow_host_execution
+    private.port = 8081
+    owner = TavilySearchResourcesServer(
+        config=TavilySearchResourcesServerConfig(name=owner_name, **private),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    with TestClient(owner.setup_webserver()) as workspace:
+
+        async def post(*, server_name, url_path, json, cookies, headers, **options):
+            assert server_name == owner_name
+            workspace.cookies.clear()
+            reply = workspace.post(url_path, json=json, cookies=cookies, headers=headers)
+            return SimpleNamespace(
+                status=reply.status_code, headers=reply.headers, read=AsyncMock(return_value=reply.content)
+            )
+
+        relay = MagicMock(spec=ServerClient)
+        relay.post = post
+        public_config = CheckpointedWorkspaceResourcesConfig(name="published", **interface)
+        with TestClient(
+            public.TavilySearchResourcesServer(config=public_config, server_client=relay).setup_webserver()
+        ) as client:
+            seed = _seed()
+            assert client.post("/seed_session", json=seed).status_code == 200
+            folder = tmp_path / seed["resources_session_id"]
+            (folder / "pages" / "status.txt").write_text("saved page")
+            assert client.post("/seed_session", json=seed).status_code == 200
+            listing = client.post("/bash_command", json={"keystrokes": "cat pages/status.txt"})
+            assert listing.status_code == 200 and "saved page" in listing.json()["results_string"]
+            assert client.post("/verify", json=_verify_body("Answer: Paris Confidence: 90%")).json()["reward"] == 1
+            assert client.post("/close_session", json=_close()).status_code == 200
+            assert not folder.exists()
+            assert client.post("/bash_command", json={"keystrokes": "ls"}).status_code == 404
 
 
 def test_close_removes_the_workspace_and_metrics_and_refuses_later_tool_calls(tmp_path: Path) -> None:

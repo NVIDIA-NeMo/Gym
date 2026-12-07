@@ -26,11 +26,11 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
+from environment_servers.collab_intel import app as app_module
+from environment_servers.collab_intel.app import CollabIntelRunRequest, CollabIntelWorkspaces, split_reasoning
 from nemo_gym.config import ModelServerRef
 from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from resources_servers.collab_intel.task_data import TaskData
-from responses_api_agents.collab_intel_agent import app as app_module
-from responses_api_agents.collab_intel_agent.app import CollabIntelAgent, CollabIntelRunRequest, split_reasoning
 from responses_api_agents.collab_intel_agent.boxed_exec import SandboxExecError
 
 
@@ -51,17 +51,17 @@ def _row(dimension: str, test_pass, mask: bool = False, alone_pass: bool = True,
 def test_score_weights_dimensions_equally():
     # one passed row in d0 and three failed rows in each other dimension: 1/8, not 1/22
     tasks = [[_row("d0", True)]] + [[_row(d, False)] for d in DIMENSIONS[1:] for _ in range(3)]
-    assert CollabIntelAgent._score(tasks)["collab_intel/score"] == pytest.approx(12.5)
+    assert CollabIntelWorkspaces._score(tasks)["collab_intel/score"] == pytest.approx(12.5)
     # duplicating rows within a dimension, or adding excluded rows, leaves the score unchanged
     more = tasks + [[_row("d0", True)]] + [[_row("d1", None, mask=True)], [_row("d2", False, mask=True)]]
     # gate-failed rows are unmasked but carry alone_pass=false, and the score leaves them out
     more += [[_row("d3", True, alone_pass=False)], [_row("d4", None, alone_pass=False)]]
-    assert CollabIntelAgent._score(more)["collab_intel/score"] == pytest.approx(12.5)
+    assert CollabIntelWorkspaces._score(more)["collab_intel/score"] == pytest.approx(12.5)
 
 
 def test_score_without_scored_rows_reports_no_score():
-    metrics = CollabIntelAgent._score([[_row("d0", None, mask=True, alone_pass=False, unfinished=True)]])
-    assert "collab_intel/score" not in CollabIntelAgent._score([[_row("d0", None, alone_pass=False)]])
+    metrics = CollabIntelWorkspaces._score([[_row("d0", None, mask=True, alone_pass=False, unfinished=True)]])
+    assert "collab_intel/score" not in CollabIntelWorkspaces._score([[_row("d0", None, alone_pass=False)]])
     assert "collab_intel/score" not in metrics and metrics["collab_intel/scored_rows"] == 0
     assert "collab_intel/alone_pass_rate" not in metrics and metrics["collab_intel/unfinished"] == 1
 
@@ -73,10 +73,10 @@ def test_score_reports_gate_pass_rate_and_unfinished_rows():
         [_row("d1", None, alone_pass=False)],
         [_row("d1", None, mask=True, unfinished=True)],
     ]
-    metrics = CollabIntelAgent._score(tasks)
+    metrics = CollabIntelWorkspaces._score(tasks)
     assert metrics["collab_intel/alone_pass_rate"] == pytest.approx(100 / 3)
     assert metrics["collab_intel/unfinished"] == 1
-    assert set(CollabIntelAgent.get_key_metrics(None, metrics)) == {
+    assert set(CollabIntelWorkspaces.get_key_metrics(None, metrics)) == {
         "collab_intel/score",
         "collab_intel/scored_rows",
         "collab_intel/alone_pass_rate",
@@ -116,7 +116,7 @@ def test_run_request_matches_task_data():
 
 def _agent_with_fake_cli(
     tmp_path: Path, transcript: dict | None, exit_code: int, monkeypatch, log: str = "", timeout_s: float = 60
-) -> CollabIntelAgent:
+) -> CollabIntelWorkspaces:
     """An agent whose harness interpreter is a script that writes \`transcript\` (or nothing), prints \`log\` and exits
     with \`exit_code\`."""
     script = tmp_path / "fake_harness"
@@ -133,8 +133,8 @@ def _agent_with_fake_cli(
         f"sys.exit({exit_code})\n"
     )
     script.chmod(0o755)
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)  # no uv sync, no server
-    agent = CollabIntelAgent.model_construct(config=SimpleNamespace(episode_timeout_s=timeout_s))
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)  # no uv sync, no server
+    agent = CollabIntelWorkspaces.model_construct(config=SimpleNamespace(episode_timeout_s=timeout_s))
     agent._python, agent._root, agent._boxes = str(script), tmp_path, None
     agent._env = lambda home, phase_key: {}
     return agent
@@ -197,8 +197,8 @@ def test_policy_chat_passes_a_model_rejection_through(monkeypatch):
     # a 4xx (e.g. context_length_exceeded) reaches the harness as is, not as a 500 it would retry
     body = b'{"error": {"message": "too long", "code": "context_length_exceeded"}}'
     reply = SimpleNamespace(status=400, read=AsyncMock(return_value=body))
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
-    agent = CollabIntelAgent.model_construct(
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
+    agent = CollabIntelWorkspaces.model_construct(
         config=SimpleNamespace(model_server=SimpleNamespace(name="policy_model")),
         server_client=SimpleNamespace(post=AsyncMock(return_value=reply)),
     )
@@ -213,8 +213,8 @@ def test_policy_chat_records_the_response_id_for_its_phase(monkeypatch):
     reply = SimpleNamespace(status=200)
     monkeypatch.setattr(app_module, "raise_for_status", AsyncMock())
     monkeypatch.setattr(app_module, "get_response_json", AsyncMock(return_value={"id": "chatcmpl-1", "choices": []}))
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
-    agent = CollabIntelAgent.model_construct(
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
+    agent = CollabIntelWorkspaces.model_construct(
         config=SimpleNamespace(model_server=SimpleNamespace(name="policy_model")),
         server_client=SimpleNamespace(post=AsyncMock(return_value=reply)),
     )
@@ -232,11 +232,11 @@ def test_harness_env_is_an_allowlist(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "secret")
     monkeypatch.setenv("PATH", "/usr/bin")
     monkeypatch.setattr(app_module, "get_server_url", lambda name: "http://agent")
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
     config = SimpleNamespace(
         name="a", judge_base_url="http://judge", judge_model="j", judge_extra={}, policy_model="p", policy_extra={}
     )
-    agent = CollabIntelAgent.model_construct(config=config)
+    agent = CollabIntelWorkspaces.model_construct(config=config)
     agent._tmp, agent._boxes = tmp_path, None
     env = agent._env(tmp_path / "row", "k")
     assert "HF_TOKEN" not in env and env["PATH"] == "/usr/bin" and env["HOME"] == str(tmp_path / "row")
@@ -288,7 +288,7 @@ def _collect(
     )
     agent._sem, agent._tmp, agent._response_ids = asyncio.Semaphore(1), tmp_path / "rows", {}
     agent._tmp.mkdir()
-    monkeypatch.setattr(CollabIntelAgent, "rollout_id_from_run", lambda self, body: "7-0")
+    monkeypatch.setattr(CollabIntelWorkspaces, "rollout_id_from_run", lambda self, body: "7-0")
     run = agent._run
 
     async def run_and_call_policy(path, version, seed, out, phase_key=""):
@@ -376,7 +376,7 @@ def test_run_trajectory_keeps_only_evidence_that_exists(tmp_path, monkeypatch):
     assert trajectory["turns"] == []
 
 
-def _argv_recorder(agent: CollabIntelAgent, tmp_path: Path) -> Path:
+def _argv_recorder(agent: CollabIntelWorkspaces, tmp_path: Path) -> Path:
     """Make the fake harness interpreter record its command line and exit without a transcript."""
     argv_file = tmp_path / "argv.json"
     Path(agent._python).write_text(
@@ -398,11 +398,11 @@ def test_the_harness_starts_through_boxed_cli_only_in_sandbox_mode(tmp_path, mon
 
 def test_the_sandbox_url_is_in_the_harness_env_only_in_sandbox_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "get_server_url", lambda name: "http://agent")
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
     config = SimpleNamespace(
         name="a", judge_base_url="http://judge", judge_model="j", judge_extra={}, policy_model="p", policy_extra={}
     )
-    agent = CollabIntelAgent.model_construct(config=config)
+    agent = CollabIntelWorkspaces.model_construct(config=config)
     agent._tmp, agent._boxes = tmp_path, None
     assert "CI_EXEC_URL" not in agent._env(tmp_path / "row", "k")
     agent._boxes = object()
@@ -442,16 +442,16 @@ def test_a_cancelled_phase_still_releases_its_sandbox(tmp_path, monkeypatch):
 
 
 def test_sandbox_mode_runs_on_one_worker_only(monkeypatch):
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
-    sandbox = CollabIntelAgent.model_construct(config=SimpleNamespace(code_execution="sandbox"))
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
+    sandbox = CollabIntelWorkspaces.model_construct(config=SimpleNamespace(code_execution="sandbox"))
     assert "one worker" in sandbox.multiple_workers_unsupported_reason()
-    host = CollabIntelAgent.model_construct(config=SimpleNamespace(code_execution="host"))
+    host = CollabIntelWorkspaces.model_construct(config=SimpleNamespace(code_execution="host"))
     assert host.multiple_workers_unsupported_reason() is None
 
 
 def test_the_exec_route_runs_a_command_and_fails_closed(monkeypatch):
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
-    agent = CollabIntelAgent.model_construct(config=SimpleNamespace())
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
+    agent = CollabIntelWorkspaces.model_construct(config=SimpleNamespace())
     request = SimpleNamespace(path_params={"phase_key": "k"}, json=AsyncMock(return_value={"argv": []}))
     agent._boxes = SimpleNamespace(run=AsyncMock(return_value={"rc": 0}))
     assert asyncio.run(agent.exec_in_sandbox(request)) == {"rc": 0}
@@ -472,12 +472,12 @@ def test_sandbox_mode_is_the_default_and_builds_the_spec_from_the_config(monkeyp
     monkeypatch.setattr(
         app_module, "BoxedExec", lambda provider, spec, **kw: built.update(provider=provider, spec=spec, **kw)
     )
-    monkeypatch.setattr(CollabIntelAgent, "model_post_init", lambda self, context: None)
+    monkeypatch.setattr(CollabIntelWorkspaces, "model_post_init", lambda self, context: None)
     spec = app_module.SandboxSpecConfig(
         image="img:1", provider_options={"network_policy": {"defaultAction": "deny"}}, metadata={"k": "v"}
     )
     config = SimpleNamespace(name="ci", sandbox_provider={"opensandbox": {"connection": {}}}, sandbox_spec=spec)
-    CollabIntelAgent.model_construct(config=config)._start_boxes()
+    CollabIntelWorkspaces.model_construct(config=config)._start_boxes()
     assert built["provider"] == {"opensandbox": {"connection": {}}}
     assert (built["spec"].image, built["spec"].workdir) == ("img:1", "/tmp")
     assert built["spec"].provider_options == {"network_policy": {"defaultAction": "deny"}}

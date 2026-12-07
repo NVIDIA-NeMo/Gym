@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from environment_servers.mcp_atlas.app import MCPAtlasSeedSessionRequest, MCPAtlasVerifyRequest
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from resources_servers.mcp_atlas import backends
-from resources_servers.mcp_atlas.app import MCPAtlasSeedSessionRequest, MCPAtlasVerifyRequest
 from resources_servers.mcp_atlas.backends import get_backend, list_backends, register_backend
 from resources_servers.mcp_atlas.backends.base import (
     BackendConfigurationError,
@@ -207,8 +207,8 @@ async def test_verify_records_the_backend_and_its_provenance() -> None:
         assert result.backend == "scale_live"
         assert result.provenance == {
             "backend": "scale_live",
-            "sandbox_image": None,
-            "sandbox_provider": "shared_base_url",
+            "sandbox_image": "fixture/tool-server:test",
+            "sandbox_provider": "opensandbox",
             "development_mode": True,
             "known_unavailable": {"ddg_empty_results": 1},
         }

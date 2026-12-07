@@ -25,15 +25,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from starlette.requests import Request
 
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from resources_servers.browsecomp_advanced_harness import rollout_context as RC
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     BrowseRequest,
     TavilySearchRequest,
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
     TavilySearchVerifyRequest,
 )
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
+from resources_servers.browsecomp_advanced_harness import rollout_context as RC
 from resources_servers.browsecomp_advanced_harness.search_cache import SearchCache, normalize_query
 from resources_servers.browsecomp_advanced_harness.tests.test_resources_sessions import _server as session_server
 from resources_servers.browsecomp_advanced_harness.tests.test_resources_sessions import _verify_body

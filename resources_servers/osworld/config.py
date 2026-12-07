@@ -4,10 +4,16 @@
 
 from __future__ import annotations
 
+import hmac
 import os
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Literal, Optional
 
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from nemo_gym.server_runtime import BaseResourcesServerConfig
 
@@ -79,12 +85,21 @@ class RemoteDockerWorkerConfig(BaseModel):
         return options
 
 
-class OSWorldResourcesServerConfig(BaseResourcesServerConfig):
-    """Gym server config plus remote OSWorld worker-pool settings."""
+class OSWorldAccessConfig(BaseResourcesServerConfig):
+    """Bearer policy on both sides of the published OSWorld API."""
 
-    deployment_id: str = "osworld-decoupled"
     auth_token_env: str = "OSWORLD_RESOURCES_TOKEN"
     require_auth: bool = True
+
+    def auth_token(self) -> str:
+        return os.environ.get(self.auth_token_env, "").strip()
+
+
+class OSWorldResourcesServerConfig(OSWorldAccessConfig):
+    """Execution settings used by the Environment Server's remote worker pool."""
+
+    resources_name: str | None = None
+    deployment_id: str = "osworld-decoupled"
     cache_dir: str = "cache/remote-osworld"
     state_dir: str = "state/remote-osworld"
     enable_proxy: bool = False
@@ -115,9 +130,6 @@ class OSWorldResourcesServerConfig(BaseResourcesServerConfig):
     def worker_capacity(self) -> int:
         return sum(worker.capacity for worker in self.workers)
 
-    def auth_token(self) -> str:
-        return os.environ.get(self.auth_token_env, "").strip()
-
     def registration_token(self) -> str:
         return os.environ.get(self.registration_token_env, "").strip()
 
@@ -126,3 +138,44 @@ class OSWorldResourcesServerConfig(BaseResourcesServerConfig):
 
     def resolved_state_dir(self) -> str:
         return os.path.abspath(os.path.expanduser(self.state_dir))
+
+
+def require_osworld_bearer(app: FastAPI, config: OSWorldAccessConfig) -> None:
+    """Authenticate every protected route using the caller's original credential."""
+    serve = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if config.require_auth and not config.auth_token():
+            raise RuntimeError(f"{config.auth_token_env} must be set when require_auth=true")
+        async with serve(application) as state:
+            yield state
+
+    app.router.lifespan_context = lifespan
+
+    def bearer_auth(inner: ASGIApp) -> ASGIApp:
+        async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+            if (
+                scope["type"] == "http"
+                and config.require_auth
+                and scope["path"]
+                not in {
+                    "/",
+                    "/healthz",
+                    "/docs",
+                    "/openapi.json",
+                    "/redoc",
+                }
+            ):
+                header = Headers(scope=scope).get("authorization", "")
+                supplied = header[7:].strip() if header.lower().startswith("bearer ") else ""
+                if not supplied or not hmac.compare_digest(supplied.encode(), config.auth_token().encode()):
+                    await JSONResponse(status_code=401, content={"detail": "invalid bearer token"})(
+                        scope, receive, send
+                    )
+                    return
+            await inner(scope, receive, send)
+
+        return dispatch
+
+    app.add_middleware(bearer_auth)

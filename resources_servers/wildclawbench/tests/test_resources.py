@@ -7,13 +7,16 @@ import sys
 
 import pytest
 
-from responses_api_agents.wildclawbench_agent.execution import NativeProcess
+from environment_servers.wildclawbench.process import NativeProcess
 from responses_api_agents.wildclawbench_agent.tests.helpers import make_pipeline
+from responses_api_agents.wildclawbench_agent.workspace import NativeWorkspace
 
 
 async def test_failed_cleanup_keeps_owner_and_unknown_close_is_idempotent(tmp_path, monkeypatch):
     _, _, resources, _ = make_pipeline(tmp_path, sys.executable, monkeypatch)
-    process = NativeProcess(resources.config.execution, tmp_path, "sha256:" + "a" * 64)
+    process = NativeWorkspace(
+        resources.server_client, resources.config.workspace_environment.name, tmp_path / ("a" * 64)
+    )
     resources._owned["session"] = process
 
     async def failed(self, stage, timeout):

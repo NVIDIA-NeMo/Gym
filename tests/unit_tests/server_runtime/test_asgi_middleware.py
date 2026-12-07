@@ -470,7 +470,6 @@ def test_a_client_that_disconnects_mid_upload_cancels_the_route_before_it_sees_t
 
 # Environment-specific bearer-token checks, to be converted separately, by how many each file registers.
 _ALLOWED_DECORATED_MIDDLEWARE = {
-    "resources_servers/osworld/app.py": 1,
     "resources_servers/osworld/worker.py": 1,
 }
 

@@ -15,6 +15,7 @@
 """Part A: the judge grades only the LAST assistant message item, not the concatenation
 of every assistant message (the old Response.output_text behavior, wrong ~49% of the time)."""
 
+from environment_servers.browsecomp_advanced_harness.app import _last_assistant_text
 from nemo_gym.core import (
     NeMoGymFunctionCallOutput,
     NeMoGymResponse,
@@ -22,7 +23,6 @@ from nemo_gym.core import (
     NeMoGymResponseOutputMessage,
     NeMoGymResponseOutputText,
 )
-from resources_servers.browsecomp_advanced_harness.app import _last_assistant_text
 
 
 def _msg(text: str) -> NeMoGymResponseOutputMessage:

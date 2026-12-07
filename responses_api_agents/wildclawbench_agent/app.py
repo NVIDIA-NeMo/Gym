@@ -24,7 +24,7 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     SimpleResponsesAPIAgent,
 )
-from nemo_gym.config import get_first_server_config_dict, get_global_config_dict
+from nemo_gym.config import EnvironmentServerRef, get_first_server_config_dict, get_global_config_dict
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, current_model_sampling_segment
 from nemo_gym.trajectory import AgentObservationBundle, ObservationGap
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -32,22 +32,23 @@ from responses_api_agents.openclaw_agent.app import openclaw_session_conversatio
 from responses_api_agents.openclaw_agent.observability import build_openclaw_observations
 from responses_api_agents.wildclawbench_agent.execution import (
     ExecutionConfig,
-    NativeProcess,
     episode_output,
     execution_key_for_episode,
-    image_identity,
     read_lease,
 )
+from responses_api_agents.wildclawbench_agent.workspace import NativeWorkspace
 
 
 class WildClawConfig(BaseResponsesAPIAgentConfig, ExecutionConfig):
-    """The native harness has one trusted-host execution mode."""
+    """The native harness uses the configured Environment Server on its trusted host."""
+
+    workspace_environment: EnvironmentServerRef
 
 
 @dataclass
 class WildClawSession(AgentSessionState):
     output: Path
-    process: NativeProcess
+    workspace: NativeWorkspace
     lease: dict
     task: asyncio.Task | None = None
     activation_request: NeMoGymResponseCreateParamsNonStreaming | None = None
@@ -90,9 +91,10 @@ class WildClawAgent(SimpleResponsesAPIAgent):
             "task_id"
         ] != body.task_id.model_dump(mode="json"):
             raise AgentSessionConflictError("Native lease belongs to another episode or task")
-        if self._image_identity is None:
-            self._image_identity = image_identity(execution)
         output = episode_output(execution, key)
+        workspace = NativeWorkspace(self.server_client, self.config.workspace_environment.name, output)
+        if self._image_identity is None:
+            self._image_identity = (await workspace.request("image"))["image"]
         binding = dict(agent_session_id=body.agent_session_id, episode_id=lease["episode_id"])
         try:
             with (output / "agent_binding.json").open("x") as stream:
@@ -126,7 +128,7 @@ class WildClawAgent(SimpleResponsesAPIAgent):
         return WildClawSession(
             request=body.model_copy(deep=True),
             output=output,
-            process=NativeProcess(execution, output, self._image_identity),
+            workspace=workspace,
             lease=lease,
         )
 
@@ -165,7 +167,7 @@ class WildClawAgent(SimpleResponsesAPIAgent):
 
     async def _activate(self, state: WildClawSession) -> NeMoGymResponse:
         async with self._semaphore:
-            result = await state.process.invoke("agent", int(state.lease["metadata"]["timeout_seconds"]) + 900)
+            result = await state.workspace.request("agent")
         events = result.get("events", [])
         conversation = openclaw_session_conversation(events)
         state.observations = build_openclaw_observations(
@@ -203,7 +205,7 @@ class WildClawAgent(SimpleResponsesAPIAgent):
                     await asyncio.shield(state.task)
                 except (asyncio.CancelledError, Exception):
                     pass
-            await state.process.stop()
+            await state.workspace.request("stop")
         # A killed worker without its native finally receipt is inconclusive until the Resources owner confirms
         # container cleanup. Keep state on failure so a later close can consume that owner's cleanup receipt.
         if (state.output / "agent_started.json").exists():

@@ -16,6 +16,7 @@ def make_agent(tmp_path: Path, worker_python: str) -> WildClawAgent:
     """Build the real agent while replacing startup policy/image inspection."""
     config = WildClawConfig(
         name="wildclaw_agent",
+        workspace_environment={"type": "environment_servers", "name": "native_owner"},
         host="127.0.0.1",
         port=0,
         entrypoint="app.py",
@@ -53,6 +54,38 @@ def make_agent(tmp_path: Path, worker_python: str) -> WildClawAgent:
         return agent
 
 
+def make_owner(agent, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from environment_servers.wildclawbench.app import NativeConfig, WildClawWorkspaces
+    from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
+    from responses_api_agents.wildclawbench_agent.execution import ExecutionConfig
+
+    monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "fixture-owner")
+    with patch("environment_servers.wildclawbench.app.image_identity", return_value="sha256:" + "a" * 64):
+        owner = WildClawWorkspaces(
+            config=NativeConfig(
+                name="native_owner",
+                host="127.0.0.1",
+                port=2,
+                entrypoint="app.py",
+                execution=ExecutionConfig.model_validate(agent.config.model_dump()),
+            ),
+            server_client=agent.server_client,
+        )
+
+    async def dispatch(*, server_name, url_path, headers, **options):
+        assert server_name == "native_owner" and headers["Authorization"] == "Bearer fixture-owner"
+        assert options["_resend_after_disconnect"] is False
+        _, key, operation = url_path.strip("/").split("/")
+        result = await owner.stage(key, operation)
+        import json
+
+        return SimpleNamespace(ok=True, read=AsyncMock(return_value=json.dumps(result).encode()))
+
+    return owner, dispatch
+
+
 def make_pipeline(tmp_path, worker_python, monkeypatch):
     """Exercise the actual Environment/Resources/Agent lifecycle with a local worker fixture.
 
@@ -83,13 +116,18 @@ def make_pipeline(tmp_path, worker_python, monkeypatch):
         WildClawAgent, "resolve_model_base_url", lambda self, name, rollout: f"http://localhost/rollouts/{rollout}/v1"
     )
     execution = ExecutionConfig.model_validate(agent.config.model_dump())
-    with patch("resources_servers.wildclawbench.app.image_identity", return_value=agent._image_identity):
-        resources = WildClawResources(
-            config=WildClawResourcesConfig(
-                name="wildclaw_resources", host="127.0.0.1", port=1, entrypoint="app.py", execution=execution
-            ),
-            server_client=agent.server_client,
-        )
+    _, dispatch = make_owner(agent, monkeypatch)
+    resources = WildClawResources(
+        config=WildClawResourcesConfig(
+            name="wildclaw_resources",
+            host="127.0.0.1",
+            port=1,
+            entrypoint="app.py",
+            execution=execution,
+            workspace_environment=agent.config.workspace_environment,
+        ),
+        server_client=agent.server_client,
+    )
 
     def lease(config, key, metadata, prompt, episode, task):
         output = episode_output(config, key)
@@ -114,6 +152,8 @@ def make_pipeline(tmp_path, worker_python, monkeypatch):
     jars = {}
 
     async def post(server_name, url_path, **kwargs):
+        if server_name == "native_owner":
+            return await dispatch(server_name=server_name, url_path=url_path, **kwargs)
         calls.append(url_path)
         body = kwargs["json"]
         if hasattr(body, "model_dump"):

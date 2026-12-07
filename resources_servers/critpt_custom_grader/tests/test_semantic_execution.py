@@ -8,9 +8,9 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
+from environment_servers.critpt_custom_grader.app import CritPtCustomGraderConfig, CritPtWorkspaces
 from nemo_gym.client import ServerClient
 from resources_servers.critpt_custom_grader import runner
-from resources_servers.critpt_custom_grader.app import CritPtCustomGraderConfig, CritPtCustomGraderServer
 from resources_servers.critpt_custom_grader.execution import ExecutionPolicy, Grader, build_compare_job, build_run_job
 from resources_servers.critpt_custom_grader.reference_cache import ReferenceCache
 from resources_servers.critpt_custom_grader.runner import validate_job
@@ -103,7 +103,7 @@ async def test_server_startup_propagates_its_registry_to_the_grader():
         startup_probe=False,
     )
     provider = ScriptedProvider(happy_script())
-    server = CritPtCustomGraderServer(config=configured, server_client=MagicMock(spec=ServerClient))
+    server = CritPtWorkspaces(config=configured, server_client=MagicMock(spec=ServerClient))
     server._provider = provider
     try:
         await server.startup()

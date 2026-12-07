@@ -51,7 +51,7 @@ session-based configuration, the collector calls Environment Server `/run`: seed
 seed the agent, call its rollout-prefixed `/v1/responses`, close the agent, verify, then close Resources. Prepared
 flat rows use `single_agent_turn_legacy`, an input/output adapter over `single_agent_turn`.
 This composition is benchmark-independent: Environment Server owns the episode sequence.
-For tasks with a Resources-owned sandbox, the harness borrows that sandbox.
+The Environment Server creates and closes the workspace that Codex borrows.
 The adapter converts row formats; execution uses Resources/Agent session APIs. Collection
 does not call the agent's compatibility `/run`. No additional materializer is needed.
 Pass the same configuration to startup and `--no-serve` collection; collection does not
@@ -532,7 +532,7 @@ A session requires a workspace grant from its Environment Server. The server cre
 can lend the same workspace to a verifier after the harness closes. The swappable benchmark profile supplies
 provider and image defaults to the Environment Server at config resolution.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model server's host;
+`network_access: model_only` limits the task workspace's egress to the model server's host;
 `model_and_tools` also allows the host of each MCP grant. Each allowed host is open on every port. The
 OpenSandbox policy is set when the sandbox is created, so a session that borrows a task sandbox rejects any value
 other than `inherit` (the default, the provider's network), and it cannot be combined with

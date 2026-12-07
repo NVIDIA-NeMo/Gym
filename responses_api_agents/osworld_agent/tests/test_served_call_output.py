@@ -15,16 +15,16 @@ from unittest.mock import patch
 
 import pytest
 
+from environment_servers.osworld_trial.app import (
+    OSWorldRunRequest,
+    _build_messages_model_fn,
+    _build_response,
+)
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.models.token_capture.completion import completion_items, output_item_fingerprint
 from nemo_gym.trajectory import TrajectoryRecord
-from responses_api_agents.osworld_agent.app import (
-    OSWorldRunRequest,
-    _build_messages_model_fn,
-    _build_response,
-)
 
 
 _WRAP = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=True)

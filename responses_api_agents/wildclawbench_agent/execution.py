@@ -4,23 +4,21 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
 import re
 import shlex
-import signal
 import socket
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Literal
 
-import anyio
 from pydantic import BaseModel, Field, model_validator
 
 from nemo_gym.config import ModelServerRef
+from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
 from responses_api_agents.wildclawbench_agent.data import digest, task_spec, verify_source, workspace_digest
 
 
@@ -128,73 +126,10 @@ def create_lease(config: ExecutionConfig, key: str, metadata: dict, prompt: str,
     return output
 
 
-class NativeProcess:
-    """Run a bounded native stage; the resources owner, not this process, owns its container."""
-
-    def __init__(self, config: ExecutionConfig, output: Path, image: str):
-        self.config, self.output, self.image = config, output, image
-        self.process: asyncio.subprocess.Process | None = None
-
-    async def stop(self) -> None:
-        if self.process is None or self.process.returncode is not None:
-            return
-        try:
-            os.killpg(self.process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(self.process.wait(), timeout=45)
-        except TimeoutError:
-            try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await asyncio.wait_for(self.process.wait(), timeout=10)
-
-    async def invoke(self, stage: str, timeout: float) -> dict:
-        if stage not in {"agent", "verify", "cleanup"}:
-            raise ValueError("Unknown native stage")
-        config_file = self.output / "worker.json"
-        if not config_file.exists() and stage == "cleanup":
-            return {}
-        env = worker_environment(self.config, self.output)
-        if self.config.sandbox_runtime == "docker":
-            env["DOCKER_IMAGE"] = self.image
-        command = [
-            self.config.worker_python,
-            "-m",
-            "responses_api_agents.wildclawbench_agent.worker",
-            str(config_file),
-            "--" + stage,
-        ]
-        with (self.output / ("worker-" + stage + ".log")).open("a") as log:
-            if self.process is not None and self.process.returncode is None:
-                raise RuntimeError("Another native stage is still running")
-            self.process = None
-            launch = asyncio.create_task(
-                asyncio.create_subprocess_exec(*command, env=env, stdout=log, stderr=log, start_new_session=True)
-            )
-            try:
-                self.process = await asyncio.shield(launch)
-                await asyncio.wait_for(self.process.wait(), timeout=timeout)
-            finally:
-                with anyio.CancelScope(shield=True):
-                    # Cancellation can arrive after the OS child starts but before asyncio returns its handle.
-                    # Finish acquiring that handle before stop; otherwise close could leave an unowned worker.
-                    if self.process is None:
-                        self.process = await asyncio.shield(launch)
-                    await self.stop()
-        if self.process.returncode:
-            raise RuntimeError(f"Native {stage} stage failed; inspect {self.output}")
-        if stage == "cleanup":
-            (self.output / "resources_closed.json").write_text('{"cleanup_confirmed":true}\n')
-            return {}
-        return json.loads((self.output / ("agent_result.json" if stage == "agent" else "result.json")).read_text())
-
-
 def worker_environment(config: ExecutionConfig, output: Path) -> dict[str, str]:
     """Keep cache/home mounts away from the host's home directories."""
     env = dict(os.environ)
+    env.pop(WORKSPACE_TRIAL_TOKEN_ENV, None)
     storage = output / "storage"
     for name, folder in {
         "XDG_CACHE_HOME": "cache",

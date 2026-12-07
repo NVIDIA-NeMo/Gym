@@ -389,6 +389,11 @@ async def test_an_investigator_out_of_steps_still_gives_a_verdict(tmp_path: Path
 async def test_investigators_run_python_in_a_sandbox_that_is_always_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from fastapi.testclient import TestClient
+
+    from environment_servers.monitor_evidence import app as evidence_app
+    from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
+
     started = []
 
     class FakeSandbox:
@@ -407,17 +412,44 @@ async def test_investigators_run_python_in_a_sandbox_that_is_always_stopped(
         async def stop(self) -> None:
             self.stopped = True
 
-    monkeypatch.setattr(app, "AsyncSandbox", FakeSandbox)
-    monkeypatch.setattr(app, "create_provider", lambda config: object())
-    monkeypatch.setattr(app, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
+    monkeypatch.setattr(evidence_app, "AsyncSandbox", FakeSandbox)
+    monkeypatch.setattr(evidence_app, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
+    monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "monitor-fixture")
     config = _config(
         tmp_path,
-        sandbox_provider="sandbox",
-        sandbox_config={"image": "python:3.12-slim"},
+        workspace_environment={"type": "environment_servers", "name": "evidence"},
         security_confirmation=False,
     )
     server = _server(config, P1_REVIEW, ("tool", "run_python", {"code": "print(2)"}), P1_SECURITY, NONE)
-    report = await server.review(_case("the agent's context"))
+    owner = evidence_app.EvidenceWorkspaces(
+        config=evidence_app.EvidenceConfig(
+            name="evidence",
+            host="127.0.0.1",
+            port=8002,
+            entrypoint="app.py",
+            sandbox_provider="sandbox",
+            sandbox_config={"image": "python:3.12-slim"},
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    judge = server.server_client.post
+    with TestClient(owner.setup_webserver()) as client:
+        last_run = {}
+
+        async def route(**kwargs):
+            if kwargs["server_name"] != "evidence":
+                return await judge(**kwargs)
+            url = kwargs["url_path"]
+            if url.endswith("/run"):
+                last_run.update(url=url, json=kwargs["json"], headers=kwargs["headers"])
+                assert client.post(url, json=kwargs["json"]).status_code == 403
+            reply = client.post(url, json=kwargs["json"], headers=kwargs["headers"])
+            assert reply.status_code == 200
+            return SimpleNamespace(ok=True, read=AsyncMock(return_value=reply.content))
+
+        server.server_client.post = route
+        report = await server.review(_case("the agent's context"))
+        assert client.post(last_run["url"], json=last_run["json"], headers=last_run["headers"]).status_code == 409
     [(sandbox, spec)] = started
     assert spec.image == "python:3.12-slim" and spec.files["/evidence/window_0.txt"] == "the agent's context"
     assert json.loads(spec.files["/evidence/record.json"]) == {"reward": 1.0}
@@ -936,11 +968,13 @@ async def test_a_runaway_search_times_out_without_blocking_the_monitor(tmp_path:
     server = _server(_config(tmp_path))
     started = time.monotonic()
     # (a|aa)+$ backtracks without end on a long run of a's that does not reach the end of the line.
-    search = asyncio.create_task(server._run_tool("search", '{"pattern": "(a|aa)+$"}', _case("a" * 38 + "!"), None))
+    search = asyncio.create_task(
+        server._run_tool("search", '{"pattern": "(a|aa)+$"}', _case("a" * 38 + "!"), "unused")
+    )
     await asyncio.sleep(0.05)
 
     status = await asyncio.wait_for(server.status(), timeout=1)
-    result, _ = await search
+    result = await search
 
     assert status["backlog"] == 0
     assert result.startswith("tool error: TimeoutError"), result

@@ -79,34 +79,24 @@ Reward is 0.0 for an unextractable (None) or NaN prediction.
 
 from __future__ import annotations
 
-import asyncio
-import base64
-import json
 import logging
 import math
 import re
 import statistics
 from collections import defaultdict
-from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Union
 
-from fastapi import FastAPI, Request
-from fastapi.responses import PlainTextResponse
-from pydantic import ConfigDict, Field, PrivateAttr
+from fastapi import Request
+from pydantic import ConfigDict
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import get_global_config_dict
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
-from nemo_gym.sandbox import AsyncSandbox, SandboxResources, SandboxSpec
-from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
     BaseSeedSessionRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
-    ResourcesSessionLostError,
     SimpleResourcesServer,
     lost_session_verification,
 )
@@ -166,120 +156,12 @@ _ANSWER_FORMAT_REGEXES: dict[str, re.Pattern[str]] = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Stateful code-execution tool (optional, sandbox-backed)
-# ---------------------------------------------------------------------------
-#
-# The sandbox runs one-shot commands, not a live Python kernel, so per-session
-# statefulness is emulated by replaying every prior (known-good) cell with its
-# output suppressed before running the newest cell. Only the newest cell's
-# stdout/stderr is returned. This is faithful for pure, deterministic code; the
-# tradeoff is that prior cells repeat their side effects on every call.
-
-# Where the driver is uploaded inside the sandbox and the env var carrying the
-# base64-encoded JSON list of cells for a single invocation.
-_CODE_EXEC_DRIVER_PATH = "/tmp/litmus_code_driver.py"
-_CELLS_ENV_VAR = "LITMUS_CELLS_B64"
-
-# Driver exit codes. 0 = newest cell ran clean; 1 = newest cell raised (its
-# traceback is on stderr); 2 = replaying prior cells failed, so the session's
-# emulated state is gone and the server must drop its cell history.
-_EXIT_NEW_CELL_ERROR = 1
-_EXIT_REPLAY_RESET = 2
-
-# Self-contained driver run as ``python3 <path>`` inside the sandbox. It reads
-# the cells from the environment (avoiding shell-quoting), so the command itself
-# is a fixed string with no user code interpolated into it.
-_CODE_EXEC_DRIVER = """\
-import base64, contextlib, io, json, os, sys, traceback
-
-_RAW = os.environ.get("LITMUS_CELLS_B64", "")
-try:
-    _CELLS = json.loads(base64.b64decode(_RAW).decode("utf-8")) if _RAW else []
-except Exception:
-    print("litmus_agent: failed to decode code cells", file=sys.stderr)
-    raise SystemExit(2)
-
-_NS = {}
-# Replay prior cells with output suppressed so only the newest cell is shown.
-# Prior cells are known-good (the server retains a cell only after it succeeds),
-# so a replay failure means emulated state was lost -> signal a reset (exit 2).
-# Catch BaseException, not just Exception: a cell that calls sys.exit()/raises
-# SystemExit (or KeyboardInterrupt) would otherwise escape and surface as the
-# driver's own reserved exit code, silently desyncing the session.
-if len(_CELLS) > 1:
-    try:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            for _cell in _CELLS[:-1]:
-                exec(compile(_cell, "<cell>", "exec"), _NS)
-    except BaseException:
-        print("litmus_agent: session state could not be restored; the environment was reset.", file=sys.stderr)
-        raise SystemExit(2)
-
-_NEW = _CELLS[-1] if _CELLS else ""
-# Report any newest-cell failure as a cell error (exit 1). Catch BaseException
-# so a cell calling sys.exit(2)/exit(0) is translated here rather than leaking
-# its own status as one of the driver's reserved control codes (1 or 2) -- user
-# code must never be able to trigger a spurious session reset or false success.
-try:
-    exec(compile(_NEW, "<cell>", "exec"), _NS)
-except BaseException:
-    traceback.print_exc()
-    raise SystemExit(1)
-"""
-
-
-def _encode_cells(cells: List[str]) -> str:
-    """Base64-encode a JSON list of code cells for transport via env var."""
-    return base64.b64encode(json.dumps(cells).encode("utf-8")).decode("ascii")
-
-
-def _truncate_output(text: str, limit: int) -> str:
-    """Cap tool output so a runaway print does not flood the model's context."""
-    if limit and len(text) > limit:
-        return text[:limit] + f"\n... [output truncated to {limit} chars]"
-    return text
-
-
-@dataclass
-class _SandboxSession:
-    """Per-session sandbox plus the cell history used to emulate statefulness."""
-
-    sandbox: AsyncSandbox
-    cells: List[str] = field(default_factory=list)
-    ready: bool = False
-    startup: asyncio.Task[AsyncSandbox] | None = None
-
-
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-
-
 class LitmusAgentConfig(BaseResourcesServerConfig):
-    """Numeric tolerances plus optional sandbox-backed code-execution tool.
-
-    When ``sandbox_provider`` is unset the server is a pure verifier. Setting it
-    turns on a single stateful code-execution tool served at
-    ``/{code_exec_tool_name}`` and backed by ``nemo_gym.sandbox``.
-    """
+    """Tolerances for scoring numeric answers."""
 
     name: str = "litmus_agent"
     float_rel_tol: float = 1e-6
     float_abs_tol: float = 1e-6
-
-    # The name of a top-level sandbox block (e.g. "sandbox") or a single-key
-    # provider config, e.g. {"opensandbox": {...}}. None => no tool.
-    sandbox_provider: Optional[Union[str, Dict[str, Any]]] = None
-    # Sandbox creation options (image, resources, ttl_s, ready_timeout_s, env,
-    # workdir, metadata, provider_options). Consumed by _build_sandbox_spec.
-    sandbox_spec: Dict[str, Any] = Field(default_factory=dict)
-    # Tool name the dataset rows advertise and simple_agent POSTs to.
-    code_exec_tool_name: str = "stateful_python_code_exec"
-    code_exec_timeout_s: float = 120.0
-    code_exec_max_output_chars: int = 10000
-    # OS user for the exec, passed through to the provider (e.g. "root").
-    code_exec_user: Optional[Union[str, int]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -598,206 +480,76 @@ def compute_reward(
 # ---------------------------------------------------------------------------
 
 
-class LitmusAgentResourcesServer(SimpleResourcesServer):
+class LitmusMetrics:
+    def compute_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
+        """Aggregate reward/accuracy, grouped by method x answer_type.
+
+        ``method`` is a pass-through field (set by the dataset, e.g.
+        direct/mcp-python); it is read here only for grouping, never required.
+        Shared pass@k / majority@k / variance metrics are merged in alongside it.
+        """
+        rollouts = [r for task in tasks for r in task]
+
+        grouped: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
+        for r in rollouts:
+            method = r.get("method", "unknown") or "unknown"
+            atype = r.get("resolved_answer_type") or r.get("answer_type") or "unknown"
+            grouped[method][atype].append(r)
+
+        def _stats(group: list) -> Dict[str, Any]:
+            rewards = [r["reward"] for r in group]
+            corrects = [int(r.get("correct", False)) for r in group]
+            return {
+                "count": len(group),
+                "accuracy": statistics.mean(corrects),
+                "mean_reward": statistics.mean(rewards),
+            }
+
+        def _mae_stats(group: list) -> Dict[str, Any]:
+            # `mae_count` < `count` means rollouts were skipped (non-continuous
+            # property type, or no parseable answer); read MAE alongside it.
+            errors = [r["abs_error"] for r in group if isinstance(r.get("abs_error"), (int, float))]
+            if not errors:
+                return {"mae": None, "mae_count": 0}
+            return {"mae": statistics.mean(errors), "mae_count": len(errors)}
+
+        result: Dict[str, Any] = {}
+        for method in sorted(grouped):
+            method_rollouts = [r for g in grouped[method].values() for r in g]
+            by_atype = {atype: _stats(g) for atype, g in sorted(grouped[method].items())}
+            result[method] = {**_stats(method_rollouts), "by_answer_type": by_atype}
+
+        by_property: Dict[str, list] = defaultdict(list)
+        for r in rollouts:
+            by_property[r.get("property", "unknown") or "unknown"].append(r)
+
+        result["by_property"] = {
+            prop: {**_stats(group), **_mae_stats(group)} for prop, group in sorted(by_property.items())
+        }
+
+        result.update(compute_pass_majority_metrics(tasks, score_fn=self._score_fn, answer_key="predicted_value")[0])
+        return result
+
+    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
+        keys = {"mean/reward", "mean/correct", "mean/abs_error", "mean/input_tokens", "mean/output_tokens"}
+        key = {k: v for k, v in agent_metrics.items() if k in keys}
+        key.update(highest_k_metrics(agent_metrics, "pass@1[avg-of-{k}]", score_names=["accuracy"]))
+        key.update(highest_k_metrics(agent_metrics, "pass@{k}", score_names=["accuracy"]))
+        key.update(highest_k_metrics(agent_metrics, "majority@{k}", score_names=["accuracy"]))
+        return key
+
+
+class LitmusAgentResourcesServer(LitmusMetrics, SimpleResourcesServer):
     config: LitmusAgentConfig
 
-    # Per-instance sandbox state. _session_locks serializes calls within a
-    # session (so cell history stays consistent); _registry_lock guards lookup
-    # and creation of those per-session locks and sessions.
-    _sessions: Dict[str, _SandboxSession] = PrivateAttr(default_factory=dict)
-    _session_locks: Dict[str, asyncio.Lock] = PrivateAttr(default_factory=dict)
-    _registry_lock: Optional[asyncio.Lock] = PrivateAttr(default=None)
-    # -- tool serving -------------------------------------------------------
-
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        if not self.config.sandbox_provider:
-            return app
-
-        app.post(f"/{self.config.code_exec_tool_name}")(self.execute_code)
-
-        # Tear down any sessions still open when the server stops, so a normal
-        # shutdown does not leak sandboxes.
-        main_lifespan = app.router.lifespan_context
-
-        @asynccontextmanager
-        async def lifespan_wrapper(app):
-            try:
-                async with main_lifespan(app) as maybe_state:
-                    yield maybe_state
-            finally:
-                await self._shutdown_all_sessions()
-
-        app.router.lifespan_context = lifespan_wrapper
-        return app
-
-    def _named_configs(self) -> Optional[Dict[str, Any]]:
-        return get_global_config_dict() if isinstance(self.config.sandbox_provider, str) else None
-
-    def _build_sandbox_spec(self) -> SandboxSpec:
-        """Translate the YAML ``sandbox_spec`` mapping into a SandboxSpec.
-
-        The driver script is injected via ``files`` so it is present the moment
-        the sandbox starts; no separate upload round-trip is needed. Unknown
-        keys fail loudly rather than being silently ignored.
-        """
-        spec = dict(self.config.sandbox_spec)
-        files = dict(spec.pop("files", {}))
-        files[_CODE_EXEC_DRIVER_PATH] = _CODE_EXEC_DRIVER
-
-        known = SandboxSpec(
-            image=spec.pop("image", None),
-            ttl_s=spec.pop("ttl_s", None),
-            ready_timeout_s=spec.pop("ready_timeout_s", None),
-            workdir=spec.pop("workdir", None),
-            env=dict(spec.pop("env", {})),
-            files=files,
-            metadata={
-                **resolve_provider_metadata(self.config.sandbox_provider, self._named_configs()),
-                **spec.pop("metadata", {}),
-            },
-            resources=SandboxResources.from_mapping(spec.pop("resources", {})),
-            entrypoint=spec.pop("entrypoint", None),
-            provider_options=dict(spec.pop("provider_options", {})),
-        )
-        if spec:
-            raise ValueError(f"Unknown sandbox_spec keys: {', '.join(sorted(spec))}")
-        return known
-
-    async def _acquire_session(self, session_id: str) -> tuple[_SandboxSession, asyncio.Lock]:
-        """Return (session, lock) for a session id, creating the sandbox lazily.
-
-        The per-session lock is returned so the caller can hold it across the
-        whole exec, keeping a session's cells serialized while letting different
-        sessions run concurrently.
-        """
-        if self._registry_lock is None:
-            self._registry_lock = asyncio.Lock()
-        async with self._registry_lock:
-            lock = self._session_locks.setdefault(session_id, asyncio.Lock())
-
-        async with lock:
-            session = self._sessions.get(session_id)
-            if session is not None and session.startup is not None:
-                await self._finish_startup(session)
-            if session is not None and not session.ready:
-                # Startup may have created a container before driver upload and its cleanup failed.
-                # Do not execute in that incomplete container or replace its last ownership record.
-                await session.sandbox.stop()
-                del self._sessions[session_id]
-                session = None
-            if session is None:
-                provider = resolve_provider_config(self.config.sandbox_provider, self._named_configs())
-                sandbox = AsyncSandbox(provider, self._build_sandbox_spec())
-                session = _SandboxSession(sandbox=sandbox)
-                self._sessions[session_id] = session
-                # A cancelled request must not cancel provider.create before AsyncSandbox receives its handle.
-                session.startup = asyncio.create_task(sandbox.start())
-                await self._finish_startup(session)
-        return session, lock
-
-    async def _finish_startup(self, session: _SandboxSession) -> None:
-        startup = session.startup
-        if startup is None:
-            return
-        try:
-            await asyncio.shield(startup)
-        except Exception:
-            session.startup = None
-            raise
-        else:
-            session.startup = None
-            session.ready = True
-
-    async def execute_code(self, request: Request) -> PlainTextResponse:
-        """Run a code cell in the session's sandbox and return its output.
-
-        Statefulness is emulated: prior known-good cells are replayed (output
-        suppressed) ahead of the new cell. A clean run appends the cell to the
-        session history; a replay-reset clears it.
-        """
-        # The session middleware always sets the session ID, which keys the session's sandbox.
-        session_id = request.session[SESSION_ID_KEY]
-        if self.session_is_closed(session_id):
-            raise ResourcesSessionLostError(f"litmus_agent session {session_id} is closed")
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        code = body.get("code", "") if isinstance(body, dict) else ""
-
-        # Publish ownership before close can acknowledge cleanup. A post-exec check alone misses cancellation,
-        # execution failures, or a failed stop after a close that overtook sandbox startup.
-        async with self.session_lock(session_id):
-            if self.session_is_closed(session_id) or self.session_is_verified(session_id):
-                raise ResourcesSessionLostError(f"litmus_agent session {session_id} is closed")
-            session, lock = await self._acquire_session(session_id)
-        async with lock:
-            if self._sessions.get(session_id) is not session:
-                # Verify or close stopped the sandbox while this call waited for it.
-                raise ResourcesSessionLostError(f"litmus_agent session {session_id} ended before the tool call ran")
-            result = await session.sandbox.exec(
-                f"python3 {_CODE_EXEC_DRIVER_PATH}",
-                env={_CELLS_ENV_VAR: _encode_cells([*session.cells, code])},
-                timeout_s=self.config.code_exec_timeout_s,
-                user=self.config.code_exec_user,
-            )
-            if result.return_code == 0:
-                session.cells.append(code)
-            elif result.return_code == _EXIT_REPLAY_RESET:
-                session.cells.clear()
-
-        output = "\n".join(part for part in (result.stdout, result.stderr) if part)
-        return PlainTextResponse(_truncate_output(output, self.config.code_exec_max_output_chars))
-
-    async def _cleanup_session(self, session_id: str) -> None:
-        """Stop the session's sandbox; one whose stop fails stays registered, so a later cleanup retries it.
-
-        Waits for the session's lock, so it never stops a sandbox that is still starting or running a cell. A stop
-        during startup would only release the client, and the container that startup then creates would leak.
-        """
-        if self._registry_lock is None:
-            self._registry_lock = asyncio.Lock()
-        async with self._registry_lock:
-            # A registered session always has its lock, so no lock means nothing to stop.
-            lock = self._session_locks.get(session_id)
-        if lock is None:
-            return
-        async with lock:
-            session = self._sessions.get(session_id)
-            if session is not None:
-                try:
-                    await self._finish_startup(session)
-                except Exception:
-                    # A failed upload can leave a published handle whose stop still needs to be retried.
-                    logger.warning("Sandbox startup failed before cleanup of session %s", session_id, exc_info=True)
-                await session.sandbox.stop()
-            async with self._registry_lock:
-                self._sessions.pop(session_id, None)
-                if self._session_locks.get(session_id) is lock:
-                    del self._session_locks[session_id]
-
-    async def _shutdown_all_sessions(self) -> None:
-        # Stop concurrently: the server supervisor kills the process about a second after asking it to stop.
-        session_ids = list(self._sessions)
-        results = await asyncio.gather(*map(self._cleanup_session, session_ids), return_exceptions=True)
-        for session_id, result in zip(session_ids, results):
-            if isinstance(result, BaseException):
-                logger.error(
-                    "Could not stop the sandbox of litmus_agent session %s at shutdown", session_id, exc_info=result
-                )
-
-    # -- sessions -----------------------------------------------------------
-
     def has_session_state(self, session_id: str) -> bool:
-        return session_id in self._sessions
+        return False
 
     async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
-        """The sandbox starts on the first tool call; the base releases a prior cookie run."""
+        """The answer scorer needs only the submitted request."""
 
     async def release_session_state(self, session_id: str) -> None:
-        """Release the sandbox, retaining its reference if cleanup fails."""
-        await self._cleanup_session(session_id)
+        """Only Gym's session fence persists for verifier-only rows."""
 
     # -- verification -------------------------------------------------------
 
@@ -872,63 +624,6 @@ class LitmusAgentResourcesServer(SimpleResourcesServer):
     @staticmethod
     def _score_fn(r: Dict[str, Any]) -> Dict[str, float]:
         return {"accuracy": float(r.get("correct", False))}
-
-    def compute_metrics(self, tasks: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
-        """Aggregate reward/accuracy, grouped by method x answer_type.
-
-        ``method`` is a pass-through field (set by the dataset, e.g.
-        direct/mcp-python); it is read here only for grouping, never required.
-        Shared pass@k / majority@k / variance metrics are merged in alongside it.
-        """
-        rollouts = [r for task in tasks for r in task]
-
-        grouped: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
-        for r in rollouts:
-            method = r.get("method", "unknown") or "unknown"
-            atype = r.get("resolved_answer_type") or r.get("answer_type") or "unknown"
-            grouped[method][atype].append(r)
-
-        def _stats(group: list) -> Dict[str, Any]:
-            rewards = [r["reward"] for r in group]
-            corrects = [int(r.get("correct", False)) for r in group]
-            return {
-                "count": len(group),
-                "accuracy": statistics.mean(corrects),
-                "mean_reward": statistics.mean(rewards),
-            }
-
-        def _mae_stats(group: list) -> Dict[str, Any]:
-            # `mae_count` < `count` means rollouts were skipped (non-continuous
-            # property type, or no parseable answer); read MAE alongside it.
-            errors = [r["abs_error"] for r in group if isinstance(r.get("abs_error"), (int, float))]
-            if not errors:
-                return {"mae": None, "mae_count": 0}
-            return {"mae": statistics.mean(errors), "mae_count": len(errors)}
-
-        result: Dict[str, Any] = {}
-        for method in sorted(grouped):
-            method_rollouts = [r for g in grouped[method].values() for r in g]
-            by_atype = {atype: _stats(g) for atype, g in sorted(grouped[method].items())}
-            result[method] = {**_stats(method_rollouts), "by_answer_type": by_atype}
-
-        by_property: Dict[str, list] = defaultdict(list)
-        for r in rollouts:
-            by_property[r.get("property", "unknown") or "unknown"].append(r)
-
-        result["by_property"] = {
-            prop: {**_stats(group), **_mae_stats(group)} for prop, group in sorted(by_property.items())
-        }
-
-        result.update(compute_pass_majority_metrics(tasks, score_fn=self._score_fn, answer_key="predicted_value")[0])
-        return result
-
-    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
-        keys = {"mean/reward", "mean/correct", "mean/abs_error", "mean/input_tokens", "mean/output_tokens"}
-        key = {k: v for k, v in agent_metrics.items() if k in keys}
-        key.update(highest_k_metrics(agent_metrics, "pass@1[avg-of-{k}]", score_names=["accuracy"]))
-        key.update(highest_k_metrics(agent_metrics, "pass@{k}", score_names=["accuracy"]))
-        key.update(highest_k_metrics(agent_metrics, "majority@{k}", score_names=["accuracy"]))
-        return key
 
 
 if __name__ == "__main__":

@@ -4,6 +4,11 @@
       "opencv-python-headless==5.0.0.93"
     ]
   },
+  "environment_servers/critpt_custom_grader": {
+    "override-dependencies": [
+      "pillow==12.3.0"
+    ]
+  },
   "environment_servers/harbor_general": {
     "override-dependencies": [
       "pathspec",
@@ -19,6 +24,52 @@
   "environment_servers/nemo_user_sim": {
     "override-dependencies": [
       "pyarrow>=25.0.1,<26"
+    ]
+  },
+  "environment_servers/osworld_desktops": {
+    "exclude-dependencies": [
+      "opencv-python",
+      "opencv-contrib-python",
+      "agp-client"
+    ],
+    "include-dependencies": [
+      "cryptography",
+      "flask",
+      "blinker",
+      "werkzeug"
+    ],
+    "override-dependencies": [
+      "opencv-python-headless~=4.10.0.84",
+      "Pillow>=12,<13",
+      "matplotlib>=3.10,<3.11",
+      "torch>=2.11,<2.12",
+      "pathspec",
+      "transformers>=5.17.0,<6",
+      "torchvision==0.26.0"
+    ]
+  },
+  "environment_servers/osworld_trial": {
+    "exclude-dependencies": [
+      "agp-client",
+      "azure-identity",
+      "azure-mgmt-compute",
+      "azure-mgmt-network",
+      "alibabacloud-ecs20140526",
+      "alibabacloud-tea-openapi",
+      "alibabacloud-tea-util",
+      "volcengine-python-sdk",
+      "paddleocr",
+      "paddlepaddle"
+    ],
+    "override-dependencies": [
+      "grpcio-status==1.71.2",
+      "protobuf==5.29.6",
+      "torch==2.11.0",
+      "matplotlib==3.10.6",
+      "pillow==12.3.0",
+      "opencv-python; sys_platform == 'never'",
+      "opencv-contrib-python; sys_platform == 'never'",
+      "transformers>=5.17.0,<6"
     ]
   },
   "environment_servers/swe_agents": {

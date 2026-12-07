@@ -21,7 +21,8 @@ async def assert_real_verifier_reply_preserves_the_original_judge_model_cause(tm
 
     attempts = judge_module.JUDGE_CALL_MAX_ATTEMPTS
     monkeypatch.setattr(judge_module, "_judge_retry_wait_s", lambda attempt: 0)
-    module = import_module(f"resources_servers.{adapter}.app")
+    service = "environment_servers" if adapter == "browsecomp_advanced_harness" else "resources_servers"
+    module = import_module(f"{service}.{adapter}.app")
     fixtures = import_module(f"resources_servers.{adapter}.tests.test_app")
     model_error = NgFailureEvent(
         boundary="model",
@@ -148,7 +149,7 @@ async def assert_browsecomp_received_unparseable_verdict_keeps_zero_and_transpor
 ):
     from tests.unit_tests.rollouts.test_rollout_collection import FakeResponse
 
-    module = import_module("resources_servers.browsecomp_advanced_harness.app")
+    module = import_module("environment_servers.browsecomp_advanced_harness.app")
     fixtures = import_module("resources_servers.browsecomp_advanced_harness.tests.test_app")
     factory = fixtures.TestApp()
     config = fixtures.TestApp.config.__wrapped__(factory)

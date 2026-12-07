@@ -1,8 +1,7 @@
 # Pi Agent
 
 Pi runs the [Pi CLI](https://github.com/earendil-works/pi) inside the task sandbox supplied
-by the benchmark's Resources Server. The Environment Server coordinates setup, agent execution,
-verification, and cleanup. Pi borrows the sandbox and runs its own model/tool loop there.
+by the Environment Server, which creates the workspace before setup and closes it after verification. Pi borrows the sandbox and runs its own model/tool loop there.
 
 [configs/pi_agent.yaml](configs/pi_agent.yaml) is the default agent configuration. Benchmark
 and agent settings are independent; the run configuration connects them through the
@@ -61,7 +60,7 @@ session-based configuration, the collector calls Environment Server `/run`: seed
 seed the agent, call its rollout-prefixed `/v1/responses`, close the agent, verify, then close Resources. Prepared
 flat rows use `single_agent_turn_legacy`, an input/output adapter over `single_agent_turn`.
 This composition is benchmark-independent: Environment Server owns the episode sequence.
-For tasks with a Resources-owned sandbox, the harness borrows that sandbox.
+The harness borrows its task workspace from the Environment Server.
 The adapter converts row formats; execution uses Resources/Agent session APIs. Collection
 does not call the agent's compatibility `/run`. No additional materializer is needed.
 Pass the same configuration to startup and `--no-serve` collection; collection does not
@@ -100,7 +99,7 @@ benchmark whose Resources server serves its tools over direct HTTP does not pair
 ## Runtime and model requirements
 
 Use `pi_version: "1.5.2"` with a Gym `model_server`. Set `pi_version: "latest"` to resolve an exact release once at Gym startup. Wrapped presets take the setting under `agent_kwargs`.
-For a Resources-owned task sandbox, supply direct `SandboxAccess` with an absolute
+For a Environment Server workspace, supply direct `SandboxAccess` with an absolute
 task working directory. The Environment Server supplies the workspace grant during seed.
 Pi's `resources_server` setting is required
 only for its compatibility `/run`, not agent sessions.
@@ -237,8 +236,7 @@ The supervisor and the runner above Pi are bash scripts, so a task agent's
 Harness execution uses `nemo_gym.agents.utils.sandbox_session.SandboxSession`, shared with Hermes.
 The adapter stages its worker input and collects its own output. The shared session
 uploads the supervisor at activation and owns its control files and log access; the common lifecycle
-confirms process cleanup, captures artifacts, then releases the provider connection or
-owned sandbox. Concurrent closes share that work; missing evidence or failed release remains retryable,
+confirms process cleanup, captures artifacts, then disconnects from the borrowed workspace. Concurrent closes share that work; missing evidence or failed release remains retryable,
 and interrupted activations keep captured observations after session files are removed.
 `supervisor_client.py` handles controller-side launch/stop commands; `process_supervisor.sh`
 runs inside the sandbox. Benchmark Resources session identity/verdict state stays separate.
@@ -252,7 +250,7 @@ are rejected. A disconnected HTTP caller does not cancel Pi; session close owns 
 With several agent workers, session routing sends each session's requests to the worker that seeded it.
 Pi never falls back to a host CLI when sandbox setup
 fails. Calls without an agent session retain the local Pi behavior; they do not operate
-on the Resources-owned task sandbox.
+on the Environment Server workspace.
 
 Server startup does not install Pi on the host. Host installation happens only on the
 first local invocation. Sandbox sessions install their runtime during session initialization,
@@ -372,7 +370,7 @@ is local only; sandbox sessions use `sandbox_bash_timeout_seconds`. The dedicate
 instead and reject required HTTP tool grants rather than silently ignoring them.
 
 Calls without an agent session retain local CLI compatibility. They do not use the
-Resources-owned task sandbox. Configure a Gym `model_server`, or supply an explicit Pi provider
+Environment Server workspace. Configure a Gym `model_server`, or supply an explicit Pi provider
 configuration as below. The self-contained math example keeps its local execution settings.
 
 AnySWE, AnyTerminal, and HarnessAgent can continue forwarding their existing Responses

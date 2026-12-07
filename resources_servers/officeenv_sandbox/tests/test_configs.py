@@ -17,7 +17,7 @@ from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLega
 from nemo_gym.config import ROLLOUT_STOP_AGENT_TYPES, GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.sandbox import create_provider, resolve_provider_config
 from nemo_gym.sandbox.providers.opensandbox import provider as opensandbox_provider
-from resources_servers.officeenv_sandbox.app import OfficeEnvSandboxConfig
+from resources_servers.officeenv_sandbox.workspace import OfficeEnvSandboxConfig
 
 
 CONFIGS = "resources_servers/officeenv_sandbox/configs"
@@ -121,6 +121,8 @@ def test_a_sandbox_create_outlasts_its_request_and_readiness_wait(monkeypatch, c
     config = _compose(monkeypatch, CAPPED["pi-opensandbox"][0])
     monkeypatch.setattr(opensandbox_provider, "_BUDGET_WARNINGS", set())
     server = config["officeenv_sandbox_pi_resources_server"]["resources_servers"]["officeenv_sandbox"]
+    assert "sandbox_provider" not in server
+    server = config[server["workspace_environment"]["name"]]["environment_servers"]["officeenv_sandbox"]
     sandbox = OfficeEnvSandboxConfig(**server["sandbox_config"])
     spec = sandbox.spec(server["sandbox_provider"], image=sandbox.image, workdir=sandbox.workdir, named_configs=config)
     provider = create_provider(resolve_provider_config(server["sandbox_provider"], config))

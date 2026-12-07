@@ -25,6 +25,8 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.litmus_agent import app as litmus_app
+from environment_servers.litmus_agent.app import _CODE_EXEC_DRIVER_PATH, LitmusWorkspaceConfig, LitmusWorkspaces
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.sandbox import (
@@ -42,10 +44,8 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from nemo_gym.trajectory import grading_result_binding
-from resources_servers.litmus_agent import app as litmus_app
 from resources_servers.litmus_agent.app import (
     _ANSWER_FORMAT_REGEXES,
-    _CODE_EXEC_DRIVER_PATH,
     _DEFAULT_RULE,
     _SUPPORTED_ANSWER_TYPES,
     BOOL,
@@ -638,7 +638,7 @@ class _FakeRequest:
         return self._body
 
 
-def _make_sandbox_server(**config_overrides) -> LitmusAgentResourcesServer:
+def _make_sandbox_server(**config_overrides) -> LitmusWorkspaces:
     config_kwargs = dict(
         host="0.0.0.0",
         port=8080,
@@ -648,11 +648,11 @@ def _make_sandbox_server(**config_overrides) -> LitmusAgentResourcesServer:
         sandbox_spec={"image": "fake:latest"},
     )
     config_kwargs.update(config_overrides)
-    config = LitmusAgentConfig(**config_kwargs)
-    return LitmusAgentResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    config = LitmusWorkspaceConfig(**config_kwargs)
+    return LitmusWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
-async def _run_code(server: LitmusAgentResourcesServer, session_id: str, code: str) -> str:
+async def _run_code(server: LitmusWorkspaces, session_id: str, code: str) -> str:
     response = await server.execute_code(_FakeRequest(session_id=session_id, body={"code": code}))
     return response.body.decode()
 
@@ -879,7 +879,7 @@ class TestResourcesSessions:
 
     def test_verifier_only_config_releases_identity_and_masks_verify_after_close(self) -> None:
         server = _make_server()
-        assert not server.config.sandbox_provider
+        assert "/stateful_python_code_exec" not in server.setup_webserver().openapi()["paths"]
         client = TestClient(server.setup_webserver())
         assert client.post("/seed_session", json=_seed("rs-1")).status_code == 200
         assert server.session_identity("rs-1") is not None
@@ -901,14 +901,14 @@ class TestResourcesSessions:
         request = _FakeRequest("rs-1")
         await server.seed_session(ResourcesSeedSessionRequest.model_validate(_seed("rs-1")), request=request)
         stopped, release = asyncio.Event(), asyncio.Event()
-        original_cleanup = LitmusAgentResourcesServer._cleanup_session
+        original_cleanup = LitmusWorkspaces._cleanup_session
 
         async def delayed_cleanup(server, session_id):
             await original_cleanup(server, session_id)
             stopped.set()
             await asyncio.wait_for(release.wait(), timeout=5)
 
-        monkeypatch.setattr(LitmusAgentResourcesServer, "_cleanup_session", delayed_cleanup)
+        monkeypatch.setattr(LitmusWorkspaces, "_cleanup_session", delayed_cleanup)
         verification = asyncio.create_task(
             server._verify_and_cleanup(request, LitmusAgentVerifyRequest.model_validate(VERIFY_BODY))
         )
@@ -1447,3 +1447,67 @@ def test_base_verify_route_masks_judge_failure_and_releases_identity(monkeypatch
         assert response.json()["failure_kind"] == "judge_failed"
         assert server._session_episodes == {}
         assert server.session_is_verified("rs-1")
+
+
+def test_published_tool_keeps_cells_across_calls_until_the_environment_closes_it():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser, get_first_server_config_dict
+    from resources_servers.litmus_agent.workspace_app import LitmusToolInterfaceConfig, LitmusToolResourcesServer
+
+    cfg = OmegaConf.create(
+        {
+            "arithmetic": {
+                "resources_servers": {
+                    "litmus_agent": {
+                        "entrypoint": "app.py",
+                        "host": "127.0.0.1",
+                        "port": 8001,
+                        "code_exec_tool_name": "calculate",
+                        "sandbox_provider": {_LocalFakeProvider.name: {}},
+                        "sandbox_spec": {"image": "fake"},
+                    }
+                }
+            }
+        }
+    )
+    GlobalConfigDictParser().place_workspace_servers(cfg)
+    interface = get_first_server_config_dict(cfg, "arithmetic")
+    assert interface.entrypoint == "workspace_app.py" and "sandbox_provider" not in interface
+    name = interface.workspace_environment.name
+    settings = dict(get_first_server_config_dict(cfg, name))
+    settings["port"] = 8002
+    owner = LitmusWorkspaces(
+        config=LitmusWorkspaceConfig(name=name, **settings), server_client=MagicMock(spec=ServerClient)
+    )
+    with TestClient(owner.setup_webserver()) as private:
+
+        async def forward(*, server_name, url_path, cookies, headers, **kwargs):
+            assert server_name == name
+            private.cookies.clear()
+            if "data" in kwargs:
+                assert url_path == "/code_exec" and not kwargs["_resend_after_disconnect"]
+                result = private.post(url_path, content=kwargs["data"], headers=headers, cookies=cookies)
+            else:
+                result = private.post(url_path, json=kwargs["json"], headers=headers, cookies=cookies)
+            return SimpleNamespace(
+                status=result.status_code, headers=result.headers, read=AsyncMock(return_value=result.content)
+            )
+
+        relay = MagicMock(spec=ServerClient)
+        relay.post = forward
+        public = LitmusToolResourcesServer(
+            config=LitmusToolInterfaceConfig(name="arithmetic", **interface), server_client=relay
+        )
+        with TestClient(public.setup_webserver()) as client:
+            assert client.post("/seed_session", json=_seed("rs-1")).status_code == 200
+            assert client.post("/calculate", json={"code": "x = 7"}).status_code == 200
+            computed = client.post("/calculate", json={"code": "print(x + 2)"})
+            assert computed.status_code == 200 and computed.text.strip() == "9"
+            assert client.post("/verify", json=VERIFY_BODY).json()["reward"] == 1.0
+            assert not owner._sessions
+            assert client.post("/close_session", json=_close("rs-1")).status_code == 200
+            assert client.post("/calculate", json={"code": "print(x)"}).status_code == 404

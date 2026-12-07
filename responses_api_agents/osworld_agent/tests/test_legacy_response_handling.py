@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 
 import pytest
 
+from environment_servers.osworld_trial.app import OSWorldRunRequest, _build_response
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.models import ChatCompletionsConverter
@@ -17,7 +18,6 @@ from responses_api_agents.osworld_agent.adapter_agents import (
     NemotronV3NanoOmniAgent,
     normalize_nemotron_agent_options,
 )
-from responses_api_agents.osworld_agent.app import OSWorldRunRequest, _build_response
 
 
 GOOD = "## Action:\nClick.\n## Code:\n```python\npyautogui.click(0.5, 0.5)\n```"

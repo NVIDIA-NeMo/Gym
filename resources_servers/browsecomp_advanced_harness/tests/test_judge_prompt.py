@@ -21,11 +21,11 @@ because the reply then does not parse. These pin the pieces that carry that risk
 import os
 from unittest.mock import MagicMock
 
-from nemo_gym.client import ServerClient
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import ServerClient
 from resources_servers.browsecomp_advanced_harness.judge_prompt import JUDGE_PROMPT_TEMPLATE
 
 

@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from pydantic import ConfigDict, PrivateAttr
 
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest, EnvironmentServerRef
 from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
@@ -30,18 +30,18 @@ from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.openclaw_agent.app import openclaw_session_conversation
 from responses_api_agents.wildclawbench_agent.execution import (
     ExecutionConfig,
-    NativeProcess,
     create_lease,
     episode_output,
-    image_identity,
     publish_episode,
 )
 from responses_api_agents.wildclawbench_agent.metrics import benchmark_metrics
 from responses_api_agents.wildclawbench_agent.worker import failure_fields
+from responses_api_agents.wildclawbench_agent.workspace import NativeWorkspace
 
 
 class WildClawResourcesConfig(BaseResourcesServerConfig):
     execution: ExecutionConfig
+    workspace_environment: EnvironmentServerRef
 
 
 class WildClawSeedRequest(BaseSeedSessionRequest):
@@ -71,12 +71,7 @@ class WildClawResources(SimpleResourcesServer):
     grading_may_use_uninstrumented_model: ClassVar[bool] = True
     config: WildClawResourcesConfig
     seed_request_model = WildClawSeedRequest
-    _owned: dict[str, NativeProcess] = PrivateAttr(default_factory=dict)
-    _image_identity: str = PrivateAttr()
-
-    def model_post_init(self, context: object) -> None:
-        super().model_post_init(context)
-        self._image_identity = image_identity(self.config.execution)
+    _owned: dict[str, NativeWorkspace] = PrivateAttr(default_factory=dict)
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -115,7 +110,7 @@ class WildClawResources(SimpleResourcesServer):
         output = episode_output(self.config.execution, key)
         if (output / "lease.json").exists():
             raise ResourcesSessionConflictError("Native execution key already belongs to another resources session")
-        self._owned[session_id] = NativeProcess(self.config.execution, output, self._image_identity)
+        self._owned[session_id] = NativeWorkspace(self.server_client, self.config.workspace_environment.name, output)
         try:
             create_lease(
                 self.config.execution,
@@ -134,7 +129,7 @@ class WildClawResources(SimpleResourcesServer):
     async def release_session_state(self, session_id: str) -> None:
         process = self._owned.get(session_id)
         if process is not None:
-            await process.invoke("cleanup", 60)
+            await process.request("cleanup")
             if (process.output / "lease.json").is_file():
                 # A rejected agent seed may never write worker.json or allocate a native container.
                 (process.output / "resources_closed.json").write_text('{"cleanup_confirmed":true}\n')
@@ -175,7 +170,7 @@ class WildClawResources(SimpleResourcesServer):
                 body, json.loads((process.output / "agent_result.json").read_text()), self.config.execution.model_name
             )
             try:
-                native = await process.invoke("verify", 240)
+                native = await process.request("verify")
                 native.pop("events", None)
                 result.clear()
                 result.update(native)

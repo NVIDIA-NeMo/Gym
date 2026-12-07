@@ -13,6 +13,7 @@ Backends supply only tool behavior, whether a closing answer is required, and re
 import asyncio
 import json
 import logging
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
@@ -58,7 +59,7 @@ from resources_servers.partner_if.package import RepoPath
 from resources_servers.partner_if.receipt import masked_fields
 from resources_servers.partner_if.task_data import ToolBackendBundle
 from resources_servers.partner_if.tool_backend import ToolBackend, ToolCallError
-from resources_servers.partner_if.tool_sandbox import ToolSandboxConfig, ToolSandboxes, UnservedToolsError
+from resources_servers.partner_if.tool_sandbox import ToolSandboxConfig
 
 
 logger = logging.getLogger(__name__)
@@ -168,7 +169,41 @@ def _actor_input(params: dict[str, JsonValue]) -> dict[str, JsonValue]:
     return {key: normalized.get(key) for key in ("input", "instructions", "tools")}
 
 
-class MockToolsResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, SimpleResourcesServer):
+def task_catalog(
+    path: Path,
+) -> Iterator[tuple[dict[str, JsonValue], GradingContract, dict[str, dict[str, JsonValue]]]]:
+    """Read the configured task contracts and the tool schemas published to their actors."""
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        contract = GradingContract.model_validate(row["verifier_metadata"]["partner_if"])
+        advertised = {tool["name"]: tool for tool in row["responses_create_params"].get("tools") or []}
+        yield row, contract, advertised
+
+
+class MockToolCatalog:
+    def mcp_tools(self, harvested: list[MCPTool], catchall: Any) -> list[MCPTool]:
+        """Expose only backend tools; never lifecycle or grading routes."""
+        tools = {}
+        for task_id, served in self._tools.items():
+            for name, tool in served.items():
+                exposed = tool.get("parameters"), tool.get("description")
+                if tools.setdefault(name, exposed) != exposed:
+                    raise ValueError(f"Task {task_id} gives tool {name} another schema, but MCP exposes one per name")
+        return [
+            catchall.tool(name, parameters, description) for name, (parameters, description) in sorted(tools.items())
+        ]
+
+    def mcp_allowed_tools_for_session(self, seed_body: dict[str, Any]) -> list[str] | None:
+        try:
+            task_id = seed_body["verifier_metadata"]["partner_if"]["task_id"]
+        except (KeyError, TypeError):
+            return []
+        return sorted(self._tools.get(task_id, {}))
+
+
+class MockToolsResourcesServer(MockToolCatalog, PartnerIFGradingMixin, PartnerIFMetricsMixin, SimpleResourcesServer):
     # Episodes live in this process and are not exported, so a checkpoint restarts their rollouts.
     checkpoint_mode = "restart_only"
     checkpoint_verify = "wait"
@@ -177,7 +212,6 @@ class MockToolsResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, Sim
 
     config: MockToolsServerConfig
     _backend: ToolBackend | None = PrivateAttr(default=None)
-    _sandboxes: ToolSandboxes | None = PrivateAttr(default=None)
     _bundles: dict[str, ToolBackendBundle] = PrivateAttr(default_factory=dict)
     _tasks: dict[str, dict[str, JsonValue]] = PrivateAttr(default_factory=dict)
     _tools: dict[str, dict[str, dict[str, JsonValue]]] = PrivateAttr(default_factory=dict)
@@ -195,20 +229,13 @@ class MockToolsResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, Sim
         if self.config.backend is not None:
             self._backend = load_backend(self.config.backend)(self.config.fixture_path)
         else:
-            self._sandboxes = ToolSandboxes(
-                self.config.sandbox_provider, self.config.sandbox_config, server_name=self.config.name
-            )
-        for line in self.config.tasks_path.read_text().splitlines():
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            contract = GradingContract.model_validate(row["verifier_metadata"]["partner_if"])
+            self._configure_workspace_provider()
+        for row, contract, advertised in task_catalog(self.config.tasks_path):
             if contract.evidence_mode != "live_agent" or contract.task_id in self._tasks:
                 raise ValueError("Mock-tool tasks require unique IDs and live-agent contracts")
             for item in contract.checks:
                 resolve(item.verifier)  # An unknown verifier or invalid params fails here, not on every rollout.
             # A backend may serve a whole tool family; a task's actor can call only the tools it advertises.
-            advertised = {tool["name"]: tool for tool in row["responses_create_params"].get("tools") or []}
             if self._backend is not None:
                 served = self._backend.tools(row)
                 if unserved := advertised.keys() - set(served):
@@ -242,25 +269,6 @@ class MockToolsResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, Sim
         app.router.lifespan_context = stop_episodes_at_shutdown
         return app
 
-    def mcp_tools(self, harvested: list[MCPTool], catchall: Any) -> list[MCPTool]:
-        """Expose only backend tools; never lifecycle or grading routes."""
-        tools = {}
-        for task_id, served in self._tools.items():
-            for name, tool in served.items():
-                exposed = tool.get("parameters"), tool.get("description")
-                if tools.setdefault(name, exposed) != exposed:
-                    raise ValueError(f"Task {task_id} gives tool {name} another schema, but MCP exposes one per name")
-        return [
-            catchall.tool(name, parameters, description) for name, (parameters, description) in sorted(tools.items())
-        ]
-
-    def mcp_allowed_tools_for_session(self, seed_body: dict[str, Any]) -> list[str] | None:
-        try:
-            task_id = seed_body["verifier_metadata"]["partner_if"]["task_id"]
-        except (KeyError, TypeError):
-            return []
-        return sorted(self._tools.get(task_id, {}))
-
     def _contract(self, contract: GradingContract) -> dict[str, JsonValue]:
         row = self._tasks.get(contract.task_id)
         if row is None or contract_hash(contract) != contract_hash(
@@ -280,7 +288,7 @@ class MockToolsResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, Sim
             raise HTTPException(422, "Missing or invalid task contract") from error
         row = self._contract(contract)
         if (
-            self._sandboxes is not None
+            self.config.sandbox_provider is not None
             and body.task_data.get("tool_backend", row["tool_backend"]) != row["tool_backend"]
         ):
             raise ResourcesSessionConflictError("Task tool backend does not match the configured snapshot")
@@ -299,13 +307,11 @@ class MockToolsResourcesServer(PartnerIFGradingMixin, PartnerIFMetricsMixin, Sim
         request.session[SESSION_ID_KEY] = identifier
         return ResourcesSeedSessionResponse(resources_session_id=identifier)
 
+    def _configure_workspace_provider(self) -> None:
+        raise ValueError("Sandboxed mock tools require the workspace Environment Server")
+
     async def _start_backend(self, task_id: str, row: dict[str, JsonValue]) -> EpisodeBackend:
-        if self._backend is not None:
-            return InProcessEpisode(self.config.backend, self._backend, self._backend.new_state(row))
-        try:
-            return await self._sandboxes.start(task_id, self._bundles[task_id], row, set(self._tools[task_id]))
-        except UnservedToolsError as error:
-            raise HTTPException(422, str(error)) from error
+        return InProcessEpisode(self.config.backend, self._backend, self._backend.new_state(row))
 
     @staticmethod
     async def _stop_quietly(episode: MockToolEpisode) -> None:
