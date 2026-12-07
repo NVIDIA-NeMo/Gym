@@ -4,9 +4,10 @@
 
 The episode/capture adapter is NVIDIA first-party code first committed with
 this integration. The scoring implementation derives from the NVIDIA SaaS
-pipeline (Apache-2.0), https://gitlab-master.nvidia.com/pritamb/saas-bench at
+pipeline (Apache-2.0), original revision
 9b8b72b0c8950a9eb5ca50a7d75f26e072c56130,
-saas_bench/v5_exploration_guided/llm_verifier.py.
+saas_bench/v5_exploration_guided/llm_verifier.py. Its public integration is
+https://github.com/NVIDIA-NeMo/Gym/tree/25e48058628ac6fc2c55e7008f0fe890fe929635/responses_api_agents/saas_bench_agent/benchmark_v11.
 """
 
 import asyncio

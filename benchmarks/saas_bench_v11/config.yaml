@@ -53,7 +53,7 @@ saas_bench_agent:
       datasets:
       - name: saas_bench_v11
         type: benchmark
-        jsonl_fpath: ${oc.env:SAAS_BENCH_V11_DATASET}
+        jsonl_fpath: ${oc.env:SAAS_BENCH_V11_DATASET,data/saas_bench_v11.jsonl}
         license: CC-BY-4.0
         prompt_config: null
         num_repeats: 1

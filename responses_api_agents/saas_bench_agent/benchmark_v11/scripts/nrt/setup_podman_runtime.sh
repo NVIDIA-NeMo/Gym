@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Source: https://gitlab-master.nvidia.com/pritamb/saas-bench/blob/9b8b72b0c8950a9eb5ca50a7d75f26e072c56130/scripts/nrt/setup_podman_runtime.sh; license Apache-2.0.
+# Source: https://github.com/NVIDIA-NeMo/Gym/blob/25e48058628ac6fc2c55e7008f0fe890fe929635/responses_api_agents/saas_bench_agent/benchmark_v11/scripts/nrt/setup_podman_runtime.sh; license Apache-2.0.
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Bootstrap rootless Podman so SaaS-Bench can run on NRT cpu_* nodes

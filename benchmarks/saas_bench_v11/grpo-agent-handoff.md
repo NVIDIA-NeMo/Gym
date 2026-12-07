@@ -25,7 +25,7 @@ AGA deployment paths and current wrapper-v2 evaluation/training bindings: [AGA A
 |---|---|
 | Gym integration |[NVIDIA-NeMo/Gym PR6940](https://github.com/NVIDIA-NeMo/Gym/pull/6940), branch `feat/saas-v11-opencode-browser-use-mcp` |
 | Initial integration commit |`0e3d89b4eb63f98e5574103f9e3971d69c25dd05`; fetch the PR head for this handoff and `prepare_pilot.py` |
-| Training implementation |`https://gitlab-master.nvidia.com/dl/nemo/rl.git`, branch `nt4-posttraining`, exact revision `1c53d377725981b969e6fbd0da24eba4d92bd261` |
+| Training implementation |Operator-supplied `NEMO_RL_REPOSITORY`, branch `nt4-posttraining`, exact revision `1c53d377725981b969e6fbd0da24eba4d92bd261` |
 | SaaS v1.1 task/app revision |`bc95ed489aa4fc5bc74b0a227568ccd2d1a39756` |
 | Application image revision |`7dd94efc5325b8d11a49b5576eaa8abee1fa4aaf`;31 SQSH images /23 apps, hashes shipped by Gym |
 | Small training dataset |`s3://saas_bench_assets/assets/grpo/saas_v11_pilot38/20261130-v1/` |
@@ -69,9 +69,9 @@ git clone https://github.com/NVIDIA-NeMo/Gym.git "$NEMO_GYM_ROOT"
 git -C "$NEMO_GYM_ROOT" fetch origin pull/6940/head
 git -C "$NEMO_GYM_ROOT" checkout --detach FETCH_HEAD
 git -C "$NEMO_GYM_ROOT" rev-parse HEAD
-# Configure GitLab authentication privately; never put tokens in clone URLs.
+# Set NEMO_RL_REPOSITORY to your authorized remote; configure authentication privately.
 git clone --branch nt4-posttraining \
-  https://gitlab-master.nvidia.com/dl/nemo/rl.git "$NEMO_RL_ROOT"
+  "$NEMO_RL_REPOSITORY" "$NEMO_RL_ROOT"
 git -C "$NEMO_RL_ROOT" checkout --detach 1c53d377725981b969e6fbd0da24eba4d92bd261
 ```
 

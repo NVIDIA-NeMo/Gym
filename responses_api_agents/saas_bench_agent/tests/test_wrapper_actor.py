@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the real actor loop and parser with a bounded SDK double, never a model."""
 
+import ast
 import importlib
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,7 +25,44 @@ def native(monkeypatch):
     monkeypatch.setenv("SAAS_SAVE_SCREENSHOTS", "0")
     monkeypatch.setenv("SAAS_WRAPPER_ACTOR_PROFILE", "teammate")
     monkeypatch.setenv("SAAS_WRAPPER_PURPOSE", "evaluation")
-    return importlib.import_module("saas_bench.wrapper.native_agent")
+    # Browser-Use lives in the isolated worker, outside the Gym server environment.
+    path = RELEASE / "saas_bench/wrapper/native_agent.py"
+    tree = ast.parse(path.read_text())
+    sdk_patches = {
+        "_patch_local_origin_guard",
+        "_patch_page_readiness_timeout",
+        "_patch_xterm_fill",
+        "_patch_xterm_send_keys",
+    }
+    tree.body = [
+        node
+        for node in tree.body
+        if not (
+            isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(("browser_use", "playwright"))
+        )
+        and not (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id in sdk_patches
+        )
+    ]
+    module = ModuleType("saas_bench.wrapper.native_agent")
+    module.__file__ = str(path)
+    module.__dict__.update(
+        Agent=object,
+        Browser=object,
+        ChatOpenAI=object,
+        ActionResult=SimpleNamespace,
+        ChatInvokeCompletion=SimpleNamespace,
+        Tools=object,
+        async_playwright=None,
+    )
+    wrapper = importlib.import_module("saas_bench.wrapper")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(wrapper, "native_agent", module, raising=False)
+    exec(compile(tree, str(path), "exec"), module.__dict__)
+    return module
 
 
 @pytest.mark.asyncio

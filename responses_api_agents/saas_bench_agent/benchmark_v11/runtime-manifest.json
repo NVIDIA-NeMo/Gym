@@ -3,8 +3,8 @@
   "task_source": "https://github.com/UniPat-AI/SaaS-Bench",
   "task_revision": "bc95ed489aa4fc5bc74b0a227568ccd2d1a39756",
   "image_revision": "7dd94efc5325b8d11a49b5576eaa8abee1fa4aaf",
-  "extension_source": "https://gitlab-master.nvidia.com/pritamb/saas-bench",
-  "extension_source_revision": "9b8b72b0c8950a9eb5ca50a7d75f26e072c56130",
+  "extension_source": "https://github.com/NVIDIA-NeMo/Gym/tree/25e48058628ac6fc2c55e7008f0fe890fe929635/responses_api_agents/saas_bench_agent/benchmark_v11",
+  "extension_source_revision": "25e48058628ac6fc2c55e7008f0fe890fe929635",
   "runtime_license": "Apache-2.0",
   "task_and_grader_license": "CC-BY-4.0",
   "files": {
@@ -15,7 +15,7 @@
       "license": "Apache-2.0"
     },
     "NOTICE": {
-      "sha256": "88739b4be72bd22d96f8ad0d93fc3c00c416be9eedc19166335dc46a919655a8",
+      "sha256": "dceb5b2c1dfc5b6e31eace8bee1ad8b6b9a7ee85dd9693a3e8f835dbdec1f95f",
       "source": "Gym package notices",
       "origin": "gym_package",
       "license": "Apache-2.0",
@@ -71,7 +71,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "docker/seeds/elabel-entrypoint.sh": {
-      "sha256": "eec329c6b7e89f5043feeb2dad027a9905f8f1fb21c88a4e839b62f5cfc12f03",
+      "sha256": "87bc4d1e8666061d8617a6ae624ee3663e028415b1a260abeacffbd097e2ae6c",
       "source": "docker/seeds/elabel-entrypoint.sh",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -93,7 +93,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/agent.py": {
-      "sha256": "0bcf69da1db064420261b527e7be36074ec21cf540651ecbe71a730dcde4e495",
+      "sha256": "5aa37a684f90db65b9be6d7d2f053e206a9b26322c0114c1f25fb066e9348dd5",
       "source": "saas_bench/agent.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -110,7 +110,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/browser_compaction.py": {
-      "sha256": "1446aaabae232d9a422421ca6a0d1244f03768174dac1c5365b6d14d48ca461f",
+      "sha256": "868fdcd1a159ccf6b11f8571bc58a5ba21e0e2c978727273b6e29b18154f16ca",
       "source": "saas_bench/browser_compaction.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -119,7 +119,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/chrome_startup.py": {
-      "sha256": "899f001381a738d14390b544b8a57c5b8726b4d92c4028619fa184c28f4685b1",
+      "sha256": "8500722643cc02b0efd7e7b8d50a17c3181c15cc2ee5f3f6093457b6d8eb9b22",
       "source": "saas_bench/chrome_startup.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -128,7 +128,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/enroot_slot.py": {
-      "sha256": "c54d42ec3674b2ad1582b96dabd59612f9b8b0ed723e7e3488ddf80fa2963d4a",
+      "sha256": "09cfdf0d32244c6edd7386eeb426f3ae2a8e9b2e7d3b7805f3612e6ba159400c",
       "source": "saas_bench/enroot_slot.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -137,7 +137,7 @@
       "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
     },
     "saas_bench/eval_token_settings.py": {
-      "sha256": "d3b9fb3c51a6fc3ec2e3f4b0883ed0115677069993f45b484a075e221b7cb9d3",
+      "sha256": "797b7fb88f15bff054596ccb13a0168aedff6fe7611c8ff149baad7de7e7ca01",
       "source": "saas_bench/eval_token_settings.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -146,7 +146,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/grpo_environment.py": {
-      "sha256": "c9caa2f13ec9d43f58b2aa40ecabcddc41b89340e01103682bf0cd330d4f78b9",
+      "sha256": "815faf1cbc6a42b1a96b5889d0b35e5cf49026187c32d5292c3bad632424f454",
       "source": "saas_bench/grpo_environment.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -164,7 +164,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/oo_community_init.sh": {
-      "sha256": "91cc7e114450718ac331f9653458aabad105423738b23e0c3e95fa5dabf7b2d6",
+      "sha256": "9cd5288501bf657932a4fd8990d69faf5f26d6129d43ed5f446be31aebf54bb6",
       "source": "saas_bench/oo_community_init.sh",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -172,7 +172,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/oo_documentserver_init.sh": {
-      "sha256": "7761732a4b98f6c3f4eeb7813149c99ce64f5219e8fb784e288d5c2b672487c4",
+      "sha256": "bd30471e6c7ad32b0aebf2273239fc862bbffaad569b5c6a0ceef4a838e79b4a",
       "source": "saas_bench/oo_documentserver_init.sh",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -180,7 +180,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/__init__.py": {
-      "sha256": "c4c6120e95eaacd73053c778baa8ad0f023b679895e52369dd401f8e2c0d2283",
+      "sha256": "b3d4b697f6c236bb8708d188779166b7e8812aef70659fbc70c2c1829a2f172e",
       "source": "saas_bench/opencode/__init__.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -188,7 +188,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/browser.py": {
-      "sha256": "c348d22c9e6b6190fd0432cab113e05bfd7b159803aabb6cf8e90355ac5bd0cb",
+      "sha256": "ebf4bd86383c2d8403a89992f115a656453e78f6bf3c1c534e3a17fce4e95030",
       "source": "saas_bench/opencode/browser.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -208,7 +208,7 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/opencode/browser_use.py"
     },
     "saas_bench/opencode/core.py": {
-      "sha256": "d509917b4e47a3aed20b68e597916c4ae7b6cc1cd9d67acc4034bc2f472be962",
+      "sha256": "ac85fe3e44c415621e1b7d22cf2f203e5c9b8934406c050d1218a01ed75abc25",
       "source": "saas_bench/opencode/core.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -217,7 +217,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/observability.py": {
-      "sha256": "4a71f926e0a5687ed449943cb01b693de061505b0111f86fe6e1b3ec32aab157",
+      "sha256": "10961cc930990e1d7520d4ec08bd7f85305bb3fca330e7b2fbcf6e4fedd729da",
       "source": "saas_bench/opencode/observability.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -226,7 +226,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/prompts.py": {
-      "sha256": "198f857ebdcd33844d8968a4fe98cd39d7b30887afe7f0da7405471fbe9b8394",
+      "sha256": "923854b46f34311de1f7c43b05b7e0b6b168feda162a43e73710bd5452a70daa",
       "source": "saas_bench/opencode/prompts.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -234,7 +234,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/protocol.py": {
-      "sha256": "b81a8eafad964b9ca6318a47c51684b5f2f54da088b0c9db07aa2d2a202ddd31",
+      "sha256": "39bddf6ec3f279fe7d8fcd8f958ecfb4a5ff63697d9019dbcc31c1a1f08350b3",
       "source": "saas_bench/opencode/protocol.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -243,7 +243,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/runtime_check.py": {
-      "sha256": "3cb90f6d5e92726e7ac6e6eb5581e8b54f7b94ea118cd5c5f0015fb826b434a0",
+      "sha256": "2ec4f4557f377edb0a6f5e683cf77e8ce143571687b14148cef1d6e734aa0e7f",
       "source": "saas_bench/opencode/runtime_check.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -271,7 +271,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/training.py": {
-      "sha256": "1c562c9e3f6f3cb88413e719197e8dacb0ab72bd22cac516396e48e9e078085d",
+      "sha256": "93a2ece2ff7cbf6d79d1712a8b7dc1a3ba30f7d1937e5162d2671e6df3dcb052",
       "source": "saas_bench/opencode/training.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
@@ -280,7 +280,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/verifier.py": {
-      "sha256": "49d692f1e86474f468e0aca61388b2859ce572a1ffc38fd4a064dc12c68b27d3",
+      "sha256": "2fdfacec1e3fe2ed7108ff1a63da7f9678f5a9ffa67e2bd9fa07c100fe2fef5f",
       "source": "saas_bench/opencode/verifier.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -288,7 +288,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/visual_refresh.mjs": {
-      "sha256": "2a700340b3354c97de518bef271deba30f82a146ebe9f52e001f84c63dee5394",
+      "sha256": "77cfffb3189eb62bf584cb08a6194bd993d5477571a6bc1a639780db42537421",
       "source": "saas_bench/opencode/visual_refresh.mjs",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -296,7 +296,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/opencode/worker.py": {
-      "sha256": "7cb9122abcc4928106d92ce4b65c4d8efe90954507eb113dda393eea7f7d5bbe",
+      "sha256": "2f086e11631fcbe169fdcaf0d774e252b7f4968ed3f2945317cfc350ee17c616",
       "source": "saas_bench/opencode/worker.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -325,7 +325,7 @@
       "qualification_artifact": "wrapper_20261123T215027Z/runtime-qualified/saas_bench/roundcube_enroot.conf"
     },
     "saas_bench/runtime_assets.py": {
-      "sha256": "3f5324cf1eec8ab1b6e9353a75705241e5aed8fc7c21812622917ce7bda242d6",
+      "sha256": "0bac5b4c71ddd1a3315691aed04abe7e33eec4f537ae64601411efac57f10c14",
       "source": "saas_bench/runtime_assets.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -334,7 +334,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/scoring.py": {
-      "sha256": "586a0884832197576d9adc6ee5a43ea4f22de3cac2126764aa7d9f5dece90cf9",
+      "sha256": "687bf9308c2270e8fa4068fe96476dc5a6ababfab74497686d845dc396261584",
       "source": "saas_bench/scoring.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -342,7 +342,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/sdg/agent_exploration.py": {
-      "sha256": "414c106419c45d517d10641fd881ba5c17dc4377f3ec61c320c26b12cf8400b1",
+      "sha256": "01a19d8eb38bc5e24ba0fbe4f6c5b60630c020d1d6fa2f55c4e94a6da1134c90",
       "source": "saas_bench/sdg/agent_exploration.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -351,7 +351,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/sdg/app_metadata.py": {
-      "sha256": "4835d15ffda1477603865109848984ea0aaa0549bd3fd865d90c904b85c446fb",
+      "sha256": "69c68ec71c62ca02d2ecc02ae29dab06f6744a25e25da5747ea275e1ab460d21",
       "source": "saas_bench/sdg/app_metadata.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -360,7 +360,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/sdg/benchmark_login_smoke.py": {
-      "sha256": "4bd700c8102ba598ae06652745d1487d54aad480ede03bfa2a0c02299ba0d2c7",
+      "sha256": "c05361fac9e49299ce42a086b41aa2449b709df36610d38591887d8facc7b870",
       "source": "saas_bench/sdg/benchmark_login_smoke.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -379,7 +379,7 @@
       "license_header_adaptation": "Standard NVIDIA SPDX copyright header; executable Python AST unchanged."
     },
     "saas_bench/structured_output.py": {
-      "sha256": "2769d4997ac0fc010d502db8ae2a0dcd60760f853f7e80fd961a7d2f8a44f9f6",
+      "sha256": "52fe6d9cffc8d10e455a7b1b3594eeabd8cd0a8a5b1b5db714ae0e29d14965e5",
       "source": "saas_bench/structured_output.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -388,7 +388,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/tool_result_delivery.py": {
-      "sha256": "dc5ff6e45b4b72bd4ca370ea493640210e30f2ce08373a47b9a03d75800e0d08",
+      "sha256": "445469c223738a3d2630ea93b8122d09e2cec683884d6b4ccba32f48632ee73c",
       "source": "saas_bench/tool_result_delivery.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -397,7 +397,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_shim.c": {
-      "sha256": "c8cfac0c163f4d026349d7b4fd14dc6086437c7f55cdc6f9556953bd5b138a9f",
+      "sha256": "85cb2e4882616c820803fc75304ae0917463be12d176f2b0706cbb78e2d6bfd1",
       "source": "saas_bench/uid_shim.c",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -405,7 +405,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/gosu": {
-      "sha256": "b9d5ca301a29c3c542c7d2b6c9360b84f69b520e3329dcafdb6cc5ebca7e9b4d",
+      "sha256": "68d53762e9b032132f6b8f39cd00cf31edb95df259710fbd32d67224f7d33e37",
       "source": "saas_bench/uid_wrappers/gosu",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -413,7 +413,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/id": {
-      "sha256": "bbb42b7e8c15ce41f4121bcd6c5cb5c8537bccbcc5878420ec4ef25615dede90",
+      "sha256": "2bb3fd848082921dba7a77d20b7472b86e5ff702f9f9c85f616415bc35bd38e8",
       "source": "saas_bench/uid_wrappers/id",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -421,7 +421,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/runuser": {
-      "sha256": "f41abe4e7400f9aadd8ed9e10e41e48301585734c852cb502a6f92924a5c4dec",
+      "sha256": "2c485ad522b45b6e2b79defcbb6650a03db8579fdb17f29acba7ae5124dca47f",
       "source": "saas_bench/uid_wrappers/runuser",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -429,7 +429,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/service": {
-      "sha256": "090b2ed9de905c79948ca80de4a4adef5196003a9f45bd1c4852185044d50a4a",
+      "sha256": "58dda0f87c7df7d05fedf01126845e8fe4230c3010abc6fb26ac7dcc1190a083",
       "source": "saas_bench/uid_wrappers/service",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -437,7 +437,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/setpriv": {
-      "sha256": "91b1feeb7756f939bcfaae9b5ba69bf74d7abef71af9faae8e2e09544b498357",
+      "sha256": "cfa4a26d21d15b8af08c3f85a607e699be2e7c9c6d4346a58d6165ec15483064",
       "source": "saas_bench/uid_wrappers/setpriv",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -445,7 +445,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/su": {
-      "sha256": "3a5cb63c6559aada9e4c6d971dd8efc74fb8503f9bae85cbde588e2be0a43e63",
+      "sha256": "f837ef71f028b37bb5482e037d7e1fa701629af8cceb17db7cb89565e309f7db",
       "source": "saas_bench/uid_wrappers/su",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -453,7 +453,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/su-exec": {
-      "sha256": "3870dcd2efa3834543e961134630cb12c66f0fc394b634d111a54c0857f5b38c",
+      "sha256": "a1f27857bd45a3c9d2805cfecfc188beefa1b5b799190f889c60ce211a388d2a",
       "source": "saas_bench/uid_wrappers/su-exec",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -461,7 +461,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/uid_wrappers/sudo": {
-      "sha256": "bdb68b6f58571f6f0fb22bf54e53fa7eea73c9d317a232fec66fac5846da5dc7",
+      "sha256": "d53fc0f3f685015999aafc08be0c71b619efb20335f43733e8d4cd1bdc1ad78e",
       "source": "saas_bench/uid_wrappers/sudo",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -469,7 +469,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/__init__.py": {
-      "sha256": "c0456bfa1bd9c440f15f0fe1da9f2d63fe9d968ac6c6b92c4b1ad40a435fb11e",
+      "sha256": "6e536ebf527047160ea6d16a8f63ead6a28183ab5e4f531c284cd5ffe3394653",
       "source": "saas_bench/v5_exploration_guided/__init__.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -478,7 +478,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/backends.py": {
-      "sha256": "a3e364463f9883f24b8a2b3f4d02d8d2d65475a64ffebece543519b6a99839e8",
+      "sha256": "7580ad98e13cb039bca62c58f17084fba97c4e122b1b15882add1a54d29a73fa",
       "source": "saas_bench/v5_exploration_guided/backends.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -487,7 +487,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/benchmark_observations.py": {
-      "sha256": "11a728b289ec3edddb7e5d8bdf52f8d2243f154d20aac92b3e3391ec1c4994fc",
+      "sha256": "ab9022dc381976f10bd0ed9b03892c1c3c125d52fc2712485bb7df13e1187f83",
       "source": "saas_bench/v5_exploration_guided/benchmark_observations.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -496,7 +496,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/calls.py": {
-      "sha256": "5fa7b4934ae092d7a75707c1b4ba9a4ee46cadfff984ce5af047b5d4052c3f98",
+      "sha256": "d54af961387a59247bd85d1ebbdfbe91594b73f548249f2920355da2d90d6bd8",
       "source": "saas_bench/v5_exploration_guided/calls.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -505,7 +505,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/common.py": {
-      "sha256": "29875bc46127091553688845fad37abc8942c76658623c6323683cd192481576",
+      "sha256": "dd33d7f5887d7bd970314f24cabd334be7e070eecf18b24deb49a1dae3b9c62f",
       "source": "saas_bench/v5_exploration_guided/common.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -514,7 +514,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/dependent_triplets.py": {
-      "sha256": "a811e50a4ab564cbcb9cf9ad0a065cc44108db69d02edcd3f8fe13f1aaa3bec7",
+      "sha256": "dc191c2788f206886fe687d3e1d9a6359928cd6c8add74c636d79615742ef5ca",
       "source": "saas_bench/v5_exploration_guided/dependent_triplets.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -523,7 +523,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/evidence.py": {
-      "sha256": "1f6bc0f9c5531d6f9356c7c146d3b3daf6a605f965f85724839a155fc9173351",
+      "sha256": "b8e48be938123d3536cebb07bd07937d1f52c55480706f26006794871e98571f",
       "source": "saas_bench/v5_exploration_guided/evidence.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -532,7 +532,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/execution.py": {
-      "sha256": "89e2399f44a636c1d885fd4cc6238ee254215068fc491bcd400b035f9d6c83c5",
+      "sha256": "09d65cfb78770225829ce98de8eba14379ea8934693489a63762b276890c3152",
       "source": "saas_bench/v5_exploration_guided/execution.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -541,7 +541,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/four_app.py": {
-      "sha256": "64577da906f5976e868e31e9f2e3dfa1ed5464ce51e3cf5c4273eddababf6d03",
+      "sha256": "08a71b0c227741a31a752bea22c98621156860c0a260b7367be03d2b62f351f3",
       "source": "saas_bench/v5_exploration_guided/four_app.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -550,7 +550,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/goal_review.py": {
-      "sha256": "49b5187115fd8fe304e59ed63b88fbdca6800d5574fa3fcd7ef37edd1c61f9ad",
+      "sha256": "11026fbe330734cad315b2a068bdc2070d9c8cc0f2c674ba2dcf9f24d73d71c6",
       "source": "saas_bench/v5_exploration_guided/goal_review.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -559,7 +559,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/goal_style.py": {
-      "sha256": "91a928c83cab5fe3286ba2741f270ba2a74eb67dd8b0c9543de37a1af25a8ded",
+      "sha256": "a055fe68bfb63745f425581fa0dec41fb4dc6611884fe7e4a5b806453ef95eb3",
       "source": "saas_bench/v5_exploration_guided/goal_style.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -568,7 +568,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/harness_policy.py": {
-      "sha256": "73da65f7e8e77134bdf1ec7917e750e6ebb58e7d813c6c9971e79d2d97528470",
+      "sha256": "5390215f7f8f85c76b8bd7f5fff616889b7db16dd7b7fef94fdf67d3898334ab",
       "source": "saas_bench/v5_exploration_guided/harness_policy.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -577,7 +577,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/input_fixtures.py": {
-      "sha256": "30019177708c5f9aac90d020770ccc25c9e8b6a4ee228660e759a317b342f91a",
+      "sha256": "94590bac513d11204a2c00c49f7c07361fdd5c5d7c036497c160bcf2f0500baf",
       "source": "saas_bench/v5_exploration_guided/input_fixtures.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -586,7 +586,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/judge_text.py": {
-      "sha256": "6493d657eb027b1b3a3799b34849b921b07b18ced31126bbf18f79c72ebae0f7",
+      "sha256": "18f22cd9747adc6df0b0edeabb2a72e0e5fd5d33bf2c0808ffa629a9f5e5ed11",
       "source": "saas_bench/v5_exploration_guided/judge_text.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -595,7 +595,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/llm_verifier.py": {
-      "sha256": "d8e9b5e5e26fd3f8954047f4d56c65bbb246c946554804b26c64d723200152bf",
+      "sha256": "d7e64c41330aafbbcaec56caca6453bbcb977fee230abd6d84aa85dd7ddfbf0f",
       "source": "saas_bench/v5_exploration_guided/llm_verifier.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
@@ -604,7 +604,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/metadata.py": {
-      "sha256": "d8705b398c7d0f8d867a69f390729f6ce3282141aa7d04e1e135f7c2caeae0cf",
+      "sha256": "eac1cd2c67b3b7dd45c245837fcaaa62546005c43e2e22cd86c857c37915114f",
       "source": "saas_bench/v5_exploration_guided/metadata.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -613,7 +613,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/models.py": {
-      "sha256": "3499e56916d4c598307d2970f4033ad18439b9a658a2071000ea71f6d4575497",
+      "sha256": "22487035ddec80ce82d3767c4b418736beffe186ef0b503f6a5ce18420b33f68",
       "source": "saas_bench/v5_exploration_guided/models.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -622,7 +622,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/native_capture.py": {
-      "sha256": "f540878c893269ccb290837a3c3ddc5bbdde14a39e61ba8d4d1bdeee2da1a14d",
+      "sha256": "6a0f3e4d5208ad95faab6b445289dd5d7c4b07dba1e8709e95653581e36caf1c",
       "source": "saas_bench/v5_exploration_guided/native_capture.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -631,7 +631,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/native_evidence.py": {
-      "sha256": "38edb0c323b2184b24cfed24e17f8ad57e2dfddc0d2765815c81a27263279c83",
+      "sha256": "a07e329b200ea4fd840da0eeb9f9f7eff2356e1fa3cb24c48307317b2e0a0e3a",
       "source": "saas_bench/v5_exploration_guided/native_evidence.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -640,7 +640,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/native_reporting.py": {
-      "sha256": "b1fd6d8f926ef3aa3ceaf7a614c3d2223ba4a54b3682344657664acd55f6c489",
+      "sha256": "7449cc1a7fdda24fd1a1fac9f46c06e25dad1b9ed8208fd9a9f2479d90cb5d32",
       "source": "saas_bench/v5_exploration_guided/native_reporting.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -649,7 +649,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/native_transport.py": {
-      "sha256": "acd7268d4be03ac23fe300c68c19f75a4b125987224e414707c8f9c68613520d",
+      "sha256": "5a5f1f73fa33ab7430cff2398ad939304e75609acb3014cc8ce339e0b46339d0",
       "source": "saas_bench/v5_exploration_guided/native_transport.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -658,7 +658,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/object_journal.py": {
-      "sha256": "d2fa529fb1753a880324d02cdb6dda820a3f7d7e672274eaa90aeaa9de5e5ca2",
+      "sha256": "d9ee05ae1728684f75092b93438c1e59097f505d4c775bac46288d000754f004",
       "source": "saas_bench/v5_exploration_guided/object_journal.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -667,7 +667,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/prompts.py": {
-      "sha256": "3350ca04d6e881152f0873f4fa6f4bdb8c6285cfa148381e3d29c0b802754856",
+      "sha256": "ca3acce5c5087648c04e860362b00aa5568f9d32d42fb485485f9eedab73c22e",
       "source": "saas_bench/v5_exploration_guided/prompts.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -676,7 +676,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/queue.py": {
-      "sha256": "aa5935caa592f6bfd366a5d5ced3f0219484ee2c17e91340f37f3bfe0bb4b61e",
+      "sha256": "42c432f2c2cbd5ad69669317b19044d647c59e065189b41b4ce316f10e970c50",
       "source": "saas_bench/v5_exploration_guided/queue.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -685,7 +685,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/review.py": {
-      "sha256": "4c6e06cfbfc840be892d5f67fc0455bf1a3cbdd3ad15345843e5b6264fbdf319",
+      "sha256": "97a642aaa791520776b6a9553b7626d20801487608670b2e224156951e24d0c7",
       "source": "saas_bench/v5_exploration_guided/review.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -694,7 +694,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/runtime_health.py": {
-      "sha256": "b776108fa07b8d46e8b711acd00512bd752fadde190bf3162b73076f10a3b814",
+      "sha256": "e51d91be650a4138c898336b882f774e44062ee33c105d491874b42c9e0a1603",
       "source": "saas_bench/v5_exploration_guided/runtime_health.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -703,7 +703,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/serial_pairing.py": {
-      "sha256": "614d9f2f6f785babd4c384a408d5b4394249300e3ca1981a6f67dc9fa31f0649",
+      "sha256": "685c968423df1219c6750198ae91deb136ab3c4e89ca1e8fb0f648c2b7d59d82",
       "source": "saas_bench/v5_exploration_guided/serial_pairing.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -712,7 +712,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/session.py": {
-      "sha256": "f8fd11b83c3584c41fe816f163290b3306fa93a2139f3b2d2ee360b13ac2e2a8",
+      "sha256": "cdda2e427b0be6b748c6d0cb4d9ae160da4265e266f2cc64707c9743b8468c8b",
       "source": "saas_bench/v5_exploration_guided/session.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -721,7 +721,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/sft_dataset.py": {
-      "sha256": "15efc2072fa6b23ca95dfb7374f2e045ec123ccd73747175ce536205e865d93a",
+      "sha256": "974d9bac86186faf91a180c919843b25bdb4ca2d15322825bf2c7f3e798e4776",
       "source": "saas_bench/v5_exploration_guided/sft_dataset.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -730,7 +730,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/sft_loader.py": {
-      "sha256": "dbe0bb3088bc6da0a653ffee71ae686b153ff8cea6dd9e74d86d734c996524b6",
+      "sha256": "1bdcf3b837749c7e3c9c9d953bd5a06d499d4431fd5e11e277cc41c0ef977f0d",
       "source": "saas_bench/v5_exploration_guided/sft_loader.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -739,7 +739,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/theme_descriptions.py": {
-      "sha256": "5fa1d87aa016813336eb2efc19d63f199721c5183db86f741336801dd899fe74",
+      "sha256": "7c94c452b9b75bfa4c787195bdd86c1631bc7eacf3694237fce0087bf8d74762",
       "source": "saas_bench/v5_exploration_guided/theme_descriptions.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -748,7 +748,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/verifier_design.py": {
-      "sha256": "4aed5ab7aac6b2a483c2d1488ad4b78051f8357e0ae200f9a994971ad9c33953",
+      "sha256": "54add5c29abf534a034971a42a2d93c17c61b7dffecb091e0a07c162d8415566",
       "source": "saas_bench/v5_exploration_guided/verifier_design.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -757,7 +757,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/workflow_encoding.py": {
-      "sha256": "b0bad71a9ff6577012850987f1e71f3d7fe53fa225432d72a418eb667c410ba8",
+      "sha256": "1a46642c735bb93c45b4f0cf34753ae7f278594f44d707abd410308534e35933",
       "source": "saas_bench/v5_exploration_guided/workflow_encoding.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -766,7 +766,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/workflow_prompts.py": {
-      "sha256": "8c97f2fd369c80f6307c82de68d35924bfe77067dbbd04dd7f5a5bdd92173cda",
+      "sha256": "eb0aabde1364c5b8c66cc45c067dce5ddc532260fd624fc5aaf268080cca1061",
       "source": "saas_bench/v5_exploration_guided/workflow_prompts.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -775,7 +775,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/workflow_review.py": {
-      "sha256": "8a69d4691a0008f5ce23fb9867d13eec80cc081e7d58351eba622e19c34e9f6e",
+      "sha256": "45da0e8012fd9e689dee816dd3e45ad195ff6585e6d37dbbbe9ab2d758984599",
       "source": "saas_bench/v5_exploration_guided/workflow_review.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -784,7 +784,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/v5_exploration_guided/workflows.py": {
-      "sha256": "db3fd7123181dfec1024b2ed9297fcb1ce23ba131ba3f249c2bd1b7d15847aee",
+      "sha256": "b19ebc55bb98ec0c9138a49bc23eff9e788180a6ee6d828a57254d25bfd066e3",
       "source": "saas_bench/v5_exploration_guided/workflows.py",
       "origin": "qualified_grpo_module_dependency",
       "license": "Apache-2.0",
@@ -814,7 +814,7 @@
       "license_header_adaptation": "Standard NVIDIA SPDX copyright header; executable Python AST unchanged."
     },
     "saas_bench/wrapper/__init__.py": {
-      "sha256": "31a74c84c9a0bda4fc475cb2424f9605ecfb6e1b0172ec907b3e24063232b14a",
+      "sha256": "8ba103f8d26c0e0365a824b4527184bcd1a6437f5d3bdf2822ad799ad64be41b",
       "source": "saas_bench/wrapper/__init__.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -822,7 +822,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/actor.py": {
-      "sha256": "0538f8313b04a10828f5fbdbaefc5ec48eac0cb4dfd02e131f7bdf7750fe116d",
+      "sha256": "1dcbd76214565b424c7c8ae67a63ad3a99da0265dba45a8ab3d4bb266e88511b",
       "source": "saas_bench/wrapper/actor.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
@@ -832,7 +832,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/core.py": {
-      "sha256": "988de4f5389a77f7e14d74030d6d7faeb677688c2f71959acd1ae44ee01e64c8",
+      "sha256": "562a1b0b96454d7657ed7ba4bf62120b4e636bb23a5173aba33b44e20cb2baf4",
       "source": "saas_bench/wrapper/core.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -841,7 +841,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/inner.py": {
-      "sha256": "ad405db2c0f249185a912813907f911864157b61408bca06235ccba158d28331",
+      "sha256": "accf111f2c2744521d3ee3b72289fa80ed0d491ab0371521a0a15af688e02da3",
       "source": "saas_bench/wrapper/inner.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -851,7 +851,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/launcher_proxy.py": {
-      "sha256": "b2dc323610f917af03e29374afc2965017a480fceeaa5abe3c8d491c8ce51d30",
+      "sha256": "78ef9fdd07e48bb19460e055e549d410708423fc80a3ab336fae056f1a709a11",
       "source": "saas_bench/wrapper/launcher_proxy.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -860,7 +860,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/native_agent.py": {
-      "sha256": "ca128c0786dd1cda668b2bc72073f263c03a5816e056a143ac74e1c8ecf38b1c",
+      "sha256": "5be83c449d3981605a5b2e23a3bcde8e55eb7489f8d3f932f53f287f7212d80c",
       "source": "saas_bench/agent.py",
       "origin": "saas_source_commit",
       "license": "Apache-2.0",
@@ -896,7 +896,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/reporting.py": {
-      "sha256": "08d1f0c2b09dbc1573f0241147ae3994fa8e6df32d244e2d1831935cbb507004",
+      "sha256": "c0f0a78c96f534df014addbaece78551cc30807963ced328a2c924bc0ffb0eb6",
       "source": "saas_bench/wrapper/reporting.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -905,7 +905,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/wrapper/server.py": {
-      "sha256": "284e5a6af5dab45591918ea6120a263d441cc7956284872cb61dc48ef1a3b726",
+      "sha256": "10696c0abd1cc9fcc6f9e66974eb55d7ac15dca88fdc4e62dae7014b0e4806f9",
       "source": "saas_bench/wrapper/server.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -914,7 +914,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/training_capture.py": {
-      "sha256": "787deec2101bc76576d78710be2cf39701fdebcbb60b2c429bca463068409b23",
+      "sha256": "021dc16e1bdb4070327495d5f74d15d80a0399891408bfe2e3fc2f196a029759",
       "source": "saas_bench/wrapper/training_capture.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
@@ -923,7 +923,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/wrapper/training_runtime.py": {
-      "sha256": "4546cee13377001152aad9bd84017a3e77d34b40089d8ae88b2e707846f3e790",
+      "sha256": "4e2020ba023847eb388300dcc0d419fdee4f0f957ee3c7e3146320f487311d76",
       "source": "saas_bench/wrapper/training_runtime.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
@@ -933,7 +933,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "saas_bench/wrapper/training_worker.py": {
-      "sha256": "58275276146269daa7409b85cf104a275ed4690b6e5e18eb9baee5a83686f406",
+      "sha256": "157d19af7adc12f877fc896f6ff577c53e692ec1eb3c9b1fce857c12ad0fd3d0",
       "source": "saas_bench/wrapper/training_worker.py",
       "origin": "qualified_grpo",
       "license": "Apache-2.0",
@@ -943,7 +943,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "saas_bench/wrapper/worker.py": {
-      "sha256": "3e5481229efb7ce4a3948716249f0b5dcb614b583a0f0411df071390defe638e",
+      "sha256": "f9fe64f346d0eaa35af2a4c748d18acbfed6ff9fc33bcb7611916e03e44d1010",
       "source": "saas_bench/wrapper/worker.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -952,7 +952,7 @@
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "scripts/nrt/docker_enroot_shim.py": {
-      "sha256": "bd822500c29c6df3d719c79a2aa8846a61c2308ed6d86d5b9a0b1b8ba5659f4f",
+      "sha256": "f2ba614e23f2461c3f2f410133ebc731a9872e5ed2a78b30b656bb7f610b1df3",
       "source": "scripts/nrt/docker_enroot_shim.py",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -961,7 +961,7 @@
       "gym_adaptation": "Explicit episode-owned SQL sidecar binding for the ARM e-label application; default Enroot behavior retained."
     },
     "scripts/nrt/load_images_from_tars.sh": {
-      "sha256": "4bb101051571499d11f030d988760e7f6fa07b2436ca4e8c4b3c06cce894c78b",
+      "sha256": "4c3e9c17a659ad12ada1ccdda41d3a6b5f27d3e5ddf0dca2d80f9967e5d0715a",
       "source": "scripts/nrt/load_images_from_tars.sh",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -969,7 +969,7 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "scripts/nrt/setup_podman_runtime.sh": {
-      "sha256": "3b8313bb930a3fd8784f515bb8d08fe2f5257488d69a97e30fcbfcc071efc9db",
+      "sha256": "b3db307fc664c4068a0b4f860278dd5b11ceffe4c7f0d27859cab3493cb56019",
       "source": "scripts/nrt/setup_podman_runtime.sh",
       "origin": "qualified_v11_evaluation",
       "license": "Apache-2.0",
@@ -1076,14 +1076,14 @@
       "gym_adaptation": "Namespace isolation, public capture API and GRPO profile isolation; style normalization where required."
     },
     "VENDORING.md": {
-      "sha256": "c41f0375fcddb53034489609996e2bb623979c058fe9825b68ff54f7dc73e6e2",
+      "sha256": "576845e585b5d25955e99db3bf3d09259153389cec8c0bc746db7f972bce26fb",
       "source": "Gym package provenance",
       "origin": "gym_package",
       "license": "Apache-2.0",
       "gym_adaptation": "Wrapper harness v2 model-stop grading, action accounting and captured-GRPO integration; retained ARM runtime adaptations."
     },
     "docker/seeds/recipya/config.json.license": {
-      "sha256": "0a1f25575fef38ed0201edd4881af8b491d22a4597ff80519e9125263de9c33b",
+      "sha256": "fb19a385586362bba1c3e2c1888c3f4532d887c45cbb33f593f5524cf56f38aa",
       "source": "Gym provenance sidecar",
       "origin": "gym_package",
       "license": "Apache-2.0"
@@ -1146,8 +1146,10 @@
   "wrapper_harness": {
     "version": "wrapper-2.0.0",
     "browser_use": "0.13.8",
-    "reference_repo": "https://gitlab-master.nvidia.com/ads/cua_projects",
-    "reference_commit": "fe5833b7609d5beebba945db59ce10839a952c9f",
-    "reference_upstream_commit": "aaa042140b585f80ad531bc8c9af296581426873"
-  }
+    "reference_repo": "https://github.com/UniPat-AI/SaaS-Bench",
+    "reference_commit": "aaa042140b585f80ad531bc8c9af296581426873",
+    "reference_upstream_commit": "aaa042140b585f80ad531bc8c9af296581426873",
+    "original_teammate_reference_commit": "fe5833b7609d5beebba945db59ce10839a952c9f"
+  },
+  "original_extension_revision": "9b8b72b0c8950a9eb5ca50a7d75f26e072c56130"
 }
