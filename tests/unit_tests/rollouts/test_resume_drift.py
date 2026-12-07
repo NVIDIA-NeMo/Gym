@@ -389,3 +389,49 @@ def test_a_null_that_is_the_setting_default_is_still_the_same_as_absent(tmp_path
 
     assert current.config_digest == json.loads(path.read_text())["config_digest"]
     assert validate_resume(path, current, materialized) is not None
+
+
+def harbor_taskset(folder: str, tasks: dict) -> dict:
+    return merged(
+        BASE,
+        {
+            "harbor_demo_environment": {
+                "environment_servers": {"harbor": {"tasksets": {"demo": {"folder": folder, "tasks": tasks}}}}
+            }
+        },
+    )
+
+
+TASK_FOLDER_KEY = "servers.harbor_demo_environment.environment_servers.harbor.tasksets.demo.folder"
+
+
+def test_a_taskset_read_from_a_new_checkout_with_the_same_task_digests_resumes(tmp_path: Path) -> None:
+    # Each job clones Gym into a new temporary folder and reads the same task folders from there.
+    tasks = {"task-a": "sha-a", "task-b": "sha-b"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", tasks))
+    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", tasks))
+
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        assert validate_resume(path, current, materialized) is not None
+
+    (entry,) = [json.loads(line) for line in resume_drift_path_for(path).read_text().splitlines()]
+    assert entry["operational_keys"] == [TASK_FOLDER_KEY]
+
+
+@pytest.mark.parametrize(
+    ("saved_tasks", "current_tasks"),
+    [
+        ({"task-a": "sha-a"}, {"task-a": "sha-changed"}),  # a task's content changed with the folder
+        ({}, {}),  # no digests pin what the folder held
+        ({"task-a": None}, {"task-a": None}),
+    ],
+)
+def test_a_moved_taskset_folder_without_matching_task_digests_refuses(
+    tmp_path: Path, saved_tasks: dict, current_tasks: dict
+) -> None:
+    path, materialized = saved_run(tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", saved_tasks))
+    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", current_tasks))
+
+    with pytest.raises(ConfigError, match=r"semantic settings differ: .*tasksets\.demo\.folder"):
+        validate_resume(path, current, materialized)

@@ -1298,8 +1298,41 @@ def _configuration_drift(
     if current.config_digest not in _CONFIG_IDENTITIES or _digest(identity) != saved.config_digest:
         return None
     # An identity an earlier Gym saved may hold credentials: compare on its credential-safe form.
-    keys = _differing_keys(_credential_safe(identity), _CONFIG_IDENTITIES[current.config_digest])
-    return [key for key in keys if _is_semantic(key)], [key for key in keys if not _is_semantic(key)]
+    saved_identity = _credential_safe(identity)
+    current_identity = _CONFIG_IDENTITIES[current.config_digest]
+    keys = _differing_keys(saved_identity, current_identity)
+
+    def semantic(key: str) -> bool:
+        return _is_semantic(key) and not _is_moved_taskset_folder(key, saved_identity, current_identity)
+
+    return [key for key in keys if semantic(key)], [key for key in keys if not semantic(key)]
+
+
+def _is_moved_taskset_folder(key: str, saved: Any, current: Any) -> bool:
+    """Whether ``key`` is a task-folder taskset's ``folder`` that moved while every task digest beside it stayed.
+
+    The folder is where the tasks were read, for example a per-job temporary Gym checkout; the digest of each task
+    pins what was read. A taskset without a digest for every task keeps its folder semantic.
+    """
+    segments = key.split(".")
+    if len(segments) < 3 or segments[-1] != "folder" or segments[-3] != "tasksets":
+        return False
+
+    def task_digests(identity: Any) -> Any:
+        node = identity
+        for segment in segments[:-1]:
+            if not isinstance(node, dict):
+                return None
+            node = node.get(segment)
+        return node.get("tasks") if isinstance(node, dict) else None
+
+    digests = task_digests(saved)
+    return (
+        isinstance(digests, dict)
+        and bool(digests)
+        and all(isinstance(digest, str) and digest for digest in digests.values())
+        and digests == task_digests(current)
+    )
 
 
 def _record_resume_drift(path: Path, saved: "RunManifest", current: "RunManifest", keys: list[str]) -> None:
