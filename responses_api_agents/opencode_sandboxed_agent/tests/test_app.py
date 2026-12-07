@@ -885,14 +885,23 @@ class TestOpenCodeSandboxedAgent:
         assert f"remote_path={second_path}" in caplog.text
         assert caplog.text.count("duration_s=") == 2
 
-    async def test_ripgrep_upload_limits_concurrent_staging_per_agent_instance(self, tmp_path: Path) -> None:
+    @mark.parametrize("concurrency", [None, 1, 8, 1024])
+    async def test_ripgrep_upload_limits_concurrent_staging_per_agent_instance(
+        self, tmp_path: Path, concurrency: int | None
+    ) -> None:
         binary = tmp_path / "rg"
         binary.write_bytes(b"ripgrep test")
+        config = self._create_config()
+        if concurrency is not None:
+            config = OpenCodeSandboxedAgentConfig.model_validate(
+                config.model_dump() | {"ripgrep_upload_concurrency": concurrency}
+            )
+        expected_concurrency = concurrency if concurrency is not None else 2
         server = OpenCodeSandboxedAgent(
-            config=self._create_config(),
+            config=config,
             server_client=MagicMock(spec=ServerClient),
         )
-        two_uploads_started = asyncio.Event()
+        uploads_at_limit = asyncio.Event()
         allow_uploads_to_finish = asyncio.Event()
         active_uploads = 0
         peak_uploads = 0
@@ -901,8 +910,8 @@ class TestOpenCodeSandboxedAgent:
             nonlocal active_uploads, peak_uploads
             active_uploads += 1
             peak_uploads = max(peak_uploads, active_uploads)
-            if active_uploads == 2:
-                two_uploads_started.set()
+            if active_uploads == expected_concurrency:
+                uploads_at_limit.set()
             try:
                 await allow_uploads_to_finish.wait()
             finally:
@@ -911,19 +920,19 @@ class TestOpenCodeSandboxedAgent:
         sandbox = MagicMock(upload=AsyncMock(side_effect=upload))
         sandbox._handle = SandboxHandle(sandbox_id="concurrency-test-sandbox", provider_name="opensandbox", raw=None)
         sandbox.sandbox_id = "concurrency-test-sandbox"
-        tasks = [asyncio.create_task(server._stage_ripgrep(sandbox, binary)) for _ in range(3)]
+        tasks = [asyncio.create_task(server._stage_ripgrep(sandbox, binary)) for _ in range(expected_concurrency + 1)]
         try:
-            await asyncio.wait_for(two_uploads_started.wait(), timeout=1)
+            await asyncio.wait_for(uploads_at_limit.wait(), timeout=1)
             await asyncio.sleep(0)
-            assert active_uploads == 2
-            assert sandbox.upload.await_count == 2
+            assert active_uploads == expected_concurrency
+            assert sandbox.upload.await_count == expected_concurrency
         finally:
             allow_uploads_to_finish.set()
 
         remote_paths = await asyncio.gather(*tasks)
-        assert peak_uploads == 2
-        assert sandbox.upload.await_count == 3
-        assert len(set(remote_paths)) == 3
+        assert peak_uploads == expected_concurrency
+        assert sandbox.upload.await_count == expected_concurrency + 1
+        assert len(set(remote_paths)) == expected_concurrency + 1
 
     @mark.asyncio
     async def test_seeded_sandbox_rejects_row_provider_options_and_cleans_up(

@@ -142,7 +142,6 @@ def _warn_deprecated_once() -> None:
 
 
 _RIPGREP_UPLOAD_MAX_ATTEMPTS = 2
-_RIPGREP_UPLOAD_MAX_CONCURRENT = 2
 
 _REMOTE_ASSISTANT_MESSAGE_PLUGIN = "/tmp/nemo-gym-opencode-assistant-message-header.js"
 # Written by stable-date.js once it pins a date; must match its MARKER.
@@ -565,6 +564,9 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     remote_opencode_binary_path: Optional[str] = None
     remote_opencode_musl_binary_path: Optional[str] = None
     local_ripgrep_binary_path: FilePath | None = None
+    ripgrep_upload_concurrency: int = Field(
+        default=2, gt=0, description="Maximum concurrent ripgrep uploads per agent-server worker."
+    )
     opencode_config: Dict[str, Any] = Field(default_factory=dict)
     opencode_max_context_window: int
     concurrency: Optional[int] = Field(default=None)
@@ -801,7 +803,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
 
         self._sem = Semaphore(self.config.concurrency) if self.config.concurrency else nullcontext()
         # Uvicorn workers have separate agent instances, so this bounds each process.
-        self._ripgrep_upload_sem = Semaphore(_RIPGREP_UPLOAD_MAX_CONCURRENT)
+        self._ripgrep_upload_sem = Semaphore(self.config.ripgrep_upload_concurrency)
         self._sandbox_id_to_sandbox: Dict[str, AsyncSandbox] = dict()
         self._sandbox_id_to_run_result: Dict[str, Dict[str, Any]] = dict()
 

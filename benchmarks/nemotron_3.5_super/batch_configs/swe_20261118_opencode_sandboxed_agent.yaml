@@ -39,7 +39,8 @@ opencode_sandboxed_agent:
       remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
       remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       local_ripgrep_binary_path: ${oc.env:LOCAL_RIPGREP_BINARY_PATH,/lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/Gym/results/rg}
-      # cache_prompt_date and ripgrep_upload_concurrency are opencode_agent-only options.
+      ripgrep_upload_concurrency: 1024
+      # cache_prompt_date is an opencode_agent-only option.
       opencode_config:
         compaction:
           auto: false
