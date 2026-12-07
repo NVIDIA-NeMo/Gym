@@ -11,7 +11,7 @@ from omegaconf import DictConfig, OmegaConf
 from starlette.requests import Request
 
 import nemo_gym.client.server_client
-from benchmarks.indic.arena_proxy_v3.generation_model import ArenaProxyGenerationConfig, ArenaProxyGenerationModel
+from benchmarks.indic.arena_proxy_v1.generation_model import ArenaProxyGenerationConfig, ArenaProxyGenerationModel
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.config_types import ConfigMissingValuesError
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
@@ -21,7 +21,7 @@ from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, Rollou
 
 
 ROOT = Path(__file__).resolve().parents[3]
-BENCHMARK = ROOT / "benchmarks/indic/arena_proxy_v3"
+BENCHMARK = ROOT / "benchmarks/indic/arena_proxy_v1"
 
 
 def _parse(paths: list[Path], *, overrides: dict | None = None, dotenv_path: Path | None = None) -> DictConfig:
@@ -72,7 +72,7 @@ def test_model_profile_composition_preserves_context_and_respects_order(
     assert model.context_length == 131072
     assert model.extra_body.top_k == expected_top_k
     assert model.extra_body.seed == 42
-    assert model.entrypoint == "../../benchmarks/indic/arena_proxy_v3/generation_model.py"
+    assert model.entrypoint == "../../benchmarks/indic/arena_proxy_v1/generation_model.py"
     assert config.responses_create_params == {"temperature": 1.0, "top_p": 0.95, "max_output_tokens": 120000}
 
 
@@ -98,21 +98,21 @@ def test_legacy_environment_does_not_override_composed_configuration(
         "INPUT_JSONL": "unused-input.jsonl",
     }.items():
         monkeypatch.setenv(name, value)
-    input_path = str(tmp_path / "prepared/arena_proxy_v3_benchmark.jsonl")
+    input_path = str(tmp_path / "prepared/indic_arena_proxy_v1_benchmark.jsonl")
     config = _parse(
         [BENCHMARK / "config.yaml", BENCHMARK / "generation.yaml", model_profile],
         overrides={"input_jsonl": input_path},
     )
     model = config.policy_model.responses_api_models.vllm_model
-    judge = config.indic_arena_proxy_v3_judge_model.responses_api_models.openai_model
+    judge = config.indic_arena_proxy_v1_judge_model.responses_api_models.openai_model
     assert model.context_length == 131072
     assert model.extra_body == {"top_k": 64, "seed": 42}
     assert config.responses_create_params == {"temperature": 1.0, "top_p": 0.95, "max_output_tokens": 120000}
     assert judge.openai_api_key == "MISSING"
     assert judge.openai_base_url == "https://inference-api.nvidia.com/v1"
     assert judge.openai_model == "gcp/google/gemini-3.8-flash"
-    agent = config.indic_arena_proxy_v3_agent.responses_api_agents.simple_agent
-    resources = config.indic_arena_proxy_v3_resources_server.resources_servers.arena_judge
+    agent = config.indic_arena_proxy_v1_agent.responses_api_agents.simple_agent
+    resources = config.indic_arena_proxy_v1_resources_server.resources_servers.arena_judge
     assert agent.datasets[0].jsonl_fpath == resources.indic_metrics_input_fpath == input_path
     assert resources.judge_chat_completions_create_params == {
         "messages": [],
@@ -124,7 +124,7 @@ def test_legacy_environment_does_not_override_composed_configuration(
 
 @pytest.mark.parametrize("custom_input", [False, True])
 def test_collection_and_judge_use_the_same_prepared_population(tmp_path: Path, custom_input: bool) -> None:
-    overrides = {"input_jsonl": str(tmp_path / "hi/arena_proxy_v3_benchmark.jsonl")} if custom_input else {}
+    overrides = {"input_jsonl": str(tmp_path / "hi/indic_arena_proxy_v1_benchmark.jsonl")} if custom_input else {}
     config = _parse(
         [BENCHMARK / "config.yaml"],
         overrides=OmegaConf.to_container(
@@ -132,10 +132,12 @@ def test_collection_and_judge_use_the_same_prepared_population(tmp_path: Path, c
         ),
     )
     judge_only = _parse([BENCHMARK / "judge.yaml"], overrides=overrides)
-    expected = overrides.get("input_jsonl", "benchmarks/indic/arena_proxy_v3/data/arena_proxy_v3_benchmark.jsonl")
-    assert config.indic_arena_proxy_v3_agent.responses_api_agents.simple_agent.datasets[0].jsonl_fpath == expected
+    expected = overrides.get(
+        "input_jsonl", "benchmarks/indic/arena_proxy_v1/data/indic_arena_proxy_v1_benchmark.jsonl"
+    )
+    assert config.indic_arena_proxy_v1_agent.responses_api_agents.simple_agent.datasets[0].jsonl_fpath == expected
     for resolved in (config, judge_only):
-        resources = resolved.indic_arena_proxy_v3_resources_server.resources_servers.arena_judge
+        resources = resolved.indic_arena_proxy_v1_resources_server.resources_servers.arena_judge
         assert resources.indic_metrics_input_fpath == expected
 
 
@@ -154,14 +156,14 @@ def test_private_dotenv_configures_and_masks_judge_credentials(tmp_path: Path) -
     )
     private_config.chmod(0o600)
     config = _parse([BENCHMARK / "judge.yaml"], dotenv_path=private_config)
-    judge = config.indic_arena_proxy_v3_judge_model.responses_api_models.openai_model
+    judge = config.indic_arena_proxy_v1_judge_model.responses_api_models.openai_model
     assert judge.openai_api_key == canary
     assert judge.openai_base_url == "https://configured.example.invalid/v1"
     assert judge.openai_model == "configured-judge"
     masked = hide_secrets_in_container(OmegaConf.to_container(config, resolve=True))
     assert masked["judge_api_key"] == MASKED_VALUE
     assert (
-        masked["indic_arena_proxy_v3_judge_model"]["responses_api_models"]["openai_model"]["openai_api_key"]
+        masked["indic_arena_proxy_v1_judge_model"]["responses_api_models"]["openai_model"]["openai_api_key"]
         == MASKED_VALUE
     )
     assert canary not in json.dumps(masked)
@@ -184,7 +186,7 @@ async def test_composed_sampling_reaches_the_reference_generation_payload(
         {"role": "user", "content": "क्यों?"},
     ]
     row = {
-        "agent_ref": {"type": "responses_api_agents", "name": "indic_arena_proxy_v3_agent"},
+        "agent_ref": {"type": "responses_api_agents", "name": "indic_arena_proxy_v1_agent"},
         "responses_create_params": {"input": deepcopy(messages)},
         "uid": "hi:config-parity",
     }

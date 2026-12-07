@@ -62,7 +62,10 @@ class ArenaProxyGenerationConfig(VLLMModelConfig):
 
 
 class ArenaProxyConverter(ChatCompletionsConverter):
-    """Retain reasoning items while exposing only the benchmark's final answer."""
+    """Retain reasoning items and apply the reference's literal-tag answer rule.
+
+    This retains the reference's ambiguity for thinking tags quoted in final text.
+    """
 
     def _extract_reasoning_from_content(self, content: str) -> tuple[list[str], str]:
         reasoning, _ = super()._extract_reasoning_from_content(content)

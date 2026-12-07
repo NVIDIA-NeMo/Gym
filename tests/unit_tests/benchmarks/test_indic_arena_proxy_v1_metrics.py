@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from benchmarks.indic.arena_proxy_v3.summarize import summarize
+import nemo_gym
+from benchmarks.indic.arena_proxy_v1.summarize import summarize
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.eval.rollout_reverification import (
@@ -26,6 +27,7 @@ from resources_servers.arena_judge.indic_metrics import (
     HEADLINE_METRIC,
     INDIC_LANGUAGES,
     SLICES,
+    VERDICT_COVERAGE_FIELDS,
     compute_indic_metrics,
 )
 
@@ -88,6 +90,33 @@ def _indic_server(inputs: Path) -> ArenaJudgeServer:
     return ArenaJudgeServer.model_construct(
         config=ArenaJudgeConfig.model_construct(indic_metrics_input_fpath=str(inputs))
     )
+
+
+@pytest.mark.parametrize("location", ["install", "extra_root", "cwd", "absolute"])
+def test_server_resolves_prepared_inputs_from_its_component_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    install = tmp_path / "site-packages"
+    server_dir = install / "resources_servers/arena_judge"
+    server_dir.mkdir(parents=True)
+    extra_root = tmp_path / "custom-artifacts"
+    relative = Path("benchmarks/indic/arena_proxy_v1/data/indic_arena_proxy_v1_benchmark.jsonl")
+    roots = {"install": install, "extra_root": extra_root, "cwd": server_dir, "absolute": extra_root}
+    target = roots[location] / relative
+    target.parent.mkdir(parents=True)
+    task = _task()
+    _write(target, [task])
+    _preparation_report(target, [task], limit=1)
+    server = _indic_server(target if location == "absolute" else relative)
+    # Emulate a wheel's server directory, which is not the artifact root. The
+    # existing resolver also checks the editable install root in a source checkout.
+    monkeypatch.setattr(nemo_gym, "PARENT_DIR", install)
+    monkeypatch.setattr(nemo_gym, "_is_editable_install", False)
+    monkeypatch.setenv("NEMO_GYM_EXTRA_ROOTS", str(extra_root) if location == "extra_root" else "")
+    monkeypatch.chdir(server_dir)
+    metrics = server.compute_metrics([[_judged(task)]])
+    assert metrics["arena_elo/language/hi/all/score"] == 100.0
+    assert metrics["arena_elo/coverage/population_scope"] == "subset"
 
 
 @pytest.mark.asyncio
@@ -202,6 +231,84 @@ def test_missing_or_failed_task_suppresses_headline(tmp_path: Path, failure: dic
     assert metrics["_coverage"]["complete"] is False
     assert metrics["ur"]["all"]["score"] is None
     assert metrics["ur"]["missing_or_failed_uids"] == ["ur:0"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"_ng_failure_class": "judge_error"},
+        {"failure": "transport_error"},
+        {"failure_kind": "judge_error"},
+        {"mask_sample": True},
+        {"_ng_no_persist": True},
+        {"verification_skipped": True},
+        {"evaluation_completed": False},
+    ],
+)
+@pytest.mark.parametrize("container", [None, "task_input", "result"])
+def test_sparse_failure_uses_prepared_metadata_for_coverage(
+    tmp_path: Path, failure: dict, container: str | None
+) -> None:
+    tasks = [_task(), _task("bn")]
+    sparse = {"uid": tasks[0]["uid"]} | failure
+    row = {container: sparse} if container else sparse
+    inputs = _write(tmp_path / "inputs.jsonl", tasks)
+    rows = [row, _judged(tasks[1])]
+    report = summarize(_write(tmp_path / "rollouts.jsonl", rows), inputs=inputs)
+    assert report["hi"]["failed"] == 1
+    assert report["hi"]["judged"] == 0
+    assert report["hi"]["complete"] is False
+    assert report["hi"]["verdicts_complete"] is False
+    assert report["hi"]["missing_or_failed_uids"] == ["hi:0"]
+    assert report["hi"]["all"]["score"] is None
+    assert report["hi"]["no_valid_verdicts"] == report["hi"]["invalid_verdicts"] == 0
+    assert report["bn"]["all"]["score"] == 100.0
+    metrics = _indic_server(inputs).compute_metrics([[row] for row in rows])
+    assert "arena_elo/language/hi/all/score" not in metrics
+    assert metrics["arena_elo/language/hi/failed"] == 1
+    assert metrics["arena_elo/language/bn/all/score"] == 100.0
+
+
+@pytest.mark.parametrize("case", ["unknown", "duplicate", "repeat"])
+def test_sparse_failure_keeps_identity_and_repeat_guards(tmp_path: Path, case: str) -> None:
+    tasks = [_task(index=0), _task(index=1)]
+    failure = {"uid": "hi:1", "mask_sample": True}
+    message = "do not mix repeat populations"
+    if case == "unknown":
+        failure["uid"] = "hi:unknown"
+        message = "Unexpected rollout uid"
+    elif case == "duplicate":
+        failure["uid"] = "hi:0"
+        message = "Duplicate rollout uid"
+    else:
+        failure["_ng_rollout_index"] = 1
+    inputs = _write(tmp_path / "inputs.jsonl", tasks)
+    with pytest.raises(ValueError, match=message):
+        _indic_server(inputs).compute_metrics([[_judged(tasks[0])], [failure]])
+
+
+@pytest.mark.parametrize("missing", ["language", "group", "baseline_answer"])
+def test_success_still_requires_prepared_task_metadata(tmp_path: Path, missing: str) -> None:
+    task = _task()
+    row = _judged(task)
+    del row[missing]
+    inputs = _write(tmp_path / "inputs.jsonl", [task])
+    with pytest.raises(ValueError, match=f"rollout {missing} disagrees"):
+        _indic_server(inputs).compute_metrics([[row]])
+
+
+def test_selected_language_uses_prepared_identity_for_sparse_failures(tmp_path: Path) -> None:
+    tasks = [_task("en"), _task("hi")]
+    inputs = _write(tmp_path / "inputs.jsonl", tasks)
+    rows = [_judged(tasks[0]), {"uid": "hi:0", "mask_sample": True}]
+    output = _write(tmp_path / "rollouts.jsonl", rows)
+    report = summarize(output, inputs=inputs, languages=["en"])
+    assert report["_coverage"]["complete"] is True
+    assert report["en"]["all"]["score"] == 100.0
+    # An incorrect language on a selected success cannot hide that task.
+    rows[0]["language"] = "hi"
+    with pytest.raises(ValueError, match="rollout language disagrees"):
+        summarize(_write(output, rows), inputs=inputs, languages=["en"])
 
 
 def test_recovered_success_matches_gym_resume_despite_historical_failures(tmp_path: Path) -> None:
@@ -328,6 +435,57 @@ def test_successful_invalid_verdicts_are_counted_without_inventing_losses(tmp_pa
     assert metrics["hi"]["all"]["verdicts_gen_base"] == {"invalid": 1}
 
 
+@pytest.mark.asyncio
+async def test_verdict_coverage_preserves_reference_scores_and_exports(tmp_path: Path) -> None:
+    tasks = [_task(index=index) for index in range(42)]
+    pairs = [("A>>B", "B>>A"), (None, "A>B"), ("A>B", None), (None, None), ("B>A", "A>B"), ("A=B", "A=B")]
+    rows = [_judged(task, verdicts=pairs[index % len(pairs)]) for index, task in enumerate(tasks)]
+    inputs = _write(tmp_path / "inputs.jsonl", tasks)
+    report = summarize(
+        _write(tmp_path / "rollouts.jsonl", list(reversed(rows))),
+        inputs=inputs,
+        reference_verdicts=[_write(tmp_path / "reference.jsonl", [_reference_verdict(row) for row in rows])],
+    )
+    coverage = {
+        "fully_judged": 21,
+        "partially_judged": 14,
+        "no_valid_verdicts": 7,
+        "valid_verdicts": 56,
+        "invalid_verdicts": 28,
+        "expected_verdicts": 84,
+        "verdicts_complete": False,
+    }
+    assert report["hi"]["judged"] == 42
+    assert report["hi"]["complete"] is report["_coverage"]["complete"] is True
+    for name, value in coverage.items():
+        assert report["hi"][name] == report["hi"]["all"][name] == report["_coverage"][name] == value
+
+    server = _indic_server(inputs)
+    response = await server.aggregate_metrics(
+        AggregateMetricsRequest(verify_responses=[row | {"_ng_task_index": i} for i, row in enumerate(rows)])
+    )
+    for name in SLICES:
+        subset = [
+            row
+            for row in rows
+            if name in ("all", GROUPS[row["group"]], "single_turn" if row["num_user_turns"] == 1 else "multi_turn")
+        ]
+        # This is the reference's exact per-call filtering and original scorer;
+        # partially valid pairs and all-invalid pairs are passed through intact.
+        original = server._aggregate_arena_elo([[row["verdict_gen_base"], row["verdict_base_gen"]] for row in subset])
+        for statistic, value in original.items():
+            assert report["hi"][name][statistic] == value
+            key = f"arena_elo/language/hi/{name}/{statistic}"
+            assert response.agent_metrics[key] == response.repeat_level_metrics[0][key] == value
+        assert report["_reference_comparison"]["reference_metrics"]["hi"][name] == report["hi"][name]
+        for field in VERDICT_COVERAGE_FIELDS:
+            assert response.agent_metrics[f"arena_elo/language/hi/{name}/{field}"] == report["hi"][name][field]
+    for name, value in coverage.items():
+        assert response.agent_metrics[f"arena_elo/language/hi/{name}"] == value
+        assert response.agent_metrics[f"arena_elo/coverage/{name}"] == value
+    json.dumps(response.model_dump(), allow_nan=False)
+
+
 def test_all_invalid_scores_emit_json_null_and_no_headline(tmp_path: Path) -> None:
     inputs = [_task(language) for language in INDIC_LANGUAGES]
     results = [_judged(task, verdicts=(None, None)) for task in inputs]
@@ -335,6 +493,10 @@ def test_all_invalid_scores_emit_json_null_and_no_headline(tmp_path: Path) -> No
     assert metrics["_coverage"]["complete"] is True
     assert metrics["_coverage"]["headline_available"] is False
     assert metrics["hi"]["all"]["invalid_scores"] == 2
+    assert metrics["hi"]["fully_judged"] == metrics["hi"]["partially_judged"] == 0
+    assert metrics["hi"]["no_valid_verdicts"] == 1
+    assert metrics["hi"]["invalid_verdicts"] == metrics["hi"]["expected_verdicts"] == 2
+    assert metrics["hi"]["verdicts_complete"] is False
     assert metrics["_avg"]["all"] is None
     json.dumps(metrics, allow_nan=False)
 
@@ -510,7 +672,7 @@ async def test_server_keeps_incomplete_language_out_of_exported_scores(tmp_path:
     inputs = _write(tmp_path / "inputs.jsonl", tasks)
     rows = [_judged(tasks[0]), _judged(tasks[2])]
     if failure is not None:
-        rows.append(_judged(tasks[1]) | {failure: True})
+        rows.append({"uid": tasks[1]["uid"], failure: True})
     response = await _indic_server(inputs).aggregate_metrics(
         AggregateMetricsRequest(verify_responses=[r | {"_ng_task_index": i} for i, r in enumerate(rows)])
     )

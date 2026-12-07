@@ -3,7 +3,7 @@
 policy_model:
   responses_api_models:
     vllm_model:
-      entrypoint: ../../benchmarks/indic/arena_proxy_v3/generation_model.py
+      entrypoint: ../../benchmarks/indic/arena_proxy_v1/generation_model.py
       base_url: ${policy_base_url}
       api_key: ${policy_api_key}
       model: ${policy_model_name}

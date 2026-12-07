@@ -14,8 +14,8 @@ from pydantic import ValidationError
 from starlette.requests import Request
 
 import nemo_gym.client.server_client
-from benchmarks.indic.arena_proxy_v3.generation_model import ArenaProxyGenerationConfig, ArenaProxyGenerationModel
-from benchmarks.indic.arena_proxy_v3.generation_preflight import validate_preflight
+from benchmarks.indic.arena_proxy_v1.generation_model import ArenaProxyGenerationConfig, ArenaProxyGenerationModel
+from benchmarks.indic.arena_proxy_v1.generation_preflight import validate_preflight
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core.responses_api_types import (
@@ -28,7 +28,7 @@ from responses_api_models.vllm_model.app import VLLMModel
 
 
 ROOT = Path(__file__).resolve().parents[3]
-BENCHMARK = ROOT / "benchmarks/indic/arena_proxy_v3"
+BENCHMARK = ROOT / "benchmarks/indic/arena_proxy_v1"
 
 
 def _model(
@@ -405,11 +405,16 @@ def test_conflicting_model_profiles_fail_at_startup(monkeypatch, overrides):
         ("prefix</think>final", "stop", "final"),
         ("prefix<think>unfinished", "length", ""),
         ("prefix<think>a</think>middle<think>unfinished", "length", ""),
+        ("Use <think> to start reasoning.", "stop", ""),
+        ('Use "<think>reason</think>" literally.', "stop", '" literally.'),
+        ("Example:\n```xml\n<think>reason</think>\n```\nExplanation.", "stop", "\n```\nExplanation."),
+        ("<thinking>reason</thinking>Answer.", "stop", "<thinking>reason</thinking>Answer."),
     ],
 )
-async def test_keeps_length_limited_and_reasoning_only_answers_without_resampling(
+async def test_generation_preserves_reference_final_answer_rule_without_resampling(
     monkeypatch: pytest.MonkeyPatch, content: str, finish_reason: str, expected: str
 ) -> None:
+    """Reference parity includes truncating literal think tags in quoted text and code."""
     model, endpoint = _model(monkeypatch, context_length=163840, prompt_tokens=100)
     endpoint.create_chat_completion.return_value = _completion(content=content, finish_reason=finish_reason)
     response = await model.responses(

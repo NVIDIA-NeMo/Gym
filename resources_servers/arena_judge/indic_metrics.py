@@ -35,6 +35,15 @@ TASK_FIELDS = (
 )
 AggregateScores = Callable[[list[list[str | None]]], dict]
 HEADLINE_METRIC = "arena_elo/indic/score"
+VERDICT_COVERAGE_FIELDS = (
+    "fully_judged",
+    "partially_judged",
+    "no_valid_verdicts",
+    "valid_verdicts",
+    "invalid_verdicts",
+    "expected_verdicts",
+    "verdicts_complete",
+)
 
 
 def _read_jsonl(path: Path) -> list[dict]:
@@ -132,7 +141,23 @@ def _check_recovered_identity(success: dict, failure: dict) -> None:
         raise ValueError(f"{_identity(success)}: cannot establish that the success recovers the same saved rollout")
 
 
-def _score_slices(aggregate_scores: AggregateScores, records: list[dict], *, complete: bool) -> dict:
+def _verdict_coverage(records: list[dict], *, expected_count: int) -> dict:
+    """Distinguish returned rows from valid positional verdicts without filtering scores."""
+    counts = Counter((row["verdict_gen_base"] is not None) + (row["verdict_base_gen"] is not None) for row in records)
+    return {
+        "fully_judged": counts[2],
+        "partially_judged": counts[1],
+        "no_valid_verdicts": counts[0],
+        "valid_verdicts": 2 * counts[2] + counts[1],
+        "invalid_verdicts": 2 * counts[0] + counts[1],
+        "expected_verdicts": 2 * expected_count,
+        "verdicts_complete": counts[2] == expected_count,
+    }
+
+
+def _score_slices(
+    aggregate_scores: AggregateScores, records: list[dict], *, population: list[dict], complete: bool
+) -> dict:
     slices = {}
     for name in SLICES:
         subset = [row for row in records if name in _slices(row)]
@@ -140,9 +165,11 @@ def _score_slices(aggregate_scores: AggregateScores, records: list[dict], *, com
         aggregate = _finite_metrics(aggregate_scores(scores))
         if not complete:
             aggregate.update(score=None, ci_lower=None, ci_upper=None)
-        slices[name] = aggregate | {
-            "verdicts_gen_base": dict(Counter(row["verdict_gen_base"] or "invalid" for row in subset))
-        }
+        slices[name] = (
+            aggregate
+            | _verdict_coverage(subset, expected_count=sum(name in _slices(row) for row in population))
+            | {"verdicts_gen_base": dict(Counter(row["verdict_gen_base"] or "invalid" for row in subset))}
+        )
     return slices
 
 
@@ -262,7 +289,8 @@ def _aggregate_population(
             "missing_or_failed_uids": missing,
             "failed": len(failed & population.keys()),
         }
-        entry.update(_score_slices(aggregate_scores, records, complete=complete))
+        entry.update(_verdict_coverage(records, expected_count=len(population)))
+        entry.update(_score_slices(aggregate_scores, records, population=list(population.values()), complete=complete))
         metrics[language] = entry
 
     indic_complete = population_scope == "full_benchmark" and all(
@@ -286,6 +314,11 @@ def _aggregate_population(
         "headline_available": averages["all"] is not None,
         "english_reported_separately": "en" in metrics,
     }
+    metrics["_coverage"].update(
+        _verdict_coverage(
+            [judged[uid] for uid in expected if uid in judged and uid not in failed], expected_count=len(expected)
+        )
+    )
     return metrics
 
 
@@ -309,6 +342,10 @@ def compute_indic_metrics(
     was not limited to a smoke subset. Unverified inputs still get language scores.
     Successfully returned but unparseable verdicts retain the Arena scorer's invalid
     verdict accounting; they are not silently converted into losses.
+    ``judged`` and ``complete`` describe returned-task coverage, including invalid
+    verdicts. Separate verdict coverage counts report two, one, or zero valid
+    positional verdicts per returned task; ``verdicts_complete`` requires both
+    verdicts for every expected task without changing the reference scoring rule.
     Optional reference artifacts compare saved verdicts in the same prepared input
     order; they cannot establish that checkpoints or generation settings matched.
     """
@@ -340,21 +377,23 @@ def compute_indic_metrics(
     for raw in results:
         row = _flatten(raw)
         uid = _identity(row)
-        if row.get("language") not in selected and row.get("language") in available:
+        if uid in all_expected and all_expected[uid]["language"] not in selected:
             continue
         if uid not in expected:
             raise ValueError(f"Unexpected rollout uid {uid!r}; use the matching prepared inputs")
         if uid in judged or uid in failed:
             raise ValueError(f"Duplicate rollout uid {uid!r}; this protocol requires one rollout per task")
         repeats.add(row.get("_ng_rollout_index", 0))
+        # Failure envelopes may retain only their task identity. Their prepared
+        # inputs supply the coverage metadata; success-only fields are not required.
+        if _failed(row):
+            failed.add(uid)
+            continue
         for key in TASK_FIELDS:
             if key not in expected[uid]:
                 continue
             if row.get(key) != expected[uid][key]:
                 raise ValueError(f"{uid}: rollout {key} disagrees with prepared inputs")
-        if _failed(row):
-            failed.add(uid)
-            continue
         _validate_verdicts(row)
         judged[uid] = row
     if len(repeats) > 1:
@@ -395,11 +434,11 @@ def flatten_indic_metrics(report: dict) -> dict:
     for language in report["_coverage"]["languages"]:
         entry = report[language]
         prefix = f"arena_elo/language/{language}"
-        for name in ("rows", "judged", "complete", "failed"):
+        for name in ("rows", "judged", "complete", "failed", *VERDICT_COVERAGE_FIELDS):
             flat[f"{prefix}/{name}"] = entry[name]
         for name in SLICES:
             for statistic, value in entry[name].items():
-                if type(value) in (int, float):
+                if type(value) in (bool, int, float):
                     flat[f"{prefix}/{name}/{statistic}"] = value
     for name in SLICES:
         value = report["_avg"][name]

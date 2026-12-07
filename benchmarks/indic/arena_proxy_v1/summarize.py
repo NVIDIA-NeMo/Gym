@@ -13,7 +13,7 @@ from resources_servers.arena_judge.app import ArenaJudgeConfig, ArenaJudgeServer
 from resources_servers.arena_judge.indic_metrics import INDIC_LANGUAGES, _read_jsonl, compute_indic_metrics
 
 
-DEFAULT_INPUTS = Path(__file__).parent / "data/arena_proxy_v3_benchmark.jsonl"
+DEFAULT_INPUTS = Path(__file__).parent / "data/indic_arena_proxy_v1_benchmark.jsonl"
 
 
 def summarize(

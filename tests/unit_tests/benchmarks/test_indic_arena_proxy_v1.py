@@ -11,7 +11,7 @@ import pytest
 import yaml
 from omegaconf import OmegaConf
 
-from benchmarks.indic.arena_proxy_v3 import prepare as module
+from benchmarks.indic.arena_proxy_v1 import prepare as module
 from nemo_gym.config.global_config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.environment.manifest import load_manifest
 
@@ -165,7 +165,7 @@ def test_prepare_reports_full_validation_before_limiting_and_hashes(tmp_path: Pa
     output = module.prepare(source_dir=source_dir, languages=["en", "hi"], output_dir=output_dir, limit=1)
     rows = [json.loads(line) for line in output.read_text().splitlines()]
     assert [row["uid"] for row in rows] == ["en:question-1", "hi:question-1"]
-    assert json.loads((output_dir / "arena_proxy_v3_hi.jsonl").read_text()) == rows[1]
+    assert json.loads((output_dir / "indic_arena_proxy_v1_hi.jsonl").read_text()) == rows[1]
     report = json.loads((output_dir / "preparation_report.json").read_text())
     assert report["dataset_name"] == "lmarena_v3_indic"
     assert report["dataset_version"] == "0.0.1"
@@ -318,7 +318,7 @@ def test_manifest_and_config_keep_prepared_messages_and_shared_gym_components() 
     assert manifest.agent_server == "simple_agent"
     assert manifest.licensing == "internal"
     config = yaml.safe_load((module.DIRECTORY / "config.yaml").read_text())
-    agent = config["indic_arena_proxy_v3_agent"]["responses_api_agents"]["simple_agent"]
+    agent = config["indic_arena_proxy_v1_agent"]["responses_api_agents"]["simple_agent"]
     assert agent["max_steps"] == 1
     assert "prompt_config" not in agent["datasets"][0]
     judge = yaml.safe_load((module.DIRECTORY / "judge.yaml").read_text())
@@ -327,10 +327,10 @@ def test_manifest_and_config_keep_prepared_messages_and_shared_gym_components() 
         "judge_base_url",
         "judge_model_name",
         "input_jsonl",
-        "indic_arena_proxy_v3_judge_model",
-        "indic_arena_proxy_v3_resources_server",
+        "indic_arena_proxy_v1_judge_model",
+        "indic_arena_proxy_v1_resources_server",
     }
-    resources = judge["indic_arena_proxy_v3_resources_server"]["resources_servers"]["arena_judge"]
+    resources = judge["indic_arena_proxy_v1_resources_server"]["resources_servers"]["arena_judge"]
     assert resources["judge_chat_completions_create_params"] == {
         "messages": [],
         "max_tokens": 32768,
@@ -355,11 +355,11 @@ def test_config_resolves_without_policy_on_cpu(judge_only: bool) -> None:
             offline=True,
         )
     )
-    assert "indic_arena_proxy_v3_resources_server" in resolved
-    assert ("indic_arena_proxy_v3_agent" in resolved) is not judge_only
+    assert "indic_arena_proxy_v1_resources_server" in resolved
+    assert ("indic_arena_proxy_v1_agent" in resolved) is not judge_only
     if not judge_only:
-        environment = resolved["indic_arena_proxy_v3_environment_server"]["environment_servers"][
+        environment = resolved["indic_arena_proxy_v1_environment_server"]["environment_servers"][
             "single_agent_turn_legacy"
         ]
-        assert environment["agent_server"]["name"] == "indic_arena_proxy_v3_agent"
-        assert environment["resources_server"]["name"] == "indic_arena_proxy_v3_resources_server"
+        assert environment["agent_server"]["name"] == "indic_arena_proxy_v1_agent"
+        assert environment["resources_server"]["name"] == "indic_arena_proxy_v1_resources_server"

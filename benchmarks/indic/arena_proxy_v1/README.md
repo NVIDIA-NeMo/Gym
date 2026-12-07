@@ -1,7 +1,10 @@
-# Indic Arena Proxy v3
+# Indic Arena Proxy v1
 
-Evaluates the next assistant reply using the complete conversation history and
-pairwise comparisons against frozen GPT-5.4-mini answers in NeMo Gym.
+Evaluates the next assistant reply on Indic translations of the LMArena v3
+chat-400 subset, using complete conversation histories and frozen GPT-5.4-mini
+reference answers. This benchmark uses Arena-Hard-style pairwise judging and
+Arena-Elo scoring. The v1 name identifies this Indic benchmark's protocol;
+LMArena v3 identifies its prompt source.
 
 ## Dataset
 
@@ -14,7 +17,9 @@ Punjabi, Tamil, Telugu, and Urdu. One failed Tamil translation is excluded durin
 preparation, leaving **4,799 eligible Indic tasks**. English is not in this registry
 dataset.
 
-Source files remain separate, both in the registry and in the local download cache:
+The published source layout remains unchanged, both in the registry and in the
+local download cache. Prompt files are at the root; reference answers are under
+`references/gpt-5.4-mini/`:
 
 ```text
 data/source/
@@ -24,12 +29,14 @@ data/source/
       <lang>.jsonl
 ```
 
-Preparation verifies source checksums, conversation identities, reference answers,
-language metadata, and turn counts. It preserves every conversation message and
-writes combined and per-language Gym inputs with a preparation report. Registry
-downloads use only the 24 original files; the combined evaluation input is created
-locally. Every source file is checked against `source-checksums.json`, including
-cached downloads.
+Registry version `0.0.1` preserves the 24 original prompt and reference files.
+Preparation checks each file against `source-checksums.json`, including cached
+downloads, then validates conversation identities, reference answers, language
+metadata, and turn counts. It preserves every conversation message and joins the
+selected population into combined and per-language Gym inputs with a preparation
+report. Keeping this join local supports language and sample selections while
+checking their coverage against the frozen sources. The registry does not contain
+a second, joined representation of those sources.
 
 ## Preparation
 
@@ -40,11 +47,11 @@ credentials outside tracked files and command-line arguments. Run commands from
 the repository root in the appropriate Python environment.
 
 ```bash
-gym eval prepare --config benchmarks/indic/arena_proxy_v3/config.yaml
-gym env validate indic/arena_proxy_v3
+gym eval prepare --config benchmarks/indic/arena_proxy_v1/config.yaml
+gym env validate indic/arena_proxy_v1
 ```
 
-This produces `data/arena_proxy_v3_benchmark.jsonl` with 4,799 rows. For a small
+This produces `data/indic_arena_proxy_v1_benchmark.jsonl` with 4,799 rows. For a small
 selection, the preparation script also accepts `--languages hi bn ta --limit 3`
 and `--output-dir`. The full source files are validated first; the limit selects
 the source prefix before failed translations are excluded. Downloaded and prepared
@@ -83,16 +90,16 @@ below, so its top-k setting overrides the generic `-1` default.
 Set `POLICY_CONFIG` to that profile, `POLICY_MODEL` and `POLICY_BASE_URL` to the
 served model and endpoint, and `RUN_DIR` to the output directory. Configure
 `policy_api_key` through the deployment's protected config. Set `INPUT_JSONL` to
-the prepared `arena_proxy_v3_benchmark.jsonl`; pass the same `input_jsonl` config
+the prepared `indic_arena_proxy_v1_benchmark.jsonl`; pass the same `input_jsonl` config
 value to both stages. These shell variables name explicit command arguments;
 the benchmark YAML does not read them from the environment.
 
 ```bash
 gym eval run \
-  --config benchmarks/indic/arena_proxy_v3/config.yaml \
-  --config benchmarks/indic/arena_proxy_v3/generation.yaml \
+  --config benchmarks/indic/arena_proxy_v1/config.yaml \
+  --config benchmarks/indic/arena_proxy_v1/generation.yaml \
   --config "$POLICY_CONFIG" \
-  --agent indic_arena_proxy_v3_agent --model "$POLICY_MODEL" \
+  --agent indic_arena_proxy_v1_agent --model "$POLICY_MODEL" \
   --model-url "$POLICY_BASE_URL" --split benchmark \
   --output "$RUN_DIR/generations/rollouts.jsonl" --resume \
   --num-repeats 1 --concurrency 256 \
@@ -145,7 +152,7 @@ of tracked files and command-line arguments. The CPU configuration contains only
 the judge model server and resources server.
 
 ```bash
-gym eval reverify --config benchmarks/indic/arena_proxy_v3/judge.yaml \
+gym eval reverify --config benchmarks/indic/arena_proxy_v1/judge.yaml \
   --inputs "$RUN_DIR/generations/rollouts_materialized_inputs.jsonl" \
   --rollouts "$RUN_DIR/generations/rollouts.jsonl" \
   --output "$RUN_DIR/judgments/rollouts.jsonl" --resume --concurrency 12 \
@@ -175,14 +182,22 @@ settings change.
 The default judge is Gemini 3.8 Flash with temperature 0, reasoning effort low,
 and a 32,768-token output limit. Each task receives two judgments with candidate
 and reference positions swapped. Creative-writing tasks use their own prompt.
-Only the final answer after thinking removal is judged. Literal `<think>` /
-`</think>` markers are recognized in candidate, reference, and judge replies;
-other reasoning delimiters are retained.
+Only the final answer after thinking removal is judged. Following the reference
+parser, candidate, reference, and judge replies retain only text after the last
+literal `</think>`; a remaining `<think>` makes the answer empty. These markers
+are also interpreted inside quotations or code: `Use <think> to start reasoning.`
+becomes an empty answer. Other delimiters, including `<thinking>`, are retained.
 
 Scoring uses Arena-Elo with strong-verdict weight 3, an MLE fit, and 100 bootstrap
 rounds with seed 42. Each language has overall, single-turn, multi-turn, and seven
 group scores. **The headline is the arithmetic mean of the 12 Indic overall
 scores. English is reported separately.** Mean per-row reward is not the headline.
+
+The reference protocol filters invalid verdicts per judge call: an unparseable
+verdict increments `invalid_scores` and contributes no battle, while a valid
+verdict from the opposite position still contributes. A task with two invalid
+verdicts contributes no battles. Requiring two valid verdicts before scoring a
+task would change this protocol.
 
 The official headline is **`arena_elo/indic/score`**
 in Gym's agent, key, and repeat metrics, on a 0–100 scale (higher is better).
@@ -199,26 +214,44 @@ headline as `metrics.json`'s `_avg.all`.
 Coverage is checked against the prepared inputs and their adjacent
 `preparation_report.json`. The `input_jsonl` config key selects the same prepared
 population for generation and judging. When using a custom preparation directory,
-pass its `arena_proxy_v3_benchmark.jsonl` as shown above; otherwise the benchmark's
+pass its `indic_arena_proxy_v1_benchmark.jsonl` as shown above; otherwise the benchmark's
 default prepared data is used. This protocol permits one rollout per task and one
 repeat per aggregate; evaluate repeats as separate runs.
 
 Run scoring commands in an environment with the Arena judge dependencies installed:
 
 ```bash
-python -m benchmarks.indic.arena_proxy_v3.summarize "$RUN_DIR/judgments/rollouts.jsonl" \
+python -m benchmarks.indic.arena_proxy_v1.summarize "$RUN_DIR/judgments/rollouts.jsonl" \
   --inputs "$INPUT_JSONL" \
   --output "$RUN_DIR/judgments/metrics.json"
 ```
 
 Both server metrics and the summary reject duplicate or mismatched tasks.
-Missing, failed, or masked judgments suppress incomplete language scores and the
+Missing, failed, or masked task outcomes suppress incomplete language scores and the
 Indic headline. Partial datasets do not produce an official headline. Unavailable
 scores are omitted from Gym metrics and formatted as JSON null in the summary;
 `arena_elo/coverage/headline_available` records availability. Successfully
 recovered judgments count when they refer to the same saved answer as the failed
 attempt. The headline requires all 4,799 eligible Indic tasks, with 399 Tamil tasks
 and 400 in every other Indic language.
+
+Task coverage and verdict coverage are reported separately. `judged` counts
+returned, nonfailed tasks, and `complete` means every expected task returned
+without a failure; neither requires both positional verdicts to parse. Additional coverage fields
+appear in the summary's `_coverage`, language, and slice records and in the
+corresponding `arena_elo/coverage/*` and `arena_elo/language/*` metrics:
+
+| Field | Meaning |
+| --- | --- |
+| `fully_judged`, `partially_judged`, `no_valid_verdicts` | Returned tasks with two, one, or zero valid positional verdicts |
+| `valid_verdicts`, `invalid_verdicts` | Individual positional verdict counts on returned, nonfailed tasks |
+| `expected_verdicts` | Twice the expected task count |
+| `verdicts_complete` | Every expected task has two valid positional verdicts |
+
+Missing or failed tasks are excluded from the returned-task and observed-verdict counts.
+A headline can be available with incomplete verdict coverage when the remaining
+valid comparisons yield defined language scores. Check `verdicts_complete` before
+describing a run as fully judged.
 
 ## Comparing setups
 
@@ -229,7 +262,7 @@ Separate runs can still differ because of stochastic generation or hosted judgin
 Compare saved reference judgments with Gym judgments using:
 
 ```bash
-python -m benchmarks.indic.arena_proxy_v3.summarize "$RUN_DIR/judgments/rollouts.jsonl" \
+python -m benchmarks.indic.arena_proxy_v1.summarize "$RUN_DIR/judgments/rollouts.jsonl" \
   --inputs "$INPUT_JSONL" \
   --reference-verdicts "$REFERENCE_INDIC_DIR"/*.jsonl \
   --output "$RUN_DIR/comparison.json"
@@ -245,6 +278,6 @@ bootstrap comparison.
 Compare completed runs with valid provider responses and no aborted reference
 generations; unresolved failures do not produce an official headline.
 
-An explicitly prepared chat-400 English slice uses the Indic Arena Proxy v3
+An explicitly prepared chat-400 English slice uses the Indic Arena Proxy v1
 comparison protocol. Report its results separately from the English LMArena v3
 benchmark.

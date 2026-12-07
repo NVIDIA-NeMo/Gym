@@ -287,9 +287,9 @@ def prepare(
     output_dir.mkdir(parents=True, exist_ok=True)
     combined = []
     for language, rows in by_language.items():
-        _write_rows(output_dir / f"arena_proxy_v3_{language}.jsonl", rows)
+        _write_rows(output_dir / f"indic_arena_proxy_v1_{language}.jsonl", rows)
         combined.extend(rows)
-    output_path = output_dir / "arena_proxy_v3_benchmark.jsonl"
+    output_path = output_dir / "indic_arena_proxy_v1_benchmark.jsonl"
     _write_rows(output_path, combined)
     report["total_prepared_rows"] = len(combined)
     report["prepared_sha256"] = hashlib.sha256(output_path.read_bytes()).hexdigest()

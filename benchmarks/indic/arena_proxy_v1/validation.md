@@ -1,4 +1,84 @@
-# Arena Proxy v3 validation
+# Indic Arena Proxy v1 validation
+
+## Review fixes and saved Hindi replay (December 7, 2026)
+
+The benchmark is named `indic/arena_proxy_v1` to distinguish its Indic subset
+and Arena-Hard-style protocol from its LMArena v3 prompt source. The registry
+identity remains `lmarena_v3_indic/0.0.1`. Prepared filenames and benchmark config
+identifiers use `indic_arena_proxy_v1`; the source filenames and task IDs are
+unchanged. Sections below this one record earlier commits and retain their
+historical `arena_proxy_v3` paths; use the current README for current commands.
+
+This revision fixes relative prepared-input lookup from a resources server's
+working directory and counts sparse failed rollout envelopes before validating
+success-only metadata. It adds separate full/partial/invalid verdict coverage
+without changing the reference's per-call invalid-verdict filtering, score
+inputs, bootstrap order, or headline eligibility. Literal thinking tags still
+follow the reference parser even inside quotations or code; regression tests
+and documentation now make that ambiguity explicit.
+
+The final tree incorporates upstream `14a837bbac0786ef818e800e2518d3d1be405c82`
+into PR head `bf7ca1354aeb376a0e376bce75710ca9785695f6`. The GitLab downloader
+merge retains timeout handling and HTTP-error rejection before writing output.
+
+Validation:
+
+- The benchmark, configuration, generation, metrics, shared Arena judge, and
+  GitLab downloader suite passed **305 tests**. English Arena passed **169 tests**
+  in its own pytest process, avoiding the components' test-package name collision.
+- `gym env validate indic/arena_proxy_v1` passed with the 4,799-row population.
+  `pre-commit run --all-files` and the PR diff whitespace check passed. The
+  guardword hook could not scan content because its private catalog was unavailable.
+- Preparing all 12 Indic languages from the checksum-verified cached sources
+  produced **4,799 rows**, byte-for-byte identical to the previous prepared
+  dataset: 400 per language, except Tamil with 399. Combined SHA-256:
+  `12963471e78a41cf3fc3357f80ec6a4d8e6dda46ba9002d1308671b54ec421f1`.
+- Replaying the saved 400-task Hindi run
+  `gemma31b-hi-full-20261125103947Z` preserved all **50 existing scalar values**
+  across the ten slices, including scores, confidence offsets, invalid counts,
+  and sample counts. Gym overall remains **67.40**, compared with the original
+  reference run's **69.41**; the difference remains **−2.01** points. These were
+  separate generation/judging runs, not identical saved verdicts.
+- All **145 exported server metrics** matched the offline report when computed
+  from `resources_servers/arena_judge` using a repo-relative prepared-input path.
+  All 400 tasks returned; 387 had two valid verdicts and 13 had one. There were
+  787 valid verdicts out of 800, so `verdicts_complete` is false. No 12-language
+  headline is emitted for the Hindi-only run.
+
+The replay uses the previously recorded Gemma 31B outputs and frozen
+GPT-5.4-mini references, with the model and settings documented in the full Hindi
+comparison below. No new policy generation or hosted judging was required:
+this revision changes aggregation plumbing, coverage reporting, names, and
+metadata while preserving generation and verification behavior.
+
+Commands run from the repository root (set `SOURCE_DIR`, `HINDI_RUN`,
+`REFERENCE_HI`, and `EVIDENCE_DIR` to the corresponding local artifacts):
+
+```bash
+export PYTHONPATH="$PWD" NEMO_GYM_EXTRA_ROOTS="$PWD"
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 RAY_TMPDIR=/tmp
+
+.venv/bin/python -m pytest -o addopts= --no-cov --cpu -q \
+  tests/unit_tests/benchmarks/test_indic_arena_proxy_v1.py \
+  tests/unit_tests/benchmarks/test_indic_arena_proxy_v1_config.py \
+  tests/unit_tests/benchmarks/test_indic_arena_proxy_v1_generation.py \
+  tests/unit_tests/benchmarks/test_indic_arena_proxy_v1_metrics.py \
+  resources_servers/arena_judge/tests/test_app.py \
+  tests/unit_tests/data/test_gitlab_utils.py
+.venv/bin/python -m pytest -o addopts= --no-cov -q \
+  resources_servers/arena/tests/test_app.py
+
+.venv/bin/python -m benchmarks.indic.arena_proxy_v1.prepare \
+  --source-dir "$SOURCE_DIR" --output-dir benchmarks/indic/arena_proxy_v1/data
+gym env validate indic/arena_proxy_v1
+.venv/bin/python -m benchmarks.indic.arena_proxy_v1.summarize \
+  "$HINDI_RUN/judgments/rollouts.jsonl" \
+  --inputs "$HINDI_RUN/inputs/arena_proxy_v3_benchmark.jsonl" \
+  --reference-verdicts "$REFERENCE_HI" \
+  --output "$EVIDENCE_DIR/hindi-replay.json"
+pre-commit run --all-files
+git diff --check 14a837bbac0786ef818e800e2518d3d1be405c82
+```
 
 ## Config composition and system messages (November 25, 2026)
 

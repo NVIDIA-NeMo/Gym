@@ -48,6 +48,7 @@ import pandas as pd
 from pydantic import ConfigDict, Field, model_validator
 from sklearn.linear_model import LogisticRegression
 
+from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.config import AggregateMetrics, AggregateMetricsRequest, ModelServerRef
 from nemo_gym.core import (
     NeMoGymChatCompletion,
@@ -110,9 +111,11 @@ def sanitize_generation(generation: str) -> str:
 
 
 def final_answer_only(text: str) -> str:
-    """Keep text after the last literal </think> in candidate, baseline, and judge text.
+    """Apply the reference protocol's literal-tag rule to candidate, baseline, and judge text.
 
-    Other reasoning delimiters are untouched; unfinished <think> has no answer.
+    Keep text after the last </think>; a remaining <think> means no final answer.
+    Tags inside quotations or code are also interpreted, so literal tag discussion
+    can be truncated or emptied. Other delimiters, including <thinking>, are untouched.
     """
     closing = text.rfind("</think>")
     answer = text[closing + len("</think>") :] if closing >= 0 else text
@@ -162,6 +165,7 @@ class ArenaJudgeConfig(BaseResourcesServerConfig):
         default=None,
         description=(
             "Opt in to Indic Arena language metrics using this prepared JSONL as the expected task population. "
+            "Relative paths use Gym's component-search roots, like prompt and dataset paths. "
             "Its adjacent preparation_report.json establishes full-benchmark coverage. "
             "Unset preserves pooled Arena-Elo metrics."
         ),
@@ -457,7 +461,7 @@ class ArenaJudgeServer(SimpleResourcesServer):
             return flatten_indic_metrics(
                 compute_indic_metrics(
                     [row for rollouts in tasks for row in rollouts],
-                    inputs=self.config.indic_metrics_input_fpath,
+                    inputs=_resolve_under_cwd_or_install(self.config.indic_metrics_input_fpath),
                     aggregate_scores=self._aggregate_arena_elo,
                 )
             )
