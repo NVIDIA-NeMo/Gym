@@ -76,9 +76,21 @@ class LocalShell(CodeExecToolProvider):
 
     async def run_command(self, cmd: str, *, timeout: int | None = None) -> CommandResult:
         timeout = timeout or self._shell_timeout
-        script = f"cd {shlex.quote(self._workdir)} && ( timeout -k 10 {timeout} bash -c {shlex.quote(cmd)} )"
-        # Files, not pipes: a background process keeps a pipe open after the command returns.
-        with tempfile.TemporaryFile(dir=self._scratch) as out, tempfile.TemporaryFile(dir=self._scratch) as err:
+        # The command reaches bash through a file: as an argument, one over 128 KiB fails with E2BIG before bash
+        # starts. bash -c evaluates it, so $0 and runtime errors read as with bash -c, and fd 3 closes before it runs.
+        with (
+            tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self._scratch, suffix=".sh") as command,
+            # Files, not pipes: a background process keeps a pipe open after the command returns.
+            tempfile.TemporaryFile(dir=self._scratch) as out,
+            tempfile.TemporaryFile(dir=self._scratch) as err,
+        ):
+            command.write(cmd)
+            command.flush()
+            evaluate = shlex.quote('eval "$(< /dev/fd/3)" 3<&-')
+            script = (
+                f"cd {shlex.quote(self._workdir)} && "
+                f"( timeout -k 10 {timeout} bash -c {evaluate} 3< {shlex.quote(command.name)} )"
+            )
             process = await asyncio.create_subprocess_exec(
                 "bash",
                 "-c",

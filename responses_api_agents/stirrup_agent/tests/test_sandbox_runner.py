@@ -740,6 +740,21 @@ class TestLocalShell:
         assert result.stdout == "started\n"
         assert time.monotonic() - started < 10
 
+    def test_a_command_longer_than_one_argument_runs(self, shell):
+        """Linux caps one argument at 128 KiB; a heredoc that writes a large file must still run."""
+        body = "x" * 300_000
+
+        result = self._run(shell, f"cat > big.txt <<'EOF'\n{body}\nEOF\nwc -c < big.txt")
+
+        assert (result.exit_code, result.stdout.strip()) == (0, str(len(body) + 1))
+
+    def test_the_command_sees_what_bash_c_would_show(self, shell):
+        result = self._run(shell, 'echo "$0 $#"; ls /proc/self/fd/3 2>/dev/null; foo_not_a_cmd')
+
+        assert (result.exit_code, result.stdout) == (127, "bash 0\n")
+        assert result.stderr.startswith("bash: ")
+        assert "foo_not_a_cmd: command not found" in result.stderr
+
 
 def test_the_staged_files_have_no_broken_imports():
     """Tests run with the whole repo importable, so a module missing from the sandbox would go unnoticed."""
