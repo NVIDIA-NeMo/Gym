@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from environment_servers.anyswe.app import AnySweInstanceConfig, AnySweWorkspaces
 from responses_api_agents.anyswe_agent.agent_runner import _agent_bin_dir
-from responses_api_agents.anyswe_agent.app import AnySweAgent, AnySweInstanceConfig
 from responses_api_agents.anyswe_agent.tests.test_app import _config
 
 
@@ -74,12 +74,12 @@ class TestRuntimeIsolation:
         (tmp_path / "instruction.txt").write_text("fix it")
         (tmp_path / "agent_runner.py").write_text("")
 
-        agent = AnySweAgent.__new__(AnySweAgent)
+        agent = AnySweWorkspaces.__new__(AnySweWorkspaces)
         object.__setattr__(
             agent, "__dict__", {"config": params, "server_client": SimpleNamespace(global_config_dict={})}
         )
 
-        with patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox):
+        with patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox):
             asyncio.run(agent._run_agent_in_sandbox(params))
 
         runner = [command for command in commands if "agent_runner.py" in command]
@@ -126,12 +126,12 @@ class TestRuntimeIsolation:
         (tmp_path / "instruction.txt").write_text("fix it")
         (tmp_path / "agent_runner.py").write_text("")
 
-        agent = AnySweAgent.__new__(AnySweAgent)
+        agent = AnySweWorkspaces.__new__(AnySweWorkspaces)
         object.__setattr__(
             agent, "__dict__", {"config": params, "server_client": SimpleNamespace(global_config_dict={})}
         )
 
-        with patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox):
+        with patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox):
             asyncio.run(agent._run_agent_in_sandbox(params))
 
         assert fetch_timeouts == [1800]

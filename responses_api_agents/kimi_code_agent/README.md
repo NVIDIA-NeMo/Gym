@@ -65,8 +65,8 @@ gym eval run --no-serve \
 | `kimi_config` | `{}` | Merged under the generated `config.toml`; the providers, models and tool settings above win. |
 | `timeout` | `7200` | Seconds per activation, enforced by the sandbox's process supervisor. Task `agent_timeout_sec` metadata can shorten it. |
 | `sandbox_install_timeout_seconds`, `session_close_timeout_seconds` | `900`, `60` | Setup and per-phase close bounds. |
-| `sandbox_provider`, `sandbox_config` | `null`, `{}` | Agent-owned sandbox, only when Resources supplies no `SandboxAccess`. |
-| `network_access` | `inherit` | Egress of an agent-owned sandbox; `model_only` allows only the model servers' host. |
+| `sandbox_provider`, `sandbox_config` | `null`, `{}` | Workspace settings applied to the benchmark’s Environment Server. |
+| `network_access` | `inherit` | Egress of an environment-owned sandbox; `model_only` allows only the model servers' host. |
 
 ## Runtime and sandbox setup
 
@@ -84,12 +84,7 @@ global `AGENTS.md`, sessions and logs live under `KIMI_CODE_HOME` in a private s
 the task's `HOME`. `SandboxAccess.env` is forwarded, except `KIMI_*`, `OPENAI_*` and `MOONSHOT_*` variables. Close
 removes only the session directory.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model servers' host (every port). The agent server uploads Kimi, so setup needs no
-other host. The
-OpenSandbox policy is set when the sandbox is created, so a session that borrows a task sandbox rejects any value
-other than `inherit`, as does a provider without network policies, an explicit
-`sandbox_config.provider_options.network_policy`, or a `subagent_model_server` on another host. Kimi Code uses no tool
-grants, so `model_and_tools` is rejected. Each refusal fails the seed with HTTP 422.
+The Environment Server applies the profile’s `network_access: model_only` policy when it creates the task sandbox. The sandbox can reach the model host on any port. This harness uses its own tools and does not accept remote tool grants. A separate `subagent_model_server` must share the policy model’s host.
 
 ## Requests, results and outcomes
 

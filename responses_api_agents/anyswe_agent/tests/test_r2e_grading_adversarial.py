@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from responses_api_agents.anyswe_agent.app import _r2e_expected_resolved, _r2e_parse_log_pytest, _r2e_resolved
+from environment_servers.anyswe.app import _r2e_expected_resolved, _r2e_parse_log_pytest, _r2e_resolved
 
 
 def _pytest_log(tmp_path, source, returncode):

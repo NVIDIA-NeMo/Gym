@@ -22,15 +22,15 @@ def test_the_session_template_starts_an_entrypoint_without_ray() -> None:
 
     assert entrypoint == "sessions_app.py"
     assert entrypoint_ray_enabled(AGENT_DIR / entrypoint) is False
-    # The SWE-Gym /run entrypoint still has Gym start Ray.
-    assert entrypoint_ray_enabled(AGENT_DIR / "app.py") is True
+    assert entrypoint_ray_enabled(AGENT_DIR / "app.py") is False
+    assert entrypoint_ray_enabled(AGENT_DIR.parents[1] / "environment_servers/mini_swe/app.py") is True
 
 
 async def test_run_is_refused_before_ray() -> None:
     server = MiniSWESessionsAgent(config=create_test_config(env="docker"), server_client=MagicMock(spec=ServerClient))
 
-    with patch("responses_api_agents.mini_swe_agent.app.runner_ray_remote") as runner_ray_remote:
-        with pytest.raises(HTTPException, match="needs Ray") as error:
+    with patch("environment_servers.mini_swe.app.runner_ray_remote") as runner_ray_remote:
+        with pytest.raises(HTTPException, match="requires the SWE-Gym Environment Server") as error:
             await server.run(create_run_request())
     assert error.value.status_code == 422
     runner_ray_remote.remote.assert_not_called()

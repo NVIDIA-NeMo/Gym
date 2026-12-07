@@ -17,11 +17,16 @@
 import pytest
 
 from nemo_gym.config import get_first_server_config_dict
-from tests.session_harness_profiles import REQUIRED_SETTING_VALUES, check_hle_seed, compose_profile_on_hle
+from tests.session_harness_profiles import (
+    HLE_ENVIRONMENT,
+    REQUIRED_SETTING_VALUES,
+    check_hle_seed,
+    compose_profile_on_hle,
+)
 
 
 @pytest.mark.parametrize("transports", [None, ["direct_http"]], ids=["as_shipped", "direct_http_granted"])
-async def test_hle_seed_reaches_the_agents_own_sandbox_unless_a_direct_http_grant_is_required(
+async def test_hle_seed_reaches_the_environment_workspace_unless_a_direct_http_grant_is_required(
     transports: list[str] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await check_hle_seed("openclaw_agent", transports, monkeypatch)
@@ -29,10 +34,11 @@ async def test_hle_seed_reaches_the_agents_own_sandbox_unless_a_direct_http_gran
 
 def test_profile_restricts_the_sandbox_to_the_model_server(monkeypatch: pytest.MonkeyPatch) -> None:
     # HLE grades what the model knows, so the profile keeps the harness from looking answers up.
-    settings = get_first_server_config_dict(
-        compose_profile_on_hle("openclaw_agent", monkeypatch), "hle_equivalence_llm_judge_openclaw_agent"
-    )
-    assert settings.network_access == "model_only"
+    config = compose_profile_on_hle("openclaw_agent", monkeypatch)
+    settings = get_first_server_config_dict(config, "hle_equivalence_llm_judge_openclaw_agent")
+    owner = get_first_server_config_dict(config, HLE_ENVIRONMENT)
+    assert owner.sandbox_config.network == "model_only"
+    assert owner.sandbox_config.model_server == "policy_model"
     # OpenClaw cannot download its runtime through that policy, so the profile requires one in the image.
     assert settings.sandbox_runtime_dir == REQUIRED_SETTING_VALUES["sandbox_runtime_dir"]
 

@@ -12,33 +12,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""mini-SWE agent: SWE-Gym ``/run`` on the agent server, and agent sessions in the task sandbox.
-
-``/run`` runs the SWE-Gym pipeline of the NVIDIA mini-swe-agent fork installed in this server's environment, through
-a Ray worker in Docker or Singularity, and grades the result itself. Agent sessions run mini-SWE 2.4.6 in the
-sandbox the Resources Server lends, or in one this agent starts from ``sandbox_provider``; the Environment Server
-seeds, activates, closes and verifies them. The two paths share no runtime: the session runtime is built from
-``runtime/requirements.txt`` and installed in the sandbox at seed.
-"""
+"""Native mini-SWE sessions and the public SWE-Gym trial endpoint."""
 
 import asyncio
 import json
 import logging
-import sys
 from asyncio import Semaphore
 from collections.abc import Mapping
-from os import environ, getenv, makedirs
-from pathlib import Path, PurePosixPath
-from shlex import quote
+from pathlib import PurePosixPath
 from time import time
-from typing import Any, Callable, ClassVar, Literal, Optional
+from typing import Any, ClassVar, Literal, Optional
 from uuid import uuid4
 
-import ray
-import yaml
 from fastapi import HTTPException, Request
-from minisweagent.config import builtin_config_dir, get_config_path
-from minisweagent.run.extra.swegym_runner import _main as run_swegym
 from pydantic import ConfigDict, Field, JsonValue
 
 from nemo_gym.agents import (
@@ -54,48 +40,38 @@ from nemo_gym.agents import (
     Body,
     SandboxNetworkAccess,
     SandboxSession,
-    SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
+from nemo_gym.agents.workspace_trial import WorkspaceTrialAgent
 from nemo_gym.config import (
+    EnvironmentServerRef,
     ModelServerRef,
     ResourcesServerRef,
-    get_first_server_config_dict,
     get_global_config_dict,
 )
 from nemo_gym.core import (
     AGENT_INVALID_OUTPUT,
-    AGENT_RUN_ERROR,
     MODEL_CONTEXT_LIMIT,
     MODEL_REQUEST_ERROR,
     MODEL_TRANSPORT_ERROR,
-    FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     observe_failure,
-    observe_scored_despite_failure,
-    restore_saved_failure_report,
-    with_saved_failure_report,
 )
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import (
-    BaseRunRequest,
-    BaseVerifyRequest,
-    BaseVerifyResponse,
+    BorrowedSandbox,
     MCPToolAccess,
 )
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from responses_api_agents.mini_swe_agent.models import MiniSWEAgentRunRequest, MiniSWEAgentVerifyResponse
 from responses_api_agents.mini_swe_agent.sandbox import (
     MINI_SWE_VERSION,
     SESSION_ROOT,
@@ -103,7 +79,6 @@ from responses_api_agents.mini_swe_agent.sandbox import (
     MiniSWESession,
 )
 from responses_api_agents.mini_swe_agent.trajectory import observation_records, project
-from responses_api_agents.mini_swe_agent.utils import MiniSWEAgentUtils
 
 
 LOG = logging.getLogger(__name__)
@@ -140,6 +115,7 @@ RUNNER_MCP_UNAVAILABLE_EXIT = 3
 
 
 class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
+    workspace_environment: EnvironmentServerRef | None = None
     model_server: ModelServerRef
     concurrency: int
     # Seconds a bash command may run, and the most model calls in one run (0: no limit); both paths.
@@ -156,48 +132,16 @@ class MiniSWEAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: Optional[ResourcesServerRef] = None
     # The model name mini-SWE sends to the Model Server; defaults to the model server's name.
     model: Optional[str] = None
-    # An agent-owned sandbox, for an episode whose Resources Server lends none.
+    # Composed harness profiles supply these workspace defaults to their Environment Server.
     sandbox_provider: Optional[str] = None
     sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox mini-SWE starts: `model_only` allows only the Model Server's host, `model_and_tools` "
-            "also each MCP grant's host. A borrowed task sandbox keeps its owner's network, so a session that borrows "
-            "one refuses any value other than `inherit`."
-        ),
+        description="The egress policy that the Environment Server applies when composing a workspace profile.",
     )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     # The longest a run may take; a task's own agent timeout can only shorten it.
     sandbox_runner_timeout_seconds: float = Field(default=28800, gt=0, allow_inf_nan=False)
-
-
-class MiniSWEAgentRunRequest(BaseRunRequest):
-    model_config = ConfigDict(extra="allow")
-    # Optional per-request policy endpoint override. External trainers that
-    # route each episode through its own OpenAI-compatible URL (e.g. RL
-    # trainers recording rollouts via a per-episode proxy) set these per /run;
-    # when unset, the configured model_server is used, as before.
-    policy_base_url: Optional[str] = None
-    policy_api_key: Optional[str] = None
-
-
-class MiniSWEAgentVerifyRequest(BaseVerifyRequest):
-    model_config = ConfigDict(extra="allow")
-
-
-class MiniSWEAgentVerifyResponse(BaseVerifyResponse):
-    model_config = ConfigDict(extra="allow")
-
-
-@ray.remote(
-    scheduling_strategy="SPREAD",
-    runtime_env={
-        "py_executable": sys.executable,
-    },
-)
-def runner_ray_remote(runner: Callable, params: dict[str, Any]) -> Any:
-    return runner(**params)
 
 
 def _instruction(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
@@ -237,8 +181,8 @@ def _context_overflow(exit_status: str | None, error: str) -> bool:
     )
 
 
-class MiniSWEAgent(SimpleResponsesAPIAgent):
-    ray_enabled = True
+class MiniSWEAgent(WorkspaceTrialAgent):
+    ray_enabled = False
     # Agent sessions run mini-SWE inside the task sandbox, which calls the Model Server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
     config: MiniSWEAgentConfig
@@ -285,7 +229,7 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         return state.session if isinstance(state, MiniSWESession) else None
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> MiniSWESession:
-        """Connect to or start the task sandbox, install the runtime, and read the task's own tool declarations."""
+        """Connect to the task workspace, install the runtime, and read the task's own tool declarations."""
         grants = self.effective_tool_accesses(body)
         unsupported = [access.name for access in grants if access.required and not isinstance(access, MCPToolAccess)]
         if unsupported:
@@ -294,24 +238,19 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 + ", ".join(sorted(unsupported))
             )
         mcp_grants = [access for access in grants if isinstance(access, MCPToolAccess)]
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if self.config.sandbox_provider is None:
-                raise AgentSeedRejectedError("mini-SWE requires sandbox_access or a configured sandbox_provider")
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            access = body.sandbox_access
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("mini-SWE supports only direct sandbox connections")
-            if access.user is not None:
-                raise AgentSeedRejectedError("mini-SWE runs as the sandbox's default user; a task user is unsupported")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "mini-SWE network_access applies only to a sandbox it starts, not a borrowed one"
-                )
-            provider_ref = access.connection.provider_config_ref
-            workdir = access.workdir
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("mini-SWE requires sandbox_access from the Environment Server")
+        access = body.sandbox_access
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("mini-SWE supports only direct sandbox connections")
+        if access.user is not None:
+            raise AgentSeedRejectedError("mini-SWE runs as the sandbox's default user; a task user is unsupported")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError(
+                "The Environment Server controls workspace egress. Configure network on its sandbox_config."
+            )
+        provider_ref = access.connection.provider_config_ref
+        workdir = access.workdir
         if (
             not isinstance(workdir, str)
             or not workdir.startswith("/")
@@ -329,44 +268,11 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 self.resolve_model_base_url(self.config.model_server.name, body.episode_id.capture_key),
                 provider_name=next(iter(provider_config), None),
             )
-            spec = None
-            if owns_sandbox:
-                settings = dict(self.config.sandbox_config)
-                metadata = settings.pop("metadata", None) or {}
-                settings["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **metadata,
-                    "agent_session_id": body.agent_session_id[:63],
-                }
-                settings.setdefault("workdir", workdir)
-                # Provider TTLs outlive this server; reserve ten minutes for setup and cleanup.
-                settings.setdefault(
-                    "ttl_s",
-                    self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
-                )
-                spec = SandboxSpec(**settings)
             provider = create_provider(provider_config)
         except (TypeError, ValueError) as error:
             raise AgentSeedRejectedError(str(error)) from error
-        if spec is not None:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    tool_urls=[str(access.connection.url) for access in mcp_grants],
-                    # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
-                    required_tool_urls=[str(access.connection.url) for access in mcp_grants if access.required],
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
         try:
-            if owns_sandbox:
-                sandbox = AsyncSandbox(provider)
-            else:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(access.connection.descriptor, provider=provider)
         except BaseException:
             try:
                 await provider.aclose()
@@ -394,18 +300,12 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
                 session_dir=f"{SESSION_ROOT}/{uuid4().hex}",
                 workdir=workdir,
                 harness="mini-SWE",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
             ),
         )
         try:
-            if owns_sandbox:
-                await sandbox.start(spec)
-                state.sandbox_id = sandbox.sandbox_id
-                prepared = await sandbox.exec(f"mkdir -p -- {quote(workdir)}", cwd="/", timeout_s=30)
-                if prepared.return_code != 0 or prepared.error_type is not None:
-                    raise RuntimeError(f"Could not prepare the mini-SWE task workdir {workdir}")
             await state.install(timeout=self.config.sandbox_install_timeout_seconds)
-            state.task_context = {} if owns_sandbox else await state.read_task_context()
+            state.task_context = await state.read_task_context()
             state.mcp_servers, state.required_mcp_servers = self._mcp_servers(mcp_grants, state.task_context)
         except BaseException as error:
             try:
@@ -476,16 +376,6 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
             agent_observations=observations,
             cleanup_confirmed=state.session.cleanup_confirmed,
         )
-
-    @staticmethod
-    def _validate_output_budget(body: NeMoGymResponseCreateParamsNonStreaming) -> None:
-        """Refuse a token limit the legacy SWE-Gym fork cannot forward."""
-        if body.max_output_tokens is not None:
-            raise HTTPException(
-                422,
-                "mini-SWE legacy /run does not support request max_output_tokens; "
-                "use agent sessions for a per-call limit, or configure it on the legacy model endpoint",
-            )
 
     def _validate_request(self, body: NeMoGymResponseCreateParamsNonStreaming) -> None:
         """Apply, consume or reject every request field, so no control is dropped silently."""
@@ -776,155 +666,12 @@ class MiniSWEAgent(SimpleResponsesAPIAgent):
         # A disconnected waiter must not cancel the shared activation; close owns cancellation.
         return (await asyncio.shield(state.task)).model_copy(deep=True)
 
-    # -- /run: the SWE-Gym pipeline ------------------------------------------------------------------------------
-
-    async def run(self, body: MiniSWEAgentRunRequest) -> MiniSWEAgentVerifyResponse:
-        if self.config.env is None:
-            raise HTTPException(422, "mini-SWE /run requires env (docker or singularity); agent sessions do not")
-        self._validate_output_budget(body.responses_create_params)
-        async with self.sem:
-            model_server_name = self.config.model_server.name
-            global_config_dict = self.server_client.global_config_dict
-
-            model_server_config = get_first_server_config_dict(
-                global_config_dict,
-                model_server_name,
-            )
-
-            policy_model_name = global_config_dict["policy_model_name"]
-
-            ##### MINI-SWE-AGENT CONFIG #####
-            subset = body.subset
-            split = body.split
-            workers = 1
-            cache_dir_template = self.config.cache_dir_template
-            run_golden = self.config.run_golden
-            if body.policy_base_url:
-                # The caller owns routing (and any per-rollout correlation) for
-                # its own endpoint; Gym's URL segments only apply to the built-in
-                # model server.
-                base_url = body.policy_base_url
-            else:
-                base_url = f"http://{model_server_config['host']}:{model_server_config['port']}"
-                base_url = f"{self.base_url_for_run(base_url, body)}/v1"
-            api_key = body.policy_api_key or "dummy_key"
-            model_name = f"hosted_vllm/{policy_model_name}"
-            step_timeout = self.config.step_timeout
-            eval_timeout = self.config.eval_timeout
-            env = self.config.env
-            step_limit = self.config.step_limit
-            collapse_limit = self.config.collapse_limit
-
-            instance_id = body.instance_id
-
-            mini_swe_config_path = builtin_config_dir / "extra" / "swebench.yaml"
-            config = yaml.safe_load(get_config_path(mini_swe_config_path).read_text())
-
-            default_model_kwargs = config["model"]["model_kwargs"]
-            temperature = body.responses_create_params.temperature or default_model_kwargs["temperature"]
-            top_p = body.responses_create_params.top_p or default_model_kwargs["top_p"]
-
-            output_file_dir = f"{Path.cwd()}/results/{subset}/{policy_model_name}"
-
-            if self.config.skip_if_exists:
-                if Path(f"{output_file_dir}/{instance_id}/{instance_id}.json").exists():
-                    with open(f"{output_file_dir}/{instance_id}/{instance_id}.json", "r") as f:
-                        print(f"Skipping {instance_id} because it already exists")
-                        # The events observed when it ran are restored, so a cached crash is still recorded.
-                        saved = restore_saved_failure_report(json.loads(f.read()))
-                        verify_response = MiniSWEAgentVerifyResponse.model_validate(saved)
-                    return verify_response
-
-            env_vars = environ.copy()
-            if env == "singularity":
-                slurm_job_id = getenv("SLURM_JOB_ID", str(uuid4()))
-                env_vars.update(
-                    {
-                        "SINGULARITY_CACHEDIR": f"/tmp/singularity_cache_${slurm_job_id}_$$",
-                        "APPTAINER_CACHEDIR": f"/tmp/apptainer_cache_${slurm_job_id}_$$",
-                        "SINGULARITY_TMPDIR": f"/tmp/singularity_tmp_${slurm_job_id}_$$",
-                        "APPTAINER_TMPDIR": f"/tmp/apptainer_tmp_${slurm_job_id}_$$",
-                    }
-                )
-                for var in [
-                    "SINGULARITY_CACHEDIR",
-                    "APPTAINER_CACHEDIR",
-                    "SINGULARITY_TMPDIR",
-                    "APPTAINER_TMPDIR",
-                ]:
-                    makedirs(env_vars[var], exist_ok=True)
-
-            #### RUN MINI-SWE-AGENT #####
-            reseponses_create_params_dict = body.responses_create_params.model_dump()
-            try:
-                params = dict(
-                    subset=subset,
-                    split=split,
-                    workers=workers,
-                    output=output_file_dir,
-                    model=model_name,
-                    api_key=api_key,
-                    base_url=base_url,
-                    cache_dir_template=cache_dir_template,
-                    env=env,
-                    run_golden=run_golden,
-                    instance_id=instance_id,
-                    # TODO: add this later
-                    instance_dict=body.model_dump(),
-                    responses_create_params=json.dumps(reseponses_create_params_dict),
-                    step_timeout=step_timeout,
-                    eval_timeout=eval_timeout,
-                    step_limit=step_limit,
-                    collapse_limit=collapse_limit,
-                )
-                future = runner_ray_remote.remote(run_swegym, params)
-                result = await asyncio.to_thread(ray.get, future)
-                result = result[instance_id]
-                messages = result["messages"]
-                responses = result["responses"]
-                reward = 1.0 if MiniSWEAgentUtils.is_resolved(instance_id, result["eval_report"]) else 0.0
-
-            except Exception as e:
-                print(f"Error running swegym: {e}")
-                # The reward stays 0; the rollout is recorded as scored despite the failed run.
-                observe_scored_despite_failure(
-                    boundary=FailureBoundary.AGENT,
-                    failure_kind=AGENT_RUN_ERROR,
-                    failure_reason=f"The swegym run failed and the rollout was scored 0: {type(e).__name__}: {e}",
-                    stage="agent",
-                )
-                result = None
-                messages = []
-                responses = []
-                reward = 0.0
-
-            # The first two messages are the system and user message generated by the harness
-            # TODO(sugam): what if the user only provides the system/user message
-            body.responses_create_params.input = messages[:2]
-
-            response = MiniSWEAgentUtils.get_default_response_object()
-            response["model"] = policy_model_name
-            response["temperature"] = temperature
-            response["top_p"] = top_p
-
-            # Wrap output messages in responses format
-            response["output"] = MiniSWEAgentUtils.chat_cmp_to_responses(messages[2:], responses)
-
-            verify_response = MiniSWEAgentVerifyResponse(
-                responses_create_params=body.responses_create_params,
-                reward=reward,
-                response=response,
-                instance_id=instance_id,
-                metadata=result.get("eval_report", {}) if result else {},
-            )
-
-            output_path = Path(f"{output_file_dir}/{instance_id}")
-            output_path.mkdir(parents=True, exist_ok=True)
-
-            with open(f"{output_file_dir}/{instance_id}/{instance_id}.json", "w") as f:
-                json.dump(with_saved_failure_report(verify_response.model_dump()), f)
-
-            return verify_response
+    async def run(self, request: Request, body: MiniSWEAgentRunRequest) -> MiniSWEAgentVerifyResponse:
+        if self.config.workspace_environment is None:
+            raise HTTPException(422, "mini-SWE /run requires env (docker or singularity) on its Environment Server")
+        return await self.forward_trial(
+            request, "run", MiniSWEAgentVerifyResponse, capture_tokens=self._run_captures(body)
+        )
 
 
 if __name__ == "__main__":

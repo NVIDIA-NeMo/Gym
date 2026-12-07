@@ -243,7 +243,7 @@ def local_state(tmp_path):
             {},
             "Cline sandbox sessions do not support these host settings: repo_dir, openai_api_key, openai_base_url",
         ),
-        ({}, {"borrowed": False}, "Cline requires sandbox_access or a configured sandbox_provider"),
+        ({}, {"borrowed": False}, "Cline requires sandbox_access from the Environment Server"),
         *(
             ({}, {"workdir": workdir}, "Cline sandbox workdir must be absolute and separate from its session storage")
             for workdir in (
@@ -258,7 +258,7 @@ def local_state(tmp_path):
 )
 def test_unsupported_seed_is_refused_with_a_final_422(monkeypatch, config, unsupported, reason):
     connect = AsyncMock()
-    monkeypatch.setattr(app.AsyncSandbox, "connect", connect)
+    monkeypatch.setattr(app.BorrowedSandbox, "connect", connect)
     instance = agent(**config)
     assert check_agent_seed_rejected(instance.setup_webserver(), seed(**unsupported)) == reason
     assert not instance._session_records
@@ -266,23 +266,22 @@ def test_unsupported_seed_is_refused_with_a_final_422(monkeypatch, config, unsup
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("borrowed", [True, False])
-async def test_seed_installs_pinned_runtime_inside_the_sandbox(monkeypatch, borrowed):
+async def test_seed_installs_pinned_runtime_inside_the_sandbox(monkeypatch):
     remote = SimpleNamespace(exec=AsyncMock(return_value=result()), upload=AsyncMock(), start=AsyncMock())
     constructor = MagicMock(return_value=remote)
     constructor.connect = AsyncMock(return_value=remote)
-    monkeypatch.setattr(app, "AsyncSandbox", constructor)
+    monkeypatch.setattr(app, "BorrowedSandbox", constructor)
     provider = SimpleNamespace(aclose=AsyncMock())
     monkeypatch.setattr(app, "create_provider", lambda config: provider)
     instance = agent(sandbox_provider="sandbox", sandbox_config={"workdir": "/app"})
 
-    state = await instance._seed_agent_session_state(seed(borrowed=borrowed))
+    state = await instance._seed_agent_session_state(seed())
 
     commands = [call.args[0] for call in remote.exec.await_args_list]
     digests = adapter.CLINE_RUNTIME_SHA512["3.0.55"]
     assert state.runtime == "/tmp/nemo-gym-cline-runtime-3.0.55"
     assert state.session.session_dir.startswith("/tmp/nemo-gym-cline-sessions/")
-    assert state.session.owns_sandbox is not borrowed
+    assert not state.session.owns_sandbox
     install = commands[-1]
     assert install.endswith(f"{state.runtime} 3.0.55 {digests['x64']} {digests['arm64']}")
     assert install.startswith(f"bash {state.session.session_dir}/install_cline_runtime.sh")
@@ -291,146 +290,57 @@ async def test_seed_installs_pinned_runtime_inside_the_sandbox(monkeypatch, borr
         f"{state.session.session_dir}/install_cline_runtime.sh",
         f"{state.session.session_dir}/harness_runner.sh",
     ]
-    assert remote.start.await_count == (0 if borrowed else 1)
-    if borrowed:
-        constructor.connect.assert_awaited_once_with({"id": "borrowed"}, provider=provider)
-        # The Resources Server prepared the borrowed task; seed only checks that its workdir exists.
-        assert not any(command.startswith("mkdir -p -- /app") for command in commands)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("sandbox_config", "ttl_s"),
-    [
-        # Provider TTLs outlive the agent server: installation, the run and ten minutes to close.
-        ({"metadata": {"team": "gym"}}, 600 + 900 + 600),
-        ({"metadata": {"team": "gym"}, "ttl_s": 42}, 42),
-    ],
-)
-async def test_owned_sandbox_gets_a_ttl_and_episode_labels(monkeypatch, sandbox_config, ttl_s):
-    remote = SimpleNamespace(exec=AsyncMock(return_value=result()), upload=AsyncMock(), start=AsyncMock())
-    monkeypatch.setattr(app, "AsyncSandbox", MagicMock(return_value=remote))
-    monkeypatch.setattr(app, "create_provider", lambda config: SimpleNamespace(aclose=AsyncMock()))
-    instance = agent(sandbox_provider="sandbox", sandbox_config=sandbox_config)
-    instance.server_client.global_config_dict.sandbox.default_metadata = {"site": "lab", "team": "x"}
-    await instance._seed_agent_session_state(seed(borrowed=False))
-    spec = remote.start.await_args.args[0]
-    assert spec.ttl_s == ttl_s
-    # Provider defaults, then sandbox_config, then the episode's labels.
-    assert spec.metadata == {
-        "site": "lab",
-        "team": "gym",
-        "gym-agent": "cline",
-        "gym-session": "session",
-        "gym-rollout": "rollout",
-    }
-    assert spec.workdir == "/app"
-
-
-@pytest.mark.parametrize(
-    "provider_name,model_host,options,reason",
-    [
-        ("docker", "10.0.0.5", {}, "OpenSandbox network-policy provider"),
-        ("opensandbox", "127.0.0.1", {}, "sandbox-reachable host"),
-        ("opensandbox", "0.0.0.0", {}, "sandbox-reachable host"),
-        ("opensandbox", "localhost", {}, "sandbox-reachable host"),
-        ("opensandbox", "10.0.0.5", {"network_policy": {"defaultAction": "allow"}}, "not both"),
-    ],
-)
-def test_restricted_seed_refuses_unenforceable_policy_before_allocation(
-    monkeypatch, provider_name, model_host, options, reason
-):
-    provider = SimpleNamespace(name=provider_name, aclose=AsyncMock())
-    monkeypatch.setattr(app, "create_provider", lambda config: provider)
-    constructor = MagicMock()
-    constructor.connect = AsyncMock()
-    monkeypatch.setattr(app, "AsyncSandbox", constructor)
-    instance = agent(
-        sandbox_provider="sandbox", network_access="model_only", sandbox_config={"provider_options": options}
-    )
-    instance.server_client.global_config_dict.policy_model.responses_api_models.vllm_model.host = model_host
-    assert reason in check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=False))
-    constructor.assert_not_called()
-    constructor.connect.assert_not_awaited()
-    provider.aclose.assert_awaited_once()
+    remote.start.assert_not_awaited()
+    constructor.connect.assert_awaited_once_with({"id": "borrowed"}, provider=provider, owns_provider=True)
+    assert not any(command.startswith("mkdir -p -- /app") for command in commands)
 
 
 def test_borrowed_sandbox_refuses_network_changes_before_connect(monkeypatch):
     provider = MagicMock()
     monkeypatch.setattr(app, "create_provider", provider)
     instance = agent(network_access="model_only")
-    assert "not a borrowed one" in check_agent_seed_rejected(instance.setup_webserver(), seed())
+    assert "Environment Server" in check_agent_seed_rejected(instance.setup_webserver(), seed())
     provider.assert_not_called()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restricted", [False, True])
-async def test_owned_network_policy_preserves_options_and_uses_offline_setup(monkeypatch, restricted):
-    remote = SimpleNamespace(exec=AsyncMock(return_value=result()), start=AsyncMock(), stop=AsyncMock())
-    monkeypatch.setattr(app, "AsyncSandbox", MagicMock(return_value=remote))
+async def test_granted_workspace_uses_the_selected_runtime_installation(monkeypatch, restricted):
+    remote = SimpleNamespace(exec=AsyncMock(return_value=result()), start=AsyncMock(), disconnect=AsyncMock())
+    monkeypatch.setattr(app.BorrowedSandbox, "connect", AsyncMock(return_value=remote))
     provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
     monkeypatch.setattr(app, "create_provider", lambda config: provider)
     prepare, install = AsyncMock(), AsyncMock()
     monkeypatch.setattr(adapter.ClineSandboxSession, "prepare", prepare)
     monkeypatch.setattr(adapter.ClineSandboxSession, "install_runtime", install)
-    options = {"platform": "linux/amd64"}
-    if not restricted:
-        options["network_policy"] = {"defaultAction": "allow"}
-    instance = agent(
-        sandbox_provider="sandbox",
-        sandbox_config={"provider_options": options},
-        network_access="model_only" if restricted else "inherit",
-    )
-    state = await instance._seed_agent_session_state(seed(borrowed=False))
-    spec = remote.start.await_args.args[0]
-    assert spec.provider_options == {
-        **options,
-        "network_policy": {"defaultAction": "deny", "egress": [{"action": "allow", "target": "10.0.0.5"}]}
-        if restricted
-        else {"defaultAction": "allow"},
-    }
-    assert spec.ttl_s == 2100 and spec.metadata["gym-rollout"] == "rollout"
-    prepare.assert_awaited_once_with(timeout=600, allow_package_install=not restricted, create_workdir=restricted)
+    instance = agent(upload_pinned_runtime=restricted)
+    state = await instance._seed_agent_session_state(seed())
+    prepare.assert_awaited_once_with(timeout=600, allow_package_install=not restricted)
     install.assert_awaited_once_with(version="3.0.55", timeout=600, download_on_host=restricted)
     await instance._close_agent_session_state(state)
-    remote.stop.assert_awaited_once()
+    remote.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_policy_refusal_survives_provider_cleanup_failure(monkeypatch):
-    provider = SimpleNamespace(name="docker", aclose=AsyncMock(side_effect=RuntimeError("release failed")))
-    monkeypatch.setattr(app, "create_provider", lambda config: provider)
-    constructor = MagicMock()
-    monkeypatch.setattr(app, "AsyncSandbox", constructor)
-    with RequestFailureLog.capture() as log:
-        with pytest.raises(app.AgentSeedRejectedError, match="OpenSandbox network-policy provider"):
-            await agent(sandbox_provider="sandbox", network_access="model_only")._seed_agent_session_state(
-                seed(borrowed=False)
-            )
-    constructor.assert_not_called()
-    assert any(event.failure_kind == "session_release_failed" for event in log.report.events.values())
-
-
-@pytest.mark.asyncio
-async def test_restricted_setup_refusal_stops_owned_sandbox(monkeypatch):
-    remote = SimpleNamespace(exec=AsyncMock(return_value=result()), start=AsyncMock(), stop=AsyncMock())
-    monkeypatch.setattr(app, "AsyncSandbox", MagicMock(return_value=remote))
+async def test_restricted_setup_refusal_releases_grant(monkeypatch):
+    remote = SimpleNamespace(exec=AsyncMock(return_value=result()), start=AsyncMock(), disconnect=AsyncMock())
+    monkeypatch.setattr(app.BorrowedSandbox, "connect", AsyncMock(return_value=remote))
     monkeypatch.setattr(app, "create_provider", lambda config: SimpleNamespace(name="opensandbox", aclose=AsyncMock()))
     refused = app.AgentSeedRejectedError("Cline model_only requires bash in the sandbox image")
     monkeypatch.setattr(adapter.ClineSandboxSession, "prepare", AsyncMock(side_effect=refused))
-    instance = agent(sandbox_provider="sandbox", network_access="model_only")
+    instance = agent(upload_pinned_runtime=True)
     with pytest.raises(app.AgentSeedRejectedError) as error:
-        await instance._seed_agent_session_state(seed(borrowed=False))
+        await instance._seed_agent_session_state(seed())
     assert error.value is refused
-    remote.start.assert_awaited_once()
-    remote.stop.assert_awaited_once()
+    remote.start.assert_not_awaited()
+    remote.disconnect.assert_awaited_once()
 
 
 def test_restricted_seed_refuses_missing_mkdir_before_trying_to_create_workdir(monkeypatch, tmp_path):
     # Execute the actual prerequisite script with an image-like PATH that has no mkdir.
     commands = tmp_path / "bin"
     commands.mkdir()
-    for name in ("bash", "uname", "getconf"):
+    for name in ("bash", "uname", "getconf", "rm"):
         (commands / name).symlink_to(shutil.which(name))
     workdir = tmp_path / "task"
 
@@ -447,24 +357,24 @@ def test_restricted_seed_refuses_missing_mkdir_before_trying_to_create_workdir(m
         return SandboxExecResult(stdout.decode(errors="replace"), stderr.decode(errors="replace"), process.returncode)
 
     remote = SimpleNamespace(
-        exec=AsyncMock(side_effect=execute), start=AsyncMock(), stop=AsyncMock(), upload=AsyncMock()
+        exec=AsyncMock(side_effect=execute), start=AsyncMock(), disconnect=AsyncMock(), upload=AsyncMock()
     )
-    monkeypatch.setattr(app, "AsyncSandbox", MagicMock(return_value=remote))
+    monkeypatch.setattr(app.BorrowedSandbox, "connect", AsyncMock(return_value=remote))
     monkeypatch.setattr(app, "create_provider", lambda config: SimpleNamespace(name="opensandbox", aclose=AsyncMock()))
-    instance = agent(sandbox_provider="sandbox", network_access="model_only", sandbox_config={"workdir": str(workdir)})
-    reason = check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=False))
+    instance = agent(upload_pinned_runtime=True)
+    reason = check_agent_seed_rejected(instance.setup_webserver(), seed(workdir=str(workdir)))
     assert "requires mkdir" in reason and "preinstall Bash and coreutils" in reason
-    # Owned-session cleanup may execute after the prerequisite probe refuses setup.
+    # Session cleanup may execute after the prerequisite probe refuses setup.
     assert remote.exec.await_args_list[0].args[0].startswith(adapter._OFFLINE_PREREQUISITES)
     remote.upload.assert_not_awaited()
-    remote.stop.assert_awaited_once()
+    remote.disconnect.assert_awaited_once()
     assert not workdir.exists()
 
 
 @pytest.mark.asyncio
 async def test_failed_install_releases_and_failed_release_retains_state(monkeypatch):
     remote = SimpleNamespace(exec=AsyncMock(side_effect=[result(), result("no network", code=6)]), upload=AsyncMock())
-    monkeypatch.setattr(app.AsyncSandbox, "connect", AsyncMock(return_value=remote))
+    monkeypatch.setattr(app.BorrowedSandbox, "connect", AsyncMock(return_value=remote))
     monkeypatch.setattr(app, "create_provider", lambda config: object())
     close = AsyncMock()
     monkeypatch.setattr(adapter.ClineSandboxSession, "close", close)
@@ -1231,7 +1141,7 @@ async def test_failed_connect_keeps_original_failure_when_provider_cleanup_also_
         if typed_cleanup
         else RuntimeError("close failed")
     )
-    monkeypatch.setattr(app.AsyncSandbox, "connect", AsyncMock(side_effect=original))
+    monkeypatch.setattr(app.BorrowedSandbox, "connect", AsyncMock(side_effect=original))
     provider = SimpleNamespace(aclose=AsyncMock(side_effect=cleanup))
     monkeypatch.setattr(app, "create_provider", lambda config: provider)
     with RequestFailureLog.capture() as log:
@@ -1248,23 +1158,13 @@ async def test_failed_connect_keeps_original_failure_when_provider_cleanup_also_
     provider.aclose.assert_awaited_once()
 
 
-@pytest.mark.parametrize("workdir", [123, ["/app"], None])
-def test_owned_workdir_type_is_a_final_refusal(monkeypatch, workdir):
-    provider = MagicMock()
-    monkeypatch.setattr(app, "create_provider", provider)
-    instance = agent(sandbox_provider="sandbox", sandbox_config={"workdir": workdir})
-    assert "workdir" in check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=False))
-    provider.assert_not_called()
-
-
-@pytest.mark.parametrize("borrowed", [False, True])
 @pytest.mark.parametrize("block", [{"unknown_provider": {}}, {"local": 17}])
-def test_invalid_provider_blocks_are_final_refusals_before_connect(monkeypatch, borrowed, block):
+def test_invalid_provider_blocks_are_final_refusals_before_connect(monkeypatch, block):
     constructor = MagicMock()
     constructor.connect = AsyncMock()
-    monkeypatch.setattr(app, "AsyncSandbox", constructor)
+    monkeypatch.setattr(app, "BorrowedSandbox", constructor)
     instance = agent(sandbox_provider="sandbox")
     instance.server_client.global_config_dict = {"sandbox": block}
-    check_agent_seed_rejected(instance.setup_webserver(), seed(borrowed=borrowed))
+    check_agent_seed_rejected(instance.setup_webserver(), seed())
     constructor.assert_not_called()
     constructor.connect.assert_not_awaited()

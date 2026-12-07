@@ -13,15 +13,15 @@ JSON (or XML) reply and reads the terminal back. It uses no function calling.
   evidence is rerun.
 - Tool grants from Resources: none. A seed with a required grant is refused; keep `resources_tool_transports: []`.
 - Supported pairings: none declared. Smoke-tested: Terminal-Bench 2.1 with a borrowed sandbox (unsupported-pairing
-  override), and `math_with_judge` through `single_agent_turn_legacy` with an agent-owned sandbox. Terminal-Bench
+  override), and `math_with_judge` through `single_agent_turn_legacy` with a harness workspace. Terminal-Bench
   2.1 support awaits a full evaluation.
 
 ## Execution modes
 
 | Request | Where Terminus-2 runs | Cleanup |
 | --- | --- | --- |
-| Agent session seeded with `sandbox_access` | Inside the task sandbox the Resources Server lends. | Close stops Terminus and removes its session files. Resources destroys the sandbox. |
-| Agent session without `sandbox_access`, with `sandbox_provider` set | Inside a sandbox the agent starts from `sandbox_provider` and `sandbox_config`. | Close stops the sandbox. |
+| Agent session seeded with `sandbox_access` | In the working directory granted by the Environment Server. | The agent stops Terminus and disconnects. The Environment Server closes the sandbox. |
+| Agent session without `sandbox_access` | The session seed returns HTTP 422. | |
 | `/v1/responses` without a session, and `/run` | On the Agent Server host, in a temporary workspace (or `workspace_root`). | The agent removes its workspace and logs. |
 
 Agent sessions keep each session's state in the worker that seeded it, and Gym routes the session's later requests
@@ -90,8 +90,8 @@ it sets:
 | --- | --- |
 | `timeout` | The run's wall-clock budget. A task's `agent_timeout_sec` lowers it in agent sessions. |
 | `concurrency` | Concurrent runs, agent session activations or host runs. |
-| `sandbox_provider`, `sandbox_config` | An agent-owned sandbox for sessions without `sandbox_access`; `sandbox_config.workdir` must be absolute. |
-| `sandbox_install_timeout_seconds` | Each setup step at seed (runtime install, tmux install). An owned sandbox's default `ttl_s` reserves both, the run's `timeout`, and ten minutes for cleanup. |
+| `sandbox_provider`, `sandbox_config` | Workspace defaults for the Environment Server that runs the benchmark. Set an absolute `sandbox_config.workdir`. |
+| `sandbox_install_timeout_seconds` | Each setup step at seed (runtime install, tmux install). The Environment Server's default `ttl_s` reserves both, the run's `timeout`, and ten minutes for cleanup. |
 | `session_close_timeout_seconds` | Each step of close: stopping Terminus, collecting its result, releasing the sandbox. |
 
 Agent sessions treat the request's fields as follows:

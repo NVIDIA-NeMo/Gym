@@ -16,8 +16,8 @@ from copy import deepcopy
 
 import pytest
 
+from environment_servers.swe_agents.app import SWEWorkspaces as SWEBenchWrapper
 from nemo_gym.models import ChatCompletionsConverter
-from responses_api_agents.swe_agents.app import SWEBenchWrapper
 from responses_api_models.vllm_model.app import split_responses_input_output_items
 
 

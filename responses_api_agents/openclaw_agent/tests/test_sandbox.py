@@ -237,7 +237,7 @@ def setup():
         patch(f"{module}.resolve_provider_config"),
         patch(f"{module}.get_global_config_dict", return_value={}),
         patch(f"{module}.create_provider"),
-        patch(f"{module}.AsyncSandbox.connect", AsyncMock(return_value=sandbox)),
+        patch(f"{module}.BorrowedSandbox.connect", AsyncMock(return_value=sandbox)),
     ):
         agent = OpenClawAgent(config=config, server_client=client)
         yield agent, sandbox
@@ -245,27 +245,19 @@ def setup():
 
 @pytest.mark.parametrize("stage", ["prepare", "install"])
 @pytest.mark.parametrize("error_type", ["timeout", "sandbox"])
-@pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize(
     ("stdout", "stderr"),
     [("bootstrap output", "provider failed"), (None, "provider failed"), ("bootstrap output", None), (None, None)],
 )
-async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage, error_type, owned, stdout, stderr):
+async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage, error_type, stdout, stderr):
     agent, sandbox = setup
     request = Request({"type": "http", "session": {}})
     body = seed()
-    if owned:
-        agent.config.sandbox_provider = "sandbox"
-        agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-        body = body.model_copy(update={"sandbox_access": None})
-        sandbox.start = AsyncMock()
     ok = SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
     error = SandboxExecResult(return_code=0, error_type=error_type, stdout=stdout, stderr=stderr)
-    sandbox.exec.side_effect = ([ok] if owned else []) + ([error, ok] if stage == "prepare" else [ok, error, ok])
-    with patch("responses_api_agents.openclaw_agent.app.AsyncSandbox", return_value=sandbox) as sandbox_class:
-        sandbox_class.connect = AsyncMock(return_value=sandbox)
-        with pytest.raises(RuntimeError, match=f"error={error_type}") as failed:
-            await agent.seed_agent_session(request, body)
+    sandbox.exec.side_effect = [error, ok] if stage == "prepare" else [ok, error, ok]
+    with pytest.raises(RuntimeError, match=f"error={error_type}") as failed:
+        await agent.seed_agent_session(request, body)
     assert "exit 0" in str(failed.value)
     if stdout is not None:
         assert stdout in str(failed.value)
@@ -273,12 +265,8 @@ async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage
         assert stderr in str(failed.value)
     assert not request.session
     sandbox.launch.assert_not_awaited()
-    if owned:
-        sandbox.start.assert_awaited_once()
-        sandbox.stop.assert_awaited_once()
-    else:
-        sandbox.disconnect.assert_awaited_once()
-        sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.stop.assert_not_awaited()
     assert not any(record.state is not None for record in agent._session_records.values())
 
 
@@ -1293,7 +1281,9 @@ async def test_two_sessions_keep_workspaces_model_routes_and_observations_separa
     request2 = Request({"type": "http", "session": {}, "path_params": {"rollout_id": "second-a2"}})
     seed2 = seed()
     seed2.episode_id = EpisodeId(rollout_id="second", attempt=2)
-    with patch("responses_api_agents.openclaw_agent.app.AsyncSandbox.connect", AsyncMock(side_effect=[first, second])):
+    with patch(
+        "responses_api_agents.openclaw_agent.app.BorrowedSandbox.connect", AsyncMock(side_effect=[first, second])
+    ):
         created1 = await agent.seed_agent_session(request1, seed())
         created2 = await agent.seed_agent_session(request2, seed2)
     result1, result2 = await asyncio.gather(
@@ -1863,65 +1853,20 @@ async def test_stale_cookie_cannot_recreate_session_or_fence_after_the_close_ret
     sandbox.disconnect.assert_awaited_once()
 
 
-@pytest.mark.parametrize("owned", [False, True])
-def test_sandbox_source_controls_ownership_and_sandbox_routing(setup, owned):
+def test_seed_without_environment_grant_cannot_use_agent_provider(setup):
     agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/agent-workspace"}
-    sandbox.expected_workdir = "/agent-workspace" if owned else "/app"
+    agent.config.sandbox_provider = "unused-provider"
     body = seed()
-    if owned:
-        body.sandbox_access = None
-    sandbox.start = AsyncMock()
-    module = "responses_api_agents.openclaw_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox", return_value=sandbox) as factory,
-        patch(f"{module}.resolve_provider_config") as resolve,
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        factory.connect = AsyncMock(return_value=sandbox)
-        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        state = agent._session_records[body.agent_session_id].state
-        assert state.session.owns_sandbox is owned
-        assert state.session.workdir == sandbox.expected_workdir
-        resolve.assert_called_once_with("agent-provider" if owned else "sandbox", {})
-        workspace_calls = [call for call in sandbox.exec.await_args_list if call.args[0].startswith("mkdir -p --")]
-        assert len(workspace_calls) == int(owned)
-        if owned:
-            assert workspace_calls[0].args[0] == "mkdir -p -- /agent-workspace"
-            assert workspace_calls[0].kwargs["cwd"] == "/"
-        if owned:
-            factory.connect.assert_not_awaited()
-            spec = sandbox.start.await_args.args[0]
-            assert spec.image == "test-image"
-            assert spec.workdir == "/agent-workspace"
-        else:
-            factory.assert_not_called()
-            factory.connect.assert_awaited_once()
-        response = client.post(
-            f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "Fix the code"}
-        )
-        assert response.status_code == 200, response.text
-        close_request = {"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()}
-        closed = client.post("/v1/agent_sessions/close", json=close_request)
-        assert closed.status_code == 200, closed.text
-        assert client.post("/v1/agent_sessions/close", json=close_request).json() == closed.json()
-        if owned:
-            sandbox.stop.assert_awaited_once()
-            sandbox.disconnect.assert_not_awaited()
-        else:
-            sandbox.stop.assert_not_awaited()
-            sandbox.disconnect.assert_awaited_once()
-        assert (
-            client.post(f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "task"}).status_code
-            == 409
-        )
+    body.sandbox_access = None
+    with TestClient(agent.setup_webserver()) as client:
+        response = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
+    assert response.status_code == 422
+    assert "Environment Server" in response.text
+    sandbox.exec.assert_not_awaited()
 
 
-def owned_seed_with_search_grant() -> dict:
+def seed_with_search_grant() -> dict:
     body = seed().model_dump(mode="json")
-    body["sandbox_access"] = None
     body["tool_accesses"] = [
         {
             "kind": "mcp",
@@ -1933,83 +1878,12 @@ def owned_seed_with_search_grant() -> dict:
     return body
 
 
-def seed_owned(agent, sandbox, body: dict, *, failure_reports: bool = False):
-    """Seed an agent-owned session; return the spec it started the sandbox with and the seed response.
-
-    ``failure_reports`` adds the server's failure middleware, so the reply carries its failure report header.
-    """
-    sandbox.start = AsyncMock()
-    module = "responses_api_agents.openclaw_agent.app"
+def seed_granted(agent, body: dict, *, failure_reports: bool = False):
     webserver = agent.setup_webserver()
     if failure_reports:
         agent.setup_exception_middleware(webserver)
-    with (
-        patch(f"{module}.AsyncSandbox", return_value=sandbox),
-        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
-        TestClient(webserver, raise_server_exceptions=False) as client,
-    ):
-        created = client.post("/v1/agent_sessions", json=body)
-    return (sandbox.start.await_args.args[0] if sandbox.start.await_args else None), created
-
-
-def owned_seed_with_several_grants(*, required: bool = True) -> dict:
-    """A required and an optional MCP grant on different hosts, plus an optional direct HTTP grant OpenClaw skips."""
-    body = owned_seed_with_search_grant()
-    body["tool_accesses"] = [
-        {
-            "kind": "mcp",
-            "name": "search",
-            "required": required,
-            "connection": {"url": "http://resources.example:7000/mcp", "headers": {"x-session": "token"}},
-        },
-        {
-            "kind": "mcp",
-            "name": "docs",
-            "required": False,
-            "connection": {"url": "http://docs.example:9000/mcp", "headers": {"x-session": "token"}},
-        },
-        {"kind": "direct_http", "name": "direct", "base_url": "http://direct.example", "required": False},
-    ]
-    return body
-
-
-@pytest.mark.parametrize(
-    ("network_access", "required", "allowed"),
-    [
-        ("inherit", True, None),
-        # A required grant under model_only is refused (see the refusal test), so this case grants optional ones.
-        ("model_only", False, ["model.example"]),
-        ("model_and_tools", True, ["config.example", "docs.example", "model.example", "resources.example"]),
-    ],
-)
-def test_owned_sandbox_egress_allows_only_model_and_granted_tool_hosts(setup, network_access, required, allowed):
-    agent, sandbox = setup
-    # A grant declared in the agent's configuration counts as well as the episode's.
-    agent.config = OpenClawAgentConfig.model_validate(
-        {
-            **agent.config.model_dump(),
-            "tool_accesses": [
-                {
-                    "kind": "mcp",
-                    "name": "configured",
-                    "required": False,
-                    "connection": {"url": "http://config.example:8100/mcp", "headers": {"x-session": "token"}},
-                }
-            ],
-        }
-    )
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
-    agent.config.network_access = network_access
-
-    spec, created = seed_owned(agent, sandbox, owned_seed_with_several_grants(required=required))
-
-    assert created.status_code == 200, created.text
-    policy = spec.provider_options.get("network_policy")
-    if allowed is None:
-        assert policy is None
-    else:
-        assert policy == {"defaultAction": "deny", "egress": [{"action": "allow", "target": host} for host in allowed]}
+    with TestClient(webserver, raise_server_exceptions=False) as client:
+        return client.post("/v1/agent_sessions", json=body)
 
 
 @pytest.mark.parametrize("network_access", ["model_only", "model_and_tools"])
@@ -2018,52 +1892,14 @@ def test_network_access_with_borrowed_sandbox_is_rejected_before_connecting(setu
     agent.config.network_access = network_access
     module = "responses_api_agents.openclaw_agent.app"
     with (
-        patch(f"{module}.AsyncSandbox") as factory,
+        patch(f"{module}.BorrowedSandbox") as factory,
         TestClient(agent.setup_webserver()) as client,
     ):
         factory.connect = AsyncMock(return_value=sandbox)
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 422
-        assert "borrowed" in created.text
+        assert "Environment Server" in created.text
         factory.connect.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("provider_name", "provider_options", "required", "reason"),
-    [
-        ("opensandbox", {"network_policy": {}}, False, "not both"),
-        ("docker", {}, False, "requires the OpenSandbox network-policy provider"),
-        # model_only blocks a required grant's host, so the session would fail only after the sandbox exists.
-        ("opensandbox", {}, True, "model_and_tools"),
-    ],
-    ids=["explicit_policy", "provider_without_policies", "required_grant"],
-)
-def test_unenforceable_network_access_is_a_terminal_seed_refusal(
-    setup, provider_name, provider_options, required, reason
-):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {
-        "image": "test-image",
-        "workdir": "/workspace",
-        "provider_options": provider_options,
-    }
-    agent.config.network_access = "model_only"
-    provider = SimpleNamespace(name=provider_name, aclose=AsyncMock())
-    body = owned_seed_with_several_grants(required=required)
-    module = "responses_api_agents.openclaw_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox") as factory,
-        patch(f"{module}.create_provider", return_value=provider),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        refused = client.post("/v1/agent_sessions", json=body)
-    # A configuration another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500.
-    assert refused.status_code == 422, refused.text
-    assert reason in refused.json()["detail"]
-    factory.assert_not_called()
-    provider.aclose.assert_awaited_once()
-    assert body["agent_session_id"] not in agent._session_records
 
 
 def _runtime_check(commands: list[str]) -> str:
@@ -2100,7 +1936,7 @@ def test_preinstalled_runtime_is_checked_instead_of_installed(setup, reported, r
 
     sandbox.exec.side_effect = report_version
 
-    _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant())
+    created = seed_granted(agent, seed_with_search_grant())
 
     commands = [call.args[0] for call in sandbox.exec.await_args_list]
     check = _runtime_check(commands)
@@ -2115,7 +1951,7 @@ def test_preinstalled_runtime_is_checked_instead_of_installed(setup, reported, r
         assert created.status_code == 200, created.text
     else:
         assert created.status_code == (422 if outcome == "refused" else 500), created.text
-        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
@@ -2150,7 +1986,7 @@ def test_preinstalled_runtime_check_runs_under_a_real_node(setup, tmp_path):
 
     sandbox.exec.side_effect = run_check_locally
 
-    _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant())
+    created = seed_granted(agent, seed_with_search_grant())
 
     node_version = tuple(
         int(part)
@@ -2200,7 +2036,7 @@ def test_preinstalled_runtime_exec_helper_check_runs_under_a_real_node(setup, tm
 
     sandbox.exec.side_effect = run_check_locally
 
-    _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant())
+    created = seed_granted(agent, seed_with_search_grant())
 
     if supported:
         assert created.status_code == 200, created.text
@@ -2265,7 +2101,7 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
     with patch(
         "responses_api_agents.openclaw_agent.app.upload_openclaw_runtime", AsyncMock(side_effect=failure)
     ) as upload:
-        _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant(), failure_reports=True)
+        created = seed_granted(agent, seed_with_search_grant(), failure_reports=True)
 
     upload.assert_awaited_once_with(
         sandbox, runtime_dir=_UPLOADED_RUNTIME, openclaw_version="2026.6.11", timeout_s=600
@@ -2287,7 +2123,7 @@ def test_uploaded_runtime_is_published_then_checked_instead_of_installed_in_the_
     else:
         assert not any("/openclaw.mjs --version >/dev/null" in command for command in commands)
     if status != 200:
-        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
     reported = FailureHeader.decode(created.headers)
     kinds = [event.failure_kind for event in reported.events.values()] if reported is not None else []
     if isinstance(failure, ExecToolUnavailableError) or (probe is not None and probe[0] == 4):
@@ -2312,7 +2148,7 @@ def test_runtime_is_installed_inside_the_sandbox_unless_upload_is_configured(set
     assert agent.config.sandbox_runtime_upload is False
 
     with patch("responses_api_agents.openclaw_agent.app.upload_openclaw_runtime", AsyncMock()) as upload:
-        _, created = seed_owned(agent, sandbox, owned_seed_with_search_grant())
+        created = seed_granted(agent, seed_with_search_grant())
 
     assert created.status_code == 200, created.text
     upload.assert_not_awaited()
@@ -2331,84 +2167,12 @@ def test_runtime_upload_cannot_be_combined_with_a_preinstalled_runtime(setup):
         )
 
 
-def test_owned_stop_failure_blocks_close_until_retry(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
-    sandbox.start = AsyncMock()
-    body = seed()
-    body.sandbox_access = None
-    with (
-        patch("responses_api_agents.openclaw_agent.app.AsyncSandbox", return_value=sandbox),
-        TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client,
-    ):
-        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        state = agent._session_records[body.agent_session_id].state
-        assert state.session.workdir == "/workspace"
-        # An owned sandbox can be destroyed even when no runner receipt was returned.
-        state.session.launch_started = True
-        sandbox.stop.side_effect = [RuntimeError("provider stop failed"), None]
-        close_request = {"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()}
-        assert client.post("/v1/agent_sessions/close", json=close_request).status_code == 500
-        assert not state.session.closed
-        assert (
-            client.post(f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "task"}).status_code
-            == 409
-        )
-        assert client.post("/v1/agent_sessions/close", json=close_request).status_code == 200
-        assert sandbox.stop.await_count == 2
-        sandbox.disconnect.assert_not_awaited()
-
-
-@pytest.mark.parametrize("stage", ["start", "workdir", "install"])
-def test_owned_setup_failure_preserves_error_and_retryable_cleanup(setup, stage):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-    sandbox.start = AsyncMock()
-    body = seed()
-    body.sandbox_access = None
-    original = RuntimeError(f"{stage} failed")
-    if stage == "start":
-        sandbox.start.side_effect = original
-    else:
-        execute = sandbox.exec.side_effect
-
-        async def fail_at_stage(command, **kwargs):
-            if (stage == "workdir" and command.startswith("mkdir -p --")) or (
-                stage == "install" and command.startswith("bash ") and "install_openclaw_runtime.sh" in command
-            ):
-                raise original
-            return await execute(command, **kwargs)
-
-        sandbox.exec.side_effect = fail_at_stage
-    sandbox.stop.side_effect = [RuntimeError("stop failed"), None]
-    with (
-        patch("responses_api_agents.openclaw_agent.app.AsyncSandbox", return_value=sandbox),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        with raises_agent_failure(RuntimeError) as error:
-            client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert error.value is original
-        assert client.post("/v1/agent_sessions", json=body.model_dump(mode="json")).status_code == 409
-        state = agent._session_records[body.agent_session_id].state
-        assert state.session.closing and not state.session.closed
-        response = client.post(
-            "/v1/agent_sessions/close",
-            json={"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()},
-        )
-        assert response.status_code == 200, response.text
-        assert sandbox.stop.await_count == 2
-        sandbox.disconnect.assert_not_awaited()
-
-
 def test_borrow_connection_failure_never_creates_replacement(setup):
     agent, sandbox = setup
     agent.config.sandbox_provider = "fallback-must-not-be-used"
     module = "responses_api_agents.openclaw_agent.app"
     with (
-        patch(f"{module}.AsyncSandbox") as factory,
+        patch(f"{module}.BorrowedSandbox") as factory,
         patch(f"{module}.create_provider", return_value=SimpleNamespace(aclose=AsyncMock())),
         TestClient(agent.setup_webserver()) as client,
     ):
@@ -2420,14 +2184,14 @@ def test_borrow_connection_failure_never_creates_replacement(setup):
 
 
 @pytest.mark.parametrize("workdir", [None, "relative"])
-def test_owned_workdir_is_validated_before_creation(setup, workdir):
+def test_granted_workdir_is_validated_before_connecting(setup, workdir):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"
     agent.config.sandbox_config = {"workdir": workdir}
     body = seed()
-    body.sandbox_access = None
+    body.sandbox_access.workdir = workdir
     with (
-        patch("responses_api_agents.openclaw_agent.app.AsyncSandbox") as factory,
+        patch("responses_api_agents.openclaw_agent.app.BorrowedSandbox") as factory,
         TestClient(agent.setup_webserver()) as client,
     ):
         assert client.post("/v1/agent_sessions", json=body.model_dump(mode="json")).status_code == 422
@@ -2435,22 +2199,17 @@ def test_owned_workdir_is_validated_before_creation(setup, workdir):
         sandbox.exec.assert_not_awaited()
 
 
-@pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("invalid_runtime", [False, True])
-async def test_close_retains_capture_after_provider_release(setup, tmp_path, owned, invalid_runtime):
+async def test_close_retains_capture_after_provider_release(setup, tmp_path, invalid_runtime):
     agent, sandbox = setup
     body = seed()
-    if owned:
-        body.sandbox_access = None
-        agent.config.sandbox_provider = "agent-provider"
-        agent.config.sandbox_config = {"image": "test-image"}
     if invalid_runtime:
         sandbox.runtime_info = {"hostname": "worker", "pid": "not-an-integer"}
         sandbox.result["return_code"] = "not-an-integer"
     sandbox.start = AsyncMock()
 
     request = Request({"type": "http", "session": {}, "path_params": {"rollout_id": "openclaw-smoke-a2"}})
-    with patch("responses_api_agents.openclaw_agent.app.AsyncSandbox", return_value=sandbox) as factory:
+    with patch("responses_api_agents.openclaw_agent.app.BorrowedSandbox", return_value=sandbox) as factory:
         factory.connect = AsyncMock(return_value=sandbox)
         await agent.seed_agent_session(request, body)
         state = agent._session_records[body.agent_session_id].state
@@ -2478,8 +2237,8 @@ async def test_close_retains_capture_after_provider_release(setup, tmp_path, own
         assert any(record.conversation for record in invocations)
         assert state.session.closed
         assert await agent.close_agent_session(request, close) == response
-        (sandbox.stop if owned else sandbox.disconnect).assert_awaited_once()
-        (sandbox.disconnect if owned else sandbox.stop).assert_not_awaited()
+        sandbox.disconnect.assert_awaited_once()
+        sandbox.stop.assert_not_awaited()
 
 
 @pytest.mark.parametrize("diagnostics", [{"return_code": "0"}, {"extra": 1}])

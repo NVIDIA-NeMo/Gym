@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 import pytest
 
-from responses_api_agents.anyswe_agent.app import (
-    AnySweAgent,
+from environment_servers.anyswe.app import (
     AnySweInstanceConfig,
+    AnySweWorkspaces,
     _r2e_expected_resolved,
     _r2e_resolved,
 )
@@ -192,8 +192,8 @@ class TestR2EGrading:
             container="registry.example.com/r2e:pkg__repo-1",
         )
 
-        with patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox):
-            result = asyncio.run(AnySweAgent.__new__(AnySweAgent)._grade_r2e_patch(params, b"diff\n"))
+        with patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox):
+            result = asyncio.run(AnySweWorkspaces.__new__(AnySweWorkspaces)._grade_r2e_patch(params, b"diff\n"))
 
         assert result == (resolved, None)
         assert not (tmp_path / "eval_output.txt").exists()
@@ -252,11 +252,11 @@ class TestR2EGrading:
             return {params.instance_id: {"resolved": True}}
 
         with (
-            patch("responses_api_agents.anyswe_agent.app.AsyncSandbox", _FakeSandbox),
+            patch("environment_servers.anyswe.app.AsyncSandbox", _FakeSandbox),
             patch("swebench.harness.test_spec.test_spec.make_test_spec", return_value=SimpleNamespace(eval_script="")),
             patch("swebench.harness.grading.get_eval_report", side_effect=get_eval_report),
         ):
-            result = asyncio.run(AnySweAgent.__new__(AnySweAgent)._grade_sandbox_patch(params, b"diff\n"))
+            result = asyncio.run(AnySweWorkspaces.__new__(AnySweWorkspaces)._grade_sandbox_patch(params, b"diff\n"))
 
         assert result == (True, None)
         transcript = tmp_path / "eval_output.txt"

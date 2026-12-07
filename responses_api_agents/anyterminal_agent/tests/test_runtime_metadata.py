@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
-from responses_api_agents.anyterminal_agent import app
+from environment_servers.anyterminal import app
 
 
 @pytest.mark.parametrize(

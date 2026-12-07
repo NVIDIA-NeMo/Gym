@@ -138,8 +138,7 @@ def test_run_lends_and_releases_local_directory_and_resource_session(abort: bool
 
 
 def test_provider_overrides_apply_only_to_the_allowlisted_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    from nemo_gym.sandbox import SandboxSpec
-    from nemo_gym.sandbox.providers.local.provider import LocalProvider
+    from nemo_gym.sandbox import LocalProvider, SandboxSpec
 
     seen = []
     create = LocalProvider.create

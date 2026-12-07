@@ -3,7 +3,7 @@
 
 # Swappable profile for benchmarks whose Resources server supplies no sandbox, such as HLE.
 # The unset resources_server name makes Gym compose this agent onto the benchmark's own agent
-# instance; each session then creates its own sandbox through the `sandbox` provider, which must
+# instance. The Environment Server creates each workspace through the `sandbox` provider, which must
 # reach the model server by address. Supply the sandbox image. A benchmark whose Environment Server
 # sends a direct_http grant, such as HLE, also needs `resources_tool_transports: []`.
 use_absolute_ip: true
@@ -24,6 +24,7 @@ qwen_code_agent:
       sandbox_provider: sandbox
       # Grade what the model knows: the sandbox reaches only the model server. npm cannot reach its registry,
       # so also set runtime_archive to an archive from build_runtime.sh. The agent refuses to start without it.
+      runtime_archive: ???
       network_access: model_only
       # Without ttl_s, OpenSandbox ends the sandbox after 10 minutes.
       sandbox_config:

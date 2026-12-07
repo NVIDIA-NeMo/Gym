@@ -439,25 +439,18 @@ Session state lives in the worker that seeded the session.
 With several agent workers, session routing sends each session's requests to the worker that seeded it.
 Missing evidence or failed release
 retains the session for retry. Releasing a final failed activation does not make it gradable.
-Cached runtime files and preserved task services remain until Resources destroys the sandbox.
+Cached runtime files and preserved task services remain until the Environment Server closes the sandbox.
 
 A tool-and-verifier smoke is required for the actual image/model configuration before review;
 unit tests alone do not establish runtime compatibility or benchmark accuracy. Process/memory/setup
 and close-latency overhead have not been benchmarked at scale.
 
-Without `sandbox_access`, configure `sandbox_provider` and `sandbox_config`
-(`SandboxSpec` fields such as `image`, `workdir`, and `ttl_s`) on the agent.
-It creates a sandbox, runs there, and destroys it on close; the default workdir is
-`/app`. A supplied access always wins, including its workdir; connection failure
-never triggers a replacement or host execution. With neither access nor a usable
-provider, setup fails. Verifiers that inspect task files must keep using a
-Resources-owned sandbox, since agent-owned sandboxes are gone before verification.
+The Environment Server creates each workspace, lends its workdir to OpenClaw, and closes it after grading.
+Set `sandbox_provider` and `sandbox_config` on the environment or its composed harness profile.
+Session setup requires a direct grant. The host CLI remains available for unseeded requests.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model server's host;
-`model_and_tools` also allows the host of each MCP grant. Each allowed host is open on every port. The
-OpenSandbox policy is set when the sandbox is created, so a session that borrows a task sandbox rejects any value
-other than `inherit` (the default, the provider's network), and it cannot be combined with
-`sandbox_config.provider_options.network_policy`. Such a sandbox cannot download the runtime: set
+On a restricted profile, the Environment Server applies the OpenSandbox policy when it creates the workspace.
+The workspace needs an offline runtime. Set
 `sandbox_runtime_upload: true`, or
 `sandbox_runtime_dir` to an absolute sandbox path that holds `node/` and `openclaw/` as the installer lays them out.
 Build it into the image with `bash install_openclaw_runtime.sh <dir> <openclaw_version>`; the image also needs `bash`,

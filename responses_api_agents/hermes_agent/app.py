@@ -47,7 +47,6 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     assert_model_url_reachable_from_sandbox,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
@@ -74,13 +73,11 @@ from nemo_gym.core import (
 )
 from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
-    AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
 )
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, MCPToolAccess
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse, BorrowedSandbox, MCPToolAccess
 from nemo_gym.trajectory import (
     AgentEpisode,
     AgentInvocation,
@@ -578,24 +575,15 @@ class HermesAgent(SimpleResponsesAPIAgent):
         agent_session_id: str,
         body: AgentSeedSessionRequest,
     ) -> HermesSandboxSession:
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if self.config.sandbox_provider is None:
-                raise AgentSeedRejectedError(
-                    "Hermes requires sandbox_access or a configured sandbox_provider for an episode session"
-                )
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir")
-        else:
-            connection = body.sandbox_access.connection
-            if not isinstance(connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Hermes currently supports only direct sandbox connections")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "Hermes network_access applies only to a sandbox it creates, not a borrowed one"
-                )
-            provider_ref = connection.provider_config_ref
-            workdir = body.sandbox_access.workdir
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("Hermes requires sandbox_access from the Environment Server")
+        connection = body.sandbox_access.connection
+        if not isinstance(connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Hermes currently supports only direct sandbox connections")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError("Configure workspace egress on the Environment Server")
+        provider_ref = connection.provider_config_ref
+        workdir = body.sandbox_access.workdir
 
         provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
         # The runner inside the sandbox calls the Model Server itself, so a loopback URL (the default
@@ -608,34 +596,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             raise AgentSeedRejectedError(str(error)) from error
         provider = create_provider(provider_config)
         try:
-            if owns_sandbox:
-                sandbox_config = self.config.sandbox_config.copy()
-                # Provider TTLs outlive this server; reserve ten minutes for setup/cleanup overhead.
-                sandbox_config.setdefault(
-                    "ttl_s",
-                    self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
-                )
-                spec = restrict_sandbox_network(
-                    SandboxSpec(**sandbox_config),
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=model_base_url,
-                    tool_urls=[
-                        str(access.connection.url)
-                        for access in self.effective_tool_accesses(body)
-                        if isinstance(access, MCPToolAccess)
-                    ],
-                    # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
-                    required_tool_urls=[
-                        str(access.connection.url)
-                        for access in self.effective_tool_accesses(body)
-                        if isinstance(access, MCPToolAccess) and access.required
-                    ],
-                )
-                sandbox = AsyncSandbox(provider)
-                await sandbox.start(spec)
-            else:
-                sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
+            sandbox = await BorrowedSandbox.connect(connection.descriptor, provider=provider, owns_provider=True)
         except BaseException:
             await provider.aclose()
             raise
@@ -647,7 +608,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 sandbox=sandbox,
                 workdir=workdir,
                 session_dir=session_dir,
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
                 harness="Hermes",
             ),
         )

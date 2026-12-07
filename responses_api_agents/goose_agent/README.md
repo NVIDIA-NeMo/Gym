@@ -67,8 +67,8 @@ gym eval run --no-serve \
 | `system_prompt` | `null` | Prepended to the request's system text. |
 | `sandbox_install_timeout_seconds` | `900` | Bound on session setup, including installation. |
 | `session_close_timeout_seconds` | `60` | Bound on each supervised close phase. |
-| `sandbox_provider`, `sandbox_config` | `null`, `{}` | Agent-owned sandbox, only when Resources supplies no `SandboxAccess`. |
-| `network_access` | `inherit` | Egress of an agent-owned sandbox; `model_only` allows only the model server's host. |
+| `sandbox_provider`, `sandbox_config` | `null`, `{}` | Workspace settings applied to the benchmark’s Environment Server. |
+| `network_access` | `inherit` | Egress of an environment-owned sandbox; `model_only` allows only the model server's host. |
 
 ## Runtime and sandbox setup
 
@@ -90,14 +90,9 @@ would under another harness. Certificate verification stays enabled, and an expl
 Goose runs in `SandboxAccess.workdir` through the shared `harness_runner.sh` under the process supervisor. Its
 config, sessions and state live under `GOOSE_PATH_ROOT` in a private session directory, so tool shells keep the
 task's `HOME` and `XDG_*` directories. `SandboxAccess.env` is forwarded, except `GOOSE_*`, `OPENAI_*`, `OTEL_*` and
-`LANGFUSE_*` variables, which could redirect Goose's configuration, model calls or traces. Close removes only the session directory. The Resources
-Server destroys a borrowed sandbox, and the agent stops a sandbox it owns.
+`LANGFUSE_*` variables, which could redirect Goose's configuration, model calls or traces. Close removes only the session directory. The Environment Server closes the task sandbox.
 
-`network_access: model_only` limits an agent-owned sandbox's egress to the model server's host (every port). The
-agent server uploads Goose, so setup needs no other host. The OpenSandbox policy is set when the sandbox is created, so
-a session that borrows a task sandbox rejects any value other than `inherit`, as does a provider without network
-policies or an explicit `sandbox_config.provider_options.network_policy`. Goose uses no tool grants, so
-`model_and_tools` is rejected. Each refusal fails the seed with HTTP 422.
+The Environment Server applies the profile’s `network_access: model_only` policy when it creates the task sandbox. The sandbox can reach the model host on any port. This harness uses its own tools and does not accept remote tool grants.
 
 ## Requests, results and outcomes
 

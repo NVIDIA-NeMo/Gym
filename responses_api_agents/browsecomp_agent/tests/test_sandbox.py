@@ -123,9 +123,9 @@ def test_host_execution_is_an_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -
 
 def test_seed_requires_a_sandbox_and_retains_no_failed_session(monkeypatch: pytest.MonkeyPatch) -> None:
     client, _, _ = _agent([], monkeypatch, sandbox_provider=None)
-    reply = client.post("/v1/agent_sessions", json=_seed().model_dump(mode="json"))
+    reply = client.post("/v1/agent_sessions", json=_seed(sandbox_access=None).model_dump(mode="json"))
     assert reply.status_code == 422
-    assert "sandbox_access or sandbox_provider" in reply.text
+    assert "sandbox_access from the Environment Server" in reply.text
 
 
 def test_local_provider_is_not_accepted_as_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -254,34 +254,16 @@ async def test_runner_process_uses_scoped_model_and_tool_urls(tmp_path: Path) ->
         await runner.cleanup()
 
 
-@pytest.mark.parametrize("borrowed", [False, True])
-async def test_seed_selects_ownership_and_propagates_provider_metadata(
-    monkeypatch: pytest.MonkeyPatch, borrowed: bool
-) -> None:
-    from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
+async def test_seed_connects_to_the_environment_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
     from responses_api_agents.browsecomp_agent import app
 
-    client, _, _ = _agent([], monkeypatch, sandbox_config={"workdir": "/sandbox", "metadata": {"priority": "task"}})
+    client, _, _ = _agent([], monkeypatch)
     agent = next(route.endpoint.__self__ for route in client.app.routes if route.path == "/v1/browsecomp/token_count")
-    monkeypatch.setattr(app, "resolve_provider_metadata", lambda *args: {"priority": "provider", "owner": "test"})
-    access = (
-        SandboxAccess(
-            connection=DirectSandboxConnection(provider_config_ref="sandbox", descriptor={"id": "borrowed"}),
-            workdir="/task",
-        )
-        if borrowed
-        else None
-    )
-    state = await agent._seed_agent_session_state(_seed(sandbox_access=access))
-    assert state.session.owns_sandbox is not borrowed
-    assert state.session.workdir == ("/task" if borrowed else "/sandbox")
-    if borrowed:
-        app.AsyncSandbox.connect.assert_awaited_once()
-        app.AsyncSandbox.return_value.start.assert_not_awaited()
-    else:
-        spec = app.AsyncSandbox.return_value.start.await_args.args[0]
-        assert spec.metadata == {"priority": "task", "owner": "test", "agent_session_id": "agent-session"}
-        assert spec.ttl_s > agent.config.sandbox_runner_timeout_seconds
+    state = await agent._seed_agent_session_state(_seed())
+    assert not state.session.owns_sandbox
+    assert state.session.workdir == "/task"
+    app.BorrowedSandbox.connect.assert_awaited_once()
+    app.BorrowedSandbox.return_value.start.assert_not_awaited()
 
 
 async def test_failed_install_retains_cleanup_handle_if_release_fails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,7 +279,7 @@ async def test_failed_install_retains_cleanup_handle_if_release_fails(monkeypatc
     with pytest.raises(AgentSessionSetupError) as error:
         await agent._seed_agent_session_state(_seed())
     state = error.value.state
-    assert state.session.owns_sandbox
+    assert not state.session.owns_sandbox
     assert "install failed" in str(error.value)
     await agent._close_agent_session_state(state)
     assert close.await_count == 2
@@ -319,35 +301,6 @@ async def test_close_stops_sandbox_before_cancelling_activation(monkeypatch: pyt
     await state.close(timeout=1)
     assert state.task.cancelled()
     state.session.close.assert_awaited_once()
-
-
-async def test_start_upload_failure_retains_owned_sandbox_for_cleanup_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    from unittest.mock import MagicMock
-
-    from nemo_gym.agents import AgentSessionSetupError, SandboxSession
-    from nemo_gym.sandbox import AsyncSandbox
-    from responses_api_agents.browsecomp_agent import app
-
-    # Restore the real sandbox/close after the transport-focused test factory patches them.
-    real_close = SandboxSession.close
-    client, _, _ = _agent([], monkeypatch, sandbox_config={"workdir": "/sandbox", "files": {"/task.txt": "task"}})
-    agent = next(route.endpoint.__self__ for route in client.app.routes if route.path == "/v1/browsecomp/token_count")
-    provider = MagicMock()
-    handle = MagicMock()
-    provider.create = AsyncMock(return_value=handle)
-    provider.upload_file = AsyncMock(side_effect=RuntimeError("file delivery failed"))
-    provider.close = AsyncMock(side_effect=[RuntimeError("stop failed"), RuntimeError("stop failed again"), None])
-    provider.aclose = AsyncMock()
-    monkeypatch.setattr(app, "create_provider", lambda *args: provider)
-    monkeypatch.setattr(app, "AsyncSandbox", AsyncSandbox)
-    monkeypatch.setattr(SandboxSession, "close", real_close)
-    with pytest.raises(AgentSessionSetupError) as error:
-        await agent._seed_agent_session_state(_seed())
-    assert provider.close.await_count == 2
-    assert error.value.state.session.sandbox._handle is handle
-    await agent._close_agent_session_state(error.value.state)
-    assert provider.close.await_count == 3
-    provider.aclose.assert_awaited()
 
 
 async def test_an_unreachable_endpoint_fails_the_activation_before_the_loop(tmp_path: Path) -> None:
@@ -465,18 +418,9 @@ def _unknown_provider(*args):
     raise ValueError("Unknown sandbox provider 'dokcer'")
 
 
-@pytest.mark.parametrize(
-    ("config", "create_provider"),
-    [({"sandbox_config": {"ttl": 7200, "workdir": "/sandbox"}}, None), ({}, _unknown_provider)],
-    ids=["unknown sandbox_config key", "unknown provider"],
-)
-def test_an_unusable_sandbox_configuration_refuses_the_seed(
-    monkeypatch: pytest.MonkeyPatch, config: dict, create_provider
-) -> None:
-    # Every seed fails the same way, so a retryable 500 would only repeat the failure for each episode.
-    client, _, _ = _agent([], monkeypatch, **config)
-    if create_provider is not None:
-        monkeypatch.setattr("responses_api_agents.browsecomp_agent.app.create_provider", create_provider)
+def test_an_unusable_sandbox_provider_refuses_the_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _, _ = _agent([], monkeypatch)
+    monkeypatch.setattr("responses_api_agents.browsecomp_agent.app.create_provider", _unknown_provider)
     reply = client.post("/v1/agent_sessions", json=_seed().model_dump(mode="json"))
     assert reply.status_code == 422
     assert "sandbox provider is not usable" in reply.text
