@@ -41,16 +41,17 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import orjson
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 from nemo_gym.core.correlation import CorrelationPathError, client_session_id, resolve
 from nemo_gym.core.episode_context import CALLER_SERVER_HEADER, VERIFIER_INVOCATION_HEADER, rollout_context
 from nemo_gym.core.episode_types import EpisodeId
-from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog
+from nemo_gym.core.failure_transport import FailureHeader, RequestFailureLog, StreamFailureReportReader
 from nemo_gym.core.responses_api_types import SSE_KEEPALIVE
 from nemo_gym.models._checkpoint import (
+    _ANTHROPIC_PING,
     attach_capture_context,
     ledger_removal_refusal,
 )
@@ -59,6 +60,7 @@ from nemo_gym.models.capture_format import (
     CAPTURE_FORMAT_KEY,
     CaptureDecodeError,
     CaptureFormat,
+    CaptureOpeningReader,
     CaptureReader,
     DeltaCaptureWriter,
 )
@@ -127,6 +129,19 @@ def note_finish_reason(request: Request, finish_reason: str | None) -> None:
     execution["finish_reason"] = finish_reason
 
 
+def note_stream_failure(request: Request, failure: BaseException) -> None:
+    """Note the failure that a route reports in the terminal event of a stream, which capture saves with the call.
+
+    Such a stream sent its HTTP status 200 before the backend call failed. Capture saves the call as it saves one
+    whose route raises the failure: with the failure's category and failure report, and with the HTTP status of the
+    backend beside the 200.
+    """
+    request.state.nemo_gym_stream_failure = failure
+
+
+ModelCallPayloads = Literal["inline", "reference", "none"]
+
+
 class ModelCallCaptureConfig(BaseModel):
     """Run-wide model-call capture settings from Gym's global config."""
 
@@ -145,6 +160,9 @@ class ModelCallCaptureConfig(BaseModel):
     # How a capture file stores each call: ``full`` lines (the default), or ``delta`` lines that store only what
     # earlier calls of the rollout did not already hold. See ``nemo_gym/models/capture_format.py``.
     model_call_capture_format: CaptureFormat = "full"
+    # Where rollout rows keep each call's request: ``inline`` copies it (the default), ``reference`` names its
+    # capture line instead, ``none`` keeps call metadata only.
+    model_call_payloads: ModelCallPayloads = "inline"
 
     @model_validator(mode="after")
     def validate_capture_dir(self) -> "ModelCallCaptureConfig":
@@ -610,7 +628,9 @@ class CaptureStore:
                         yield line
                     return
                 finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    # A reader abandoned mid-file is finalized late, maybe after its file; closing it unlocks too.
+                    if not handle.closed:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         if not missing_ok:
             raise FileNotFoundError(f"The model-call capture of rollout {rollout_id} is unavailable: {path}")
 
@@ -635,7 +655,20 @@ class CaptureStore:
         and ``request_raw`` is dropped, so memory stays flat however long the conversation grew. Treat yielded
         exchanges as read-only: later calls of the same rollout can share their objects.
         """
-        reader = CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads)
+        return self._iter_decoded(rollout_id, CaptureReader(self.blob_dir_for(rollout_id), payloads=payloads))
+
+    def iter_openings(self, rollout_id: str) -> Iterator[tuple[int, dict[str, Any] | None]]:
+        """``iter_available`` with each request replaced by ``{OPENING_KEY: opening_key(request)}``.
+
+        No history is rebuilt and no blob is read (``CaptureOpeningReader``), so memory grows with the number of
+        calls, not with what their requests hold. A line is ``None`` only when its opening cannot be read.
+        """
+        return self._iter_decoded(rollout_id, CaptureOpeningReader())
+
+    def _iter_decoded(
+        self, rollout_id: str, reader: CaptureReader | CaptureOpeningReader
+    ) -> Iterator[tuple[int, dict[str, Any] | None]]:
+        # Closed here, not by the garbage collector, when the caller stops early, so the lock is released at once.
         with closing(self._lines(rollout_id)) as lines:
             for capture_index, line in enumerate(lines):
                 try:
@@ -647,12 +680,11 @@ class CaptureStore:
                     yield capture_index, None
                     continue
                 try:
-                    yield capture_index, reader.decode(parsed)
+                    exchange = reader.decode(parsed)
                 except CaptureDecodeError:
-                    logger.debug(
-                        "Model-call capture line %d of rollout %s cannot be rebuilt.", capture_index, rollout_id
-                    )
-                    yield capture_index, None
+                    logger.debug("Capture line %d of rollout %s cannot be rebuilt.", capture_index, rollout_id)
+                    exchange = None
+                yield capture_index, exchange
 
     def read(self, rollout_id: str) -> list[dict[str, Any]]:
         """Every exchange of a rollout; raises on a line that cannot be read.
@@ -849,6 +881,11 @@ def _classify_exception(exc: BaseException) -> str:
     return "exception"
 
 
+def _classify_failure(exc: BaseException, status_code: Optional[int]) -> str:
+    """Normalized error_category of a failed call: from its HTTP status, or from ``exc`` without an error status."""
+    return (_classify_status(status_code) if isinstance(status_code, int) else None) or _classify_exception(exc)
+
+
 def _exception_http_details(exc: BaseException) -> tuple[Optional[int], bytes]:
     def read_attr(value: Any, name: str) -> Any:
         try:
@@ -1030,7 +1067,8 @@ def _with_report_field(payload: dict[str, Any], report: Optional[dict]) -> dict[
     return payload if report is None else {**payload, FailureHeader.STREAM_FIELD: report}
 
 
-_RESPONSES_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+# A report goes on the event types on which ``StreamFailureReportReader`` accepts one.
+_REPORT_EVENT_TYPES = StreamFailureReportReader._TERMINAL_TYPES
 
 
 def _is_chat_done(event: str | bytes) -> bool:
@@ -1039,7 +1077,8 @@ def _is_chat_done(event: str | bytes) -> bool:
 
 
 def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | bytes:
-    """``event`` with the report added to its data object when it is a terminal Responses event or a Chat chunk."""
+    """``event`` with the report added to its data object when it is a terminal Responses or Messages event or a
+    Chat chunk."""
     if report is None:
         return event
     text = event.decode("utf-8") if isinstance(event, bytes) else event
@@ -1048,7 +1087,7 @@ def _with_stream_report(event: str | bytes, report: Optional[dict]) -> str | byt
         if not line.startswith("data: ") or line == "data: [DONE]":
             continue
         payload = json.loads(line[len("data: ") :])
-        if payload.get("type", "chat.completion.chunk") not in _RESPONSES_TERMINAL_EVENTS and "choices" not in payload:
+        if payload.get("type", "chat.completion.chunk") not in _REPORT_EVENT_TYPES and "choices" not in payload:
             return event
         lines[index] = "data: " + json.dumps(_with_report_field(payload, report))
         joined = "\n".join(lines)
@@ -1103,9 +1142,15 @@ def _record(
     response_raw: Optional[str] = None,
     execution: Optional[ModelExecutionOutcome] = None,
     failure: BaseException | None = None,
+    upstream_status_code: Optional[int] = None,
+    local_status_code: Optional[int] = None,
     caller_server: Optional[str] = None,
 ) -> None:
-    """Append one exchange (success or failure). Best-effort: never raises."""
+    """Append one exchange (success or failure). Best-effort: never raises.
+
+    ``upstream_status_code`` is saved where ``execution`` states no status of the backend. ``local_status_code`` is
+    the status of a failure that this server raised itself and reported in a stream.
+    """
     request_body = None
     request_raw = None
     if request_bytes:
@@ -1145,6 +1190,10 @@ def _record(
             exchange.update(execution)
             if execution["local_response_reason"] == "context_length_exceeded":
                 exchange["error_category"] = "context_length_exceeded"
+        if exchange.get("upstream_status_code") is None and upstream_status_code is not None:
+            exchange["upstream_status_code"] = upstream_status_code
+        if local_status_code is not None:
+            exchange["local_status_code"] = local_status_code
         if client_assistant_message_id is not None:
             exchange["client_assistant_message_id"] = client_assistant_message_id
         if request_raw is not None:
@@ -1504,7 +1553,7 @@ class _CaptureMiddleware:
                 chunk = message.get("body", b"") or b""
                 if (
                     chunk
-                    and chunk != _SSE_KEEPALIVE
+                    and chunk not in (_SSE_KEEPALIVE, _ANTHROPIC_PING)
                     # Lifecycle events open a `stream_keepalive_s` stream long before the first output item.
                     and not is_responses_lifecycle_chunk(chunk)
                     and state["ttft_ms"] is None
@@ -1540,8 +1589,7 @@ class _CaptureMiddleware:
             exception_status, exception_body = _exception_http_details(exc)
             upstream_status = state["status"] or exception_status
             upstream_body = bytes(state["body"]) or exception_body
-            error_category = _classify_status(upstream_status) if isinstance(upstream_status, int) else None
-            error_category = error_category or _classify_exception(exc)
+            error_category = _classify_failure(exc, upstream_status)
             # Offload the blocking write+fsync so it never stalls the event loop. Shielded: a cancel that
             # lands while the write is still queued behind busy threads would drop it, and its claim with it.
             try:
@@ -1591,6 +1639,7 @@ class _CaptureMiddleware:
         ttft_ms = state["ttft_ms"]
         request_bytes = bytes(request_body)
         model_server_name = self._model_server_name
+        stream_failure: BaseException | None = request_state.get("nemo_gym_stream_failure")
 
         def _parse_and_record() -> None:
             # Off the event loop: body parse + SSE reassembly is best-effort and fully guarded, so a
@@ -1609,6 +1658,16 @@ class _CaptureMiddleware:
                 except Exception:
                     response_body = None
             error_category = _classify_status(status) if status is not None else None
+            upstream_status = local_status = None
+            if error_category is None and stream_failure is not None:
+                # The route reported this failure in the stream; save it as a failure that a route raises.
+                failure_status, _ = _exception_http_details(stream_failure)
+                error_category = _classify_failure(stream_failure, failure_status)
+                # The status of an HTTPException is this server's own; every other status is the backend's.
+                if isinstance(stream_failure, HTTPException):
+                    local_status = failure_status
+                else:
+                    upstream_status = failure_status
             if error_category is None:
                 error_category = {
                     "error": "upstream_error",
@@ -1645,6 +1704,9 @@ class _CaptureMiddleware:
                 ttft_ms=ttft_ms,
                 response_raw=response_raw,
                 execution=request_state.get("nemo_gym_model_execution"),
+                failure=stream_failure,
+                upstream_status_code=upstream_status,
+                local_status_code=local_status,
                 caller_server=caller_server,
             )
 

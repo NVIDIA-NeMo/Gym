@@ -19,6 +19,17 @@ revision `0c6551f798f8028bdfdd065f10d8d6b048a7fd06`, under MIT.
 The benchmark license and notice are in `benchmarks/wildclawbench/third-party-notices.md`.
 Native task execution is an external dependency, not vendored here.
 
+## MedHELM ACI-Bench prompts
+
+`resources_servers/aci_bench/prompts/jury.txt` copies `PROMPT_TEMPLATE` unchanged from
+`src/helm/benchmark/annotation/aci_bench_annotator.py` in [stanford-crfm/helm](https://github.com/stanford-crfm/helm),
+revision `63754d05db6f874e41a395880fb573890a13e791`, under Apache-2.0.
+`benchmarks/aci_bench/prompt.yaml` retains the instruction text of `get_aci_bench_run_spec` in
+`src/helm/benchmark/run_specs/medhelm_run_specs.py` and the input heading of
+`src/helm/benchmark/scenarios/aci_bench_scenario.py` at the same revision, laid out as HELM's generation adapter
+assembles them; `resources_servers/aci_bench/verification.py` uses the same heading in the jury prompt.
+The notice is in `resources_servers/aci_bench/prompts/NOTICE`.
+
 ## PerceptionBench judge prompt
 
 `resources_servers/perceptionbench/prompt_templates/judge_prompt.txt` copies `eval/judge_prompt.txt`

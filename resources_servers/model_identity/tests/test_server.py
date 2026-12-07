@@ -148,6 +148,31 @@ async def test_identity_reward_and_masking(monkeypatch, judgments, reward, maske
     assert verified.reward_components["trajectory_evaluator_applied"] == 0
 
 
+def test_example_rows_and_rollouts_match_the_recorded_panel() -> None:
+    from benchmarks.model_identity.report import build_report
+
+    data = Path(__file__).parents[1] / "data"
+    panel = [json.loads(line) for line in (data / "example_rollouts_panel.jsonl").read_text().splitlines()]
+    examples = [json.loads(line) for line in (data / "example.jsonl").read_text().splitlines()]
+    rollouts = [json.loads(line) for line in (data / "example_rollouts.jsonl").read_text().splitlines()]
+
+    assert len(panel) == len(examples) == len(rollouts) == 5
+    for recorded, example in zip(panel, examples, strict=True):
+        row = recorded["resolved_row"]
+        provenance = json.loads(row["usersim_provenance"])
+        assert provenance["code_sha"] == "c91d9b2d9daa"
+        provenance["code_sha"] = "ab06fd5c873c"
+        expected_row = {
+            **row,
+            "usersim_config": {**row["usersim_config"], "storage_encoding": None},
+            "usersim_provenance": json.dumps(provenance, sort_keys=True),
+        }
+        assert example == {**recorded, "resolved_row": expected_row}
+
+    assert all(rollout["verification"]["verifier_data"]["resolved_row_sha256"] for rollout in rollouts)
+    assert build_report(panel, rollouts)["overall"]["coverage"] == 1.0
+
+
 def test_identity_rates_reach_the_run_summary():
     from resources_servers.model_identity.app import KEY_METRICS, identity_metrics
 
