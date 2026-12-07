@@ -2414,22 +2414,23 @@ class TestSnapshotRestoreRetry:
     refusal = f"sandbox {failed_id} operation WaitReady failed: Connection reset by peer (os error 104)"
 
     @pytest.fixture
-    def restore(self, monkeypatch: pytest.MonkeyPatch) -> tuple[E2BProvider, AsyncMock, AsyncMock]:
+    def restore(self, monkeypatch: pytest.MonkeyPatch) -> tuple[E2BProvider, AsyncMock, AsyncMock, AsyncMock]:
         post = AsyncMock(return_value=FakeHttpResponse(500, self.refusal))
+        delete = AsyncMock(return_value=FakeHttpResponse(204, ""))
         sleep = AsyncMock()
         monkeypatch.setattr(FakeApiClient, "post", post)
-        monkeypatch.setattr(FakeApiClient, "get_response", FakeHttpResponse(404, ""))
+        monkeypatch.setattr(FakeApiClient, "delete", delete, raising=False)
         monkeypatch.setattr(e2b_provider.asyncio, "sleep", sleep)
         provider = E2BProvider(
             create={"template": "base", "custom_extension_params": {"sandbank": "all"}},
             snapshots={"keep_guest_clock": True},
             attribution={"enabled": False},
         )
-        return provider, post, sleep
+        return provider, post, delete, sleep
 
     @pytest.mark.parametrize("failures", [1, 2, 3])
     async def test_restore_retries_the_same_snapshot_and_payload(self, restore, failures: int, caplog) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         post.side_effect = [FakeHttpResponse(500, self.refusal)] * failures + [
             FakeHttpResponse(201, {"sandboxID": "restored"})
         ]
@@ -2447,48 +2448,65 @@ class TestSnapshotRestoreRetry:
         assert body["timeout"] == 300
         assert body["customExtensionParams"] == {"sandbank": "all", "keepGuestClock": True}
         assert [call.args[0] for call in sleep.await_args_list] == [5.0, 15.0, 30.0][:failures]
-        assert FakeApiClient.get_calls == [f"/sandboxes/{self.failed_id}"] * failures
+        assert [call.args[0] for call in delete.await_args_list] == [f"/sandboxes/{self.failed_id}"] * failures
+        assert FakeApiClient.get_calls == []
         assert sum("Retrying E2B snapshot restore" in r.getMessage() for r in caplog.records) == failures
 
     async def test_a_restore_gives_up_after_four_attempts(self, restore) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         with pytest.raises(E2BCreateError, match="WaitReady failed"):
             await provider.create_from_snapshot("saved", _spec())
         assert post.await_count == 4
-        assert len(FakeApiClient.get_calls) == 3
+        assert delete.await_count == 3
+        assert FakeApiClient.get_calls == []
         assert [call.args[0] for call in sleep.await_args_list] == [5.0, 15.0, 30.0]
 
-    @pytest.mark.parametrize("status", [200, 401, 403, 429, 500])
-    async def test_no_retry_unless_the_failed_clone_is_confirmed_absent(self, restore, status: int) -> None:
-        provider, post, sleep = restore
-        FakeApiClient.get_response = FakeHttpResponse(status, "")
+    @pytest.mark.parametrize("status", [200, 201, 202, 401, 403, 404, 429, 500])
+    async def test_no_retry_unless_the_failed_clone_deletion_is_acknowledged(self, restore, status: int) -> None:
+        provider, post, delete, sleep = restore
+        delete.return_value = FakeHttpResponse(status, "")
         with pytest.raises(E2BCreateError, match="WaitReady failed"):
             await provider.create_from_snapshot("saved", _spec())
         assert post.await_count == 1
         sleep.assert_not_awaited()
 
-    @pytest.mark.parametrize("error", [ConnectionError("lookup failed"), TimeoutError("lookup timed out")])
-    async def test_a_failed_lookup_preserves_the_restore_error(self, restore, error: Exception) -> None:
-        provider, post, sleep = restore
-        FakeApiClient.get_response = error
+    async def test_a_stale_404_cannot_authorize_a_second_restore(self, restore, monkeypatch) -> None:
+        provider, post, delete, sleep = restore
+        post.side_effect = [FakeHttpResponse(500, self.refusal), FakeHttpResponse(201, {"sandboxID": "second"})]
+        # Different gateway replicas can disagree. Neither a GET nor a DELETE 404 proves the first clone is gone.
+        lookup = AsyncMock(side_effect=[FakeHttpResponse(404, ""), FakeHttpResponse(200, {"state": "running"})])
+        monkeypatch.setattr(FakeApiClient, "get", lookup)
+        delete.return_value = FakeHttpResponse(404, "")
+
+        with pytest.raises(E2BCreateError, match="WaitReady failed"):
+            await provider.create_from_snapshot("saved", _spec())
+
+        assert post.await_count == 1
+        delete.assert_awaited_once_with(f"/sandboxes/{self.failed_id}")
+        lookup.assert_not_awaited()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.parametrize("error", [ConnectionError("delete failed"), TimeoutError("delete timed out")])
+    async def test_failed_cleanup_preserves_the_restore_error(self, restore, error: Exception) -> None:
+        provider, post, delete, sleep = restore
+        delete.side_effect = error
         with pytest.raises(E2BCreateError, match="WaitReady failed"):
             await provider.create_from_snapshot("saved", _spec())
         assert post.await_count == 1
         sleep.assert_not_awaited()
 
-    async def test_the_failed_clone_lookup_has_a_time_budget(self, restore, monkeypatch) -> None:
-        provider, post, sleep = restore
+    async def test_the_failed_clone_cleanup_has_a_time_budget(self, restore, monkeypatch) -> None:
+        provider, post, delete, sleep = restore
 
         async def hang(_path: str) -> None:
             await asyncio.Event().wait()
 
-        lookup = AsyncMock(side_effect=hang)
-        monkeypatch.setattr(FakeApiClient, "get", lookup)
-        monkeypatch.setattr(e2b_provider, "_FAILED_RESTORE_LOOKUP_TIMEOUT_S", 0.001)
+        delete.side_effect = hang
+        monkeypatch.setattr(e2b_provider, "_FAILED_RESTORE_CLEANUP_TIMEOUT_S", 0.001)
         with pytest.raises(E2BCreateError, match="WaitReady failed"):
             await provider.create_from_snapshot("saved", _spec())
         assert post.await_count == 1
-        lookup.assert_awaited_once_with(f"/sandboxes/{self.failed_id}")
+        delete.assert_awaited_once_with(f"/sandboxes/{self.failed_id}")
         sleep.assert_not_awaited()
 
     @pytest.mark.parametrize(
@@ -2502,41 +2520,45 @@ class TestSnapshotRestoreRetry:
         ],
     )
     async def test_other_refusals_are_not_retried(self, restore, status: int, message: str) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         post.return_value = FakeHttpResponse(status, message)
         with pytest.raises(E2BCreateError):
             await provider.create_from_snapshot("saved", _spec())
         assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
         sleep.assert_not_awaited()
 
     @pytest.mark.parametrize("error", [ConnectionError("lost reply"), TimeoutError("request timed out")])
     async def test_ambiguous_transport_failures_are_not_replayed(self, restore, error: Exception) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         post.side_effect = error
         with pytest.raises(E2BCreateError) as raised:
             await provider.create_from_snapshot("saved", _spec())
         assert raised.value.__cause__ is error
         assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
         sleep.assert_not_awaited()
 
     async def test_a_missing_snapshot_is_not_retried(self, restore) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         post.return_value = FakeHttpResponse(404, "template saved not found")
         with pytest.raises(SandboxSnapshotNotFoundError) as raised:
             await provider.create_from_snapshot("saved", _spec())
         assert raised.value.snapshot_id == "saved"
         assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
         sleep.assert_not_awaited()
 
     async def test_an_ordinary_create_does_not_retry_even_the_readiness_refusal(self, restore) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         with pytest.raises(E2BCreateError, match="WaitReady failed"):
             await provider.create(_spec())
         assert post.await_count == 1 and FakeApiClient.get_calls == []
+        delete.assert_not_awaited()
         sleep.assert_not_awaited()
 
     async def test_the_sdk_only_restore_path_is_not_replayed(self, restore, monkeypatch) -> None:
-        _provider, post, sleep = restore
+        _provider, post, delete, sleep = restore
         create = AsyncMock(side_effect=FakeSdkError(self.refusal, status_code=500))
         monkeypatch.setattr(FakeSandbox, "create", create)
         provider = E2BProvider(create={"template": "base"})
@@ -2544,18 +2566,19 @@ class TestSnapshotRestoreRetry:
             await provider.create_from_snapshot("saved", _spec())
         create.assert_awaited_once()
         post.assert_not_awaited()
+        delete.assert_not_awaited()
         assert FakeApiClient.get_calls == []
         sleep.assert_not_awaited()
 
-    @pytest.mark.parametrize("during", ["post", "lookup", "backoff"])
+    @pytest.mark.parametrize("during", ["post", "cleanup", "backoff"])
     async def test_cancellation_stops_the_restore_without_another_post(
         self, restore, monkeypatch, during: str
     ) -> None:
-        provider, post, sleep = restore
+        provider, post, delete, sleep = restore
         if during == "post":
             post.side_effect = asyncio.CancelledError()
-        elif during == "lookup":
-            monkeypatch.setattr(FakeApiClient, "get", AsyncMock(side_effect=asyncio.CancelledError()))
+        elif during == "cleanup":
+            delete.side_effect = asyncio.CancelledError()
         else:
             sleep.side_effect = asyncio.CancelledError()
         with pytest.raises(asyncio.CancelledError):
@@ -2563,7 +2586,7 @@ class TestSnapshotRestoreRetry:
         assert post.await_count == 1
 
     async def test_classification_reads_beyond_the_truncated_display_message(self, restore) -> None:
-        provider, post, _sleep = restore
+        provider, post, _delete, _sleep = restore
         post.side_effect = [
             FakeHttpResponse(500, "x" * 600 + self.refusal),
             FakeHttpResponse(201, {"sandboxID": "restored"}),

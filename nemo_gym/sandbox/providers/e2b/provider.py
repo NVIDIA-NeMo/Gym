@@ -198,7 +198,7 @@ REACHABLE_RETRY_MAX_DELAY_S = 8.0
 
 # Restore refusals can be transient even when retrying immediately would fail again.
 _RESTORE_RETRY_DELAYS_S = (5.0, 15.0, 30.0)
-_FAILED_RESTORE_LOOKUP_TIMEOUT_S = 10.0
+_FAILED_RESTORE_CLEANUP_TIMEOUT_S = 10.0
 _WAIT_READY_SANDBOX_RE = re.compile(
     r"sandbox ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) operation WaitReady failed:"
 )
@@ -839,18 +839,18 @@ class E2BProvider:
                     raise SandboxSnapshotNotFoundError(
                         f"E2B has no snapshot {snapshot_id!r}: {cause}", snapshot_id=snapshot_id
                     ) from error
-                # A timeout or lost reply may have created a sandbox. Replay only an explicit readiness refusal,
-                # and only after the failed clone's lookup says it is absent.
+                # A stale gateway can report 404 for a running clone. Before replaying an explicit readiness
+                # refusal, require an acknowledged delete; absence from a lookup is not proof of cleanup.
                 if (
                     not isinstance(cause, _E2BWaitReadyError)
                     or attempt == len(_RESTORE_RETRY_DELAYS_S)
-                    or not await self._failed_restore_is_absent(cause.sandbox_id)
+                    or not await self._cleanup_failed_restore(cause.sandbox_id)
                 ):
                     raise
                 delay = _RESTORE_RETRY_DELAYS_S[attempt]
                 LOGGER.warning(
                     "Retrying E2B snapshot restore snapshot=%s attempt=%d/%d delay_s=%g "
-                    "failed_sandbox=%s verified_absent=true reason=WaitReady_connection_reset",
+                    "failed_sandbox=%s cleanup_confirmed=true reason=WaitReady_connection_reset",
                     snapshot_id,
                     attempt + 2,
                     len(_RESTORE_RETRY_DELAYS_S) + 1,
@@ -860,17 +860,19 @@ class E2BProvider:
                 await asyncio.sleep(delay)
         raise AssertionError("unreachable restore retry loop")
 
-    async def _failed_restore_is_absent(self, sandbox_id: str) -> bool:
-        """An uncertain lookup leaves the restore's original failure with the caller."""
+    async def _cleanup_failed_restore(self, sandbox_id: str) -> bool:
+        """Only an acknowledged deletion permits another clone of the same snapshot."""
         e2b = _require_e2b_sdk()
-        config = e2b.ConnectionConfig(**{**self._api_params(), "request_timeout": _FAILED_RESTORE_LOOKUP_TIMEOUT_S})
+        config = e2b.ConnectionConfig(**{**self._api_params(), "request_timeout": _FAILED_RESTORE_CLEANUP_TIMEOUT_S})
         client = e2b.api.client_async.get_api_client(config).get_async_httpx_client()
         try:
-            async with asyncio.timeout(_FAILED_RESTORE_LOOKUP_TIMEOUT_S):
-                response = await client.get(f"/sandboxes/{sandbox_id}")
-        except Exception:  # noqa: BLE001 - an unknown clone state prohibits replay
+            async with asyncio.timeout(_FAILED_RESTORE_CLEANUP_TIMEOUT_S):
+                response = await client.delete(f"/sandboxes/{sandbox_id}")
+        except Exception:  # noqa: BLE001 - an unknown cleanup outcome prohibits replay
             return False
-        return response.status_code == 404
+        # E2B acknowledges a completed kill with 204. A 404 may come from a stale replica, and 202 only
+        # acknowledges acceptance, so neither is enough to safely create a second sandbox.
+        return response.status_code == 204
 
     async def _create_sandbox(
         self, spec: SandboxSpec, template: str, extension_params: Mapping[str, Any] | None = None

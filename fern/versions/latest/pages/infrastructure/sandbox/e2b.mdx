@@ -201,8 +201,23 @@ stream interruption. Output emitted before reconnection is not replayed. If the 
 during the gap, its result cannot be recovered. Reconnects consume the original wait budget
 rather than starting a new one.
 
-Create is not automatically retried because an ambiguous failure could allocate two billable
-sandboxes. Rate-limit responses are returned without automatic retries so callers can choose
+Ordinary template creation is not automatically retried because an ambiguous failure could
+allocate two billable sandboxes. Snapshot restoration has one narrow exception on the direct
+REST create path used by `create.custom_extension_params` or `snapshots.keep_guest_clock`:
+an HTTP 500 naming a failed sandbox in `operation WaitReady failed` and reporting
+`Connection reset by peer`. Before retrying the same snapshot, NeMo Gym deletes the named
+failed clone and requires HTTP 204 to acknowledge completed deletion. A 404 can come from a
+stale gateway replica, and a 202 only acknowledges acceptance; neither permits another restore.
+Uncertain cleanup leaves the original restore error with the caller.
+
+There are at most four restore attempts, with backoff waits of 5, 15 and 30 seconds
+(50 seconds total), plus up to 10 seconds per cleanup request and the restore requests
+themselves. The snapshot ID, sandbox specification and guest-clock setting are preserved.
+Other refusals, missing snapshots, ambiguous create transport failures and SDK-only restores
+are not replayed. Cancellation stops the retry. This does not make creation generally
+idempotent or guarantee snapshot restoration.
+
+Rate-limit responses are returned without automatic retries so callers can choose
 their backoff window. Close retries transient kill failures, deletes paused sandboxes, treats a
 sandbox that is already gone as closed, and clears the local handle only after confirmed cleanup. Serialized handles
 carry the E2B sandbox ID for reconnection through another configured provider instance. E2B's
