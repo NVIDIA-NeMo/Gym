@@ -198,7 +198,38 @@ def test_any_reference_omegaconf_resolves_is_followed(reference):
     assert (value.path[-1], value.variable, value.secret) == ("judge.api_key", "NEUTRAL", True)
 
 
-def test_a_cyclic_reference_is_left_to_the_submit_resolution():
-    raw = {"_loop": {"child": "${_loop}"}, "driver": {"benchmarks": {"b": {"run": {"x": "${_loop}"}}}}}
+@pytest.mark.parametrize(
+    "unresolvable",
+    [
+        pytest.param("${_loop}", id="cycle-through-a-parent"),
+        pytest.param("${_a}", id="cycle-through-siblings"),
+        pytest.param("${oc.decode:${oc.env:COUNT,'4'}}", id="resolver-that-cannot-take-a-mark"),
+    ],
+)
+def test_a_value_that_does_not_resolve_leaves_the_others_checked(unresolvable):
+    raw = {
+        "_loop": {"child": "${_loop}"},
+        "_a": {"b": "${_c}"},
+        "_c": {"d": "${_a}"},
+        "driver": {"benchmarks": {"b": {"run": {"x": unresolvable, "judge.api_key": "${oc.env:NEUTRAL}"}}}},
+    }
 
-    assert submit_module.host_resolved_values(raw) == []
+    assert [(value.variable, value.secret) for value in submit_module.host_resolved_values(raw)] == [("NEUTRAL", True)]
+
+
+@pytest.mark.parametrize(
+    "value,variable,secret",
+    [
+        # The variable's name is read from the environment, so it could be a secret's.
+        ("${oc.env:${oc.env:SELECTOR,API_KEY}}", "${oc.env:SELECTOR}", True),
+        ("${oc.env:NEUTRAL,${oc.env:${oc.env:SELECTOR}}}", "NEUTRAL", True),
+        ("${oc.env:${oc.env:OUTER,${oc.env:INNER_TOKEN}}}", "${oc.env:OUTER}", True),
+        ("${oc.env:NEUTRAL,${oc.env:OTHER}}", "NEUTRAL", False),
+        ("${oc.env:NEUTRAL,[${oc.env:API_KEY}]}", "NEUTRAL", True),
+        ("${oc.env:NEUTRAL,{k: [${oc.env:API_KEY}]}}", "NEUTRAL", True),
+    ],
+)
+def test_variables_in_a_name_read_from_env_or_a_container_default_are_carried(value, variable, secret):
+    [found] = submit_module.host_resolved_values({"run": {"payload": value}})
+
+    assert (found.path, found.variable, found.secret) == (("run", "payload"), variable, secret)

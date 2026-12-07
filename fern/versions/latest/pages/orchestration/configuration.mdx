@@ -29,7 +29,7 @@ env:
 
 A benchmark's `run`, `prepare` and reverify `overrides` are read again by the job, so they can take a secret from `driver.env` with an escaped `\${oc.env:VAR}`, and the record keeps the reference. A service or an exporter reads its secret from its own environment: put it in that service's `env`, or in `driver.env`, and leave it out of its arguments and settings.
 
-An unescaped value that is just `${oc.env:VAR}`, with or without a default, resolves on the submitting machine, and its value is written into the record. That includes a scratch value such a field uses. `gym eval submit` refuses one when its key, its parent's key, the key of a field that uses it, or `VAR` is named like a credential, and prints a note for any other.
+An unescaped value that is just `${oc.env:VAR}`, with or without a default, resolves on the submitting machine, and its value is written into the record. That includes a scratch value such a field uses. `gym eval submit` refuses one when its key, its parent's key, the key of a field that uses it, or `VAR` is named like a credential, or when the name `VAR` is itself read from the environment. It prints a note for any other.
 
 ## services
 

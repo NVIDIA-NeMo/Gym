@@ -824,6 +824,7 @@ class TestEvalSubmitHostResolvedValues:
         monkeypatch.setenv("GYM_TEST_API_KEY", self.SECRET)
         # Named like nothing, so only the key decides.
         monkeypatch.setenv("GYM_TEST_VALUE", self.SECRET)
+        monkeypatch.setenv("GYM_TEST_SELECTOR", "GYM_TEST_VALUE")
 
     @pytest.mark.parametrize(
         "run,env",
@@ -847,6 +848,15 @@ class TestEvalSubmitHostResolvedValues:
                 {"judge.header_value": "${oc.env:GYM_TEST_UNSET,${oc.env:GYM_TEST_API_KEY}}"},
                 None,
                 id="nested-default",
+            ),
+            pytest.param({"judge.api_key": "${oc.env:${oc.env:GYM_TEST_SELECTOR}}"}, None, id="name-read-from-env"),
+            pytest.param(
+                {"judge.payload": "${oc.env:GYM_TEST_UNSET,[${oc.env:GYM_TEST_API_KEY}]}"}, None, id="list-default"
+            ),
+            pytest.param(
+                {"limit": "${oc.decode:${oc.env:GYM_TEST_UNSET,'4'}}", "judge.api_key": "${oc.env:GYM_TEST_SECRET}"},
+                None,
+                id="next-to-a-decoded-number",
             ),
         ],
     )
