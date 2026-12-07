@@ -1735,11 +1735,11 @@ class _SandboxFiles:
         elif words[0] == "cd":
             directory = self.local(words[1])
             self.requests.append(json.loads((directory / "request.json").read_text()))
-            assert words[3 : words.index(">")] == ["bash", "test.sh", _InstalledRuntime.python]
+            assert words[3:6] == [_InstalledRuntime.python, "-I", "sandbox_runner.py"]
             if self.error_type:
                 return SandboxExecResult(stdout="", stderr="", return_code=-1, error_type=self.error_type)
             completed = subprocess.run(
-                ["bash", "test.sh", sys.executable],
+                [sys.executable, *words[4 : words.index(">")]],
                 cwd=directory,
                 capture_output=True,
                 text=True,

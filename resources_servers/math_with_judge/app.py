@@ -485,9 +485,7 @@ Example output: "My final verdict is different [[A!=B]]"."""
 
     config: LibraryJudgeMathResourcesServerConfig
     _python_verifier: PythonVerifier = PrivateAttr(
-        default_factory=lambda: PythonVerifier(
-            _GRADER, LIBRARY_CHECK_RUNTIME, preload=("math_verify.metric",), test_script=_GRADER.with_name("test.sh")
-        )
+        default_factory=lambda: PythonVerifier(_GRADER, LIBRARY_CHECK_RUNTIME, preload=("math_verify.metric",))
     )
     # Startup checks that own_verifier_sandbox's provider applies no_network; its sandboxes start through this server's
     # owner for that provider field, which applies the rule.

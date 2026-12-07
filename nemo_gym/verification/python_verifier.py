@@ -95,7 +95,6 @@ class PythonVerifier:
     grader: Path
     runtime: SandboxPythonRuntime
     preload: tuple[str, ...] = ()
-    test_script: Path | None = field(default=None, kw_only=True)
     _failures: int = field(default=0, init=False)
     _first_failure: float = field(default=0, init=False)
     _last_failure: float | None = field(default=None, init=False)
@@ -197,7 +196,6 @@ class PythonVerifier:
                     },
                     python=self.runtime.python,
                     isolated_python=True,
-                    test_sh=self.test_script.read_text() if self.test_script is not None else None,
                     clean_work_dir=True,
                     work_dir=f"{self.runtime.directory}/checks",
                     exec_timeout_s=timeout_s + 60,
