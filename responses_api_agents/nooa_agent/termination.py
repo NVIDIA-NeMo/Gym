@@ -15,6 +15,7 @@ from responses_api_agents.nooa_agent.gym_llm import (
     InvalidPolicyOutputError,
     OutputTokenLimitExceeded,
     PolicyCallBudgetExceeded,
+    PolicyContextFull,
 )
 
 
@@ -30,6 +31,8 @@ class NOOATerminationReason(StrEnum):
     TIMEOUT_EXCEEDED = "timeout_exceeded"
     CANCELLED = "cancelled"
     INFRASTRUCTURE_ERROR = "infrastructure_error"
+    # Window RL (append-only history): the prompt no longer fits the model's context.
+    CONTEXT_FULL = "context_full"
 
 
 def cleanup_errors(error: BaseException) -> tuple[BaseException, ...]:
@@ -107,6 +110,8 @@ def policy_termination(
             return NOOATerminationReason.POLICY_BUDGET_EXCEEDED, str(error)
         if isinstance(error, InvalidPolicyOutputError):
             return NOOATerminationReason.INVALID_POLICY_OUTPUT, str(error)
+        if isinstance(error, PolicyContextFull):
+            return NOOATerminationReason.CONTEXT_FULL, str(error)
         if _is_codeact_text_only_stop(error):
             return NOOATerminationReason.INVALID_POLICY_OUTPUT, str(error)
         if _is_codeact_iteration_exhaustion(error):

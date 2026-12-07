@@ -1,0 +1,119 @@
+---
+title: "Window-Level RL with NOOA"
+description: "Train a NOOA agent on long Kaggle-style episodes one window at a time, with rewards from a trusted grader."
+position: 7
+---
+
+Window-level RL cuts one long agent episode into **windows**: the policy calls between two changes of the task's submission file. Each window is returned as its own training result, with the change in the file's value as its reward, so a trainer can learn from a multi-hour episode before it ends. The terms are defined in [Key Terminology](/main/about/concepts/key-terminology).
+
+Three servers take part:
+
+| Server | Role |
+| --- | --- |
+| `kaggle_nooa_rl` (resources server) | The trusted side: stages task data, makes each episode's workspace, hashes and grades `submission.csv`. Only it reads the hidden answers. |
+| `nooa_agent` with `window_rl: true` (agent server) | Runs each episode's NOOA worker in a local sandbox, cuts windows and returns them through a long-poll `/run`. |
+| A policy model server | Serves the policy, for example `vllm_model`. |
+
+## Requirements
+
+- A Linux node with unprivileged user namespaces, `unshare` and Landlock, for the local sandbox (`nooa.sandbox.isolate` and `landlock`).
+- A Python interpreter with `nooa`, `nooa_bench` (including `nooa_bench.mlebench_adapter`) and `nooa_cli`: `nooa.sandbox.python`.
+- A policy endpoint with tool calling. Training needs [training-token capture](/main/tutorials/training-tutorials/external-agent-harnesses); a standalone run without capture still produces windows and rewards.
+- No GPU on the agent node unless you enable `self.gpu.run` with `nooa.sandbox.gpu_queue_dir`.
+
+## 1. Lay out the task bank
+
+Each task id is a directory name. Keep `private_root` outside every path the agent's sandbox can see.
+
+```text
+<public_root>/<task_id>/                 # public files and the sample submission
+<descriptions_root>/<task_id>.md         # the task text
+<private_root>/<task_id>/answers.csv     # hidden answers: read only by kaggle_nooa_rl
+<private_root>/<task_id>/meta.json       # {"id_column", "targets", "metric", "is_max", "sample_file"}
+<private_root>/<task_id>/anchors.json    # {"z_triv": <trivial score>, "z_ref": <reference score>}
+```
+
+A file is graded `q = (z - z_triv) / (z_ref - z_triv)`, with `z` the metric signed so higher is better. The [resources server README](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/kaggle_nooa_rl/README.md) lists every field.
+
+## 2. Build the dataset
+
+```bash
+printf 'my-task\n' > tasks.txt
+python resources_servers/kaggle_nooa_rl/make_dataset.py tasks.txt data/kaggle_nooa_rl.jsonl
+```
+
+Each row names one task. The builder refuses a task id the schema rejects.
+
+## 3. Configure the servers
+
+[`kaggle_nooa_rl.yaml`](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/kaggle_nooa_rl/configs/kaggle_nooa_rl.yaml) holds the resources server and the agent. Fill its `???` values in an overrides file, `window_rl_overrides.yaml`:
+
+```yaml
+kaggle_nooa_rl:
+  resources_servers:
+    kaggle_nooa_rl:
+      workspace_root: /data/window-rl/workspaces
+      private_root: /data/bank/private
+      public_root: /data/bank/public
+      descriptions_root: /data/bank/descriptions
+      stage_root: /data/window-rl/stage
+
+kaggle_nooa_rl_agent:
+  responses_api_agents:
+    nooa_agent:
+      port: 8400
+      episode_registry_dir: /data/window-rl/registry
+      nooa:
+        sandbox:
+          python: /opt/nooa/bin/python
+          context_window: 65536  # the policy server's max_model_len
+```
+
+The paths are examples. `episode_registry_dir` must not be under `workspace_root`: every sandbox hides it.
+
+## 4. Start the servers
+
+```bash
+gym env start \
+    --config resources_servers/kaggle_nooa_rl/configs/kaggle_nooa_rl.yaml \
+    --config window_rl_overrides.yaml \
+    --model-type vllm_model/vllm_model \
+    --model-url http://localhost:10240/v1 \
+    --model Qwen/Qwen3-4B-Thinking-2507 \
+    --model-api-key EMPTY
+```
+
+For training, use the model config [`vllm_model_nooa_rl.yaml`](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_models/vllm_model/configs/vllm_model_nooa_rl.yaml) and the token-capture settings of your training framework.
+
+## 5. Poll windows
+
+`/run` is a long poll. Send the dataset row with an `episode_id` and `after` (the number of windows already taken, starting at 0). The first call starts the episode. Each call returns window `after + 1`; asking again with the same `after` returns the same window, so a lost reply is recovered by polling again.
+
+```bash
+row=$(head -n1 data/kaggle_nooa_rl.jsonl)
+after=0
+while :; do
+  window=$(curl -s -X POST localhost:8400/run -H 'content-type: application/json' \
+    -d "$(jq -c --argjson after "$after" '. + {episode_id: "my-task-0", after: $after}' <<<"$row")")
+  jq -c '{reward, window: .ng_window | {index, call_ids, masked, final}, end: .nooa_termination_reason}' <<<"$window"
+  [ "$(jq .ng_window.final <<<"$window")" = true ] && break
+  after=$((after + 1))
+done
+```
+
+Train each window only on its `ng_window.call_ids`, and skip a window with `ng_window.masked: true`. The final window carries `nooa_termination_reason`.
+
+## 6. Checkpoints
+
+| Call | When | Effect |
+| --- | --- | --- |
+| `POST /suspend_all` | Before a trainer checkpoint | Holds every episode at its next policy call; returns once in-flight calls finished. Episode deadlines stop. |
+| `POST /resume_all` | After the checkpoint | Continues them; open windows stay open. |
+| `POST /end_all` | Before the job's last checkpoint | Ends every episode and grades its file. With `carry_over_episodes: true`, episodes are left paused instead and the next job's server continues them when polled. |
+
+## Limits
+
+- A window-RL agent server runs with one worker (`num_workers: 1`): its episodes live in that process.
+- Without `episode_registry_dir`, a restarted server cannot answer polls for its earlier episodes.
+- `/run` serves only window RL. Rollout collection reaches it through the `legacy_agent` environment server the config declares, which relays one call per row; a training framework polls the agent for the remaining windows.
+- The local sandbox isolates files, network and processes on the agent's node; set `nooa.sandbox.hide_paths` for any other private directory on that node.

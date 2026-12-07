@@ -25,6 +25,7 @@ def set_response_lifecycle(
         NOOATerminationReason.MAX_ITERATIONS_EXCEEDED,
         NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED,
         NOOATerminationReason.LOOP_DETECTED,
+        NOOATerminationReason.CONTEXT_FULL,
     }:
         return response.model_copy(update={"status": "incomplete", "error": None})
     if reason is NOOATerminationReason.CANCELLED:
