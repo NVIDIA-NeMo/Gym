@@ -44,8 +44,11 @@ access denied, and the server running short of memory, threads, disk or temporar
 query first. A stateless reverify grades the saved answer once the cause is fixed. **Time
 contract:** 10 seconds per query (`query_timeout_s`), connecting included, timed on the query's own thread
 (`MySqlRunner.run`). A query that ends after the limit is a timeout, an empty result, whether it returned rows, failed
-or lost its connection; one that never connected masks the row. There is no episode deadline in the server; the
-agent's token cap applies.
+or lost its connection; one that never connected masks the row. While a connection opens, for a query and at startup,
+each wait to receive or send (greeting, login, character set) is bounded by `connection_timeout_s` (10 s; the loader
+always uses 10 s), so a server that goes silent for longer fails the opening. PyMySQL's own `connect_timeout` covers
+only the TCP connect. This is not a deadline on the whole opening: a server that sends a little at a time, or a slow DNS
+lookup or TCP connect, can take longer. There is no episode deadline in the server; the agent's token cap applies.
 
 ## MySQL server
 

@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import importlib.util
 import os
+import socket
 import threading
 import time
 from decimal import Decimal
@@ -24,6 +25,7 @@ from resources_servers.beaver_sql.ex_acc import (
     missing_prediction,
     results_match,
 )
+from resources_servers.beaver_sql.setup_beaver_mysql import connect_mysql
 
 
 def _ok(rows: list[tuple], columns: list[str] = None) -> QueryOutcome:
@@ -238,7 +240,10 @@ def test_runner_rows_and_params(fake) -> None:
         "host": "db.example",
         "port": 3307,
         "database": "dw",
+        # Each read and write while the connection opens is bounded, not only the TCP connect (connect_mysql).
         "connect_timeout": 10,
+        "read_timeout": 10,
+        "write_timeout": 10,
         "charset": "utf8mb4",
         "client_flag": CLIENT.MULTI_STATEMENTS,
         "cursorclass": SSCursor,
@@ -509,6 +514,129 @@ def test_kill_connection_is_bounded(fake, monkeypatch) -> None:
     monkeypatch.setattr(pymysql, "connect", connect)
     MySqlRunner("mysql://r@h")._kill(7, "QUERY")
     assert seen["read_timeout"] == seen["write_timeout"] == seen["connect_timeout"] == 2
+
+
+def test_connect_mysql_bounds_only_the_opening(monkeypatch) -> None:
+    # The bounds apply while the connection opens, then are cleared, so a query may wait on the server as long as the
+    # caller allows (a query_timeout_s above the connection timeout keeps working).
+    class Conn:
+        _read_timeout = _write_timeout = "unset"
+
+    seen = {}
+
+    def connect(**params):
+        seen.update(params)
+        return Conn()
+
+    monkeypatch.setattr(pymysql, "connect", connect)
+    conn = connect_mysql(3, host="h", user="r")
+    assert seen == {"host": "h", "user": "r", "connect_timeout": 3, "read_timeout": 3, "write_timeout": 3}
+    assert conn._read_timeout is None and conn._write_timeout is None
+
+
+def test_pymysql_applies_a_cleared_read_timeout_on_the_next_read() -> None:
+    # A guard on the driver, not on connect_mysql: connect_mysql relies on PyMySQL applying _read_timeout to the socket
+    # before each read, so a PyMySQL release that stops doing so fails here. A real Connection on a socket pair, left as
+    # the opening leaves it (socket bounded at 0.2 s), then cleared: a reply after 0.5 s is read.
+    from pymysql.connections import Connection
+
+    conn = Connection(defer_connect=True, read_timeout=0.2)
+    client, server = socket.socketpair()
+    try:
+        client.settimeout(0.2)
+        conn._sock, conn._rfile, conn._current_timeout, conn._next_seq_id = client, client.makefile("rb"), 0.2, 0
+        conn._read_timeout = None
+        threading.Timer(0.5, server.sendall, args=(b"\x01\x00\x00\x00\x07",)).start()  # one packet, payload 0x07
+        assert conn._read_packet().get_all_data() == b"\x07"
+        assert client.gettimeout() is None
+    finally:
+        client.close()
+        server.close()
+
+
+class _SilentPeer:
+    """A TCP server on 127.0.0.1 that accepts connections and never sends anything, not even a MySQL greeting."""
+
+    def __init__(self) -> None:
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.05)  # so the acceptor sees ``stopping`` promptly
+        self.port = self.listener.getsockname()[1]
+        self.accepted: list[socket.socket] = []
+        self.stopping = threading.Event()
+        self.acceptor = threading.Thread(target=self._accept, daemon=True)
+        self.acceptor.start()
+
+    def _accept(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            conn.settimeout(None)
+            self.accepted.append(conn)
+
+    def wait_accepted(self, count: int, within_s: float) -> int:
+        deadline = time.monotonic() + within_s
+        while len(self.accepted) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return len(self.accepted)
+
+    def wait_closed_by_client(self, within_s: float) -> int:
+        """How many accepted connections the client closed (the peer reads end-of-file), waiting up to ``within_s``."""
+        deadline = time.monotonic() + within_s
+        closed: set[int] = set()
+        while len(closed) < len(self.accepted) and time.monotonic() < deadline:
+            for i, conn in enumerate(self.accepted):
+                if i not in closed:
+                    conn.settimeout(0.01)
+                    try:
+                        if conn.recv(1) == b"":
+                            closed.add(i)
+                    except (TimeoutError, BlockingIOError):
+                        pass
+        return len(closed)
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.acceptor.join(timeout=5)
+        self.listener.close()
+        for conn in self.accepted:
+            conn.close()
+
+
+def test_a_server_that_never_greets_leaves_no_thread_or_socket_behind(caplog, monkeypatch) -> None:
+    # Real PyMySQL against a peer that accepts the TCP connection and then says nothing. PyMySQL's connect_timeout
+    # covers only the TCP connect; without a bound on the greeting read, each query's thread would wait forever and
+    # keep its socket after its slot was released.
+    workers: list[threading.Thread] = []
+
+    class RecordingThread(threading.Thread):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            if getattr(kwargs.get("target"), "__name__", None) == "_execute":
+                workers.append(self)
+
+    monkeypatch.setattr(threading, "Thread", RecordingThread)
+    peer = _SilentPeer()
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{peer.port}", timeout_s=0.3, connection_timeout_s=1)
+        runner.stop_grace_s = 3.0
+        for _ in range(3):
+            with pytest.raises(MySqlUnavailableError):
+                _run(runner, "SELECT 1")
+        # Each query's thread finished its cleanup within the grace period, so its slot was released only after it had
+        # closed its socket (an unfinished thread logs "abandoned").
+        assert "abandoned" not in caplog.text
+        assert len(workers) == 3
+        for worker in workers:
+            worker.join(timeout=1)
+            assert not worker.is_alive()
+        assert peer.wait_accepted(3, within_s=2) == 3
+        assert peer.wait_closed_by_client(within_s=2) == 3
+    finally:
+        peer.close()
 
 
 def test_a_busy_event_loop_does_not_time_out_a_fast_query(fake) -> None:

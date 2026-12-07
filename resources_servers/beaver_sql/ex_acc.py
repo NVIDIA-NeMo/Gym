@@ -41,7 +41,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
-from resources_servers.beaver_sql.setup_beaver_mysql import parse_mysql_dsn
+from resources_servers.beaver_sql.setup_beaver_mysql import connect_mysql, parse_mysql_dsn
 
 
 logger = logging.getLogger(__name__)
@@ -268,16 +268,17 @@ class MySqlRunner:
         return attempt.done.is_set()
 
     def _connect(self, database: str):
-        import pymysql
         from pymysql.constants import CLIENT
         from pymysql.cursors import SSCursor
 
         # Unbuffered (SSCursor), so rows are read in chunks as they arrive, and with multi-statement strings
-        # allowed: the official driver runs a string with several statements and returns the first result.
-        return pymysql.connect(
+        # allowed: the official driver runs a string with several statements and returns the first result. Each read
+        # and write while the connection opens is bounded (connect_mysql), so a server that accepts it and then goes
+        # silent frees this thread and its socket within connection_timeout_s of the TCP connect.
+        return connect_mysql(
+            self.connection_timeout_s,
             **self._params,
             database=database,
-            connect_timeout=self.connection_timeout_s,
             charset="utf8mb4",
             client_flag=CLIENT.MULTI_STATEMENTS,
             cursorclass=SSCursor,

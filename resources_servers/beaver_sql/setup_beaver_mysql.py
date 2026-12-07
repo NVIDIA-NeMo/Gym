@@ -25,6 +25,7 @@ import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 
@@ -222,12 +223,33 @@ def create_table_statements(dump_path: Path) -> list[str]:
     return [s for s in dump_statements(dump_path) if s.lstrip().upper().startswith("CREATE TABLE")]
 
 
-def _connect(dsn: str, password: str | None = None, **overrides):
+def connect_mysql(handshake_timeout_s: float, **params: Any):
+    """``pymysql.connect``, with every read and write while the connection opens bounded by ``handshake_timeout_s``.
+
+    PyMySQL's ``connect_timeout`` bounds only the TCP connect. The server's greeting, authentication and the
+    ``SET NAMES`` that follow are read and written at ``read_timeout`` and ``write_timeout``, which default to no
+    limit, so a server that accepts the connection and then sends nothing would hold the caller's thread forever. They
+    are bounded here, then cleared on the returned connection, so the statements that follow keep no per-read limit
+    (their time is kept by the caller). This sets PyMySQL's ``_read_timeout`` and ``_write_timeout``, which it applies
+    to the socket before each read and write (checked in PyMySQL 1.2.4, the locked version; a test guards the read
+    side). The bound is per wait on the socket, not a deadline on the whole opening.
+    """
     import pymysql
 
+    conn = pymysql.connect(
+        **params,
+        connect_timeout=handshake_timeout_s,
+        read_timeout=handshake_timeout_s,
+        write_timeout=handshake_timeout_s,
+    )
+    conn._read_timeout = conn._write_timeout = None
+    return conn
+
+
+def _connect(dsn: str, password: str | None = None, *, connect_timeout: float = 10, **overrides):
     params = parse_mysql_dsn(dsn, password)
     params.update(overrides)
-    return pymysql.connect(**params, charset="utf8mb4")
+    return connect_mysql(connect_timeout, **params, charset="utf8mb4")
 
 
 def _ensure_meta(cur) -> None:
