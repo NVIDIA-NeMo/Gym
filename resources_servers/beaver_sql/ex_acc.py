@@ -11,7 +11,8 @@ Running a query:
 - Each query gets its own connection and 10 seconds, counted on its own thread from the start of the connection to
   the last row read into a ``pandas.DataFrame``. A query that runs longer is a timeout, whatever it then returns (rows,
   an error or a lost connection). The query is then stopped on the server (``KILL QUERY``); the official evaluator
-  abandons it, which leaves it loading the server for later queries.
+  abandons it, which leaves it loading the server for later queries. Its socket is shut down too if its thread is
+  still waiting on the server (``MySqlRunner._settle``).
 - A query that fails or times out, like a missing prediction, is an empty result. That holds for the gold query too.
 - A failure to reach the data (no server, wrong password, unknown database) is not a result: it raises
   ``MySqlUnavailableError`` so the verifier can mask the row instead of scoring it.
@@ -32,10 +33,12 @@ the official evaluator runs on (its setup is Python 3.10, and pandas 3 needs 3.1
 
 import asyncio
 import logging
+import socket
 import threading
 import time
+import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -139,6 +142,77 @@ class _Attempt:
     finished: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
     cancelled: threading.Event = field(default_factory=threading.Event)
+    # A duplicate of the query's socket, the query's thread's to close, held from before the greeting is read until the
+    # outcome is known (from then on the thread no longer waits on that socket). The lock keeps a shutdown from another
+    # thread off a descriptor that has been closed and reused, and makes publishing ``connection_id`` atomic with the
+    # decision to shut down a connection still opening.
+    handle: socket.socket | None = None
+    handle_lock: threading.Lock = field(default_factory=threading.Lock)
+    shut: bool = False
+    # When the runner stops trying to stop this query (time.monotonic()); no KILL for it is started after this (one
+    # already opening its connection may still be sent, each wait bounded by _KILL_IO_TIMEOUT_S).
+    stop_deadline: float | None = None
+    # The cleanup KILL CONNECTION of a query given up on, sent from the stop threads; the slot waits for it.
+    deferred_kill: Future | None = None
+    kill_queries_tried: int = 0
+
+    def _shut_down_locked(self) -> None:
+        if self.handle is not None:
+            self.shut = True
+            try:
+                self.handle.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # already closed by the peer, or never connected
+
+    def shut_down(self) -> None:
+        """Shut the query's socket down, so the thread waiting on it gets end-of-file at once. Doesn't wait on the
+        network; any thread. ``SHUT_RDWR`` acts on the connection, not on one descriptor, so the driver's own socket is
+        cut off too. Does nothing once the query's thread has released the handle, just after the outcome is known."""
+        with self.handle_lock:
+            self._shut_down_locked()
+
+    @property
+    def stop_unconfirmed(self) -> bool:
+        """The socket was shut down after the query started: its thread is free, but the server may still run it."""
+        return self.shut and self.connection_id is not None
+
+    def shut_down_if_opening(self) -> bool:
+        """Shut the socket down if the query hasn't started (no ``connection_id`` yet); return whether it hadn't. The
+        query's thread publishes the id under the same lock only if the query wasn't given up on, so a query either
+        never starts or has an id to ``KILL``."""
+        with self.handle_lock:
+            if self.connection_id is not None:
+                return False
+            self._shut_down_locked()
+            return True
+
+    def release_handle(self) -> None:
+        with self.handle_lock:
+            if self.handle is not None:
+                self.handle.close()
+                self.handle = None
+
+
+def _open_socket(host: str, port: int, timeout_s: float) -> socket.socket:
+    """A TCP connection to the server, opened as PyMySQL opens one of its own (``Connection.connect``): the same
+    options, and on failure the socket closed and the same error, ``OperationalError`` 2003 naming the host."""
+    import pymysql
+
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout_s)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        return sock
+    except BaseException as e:
+        if sock is not None:
+            sock.close()
+        if isinstance(e, OSError):
+            exc = pymysql.err.OperationalError(2003, f"Can't connect to MySQL server on {host!r} ({e})")
+            exc.original_exception = e
+            exc.traceback = traceback.format_exc()
+            raise exc
+        raise
 
 
 class MySqlRunner:
@@ -147,11 +221,14 @@ class MySqlRunner:
     Each query runs on its own thread, which times it and wakes the event loop when it ends; the loop's own timer only
     decides when to stop waiting. A query keeps its slot until its thread has closed its connection. A timed-out query
     keeps it while ``KILL QUERY`` is repeated, until its thread ends or ``stop_grace_s`` passes, so stopped queries don't
-    pile up on the server behind new ones, and one the server can't stop doesn't hold the slot forever. A request
+    pile up on the server behind new ones, and one the server can't stop doesn't hold the slot forever. The query's
+    socket is shut down when its thread is still waiting on the server: at once while the connection is still opening,
+    halfway through ``stop_grace_s`` once the query runs, so the thread can end before the slot is released (see
+    ``_settle`` for what this doesn't cover). A request
     cancelled while its query runs stops the query the same way, and a cancellation that arrives while a query is being
     stopped waits for the stop, so the slot is never released early. A string with several statements runs them all, as
-    the driver does officially, but only the first result counts, and the connection is killed before the rest can run
-    on unwatched.
+    the driver does officially, but only the first result counts, and the connection is killed so the rest can't run on
+    unwatched: before it is closed, or, for a query given up on, from the stop threads just after.
     """
 
     def __init__(
@@ -198,12 +275,12 @@ class MySqlRunner:
             except asyncio.CancelledError:
                 # The request went away: stop the query before the slot is released.
                 attempt.cancelled.set()
-                self._warn_if_abandoned(db_id, await self._settle(attempt, released))
+                await self._settle(db_id, attempt, released)
                 raise
             timed_out = not attempt.finished.is_set()
             if timed_out:
                 attempt.cancelled.set()
-            self._warn_if_abandoned(db_id, await self._settle(attempt, released))
+            await self._settle(db_id, attempt, released)
             if timed_out:
                 if attempt.connection_id is None:
                     # Still connecting after the whole limit: the server is unreachable or overloaded, which says
@@ -224,34 +301,81 @@ class MySqlRunner:
             outcome.seconds = seconds
             return outcome
 
-    def _warn_if_abandoned(self, db_id: str, done: bool) -> None:
+    def _warn_if_abandoned(self, db_id: str, attempt: _Attempt, done: bool) -> None:
         if not done:
-            # The query's thread didn't finish in time (the server didn't stop the query, or closing its connection
-            # hangs): the slot is released rather than held. Its statement may run on as the read-only user until the
-            # server ends it.
+            # The query's thread didn't finish in time (closing its connection hangs, or the KILL CONNECTION of a query
+            # that ended by itself does): the slot is released rather than held. Its statement may run on as the
+            # read-only user until the server ends it.
             logger.warning(
-                "BEAVER query on %s not finished %g s after it ended or was stopped; abandoned",
+                "BEAVER query on %s not finished %g s after it ended or was stopped (KILL QUERY tried %d times); "
+                "abandoned",
                 db_id,
                 self.stop_grace_s,
+                attempt.kill_queries_tried,
+            )
+        elif attempt.stop_unconfirmed:
+            # The thread was still waiting on the server halfway through the grace period, so its socket was shut down
+            # to free it; the slot was held for the whole grace period while KILL QUERY was tried, but nothing confirmed
+            # the statement stopped.
+            logger.warning(
+                "BEAVER query on %s not confirmed stopped within %g s (KILL QUERY tried %d times); its socket was shut "
+                "down, and its statement may run on until the server ends it",
+                db_id,
+                self.stop_grace_s,
+                attempt.kill_queries_tried,
+            )
+        elif attempt.deferred_kill is not None and not attempt.deferred_kill.done():
+            # Given up on with rows unread: its KILL CONNECTION, from the stop threads, hadn't ended (or started) by the
+            # end of the grace period, so the slot was released without it, as an abandoned thread's would be.
+            logger.warning(
+                "BEAVER query on %s: its KILL CONNECTION hadn't ended %g s after it was given up on (KILL QUERY tried "
+                "%d times); abandoned, and its statement may run on until the server ends it",
+                db_id,
+                self.stop_grace_s,
+                attempt.kill_queries_tried,
             )
 
-    async def _settle(self, attempt: _Attempt, released: asyncio.Event) -> bool:
+    async def _settle(self, db_id: str, attempt: _Attempt, released: asyncio.Event) -> None:
         """Hold the slot until the query's thread is done (its connection closed), for at most ``stop_grace_s``, and
-        stop the query meanwhile if it was given up on. Returns whether the thread was done in time.
+        stop the query meanwhile if it was given up on; then warn if the query was abandoned or not confirmed stopped.
 
         The time limit is kept here, on the event loop, so a stop that stalls (a ``KILL`` that can't connect) or fails
-        can't hold the slot longer. A cancellation meanwhile doesn't cut the wait short: it is raised once the wait is
-        over.
+        can't hold the slot longer, and no KILL for the query is started once it passes (one already opening its
+        connection may still be sent). A cancellation meanwhile doesn't cut the wait short: it is raised once the wait
+        is over and the warning given.
+
+        A query given up on while its connection is still opening has nothing on the server to stop, so its socket is
+        shut down at once: its thread stops waiting on a server that answers a byte at a time or not at all, and the
+        slot is released as soon as the thread is done. Once the query runs, ``KILL QUERY`` is started first, and the
+        slot isn't released while the server may still run the statement:
+
+        - If the thread is still waiting on the server halfway through ``stop_grace_s`` (the server can't be reached to
+          stop it, or stops sending mid-result), the socket is shut down to free the thread. The slot is still held to
+          the end of the grace period while ``KILL QUERY`` is repeated, and a warning says the statement may run on.
+        - A query given up on that left rows unread has its connection closed and then killed (``KILL CONNECTION``)
+          from the stop threads rather than its own, and the slot waits for that KILL, as it waited for the thread
+          before; if it hasn't ended by the end of the grace period, the slot is released and a warning says so.
+
+        Not covered: a DNS lookup or TCP connect still under way (there is no socket yet; the thread closes it as soon
+        as it has one); the cleanup of a query that ended by itself (a result over the size limit, or several
+        statements), whose KILL CONNECTION is bounded per wait, not overall; closing a connection, which has no bound
+        of its own; and the stop threads being busy (with KILLs to a server that answers slowly), which can delay or
+        skip a KILL QUERY or a deferred KILL CONNECTION: the warnings say how many KILL QUERY were tried, and a
+        skipped KILL CONNECTION is logged.
         """
         if attempt.done.is_set():
-            return True
+            return
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.stop_grace_s
+        fallback: asyncio.TimerHandle | None = None
         if attempt.cancelled.is_set():
+            attempt.stop_deadline = time.monotonic() + self.stop_grace_s
+            if not attempt.shut_down_if_opening():
+                fallback = loop.call_later(self.stop_grace_s / 2, attempt.shut_down)
             try:
-                stopping = loop.run_in_executor(self._executor, self._stop, attempt, self.stop_grace_s)
+                stopping = loop.run_in_executor(self._executor, self._stop, attempt)
                 stopping.add_done_callback(lambda f: f.cancelled() or f.exception())
-            except RuntimeError as e:  # the executor has shut down: nothing can stop the query, so only wait
+            except RuntimeError as e:  # the executor has shut down: only the shutdown can end the query's wait
                 logger.debug("BEAVER stop not started: %s", e)
         waiter = asyncio.ensure_future(released.wait())
         cancelled: asyncio.CancelledError | None = None
@@ -261,13 +385,30 @@ class MySqlRunner:
                     await asyncio.wait({waiter}, timeout=remaining)
                 except asyncio.CancelledError as e:
                     cancelled = e
+            # A deferred KILL CONNECTION: the slot waits for it, as it waited for the thread that used to send it.
+            if attempt.done.is_set() and attempt.deferred_kill is not None:
+                killed = asyncio.wrap_future(attempt.deferred_kill)
+                while not killed.done() and (remaining := deadline - loop.time()) > 0:
+                    try:
+                        await asyncio.wait({killed}, timeout=remaining)
+                    except asyncio.CancelledError as e:
+                        cancelled = e
+            # Freed by the shutdown, not by the server: hold the slot to the end of the grace period anyway, while
+            # _stop repeats KILL QUERY, so a statement still running doesn't have new ones piled up behind it.
+            while attempt.done.is_set() and attempt.stop_unconfirmed and (remaining := deadline - loop.time()) > 0:
+                try:
+                    await asyncio.sleep(remaining)
+                except asyncio.CancelledError as e:
+                    cancelled = e
         finally:
             waiter.cancel()
+            if fallback is not None:
+                fallback.cancel()
+            self._warn_if_abandoned(db_id, attempt, attempt.done.is_set())
         if cancelled is not None:
             raise cancelled
-        return attempt.done.is_set()
 
-    def _connect(self, database: str):
+    def _connect(self, database: str, sock: socket.socket):
         from pymysql.constants import CLIENT
         from pymysql.cursors import SSCursor
 
@@ -277,6 +418,7 @@ class MySqlRunner:
         # silent frees this thread and its socket within connection_timeout_s of the TCP connect.
         return connect_mysql(
             self.connection_timeout_s,
+            sock,
             **self._params,
             database=database,
             charset="utf8mb4",
@@ -288,21 +430,34 @@ class MySqlRunner:
         import pymysql
 
         attempt.started = self._clock()
-        conn = cur = None
+        conn = cur = sock = None
         # Set while a result has rows left to read: closing the connection then would leave the query running.
         unread = False
         try:
             try:
+                sock = _open_socket(self._params["host"], self._params["port"], self.connection_timeout_s)
+                # Held before the greeting is read, so a query given up on can have its socket shut down from here on.
+                with attempt.handle_lock:
+                    attempt.handle = sock.dup()
+                    given_up = attempt.cancelled.is_set()
+                if given_up:
+                    # Given up on while the TCP connect ran, before there was a socket to shut down.
+                    sock.close()
+                    return
                 # No session settings: the model's SQL sees the server's defaults, as under the official evaluator.
-                conn = self._connect(db_id)
+                conn = self._connect(db_id, sock)
                 cur = conn.cursor()
             except Exception as e:
                 attempt.unavailable = e
+                if conn is None and sock is not None:
+                    sock.close()
                 return
-            if attempt.cancelled.is_set():
-                # Connected only after the limit: the query never starts, and the caller reports the server.
-                return
-            attempt.connection_id = conn.thread_id()
+            with attempt.handle_lock:
+                # Atomic with _settle's shut_down_if_opening: given up on before this, the query never starts.
+                if attempt.cancelled.is_set():
+                    # Connected only after the limit: the caller reports the server.
+                    return
+                attempt.connection_id = conn.thread_id()
             try:
                 cur.execute(sql)
                 columns, rows = [], []
@@ -343,12 +498,19 @@ class MySqlRunner:
             attempt.finished.set()
             attempt.notify()
             try:
+                # The thread no longer waits on the query's socket: a shutdown from here on would only cut off cleanup.
+                attempt.release_handle()
                 if conn is not None:
                     if attempt.connection_id is not None and (unread or _more_results_pending(conn)):
                         # Closing with rows unread would leave the query running on the server (a result stopped at
                         # the size limit or the time limit), and statements after the first would run on after close,
-                        # unwatched. Killing the connection first ends both.
-                        self._kill(attempt.connection_id, "CONNECTION")
+                        # unwatched. Killing the connection ends both. For a query given up on, the KILL goes from the
+                        # stop threads and the slot waits for it (_settle), so a server that can't take it holds
+                        # neither this thread nor the slot past the grace period.
+                        if attempt.cancelled.is_set():
+                            attempt.deferred_kill = self._kill_later(attempt)
+                        if attempt.deferred_kill is None:
+                            self._kill(attempt.connection_id, "CONNECTION")
                     try:
                         conn.close()
                     except Exception:
@@ -358,20 +520,51 @@ class MySqlRunner:
                 attempt.done.set()
                 attempt.notify_done()
 
-    def _stop(self, attempt: _Attempt, grace_s: float) -> bool:
-        """Stop a query that was given up on (``cancelled``) while it still runs, for at most about ``grace_s``; return
-        whether its thread is done. Runs on the runner's own threads; the slot's wait doesn't depend on it.
+    def _stop(self, attempt: _Attempt) -> bool:
+        """Stop a query that was given up on (``cancelled``) while it still runs, until ``attempt.stop_deadline``;
+        return whether its thread is done. Runs on the runner's own threads; the slot's wait doesn't depend on it.
 
         ``KILL QUERY`` sent just before the query starts would stop nothing, so it is repeated every second. Each attempt
-        is bounded by ``_KILL_IO_TIMEOUT_S``. The verifier's user may kill its own connections' queries without extra
-        privileges.
+        is bounded by ``_KILL_IO_TIMEOUT_S`` per wait. The verifier's user may kill its own connections' queries without
+        extra privileges. The deadline is the one the slot is held to, set when the query was given up on, so a stop
+        that waited for a free stop thread starts no KILL after the slot is released (one already opening its connection
+        may still be sent).
         """
-        deadline = time.monotonic() + grace_s
-        while not attempt.done.is_set() and time.monotonic() < deadline:
+        deadline = attempt.stop_deadline or time.monotonic()
+        # Repeated while the thread runs, and after a shutdown freed it (the statement may still run on the server).
+        while (not attempt.done.is_set() or attempt.stop_unconfirmed) and time.monotonic() < deadline:
             if attempt.cancelled.is_set() and attempt.connection_id is not None:
+                attempt.kill_queries_tried += 1
                 self._kill(attempt.connection_id, "QUERY")
-            attempt.done.wait(min(1.0, max(0.0, deadline - time.monotonic())))
+            wait_s = min(1.0, max(0.0, deadline - time.monotonic()))
+            if attempt.done.is_set():
+                time.sleep(wait_s)
+            else:
+                attempt.done.wait(wait_s)
         return attempt.done.is_set()
+
+    def _kill_later(self, attempt: _Attempt) -> Future | None:
+        """``KILL CONNECTION`` for a query given up on, from the runner's stop threads, not started if it only gets a
+        thread after the query's stop deadline (logged). ``None`` if the stop threads have shut down."""
+        deadline = attempt.stop_deadline or time.monotonic() + self.stop_grace_s
+        connection_id = attempt.connection_id
+
+        def kill() -> None:
+            if time.monotonic() < deadline:
+                self._kill(connection_id, "CONNECTION")
+            else:
+                logger.warning(
+                    "BEAVER KILL CONNECTION %s not sent: no stop thread was free before the query's stop deadline",
+                    connection_id,
+                )
+
+        try:
+            return self._executor.submit(kill)
+        except RuntimeError as e:  # the executor has shut down
+            logger.debug(
+                "BEAVER stop threads gone, KILL CONNECTION %s sent from the query's thread: %s", connection_id, e
+            )
+            return None
 
     def _kill(self, connection_id: int, what: Literal["QUERY", "CONNECTION"]) -> None:
         try:
