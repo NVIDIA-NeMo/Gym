@@ -2044,7 +2044,8 @@ def _credentials_rejected_stop(failures: Sequence[Mapping[str, Any]]) -> Incompl
 def _judge_access_denied_status(row: Mapping[str, Any]) -> int | None:
     """The HTTP 401 or 403 a grading provider answered to this result's judge call; None for any other outcome.
 
-    The status is the first one on the selected judge failure's explicit cause chain, on an event or its SDK error.
+    The status is the innermost one on the selected judge failure's explicit cause chain, on an event or its SDK
+    error: the provider's own reply, which a hop above it may report as another status (a model server's 500).
     Other saved events are observations a later attempt may have recovered from, so they never count.
     """
     if row.get(NG_FAILURE_CLASS_KEY) != JUDGE_FAILED:
@@ -2053,12 +2054,12 @@ def _judge_access_denied_status(row: Mapping[str, Any]) -> int | None:
     event = report.events.get(report.failure_id) if report.failure_id is not None else None
     if event is None or event.boundary != FailureBoundary.RESOURCES_SERVER or event.failure_kind != JUDGE_FAILED:
         return None
+    statuses: list[int] = []
     while event is not None:
-        status = event.http_status or (event.foreign_error.http_status if event.foreign_error else None)
-        if status is not None:
-            return status if status in (401, 403) else None
+        foreign = event.foreign_error.http_status if event.foreign_error else None
+        statuses += [status for status in (event.http_status, foreign) if status is not None]
         event = report.events.get(event.cause_id) if event.cause_id is not None else None
-    return None
+    return statuses[-1] if statuses and statuses[-1] in (401, 403) else None
 
 
 def _judge_access_denied_stop(statuses: Sequence[int]) -> IncompleteEvaluationError:

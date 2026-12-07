@@ -279,3 +279,63 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     assert coverage["retryable"] == 0
     assert (coverage["settled"] == coverage["expected"]) is (outcome == "complete")
     assert bool(exported) is (outcome == "complete")
+
+
+@pytest.mark.parametrize("provider_back", [False, True], ids=["still-refused", "provider-back"])
+def test_a_strict_run_keeps_the_judge_access_stop_while_the_saved_answers_are_still_refused(
+    tmp_path, monkeypatch, provider_back
+) -> None:
+    """A pass that cannot grade past the judge's refusal leaves the stop as raised: exit 76 and its diagnosis."""
+    import orjson
+
+    import nemo_gym.rollouts.rollout_collection as collection
+    from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+    from tests.unit_tests.rollouts.test_rollout_collection import AsyncMock, FakeResponse, install_fake_server_client
+    from tests.unit_tests.rollouts.test_rollout_recovery import _judge_failed_row
+
+    monkeypatch.setattr(collection, "get_global_config_dict", lambda: {})
+    input_fpath = tmp_path / "input.jsonl"
+    input_fpath.write_text(
+        "".join(
+            orjson.dumps(
+                {
+                    "responses_create_params": {"input": []},
+                    "agent_ref": {"name": "my_agent"},
+                    "x": i,
+                    "task_source": "src",
+                }
+            ).decode()
+            + "\n"
+            for i in range(7)
+        )
+    )
+    output = tmp_path / "rollouts.jsonl"
+    run_config = {
+        "input_jsonl_fpath": str(input_fpath),
+        "output_jsonl_fpath": str(output),
+        "route_failures_to_sidecar": True,
+        "disable_health_check": True,
+        "disable_aggregation": True,
+        "require_complete": True,
+        "num_samples_in_parallel": 1,
+    }
+    config = RolloutCollectionConfig(**run_config)
+    denied = AsyncMock(side_effect=lambda **kwargs: FakeResponse(200, _judge_failed_row(403) | {"response": ANSWER}))
+    install_fake_server_client(monkeypatch, denied)
+
+    async def regrade(self, config):
+        if provider_back:
+            for failure in RolloutStore.read(output, import_legacy=False).failures():
+                _settle(output, failure, 1.0)
+
+    monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", regrade)
+
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        eval_cli._collect_and_rejudge(collection.RolloutCollectionHelper(), config, run_config, output)
+
+    assert denied.await_count == 3 and RolloutStore.read(output, import_legacy=False).coverage()["retryable"] > 0
+    if provider_back:
+        assert raised.value.exit_code == 75 and "Resume unfinished work" in str(raised.value)
+    else:
+        assert raised.value.exit_code == 76 and raised.value.failure_kind == "provider_credentials_rejected"
+        assert "denied access (HTTP 403)" in str(raised.value) and "Fix the key" in str(raised.value)

@@ -2483,8 +2483,8 @@ async def test_a_grading_provider_stop_ends_the_run_without_a_retry(
         assert "resets at 2026-11-07 21:33 UTC" in str(raised.value)
 
 
-def _judge_failed_row(status: int) -> dict:
-    """The row judge_failsafe returns when the judge's own reply was HTTP ``status``."""
+def _judge_failed_row(status: int, *, cause: BaseException | None = None) -> dict:
+    """The row judge_failsafe returns when the judge's own reply was HTTP ``status``, with ``cause`` under it."""
     from nemo_gym.core.failure_transport import FailureReportRow
     from nemo_gym.core.typed_exceptions import failure_report_for
     from nemo_gym.verification.judge import judge_call_failed
@@ -2496,6 +2496,7 @@ def _judge_failed_row(status: int) -> dict:
         attempt_id="op-1",
         http_status=status,
     )
+    failure.__cause__ = cause
     return {
         "_ng_failure_class": "judge_failed",
         "failure_kind": "judge_failed",
@@ -2510,6 +2511,7 @@ def _judge_failed_row(status: int) -> dict:
     ("replies", "stop_after", "dispatched", "stopped"),
     [
         pytest.param("ddddddd", 3, 3, True, id="three-in-a-row"),
+        pytest.param("wwwwwww", 3, 3, True, id="a-model-server-500-over-the-provider-403"),
         pytest.param("ddodddd", 3, 6, True, id="a-graded-row-resets-the-count"),
         pytest.param("dfddddd", 3, 5, True, id="another-judge-failure-resets-the-count"),
         pytest.param("doooooo", 3, 7, False, id="one-denied-call-stays-a-per-call-failure"),
@@ -2532,6 +2534,8 @@ async def test_a_judge_that_denies_every_call_stops_the_run(
         reply = replies[len(calls) - 1]
         if reply == "o":
             return FakeResponse(200, {"reward": 1.0, "response": {}})
+        if reply == "w":
+            return FakeResponse(200, _judge_failed_row(500, cause=_model_client_failure(403)))
         return FakeResponse(200, _judge_failed_row(403 if reply == "d" else 500))
 
     install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
@@ -2571,15 +2575,17 @@ async def _wrapped_judge_failure_row(error: Exception) -> dict:
     return json.loads((await verify(body=Body())).body)
 
 
-def _model_client_failure(status: int) -> NgFailureEvent:
-    """The failure the model client raises when the judge model answers HTTP ``status``."""
-    return NgFailureEvent(
+def _model_client_failure(status: int, *, cause: BaseException | None = None) -> NgFailureEvent:
+    """The failure the model client raises when the judge model answers HTTP ``status``, with ``cause`` under it."""
+    failure = NgFailureEvent(
         boundary=FailureBoundary.MODEL,
         failure_kind="model_request_error",
         failure_reason=f"HTTP {status}",
         operation="model_request",
         http_status=status,
     )
+    failure.__cause__ = cause
+    return failure
 
 
 @pytest.mark.parametrize(
@@ -2588,6 +2594,7 @@ def _model_client_failure(status: int) -> NgFailureEvent:
         pytest.param(ClientResponseError(MagicMock(), (), status=403), 403, id="sdk-error-403"),
         pytest.param(_model_client_failure(401), 401, id="model-client-401"),
         pytest.param(_model_client_failure(500), None, id="model-client-500"),
+        pytest.param(_model_client_failure(500, cause=_model_client_failure(403)), 403, id="model-500-over-403"),
         pytest.param(TimeoutError("judge timed out"), None, id="timeout"),
     ],
 )
@@ -2596,6 +2603,14 @@ async def test_a_wrapped_judge_call_is_denied_by_the_status_of_its_cause(error, 
     row = await _wrapped_judge_failure_row(error)
 
     assert row["_ng_failure_class"] == "judge_failed"
+    assert collection._judge_access_denied_status(row) == denied
+
+
+@pytest.mark.parametrize(("cause", "denied"), [(403, 403), (401, 401), (429, None), (None, None)])
+def test_a_judge_reply_of_500_is_denied_by_the_provider_status_under_it(cause, denied):
+    """call_judge records its own hop's status; a model server's 500 can carry the provider's refusal as its cause."""
+    row = _judge_failed_row(500, cause=None if cause is None else _model_client_failure(cause))
+
     assert collection._judge_access_denied_status(row) == denied
 
 

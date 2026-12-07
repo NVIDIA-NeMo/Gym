@@ -65,7 +65,11 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParserConfig,
     get_global_config_dict,
 )
-from nemo_gym.core.failure_kinds import MODEL_REQUEST_REJECTED
+from nemo_gym.core.failure_kinds import (
+    MODEL_REQUEST_REJECTED,
+    PROVIDER_CREDENTIALS_REJECTED,
+    PROVIDER_QUOTA_EXHAUSTED,
+)
 from nemo_gym.data.tasks.harbor.build_options import (
     _block_from_overrides,
     _merged_cli_config,
@@ -897,7 +901,8 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
 
     Whether unfinished work remains retryable is read from the Store again, so a pass that settled rows decides the
     retry, not the state before it. The collection's own progress still counts. Unreadable evidence keeps the
-    original rejection.
+    original rejection, and so does a provider stop whose cause the settled run still shows: its exit code and
+    message say what the operator must fix before another attempt can help.
     """
     from nemo_gym.rollouts import IncompleteEvaluationError, RolloutStore
     from nemo_gym.rollouts.rollout_recovery import unsettled_masked_note
@@ -905,9 +910,10 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
     try:
         store = RolloutStore.read(output, import_legacy=False)
         coverage = store.coverage() if store is not None else None
+        held = coverage is not None and _provider_stop_holds(rejected, store.failures())
     except Exception:
         return rejected
-    if coverage is None:
+    if coverage is None or held:
         return rejected
     retryable = coverage["retryable"] > 0
     guidance = (
@@ -925,6 +931,24 @@ def _settled_rejection(output: Path, rejected: BaseException) -> BaseException:
         made_progress=getattr(rejected, "exit_code", 75) != 1,
         failure_kind=getattr(rejected, "failure_kind", None),
     )
+
+
+def _provider_stop_holds(rejected: BaseException, failures: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether a provider stop still holds after the saved-answer pass: the settled run still shows its cause."""
+    from nemo_gym.rollouts.rollout_collection import (
+        _credentials_rejected_stop,
+        _judge_access_denied_status,
+        _quota_exhausted_stop,
+    )
+
+    if getattr(rejected, "exit_code", None) != 76:
+        return False
+    kind = getattr(rejected, "failure_kind", None)
+    if kind == PROVIDER_QUOTA_EXHAUSTED:
+        return _quota_exhausted_stop(failures) is not None
+    if kind == PROVIDER_CREDENTIALS_REJECTED:
+        return _credentials_rejected_stop(failures) is not None or any(map(_judge_access_denied_status, failures))
+    return False
 
 
 def _saved_run_complete(output: Path) -> bool:
