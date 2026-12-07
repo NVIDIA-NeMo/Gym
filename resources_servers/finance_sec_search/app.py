@@ -2425,8 +2425,10 @@ def question_type_metrics(tasks: List[List[Dict[str, Any]]], rubric: bool) -> Di
     only when it is fully correct: the judge's [[2]], or in reward_mode 'rubric' every criterion met.
     The categories are uneven, so this differs from the plain mean. Masked rollouts never reach here.
     A rollout without a category withholds mean/balanced_accuracy instead of being dropped from it.
+    In binary/scaled mode, a missing judge rating also withholds the category accuracy and
+    balanced accuracy: substring fallback rewards are not strict judge verdicts.
     """
-    by_type: Dict[str, List[float]] = {}
+    by_type: Dict[str, List[Optional[float]]] = {}
     questions: Dict[str, set] = {}
     missing = 0
     for task in tasks:
@@ -2435,8 +2437,12 @@ def question_type_metrics(tasks: List[List[Dict[str, Any]]], rubric: bool) -> Di
             if not isinstance(question_type, str) or not question_type.strip():
                 missing += 1
                 continue
-            correct = rollout.get("rubric_all_pass") is True if rubric else rollout.get("judge_rating") == 2
-            by_type.setdefault(question_type, []).append(float(correct))
+            if rubric:
+                score = float(rollout.get("rubric_all_pass") is True)
+            else:
+                rating = rollout.get("judge_rating")
+                score = None if rating is None else float(rating == 2)
+            by_type.setdefault(question_type, []).append(score)
             questions.setdefault(question_type, set()).add(rollout.get("_ng_task_index"))
     if not by_type:
         return {}
@@ -2445,12 +2451,14 @@ def question_type_metrics(tasks: List[List[Dict[str, Any]]], rubric: bool) -> Di
     type_means = []
     for question_type, scores in sorted(by_type.items()):
         prefix = f"slices/question_type/{quote(question_type, safe='')}/"
+        metrics[prefix + "rollout_count"] = len(scores)
+        metrics[prefix + "question_count"] = len(questions[question_type])
+        if any(score is None for score in scores):
+            continue
         type_mean = sum(scores) / len(scores)
         type_means.append(type_mean)
         metrics[prefix + "mean/accuracy"] = type_mean
-        metrics[prefix + "rollout_count"] = len(scores)
-        metrics[prefix + "question_count"] = len(questions[question_type])
-    if not missing:
+    if not missing and len(type_means) == len(by_type):
         metrics["mean/balanced_accuracy"] = sum(type_means) / len(type_means)
     return metrics
 

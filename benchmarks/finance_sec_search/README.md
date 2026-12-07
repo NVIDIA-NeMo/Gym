@@ -22,6 +22,10 @@ types are uneven (3 to 9 of the 50 public questions), so it differs from
 `mean/reward`. Per-type accuracy is under `slices/question_type/<type>/`, and the
 spread across repeats under `*_across_repeats/mean/balanced_accuracy`.
 
+In `binary` / `scaled` mode, a rollout without a `judge_rating` (including the
+no-judge substring fallback) withholds its category's `mean/accuracy` and the
+overall `mean/balanced_accuracy`; its reward and category counts are unchanged.
+
 ## Tools
 
 | Tool | Description |

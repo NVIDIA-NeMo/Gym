@@ -408,3 +408,6 @@ Uses LLM-as-judge with a financial grading rubric (0/1/2 scale). `reward_mode: b
 
 When rows carry a `question_type` (the Vals AI public set does), the response keeps it and the run reports Vals AI's headline score, `mean/balanced_accuracy`: the share of fully correct answers per question type, averaged with equal weight. Fully correct means `[[2]]`, or in `reward_mode: rubric` every criterion met (`rubric_all_pass`), not Partial Credit. Per-type accuracy is under `slices/question_type/<type>/mean/accuracy`. A rollout without a type withholds `mean/balanced_accuracy`.
 
+In `binary` / `scaled` mode, a rollout without a `judge_rating` (including the
+no-judge substring fallback) withholds its category's `mean/accuracy` and the
+overall `mean/balanced_accuracy`; its reward and category counts are unchanged.
