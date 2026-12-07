@@ -9,7 +9,7 @@ slurm_run:
   qos: n4_longeval
   partition: batch_long
 
-num_samples_in_parallel: 10240
+num_samples_in_parallel: 8192
 
 run:
   env:
