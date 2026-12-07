@@ -1,17 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Math-Verify check of one answer against its gold answer, bounded in time and memory by a forked child.
-
-It imports only the standard library and Math-Verify, so the same file runs in the Resources Server and, uploaded, in
-the attempt's sandbox group, where ``python library_check.py <request.json>`` prints the result as one JSON line.
-"""
+"""Symbolic grading for the Math-Verify family of Resources Servers."""
 
 import contextlib
-import json
-import multiprocessing as mp
-import resource
-import sys
-from importlib import import_module
 from io import StringIO
 from typing import Any
 
@@ -113,79 +104,7 @@ def run_math_verify(library_verifier: Any, expected_answer: str, generated_answe
         raise LibraryVerifierError(f"math-verify raised {type(error).__name__}: {str(error)[:500]}") from error
 
 
-def cap_address_space(limit_mb: int | None) -> None:
-    """Let this process map at most ``limit_mb`` more than it already has: past that, allocation raises MemoryError.
-
-    A forked child starts with its parent's whole address space mapped, so the cap is relative to the current size.
-    Linux only: other platforms do not enforce ``RLIMIT_AS``, and the timeout alone bounds the child there.
-    """
-    if limit_mb is None or not sys.platform.startswith("linux"):
-        return
-    with open("/proc/self/statm") as statm:
-        mapped_bytes = int(statm.read().split()[0]) * resource.getpagesize()
-    _, hard = resource.getrlimit(resource.RLIMIT_AS)
-    soft = mapped_bytes + limit_mb * 1024 * 1024
-    if hard != resource.RLIM_INFINITY:
-        soft = min(soft, hard)
-    resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
-
-
-def _check_in_child(
-    expected_answer: str, generated_answer: str, result_connection: Any, memory_limit_mb: int | None
-) -> None:
-    cap_address_space(memory_limit_mb)
-    try:
-        try:
-            reward, answer = run_math_verify(build_library_verifier(), expected_answer, generated_answer)
-            result = {"reward": reward, "extracted_answer": answer, "outcome": "checked"}
-        except LibraryVerifierError as error:
-            result = {"outcome": "error", "error": str(error)}
-        result_connection.send(result)
-    finally:
-        result_connection.close()
-
-
-def check(
-    expected_answer: str, generated_answer: str, *, timeout_s: float, memory_limit_mb: int | None
-) -> dict[str, Any]:
-    """Check one answer in a forked child inside the verifier sandbox.
-
-    Report the child outcome separately from its score so the caller can check the reference or ask the judge.
-    """
-    # Load the library before forking so its imports do not consume the child's time or additional memory budget.
-    import_module("math_verify.metric")
-    ctx = mp.get_context("fork")
-    result_connection, child_connection = ctx.Pipe(duplex=False)
-    process = ctx.Process(
-        target=_check_in_child, args=(expected_answer, generated_answer, child_connection, memory_limit_mb)
-    )
-    process.start()
-    child_connection.close()
-    try:
-        if result_connection.poll(timeout_s):
-            return result_connection.recv()
-        outcome = "timeout" if process.is_alive() else "crashed"
-    except EOFError:
-        outcome = "crashed"
-    finally:
-        if process.is_alive():
-            process.kill()
-        process.join()
-        result_connection.close()
-    return {"reward": 0.0, "extracted_answer": None, "outcome": outcome}
-
-
-def main(request_path: str) -> None:
-    with open(request_path) as request_file:
-        request = json.load(request_file)
-    result = check(
-        request["expected_answer"],
-        request["generated_answer"],
-        timeout_s=request["timeout_s"],
-        memory_limit_mb=request["memory_limit_mb"],
-    )
-    print(json.dumps(result))
-
-
-if __name__ == "__main__":
-    main(sys.argv[1])
+def grade(request: dict[str, str]) -> dict[str, float | str | None]:
+    """Score a generated answer and return the matched or first extracted prediction."""
+    reward, answer = run_math_verify(build_library_verifier(), request["expected_answer"], request["generated_answer"])
+    return {"reward": reward, "extracted_answer": answer}

@@ -59,7 +59,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxExecResult, create_provider
 from nemo_gym.sandbox.providers import registry as provider_registry
-from nemo_gym.sandbox.providers.base import SandboxExecArgvUnsupportedError, SandboxHandle, SandboxSpec
+from nemo_gym.sandbox.providers.base import SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import (
     BorrowedSandbox,
     OwnedSandboxes,
@@ -69,7 +69,8 @@ from nemo_gym.server_runtime import (
     is_retryable_dependency_status,
 )
 from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
-from nemo_gym.verification import JudgeError, is_judge_failure, judge_failsafe
+from nemo_gym.verification import JudgeError, is_judge_failure, judge_failsafe, python_verifier
+from nemo_gym.verification.python_verifier_worker import cap_address_space as _cap_address_space
 from resources_servers.math_with_judge import app as math_with_judge_app
 from resources_servers.math_with_judge import library_check as math_library
 from resources_servers.math_with_judge.app import (
@@ -83,8 +84,7 @@ from resources_servers.math_with_judge.app import (
     _extract_unboxed_answer_candidate,
     _prepare_format_tolerant_response,
 )
-from resources_servers.math_with_judge.library_check import cap_address_space as _cap_address_space
-from resources_servers.math_with_judge.library_check import run_math_verify as _run_math_verify
+from resources_servers.math_with_judge.grader import run_math_verify as _run_math_verify
 from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
 from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 
@@ -1714,48 +1714,58 @@ async def test_empty_response_with_a_verifier_loan_scores_zero_and_counts_every_
     assert not grader._verify_answer_with_judge.called
 
 
-class _FakeLentSandbox:
-    """A lent sandbox whose files live under ``root`` and whose check runs with this test's Python.
-
-    ``error_type`` and ``return_code`` replace the check command's outcome, to stand in for a sandbox that fails.
-    """
+class _SandboxFiles:
+    """Run the staged worker on trusted test inputs and map sandbox paths to a temporary directory."""
 
     def __init__(self, root: Path, *, error_type: str | None = None, return_code: int | None = None) -> None:
         self.root = root
         self.error_type = error_type
         self.return_code = return_code
-        self.commands: list[Any] = []
-        self.disconnected = False
+        self.requests: list[dict] = []
 
     def local(self, path: str) -> Path:
         return self.root / path.lstrip("/")
 
-    async def upload(self, source: Path, path: str) -> None:
-        self.local(path).parent.mkdir(parents=True, exist_ok=True)
-        self.local(path).write_bytes(Path(source).read_bytes())
+    def execute(self, command: str, timeout_s: float | None) -> SandboxExecResult:
+        words = shlex.split(command)
+        if words[0] == "mkdir":
+            self.local(words[-1]).mkdir(parents=True, exist_ok=True)
+        elif words[0] == "rm":
+            shutil.rmtree(self.local(words[-1]))
+        elif words[0] == "cd":
+            directory = self.local(words[1])
+            self.requests.append(json.loads((directory / "request.json").read_text()))
+            assert words[3:6] == [_InstalledRuntime.python, "-I", "sandbox_runner.py"]
+            if self.error_type:
+                return SandboxExecResult(stdout="", stderr="", return_code=-1, error_type=self.error_type)
+            completed = subprocess.run(
+                [sys.executable, *words[4 : words.index(">")]],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            return SandboxExecResult(
+                stdout="", stderr=completed.stderr, return_code=self.return_code or completed.returncode
+            )
+        else:
+            assert words[0] == "tail"
+        return SandboxExecResult(stdout="", stderr="", return_code=0)
 
-    async def exec(self, command: Any, *, cwd: str, timeout_s: float, **kwargs: Any) -> SandboxExecResult:
-        self.commands.append(command)
-        if not isinstance(command, str):
-            # As AsyncSandbox refuses a list for a provider without SupportsSandboxExecArgv, such as E2B.
-            raise SandboxExecArgvUnsupportedError("this sandbox runs shell text only")
-        if command.startswith("mkdir -p "):
-            self.local(command.removeprefix("mkdir -p ").strip("'")).mkdir(parents=True, exist_ok=True)
-            return SandboxExecResult(stdout="", stderr="", return_code=0)
-        if self.error_type is not None:
-            return SandboxExecResult(stdout=None, stderr=None, return_code=-1, error_type=self.error_type)
-        python, flag, script, request = shlex.split(command.partition("; rc=$?")[0])
-        completed = subprocess.run(
-            [sys.executable, flag, str(self.local(script)), str(self.local(request))],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        return SandboxExecResult(
-            stdout=completed.stdout,
-            stderr=completed.stderr,
-            return_code=completed.returncode if self.return_code is None else self.return_code,
-        )
+
+class _FakeLentSandbox(_SandboxFiles):
+    disconnected = False
+
+    async def upload(self, source: Path, path: str) -> None:
+        self.local(path).write_bytes(source.read_bytes())
+
+    async def download(self, path: str, destination: Path) -> None:
+        destination.write_bytes(self.local(path).read_bytes())
+
+    async def exec(
+        self, command: str, *, cwd: str | None = None, timeout_s: float, **kwargs: Any
+    ) -> SandboxExecResult:
+        return self.execute(command, timeout_s)
 
     async def disconnect(self) -> None:
         self.disconnected = True
@@ -1791,7 +1801,7 @@ class _InstalledRuntime:
         self.installed = True
 
 
-class _ShellOnlyProvider:
+class _ShellOnlyProvider(_SandboxFiles):
     """A provider without ``SupportsSandboxExecArgv``, as E2B is: a real sandbox hands it shell text only.
 
     Its files live under ``root``, and the check runs with this test's Python. It applies ``no_network`` and records
@@ -1802,13 +1812,9 @@ class _ShellOnlyProvider:
     capabilities = SandboxCapabilities(network_rules=frozenset({"inherit", "no_network"}))
 
     def __init__(self, root: Path) -> None:
-        self.root = root
-        self.commands: list[str] = []
+        super().__init__(root)
         self.created: list[SandboxSpec] = []
         self.closed: list[str] = []
-
-    def local(self, path: str) -> Path:
-        return self.root / path.lstrip("/")
 
     def network_options(self, rule: str, hosts: Any, provider_options: Any) -> dict[str, Any]:
         return {**provider_options, "network": rule}
@@ -1827,23 +1833,13 @@ class _ShellOnlyProvider:
         return {"sandbox_id": handle.sandbox_id}
 
     async def exec(self, handle: SandboxHandle, command: str, *, timeout_s: float | None = None, **kwargs: Any):
-        self.commands.append(command)
-        words = shlex.split(command.partition("; rc=$?")[0])
-        if words[:2] == ["mkdir", "-p"]:
-            self.local(words[2]).mkdir(parents=True, exist_ok=True)
-            return SandboxExecResult(stdout="", stderr="", return_code=0)
-        _, flag, script, request = words
-        completed = subprocess.run(
-            [sys.executable, flag, str(self.local(script)), str(self.local(request))],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-        )
-        return SandboxExecResult(stdout=completed.stdout, stderr=completed.stderr, return_code=completed.returncode)
+        return self.execute(command, timeout_s)
 
     async def upload_file(self, handle: SandboxHandle, local_path: Path | str, remote_path: str) -> None:
-        self.local(remote_path).parent.mkdir(parents=True, exist_ok=True)
         self.local(remote_path).write_bytes(Path(local_path).read_bytes())
+
+    async def download_file(self, handle: SandboxHandle, remote_path: str, local_path: Path | str) -> None:
+        Path(local_path).write_bytes(self.local(remote_path).read_bytes())
 
     async def aclose(self) -> None:
         pass
@@ -1852,7 +1848,7 @@ class _ShellOnlyProvider:
 class TestLentSandboxCheck:
     @fixture(autouse=True)
     def _platform(self, monkeypatch: MonkeyPatch) -> None:
-        monkeypatch.setattr(math_with_judge_app, "probe_sandbox_platform", AsyncMock(return_value="linux-x86_64"))
+        monkeypatch.setattr(python_verifier, "probe_sandbox_platform", AsyncMock(return_value="linux-x86_64"))
 
     @fixture
     def server(self) -> LibraryJudgeMathResourcesServer:
@@ -1948,20 +1944,16 @@ class TestLentSandboxCheck:
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch, answer: str, reward
     ) -> None:
         sandbox = _FakeLentSandbox(tmp_path)
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=sandbox))
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(server._python_verifier, "runtime", _InstalledRuntime())
 
         response = await server.verify(self._request(answer))
 
         assert (response.reward, response.library_reward, response.mask_sample) == (reward, reward, False)
         assert response.extracted_answer == ("4" if reward else "5")
-        python, flag, script, request = shlex.split(sandbox.commands[-1].partition("; rc=$?")[0])
-        assert (python, flag) == (_InstalledRuntime.python, "-I")
-        assert (
-            sandbox.local(script).read_text()
-            == Path(math_with_judge_app.__file__).with_name("library_check.py").read_text()
-        )
-        sent = json.loads(sandbox.local(request).read_text())
+        (sent,) = sandbox.requests
+        assert sent["request"] == {"expected_answer": "4", "generated_answer": answer}
+        assert not list(tmp_path.rglob("request.json"))
         assert (sent["timeout_s"], sent["memory_limit_mb"]) == (
             server.config.library_verifier_timeout_seconds,
             server.config.library_verifier_memory_limit_mb,
@@ -1975,14 +1967,13 @@ class TestLentSandboxCheck:
         # A real sandbox refuses an argument list before running it on such a provider, which would mask every row.
         provider = _ShellOnlyProvider(tmp_path)
         sandbox = await BorrowedSandbox.connect({"sandbox_id": "lent"}, provider=provider, owns_provider=True)
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=sandbox))
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(server._python_verifier, "runtime", _InstalledRuntime())
 
         response = await server.verify(self._request("\\boxed{4}"))
 
         assert (response.reward, response.mask_sample) == (1.0, False)
-        _, flag, script, request = shlex.split(provider.commands[-1].partition("; rc=$?")[0])
-        assert (flag, Path(script).name, Path(request).name) == ("-I", "library_check.py", "request.json")
+        assert len(provider.requests) == 1
 
     def test_sixteen_requests_without_a_loan_share_one_owned_sandbox(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
@@ -1998,7 +1989,7 @@ class TestLentSandboxCheck:
                 providers.append(self)
 
         monkeypatch.setitem(provider_registry._PROVIDER_REGISTRY, "shell_only", _Provider)
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        monkeypatch.setattr(server._python_verifier, "runtime", _InstalledRuntime())
         server.server_client.global_config_dict = {"grader_sandbox": {"shell_only": {}}}
         server.config = server.config.model_copy(
             update={
@@ -2059,7 +2050,7 @@ class TestLentSandboxCheck:
                     raise close_error
 
         monkeypatch.setitem(provider_registry._PROVIDER_REGISTRY, "shell_only", _Provider)
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        monkeypatch.setattr(server._python_verifier, "runtime", _InstalledRuntime())
         server.server_client.global_config_dict = {"grader_sandbox": {"shell_only": {}}}
         server.config = server.config.model_copy(
             update={
@@ -2100,14 +2091,14 @@ class TestLentSandboxCheck:
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
         runtime = _InstalledRuntime(installed=False)
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path)))
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", runtime)
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path)))
+        monkeypatch.setattr(server._python_verifier, "runtime", runtime)
 
         response = await server.verify(self._request("\\boxed{4}"))
 
         assert runtime.installed and response.reward == 1.0
         # The platform this server probed for the build is the one installed; the sandbox is not probed twice.
-        assert runtime.platform == "linux-x86_64" and math_with_judge_app.probe_sandbox_platform.await_count == 1
+        assert runtime.platform == "linux-x86_64" and python_verifier.probe_sandbox_platform.await_count == 1
 
     @mark.parametrize(
         ("borrow_error", "sandbox_kwargs", "install_error", "failure_kind"),
@@ -2139,10 +2130,10 @@ class TestLentSandboxCheck:
     ) -> None:
         sandbox = _FakeLentSandbox(tmp_path, **sandbox_kwargs)
         borrow = AsyncMock(side_effect=borrow_error) if borrow_error else AsyncMock(return_value=sandbox)
-        monkeypatch.setattr(math_with_judge_app, "borrow", borrow)
+        monkeypatch.setattr(python_verifier, "borrow", borrow)
         monkeypatch.setattr(
-            math_with_judge_app,
-            "LIBRARY_CHECK_RUNTIME",
+            server._python_verifier,
+            "runtime",
             _InstalledRuntime(installed=install_error is None, install_error=install_error),
         )
 
@@ -2156,9 +2147,9 @@ class TestLentSandboxCheck:
     ) -> None:
         # Masking would hide a host problem (no uv, no package index) in every sample.
         sandbox = _FakeLentSandbox(tmp_path)
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(return_value=sandbox))
         runtime = _InstalledRuntime(installed=False, build_error=RuntimeError("requires uv on the host"))
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", runtime)
+        monkeypatch.setattr(server._python_verifier, "runtime", runtime)
 
         with raises(RuntimeError, match="requires uv on the host"):
             await server.verify(self._request("\\boxed{4}"))
@@ -2169,8 +2160,8 @@ class TestLentSandboxCheck:
     ) -> None:
         # Neither bounded child can produce a grade at this deadline.
         server.config = server.config.model_copy(update={"library_verifier_timeout_seconds": 1e-6})
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path)))
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path)))
+        monkeypatch.setattr(server._python_verifier, "runtime", _InstalledRuntime())
         operations, resources_operation = [], math_with_judge_app.resources_operation
 
         @contextlib.asynccontextmanager
@@ -2200,7 +2191,7 @@ class TestLentSandboxCheck:
             running -= 1
             return 1.0, "4", "checked"
 
-        monkeypatch.setattr(server, "_check_in_lent_sandbox", check)
+        monkeypatch.setattr(server, "_run_library_check", check)
         access = self._request("\\boxed{4}").ng_sandbox_access
 
         await asyncio.gather(*(server._verify_answer_in_lent_sandbox(access, "4", "\\boxed{4}") for _ in range(3)))
@@ -2216,8 +2207,8 @@ class TestLentSandboxCheck:
         self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch, borrow_error: Exception
     ) -> None:
         # Masking would hide the configuration error in every sample, and every retry would fail the same way.
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(side_effect=borrow_error))
-        monkeypatch.setattr(math_with_judge_app, "get_global_config_dict", lambda: {})
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(side_effect=borrow_error))
+        monkeypatch.setattr(python_verifier, "get_global_config_dict", lambda: {})
 
         response = self._post(server, "\\boxed{4}")
 
@@ -2228,8 +2219,8 @@ class TestLentSandboxCheck:
         self, server: LibraryJudgeMathResourcesServer, monkeypatch: MonkeyPatch
     ) -> None:
         # The configuration resolves, so the lent sandbox itself failed, for example by going away: not a refusal.
-        monkeypatch.setattr(math_with_judge_app, "borrow", AsyncMock(side_effect=ValueError("sandbox does not exist")))
-        monkeypatch.setattr(math_with_judge_app, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
+        monkeypatch.setattr(python_verifier, "borrow", AsyncMock(side_effect=ValueError("sandbox does not exist")))
+        monkeypatch.setattr(python_verifier, "get_global_config_dict", lambda: {"sandbox": {"docker": {}}})
 
         response = await server.verify(self._request("\\boxed{4}"))
 
@@ -2254,11 +2245,11 @@ class TestLentSandboxCheck:
     ) -> None:
         # Every sandbox of the image fails the same way, so masking would hide it in every sample.
         monkeypatch.setattr(
-            math_with_judge_app, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path, return_code=check_exit))
+            python_verifier, "borrow", AsyncMock(return_value=_FakeLentSandbox(tmp_path, return_code=check_exit))
         )
         monkeypatch.setattr(
-            math_with_judge_app,
-            "LIBRARY_CHECK_RUNTIME",
+            server._python_verifier,
+            "runtime",
             _InstalledRuntime(installed=install_error is None, install_error=install_error),
         )
 
@@ -2273,42 +2264,26 @@ class TestLentSandboxCheck:
         # for a while recovers. Failures that go on with no check run for _PERSISTENT_FAILURE_SECONDS are refused.
         server.config = server.config.model_copy(update={"library_verifier_max_concurrency": 2})
         clock = [1000.0]
-        monkeypatch.setattr(math_with_judge_app, "monotonic", lambda: clock[0])
-        monkeypatch.setattr(math_with_judge_app, "LIBRARY_CHECK_RUNTIME", _InstalledRuntime())
+        monkeypatch.setattr(python_verifier, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(server._python_verifier, "runtime", _InstalledRuntime())
         borrow = AsyncMock(side_effect=RuntimeError("no such container"))
-        monkeypatch.setattr(math_with_judge_app, "borrow", borrow)
+        monkeypatch.setattr(python_verifier, "borrow", borrow)
 
         burst = await asyncio.gather(*(server.verify(self._request("\\boxed{4}")) for _ in range(10)))
         assert all(response.mask_sample for response in burst)
-        clock[0] += math_with_judge_app._PERSISTENT_FAILURE_SECONDS
+        clock[0] += python_verifier._PERSISTENT_FAILURE_SECONDS
         with raises(HTTPException) as refused:
             await server.verify(self._request("\\boxed{4}"))
         assert refused.value.status_code == 422 and "11 checks in a row" in refused.value.detail
 
         # A quiet gap as long starts a new run of failures, and so does a check that runs.
-        clock[0] += math_with_judge_app._PERSISTENT_FAILURE_SECONDS + 1
+        clock[0] += python_verifier._PERSISTENT_FAILURE_SECONDS + 1
         assert (await server.verify(self._request("\\boxed{4}"))).mask_sample
         borrow.side_effect, borrow.return_value = None, _FakeLentSandbox(tmp_path)
         assert (await server.verify(self._request("\\boxed{4}"))).reward == 1.0
         borrow.side_effect = RuntimeError("no such container")
-        clock[0] += math_with_judge_app._PERSISTENT_FAILURE_SECONDS
+        clock[0] += python_verifier._PERSISTENT_FAILURE_SECONDS
         assert (await server.verify(self._request("\\boxed{4}"))).mask_sample
-
-    def test_the_check_script_times_out_like_the_server_check(self, tmp_path: Path) -> None:
-        request = tmp_path / "request.json"
-        request.write_text(
-            json.dumps(
-                {"expected_answer": "4", "generated_answer": "\\boxed{4}", "timeout_s": 1e-6, "memory_limit_mb": None}
-            )
-        )
-        script = Path(math_with_judge_app.__file__).with_name("library_check.py")
-
-        completed = subprocess.run(
-            [sys.executable, "-I", str(script), str(request)], capture_output=True, text=True, timeout=120
-        )
-
-        assert completed.returncode == 0, completed.stderr
-        assert json.loads(completed.stdout) == {"reward": 0.0, "extracted_answer": None, "outcome": "timeout"}
 
 
 async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> None:

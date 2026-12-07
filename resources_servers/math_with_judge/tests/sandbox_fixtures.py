@@ -3,6 +3,8 @@
 """Unit-test transport for trusted math fixtures. Real provider contracts use their own sandbox tests."""
 
 from collections.abc import Iterator
+from importlib import import_module
+from typing import Any
 
 from pytest import MonkeyPatch, fixture
 
@@ -20,28 +22,24 @@ TEST_VERIFIER_ACCESS = SandboxAccess.model_validate(
 @fixture
 def math_verifier_session(monkeypatch: MonkeyPatch) -> Iterator[None]:
     """Run the worker entrypoint on trusted test inputs in a forked child, without a provider."""
-    from resources_servers.math_with_judge.app import (
-        LibraryJudgeMathResourcesServer,
-        _library_check_result,
-        checks_in_lent_sandbox,
-    )
-    from resources_servers.math_with_judge.library_check import check
+    from nemo_gym.verification.python_verifier import PythonVerifier, _grade_value
+    from nemo_gym.verification.python_verifier_worker import run_bounded_grade
+    from resources_servers.math_with_judge.app import checks_in_lent_sandbox
+    from resources_servers.math_with_judge.grader import grade
 
-    actual = LibraryJudgeMathResourcesServer._check_in_lent_sandbox
+    actual = PythonVerifier.run
 
     async def check_fixture(
-        server: LibraryJudgeMathResourcesServer, access: SandboxAccess, expected: str, generated: str
-    ) -> tuple[float, str | None, str]:
+        verifier: PythonVerifier, request: dict[str, Any], *, access: SandboxAccess | None, **options: Any
+    ) -> dict[str, Any]:
         if access != TEST_VERIFIER_ACCESS:
-            return await actual(server, access, expected, generated)
-        result = check(
-            expected,
-            generated,
-            timeout_s=server.config.library_verifier_timeout_seconds,
-            memory_limit_mb=server.config.library_verifier_memory_limit_mb,
+            return await actual(verifier, request, access=access, **options)
+        import_module("math_verify.metric")
+        outcome = run_bounded_grade(
+            grade, request, timeout_s=options["timeout_s"], memory_limit_mb=options["memory_limit_mb"]
         )
-        return _library_check_result(result)
+        return _grade_value(outcome)
 
-    monkeypatch.setattr(LibraryJudgeMathResourcesServer, "_check_in_lent_sandbox", check_fixture)
+    monkeypatch.setattr(PythonVerifier, "run", check_fixture)
     with checks_in_lent_sandbox(TEST_VERIFIER_ACCESS):
         yield
