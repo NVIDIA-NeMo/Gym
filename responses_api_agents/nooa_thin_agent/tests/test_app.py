@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 
 import pytest
@@ -594,3 +595,36 @@ def test_the_response_id_is_the_root_agents_last_model_response():
     assert _agent()._response(episode, _body(), "r-0").id == "resp_root_final"
     # A rollout with no finished model response still has an id.
     assert _agent()._response(_episode(calls=0, stop_reason="error", error="boom"), _body(), "r-0").id == "nooa-r-0"
+
+
+def test_the_runtime_cache_key_follows_a_local_nooa_checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    from responses_api_agents.nooa_thin_agent import app as app_module
+
+    def git(*arguments):
+        subprocess.run(["git", "-C", str(tmp_path), *arguments], check=True, capture_output=True)
+
+    git("init", "-q")
+    (tmp_path / "module.py").write_text("VALUE = 1\n")
+    git("add", "module.py")
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one")
+
+    class Local:
+        def read_text(self, name):
+            return json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
+
+    class Pinned:
+        def read_text(self, name):
+            return json.dumps({"url": "https://example.com/nooa.tar.gz", "archive_info": {}})
+
+    monkeypatch.setattr(app_module, "_NOOA_PACKAGES", ("nooa",))
+    monkeypatch.setattr(app_module.importlib.metadata, "distribution", lambda package: Local())
+    clean = app_module._local_source_state()
+    assert clean is not None and clean == app_module._local_source_state()
+    # An uncommitted edit is a different runtime: the cached one would run the old code.
+    (tmp_path / "module.py").write_text("VALUE = 2\n")
+    assert app_module._local_source_state() != clean
+    # A NOOA pinned to a commit or an archive needs no such key: the requirement already names the code.
+    monkeypatch.setattr(app_module.importlib.metadata, "distribution", lambda package: Pinned())
+    assert app_module._local_source_state() is None

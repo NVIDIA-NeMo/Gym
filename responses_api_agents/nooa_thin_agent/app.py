@@ -19,16 +19,19 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import importlib.metadata
 import json
 import os
 import shlex
+import subprocess
 import tarfile
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import time
 from typing import Any, ClassVar, Literal
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from fastapi import Body, HTTPException, Request
@@ -664,11 +667,48 @@ def _installed_requirement(package: str) -> str | None:
     return f"{package} @ {url}"
 
 
+def _local_source_state() -> str | None:
+    """A digest of the NOOA source for packages installed from a local checkout, or None when there are none.
+
+    A requirement such as ``nooa @ file:///checkout`` stays the same when the checkout changes, so the runtime
+    cache would keep serving the code it was first built from. The digest covers the checked-out commit and
+    every uncommitted change.
+    """
+    states: list[str] = []
+    for package in _NOOA_PACKAGES:
+        try:
+            recorded = importlib.metadata.distribution(package).read_text("direct_url.json")
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        origin = json.loads(recorded) if recorded else {}
+        if "dir_info" not in origin or not str(origin.get("url", "")).startswith("file://"):
+            continue
+        directory = unquote(urlsplit(origin["url"]).path)
+        for arguments in (["rev-parse", "HEAD"], ["status", "--porcelain"], ["diff", "HEAD"]):
+            try:
+                result = subprocess.run(
+                    ["git", "-C", directory, *arguments], capture_output=True, text=True, errors="replace", timeout=120
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                raise RuntimeError(f"Cannot read the state of the NOOA checkout at {directory}: {error}") from error
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"Cannot read the state of the NOOA checkout at {directory}: {result.stderr.strip()[:300]}"
+                )
+            states.append(result.stdout)
+    return hashlib.sha256("\0".join(states).encode()).hexdigest()[:16] if states else None
+
+
 @functools.cache
 def nooa_runtime() -> SandboxPythonRuntime:
     """NOOA's private Python for a task sandbox, with the NOOA packages this server runs."""
     requirements = tuple(filter(None, map(_installed_requirement, _NOOA_PACKAGES)))
-    return SandboxPythonRuntime(harness="nooa", requirements=requirements, import_check="import nooa_bench.gym_worker")
+    state = _local_source_state()
+    # An override file may hold comments; this one changes the runtime's cache key with the checkout.
+    overrides = (f"# NOOA local checkout state {state}",) if state else ()
+    return SandboxPythonRuntime(
+        harness="nooa", requirements=requirements, import_check="import nooa_bench.gym_worker", overrides=overrides
+    )
 
 
 async def stage_runtime(sandbox: AsyncSandbox, *, timeout_s: float) -> str:
