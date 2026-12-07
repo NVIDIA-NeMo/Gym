@@ -30,8 +30,6 @@ START_TIMEOUT_SECONDS = 120.0
 # How long a killed worker's process group may take to exit before the loop stops waiting for it.
 REAP_TIMEOUT_SECONDS = 5.0
 RESTARTS = "the next call starts a new Python worker, without the names earlier calls defined"
-# What a Resources Server answers a call to a tool it does not serve.
-NOT_FOUND = json.dumps({"detail": "Not Found"}, separators=(",", ":"))
 
 
 def tool_output(
@@ -95,7 +93,7 @@ async def _kill(process: asyncio.subprocess.Process) -> None:
 
 
 class PythonTools:
-    """The Python tools a task opted into, as the sandboxed agent loop calls them."""
+    """The Python workers available to the sandboxed agent loop."""
 
     def __init__(self, specs: dict[str, PythonToolSpec]) -> None:
         self._specs = specs
@@ -104,17 +102,6 @@ class PythonTools:
 
     def __contains__(self, name: object) -> bool:
         return name in self._specs
-
-    async def answer(self, name: str, arguments: Any, *, granted: bool) -> tuple[str, str | None] | None:
-        """Answer a call the loop's Python tools own: one of them, or any name when the session has no tool grant.
-
-        Returns the output and the error type to record, or None for a call to pass to the tool grant. With no grant,
-        every tool of the task runs here, so another name is the model's mistake: it gets the reply a Resources Server
-        gives a call to a tool it does not serve, and the turn goes on.
-        """
-        if name in self._specs:
-            return await self.call(name, arguments)
-        return None if granted else (NOT_FOUND, "unknown_tool")
 
     async def call(self, name: str, arguments: Any) -> tuple[str, str | None]:
         """Run one call's code. Return the tool's output and, for a call without code, the error type to record.

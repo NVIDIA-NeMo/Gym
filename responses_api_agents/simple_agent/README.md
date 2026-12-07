@@ -33,7 +33,7 @@ A cold sandbox needs space for the private runtime. One measured build transferr
 
 ## Tools
 
-The agent's `tools` run beside the agent loop, inside the sandbox the environment lends, never on a host. The config defines each tool by the name the model calls it, and a task opts into it by that name in its row's `agent_context`, as a Harbor task names the tools it needs. Each tool's `type` is its kind. `python`, the only kind so far, runs the model's code in a Python interpreter. Only code tools like these run in the agent's container. Tools reached over HTTP, an API or MCP are environment tools: the tool host serves them from a sidecar in the attempt's sandbox group, and they are not entries in `tools`.
+The agent's `tools` run beside the agent loop, inside the sandbox the environment lends, never on a host. The agent config defines how each tool runs. A task offers it to the model by name in `responses_create_params.tools`. Each tool's `type` is its kind. `python`, the only kind so far, runs the model's code in a Python interpreter. Only code tools like these run in the agent's container. Tools reached over HTTP, an API or MCP are environment tools: the tool host serves them from a sidecar in the attempt's sandbox group, and they are not entries in `tools`.
 
 ```yaml
 simple_agent:
@@ -50,14 +50,13 @@ simple_agent:
 ```
 
 ```json
-{"responses_create_params": {"tools": [{"type": "function", "name": "execute_python", "parameters": {"...": "..."}}]},
- "agent_context": {"agent": {"values": {"tools": ["execute_python"]}}}}
+{"responses_create_params": {"tools": [{"type": "function", "name": "execute_python", "parameters": {"...": "..."}}]}}
 ```
 
 | Step | What happens |
 |------|--------------|
-| Seed | A task that opts into a tool the config does not define, or whose seed lends no sandbox, is refused (HTTP 422). Otherwise the agent server builds the tool's runtime from `requirements` (each pinned with `==`) on this host, as it builds the loop's, uploads it unless the sandbox has it, and checks that it imports the `preload` modules; a runtime that lacks one refuses the seed for good. |
-| Request | A request outside an agent session that offers one of the agent's tools is refused (HTTP 422): only a session's lent sandbox runs them. In a session, the request must offer each opted-in tool to the model by name, and a request that offers one of this agent's tools must opt into it unless a tool grant may serve it. Otherwise the activation is refused (HTTP 422) before the model runs. |
+| Seed | When the environment lends a sandbox, the agent installs the configured Python runtimes there and checks their preload imports. |
+| Request | A request that offers a configured Python function requires a lent sandbox. Other offered function names can use the session's HTTP tool grant. |
 | Call | The model calls the tool with `{"code": "<source>"}`. The loop starts the tool's worker on its first call, in the task's working directory, and runs each call's code in it. Names a call defines stay defined for later calls of the activation. A call to a tool name the task never offered answers `{"detail":"Not Found"}`, as a Resources Server does, when the session has no tool grant. |
 | Reply | `{"success", "stdout", "stderr", "error_message", "result"}` as compact JSON. Each text field is capped at 1,048,576 characters plus a truncation marker. `result` is the `str` of the code's last line when that line is an expression. An error in the code returns `success: false` with its message and drops what the code printed. |
 | Timeout | Code that runs past `timeout_seconds` fails with `code timed-out`, and the worker keeps its names; a long call into C answers once it returns. Code still running 20 seconds later, such as code that blocks the alarm, is killed with everything it started. That call, and a call whose code ended the worker, say that the next call starts a new worker without the earlier names. |

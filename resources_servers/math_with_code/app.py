@@ -14,7 +14,7 @@
 # limitations under the License.
 """Math problems the model solves with a Python tool, graded on the final ``\\boxed{}`` answer alone.
 
-The Python tool is a Simple Agent Python tool that the task rows opt into: the model's code runs in the agent's
+Simple Agent runs the execute_python function offered by each task in the agent's
 sandbox, never in this server. This server only grades, comparing answers without running anything.
 """
 

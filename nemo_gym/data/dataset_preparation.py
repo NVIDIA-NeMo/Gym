@@ -415,7 +415,7 @@ def _sidecar_excluded_dataset_fields(
     :meth:`TrainDataProcessor._validate_aggregate_metrics` requires every key of an existing sidecar, so leaving
     them out there would reject every prepared dataset whose sidecar names them.
     """
-    excluded = {"agent", "taskset", "default_agent_context", *_CATALOG_DATASET_FIELDS}
+    excluded = {"agent", "taskset", *_CATALOG_DATASET_FIELDS}
     if preparation and isinstance(dataset, DatasetConfig):
         excluded.update({"prepare_script", "prepare_dependencies", "prepare_project"})
     return excluded
@@ -1363,13 +1363,6 @@ This could be due to a change in how metrics are calculated, leading to outdated
                         if num_repeats is not None and row_index % d.num_repeats:
                             continue
                         row = json.loads(line)
-
-                        if isinstance(d, DatasetConfig) and d.default_agent_context is not None:
-                            task_input = row["task_input"] if is_materialized_task_row(row) else row
-                            if isinstance(task_input, dict):
-                                task_data = task_input.get("task_data")
-                                if not isinstance(task_data, dict) or "agent_context" not in task_data:
-                                    task_input.setdefault("agent_context", d.default_agent_context)
 
                         if prompt_cfg:
                             validate_prompt_compatibility([row], prompt_cfg)

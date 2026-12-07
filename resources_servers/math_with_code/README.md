@@ -75,9 +75,7 @@ print(f"5! = {result}")
             "parallel_tool_calls": False
         },
         "expected_result": original_data["expected_answer"],
-        "expected_code_contains": "",
-        # The task opts into Simple Agent's execute_python Python tool.
-        "agent_context": {"agent": {"values": {"tools": ["execute_python"]}}}
+        "expected_code_contains": ""
     }
     
     return converted
@@ -106,10 +104,6 @@ gym dataset download --storage gitlab \
     --artifact open_math_reasoning_problems_tool.jsonl \
     --output data/open_math_reasoning_problems_tool.jsonl
 ```
-
-The declared `train` split supplies the `execute_python` opt-in during dataset preparation, including for
-previously downloaded revision 0.0.1 rows. A row's explicit agent context takes precedence. When passing raw
-JSONL through `--input`, add the opt-in shown in the conversion example to each row that offers the tool.
 
 Start the servers. The Environment Server starts a sandbox for each attempt from the provider block named `sandbox`,
 so define one first (see [Sandboxes](https://docs.nvidia.com/nemo/gym/latest/infrastructure/sandbox)); its network

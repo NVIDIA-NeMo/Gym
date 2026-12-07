@@ -204,20 +204,6 @@ def _cookie_values(cookies: Any) -> dict[str, str]:
     return {str(name): str(getattr(value, "value", value)) for name, value in (cookies or {}).items()}
 
 
-class SimpleAgentContext(BaseModel):
-    """The ``agent_context`` keys a task may send Simple Agent."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    tools: list[str] = Field(
-        default_factory=list,
-        description=(
-            "The tools, by name in the agent's tools, that this task opts into. The model calls each by the same "
-            "name, and it runs in the agent's sandbox, never on a host."
-        ),
-    )
-
-
 @dataclass
 class SimpleAgentSessionState(AgentSessionState):
     tool_access: DirectHTTPToolAccess | None
@@ -248,8 +234,6 @@ class SimpleAgentSessionState(AgentSessionState):
     # host and port as that sandbox reaches them.
     sandbox_loop: "SandboxLoop | None" = None
     model_server_endpoint: tuple[str, int] | None = None
-    # The tools the task opted into, by name; the sandbox seed fills in where each one's files are.
-    tools: dict[str, PythonToolConfig] = field(default_factory=dict)
     python_tool_specs: dict[str, PythonToolSpec] = field(default_factory=dict)
     # Without checkpointing, the latest step of a session a caller drives one step per activation
     # (AGENT_EPISODE_STEP_LIMIT_HEADER): a step sent again, as after a dropped connection, shares its run. Only the
@@ -323,13 +307,7 @@ class SimpleAgentConfig(BaseResponsesAPIAgentConfig):
     )
     tools: dict[str, PythonToolConfig] = Field(
         default_factory=dict,
-        description=(
-            "Tools that run beside the agent loop, in the sandbox the environment lends, which a task opts into by "
-            "name in its agent_context. Each one's type is its kind. type: python, the only kind so far, runs the "
-            "model's code in a Python worker that keeps its names between the calls of one activation. A seed whose "
-            "task opts into a tool must lend a sandbox, and the request must offer the tool to the model under its "
-            "name here."
-        ),
+        description="Python tools installed in the lent sandbox. Requests offer them by name in their function tools.",
     )
 
     @model_validator(mode="before")
@@ -462,7 +440,6 @@ def mark_missing_assistant_output(response: NeMoGymResponse) -> str:
 class SimpleAgent(SimpleResponsesAPIAgent):
     checkpoint_mode = "exported"
     config: SimpleAgentConfig
-    agent_context_model = SimpleAgentContext
     # Continuation runs this class's turn loop on the session's history. A subclass can replace that loop, as
     # DeepAgentsAgent replaces responses(), so only a class that sets this in its own body supports continuation.
     continuation_supported: ClassVar[bool] = True
@@ -524,9 +501,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         state.model_server_endpoint = (model_host, model_port)
         try:
             await state.sandbox_loop.install(timeout=self.config.sandbox_install_timeout_seconds)
-            if state.tools:
+            if self.config.tools:
                 state.python_tool_specs = await state.sandbox_loop.install_python_tools(
-                    state.tools, timeout=self.config.sandbox_install_timeout_seconds
+                    self.config.tools, timeout=self.config.sandbox_install_timeout_seconds
                 )
         except BaseException as error:
             try:
@@ -558,19 +535,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             request=body,
             tool_access=direct_access,
             resources_cookies=dict(direct_access.cookies) if direct_access is not None else None,
-            tools=self._opted_in_tools(body),
         )
-
-    def _opted_in_tools(self, body: AgentSeedSessionRequest) -> dict[str, PythonToolConfig]:
-        """The tools the seed's task opts into, by name; refuse one this agent does not define or cannot run."""
-        # A subclass may declare its own context model, without the key.
-        names = getattr(self.parse_agent_context(body), "tools", None)
-        if not names:
-            return {}
-        # Imported here, like the sandbox runtime's other helpers: a task that opts into a tool always lends a sandbox.
-        from responses_api_agents.simple_agent.sandbox import opted_in_tools
-
-        return opted_in_tools(names, self.config.tools, lends_sandbox=body.sandbox_access is not None)
 
     async def export_agent_sessions(
         self, session_keys: list[str], *, checkpoint_id: str
@@ -845,6 +810,9 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         step_limit_owned_by_caller: bool = False,
     ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
         """Run the turn loop. ``python_tools`` are the task's Python tools, which only the sandboxed runner passes."""
+        offered = _offered_function_names(body)
+        if python_tools is None and (local_tools := self.config.tools.keys() & offered):
+            raise HTTPException(422, f"Tools {sorted(local_tools)} require an agent session with a lent sandbox")
         tool_records: list[TrajectoryToolCall] = []
         model_calls: list[ModelCallRef] = []
         turns: list[TrajectoryTurn] = []
@@ -1109,18 +1077,14 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                         error_type = type(e).__name__
                         tool_status = "failed"
                 else:
-                    # A Python tool the task opted into runs beside this loop, in the agent's sandbox. As with a
-                    # Resources tool, errors in the model's code come back to it in the tool's output.
-                    answered = (
-                        await python_tools.answer(
-                            output_function_call.name, parsed_arguments, granted=tool_access is not None
-                        )
-                        if python_tools is not None
-                        else None
-                    )
-                    if answered is not None:
-                        tool_output, error_type = answered
+                    name = output_function_call.name
+                    if python_tools is not None and name in offered and name in python_tools:
+                        tool_output, error_type = await python_tools.call(name, parsed_arguments)
                         tool_status = "failed" if error_type else "completed"
+                    elif (python_tools is not None or name in self.config.tools) and (
+                        name not in offered or tool_access is None
+                    ):
+                        tool_output, tool_status, error_type = '{"detail":"Not Found"}', "failed", "unknown_tool"
                     else:
                         # Resource-server errors are valid model-visible tool outputs.
                         if tool_access is not None:
@@ -1285,14 +1249,10 @@ class SimpleAgent(SimpleResponsesAPIAgent):
                 "Simple Agent execute_tools=false is supported only for agent-session requests; "
                 "seed an agent session before calling /v1/responses"
             )
-        if state is None and self.config.tools:
-            from responses_api_agents.simple_agent.sandbox import refuse_tools_without_session
-
-            refuse_tools_without_session(body, defined=self.config.tools)
         # A caller that drives the session one step per activation names the step, by the activation's index, and the
         # episode's step limit, which it owns.
         episode_step = _episode_step(request) if state is not None else None
-        if episode_step is not None and state.tools:
+        if episode_step is not None and self.config.tools.keys() & _offered_function_names(body):
             raise HTTPException(422, "Python tool sessions require a single activation. Unset max_episode_steps.")
         participant = self.checkpoint_participant
         target = self._activation_target(state, rollout_id)
@@ -1477,15 +1437,6 @@ class SimpleAgent(SimpleResponsesAPIAgent):
     ) -> tuple[NeMoGymResponse, TrajectoryRecord | None, Any, Any]:
         """Create a session activation's episode. A subclass whose task context lives in its session state, such as
         a document to put in the request, overrides this; the agent loop stays ``_create_episode``'s."""
-        if state.tools or self.config.tools:
-            from responses_api_agents.simple_agent.sandbox import check_tools_offered
-
-            check_tools_offered(
-                body,
-                opted_in=state.tools,
-                defined=self.config.tools,
-                granted=state.tool_access is not None,
-            )
         if state.sandbox_loop is not None:
             return await self._create_sandboxed_episode(state, body, **kwargs)
         if state.request.sandbox_access is not None:
@@ -2009,6 +1960,10 @@ def _tool_image_message(image: ToolOutputImage) -> NeMoGymEasyInputMessage:
     content = [{"type": "input_text", "text": image.label}] if image.label else []
     content.append({"type": "input_image", "image_url": image.image_url, "detail": "auto"})
     return NeMoGymEasyInputMessage(type="message", role="user", content=content)
+
+
+def _offered_function_names(body: NeMoGymResponseCreateParamsNonStreaming) -> set[str]:
+    return {tool["name"] for tool in body.tools if tool["type"] == "function"}
 
 
 def _tools_base_url(tool_access: DirectHTTPToolAccess, resources_prefix: str) -> str:

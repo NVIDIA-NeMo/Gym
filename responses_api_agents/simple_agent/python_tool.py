@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Simple Agent's Python tools: the model's code runs in a Python interpreter beside the agent loop, in its sandbox.
 
-A Python tool is a harness tool. The agent server's config defines it in ``tools`` with ``type: python``, and a task
-opts into it by name in its ``agent_context`` (``tools``), as a Harbor task declares the tools it needs. Only a
+A Python tool is a harness tool. The agent server's config defines it in ``tools`` with ``type: python``, and the
+request offers it by name in ``responses_create_params.tools``. Only a
 sandboxed loop runs one: each tool gets one worker process (``python_tool_worker.py``) in the sandbox the environment
 lends, started on the tool's first call and kept for the loop's activation, so names a call defines stay defined for
 later calls of that activation. ``python_tool_client.py`` starts and calls the workers.
@@ -28,7 +28,7 @@ BuiltinName = Literal[tuple(sorted(vars(builtins)))]
 
 
 class PythonToolConfig(BaseModel):
-    """How one Python tool runs. Every task that opts into the tool by name gets these settings."""
+    """How one Python tool runs. These settings apply to every request that offers it."""
 
     model_config = ConfigDict(extra="forbid")
 

@@ -290,19 +290,6 @@ async def test_a_lone_surrogate_the_code_prints_reaches_the_model_as_utf8(tmp_pa
     assert json.loads(output)["stdout"] == "?\n"
 
 
-async def test_answer_runs_its_own_tools_and_answers_unknown_names_only_without_a_grant(tmp_path: Path) -> None:
-    async with _tools(tmp_path) as tools:
-        output, error_type = await tools.answer("execute_python", {"code": "1 + 1"}, granted=False)
-        assert json.loads(output)["result"] == "2" and error_type is None
-        # Without a grant every tool of the task runs here: another name gets a Resources Server's 404 reply.
-        assert await tools.answer("execute_code", {"code": "1"}, granted=False) == (
-            '{"detail":"Not Found"}',
-            "unknown_tool",
-        )
-        # With a grant the name may be the granted server's tool.
-        assert await tools.answer("get_weather", {"city": "x"}, granted=True) is None
-
-
 @pytest.mark.parametrize(
     "config",
     [
