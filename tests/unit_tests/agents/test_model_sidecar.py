@@ -129,7 +129,10 @@ def test_reject_unresolved_config():
         ({"remote_dir": "/tmp/../etc"}, "remote_dir must be an absolute normalized sandbox path"),
         ({"port": 19000, "registry_port": 19000}, "model and registry must use different ports"),
         ({"upstream_base_url": "ftp://inference.invalid/v1"}, "upstream_base_url must be an HTTP"),
-        ({"upstream_base_url": "https://user:key@inference.invalid/v1"}, "without credentials"),
+        (
+            {"upstream_base_url": "https://user:key@inference.invalid/v1"},  # pragma: allowlist secret
+            "without credentials",
+        ),
         ({"upstream_base_url": "https://inference.invalid/v1?key=secret"}, "without credentials, query"),
     ],
 )
