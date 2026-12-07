@@ -16,6 +16,7 @@ scicode_verified_without_background_agent:
       datasets:
         - name: scicode_verified
           type: benchmark
+          taskset: scicode_verified
           jsonl_fpath: benchmarks/scicode_verified/data/scicode_verified_benchmark.jsonl
           prepare_script: benchmarks/scicode_verified/prepare.py
           prompt_config: null

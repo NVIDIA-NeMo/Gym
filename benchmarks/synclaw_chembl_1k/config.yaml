@@ -17,6 +17,7 @@ synclaw_chembl_1k_agent:
       datasets:
       - name: synclaw_chembl_1k
         type: benchmark
+        taskset: synclaw_chembl_1k
         jsonl_fpath: benchmarks/synclaw_chembl_1k/data/synclaw_chembl_1k_benchmark.jsonl
         prepare_script: benchmarks/synclaw_chembl_1k/prepare.py
         # Rendering the prompts needs BioNeMo-SynClaw, which the Resources Server's environment pins.
