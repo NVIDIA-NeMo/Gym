@@ -4,7 +4,9 @@ import asyncio
 import datetime as dt
 import importlib.util
 import os
+import select
 import socket
+import struct
 import threading
 import time
 from decimal import Decimal
@@ -17,6 +19,7 @@ import pytest
 from pymysql.constants import CLIENT
 from pymysql.cursors import SSCursor
 
+from resources_servers.beaver_sql import ex_acc
 from resources_servers.beaver_sql.ex_acc import (
     CannedRunner,
     MySqlRunner,
@@ -137,6 +140,13 @@ class _FakeServer:
 
     def connect(self, **params: Any) -> "_FakeConnection":
         self.connects.append(params)
+        conn = _FakeConnection(self, None)
+        if not params.get("defer_connect"):
+            conn.connect()
+        return conn
+
+    def open(self) -> int:
+        """The opening of a connection: the delay, then the error or a new connection id."""
         if self.connect_delay:
             time.sleep(self.connect_delay)
         if self.connect_error is not None:
@@ -144,7 +154,7 @@ class _FakeServer:
         with self.lock:
             self.next_id += 1
             self.opened[self.next_id] = time.monotonic()
-            return _FakeConnection(self, self.next_id)
+            return self.next_id
 
 
 class _FakeResult:
@@ -157,9 +167,14 @@ class _FakeResult:
 
 
 class _FakeConnection:
-    def __init__(self, server: _FakeServer, connection_id: int) -> None:
+    def __init__(self, server: _FakeServer, connection_id: int | None) -> None:
         self.server, self.connection_id = server, connection_id
         self._result = _FakeResult(server)
+        self.sock = None
+
+    def connect(self, sock: socket.socket | None = None) -> None:
+        self.sock = sock
+        self.connection_id = self.server.open()
 
     def thread_id(self) -> int:
         return self.connection_id
@@ -217,12 +232,28 @@ class _FakeCursor:
 
 @pytest.fixture
 def fake(monkeypatch):
+    # The runner opens a real socket before the fake driver takes over: one end of a socket pair, both ends closed at
+    # teardown.
+    pairs: list[tuple[socket.socket, socket.socket]] = []
+    sockets_opened: list[tuple[str, int, float]] = []
+
+    def open_socket(host: str, port: int, timeout_s: float) -> socket.socket:
+        sockets_opened.append((host, port, timeout_s))
+        pair = socket.socketpair()
+        pairs.append(pair)
+        return pair[0]
+
     def install(script: dict[str, Any], **kwargs: Any) -> _FakeServer:
         server = _FakeServer(script, **kwargs)
+        server.sockets_opened = sockets_opened
         monkeypatch.setattr(pymysql, "connect", server.connect)
+        monkeypatch.setattr(ex_acc, "_open_socket", open_socket)
         return server
 
-    return install
+    yield install
+    for pair in pairs:
+        for end in pair:
+            end.close()
 
 
 def _run(runner: MySqlRunner, sql: str) -> QueryOutcome:
@@ -247,7 +278,10 @@ def test_runner_rows_and_params(fake) -> None:
         "charset": "utf8mb4",
         "client_flag": CLIENT.MULTI_STATEMENTS,
         "cursorclass": SSCursor,
+        # Opened on the runner's own socket, which it holds from before the greeting (see _Attempt.handle).
+        "defer_connect": True,
     }
+    assert server.sockets_opened[0] == ("db.example", 3307, 10)
     no_result_set = _run(runner, "SET @x = 1")
     assert no_result_set.status == "ok" and no_result_set.empty
     # Nothing but the model's SQL runs on its connection: no session settings it could observe.
@@ -522,16 +556,34 @@ def test_connect_mysql_bounds_only_the_opening(monkeypatch) -> None:
     class Conn:
         _read_timeout = _write_timeout = "unset"
 
+        def connect(self, sock=None):
+            # The bounds are in place while the connection opens.
+            seen["opened_with"] = (sock, self._read_timeout, self._write_timeout)
+
     seen = {}
 
     def connect(**params):
         seen.update(params)
-        return Conn()
+        conn = Conn()
+        conn._read_timeout, conn._write_timeout = params["read_timeout"], params["write_timeout"]
+        return conn
 
     monkeypatch.setattr(pymysql, "connect", connect)
     conn = connect_mysql(3, host="h", user="r")
-    assert seen == {"host": "h", "user": "r", "connect_timeout": 3, "read_timeout": 3, "write_timeout": 3}
+    assert seen == {
+        "host": "h",
+        "user": "r",
+        "connect_timeout": 3,
+        "read_timeout": 3,
+        "write_timeout": 3,
+        "defer_connect": True,
+        "opened_with": (None, 3, 3),
+    }
     assert conn._read_timeout is None and conn._write_timeout is None
+    # With a socket, the connection opens on it.
+    mine = object()
+    connect_mysql(3, mine, host="h", user="r")
+    assert seen["opened_with"] == (mine, 3, 3)
 
 
 def test_pymysql_applies_a_cleared_read_timeout_on_the_next_read() -> None:
@@ -637,6 +689,468 @@ def test_a_server_that_never_greets_leaves_no_thread_or_socket_behind(caplog, mo
         assert peer.wait_closed_by_client(within_s=2) == 3
     finally:
         peer.close()
+
+
+def _packet(seq: int, payload: bytes) -> bytes:
+    return struct.pack("<I", len(payload))[:3] + bytes([seq]) + payload
+
+
+# LONG_PASSWORD, PROTOCOL_41, SECURE_CONNECTION, MULTI_STATEMENTS, MULTI_RESULTS, PLUGIN_AUTH: no SSL, no DEPRECATE_EOF.
+_STUB_CAPABILITIES = 0x1 | 0x200 | 0x8000 | 0x10000 | 0x20000 | 0x80000
+_STUB_SALT = b"12345678abcdefghijkl"
+_STUB_OK = b"\x00\x00\x00\x02\x00\x00\x00"  # OK: no rows, no insert id, autocommit status, no warnings
+
+
+def _stub_greeting() -> bytes:
+    """A MySQL handshake v10 packet for connection id 7, offering mysql_native_password."""
+    return _packet(
+        0,
+        b"\x0a8.0.0-stub\x00"
+        + struct.pack("<I", 7)
+        + _STUB_SALT[:8]
+        + b"\x00"
+        + struct.pack("<HBHHB", _STUB_CAPABILITIES & 0xFFFF, 255, 2, _STUB_CAPABILITIES >> 16, 21)
+        + b"\x00" * 10
+        + _STUB_SALT[8:]
+        + b"\x00mysql_native_password\x00",
+    )
+
+
+def _stub_one_row_then_nothing() -> bytes:
+    """A result set's column count, its one column, the end of the columns and one row: no end of rows."""
+    column = b"\x03def" + b"\x00" * 3 + b"\x01x" + b"\x00" + b"\x0c" + struct.pack("<HIBHB", 255, 255, 0xFD, 0, 0)
+    return (
+        _packet(1, b"\x01")
+        + _packet(2, column + b"\x00\x00")
+        + _packet(3, b"\xfe\x00\x00\x02\x00")
+        + _packet(4, b"\x011")
+    )
+
+
+# What the server sends next, in place of a row, when KILL QUERY stops the query: error 1317.
+_STUB_INTERRUPTED = _packet(5, b"\xff" + struct.pack("<H", 1317) + b"#70100Query execution was interrupted")
+_STUB_END_OF_ROWS = _packet(5, b"\xfe\x00\x00\x02\x00")
+
+
+class _MySqlStub:
+    """A MySQL server on 127.0.0.1 that misbehaves one of two ways, and counts the connections the client closed.
+
+    ``drip``: sends its greeting a byte every ``interval_s``, each wait shorter than the client's bound on a read.
+    ``stall``: greets, accepts any login and ``SET``, answers a query naming ``stall`` with one row and then nothing
+    more (or error 1317 once ``interrupt`` is set, as KILL QUERY would), and any other query with one row in full.
+    """
+
+    def __init__(self, mode: str, interval_s: float = 0.2) -> None:
+        self.mode, self.interval_s = mode, interval_s
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.05)
+        self.port = self.listener.getsockname()[1]
+        self.interrupt = threading.Event()
+        self.stopping = threading.Event()
+        self.closed_by_client = 0
+        self.lock = threading.Lock()
+        self.handlers: list[threading.Thread] = []
+        self.acceptor = threading.Thread(target=self._accept, daemon=True)
+        self.acceptor.start()
+
+    def _accept(self) -> None:
+        while not self.stopping.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            handler = threading.Thread(target=self._serve, args=(conn,), daemon=True)
+            self.handlers.append(handler)
+            handler.start()
+
+    def _client_closed(self, conn: socket.socket, wait_s: float) -> bool:
+        """Whether the client closed the connection, waiting up to ``wait_s``."""
+        readable, _, _ = select.select([conn], [], [], wait_s)
+        if not readable:
+            return False
+        try:
+            return conn.recv(65536) == b""
+        except OSError:
+            return True
+
+    def _read_packet(self, conn: socket.socket) -> bytes:
+        header = b""
+        while len(header) < 4:
+            chunk = conn.recv(4 - len(header))
+            if not chunk:
+                raise ConnectionError("closed")
+            header += chunk
+        length = int.from_bytes(header[:3], "little")
+        payload = b""
+        while len(payload) < length:
+            chunk = conn.recv(length - len(payload))
+            if not chunk:
+                raise ConnectionError("closed")
+            payload += chunk
+        return payload
+
+    def _serve(self, conn: socket.socket) -> None:
+        closed = False
+        try:
+            if self.mode == "drip":
+                for byte in _stub_greeting():
+                    conn.sendall(bytes([byte]))
+                    if self._client_closed(conn, self.interval_s):
+                        closed = True
+                        return
+                while not self.stopping.is_set():
+                    if self._client_closed(conn, 0.05):
+                        closed = True
+                        return
+                return
+            conn.sendall(_stub_greeting())
+            self._read_packet(conn)  # the login
+            conn.sendall(_packet(2, _STUB_OK))
+            while True:
+                command = self._read_packet(conn)
+                if command[:1] == b"\x03" and command[1:].lstrip().upper().startswith(b"SET"):
+                    conn.sendall(_packet(1, _STUB_OK))
+                    continue
+                conn.sendall(_stub_one_row_then_nothing())
+                if b"stall" in command.lower():
+                    break
+                conn.sendall(_STUB_END_OF_ROWS)
+            interrupted = False
+            while not self.stopping.is_set():
+                if self.interrupt.is_set() and not interrupted:
+                    conn.sendall(_STUB_INTERRUPTED)
+                    interrupted = True
+                if self._client_closed(conn, 0.05):
+                    closed = True
+                    return
+        except (ConnectionError, OSError):
+            closed = True
+        finally:
+            if closed:
+                with self.lock:
+                    self.closed_by_client += 1
+            conn.close()
+
+    def wait_closed_by_client(self, count: int, within_s: float) -> int:
+        deadline = time.monotonic() + within_s
+        while self.closed_by_client < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.closed_by_client
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.acceptor.join(timeout=5)
+        self.listener.close()
+        for handler in self.handlers:
+            handler.join(timeout=5)
+
+
+@pytest.fixture
+def query_threads(monkeypatch) -> list[threading.Thread]:
+    """The threads the runner starts to run queries, recorded as they're created, each with ``created_at`` and, once it
+    has returned, ``ended_at`` (time.monotonic())."""
+    workers: list[threading.Thread] = []
+    original = threading.Thread
+
+    class RecordingThread(original):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            original.__init__(self, *args, **kwargs)
+            self.created_at, self.ended_at = time.monotonic(), None
+            if getattr(kwargs.get("target"), "__name__", None) == "_execute":
+                workers.append(self)
+
+        def run(self) -> None:
+            try:
+                original.run(self)
+            finally:
+                self.ended_at = time.monotonic()
+
+    monkeypatch.setattr(threading, "Thread", RecordingThread)
+    return workers
+
+
+def _assert_query_thread_ended(caplog, workers: list[threading.Thread], count: int = 1) -> None:
+    # The slot was released only after the query's thread had cleaned up (one that hadn't logs "abandoned"); the
+    # thread then returns.
+    assert "abandoned" not in caplog.text
+    assert len(workers) == count
+    for worker in workers:
+        worker.join(timeout=1)
+        assert not worker.is_alive()
+
+
+@pytest.fixture
+def runner_sockets(monkeypatch) -> list[socket.socket]:
+    """Every TCP socket opened while the test runs (by the runner, or by the driver itself), and every duplicate taken
+    of one, recorded to check they're closed."""
+    opened: list[socket.socket] = []
+    create_connection, dup = socket.create_connection, socket.socket.dup
+
+    def recording_create(*args: Any, **kwargs: Any) -> socket.socket:
+        sock = create_connection(*args, **kwargs)
+        opened.append(sock)
+        return sock
+
+    def recording_dup(self: socket.socket) -> socket.socket:
+        copy = dup(self)
+        if self in opened:
+            opened.append(copy)
+        return copy
+
+    monkeypatch.setattr(socket, "create_connection", recording_create)
+    monkeypatch.setattr(socket.socket, "dup", recording_dup)
+    return opened
+
+
+def _assert_all_closed(sockets: list[socket.socket]) -> None:
+    assert sockets, "the runner opened no socket"
+    assert [s.fileno() for s in sockets] == [-1] * len(sockets)
+
+
+def test_a_greeting_sent_a_byte_at_a_time_is_cut_off_when_the_query_is_given_up(
+    caplog, query_threads, runner_sockets
+) -> None:
+    # Each byte arrives well within the 1 s bound on a read, so the bound alone never ends the opening; giving up on
+    # the query must, by shutting the socket down at once (well before half of the 3 s grace period).
+    stub = _MySqlStub("drip", interval_s=0.25)
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{stub.port}", timeout_s=0.3, connection_timeout_s=1)
+        runner.stop_grace_s = 3.0
+        started = time.monotonic()
+        with pytest.raises(MySqlUnavailableError):
+            _run(runner, "SELECT 1")
+        assert time.monotonic() - started < 1.0
+        _assert_query_thread_ended(caplog, query_threads)
+        assert stub.wait_closed_by_client(1, within_s=1) == 1
+        _assert_all_closed(runner_sockets)
+    finally:
+        stub.close()
+
+
+def test_a_cancelled_request_cuts_off_a_greeting_sent_a_byte_at_a_time(caplog, query_threads, runner_sockets) -> None:
+    # The same server, but the request goes away long before the query's limit: the socket is shut down just the same.
+    stub = _MySqlStub("drip", interval_s=0.25)
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{stub.port}", timeout_s=30, connection_timeout_s=1)
+        runner.stop_grace_s = 3.0
+
+        async def cancel_soon() -> float:
+            task = asyncio.ensure_future(runner.run("dw", "SELECT 1"))
+            await asyncio.sleep(0.3)
+            started = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - started
+
+        assert asyncio.run(cancel_soon()) < 1.0
+        _assert_query_thread_ended(caplog, query_threads)
+        assert stub.wait_closed_by_client(1, within_s=1) == 1
+        _assert_all_closed(runner_sockets)
+    finally:
+        stub.close()
+
+
+def test_a_connection_made_after_the_limit_is_closed_before_the_greeting(
+    caplog, query_threads, runner_sockets, monkeypatch
+) -> None:
+    # The TCP connect completes only after the query was given up on, to a server that then says nothing. The bound on
+    # a read (5 s here) is longer than the grace period, so only closing the socket at once ends the thread in time.
+    original = socket.create_connection
+
+    def late(*args: Any, **kwargs: Any) -> socket.socket:
+        time.sleep(0.6)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", late)
+    peer = _SilentPeer()
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{peer.port}", timeout_s=0.3, connection_timeout_s=5)
+        runner.stop_grace_s = 2.0
+        with pytest.raises(MySqlUnavailableError):
+            _run(runner, "SELECT 1")
+        _assert_query_thread_ended(caplog, query_threads)
+        assert peer.wait_accepted(1, within_s=1) == 1
+        assert peer.wait_closed_by_client(within_s=1) == 1
+        _assert_all_closed(runner_sockets)
+    finally:
+        peer.close()
+
+
+def test_a_result_stalled_mid_read_is_cut_off_when_kill_cannot_stop_it(
+    caplog, query_threads, runner_sockets, monkeypatch
+) -> None:
+    # The server sends one row and then nothing. KILL QUERY does nothing, and KILL CONNECTION hangs (a server that
+    # can't take it, say one that sends its greeting a byte at a time). The query's thread waits on its socket with no
+    # bound, so it ends before the slot is released only if, halfway through the grace period, the socket is shut down
+    # and the thread then doesn't wait on its own KILL CONNECTION. Nothing confirmed the statement stopped, so the slot
+    # is still held to the end of the grace period while KILL QUERY is repeated, and a warning says so.
+    stub = _MySqlStub("stall")
+    release = threading.Event()
+    try:
+        # One slot, so a second query waiting for it shows when the first released it.
+        runner = MySqlRunner(
+            f"mysql://r@127.0.0.1:{stub.port}", timeout_s=0.3, connection_timeout_s=5, max_concurrency=1
+        )
+        # 3 s: KILL QUERY at 0.3 s, then every second; the shutdown at the halfway point, 1.5 s into the grace period.
+        runner.stop_grace_s = 3.0
+        kills: list[tuple[str, float]] = []
+
+        def kill(connection_id: int, what: str) -> None:
+            kills.append((what, time.monotonic()))
+            if what == "CONNECTION":
+                release.wait(10)
+
+        monkeypatch.setattr(runner, "_kill", kill)
+
+        async def both() -> tuple[QueryOutcome, QueryOutcome]:
+            first = asyncio.ensure_future(runner.run("dw", "SELECT x FROM stall_t"))
+            await asyncio.sleep(0.05)  # the first has the slot
+            return await first, await runner.run("dw", "SELECT x FROM t")
+
+        started = time.monotonic()
+        stalled, next_query = asyncio.run(both())
+        assert stalled.status == "timeout" and next_query.status == "ok"
+        stalled_thread, next_thread = query_threads
+        # KILL QUERY came first; the shutdown about halfway through the grace period freed the thread, not at once and
+        # not at the end; KILL QUERY was repeated after it; and the slot was held to the end of the grace period: the
+        # next query's thread started only then.
+        assert kills[0][0] == "QUERY"
+        assert 0.3 + 1.2 < stalled_thread.ended_at - started < 0.3 + 2.1
+        assert any(what == "QUERY" and at > stalled_thread.ended_at for what, at in kills)
+        assert next_thread.created_at - started > 0.3 + 2.9
+        assert "may run on until the server ends it" in caplog.text
+        _assert_query_thread_ended(caplog, query_threads, count=2)
+        assert stub.wait_closed_by_client(2, within_s=1) == 2
+        # The KILL CONNECTION was still sent, from the stop threads.
+        deadline = time.monotonic() + 2
+        while all(what != "CONNECTION" for what, _ in kills) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert any(what == "CONNECTION" for what, _ in kills)
+        _assert_all_closed(runner_sockets)
+    finally:
+        release.set()
+        stub.close()
+
+
+def test_a_query_kill_stops_is_released_when_its_slow_cleanup_kill_ends_with_no_warning(
+    caplog, query_threads, runner_sockets, monkeypatch
+) -> None:
+    # KILL QUERY does stop the query (the server answers with error 1317), but the connection still has rows unread, so
+    # it is killed, and that KILL CONNECTION takes 1.5 s. The query's thread doesn't wait for it, nothing is shut down
+    # halfway through the grace period, and the slot is released once the KILL ends, with no warning.
+    stub = _MySqlStub("stall")
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{stub.port}", timeout_s=0.3, connection_timeout_s=5)
+        runner.stop_grace_s = 2.0
+        kills: list[str] = []
+
+        def kill(connection_id: int, what: str) -> None:
+            kills.append(what)
+            if what == "QUERY":
+                stub.interrupt.set()
+            else:
+                time.sleep(1.5)
+
+        monkeypatch.setattr(runner, "_kill", kill)
+        started = time.monotonic()
+        outcome = _run(runner, "SELECT x FROM stall_t")
+        elapsed = time.monotonic() - started
+        assert outcome.status == "timeout"
+        assert kills[:2] == ["QUERY", "CONNECTION"]
+        assert 0.3 + 1.4 < elapsed < 0.3 + 1.9
+        assert query_threads[0].ended_at - started < 0.3 + 0.5
+        assert "may run on" not in caplog.text
+        _assert_query_thread_ended(caplog, query_threads)
+        _assert_all_closed(runner_sockets)
+    finally:
+        stub.close()
+
+
+def test_a_cleanup_kill_that_outlasts_the_grace_period_is_warned_about(caplog, query_threads, monkeypatch) -> None:
+    # KILL QUERY stops the query, but its KILL CONNECTION hangs past the grace period: the slot is released at the end
+    # of the grace period with a warning, as an abandoned thread's would be, though the query's thread ended long before.
+    stub = _MySqlStub("stall")
+    release = threading.Event()
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{stub.port}", timeout_s=0.3, connection_timeout_s=5)
+        runner.stop_grace_s = 1.0
+
+        def kill(connection_id: int, what: str) -> None:
+            if what == "QUERY":
+                stub.interrupt.set()
+            else:
+                release.wait(10)
+
+        monkeypatch.setattr(runner, "_kill", kill)
+        started = time.monotonic()
+        outcome = _run(runner, "SELECT x FROM stall_t")
+        elapsed = time.monotonic() - started
+        assert outcome.status == "timeout"
+        assert 0.3 + 0.9 < elapsed < 0.3 + 1.5
+        assert "its KILL CONNECTION hadn't ended" in caplog.text
+        assert query_threads[0].ended_at - started < 0.3 + 0.5
+    finally:
+        release.set()
+        stub.close()
+
+
+def test_a_request_cancelled_while_its_slot_is_held_still_warns(caplog, query_threads, monkeypatch) -> None:
+    # The stalled query of the test above, but the request is cancelled while the slot is held after the shutdown:
+    # the cancellation is raised once the grace period ends, and the warning is still given.
+    stub = _MySqlStub("stall")
+    release = threading.Event()
+    try:
+        runner = MySqlRunner(f"mysql://r@127.0.0.1:{stub.port}", timeout_s=0.3, connection_timeout_s=5)
+        runner.stop_grace_s = 2.0
+
+        def kill(connection_id: int, what: str) -> None:
+            if what == "CONNECTION":
+                release.wait(10)
+
+        monkeypatch.setattr(runner, "_kill", kill)
+
+        async def cancel_during_the_hold() -> None:
+            task = asyncio.ensure_future(runner.run("dw", "SELECT x FROM stall_t"))
+            await asyncio.sleep(0.3 + 1.4)  # after the halfway shutdown, before the end of the grace period
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(cancel_during_the_hold())
+        assert "may run on until the server ends it" in caplog.text
+        _assert_query_thread_ended(caplog, query_threads)
+    finally:
+        release.set()
+        stub.close()
+
+
+def test_a_refused_connect_is_reported_as_pymysql_reports_it() -> None:
+    # The runner opens the TCP socket itself now; a refusal still reads as PyMySQL's own error (2003, naming the host).
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    listener.close()
+    runner = MySqlRunner(f"mysql://r@127.0.0.1:{port}", timeout_s=2.0, connection_timeout_s=1)
+    with pytest.raises(MySqlUnavailableError, match=r"2003, \"Can't connect to MySQL server on '127.0.0.1' \("):
+        _run(runner, "SELECT 1")
+
+
+def test_a_socket_whose_options_fail_is_closed(monkeypatch) -> None:
+    closed = []
+
+    class Sock:
+        def setsockopt(self, *args: Any) -> None:
+            raise OSError("no such option")
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(socket, "create_connection", lambda *args, **kwargs: Sock())
+    with pytest.raises(pymysql.err.OperationalError, match="2003"):
+        ex_acc._open_socket("h", 1, 1.0)
+    assert closed == [True]
 
 
 def test_a_busy_event_loop_does_not_time_out_a_fast_query(fake) -> None:

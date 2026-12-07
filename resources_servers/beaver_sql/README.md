@@ -48,7 +48,21 @@ or lost its connection; one that never connected masks the row. While a connecti
 each wait to receive or send (greeting, login, character set) is bounded by `connection_timeout_s` (10 s; the loader
 always uses 10 s), so a server that goes silent for longer fails the opening. PyMySQL's own `connect_timeout` covers
 only the TCP connect. This is not a deadline on the whole opening: a server that sends a little at a time, or a slow DNS
-lookup or TCP connect, can take longer. There is no episode deadline in the server; the agent's token cap applies.
+lookup or TCP connect, can take longer. A query given up on while its thread still waits on the server (at its limit,
+or when its request is cancelled) has its socket shut down, so the thread stops waiting: at once while its connection
+is still opening, and halfway through the 10 s stop grace period once it runs, if `KILL QUERY` hasn't stopped it by
+then. In that second case the query keeps its slot to the end of the grace period while `KILL QUERY` is repeated, as
+before, and a warning says its statement may run on. A query given up on that left rows unread has its connection
+closed and then killed from the runner's stop threads, and its slot waits for that `KILL` (at most to the end of the
+grace period, with a warning if it hasn't ended). No `KILL` for a query is started after its grace period; one
+already opening its connection may still be sent. Not covered: a DNS lookup or TCP connect still under way; the
+cleanup of a query that ended by itself (a result over the size limit, or several statements), whose
+`KILL CONNECTION` has a 2 s bound per wait but none overall; closing a connection, which has no bound of its own; and
+busy stop threads (each `KILL` waits up to 2 s per wait on a slow server), which can delay or skip a `KILL QUERY` or
+a deferred `KILL CONNECTION`; the warnings say how many `KILL QUERY` were tried, and a skipped `KILL CONNECTION` is
+logged. A statement the server never
+stopped may run on until the server ends it. There is no episode deadline in the server; the agent's token cap
+applies.
 
 ## MySQL server
 

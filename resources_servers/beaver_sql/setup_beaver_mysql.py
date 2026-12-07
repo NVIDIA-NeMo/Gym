@@ -21,6 +21,7 @@ import hashlib
 import logging
 import re
 import shutil
+import socket
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -223,7 +224,7 @@ def create_table_statements(dump_path: Path) -> list[str]:
     return [s for s in dump_statements(dump_path) if s.lstrip().upper().startswith("CREATE TABLE")]
 
 
-def connect_mysql(handshake_timeout_s: float, **params: Any):
+def connect_mysql(handshake_timeout_s: float, sock: socket.socket | None = None, **params: Any):
     """``pymysql.connect``, with every read and write while the connection opens bounded by ``handshake_timeout_s``.
 
     PyMySQL's ``connect_timeout`` bounds only the TCP connect. The server's greeting, authentication and the
@@ -233,6 +234,9 @@ def connect_mysql(handshake_timeout_s: float, **params: Any):
     (their time is kept by the caller). This sets PyMySQL's ``_read_timeout`` and ``_write_timeout``, which it applies
     to the socket before each read and write (checked in PyMySQL 1.2.4, the locked version; a test guards the read
     side). The bound is per wait on the socket, not a deadline on the whole opening.
+
+    With *sock*, an already connected TCP socket, the connection opens on it (PyMySQL's ``connect(sock)``) instead of
+    on one of its own, so the caller holds the socket from before the greeting is read.
     """
     import pymysql
 
@@ -241,7 +245,9 @@ def connect_mysql(handshake_timeout_s: float, **params: Any):
         connect_timeout=handshake_timeout_s,
         read_timeout=handshake_timeout_s,
         write_timeout=handshake_timeout_s,
+        defer_connect=True,
     )
+    conn.connect(sock)
     conn._read_timeout = conn._write_timeout = None
     return conn
 

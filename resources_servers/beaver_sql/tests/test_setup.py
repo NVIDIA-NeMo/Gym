@@ -174,6 +174,9 @@ class _FakeConn:
     def __init__(self, server: _FakeMySql, params: dict[str, Any]) -> None:
         self.server, self.params = server, params
 
+    def connect(self, sock: Any = None) -> None:
+        pass  # connect_mysql opens the connection here (defer_connect)
+
     def cursor(self) -> "_FakeCur":
         return _FakeCur(self)
 
