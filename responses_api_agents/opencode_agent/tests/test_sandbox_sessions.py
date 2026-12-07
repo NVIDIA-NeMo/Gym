@@ -3135,6 +3135,7 @@ async def test_model_sidecar_routes_session_and_stops_before_disconnect(setup, m
         base_url="http://gym-model:19001/ng-rollout/opencode-smoke.attempt-2/v1",
         local_url=lambda url: sidecar.base_url,
         shutdown=AsyncMock(side_effect=lambda: order.append("shutdown")),
+        shutdown_budget_s=0,
     )
     bootstrap = AsyncMock(return_value=sidecar)
     module = "responses_api_agents.opencode_agent.app"
@@ -3209,7 +3210,7 @@ async def test_model_sidecar_uses_episode_restart_at_checkpoints(setup, monkeypa
         image="example/gym:sidecar", upstream_base_url="https://inference.invalid/v1"
     )
     agent._checkpoint_participant = AgentSessionParticipant(agent)
-    sidecar = SimpleNamespace(base_url="http://gym-model:19001/v1", shutdown=AsyncMock())
+    sidecar = SimpleNamespace(base_url="http://gym-model:19001/v1", shutdown=AsyncMock(), shutdown_budget_s=0)
     monkeypatch.setattr("responses_api_agents.opencode_agent.app.start_model_sidecar", AsyncMock(return_value=sidecar))
     request = seed()
     response = Response()

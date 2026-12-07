@@ -1243,6 +1243,7 @@ async def test_sidecar_seed_routes_model_calls_and_stops_before_disconnect(agent
         base_url="http://gym-model:19001/ng-rollout/rollout/v1",
         local_url=lambda url: sidecar.base_url,
         shutdown=AsyncMock(side_effect=lambda: events.append("shutdown")),
+        shutdown_budget_s=0,
     )
     bootstrap = AsyncMock(return_value=sidecar)
     monkeypatch.setattr(app_module, "start_model_sidecar", bootstrap)

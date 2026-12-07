@@ -556,6 +556,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                     global_config,
                     self.config.model_sidecar,
                     rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
                 )
         except BaseException as error:
             try:

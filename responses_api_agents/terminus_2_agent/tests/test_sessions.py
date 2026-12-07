@@ -27,6 +27,7 @@ from nemo_gym.agents import (
     check_agent_seed_rejected,
 )
 from nemo_gym.agents.base_responses_api_agent import _AgentSessionRecord
+from nemo_gym.agents.utils import model_sidecar
 from nemo_gym.agents.utils.model_sidecar import ModelSidecar
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
@@ -393,6 +394,51 @@ class TestModelSidecar:
         assert start.await_args.args[0] is providers.sandbox
         assert start.await_args.kwargs["rollout_id"] == "rollout"
         assert state.session.model_sidecar is start.return_value
+
+    async def test_a_failed_start_leaves_its_lost_stop_for_the_close_to_report(
+        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class UnreadySidecar:
+            """A model sidecar whose server never reports ready and whose stop request is lost."""
+
+            def url(self, port: int) -> str:
+                return f"http://gym-model:{port}"
+
+            async def upload(self, local_path, remote_path) -> None:
+                pass
+
+            async def exec(self, *argv: str, timeout_s: float, on_stdout=None) -> SandboxExecResult:
+                if on_stdout is not None:
+                    await asyncio.Event().wait()
+                if argv[2] == model_sidecar._STOP:
+                    return SandboxExecResult(
+                        stdout="", stderr="stop request lost", return_code=-1, error_type="sandbox"
+                    )
+                return _ok()
+
+        providers.sandbox.sidecar = lambda name: UnreadySidecar()
+        providers.sandbox.started = False
+        # The release after the failed start fails once, so the seed keeps the session for a later close.
+        providers.sandbox.disconnect.side_effect = [ConnectionError("synthetic release failure"), None]
+        model = {"responses_api_models": {"vllm_model": {"model": "served-model"}}}
+        monkeypatch.setattr(f"{APP}.get_global_config_dict", lambda: {"runtime": {}, "policy_model": model})
+        agent = _agent(
+            model_sidecar=ModelSidecarConfig(
+                image="test/gym:sidecar", upstream_base_url="https://inference.invalid/v1", start_timeout_s=0.5
+            )
+        )
+
+        with pytest.raises(AgentSessionSetupError) as caught:
+            await agent._seed_agent_session_state(_seed())
+        closed = await agent._close_agent_session_state(caught.value.state)
+
+        assert isinstance(caught.value.error, TimeoutError)
+        gaps = [(gap.code, gap.detail) for gap in closed.agent_observations.gaps]
+        assert (
+            "model_sidecar_shutdown_failed",
+            "ModelSidecarError: Model sidecar stop request failed (sandbox)",
+        ) in gaps
+        assert providers.sandbox.disconnect.await_count == 2
 
     async def test_the_runner_calls_the_sidecar_with_the_activation_segments(
         self, monkeypatch: pytest.MonkeyPatch

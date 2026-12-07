@@ -125,8 +125,11 @@ def test_reject_unresolved_config():
 class LocalSidecarSandbox:
     """Run provider execs as local subprocesses with a separate capture directory."""
 
-    def __init__(self, *, config, hold_readiness=False, lose_observation=False, late_observation_s=0):
+    def __init__(
+        self, *, config, hold_readiness=False, lose_observation=False, late_observation_s=0, route_host="127.0.0.1"
+    ):
         self.config = config
+        self.route_host = route_host
         self.late_observation_s = late_observation_s
         self.hold_readiness = hold_readiness
         self.lose_observation = lose_observation
@@ -144,7 +147,16 @@ class LocalSidecarSandbox:
         return AsyncSandboxSidecar(self, SandboxHandle("local", "test", None), name, ports=ports)
 
     def sidecar_host(self, handle, sidecar):
-        return "127.0.0.1"
+        return self.route_host
+
+    async def exec(self, command, *, cwd, timeout_s):
+        # The task container: a local shell, which reaches the sidecar only at the host `sidecar_host` names.
+        process = await asyncio.create_subprocess_shell(
+            command, cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        async with asyncio.timeout(timeout_s):
+            stdout, stderr = await process.communicate()
+        return SandboxExecResult(stdout.decode(), stderr.decode(), process.returncode)
 
     async def upload_sidecar_file(self, handle, sidecar, local, remote):
         assert sidecar == self.config.name
@@ -382,6 +394,44 @@ async def test_start_failure_stops_local_supervisor(tmp_path, unused_tcp_port_fa
     if failure == "readiness-timeout":
         # Its shutdown reports the stop the failed start sent, which reached the server: it exited cleanly.
         await sidecar.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_route_the_task_container_cannot_reach_fails_the_start_and_names_it(tmp_path, unused_tcp_port_factory):
+    config = _local_config(tmp_path, unused_tcp_port_factory)
+    # The provider names an address where the task container finds no listener: the server serves IPv4 only.
+    sandbox = LocalSidecarSandbox(config=config, route_host="[::1]")
+    model = {
+        "base_url": "http://127.0.0.1:1/v1",
+        "model": "fake",
+        "api_key": "fake-test-secret",
+        "return_token_id_information": False,
+        "uses_reasoning_parser": False,
+    }
+    held = []
+
+    blocked = rf"cannot reach the model sidecar at http://\[::1\]:{config.port} \("
+    try:
+        with pytest.raises(ModelSidecarError, match=blocked) as failure:
+            await start_model_sidecar(
+                sandbox,
+                {"policy_model": {"responses_api_models": {"vllm_model": model}}},
+                config,
+                rollout_id="ep",
+                on_launch=held.append,
+            )
+    finally:
+        # Its shutdown reports the stop the failed start sent, and stops a server whose start wrongly succeeded.
+        for sidecar in held:
+            await sidecar.shutdown()
+
+    # The server itself was ready, so the failure is the route, reported once at start rather than at every call.
+    assert sandbox.ready.is_set()
+    assert not isinstance(failure.value, ModelSidecarStartTimeout)
+    # The failed start stopped the server it had started, and the caller holding the sidecar saw it exit cleanly.
+    (sidecar,) = held
+    assert sidecar.stopped and sandbox.launch.returncode == 0
+    assert not sandbox.child.is_running()
 
 
 @pytest.mark.parametrize("force_shutdown", [False, True], ids=["graceful", "forced"])
@@ -730,7 +780,7 @@ class ScriptedSidecarSandbox:
         self.stopped = asyncio.Event()
 
     def sidecar(self, name):
-        return self
+        return SimpleNamespace(url=self.url, upload=self.upload, exec=self.sidecar_exec)
 
     def url(self, port):
         return f"http://127.0.0.1:{port}"
@@ -738,7 +788,11 @@ class ScriptedSidecarSandbox:
     async def upload(self, local, remote):
         pass
 
-    async def exec(self, *argv, timeout_s, on_stdout=None):
+    async def exec(self, command, *, cwd, timeout_s):
+        # The task container reaches the model server.
+        return SandboxExecResult("200\n", "", 0)
+
+    async def sidecar_exec(self, *argv, timeout_s, on_stdout=None):
         if argv[1] == "-u":
             self.token = argv[5]
             if self.announce == "lost":
@@ -809,7 +863,14 @@ async def test_start_timeout_names_the_limit_and_the_step_it_ran_out_in(announce
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("announce", "waiters", "steps"),
-    [(True, ["silent"], r"server start 0\.\ds"), ("lost", ["wait"], r"server start 0\.\ds, status wait 0\.\ds")],
+    [
+        (True, ["silent"], r"server start 0\.\ds, route check of http://127\.0\.0\.1:19001 0\.\ds"),
+        (
+            "lost",
+            ["wait"],
+            r"server start 0\.\ds, status wait 0\.\ds, route check of http://127\.0\.0\.1:19001 0\.\ds",
+        ),
+    ],
     ids=["intact-stream", "lost-stream"],
 )
 async def test_a_ready_start_reports_its_time_and_the_time_of_each_step(announce, waiters, steps, capsys):
