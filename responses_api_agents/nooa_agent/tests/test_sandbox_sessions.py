@@ -329,21 +329,280 @@ async def test_failed_connect_closes_provider_without_retaining_seeded_state(set
     sandbox.disconnect.assert_not_awaited()
 
 
-async def test_worker_budget_failure_is_not_reported_as_retryable_dependency_outage(setup) -> None:
+def reported_outcome(response) -> dict:
+    """The cause a failed response carries for the environment's outcome policy."""
     import json
 
-    from responses_api_agents.nooa_agent.runner import NOOARunFailure
+    from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
+
+    return json.loads(response.metadata[AGENT_OUTCOME_METADATA_KEY])
+
+
+async def respond_with_failure_report(instance: NOOAAgent):
+    """Activate the seeded session and return its response with the failure report its reply forwards."""
+    from nemo_gym.core import FailureHeader, RequestFailureLog
+
+    with RequestFailureLog.capture() as log:
+        response = await instance.responses(
+            request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task")
+        )
+    # The report as the reply header carries it.
+    return response, FailureHeader.decode(FailureHeader.encode(log.reply_report(None)))
+
+
+@pytest.mark.parametrize("saved", [None, "checkpoint", "stopped-result"])
+async def test_worker_stopped_at_its_budget_reports_its_limit_and_returns_the_saved_work(setup, saved) -> None:
+    import json
+
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import (
+        artifact,
+        checkpoint_artifact,
+        cleanup_receipt,
+        stopped_artifact,
+    )
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    if saved == "checkpoint":
+        sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    elif saved == "stopped-result":
+        sandbox.files[runner.directory + "/result.json"] = stopped_artifact().model_dump_json()
+    # Not an HTTPException(503), and not an error either: the worker used its whole budget, so the response is
+    # returned with the harness's own limit as its cause and the environment decides, saved work or not.
+    response, report = await respond_with_failure_report(instance)
+    assert response.status == "failed"
+    assert "worker exceeded its execution deadline" in response.error.message
+    assert response.output == ([] if saved is None else artifact().response.output)
+    assert reported_outcome(response) == {"failure_kind": "agent_limit"}
+    # The shared default grades a harness limit; a deployment that excludes timed-out work fails it instead.
+    assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) is OutcomeAction.VERIFY
+    excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_limit": "fail"})
+    assert agent_outcome_policy(response, config=excluded) is OutcomeAction.FAIL
+    # The reply forwards the failure event of the deadline; it is an observation, not the reply's own failure.
+    assert report.failure_id is None
+    (event,) = report.events.values()
+    assert event.model_dump(exclude_none=True, exclude={"event_id"}, mode="json") == {
+        "boundary": "harness",
+        "failure_kind": "agent_limit",
+        "failure_reason": "NOOA sandbox worker exceeded its execution deadline",
+        "operation": "harness.run",
+        "stage": "agent",
+    }
+    # A repeated request joins the same activation and forwards the same event.
+    repeated, repeated_report = await respond_with_failure_report(instance)
+    assert repeated == response
+    assert repeated_report == report
+    receipt = await close(instance)
+    codes = {gap.code for gap in receipt.agent_observations.gaps}
+    if saved is not None:
+        # The trajectory keeps the time limit as the reason the run ended.
+        assert NOOATerminationReason.TIMEOUT_EXCEEDED in codes
+        assert NOOATerminationReason.INFRASTRUCTURE_ERROR not in codes
+
+
+@pytest.mark.parametrize("capture_error_type", [ConnectionError, TimeoutError])
+@pytest.mark.parametrize("has_checkpoint", [False, True])
+async def test_failed_capture_at_the_deadline_is_neither_a_limit_nor_graded(
+    setup, capture_error_type: type[Exception], has_checkpoint: bool
+) -> None:
+    import json
+
     from responses_api_agents.nooa_agent.tests.test_sandbox_runner import checkpoint_artifact, cleanup_receipt
 
     instance, sandbox, _, _ = setup
     await instance.seed_agent_session(request(), seed(sandbox_access=access()))
     runner = instance._require_agent_session("session").runner
     sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
-    sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
-    with pytest.raises(NOOARunFailure, match="worker exceeded its execution deadline"):
+    if has_checkpoint:
+        sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+    download = sandbox.download
+
+    async def failed_result_download(source: str, destination: Path) -> None:
+        if source.endswith("/result.json") or (not has_checkpoint and source.endswith("/checkpoint.json")):
+            raise capture_error_type("artifact transfer failed")
+        await download(source, destination)
+
+    sandbox.download = failed_result_download
+    # Both attempts of the transfer failed, so what the worker saved is unknown: the request fails without a
+    # response the environment could verify, whatever checkpoint an earlier read left behind.
+    with pytest.raises(RuntimeError, match="worker exceeded its execution deadline") as caught:
         await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert not isinstance(caught.value, HTTPException)
+    assert instance._require_agent_session("session").worker_failure_event is None
+    await close(instance)
+
+
+@pytest.mark.parametrize("has_response", [False, True])
+async def test_outage_the_worker_published_before_the_deadline_stays_a_dependency_failure(
+    setup, has_response: bool
+) -> None:
+    import json
+
+    from responses_api_agents.nooa_agent.sandbox_entrypoint import RunnerError
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import artifact, cleanup_receipt
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    outage = artifact(RunnerError(kind="transient", message="ClientConnectionError: model server unreachable"))
+    if not has_response:
+        outage = outage.model_copy(update={"response": None})
+    sandbox.files[runner.directory + "/result.json"] = outage.model_dump_json()
+    # The worker publishes its result before it closes its clients, so closing can run into the deadline.
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=True))
+    with pytest.raises(HTTPException) as caught:
+        await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert caught.value.status_code == 503
+    state = instance._require_agent_session("session")
+    assert state.worker_failure_event is None
+    assert state.resources_cookies == {"resource": "new"}
+    await close(instance)
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+async def test_model_rejection_published_before_the_deadline_keeps_its_outcome(setup, timed_out: bool) -> None:
+    import json
+
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import cleanup_receipt, rejected_artifact
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    sandbox.files[runner.directory + "/result.json"] = rejected_artifact().model_dump_json()
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+    response, report = await respond_with_failure_report(instance)
+    # The same published rejection gives the same response under both receipts.
+    assert response.status == "failed"
+    assert reported_outcome(response) == {"failure_kind": "model_request_error", "status_code": 401}
+    assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) is OutcomeAction.FAIL
+    # The rejection is the model's, reported by the response itself: the deadline adds no failure event.
+    assert report is None
+    await close(instance)
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.parametrize("ending", ["completed", "own-limit"])
+async def test_run_that_ended_before_closing_reached_the_deadline_keeps_its_outcome(
+    setup, ending: str, timed_out: bool
+) -> None:
+    import json
+
+    from nemo_gym.agents import (
+        AGENT_OUTCOME_METADATA_KEY,
+        AgentOutcomePolicyConfig,
+        OutcomeAction,
+        agent_outcome_policy,
+    )
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import (
+        artifact,
+        cleanup_receipt,
+        published_artifact,
+    )
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    # The worker publishes its result before it closes its clients, so the supervisor's deadline can pass after
+    # the run ended: the receipt says the worker was stopped, the result says what the run produced.
+    sandbox.files[runner.directory + "/result.json"] = published_artifact(ending).model_dump_json()
+    sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(timed_out=timed_out))
+    response, report = await respond_with_failure_report(instance)
+    # The same published result gives the same response under both receipts: the run's own ending, not a limit.
+    assert response.status == ("completed" if ending == "completed" else "incomplete")
+    assert response.error is None
+    assert response.output == artifact().response.output
+    assert AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {})
+    # It carries no cause, so a deployment that excludes runs stopped at their time limit still verifies it.
+    excluded = AgentOutcomePolicyConfig(by_failure_kind={"agent_limit": "fail"})
+    for config in (AgentOutcomePolicyConfig(), excluded):
+        assert agent_outcome_policy(response, config=config) is OutcomeAction.VERIFY
+    assert report is None
+    state = instance._require_agent_session("session")
+    assert state.worker_failure_event is None
+    assert state.resources_cookies == {"resource": "new"}
+    receipt = await close(instance)
+    codes = {gap.code for gap in receipt.agent_observations.gaps}
+    assert NOOATerminationReason.TIMEOUT_EXCEEDED not in codes
+    assert NOOATerminationReason.INFRASTRUCTURE_ERROR not in codes
+
+
+@pytest.mark.parametrize("death", ["killed", "killed-without-saved-work", "crashed", "own-error"])
+async def test_worker_that_ran_and_died_returns_a_failed_response_with_its_cause(setup, death: str) -> None:
+    import json
+
+    from nemo_gym.agents import AgentOutcomePolicyConfig, OutcomeAction, agent_outcome_policy
+    from responses_api_agents.nooa_agent.sandbox_entrypoint import RunnerError
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import (
+        artifact,
+        checkpoint_artifact,
+        cleanup_receipt,
+    )
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    if death in ("killed", "killed-without-saved-work", "crashed"):
+        # No result published. A kill (an exit code above 128) is reported with or without a checkpoint; any
+        # other unsuccessful exit only with the checkpoint that shows the worker did work.
+        code = 1 if death == "crashed" else 137
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(return_code=code))
+        if death != "killed-without-saved-work":
+            sandbox.files[runner.directory + "/checkpoint.json"] = checkpoint_artifact().model_dump_json()
+        message = f"worker did not exit successfully (exit {code})"
+    else:
+        # The worker's own report of an error that is not a dependency outage, with the work it did.
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
+        errored = artifact(RunnerError(kind="fatal", message="Generation failed after 10 errors"))
+        sandbox.files[runner.directory + "/result.json"] = errored.model_dump_json()
+        message = "Generation failed after 10 errors"
+    response, report = await respond_with_failure_report(instance)
+    assert response.status == "failed"
+    assert message in response.error.message
+    (event,) = report.events.values()
+    assert (event.boundary, event.stage, event.failure_kind) == ("harness", "agent", "agent_run_error")
+    assert message in event.failure_reason
+    if death == "killed-without-saved-work":
+        assert not any(item.type == "function_call" for item in response.output)
+    else:
+        assert response.output == artifact().response.output
+    assert reported_outcome(response) == {"failure_kind": "agent_run_error"}
+    # The shared default neither grades nor repeats a harness run that broke; a deployment chooses otherwise.
+    assert agent_outcome_policy(response, config=AgentOutcomePolicyConfig()) is OutcomeAction.FAIL
+    graded = AgentOutcomePolicyConfig(by_failure_kind={"agent_run_error": "verify"})
+    assert agent_outcome_policy(response, config=graded) is OutcomeAction.VERIFY
     receipt = await close(instance)
     assert NOOATerminationReason.INFRASTRUCTURE_ERROR in {gap.code for gap in receipt.agent_observations.gaps}
+
+
+@pytest.mark.parametrize("death", ["crashed", "own-error"])
+async def test_worker_that_ended_on_its_own_without_saved_work_stays_an_error(setup, death: str) -> None:
+    """Without saved work and without a kill the worker may never have started its task: no outcome is reported."""
+    import json
+
+    from responses_api_agents.nooa_agent.sandbox_entrypoint import RunnerError
+    from responses_api_agents.nooa_agent.tests.test_sandbox_runner import artifact, cleanup_receipt
+
+    instance, sandbox, _, _ = setup
+    await instance.seed_agent_session(request(), seed(sandbox_access=access()))
+    runner = instance._require_agent_session("session").runner
+    if death == "crashed":
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt(return_code=1))
+        message = "worker did not exit successfully"
+    else:
+        sandbox.files[runner.directory + "/cleanup.json"] = json.dumps(cleanup_receipt())
+        errored = artifact(RunnerError(kind="fatal", message="worker setup failed"))
+        sandbox.files[runner.directory + "/result.json"] = errored.model_copy(
+            update={"response": None}
+        ).model_dump_json()
+        message = "worker setup failed"
+    with pytest.raises(RuntimeError, match=message) as caught:
+        await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+    assert not isinstance(caught.value, HTTPException)
+    await close(instance)
 
 
 async def test_cancelled_request_stays_cancelled_even_when_session_is_closing(setup) -> None:

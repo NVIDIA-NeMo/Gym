@@ -67,7 +67,31 @@ interrupted by session close returns HTTP 409 to a caller whose request was not 
 ## Sandbox worker supervision
 
 `sandbox_runner_timeout_seconds` bounds the worker execution budget; task metadata can shorten it. Exhausting that
-budget is an ungradable, non-retryable execution failure, rather than a retryable model or provider outage.
-Partial checkpoints remain available for failure inspection; they never authorize grading. Transient artifact
+budget is a time limit, not a retryable model or provider outage.
+
+A worker that ran and then ended in a failure is returned as a `failed` response that carries its cause, and the
+environment's `agent_outcome_policy` decides whether the task is graded, run again or failed:
+
+- `agent_limit`: the supervisor confirmed that it stopped the worker at the deadline. The response holds the work
+  the worker saved (the result it publishes when stopped, or else its last checkpoint) and has no output when
+  nothing was saved. The saved trajectory keeps the `timeout_exceeded` reason. A result file the sandbox provider
+  reports as not found, beside a checkpoint it serves, is a missing result, so the checkpoint is the saved work.
+- `agent_run_error`: a worker that was killed (an exit code above 128), that exited unsuccessfully after saving
+  work, or that published its own error, other than a dependency outage, after saving work.
+
+The shared policy grades `agent_limit` and fails `agent_run_error` without grading or repeating it; a deployment
+maps `agent_limit` to `fail`, or `agent_run_error` to `verify` or `retry`, in
+`agent_outcome_policy.by_failure_kind`. Each reply that carries such a response forwards one failure event for it
+(boundary `harness`, stage `agent`, operation `harness.run`), with the same ID on a repeated request.
+
+Three outcomes at the deadline are not a limit. Saved work that could not be read in full, after the transfer's
+retry or its time budget, stays an error and is not graded. A dependency outage the worker published before
+closing reached the deadline stays an HTTP 503. A result the worker published without an error of its run is
+returned as it is, because the worker publishes it before it closes its clients and the run had ended by then: a
+finished answer stays `completed`, a run that ended on one of its own limits stays `incomplete`, and a model
+rejection keeps its own cause and upstream status. Only a worker the supervisor stopped, which publishes its work
+with a cancellation, or one that left a checkpoint alone, reports the limit. A worker that ended on its own
+without saved work may never have started its task and stays an error. A
+checkpoint is the response of such a failed run; it is never returned as a completed one. Transient artifact
 transfer failures receive one retry within the existing capture deadline. Worker startup and supervisor failures
 retain up to 2,000 characters of output-log diagnostics after artifact capture.
