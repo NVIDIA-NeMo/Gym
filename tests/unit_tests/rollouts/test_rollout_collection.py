@@ -822,9 +822,29 @@ class TestRolloutCollection:
             max_resident_rollout_tasks=max_resident_tasks,
             disable_aggregation=True,
             disable_health_check=True,
+            assess_looping=True,
+            looping_workers=2,
             dispatch_reservation_interval_s=0.0,
         )
         dispatched = []
+        active_assessments = peak_assessments = 0
+        overlap = asyncio.Event()
+        original_assess = nemo_gym.rollouts.rollout_collection.LoopingAssessor.assess
+
+        async def assess(self, response):
+            nonlocal active_assessments, peak_assessments
+            active_assessments += 1
+            peak_assessments = max(peak_assessments, active_assessments)
+            if active_assessments >= 2:
+                overlap.set()
+            try:
+                if max_resident_tasks != 1:
+                    await asyncio.wait_for(overlap.wait(), 10)
+                return await original_assess(self, response)
+            finally:
+                active_assessments -= 1
+
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection.LoopingAssessor, "assess", assess)
 
         async def post(
             server_name: str,
@@ -839,11 +859,34 @@ class TestRolloutCollection:
             assert url_path == "/run"
             assert server_name == f"{json[AGENT_REF_KEY_NAME]['name']}_environment_server"
             dispatched.append(json)
-            return FakeResponse(200, {"response": {}, "reward": 1.0})
+            return FakeResponse(200, {"response": {"output": [{"content": "loop " * 600}]}, "reward": 1.0})
 
         install_fake_server_client(monkeypatch, AsyncMock(side_effect=post), agent_names=("alpha", "beta", "gamma"))
 
+        async def rewrite_response(row, result, **kwargs):
+            assert result["is_looping"] is True
+            result["response"] = {"output": []}
+
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "enrich_run_result", rewrite_response)
+        metric_exporter = MagicMock()
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "export_metrics", metric_exporter)
+        assessor_factory = MagicMock(wraps=nemo_gym.rollouts.rollout_collection.LoopingAssessor)
+        monkeypatch.setattr(nemo_gym.rollouts.rollout_collection, "LoopingAssessor", assessor_factory)
         await RolloutCollectionHelper().run_from_config(config)
+        assessor_factory.assert_called_once_with(max_workers=2)
+        if max_resident_tasks == 1:
+            assert peak_assessments == 1
+        else:
+            assert peak_assessments >= 2
+        saved = [orjson.loads(line) for line in Path(config.output_jsonl_fpath).read_bytes().splitlines()]
+        assert len(saved) == 8
+        assert all(row["is_looping"] is True for row in saved)
+        assert all(row["reward"] == 1.0 and row["response"] == {"output": []} for row in saved)
+        stats = orjson.loads((tmp_path / "output_looping_assessment.json").read_bytes())
+        assert stats["looping/attempted_total"] == stats["looping/assessed_total"] == 8
+        assert stats["looping/coverage"] == 1
+        assert stats["looping/timeout_budget_exceeded"] == 0
+        assert all("looping/attempted_total" not in call.args[0] for call in metric_exporter.call_args_list)
 
         def identity(row: dict) -> tuple[str, int, int, int]:
             extra_body = json.loads(row["responses_create_params"]["metadata"]["extra_body"])
@@ -876,6 +919,38 @@ class TestRolloutCollection:
             "gamma",
         ]
         empty_global_config.assert_called_once_with()
+
+    @pytest.mark.parametrize("judge_failed", [False, True])
+    async def test_parallel_assessment_uses_only_retained_judge_generation(
+        self, monkeypatch: pytest.MonkeyPatch, empty_global_config: MagicMock, judge_failed: bool
+    ) -> None:
+        module = nemo_gym.rollouts.rollout_collection
+        generation = {"output": [{"content": "loop " * 600}]}
+        response = {
+            NG_FAILURE_CLASS_KEY: "judge_failed" if judge_failed else ENVIRONMENT_SERVER_FAILURE_CLASS,
+            "_ng_failure_kind": None,
+            "response": generation,
+        }
+        install_fake_server_client(
+            monkeypatch, AsyncMock(return_value=FakeResponse(200, response)), agent_names=("agent",)
+        )
+        assessor = SimpleNamespace(assess=AsyncMock(side_effect=lambda value: True if value else None))
+        row = {
+            AGENT_REF_KEY_NAME: {"name": "agent"},
+            ROLLOUT_ID_KEY_NAME: "looping-test",
+            "_ng_run_id": "looping-test-run",
+            TASK_INDEX_KEY_NAME: 0,
+            ROLLOUT_INDEX_KEY_NAME: 0,
+            "responses_create_params": {"input": []},
+        }
+        completions = RolloutCollectionHelper()._run_examples_with_metadata(
+            [row], validate_results=True, route_failures_to_sidecar=True, looping_assessor=assessor
+        )
+        [completed] = [await future for future in completions]
+        retained = generation if judge_failed else None
+        assessor.assess.assert_awaited_once_with(retained)
+        assert completed.is_looping is (True if judge_failed else None)
+        assert module._collected_outcome(completed, completed.result).record.get("response") == retained
 
     @pytest.mark.parametrize(
         ("num_samples_in_parallel", "expected_limit"),
@@ -4546,12 +4621,13 @@ class TestRolloutCollection:
         assert [row[TASK_INDEX_KEY_NAME] for row in rows] == [1, 2]
         assert all(row["reward"] == 0.0 for row in rows)
 
-        # Only identity travels; dataset fields are added later, and only those real rows carry.
+        # Dataset fields are added later; synthetic rows stay excluded from looping counts.
         assert rows[0] == {
             TASK_INDEX_KEY_NAME: 1,
             ROLLOUT_INDEX_KEY_NAME: 0,
             "agent_ref": {"name": "my_agent"},
             "reward": 0.0,
+            "_ng_looping_excluded": True,
         }
 
         assert _missing_rollout_rows_counted_as_zero([tmp_path / "absent.jsonl"], [], set()) == []
@@ -9196,8 +9272,8 @@ class TestRolloutCollection:
             ]
         }
         agg = AggregateMetrics(
-            agent_metrics={"mean/reward": 0.5},
-            key_metrics={"mean/reward": 0.5},
+            agent_metrics={"mean/reward": 0.5, "looping/rate": 99},
+            key_metrics={"mean/reward": 0.5, "looping/rate": 99},
             group_level_metrics=[{"mean/reward": 1.0}, {"mean/reward": 0.0}],
         )
 
@@ -9241,6 +9317,8 @@ class TestRolloutCollection:
                 ROLLOUT_INDEX_KEY_NAME: 0,
                 AGENT_REF_KEY_NAME: {"name": "my_agent"},
                 "reward": 1.0,
+                "is_looping": True,
+                "mask_sample": True,
                 "response": {
                     "usage": {"tokens": 10},
                     "incomplete_details": {"reason": "max_output_tokens"},
@@ -9256,6 +9334,10 @@ class TestRolloutCollection:
             {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 1, "reward": 0.0, "response": {"usage": {"tokens": 15}}},
         ]
 
+        results[1]["is_looping"] = False
+        results[2]["is_looping"] = None
+        results[3]["_ng_failure_counts_as_zero"] = True
+
         output_fpath = tmp_path / "output.jsonl"
         metrics_fpath = await helper._call_aggregate_metrics(results, rows, output_fpath)
 
@@ -9265,9 +9347,16 @@ class TestRolloutCollection:
         written = json.loads(metrics_fpath.read_text())
         assert len(written) == 1
         assert written[0][AGENT_REF_KEY_NAME] == {"name": "my_agent"}
-        assert written[0]["agent_metrics"]["mean/reward"] == 0.5
-        assert written[0]["key_metrics"]["mean/reward"] == 0.5
         assert len(written[0]["group_level_metrics"]) == 2
+        for name in ("agent_metrics", "key_metrics"):
+            assert written[0][name] == {
+                "mean/reward": 0.5,
+                "looping/completed_total": 3,
+                "looping/assessed_total": 2,
+                "looping/flagged_total": 1,
+                "looping/rate": 0.5,
+                "looping/coverage": pytest.approx(2 / 3),
+            }
 
         # Provider metrics (including missing turns) must survive payload stripping.
         call_kwargs = mock_server_client.post.call_args
