@@ -326,7 +326,7 @@ does not report `mean/partial_credit`.
 
 ## Profile
 
-`terminal_bench_science/miniswe` (`miniswe.yaml`) runs mini-SWE 2.4.6 through the
+`terminal_bench_science` (`miniswe.yaml`) runs mini-SWE 2.4.6 through the
 [Harbor environment server](../../environment_servers/harbor/README.md) on the task folders of
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md)
 (`gym dataset pull terminal_bench_science` fetches them). The server owns each task sandbox, its
