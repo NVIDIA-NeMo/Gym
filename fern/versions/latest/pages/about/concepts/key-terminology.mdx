@@ -44,12 +44,20 @@ The **model** (also called the **policy**) is what you call for generation — l
 | --- | --- |
 | **Task** | One problem for the agent to solve — one dataset row (`responses_create_params` + `verifier_metadata`) or one task folder. |
 | **Dataset** | Collection of tasks plus metadata needed for scoring (usually JSONL, or a folder of task folders). See [Prepare Tasks](/main/data). |
+| **Taskset** | The name a dataset gives its tasks with `taskset:`. Every result of the dataset records it in `_ng_taskset`, and an episode request also carries it in `task_id.taskset`. A taskset that `environment_server_routes` maps to an Environment Server turns the dataset's rows into episode requests for that server; without a route the rows stay flat rows and route as before. See [Resources Server APIs](/environment-tutorials/resources-server-apis). |
 | **Task folder** | One task in the Harbor format: `task.toml` and usually `instruction.md`, `environment/`, `tests/` and `solution/`. It carries its own verifier, so no Resources Server takes part. See [Author Task Folders](/main/data/task-folders/harbor-tasks). |
 | **Rollout / trajectory** | **Rollout** (verb): execute an agent in an environment — take actions and record what happens. **Rollout** (noun) / **trajectory**: the ordered record of one attempt (states, actions, rewards). In Gym these names are aliases; architecture calls the resulting trajectory a *rollout*. Multiple rollouts per task support metrics like pass@k. See [harness conformance results](/main/observability/harness-conformance#results). |
-| **Task attempt** | One rollout for a specific task. Multiple attempts per task capture different approaches and support pass@k. |
+| **Task attempt** | One execution of a logical rollout. Its `EpisodeId` pairs the `rollout_id` with an `attempt` number starting at 0. A retry keeps the same `rollout_id`, increments `attempt`, and gets a fresh attempt sandbox when one is configured. The *k* samples in pass@k have distinct rollout IDs. |
 | **Trace** | Debug-oriented log of a rollout (timing, tool I/O, metadata) beyond the scored trajectory. |
 | **Rollout batch** | Multiple rollouts generated together (across tasks for throughput, or grouped on one task for methods like GRPO). |
 | **Rollout collection** | Running inference, tools, and verification at scale to produce scored rollouts. Start with the [Quickstart](/get-started/quickstart) or [Evaluate](/evaluation). |
+
+### CAD input preparation
+
+| Term | Definition | Not |
+| --- | --- | --- |
+| **Materialized CAD task** | An ordinary task row with prompt images already rendered and its verifier STEP included in a checked reference archive; it needs no input renderer during rollout. | rendered rollout, demonstration |
+| **Lazy render overrides** | Deployment settings applied to copies of selected CAD descriptors before input rendering, configured through `lazy_render_overrides`; the original descriptors and sampler settings stay unchanged. | sampler overrides |
 
 ### Environment
 
@@ -61,14 +69,22 @@ The **model** (also called the **policy**) is what you call for generation — l
 | **Verifier** | Scores a task attempt into a **reward** (typically 0–1) via `verify()` on the resources server, or by a task folder's `tests/` (or its dataset's shared `verifier.py`), run in the task's sandbox or a fresh one. Also called scorer or grader. See [Build Verifiers](/build-verifiers) and [Task Folder Verifiers](/main/data/task-folders/task-folder-verifiers). |
 | **Reward** | Numerical score (typically 0.0–1.0) for how well the attempt did — used as eval metrics and as the RL learning signal. |
 | **Sandbox** | Runtime with isolated execution per attempt (e.g. one container). Broader runtimes (local process, Docker, Apptainer) host execution. See [Sandboxes](/infrastructure/sandbox). |
-| **Sandbox sidecar** | An extra container started with a sandbox from its own image and stopped with it (`SandboxSpec.sidecars`); it has its own filesystem, `AsyncSandbox.sidecar(name)` runs commands in it, and the sandbox reaches only the `ports` it names, at the address `sidecar(name).url(port)` gives. A provider without a second container per sandbox runs it as a separate sandbox in the same placement group. Unrelated to a Compose service or a metrics sidecar file. |
-| **Sandbox owner** | The one server that starts a sandbox and stops it, on every path. The sandbox an attempt runs in belongs to its Environment Server, which lends it to the agent and to the Resources Server; they borrow it and never start, lend or stop it. A Resources Server owns a sandbox only for a grader that runs code in an attempt that runs without one. Until they move onto the Environment Server's sandbox, a Resources Server that lends a sandbox from its seed, and an agent server that starts a harness sandbox because nothing was lent, own theirs. `OwnedSandboxes` (`self.sandboxes` on every server) is the component an owner tracks, lends and stops its sandboxes through. |
+| **Sandbox sidecar** | An extra container started with a sandbox from its own image and stopped with it (`SandboxSpec.sidecars`); it has its own filesystem, `AsyncSandbox.sidecar(name)` runs commands in it and transfers files to and from it, and the sandbox reaches only the `ports` it names, at the address `sidecar(name).url(port)` gives. A provider without a second container per sandbox runs it as a separate sandbox in the same placement group. Unrelated to a Compose service or a metrics sidecar file. |
+| **Sandbox owner** | The one server that starts a sandbox and stops it, on every path. The sandbox an attempt runs in belongs to its Environment Server, which lends it to the agent and to the Resources Server; they borrow it and never start, lend or stop it. For a `separate` verifier, the Environment Server starts one for the verifier alone. Until they move onto the Environment Server's sandbox, a Resources Server that lends a sandbox from its seed, and an agent server that starts a harness sandbox because nothing was lent, own theirs. `OwnedSandboxes` (`self.sandboxes` on every server) is the component an owner tracks, lends and stops its sandboxes through. |
+| **Sandbox group** | A main container and its sidecars, started and stopped together on one provider (`SandboxSpec.sidecars`). The sidecars serve a task's environment tools. |
+| **Attempt sandbox** | An Environment Server configured with both `sandbox_provider` and `sandbox_config` starts a sandbox group for every attempt and lends it to the agent, including on tasks without tools. A model-only agent can use `verifier_sandbox` as a separate placement: the Environment Server starts its only group at verification and lends it only to the grader. `BaseEnvironmentServer` applies the Resources Server's seed-time overrides (`SandboxGroupSpec`) and stops the group after use. See [Sandboxes](/infrastructure/sandbox). |
+| **Verifier mode** | Where `/verify` runs, as the Resources Server declares it at seed (`verifier_mode`, Harbor's words): `none`, in the Resources Server with no sandbox, for a verifier that executes nothing; `separate`, in a fresh sandbox of its own with no network, for any verifier that executes something; `shared`, in the attempt sandbox the agent borrowed, the last resort, for a check that must run a command where the agent worked. Not "grader mode". |
 | **Owner concurrency** | How many sandboxes one owner starts, and how many it stops, at once on one provider: a sandbox block's `owner_concurrency` (`starts`, `stops`), unbounded when unset. A stop never waits behind starts. See [Sandboxes](/infrastructure/sandbox). |
 | **Harness sandbox config** | `HarnessSandboxConfig`, shared by environment and agent servers, defines the runtime settings of a sandbox that runs a harness. It does not choose the owning server. |
 | **Lend** / **borrow** | The owner lends a sandbox by handing out operate-scope `SandboxAccess`; a borrower, an agent or a Resources Server grading in it, connects with `borrow()` from `nemo_gym.server_runtime`, runs commands and transfers files in it, and never stops, pauses or snapshots it. |
+| **Tool sidecar** | The sandbox sidecar of an attempt's sandbox group that serves a Resources Server's HTTP tools in place of its process, declared as `tool_sidecar` in the Resources Server's config. Each attempt gets its own. Three roles share the attempt: the **Resources Server** seeds the session and owns its lifecycle, passes the session ID and tool data at startup, and collects any final tool state before `/verify` (`/tool_sidecar/import_state`); the **tool host** serves the tools in the sidecar; the **verifier**, the Resources Server's `/verify`, grades the state copied back, where the verifier mode says. The Environment Server grants the agent the address the provider gives for the tool port (`sidecar(name).url(port)`). Not a separate tool server: the tools stay the Resources Server's. |
+| **Tool host** | The Resources Server's own class run in a tool sidecar with only its tool routes, for one attempt. The agent's Resources session cookie names the same session in both processes. The tool host initializes before it reports ready and publishes any required final state when the Resources Server finishes it through the provider. Not a tool server. |
 | **Sandbox lease** | The short timeout a provider creates a sandbox with and renews while the process that created it lives (`create.renew_ttl_s` on OpenSandbox and E2B), so a process that dies leaves its sandboxes for one lease instead of their full lifetime. Unrelated to the checkpoint settings' `lease_grace_seconds`. |
 | **Sandbox capabilities** | What a sandbox provider class can do, declared as its `capabilities` (`SandboxCapabilities`) and read with `provider_capabilities()`. `snapshot_keeps` says what a snapshot keeps: files only, or running processes too; `network_rules` the network rules it can apply; `reconnect` whether another process can connect to a sandbox by its descriptor, which lending needs: `always`, only on the `same_host`, or `never`. |
 | **Network rule** | The egress a sandbox starts with, set as `network` in its typed `SandboxConfig` block: `inherit`, `no_network`, `model_only`, `model_and_tools` or `hosts_only`. The owner's `spec()` turns it into the provider's own options, for the blocks a server lists in `owned_sandbox_blocks`. `network` is the name that stays: the per-server `network_access` fields (agents, `LentSandboxes`) and `sandbox_network_access` name the same concept, and are deprecated as each server moves its sandboxes onto its block's rule. Not "network policy", which is OpenSandbox's own option, nor "network mode". |
+| **Account set** | The credentials of the external accounts a benchmark's tasks act on (API keys, OAuth tokens, service-account files), kept together so that every rollout of a run uses the same accounts. Toolathlon-Verified's account set is the `configs/` folder of its Toolathlon checkout. Runs that use one account set share the state of those accounts. |
+| **Account lock** | A lock that keeps two rollouts from changing the same objects of one account set at once. Rollouts whose task data names the same lock run one after another, inside one resources server and, with a lock directory on a shared filesystem, across every run that uses it. |
+| **Backend** (resources server) | The system a resources server's tools run against, named by its `backend` config key and recorded in every prepared row (`verifier_metadata.backend`) and verify response, so a row prepared for one backend is refused by another. MCP-Atlas's public backend is `scale_live`. Not: provider (a sandbox provider runs containers; a backend serves a task's tools), mode, transport. |
 
 ### Sessions
 
@@ -96,7 +112,7 @@ Other features use some of these words in their own senses and keep them:
 - **Receipt:** the process supervisor's termination and cleanup receipts, export receipts, capture receipts, and `agentic_if`'s plugin and hook receipts.
 - **Tombstone:** the tombstones of `gdpval`'s journal and `genrm_compare`'s cohorts.
 - **Fence:** token capture fences a retired rollout until it is deleted, and the process supervisor fences a delayed harness launch.
-- **Claim:** MCP token claims (`MCPTokenClaims`) and the supervisor's `launch.claim` file.
+- **Claim:** MCP token claims (`MCPTokenClaims`), the supervisor's `launch.claim` file, and model-call capture claims, which a model server takes in `<rollout_id>.capture.claims` before forwarding a call and releases once the call's record is written.
 - **Terminal:** the checkpoint stack's terminal step.
 - **Expire:** `SandboxSession.expire()` ends a harness as if its time limit had passed.
 
@@ -105,6 +121,8 @@ Other features use some of these words in their own senses and keep them:
 | Term | Definition |
 | --- | --- |
 | **Model / policy model** | The model being trained or evaluated — local weights or a remote endpoint, usually via the Model server. See [Model Server](/model-server). |
+| **Harness adapter** | The Gym agent server implementation that exposes an upstream agent harness through Gym's API. |
+| **Sandbox owner** | The component responsible for destroying the sandbox. A resources server can provide its task sandbox to an agent session and keep it for verification. |
 | **Agent harness** | How the model interacts with the environment: loops model calls, routes tools, manages context, and decides when the task is done. See [Agent Server](/agent-server). |
 | **Pause mode** | How a harness running in a sandbox is paused for a checkpoint: `pause_mode` on `SandboxSession`. In **stop mode** (`stop`, the default) the harness's supervisor sends SIGSTOP to every process it reaches, and SIGCONT to continue them. In **hold mode** (`hold`) it sends no signal: it only acknowledges the pause and names itself, and the harness keeps running. Hold mode is for a provider whose snapshot keeps processes. See [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness). |
 | **Model relay** | A process that runs beside a harness inside its sandbox and forwards the harness's model calls to the model server named in an endpoint file. It holds new calls while a pause is in effect, and when the endpoint changes after a restore it sends each unanswered call again to the model server now named, so a harness that kept running across the restore continues in place. See [Make a Harness Checkpointable](/main/agent-server/checkpointable-harness). |
@@ -112,7 +130,22 @@ Other features use some of these words in their own senses and keep them:
 | **Rollout driver** | Coordinates an episode and records its trajectory. |
 | **Multi-turn** | Dialogue across turns where conversation context (and often state) persists. |
 | **Multi-step** | Sequential tool calls or intermediate steps in the agent loop before completion (may be single- or multi-turn). See [Multi-Step Environment](/environment-tutorials/multi-step-environment). |
+| **Turn priority** | The vLLM request `priority` a vLLM model server with `priority_by_turn` sends: minus the number of assistant messages in the call's prompt, so 0 for a rollout's first model call and -1 for its second. It counts model calls (the multi-step sense), not dialogue turns. With vLLM's `priority` scheduling policy, the later model calls of rollouts in flight run before the first model calls of new ones. See [vLLM](/model-server/vllm). |
 | **Tool use** | Function calling — invoking external capabilities (APIs, code execution, databases, and so on). |
+| **Harness tool** / **environment tool** | A harness tool runs in the agent's container with the harness, such as a Simple Agent **Python tool**, which runs the model's code in a Python worker beside the loop when the request offers that function. An environment tool is reached over HTTP, an API or MCP and served by a Resources Server or a sidecar. Not "code sandbox tool" or "local tool". |
+
+### Model-call capture
+
+What [model-call capture](/main/model-server/model-call-capture) writes for each rollout. See
+[Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
+
+| Term | Definition | Not |
+| --- | --- | --- |
+| **Capture format** | How a capture file stores each exchange, set by `model_call_capture_format`: `full` writes every line whole, `delta` writes only what earlier calls of the rollout did not hold. | capture version, v2 capture, compressed capture |
+| **Blob** | A large base64 `data:` URL stored once per rollout, in a file named by its SHA-256 under `blobs/<rollout_id>/` beside the captures. | attachment, asset |
+| **Payload reference** | The `payload_ref` a rollout row keeps in place of a request it does not copy (`model_call_payloads: reference`, or `none` on model calls): the capture file, call index and model call ID of the line that holds it. | pointer, link, request ID |
+| **Metadata view** | A capture read without request histories (`CaptureStore.iter_available(payloads=False)`): each request keeps only its small fields and `request_raw` is dropped, so memory does not grow with the conversation. | summary view, light read, header-only read |
+| **Opening key** | The hash of how a request's conversation opens (`opening_key`): its instructions, else its system prompt, else its first message, with each image counted by its SHA-256. Calls of one conversation share it; the rollout health checks compare it instead of the request. | conversation ID, prompt hash |
 
 ### Evaluation
 

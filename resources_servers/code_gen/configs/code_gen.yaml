@@ -11,7 +11,7 @@ code_gen:
       unit_test_timeout_secs: 10
       debug: false
       # Configure a sandbox provider and CODE_GEN_SANDBOX_IMAGE before starting.
-      # num_processes caps concurrent sandboxes; see the README for provider setup.
+      # num_processes caps the sandboxes code_gen starts itself; see the README for provider setup.
       sandbox_provider: sandbox
       sandbox_config:
         image: ${oc.env:CODE_GEN_SANDBOX_IMAGE,null}
@@ -74,5 +74,14 @@ code_gen_environment_server:
       agent_server:
         type: responses_api_agents
         name: code_gen_simple_agent
-      resources_tool_transports:
-      - direct_http
+      # Each admitted episode can allocate a verifier group. Queue excess episodes before allocating those groups.
+      max_concurrent_episodes: 8
+      queue_timeout_seconds: 21600
+      # Simple Agent calls the model in its own process. The Environment Server creates one network-isolated
+      # group just before grading, using the verifier image and working directory declared by code_gen.
+      verifier_sandbox:
+        provider: sandbox
+        # Covers the default episode and cleanup timeouts.
+        ttl_s: 25200
+        resources: ${${..resources_server.name}.resources_servers.code_gen.sandbox_config.resources}
+        metadata: ${${..resources_server.name}.resources_servers.code_gen.sandbox_config.metadata}

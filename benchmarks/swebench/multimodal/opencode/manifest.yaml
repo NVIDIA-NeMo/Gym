@@ -7,10 +7,30 @@ domain: coding
 description: SWE-bench Multimodal dev-split JavaScript repair tasks with the issue's images
   attached, using prepared repair prompts, OpenCode agent sessions in the benchmark's task
   sandbox, and binary patch-resolution scoring.
-modality: text,image
+modality:
+- text
+- image
 licensing: unknown
 authors:
 - NVIDIA NeMo Gym contributors
+maintainers:
+- trintamaki
+capabilities:
+- coding
+- coding/repository_coding
+- coding/debugging_and_testing
+- coding/code_editing
+- multimodal_input_understanding
+- multimodal_input_understanding/cross_modal_understanding
+- multimodal_input_understanding/scene_understanding
+- tool_and_computer_use
+- tool_and_computer_use/terminal_and_cli_use
+domains:
+- computer_science
+primary_metric: mean/reward
+requirements:
+  gpu: false
+  network: public
 reward:
   range:
   - 0.0
