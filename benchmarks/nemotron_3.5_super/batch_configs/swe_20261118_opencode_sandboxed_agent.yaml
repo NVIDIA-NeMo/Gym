@@ -36,8 +36,9 @@ opencode_sandboxed_agent:
       opencode_model_call_timeout: 3600000
       # This covers the whole /run, unlike the session flow's separate seed limits.
       concurrency: ${oc.select:num_samples_in_parallel,16384}
-      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
-      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
+      # Use the download installer unless a pairing below requires the mounted binary.
+      remote_opencode_install_script_path: null
+      remote_opencode_binary_path: null
       local_ripgrep_binary_path: ${oc.env:LOCAL_RIPGREP_BINARY_PATH,/lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/Gym/results/rg}
       ripgrep_upload_concurrency: 1024
       # cache_prompt_date is an opencode_agent-only option.
@@ -50,26 +51,36 @@ opencode_sandboxed_agent:
 swe_rebench_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       datasets: []
 
 scale_swe_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       datasets: []
 
 swemer_v1_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       datasets: []
 
 swemer_v2_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       datasets: []
 
 swe_next_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       datasets: []
 
 deepswe_external1_opencode_sandboxed_agent:
