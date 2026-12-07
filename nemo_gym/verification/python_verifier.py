@@ -33,7 +33,7 @@ from nemo_gym.verification.verifier_sandbox_pool import VerifierSandboxPool
 
 LOG = logging.getLogger(__name__)
 _PERSISTENT_FAILURE_SECONDS = 300.0
-_WORKER = Path(__file__).with_name("python_verifier_worker.py")
+_WORKER = Path(__file__).with_name("_python_verifier_worker.py")
 
 
 class VerifierSetupError(ValueError):

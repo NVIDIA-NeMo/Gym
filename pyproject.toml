@@ -925,7 +925,7 @@ layers = [
     # metrics/
     "nemo_gym.metrics",
     # Verification primitives shared by the server runtime and the Python verifier.
-    "nemo_gym.verification.judge : nemo_gym.verification.python_verifier_worker : nemo_gym.verification.sandbox_verification : nemo_gym.verification.verifier_fixture : nemo_gym.verification.verifier_sandbox_pool",
+    "nemo_gym.verification.judge : nemo_gym.verification._python_verifier_worker : nemo_gym.verification.sandbox_verification : nemo_gym.verification.verifier_fixture : nemo_gym.verification.verifier_sandbox_pool",
     # trajectory/
     "nemo_gym.trajectory",
     # sandbox/

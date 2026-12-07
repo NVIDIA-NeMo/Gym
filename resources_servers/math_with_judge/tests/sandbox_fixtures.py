@@ -22,8 +22,8 @@ TEST_VERIFIER_ACCESS = SandboxAccess.model_validate(
 @fixture
 def math_verifier_session(monkeypatch: MonkeyPatch) -> Iterator[None]:
     """Run the worker entrypoint on trusted test inputs in a forked child, without a provider."""
+    from nemo_gym.verification._python_verifier_worker import run_bounded_grade
     from nemo_gym.verification.python_verifier import PythonVerifier, _grade_value
-    from nemo_gym.verification.python_verifier_worker import run_bounded_grade
     from resources_servers.math_with_judge.app import checks_in_lent_sandbox
     from resources_servers.math_with_judge.grading import grade
 
