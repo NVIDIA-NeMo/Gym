@@ -38,8 +38,25 @@ _UNREACHABLE = (
         r"\(Caused by (?:SSLError|NewConnectionError|NameResolutionError|ConnectTimeoutError)"
     ),
 )
-# pytest's closing line, with or without the "=" borders: "==== 2 failed, 1 passed in 0.10s ====".
-_PYTEST_SUMMARY = re.compile(r"^(?:=+ )?(?:\d+ \w+(?:, \d+ \w+)*|no tests ran) in [\d.]+s\b", re.MULTILINE)
+# What a test runner prints once it has started, at any verbosity. A test can fail on a host it cannot reach, and
+# that failure is the model's, so any of these keeps the script's verdict.
+_TESTS_STARTED = re.compile(
+    "|".join(
+        (
+            # pytest's closing line, with or without the "=" borders: "==== 2 failed, 1 passed in 0.10s ====".
+            r"^(?:=+ )?(?:\d+ \w+(?:, \d+ \w+)*|no tests ran) in [\d.]+s\b",
+            # pytest's section headers, which -qq still prints: "==== FAILURES ====".
+            r"^=+ (?:test session starts|FAILURES|ERRORS|short test summary info) =+$",
+            # pytest's progress line: "..F    [100%]" or "tests/test_outputs.py .F    [ 50%]".
+            r"\[\s*\d+%\]$",
+            # A test pytest reports by name: "FAILED tests/test_outputs.py::test_fetch - ...".
+            r"^(?:PASSED|FAILED|ERROR) \S+::",
+            # unittest's closing line: "Ran 1 test in 0.331s".
+            r"^Ran \d+ tests? in [\d.]+s$",
+        )
+    ),
+    re.MULTILINE,
+)
 _TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LOCAL_HOSTS = ("localhost", "127.", "0.0.0.0")
 
@@ -47,11 +64,12 @@ _LOCAL_HOSTS = ("localhost", "127.", "0.0.0.0")
 def unreachable_host_before_tests(output: str) -> str | None:
     """The external host a test script failed to reach while no test ran, or ``None``.
 
-    ``output`` is the script's combined stdout and stderr. A printed pytest summary means tests ran, so the script's
-    verdict stands. A failed connection to a local service, which the task itself may be about, is not counted.
+    ``output`` is the script's combined stdout and stderr. Any sign that pytest or unittest started means tests ran,
+    so the script's verdict stands. A failed connection to a local service, which the task itself may be about, is not
+    counted.
     """
     text = _TERMINAL_ESCAPE.sub("", output).replace("\r", "")
-    if _PYTEST_SUMMARY.search(text):
+    if _TESTS_STARTED.search(text):
         return None
     matches = sorted((match for pattern in _UNREACHABLE for match in pattern.finditer(text)), key=lambda m: m.start())
     for match in matches:

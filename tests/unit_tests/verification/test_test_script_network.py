@@ -31,6 +31,24 @@ from nemo_gym.verification.test_script_network import unreachable_host_before_te
         # Tests ran, so the script's verdict stands, with or without colour codes.
         ("curl: (6) Could not resolve host: astral.sh\n===== 2 failed in 0.10s =====", None),
         ("curl: (6) Could not resolve host: astral.sh\n\x1b[31m1 failed\x1b[0m in 0.10s", None),
+        # A test that cannot reach a host is the model's failure, so unittest's and quiet pytest's output keep it.
+        (
+            "E\n======================================================================\nERROR: test_fetch "
+            "(__main__.T.test_fetch)\nrequests.exceptions.ConnectionError: HTTPSConnectionPool(host='api.example.invalid',"
+            " port=443): Max retries exceeded with url: /x (Caused by NameResolutionError(...))\n"
+            "----------------------------------------------------------------------\nRan 1 test in 0.331s\n\n"
+            "FAILED (errors=1)",
+            None,
+        ),
+        (
+            "F                                                                        [100%]\n"
+            "=================================== FAILURES ===================================\n"
+            "E   requests.exceptions.ConnectionError: HTTPSConnectionPool(host='api.example.invalid', port=443): Max "
+            "retries exceeded with url: /x (Caused by NameResolutionError(...))\n"
+            "=========================== short test summary info ============================\n"
+            "FAILED tests/test_outputs.py::test_fetch - requests.exceptions.ConnectionError: HT...",
+            None,
+        ),
         # An HTTP error status is an answer from the host, not a host that could not be reached.
         ("curl: (22) The requested URL returned error: 429", None),
         # uv, from a TB2.1 verifier whose sandbox could not reach the torch wheel host.
