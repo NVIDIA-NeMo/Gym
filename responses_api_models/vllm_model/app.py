@@ -754,7 +754,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "`auto` or `all_turns`: the conversion passes every reasoning item the request carries to the "
             "engine and leaves what is rendered to its chat template. An image part in a tool's output is "
             "replaced with the text placeholder `[image omitted from tool output]`, so the model does not "
-            "see that image, unless `inline_tool_output_images` is on. Every other unrepresentable field, a "
+            "see that image, unless `inline_tool_output_images` is on or the tool results include a video. "
+            "Every other unrepresentable field, a "
             "`current_turn` reasoning context included, "
             "is still refused. The setting has no effect when `is_responses_native` is on, because that path "
             "skips the conversion."
@@ -778,7 +779,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "the request or, with `drop_unrepresentable_request_fields`, replacing the image with a text "
             "placeholder. OpenAI's chat tool messages carry text only, but vLLM accepts image parts there and "
             "a vision model sees the image inside the tool result. Detail `original`, which chat lacks, is "
-            "sent as `high`. Requires `is_responses_native: false`."
+            "sent as `high`. Tool results that include a video keep the images in the same batch of results "
+            "regardless of this setting. Requires `is_responses_native: false`."
         ),
     )
     tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(
@@ -928,6 +930,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # Preserve the existing audio-first order by default. VoiceBench's legacy
     # client uses text first, which some audio model chat templates distinguish.
     audio_content_order: Literal["before_text", "after_text"] = "before_text"
+
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        # A Messages request takes the route of a Responses request: /v1/responses with is_responses_native,
+        # and otherwise the Chat Completions conversion, whose request use_completions_api sends to /v1/completions.
+        if self.use_completions_api and not self.is_responses_native:
+            return (
+                "use_completions_api=true without is_responses_native=true sends a Messages request to "
+                "/v1/completions, which has no reasoning_effort"
+            )
+        return None
 
     @model_validator(mode="after")
     def _validate_chat_conversion_options(self) -> "VLLMModelConfig":
