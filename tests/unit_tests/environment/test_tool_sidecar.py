@@ -31,12 +31,17 @@ from nemo_gym.agents.utils import sandbox_python
 from nemo_gym.client.server_client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.core.episode_types import EpisodeId, TaskId
+from nemo_gym.core.run_token import RUN_TOKEN_ENV, RUN_TOKEN_HEADER
 from nemo_gym.environment import tool_sidecar, tool_sidecar_host
 from nemo_gym.environment.tool_sidecar import ToolSidecarResources, _SidecarShell
 from nemo_gym.environment.tool_sidecar_host import build_app
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.providers.base import SandboxExecResult
-from nemo_gym.server_runtime.attempt_sandbox import ResourcesPrepareSandboxRequest, SandboxGroupSpec
+from nemo_gym.server_runtime.attempt_sandbox import (
+    PREPARE_SANDBOX_PATH,
+    ResourcesPrepareSandboxRequest,
+    SandboxGroupSpec,
+)
 from nemo_gym.server_runtime.base_resources_server import (
     ResourcesSeedRejectedError,
     ResourcesSeedSessionRequest,
@@ -44,6 +49,7 @@ from nemo_gym.server_runtime.base_resources_server import (
 )
 from nemo_gym.server_runtime.tool_sidecar import (
     TOOL_HOST_READY_PATH,
+    TOOL_SIDECAR_IMPORT_STATE_PATH,
     TOOL_STATE_IMPORTED_HEADER,
     ToolSidecarImportStateRequest,
 )
@@ -305,6 +311,23 @@ async def test_a_server_whose_tools_run_in_process_declares_no_group_and_serves_
     assert "/tool_sidecar/import_state" in {
         getattr(route, "path", None) for route in _server(_config()).setup_webserver().router.routes
     }
+
+
+def test_the_state_import_needs_the_runs_token_when_the_run_requires_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the Environment Server copies a session's tool state back, so the import needs the run's token, as the
+    seed, prepare and verify routes do."""
+    token = "fake-run-token-for-tests"
+    monkeypatch.setenv(RUN_TOKEN_ENV, token)
+    server = _server(_config())
+    app = server.setup_webserver()
+
+    guarded = server.setup_run_token_check(app, OmegaConf.create({"require_run_token": True}))
+
+    assert {TOOL_SIDECAR_IMPORT_STATE_PATH, PREPARE_SANDBOX_PATH, "/verify", "/close_session"} <= set(guarded)
+    host = TestClient(app)
+    assert host.post(TOOL_SIDECAR_IMPORT_STATE_PATH, json={}).status_code == 401
+    # With the token the call reaches the route, which refuses the empty body.
+    assert host.post(TOOL_SIDECAR_IMPORT_STATE_PATH, json={}, headers={RUN_TOKEN_HEADER: token}).status_code == 422
 
 
 class _ServerThatPrepares(SimpleResourcesServer):
