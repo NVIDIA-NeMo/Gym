@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Built-in canonical Nemotron OSWorld system prompts and response parser."""
+"""Built-in canonical Nemotron OSWorld system prompts and response parser.
+
+The fenced-code parser and coordinate projection adapt ``mm_agents/nvidia/nemotron_agent.py``
+from https://github.com/terrykong/OSWorld at commit
+5d8c93592be588ab8e9909bed82f3b480fd4f533 (Apache-2.0).
+"""
 
 from __future__ import annotations
 
@@ -190,7 +195,7 @@ def _simulate_hf_tools_system_prompt(system_prompt: str) -> str:
     return f"{system_prompt.strip()}\n\n{_render_hf_tools_preamble()}".strip()
 
 
-SYSTEM_PROMPT_THINKING_HF_TOOLS = _simulate_hf_tools_system_prompt("""
+SYSTEM_PROMPT_THINKING = _simulate_hf_tools_system_prompt("""
 You are a GUI agent. You are given an instruction, a screenshot of the screen and your previous interactions with the computer. You need to perform a series of actions to complete the task. The password of the computer is {password}.
 
 For each step:
@@ -203,7 +208,7 @@ For each step:
 - Do not declare failure merely because an action failed, the UI is unfamiliar, you are stuck, or the step budget is low. Once infeasibility is proven, call computer.terminate with status failure and put the evidence-based reason in answer. Do not fabricate success or install software or extensions unless the task permits it.
 """)
 
-SYSTEM_PROMPT_NON_THINKING_HF_TOOLS = _simulate_hf_tools_system_prompt("""
+SYSTEM_PROMPT_NON_THINKING = _simulate_hf_tools_system_prompt("""
 You are a GUI agent. You are given an instruction, a screenshot of the screen and your previous interactions with the computer. You need to perform a series of actions to complete the task. The password of the computer is {password}.
 
 For each step:
@@ -214,45 +219,6 @@ For each step:
 - Declare failure only when the screenshot and interaction history provide decisive evidence that the requested outcome is intrinsically infeasible in the current environment, such as unavailable required hardware, resource, account, or file; an unsupported required feature; contradictory requirements; or a hard permission or policy block.
 - Do not declare failure merely because an action failed, the UI is unfamiliar, you are stuck, or the step budget is low. Once infeasibility is proven, call computer.terminate with status failure and put the evidence-based reason in answer. Do not fabricate success or install software or extensions unless the task permits it.
 """)
-
-SYSTEM_PROMPT_THINKING_LEGACY = """
-You are a GUI agent. You are given an instruction, a screenshot of the screen and your previous interactions with the computer. You need to perform a series of actions to complete the task. The passoword of the computer is {password}.
-
-For each step, provide your response in this format:
-{thought}
-## Action:
-{action}
-## Code:
-{code}
-
-In the code section, the code should be either pyautogui code or one of the following functions wrapped in the code block:
-- {"name": "computer.wait", "description": "Make the computer wait for 20 seconds for installation, running code, etc.", "parameters": {"type": "object", "properties": {}, "required": []}}
-- {"name": "computer.terminate", "description": "Terminate the current task and report its completion status", "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": ["success", "failure"], "description": "The status of the task"}, "answer": {"type": "string", "description": "The answer of the task"}}, "required": ["status"]}}
-""".strip()
-
-SYSTEM_PROMPT_NON_THINKING_LEGACY = """
-You are a GUI agent. You are given an instruction, a screenshot of the screen and your previous interactions with the computer. You need to perform a series of actions to complete the task. The passoword of the computer is {password}.
-
-For each step, provide your response in this format:
-## Thought
-{thought}
-## Action:
-{action}
-## Code:
-{code}
-
-In the code section, the code should be either pyautogui code or one of the following functions wrapped in the code block:
-- {"name": "computer.wait", "description": "Make the computer wait for 20 seconds for installation, running code, etc.", "parameters": {"type": "object", "properties": {}, "required": []}}
-- {"name": "computer.terminate", "description": "Terminate the current task and report its completion status", "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": ["success", "failure"], "description": "The status of the task"}, "answer": {"type": "string", "description": "The answer of the task"}}, "required": ["status"]}}
-""".strip()
-
-SYSTEM_PROMPT_THINKING = SYSTEM_PROMPT_THINKING_HF_TOOLS
-SYSTEM_PROMPT_NON_THINKING = SYSTEM_PROMPT_NON_THINKING_HF_TOOLS
-
-TEXT_HISTORY_TEMPLATE = "## Thought:\n{thought}\n\n## Action:\n{action}\n"
-
-ASSISTANT_HISTORY_TEMPLATE_THINKING = "<think>\n{thought}\n</think>\n## Action:\n{action}\n"
-ASSISTANT_HISTORY_TEMPLATE_NON_THINKING = "## Thought:\n{thought}\n\n## Action:\n{action}\n"
 
 
 def _parse_xml_tool_call(input_string: str) -> tuple[str, str, dict[str, str]] | None:
@@ -284,7 +250,7 @@ def _py_string_literal(value: str) -> str:
     return repr(value)
 
 
-def _legacy_action_section(input_string: str) -> str:
+def _parse_action_section(input_string: str) -> str:
     action_match = re.search(
         r"^\s*##\s*Action\s*:?[ \t]*(.*?)(?=^\s*##|\Z)",
         input_string,
@@ -296,9 +262,9 @@ def _legacy_action_section(input_string: str) -> str:
 
 
 def _clean_action_text(action_text: str) -> str:
-    legacy_action = _legacy_action_section(action_text)
-    if legacy_action:
-        return legacy_action
+    action_section = _parse_action_section(action_text)
+    if action_section:
+        return action_section
     return action_text.strip()
 
 
@@ -1144,30 +1110,6 @@ def _is_loaded_pyautogui_name(node: ast.AST) -> bool:
     return isinstance(node, ast.Name) and node.id == "pyautogui" and isinstance(node.ctx, ast.Load)
 
 
-def _project_coordinates(
-    pyautogui_code_relative_coordinates,
-    screen_width,
-    screen_height,
-    coordinate_type="relative",
-    coordinate_normalizer: str = "new",
-):
-    if coordinate_normalizer == "legacy":
-        return project_coordinate_to_absolute_scale_legacy(
-            pyautogui_code_relative_coordinates,
-            screen_width=screen_width,
-            screen_height=screen_height,
-            coordinate_type=coordinate_type,
-        )
-    if coordinate_normalizer == "new":
-        return project_coordinate_to_absolute_scale(
-            pyautogui_code_relative_coordinates,
-            screen_width=screen_width,
-            screen_height=screen_height,
-            coordinate_type=coordinate_type,
-        )
-    raise ValueError(f"coordinate_normalizer must be one of: legacy, new; got {coordinate_normalizer!r}")
-
-
 def _parser_error_result(
     message: str,
     sections: dict[str, Any],
@@ -1177,125 +1119,18 @@ def _parser_error_result(
     return message, ["FAIL"], sections
 
 
-def _parse_response_to_cot_and_action_legacy(
-    response,
-    screen_size,
-    coordinate_type,
+def parse_response_to_cot_and_action(
+    response: dict[str, Any],
+    screen_size: tuple[int, int],
+    coordinate_type: str,
     thinking: bool,
-    coordinate_normalizer: str = "legacy",
-) -> tuple[str, list[str], dict]:
-    """Parse response including Thought (via <think> tags or ## Thought), Action and code block"""
-    logger.warning(f"Response: {response}")
-    input_string = response["content"].lstrip()
+) -> tuple[str, list[str], dict[str, Any]]:
+    """Parse a response into an action summary, commands, and response sections.
 
-    sections = {}
-    try:
-        if thinking:
-            if "reasoning_content" in response:
-                sections["thought"] = response["reasoning_content"].strip()
-            else:
-                sections["thought"] = response.get("reasoning", "").strip()
-            logger.info(f"Extracted thought (thinking): {sections['thought']}")
-            m = re.search(r"^##\s*Action\b", input_string, flags=re.MULTILINE)
-            if m:
-                input_string = input_string[m.start() :]
-        else:
-            thought = re.search(
-                r"^##\s*Thought\s*:?[\n\r]+(.*?)(?=^##\s*Action:|^##|\Z)",
-                input_string,
-                re.DOTALL | re.MULTILINE,
-            )
-            if thought:
-                sections["thought"] = thought.group(1).strip()
-            else:
-                sections["thought"] = ""
-
-            logger.info(f"Extracted thought (non-thinking): {sections['thought']}")
-
-        action_match = re.search(
-            r"^\s*##\s*Action\s*:?\s*[\n\r]+(.*?)(?=^\s*##|\Z)",
-            input_string,
-            re.DOTALL | re.MULTILINE,
-        )
-        if action_match:
-            action = action_match.group(1).strip()
-            sections["action"] = action.strip()
-
-        code_blocks = re.findall(
-            r"```(?:code|python)?\s*(.*?)\s*```",
-            input_string,
-            re.DOTALL | re.IGNORECASE,
-        )
-        if not code_blocks:
-            logger.error("No code blocks found in the input string")
-            return _parser_error_result(
-                f"<Error>: no code blocks found in the input string: {input_string}",
-                sections,
-            )
-
-        code_block = code_blocks[-1].strip()
-        sections["original_code"] = code_block
-
-        if "computer.wait" in code_block.lower():
-            sections["code"] = "WAIT"
-            return sections["action"], ["WAIT"], sections
-        elif "computer.terminate" in code_block.lower():
-            lower_block = code_block.lower()
-            if ("failure" in lower_block) or ("fail" in lower_block):
-                sections["code"] = "FAIL"
-                sections["status"] = "failure"
-                sections["termination_source"] = "model_explicit"
-                return code_block, ["FAIL"], sections
-            elif "success" in lower_block:
-                sections["code"] = "DONE"
-                sections["status"] = "success"
-                sections["termination_source"] = "model_explicit"
-                return code_block, ["DONE"], sections
-            else:
-                logger.error("Terminate action found but no specific status provided in code block")
-                return _parser_error_result(
-                    f"<Error>: terminate action found but no specific status provided in code block: {input_string}",
-                    sections,
-                )
-
-        corrected_code = code_block
-        sections["code"] = corrected_code
-        sections["code"] = _project_coordinates(
-            corrected_code,
-            screen_width=screen_size[0],
-            screen_height=screen_size[1],
-            coordinate_type=coordinate_type,
-            coordinate_normalizer=coordinate_normalizer,
-        )
-
-        if ("code" not in sections or sections["code"] is None or sections["code"] == "") or (
-            "action" not in sections or sections["action"] is None or sections["action"] == ""
-        ):
-            logger.error("Missing required action or code section")
-            return _parser_error_result(
-                f"<Error>: no code parsed: {input_string}",
-                sections,
-            )
-
-        return sections["action"], [sections["code"]], sections
-
-    except Exception as e:
-        error_message = (
-            f"<Error>: parsing response: {str(e)}\nTraceback:\n{traceback.format_exc()}\nInput string: {input_string}"
-        )
-        logger.exception(error_message)
-        return _parser_error_result(error_message, sections)
-
-
-def _parse_response_to_cot_and_action_new(
-    response,
-    screen_size,
-    coordinate_type,
-    thinking: bool,
-    coordinate_normalizer: str = "new",
-) -> tuple[str, list[str], dict]:
-    """Parse response including Thought (via <think> tags or ## Thought), Action and code block"""
-    logger.warning(f"Response: {response}")
+    ``coordinate_type`` is part of the shared harness parser signature; this parser
+    recognizes normalized coordinate pairs by their range.
+    """
+    response = _normalize_provider_reasoning_response(response)
     input_string = response["content"].lstrip()
 
     sections = {}
@@ -1333,17 +1168,15 @@ def _parse_response_to_cot_and_action_new(
                     "<Error>: pyautogui aliases and from-imports are not supported",
                     sections,
                 )
-            projected = _project_coordinates(
+            projected = _project_coordinate_to_absolute_scale(
                 sections["code"],
                 screen_width=screen_size[0],
                 screen_height=screen_size[1],
-                coordinate_type=coordinate_type,
-                coordinate_normalizer=coordinate_normalizer,
             )
             sections["code"] = projected
             return low_level_instruction, [projected], sections
 
-        action = _legacy_action_section(input_string)
+        action = _parse_action_section(input_string)
         if action:
             sections["action"] = action
 
@@ -1364,12 +1197,10 @@ def _parse_response_to_cot_and_action_new(
                         "<Error>: pyautogui aliases and from-imports are not supported",
                         sections,
                     )
-                projected = _project_coordinates(
+                projected = _project_coordinate_to_absolute_scale(
                     sections["code"],
                     screen_width=screen_size[0],
                     screen_height=screen_size[1],
-                    coordinate_type=coordinate_type,
-                    coordinate_normalizer=coordinate_normalizer,
                 )
                 sections["code"] = projected
                 return low_level_instruction, [projected], sections
@@ -1411,12 +1242,10 @@ def _parse_response_to_cot_and_action_new(
                 "<Error>: pyautogui aliases and from-imports are not supported",
                 sections,
             )
-        sections["code"] = _project_coordinates(
+        sections["code"] = _project_coordinate_to_absolute_scale(
             corrected_code,
             screen_width=screen_size[0],
             screen_height=screen_size[1],
-            coordinate_type=coordinate_type,
-            coordinate_normalizer=coordinate_normalizer,
         )
 
         if ("code" not in sections or sections["code"] is None or sections["code"] == "") or (
@@ -1438,193 +1267,17 @@ def _parse_response_to_cot_and_action_new(
         return _parser_error_result(error_message, sections)
 
 
-def _should_fallback_to_legacy_parser(
-    low_level_instruction: str,
-    pyautogui_actions: list[str],
-) -> bool:
-    return "<Error>" in low_level_instruction and (not pyautogui_actions or pyautogui_actions == ["FAIL"])
-
-
-def parse_response_to_cot_and_action(
-    response,
-    screen_size,
-    coordinate_type,
-    thinking: bool,
-    parser_mode: str = "",
-    coordinate_normalizer: str = "",
-    prompt_mode: str = "legacy",
-) -> tuple[str, list[str], dict]:
-    """Parse response including Thought (via <think> tags or ## Thought), Action and code block"""
-    response = _normalize_provider_reasoning_response(response)
-    if coordinate_normalizer == "":
-        coordinate_normalizer = "legacy" if parser_mode == "legacy" else "new"
-
-    if parser_mode == "legacy":
-        return _parse_response_to_cot_and_action_legacy(
-            response,
-            screen_size,
-            coordinate_type,
-            thinking=thinking,
-            coordinate_normalizer=coordinate_normalizer,
-        )
-
-    new_result = _parse_response_to_cot_and_action_new(
-        response,
-        screen_size,
-        coordinate_type,
-        thinking=thinking,
-        coordinate_normalizer=coordinate_normalizer,
-    )
-    if parser_mode != "new_with_legacy_fallback" or prompt_mode != "legacy":
-        return new_result
-
-    low_level_instruction, pyautogui_actions, sections = new_result
-    if not _should_fallback_to_legacy_parser(
-        low_level_instruction,
-        pyautogui_actions,
-    ):
-        return new_result
-
-    legacy_result = _parse_response_to_cot_and_action_legacy(
-        response,
-        screen_size,
-        coordinate_type,
-        thinking=thinking,
-        coordinate_normalizer=coordinate_normalizer,
-    )
-    legacy_low_level_instruction, legacy_pyautogui_actions, legacy_sections = legacy_result
-    if _should_fallback_to_legacy_parser(
-        legacy_low_level_instruction,
-        legacy_pyautogui_actions,
-    ):
-        return new_result
-
-    legacy_sections["parser_fallback"] = "legacy"
-    legacy_sections["parser_primary_error"] = low_level_instruction
-    return legacy_result
-
-
-def project_coordinate_to_absolute_scale_legacy(
-    pyautogui_code_relative_coordinates,
-    screen_width,
-    screen_height,
-    coordinate_type="relative",
-):
+def _project_coordinate_to_absolute_scale(
+    pyautogui_code_relative_coordinates: str,
+    *,
+    screen_width: int,
+    screen_height: int,
+) -> str:
     """
     Convert the relative coordinates in the pyautogui code to absolute coordinates based on the logical screen size.
     """
 
-    def _coordinate_projection(x, y, screen_width, screen_height, coordinate_type):
-        if x <= 1.0 and y <= 1.0:
-            return int(round(x * screen_width)), int(round(y * screen_height))
-        else:
-            return int(round(x)), int(round(y))
-
-    pattern = r"(pyautogui\.\w+\([^\)]*\))"
-    matches = re.findall(pattern, pyautogui_code_relative_coordinates)
-
-    new_code = pyautogui_code_relative_coordinates
-
-    for full_call in matches:
-        func_name_pattern = r"(pyautogui\.\w+)\((.*)\)"
-        func_match = re.match(func_name_pattern, full_call, re.DOTALL)
-        if not func_match:
-            continue
-
-        func_name = func_match.group(1)
-        args_str = func_match.group(2)
-
-        try:
-            parsed = ast.parse(f"func({args_str})").body[0].value
-            parsed_args = parsed.args
-            parsed_keywords = parsed.keywords
-
-        except SyntaxError:
-            return pyautogui_code_relative_coordinates
-
-        function_parameters = {
-            "click": ["x", "y", "clicks", "interval", "button", "duration", "pause"],
-            "rightClick": ["x", "y", "duration", "tween", "pause"],
-            "middleClick": ["x", "y", "duration", "tween", "pause"],
-            "doubleClick": ["x", "y", "interval", "button", "duration", "pause"],
-            "tripleClick": ["x", "y", "interval", "button", "duration", "pause"],
-            "moveTo": ["x", "y", "duration", "tween", "pause"],
-            "dragTo": ["x", "y", "duration", "button", "mouseDownUp", "pause"],
-        }
-
-        func_base_name = func_name.split(".")[-1]
-
-        param_names = function_parameters.get(func_base_name, [])
-
-        args = {}
-        for idx, arg in enumerate(parsed_args):
-            if idx < len(param_names):
-                param_name = param_names[idx]
-                arg_value = ast.literal_eval(arg)
-                args[param_name] = arg_value
-
-        try:
-            for kw in parsed_keywords:
-                param_name = kw.arg
-                arg_value = ast.literal_eval(kw.value)
-                args[param_name] = arg_value
-        except Exception as e:
-            logger.error(f"Error parsing keyword arguments: {e}")
-            return pyautogui_code_relative_coordinates
-
-        updated = False
-        if "x" in args and "y" in args:
-            try:
-                x_rel = float(args["x"])
-                y_rel = float(args["y"])
-                x_abs, y_abs = _coordinate_projection(x_rel, y_rel, screen_width, screen_height, coordinate_type)
-                args["x"] = x_abs
-                args["y"] = y_abs
-                updated = True
-            except ValueError:
-                pass
-
-        if updated:
-            reconstructed_args = []
-            for idx, param_name in enumerate(param_names):
-                if param_name in args:
-                    arg_value = args[param_name]
-                    if isinstance(arg_value, str):
-                        arg_repr = f"'{arg_value}'"
-                    else:
-                        arg_repr = str(arg_value)
-                    reconstructed_args.append(arg_repr)
-                else:
-                    break
-
-            used_params = set(param_names[: len(reconstructed_args)])
-            for kw in parsed_keywords:
-                if kw.arg not in used_params:
-                    arg_value = args[kw.arg]
-                    if isinstance(arg_value, str):
-                        arg_repr = f"{kw.arg}='{arg_value}'"
-                    else:
-                        arg_repr = f"{kw.arg}={arg_value}"
-                    reconstructed_args.append(arg_repr)
-
-            new_args_str = ", ".join(reconstructed_args)
-            new_full_call = f"{func_name}({new_args_str})"
-            new_code = new_code.replace(full_call, new_full_call)
-
-    return new_code
-
-
-def project_coordinate_to_absolute_scale(
-    pyautogui_code_relative_coordinates,
-    screen_width,
-    screen_height,
-    coordinate_type="relative",
-):
-    """
-    Convert the relative coordinates in the pyautogui code to absolute coordinates based on the logical screen size.
-    """
-
-    def _coordinate_projection(x, y, screen_width, screen_height, coordinate_type):
+    def _coordinate_projection(x, y):
         if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
             projected_x = int(round(x * (screen_width - 1)))
             projected_y = int(round(y * (screen_height - 1)))
@@ -1695,7 +1348,7 @@ def project_coordinate_to_absolute_scale(
             try:
                 x_rel = float(args["x"])
                 y_rel = float(args["y"])
-                x_abs, y_abs = _coordinate_projection(x_rel, y_rel, screen_width, screen_height, coordinate_type)
+                x_abs, y_abs = _coordinate_projection(x_rel, y_rel)
                 args["x"] = x_abs
                 args["y"] = y_abs
                 updated = True
@@ -1730,18 +1383,3 @@ def project_coordinate_to_absolute_scale(
             new_code = new_code.replace(full_call, new_full_call)
 
     return new_code
-
-
-def transform_action_to_code_block(action):
-    if any(
-        keyword in action
-        for keyword in [
-            "computer.terminate",
-            "computer.wait",
-            "browser.select_option",
-            "browser.clear",
-        ]
-    ):
-        return f"```code\n{action}\n```"
-    else:
-        return f"```python\n{action}\n```"

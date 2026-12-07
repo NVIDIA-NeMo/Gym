@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from typing import Any, Literal
 
@@ -14,11 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 FEEDBACK_SCHEMA_VERSION = "command_execution_feedback.v1"
-PROTOCOL_ENV = "CUA_AGENT_EXECUTION_PROTOCOL"
-PROTOCOL_LEGACY = "legacy_v1"
-PROTOCOL_FEEDBACK = "feedback_v2"
-CONTRACT_LEGACY = "legacy_none"
-MAX_FAILURES_ENV = "CUA_MAX_IDENTICAL_COMMAND_FAILURES"
 
 ExecutionStatus = Literal[
     "success",
@@ -62,30 +56,6 @@ class CommandExecutionFeedback(BaseModel):
     model_command_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     truncated: bool = False
     consecutive_identical_failure_count: int = Field(default=0, ge=0)
-
-
-def agent_execution_protocol() -> str:
-    protocol = os.environ.get(PROTOCOL_ENV, PROTOCOL_LEGACY).strip() or PROTOCOL_LEGACY
-    if protocol not in {PROTOCOL_LEGACY, PROTOCOL_FEEDBACK}:
-        raise ValueError(f"{PROTOCOL_ENV} must be {PROTOCOL_LEGACY!r} or {PROTOCOL_FEEDBACK!r}, got {protocol!r}")
-    return protocol
-
-
-def feedback_enabled(protocol: str | None = None) -> bool:
-    return (protocol or agent_execution_protocol()) == PROTOCOL_FEEDBACK
-
-
-def execution_feedback_contract(protocol: str | None = None) -> str:
-    return FEEDBACK_SCHEMA_VERSION if feedback_enabled(protocol) else CONTRACT_LEGACY
-
-
-def max_identical_command_failures() -> int:
-    raw = os.environ.get(MAX_FAILURES_ENV, "5")
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 5
-    return max(1, value)
 
 
 def command_sha256(command: str) -> str:
@@ -194,26 +164,6 @@ def normalize_execution_result(
     )
 
 
-def feedback_for_exception(
-    model_command: str,
-    exc: BaseException,
-    *,
-    status: ExecutionStatus = "transport_error",
-) -> CommandExecutionFeedback:
-    message, truncated = _cap_utf8(sanitize_text(str(exc)), 512)
-    return CommandExecutionFeedback(
-        success=False,
-        status=status,
-        returncode=None,
-        stdout="",
-        stderr="",
-        message=message,
-        model_command_sha256=command_sha256(model_command),
-        truncated=truncated,
-        consecutive_identical_failure_count=0,
-    )
-
-
 def _escaped_compact_json(feedback: CommandExecutionFeedback) -> str:
     payload = feedback.model_dump(mode="json")
     body = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
@@ -251,31 +201,3 @@ def render_feedback_text(feedback: CommandExecutionFeedback) -> str:
 
 def render_feedback_batch(feedbacks: list[CommandExecutionFeedback]) -> str:
     return "\n".join(render_feedback_text(feedback) for feedback in feedbacks)
-
-
-class RepeatedCommandFailureTracker:
-    """Track consecutive identical parsed-command failures."""
-
-    def __init__(self, max_failures: int | None = None) -> None:
-        self.max_failures = max_failures or max_identical_command_failures()
-        self.last_failed_sha: str | None = None
-        self.last_failed_count = 0
-
-    def reset(self) -> None:
-        self.last_failed_sha = None
-        self.last_failed_count = 0
-
-    def update(self, feedback: CommandExecutionFeedback) -> tuple[CommandExecutionFeedback, bool]:
-        if feedback.success:
-            self.reset()
-            return feedback, False
-        if feedback.model_command_sha256 == self.last_failed_sha:
-            count = self.last_failed_count + 1
-        else:
-            count = 1
-        self.last_failed_sha = feedback.model_command_sha256
-        self.last_failed_count = count
-        data = feedback.model_dump(mode="json")
-        data["consecutive_identical_failure_count"] = count
-        updated = CommandExecutionFeedback.model_validate(data)
-        return updated, count >= self.max_failures
