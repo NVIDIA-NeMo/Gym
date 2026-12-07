@@ -14,9 +14,8 @@ artifacts.
 through the committed entry
 [`environments/harbor/terminal_bench_science`](../../environments/harbor/terminal_bench_science/README.md),
 as Terminal-Bench 4's mini-SWE preset does. `terminal_bench_science/resources_server`
-(`resources_server/codex.yaml`), its other Codex preset and its deprecated `/run` preset
-(`miniswe_legacy_agent`), all in `resources_server/`, reuse the pinned
-Harbor-package runtime in
+(`codex.yaml`), its other Codex preset and its deprecated `/run` preset
+(`miniswe_legacy_agent`) reuse the pinned Harbor-package runtime in
 [`resources_servers/terminal_bench_4`](../../resources_servers/terminal_bench_4/README.md); only
 the dataset pin, the task images and the run directories differ from Terminal-Bench 4. The
 sections from [Dataset pin](#dataset-pin) through [Compose tasks](#compose-tasks) describe that
@@ -177,7 +176,7 @@ The longest verifiers are `linked-cell-suppression` (12000 seconds) and `leaky-b
 The verifier sandbox denies all egress. Some verifier settings deliberately differ from the
 packages; see [Deviations from the packages](#deviations-from-the-packages).
 
-`resources_server/resources.yaml` keeps the Terminal-Bench 4 deployment settings:
+`resources.yaml` keeps the Terminal-Bench 4 deployment settings:
 
 - OpenSandbox credentials, set with `OPENSANDBOX_DOMAIN` and `OPENSANDBOX_API_KEY`, or
   `++tbsci_split_sandbox_endpoints=true` with the split CPU/GPU variables.
@@ -196,7 +195,7 @@ trial creates carries it: agent, verifier, Compose services and the EFS log help
 ### Deviations from the packages
 
 Gym reads every pinned `task.toml` unchanged. The settings below differ from what a package
-declares, or from what Harbor does with it on Docker. Each is set in `resources_server/resources.yaml` and
+declares, or from what Harbor does with it on Docker. Each is set in `resources.yaml` and
 reported: an applied verifier timeout is recorded in the trial's diagnostics as
 `verifier_timeout_override`.
 
@@ -398,7 +397,7 @@ How the profile runs:
 
 ### `/run` profile
 
-`terminal_bench_science/miniswe_legacy_agent` (`resources_server/miniswe_legacy_agent.yaml`), a run preset of
+`terminal_bench_science/miniswe_legacy_agent` (`miniswe_legacy_agent.yaml`), a run preset of
 `terminal_bench_science/resources_server`, is deprecated. It keeps
 the previous profile unchanged: [`miniswe_sandboxed_agent`](../../responses_api_agents/miniswe_sandboxed_agent/README.md)
 over the `legacy_agent` `/run` relay of the resources server, on identity rows (`prepare.py`,
@@ -413,7 +412,7 @@ compare their scores as the same measurement. `data/example.jsonl` and
 
 ### Codex in the task sandbox
 
-`terminal_bench_science/resources_server` (`resources_server/codex.yaml`) runs the Codex CLI inside each task sandbox
+`terminal_bench_science/resources_server` (`codex.yaml`) runs the Codex CLI inside each task sandbox
 through [`codex_agent`](../../responses_api_agents/codex_agent/README.md), composed with the
 resources server and `single_agent_turn_legacy`, which seeds both, closes Codex before grading,
 then closes the resources session. The resources server lends the task sandbox through
@@ -454,7 +453,7 @@ gym eval prepare --benchmark terminal_bench_science/resources_server \
 
 ### Codex with DeepSeek V4.1 Flash
 
-`resources_server/codex_deepseek_flash.yaml` is the run config for the leaderboard's DeepSeek V4.1 Flash / Codex /
+`codex_deepseek_flash.yaml` is the run config for the leaderboard's DeepSeek V4.1 Flash / Codex /
 effort max row with a self-hosted model: Codex `0.154.0` with no model catalog, effort `max` and
 the full 8-hour budget. Sampling and output limits belong to the chat-completions server; Codex
 sends none.
@@ -489,7 +488,7 @@ file with `--config` and no `--model-type`:
 
 ```sh
 export POLICY_API_KEY=...  # any string if the server has no auth
-gym eval run --config benchmarks/terminal_bench_science/resources_server/codex_deepseek_flash.yaml \
+gym eval run --config benchmarks/terminal_bench_science/codex_deepseek_flash.yaml \
   --split benchmark --model-url http://SERVER_HOST:PORT/v1 \
   --output results/tbsci-deepseek/rollouts.jsonl --concurrency 8 ++default_host=GYM_HOST_IP
 ```

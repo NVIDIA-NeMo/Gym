@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from nemo_gym.environment.assets import asset_config_path
-from nemo_gym.environment.catalog_renames import MOVED_RUN_PRESETS, RENAMED_CATALOG_NAMES
+from nemo_gym.environment.catalog_renames import RENAMED_CATALOG_NAMES
 from nemo_gym.environment.comparison import resolve_benchmark_reward_metric
 from nemo_gym.environment.registry import EnvironmentCatalogEntry, discover_environment_catalog, resolve_catalog_entry
 
@@ -52,18 +52,10 @@ def test_every_old_name_still_selects_a_config(catalog_kinds: dict[str, str]) ->
         # A harness's config that is now a run preset keeps running under its old name.
         ("swebench/verified/opencode_legacy_agent", "swebench/verified/opencode_legacy_agent.yaml"),
         ("deepsearchqa/configs/deepsearchqa_cline", "deepsearchqa/configs/deepsearchqa_cline.yaml"),
-        # A run preset that moved into its catalog entry's folder keeps running under its old name.
-        (
-            "terminal_bench_science/miniswe_legacy_agent",
-            "terminal_bench_science/resources_server/miniswe_legacy_agent.yaml",
-        ),
-        (
-            "terminal_bench_science/codex_deepseek_flash",
-            "terminal_bench_science/resources_server/codex_deepseek_flash.yaml",
-        ),
-        # An old name for its taskset's default config selects that config, at its new path if it moved.
+        ("terminal_bench_science/miniswe_legacy_agent", "terminal_bench_science/miniswe_legacy_agent.yaml"),
+        # An old name for its taskset's default config selects that config.
         ("deepswe/opencode", "deepswe/opencode.yaml"),
-        ("terminal_bench_science/codex", "terminal_bench_science/resources_server/codex.yaml"),
+        ("terminal_bench_science/codex", "terminal_bench_science/codex.yaml"),
     ],
 )
 def test_an_old_name_selects_the_config_it_selected_before(old: str, config: str) -> None:
@@ -94,15 +86,8 @@ def test_terminal_bench_science_routes_are_separate_entries(catalog: tuple[Envir
         "terminal_bench_science/miniswe_legacy_agent": benchmark_dir / "resources_server" / "manifest.yaml",
     }
     assert (
-        Path(asset_config_path("benchmark", "terminal_bench_science/resources_server"))
-        == benchmark_dir / "resources_server" / "codex.yaml"
+        Path(asset_config_path("benchmark", "terminal_bench_science/resources_server")) == benchmark_dir / "codex.yaml"
     )
-
-
-def test_every_moved_run_preset_left_its_old_path_and_is_selected_by_its_new_name() -> None:
-    for old, new in MOVED_RUN_PRESETS.items():
-        assert not (REPO_ROOT / "benchmarks" / f"{old}.yaml").exists(), f"`{old}` still has a config at its old path"
-        assert Path(asset_config_path("benchmark", new)) == (REPO_ROOT / "benchmarks" / f"{new}.yaml").resolve()
 
 
 def test_every_old_name_resolves_to_its_replacements_manifest(catalog: tuple[EnvironmentCatalogEntry, ...]) -> None:
