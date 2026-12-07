@@ -1737,34 +1737,65 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         # A previous attempt's transcript must never stand in for this run's export.
         results_local_fpath.unlink(missing_ok=True)
         session_env = {"XDG_DATA_HOME": remote_data_home} if remote_data_home is not None else None
+        export_operation = "opencode.session_list"
         try:
             session_list_result = await sandbox.exec(
                 command='export PATH="$HOME/.opencode/bin:$PATH" && opencode session list --format json',
                 env=session_env,
                 timeout_s=self.config.sandbox_timeout,
             )
-        except NgFailureEvent:
-            raise
-        except Exception as exc:
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.session_list",
-                failure_reason="Failed to list OpenCode sessions",
-            ) from exc
-        if session_list_result.return_code != 0 or session_list_result.error_type is not None:
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.session_list",
-                failure_reason=command_failure_reason("Failed to list OpenCode sessions", session_list_result)
-                + "; "
-                + command_failure_reason("Preceding OpenCode install-and-run command", result),
+            if session_list_result.return_code != 0 or session_list_result.error_type is not None:
+                raise RuntimeError(command_failure_reason("Failed to list OpenCode sessions", session_list_result))
+            try:
+                session_id = _extract_opencode_session_id(session_list_result.stdout or "")
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    command_failure_reason(f"Could not parse OpenCode session list: {exc}", session_list_result)
+                ) from exc
+
+            export_operation = "opencode.export"
+            export_result = await sandbox.exec(
+                command=(
+                    'export PATH="$HOME/.opencode/bin:$PATH" '
+                    f"&& opencode export {quote(session_id)} > {quote(export_remote_fpath)}"
+                ),
+                env=session_env,
+                timeout_s=self.config.sandbox_timeout,
             )
-        try:
-            session_id = _extract_opencode_session_id(session_list_result.stdout or "")
-        except (ValueError, TypeError) as exc:
-            reason = command_failure_reason(f"Could not parse OpenCode session list: {exc}", session_list_result)
+            if export_result.return_code != 0 or export_result.error_type is not None:
+                raise RuntimeError(
+                    command_failure_reason(f"Failed to export OpenCode session {session_id}", export_result)
+                )
+            if self.config.debug:
+                print("Export stdout:\n", export_result.stdout, file=sys.stderr)
+                print("Export stderr:\n", export_result.stderr, file=sys.stderr)
+                print(f"Downloading results from {export_remote_fpath} to {results_local_fpath}", file=sys.stderr)
+
+            export_operation = "opencode.download"
+            await sandbox.download(export_remote_fpath, results_local_fpath)
+            if not results_local_fpath.is_file():
+                raise FileNotFoundError(f"OpenCode export was not downloaded to {results_local_fpath}")
+            export_operation = "opencode.capture"
+            opencode_export = json.loads(results_local_fpath.read_text())
+            if (
+                not isinstance(opencode_export, dict)
+                or not isinstance(opencode_export.get("messages"), list)
+                or not opencode_export["messages"]
+                or not any(
+                    isinstance(message, dict)
+                    and isinstance(message.get("info"), dict)
+                    and message["info"].get("role") == "assistant"
+                    for message in opencode_export["messages"]
+                )
+            ):
+                raise ValueError(f"OpenCode export at {results_local_fpath} had no assistant messages or was invalid")
+        except Exception as exc:
+            # Export is best effort: SWE verifiers can grade the sandbox files without a transcript.
+            # Cancellation remains fatal; CancelledError inherits BaseException, not Exception.
+            results_local_fpath.unlink(missing_ok=True)
+            reason = f"{export_operation} failed: {type(exc).__name__}: {str(exc)[:1200]}; " + command_failure_reason(
+                "Preceding OpenCode install-and-run command", result
+            )
             LOGGER.warning("%s; continuing to verification without an exported transcript", reason)
             opencode_finished = "OpenCode run finished" in stdout_parts[-1]
             self._sandbox_id_to_run_result[request.cookies["sandbox_id"]] = {
@@ -1780,8 +1811,10 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 "opencode_finished": opencode_finished,
                 "opencode_runtime": opencode_runtime,
                 "opencode_attachment_count": len(attachments),
-                "opencode_session_list_error": reason,
+                "opencode_export_error": reason,
             }
+            if export_operation == "opencode.session_list":
+                self._sandbox_id_to_run_result[request.cookies["sandbox_id"]]["opencode_session_list_error"] = reason
             return NeMoGymResponse(
                 id=f"resp_{uuid4().hex}",
                 created_at=int(time()),
@@ -1791,84 +1824,6 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 tool_choice=body.tool_choice,
                 tools=body.tools,
                 parallel_tool_calls=body.parallel_tool_calls,
-            )
-        try:
-            export_result = await sandbox.exec(
-                command=(
-                    'export PATH="$HOME/.opencode/bin:$PATH" '
-                    f"&& opencode export {quote(session_id)} > {quote(export_remote_fpath)}"
-                ),
-                env=session_env,
-                timeout_s=self.config.sandbox_timeout,
-            )
-        except NgFailureEvent:
-            raise
-        except Exception as exc:
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.export",
-                failure_reason=f"Failed to export OpenCode session {session_id}",
-            ) from exc
-        if export_result.return_code != 0 or export_result.error_type is not None:
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.export",
-                failure_reason=command_failure_reason(
-                    f"Failed to export OpenCode session {session_id}", export_result
-                ),
-            )
-        if self.config.debug:
-            print("Export stdout:\n", export_result.stdout, file=sys.stderr)
-            print("Export stderr:\n", export_result.stderr, file=sys.stderr)
-
-        if self.config.debug:
-            print(f"Downloading results from {export_remote_fpath} to {results_local_fpath}", file=sys.stderr)
-        try:
-            await sandbox.download(export_remote_fpath, results_local_fpath)
-        except NgFailureEvent:
-            raise
-        except Exception as exc:
-            results_local_fpath.unlink(missing_ok=True)
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.download",
-                failure_reason=f"Failed to download OpenCode export to {results_local_fpath}",
-            ) from exc
-        if not results_local_fpath.is_file():
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.download",
-                failure_reason=f"OpenCode export was not downloaded to {results_local_fpath}",
-            )
-        try:
-            opencode_export = json.loads(results_local_fpath.read_text())
-        except (OSError, ValueError) as exc:
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.capture",
-                failure_reason=f"Failed to read OpenCode export from {results_local_fpath}",
-            ) from exc
-        if (
-            not isinstance(opencode_export, dict)
-            or not isinstance(opencode_export.get("messages"), list)
-            or not opencode_export["messages"]
-            or not any(
-                isinstance(message, dict)
-                and isinstance(message.get("info"), dict)
-                and message["info"].get("role") == "assistant"
-                for message in opencode_export["messages"]
-            )
-        ):
-            raise NgFailureEvent(
-                boundary="harness",
-                failure_kind=AGENT_ROUTE_FAILED,
-                operation="opencode.capture",
-                failure_reason=f"OpenCode export at {results_local_fpath} had no assistant messages or was invalid",
             )
 
         observations = None
@@ -2137,12 +2092,10 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 )
             )
             # SWE verifiers can still grade the sandbox's files without an exported transcript.
-            session_list_parse_failed = bool(run_result.get("opencode_session_list_error"))
-            if (
-                not run_result.get("opencode_export_found")
-                and not confirmed_agent_oom
-                and not session_list_parse_failed
-            ):
+            export_failed = bool(
+                run_result.get("opencode_export_error") or run_result.get("opencode_session_list_error")
+            )
+            if not run_result.get("opencode_export_found") and not confirmed_agent_oom and not export_failed:
                 raise NgFailureEvent(
                     boundary="harness",
                     failure_kind=AGENT_ROUTE_FAILED,
@@ -2159,7 +2112,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     self.config.execution_failure_reward_zero
                     and run_result.get("opencode_failed", False)
                     and not confirmed_agent_oom
-                    and not session_list_parse_failed
+                    and not export_failed
                 ),
             )
         finally:
