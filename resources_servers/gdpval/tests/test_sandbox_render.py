@@ -12,10 +12,11 @@ from unittest.mock import MagicMock
 import pytest
 from openpyxl import Workbook
 
+from environment_servers.gdpval import task_sandbox
+from environment_servers.gdpval.app import GDPValResourcesServerConfig, GDPValWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.sandbox import SandboxExecResult
-from resources_servers.gdpval import setup_libreoffice, task_sandbox
-from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig
+from resources_servers.gdpval import setup_libreoffice
 from resources_servers.gdpval.preconvert import resolve_pdf_provenance
 
 
@@ -239,6 +240,6 @@ def test_a_sandbox_command_skips_the_host_libreoffice_install_even_in_comparison
         sandbox_libreoffice_command=["libreoffice"],
     )
 
-    GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    GDPValWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
     ensure.assert_not_called()

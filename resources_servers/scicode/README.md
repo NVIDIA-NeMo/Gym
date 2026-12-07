@@ -1,5 +1,7 @@
 # SciCode Resources Server
 
+The Resources Server forwards each answer to its grading Environment Server. Existing local interpreters, pinned dependencies, and remote sandbox images are selected by the same settings. Local interpreters and reference data must be available on the same host.
+
 Verifies multi-step scientific code generation on the
 [SciCode](https://huggingface.co/datasets/SciCode1/SciCode) benchmark. The agent submits the code it
 generated for each sub-step; this server executes each sub-step's accumulated code against

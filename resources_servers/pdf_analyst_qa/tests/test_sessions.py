@@ -13,6 +13,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
+from environment_servers.pdf_analyst_qa.app import (
+    PdfAnalystQaResourcesServerConfig,
+    PdfAnalystQaVerifyRequest,
+    PdfAnalystQaWorkspaces,
+    _SessionState,
+)
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import EpisodeId, TaskId
@@ -23,13 +29,8 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionRequest,
 )
 from nemo_gym.verification import exercise_verifier_fixture
-from resources_servers.pdf_analyst_qa.app import (
-    VERIFIER_FIXTURE,
-    PdfAnalystQaResourcesServer,
-    PdfAnalystQaResourcesServerConfig,
-    PdfAnalystQaVerifyRequest,
-    _SessionState,
-)
+from resources_servers.pdf_analyst_qa.app import VERIFIER_FIXTURE
+from resources_servers.pdf_analyst_qa.app import PdfAnalystQaResourcesServer as PublicResourcesServer
 from resources_servers.pdf_analyst_qa.documents import DOCUMENT_MANIFEST_PATH, MountedDocumentsConfig
 from resources_servers.pdf_analyst_qa.task_data import PdfAnalystQaTask, PdfAnalystQaTaskRow
 
@@ -38,7 +39,7 @@ EXAMPLE_ROW = json.loads((Path(__file__).resolve().parents[1] / "data/example/gy
 TASK_DATA = {key: value for key, value in EXAMPLE_ROW.items() if key not in {"agent_ref", "responses_create_params"}}
 TASK_ID = "task_111111111111111111111111"
 WORKSPACE_ID = "workspace_111111111111111111111111"
-START_SANDBOX = PdfAnalystQaResourcesServer._start_sandbox
+START_SANDBOX = PdfAnalystQaWorkspaces._start_sandbox
 
 
 def request():
@@ -104,7 +105,7 @@ def server(monkeypatch):
     )
     client = MagicMock()
     client.global_config_dict = {}
-    result = PdfAnalystQaResourcesServer.model_construct(config=config, server_client=client)
+    result = PdfAnalystQaWorkspaces.model_construct(config=config, server_client=client)
     sandboxes = []
 
     async def start(server, state, body):
@@ -117,9 +118,9 @@ def server(monkeypatch):
         state.sandbox = sandbox
         sandboxes.append(sandbox)
 
-    monkeypatch.setattr(PdfAnalystQaResourcesServer, "_start_sandbox", start)
+    monkeypatch.setattr(PdfAnalystQaWorkspaces, "_start_sandbox", start)
     monkeypatch.setattr(
-        "resources_servers.pdf_analyst_qa.app.sandbox_server_url", lambda *_args, **_kwargs: "http://127.0.0.1:8000"
+        "environment_servers.pdf_analyst_qa.app.sandbox_server_url", lambda *_args, **_kwargs: "http://127.0.0.1:8000"
     )
     return result, sandboxes
 
@@ -218,7 +219,9 @@ async def test_failed_agent_response_scores_only_failures_gym_verifies(server, o
     assert (result.reward, result.evaluation_completed, result.mask_sample) == (0.0, scored, not scored)
     assert result.failure_kind == (outcome["failure_kind"] if scored else "pdf_analyst_qa:agent_response_failed")
     assert result.semantic_correct is None and result.format_compliant is None
-    metrics = resource.compute_metrics([[{"reward": 1.0, "evaluation_completed": True}, result.model_dump()]])
+    metrics = PublicResourcesServer.compute_metrics(
+        resource, [[{"reward": 1.0, "evaluation_completed": True}, result.model_dump()]]
+    )
     assert metrics["pdf_analyst_qa/scored_rollouts"] == (2 if scored else 1)
     assert metrics["pdf_analyst_qa/accuracy"] == (0.5 if scored else 1.0)
 
@@ -252,7 +255,7 @@ async def test_cancelled_initialization_releases_partial_allocation(server, monk
         started.set()
         await wait.wait()
 
-    monkeypatch.setattr(PdfAnalystQaResourcesServer, "_start_sandbox", hang)
+    monkeypatch.setattr(PdfAnalystQaWorkspaces, "_start_sandbox", hang)
     pending = asyncio.create_task(resource.seed_session(request(), seed()))
     await started.wait()
     pending.cancel()
@@ -323,7 +326,7 @@ async def test_verifier_fixture_covers_reference_and_format_variants():
 
 @pytest.mark.asyncio
 async def test_provider_spec_stages_as_root_and_lends_selected_view(server, monkeypatch):
-    from resources_servers.pdf_analyst_qa import app
+    from environment_servers.pdf_analyst_qa import app
 
     resource, _ = server
     resource.config.sandbox_request_cpu = 0.75
@@ -381,7 +384,7 @@ async def test_provider_spec_stages_as_root_and_lends_selected_view(server, monk
     [("network_policy", {"defaultAction": "allow"}), ("resource_requests", {"cpu": 1})],
 )
 async def test_preconfigured_managed_sandbox_option_is_rejected(server, monkeypatch, option, value):
-    from resources_servers.pdf_analyst_qa import app
+    from environment_servers.pdf_analyst_qa import app
 
     resource, _ = server
     resource.config.sandbox_config = {"provider_options": {option: value}}

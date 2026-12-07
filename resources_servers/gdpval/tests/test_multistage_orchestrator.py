@@ -840,8 +840,8 @@ class TestMaterializedInputs:
     """A multistage run's stage rows pair with its rollouts for ``gym eval reverify``."""
 
     def test_reverify_pairs_every_stage_and_forwards_its_identity(self, tmp_path: Path) -> None:
+        from environment_servers.gdpval.app import GDPValVerifyRequest
         from nemo_gym.eval.rollout_reverification import _build_verify_payload, _yield_inputs_and_rollouts_paired
-        from resources_servers.gdpval.app import GDPValVerifyRequest
 
         rows = _materialized_rows(["t0", "t1"])
         assignment = {"t0": "a", "t1": "a"}
@@ -4620,7 +4620,7 @@ class TestCachedDeliverableReuse:
     async def test_a_resume_judges_a_repairable_terminal_failure_again_without_dispatching(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_class: str
     ) -> None:
-        from resources_servers.gdpval.app import _gdpval_failure
+        from environment_servers.gdpval.app import _gdpval_failure
 
         with pytest.raises(RuntimeError, match="rejected on coverage"):
             await self._run_two_stages(
@@ -4644,7 +4644,7 @@ class TestCachedDeliverableReuse:
     async def test_a_resume_leaves_other_terminal_failures_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_class: str
     ) -> None:
-        from resources_servers.gdpval.app import _gdpval_failure
+        from environment_servers.gdpval.app import _gdpval_failure
 
         with pytest.raises(RuntimeError, match="rejected on coverage"):
             await self._run_two_stages(
@@ -4850,7 +4850,7 @@ class TestGDPValFailures:
     async def test_a_failure_is_not_retried_and_a_strict_stage_cannot_advance_past_it(
         self, failure_class: str
     ) -> None:
-        from resources_servers.gdpval.app import _gdpval_failure
+        from environment_servers.gdpval.app import _gdpval_failure
 
         task_ids = [f"t{i}" for i in range(10)]
         config = parse_multistage_config(
@@ -4970,9 +4970,9 @@ async def _stirrup_wall_time_verify_result(row: Mapping[str, Any], reference_roo
     The response is the one Stirrup builds from the runner's partial report: ``incomplete``, the tool turns completed
     so far, and ``stop_reason: wall_time``. The verify result comes from the server's own wall-time branch.
     """
+    from environment_servers.gdpval.app import GDPValResourcesServerConfig, GDPValVerifyRequest, GDPValWorkspaces
     from nemo_gym.client import ServerClient
     from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-    from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig, GDPValVerifyRequest
 
     response = NeMoGymResponse(
         id=f"stirrup-{row[TASK_INDEX_KEY_NAME]}",
@@ -5001,7 +5001,7 @@ async def _stirrup_wall_time_verify_result(row: Mapping[str, Any], reference_roo
         finished = reference_root / reference_id / f"task_{row['task_id']}" / "repeat_1"
         finished.mkdir(parents=True, exist_ok=True)
         (finished / "finish_params.json").write_text("{}")
-    server = GDPValResourcesServer(
+    server = GDPValWorkspaces(
         config=GDPValResourcesServerConfig(
             host="0.0.0.0",
             port=8080,

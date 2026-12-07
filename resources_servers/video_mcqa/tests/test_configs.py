@@ -8,11 +8,11 @@ import pytest
 from omegaconf import OmegaConf
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
+from environment_servers.video_workspace.app import PLUGIN_PATH, SANDBOX_IMAGE_DIR
 from nemo_gym.client import ServerClient
-from nemo_gym.config import DatasetConfig
+from nemo_gym.config import DatasetConfig, GlobalConfigDictParser
 from resources_servers.video_mcqa.app import VideoMCQAResourcesServer, VideoMCQAResourcesServerConfig
 from resources_servers.video_mcqa.question_set import QuestionSetCohort
-from resources_servers.video_mcqa.sandbox import PLUGIN_PATH, SANDBOX_IMAGE_DIR
 from resources_servers.video_mcqa.tests.helpers import REVISION
 from resources_servers.video_mcqa.tests.test_app import make_server
 from resources_servers.video_mcqa.tests.test_question_sets import SOURCE, agentic_row, request
@@ -128,7 +128,8 @@ async def test_question_set_agentic_config_grades_a_training_row_by_its_boxed_le
         "video_mcqa_agentic_video_roots": [str(tmp_path)],
         "policy_model_name": "policy",
     }
-    config = OmegaConf.to_container(OmegaConf.merge(OmegaConf.load(path), OmegaConf.create(values)), resolve=True)
+    config = OmegaConf.merge(OmegaConf.load(path), OmegaConf.create(values))
+    GlobalConfigDictParser().place_workspace_servers(config)
     resource = VideoMCQAResourcesServerConfig(
         name="video_mcqa_agentic", port=8001, **config["video_mcqa_agentic"]["resources_servers"]["video_mcqa"]
     )

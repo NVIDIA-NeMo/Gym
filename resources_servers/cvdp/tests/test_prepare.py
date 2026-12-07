@@ -8,8 +8,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from omegaconf import OmegaConf
 
+from environment_servers.cvdp.app import CVDPResourcesServerConfig, CVDPWorkspaces
 from nemo_gym.client import ServerClient
-from resources_servers.cvdp.app import CVDPResourcesServer, CVDPResourcesServerConfig
 from resources_servers.cvdp.prepare import _write_context, prepare_images
 from resources_servers.cvdp.testbench_runner import TestbenchRunner as CVDPTestbenchRunner
 
@@ -218,9 +218,9 @@ def test_server_checks_selected_dataset_images_at_startup(tmp_path, selected_spl
     }
     if selected_split == "validation":
         with pytest.raises(ValueError, match="missing prepared image mapping"):
-            CVDPResourcesServer(config=_config(), server_client=client)
+            CVDPWorkspaces(config=_config(), server_client=client)
     else:
-        CVDPResourcesServer(config=_config(), server_client=client)
+        CVDPWorkspaces(config=_config(), server_client=client)
 
 
 def test_cocotb_compatibility_pin_is_opt_in_and_changes_build_identity(tmp_path):

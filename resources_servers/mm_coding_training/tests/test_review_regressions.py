@@ -11,13 +11,13 @@ import pytest
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
+from environment_servers.mm_coding_training.app import CodingWorkspaces
+from environment_servers.mm_coding_training.remote_renderer import RemoteRenderer
 from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome, AgentOutcomePolicyConfig, agent_outcome_policy
 from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.core import AGENT_INVALID_OUTPUT, AGENT_LIMIT, AGENT_TIMEOUT, MODEL_TRANSPORT_ERROR, PROVIDER_OOM_KILLED
 from nemo_gym.sandbox import SandboxExecResult, SandboxSpec
-from resources_servers.mm_coding_training.app import CodingTrainingServer
 from resources_servers.mm_coding_training.quality import Quality
-from resources_servers.mm_coding_training.remote_renderer import RemoteRenderer
 from resources_servers.mm_coding_training.tests.test_app import request
 from resources_servers.mm_coding_training.tests.test_app import server as server
 from resources_servers.mm_coding_training.tests.test_sessions import http_request, installed
@@ -86,7 +86,7 @@ def test_default_reference_root_survives_component_launch_directory(server, monk
     task = CodingTask.model_validate(row["task"])
     monkeypatch.chdir(ROOT / "resources_servers/mm_coding_training")
     relative = server.config.model_copy(update={"reference_root": Path("environments/mm_coding_single/data")})
-    deployed = CodingTrainingServer(config=relative, server_client=server.server_client)
+    deployed = CodingWorkspaces(config=relative, server_client=server.server_client)
     assert deployed._reference(task) == (data_root / task.reference_image).read_bytes()
 
 
@@ -205,7 +205,7 @@ async def test_actual_renderer_setup_failure_has_distinct_safe_diagnostic(server
     )
     with (
         patch.object(type(server), "_renderer", return_value=renderer),
-        patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box),
+        patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box),
     ):
         result = await server.verify(http_request(), request())
     assert result.mask_sample and result.reward == 0

@@ -10,6 +10,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.toolathlon_verified.app import (
+    TIME_LIMIT_MESSAGE,
+    UNAVAILABLE_MESSAGE,
+    ToolathlonSeedRequest,
+    ToolathlonVerifyRequest,
+)
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import SESSION_LOST, EpisodeId, TaskId
 from nemo_gym.server_runtime import (
@@ -21,15 +27,9 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
 )
 from nemo_gym.verification import exercise_verifier_fixture
-from resources_servers.toolathlon_verified.app import (
-    TIME_LIMIT_MESSAGE,
-    UNAVAILABLE_MESSAGE,
-    VERIFIER_FIXTURE,
-    ToolathlonSeedRequest,
-    ToolathlonVerifyRequest,
-)
 from resources_servers.toolathlon_verified.sandbox import PREPROCESS_LOG, ToolResult
 from resources_servers.toolathlon_verified.tests.conftest import TASK, TOOLS, World
+from resources_servers.toolathlon_verified.verifier_fixture import VERIFIER_FIXTURE
 
 
 def metadata(**update: Any) -> dict[str, Any]:
@@ -465,7 +465,10 @@ async def test_a_container_that_does_not_stop_stays_owned_until_a_later_release(
     assert world.stopped == 1 and not world.server.has_session_state("session-1")
 
 
-def test_metrics_report_the_pass_rate_and_how_rollouts_ended(world: World) -> None:
+def test_metrics_report_the_pass_rate_and_how_rollouts_ended() -> None:
+    from resources_servers.toolathlon_verified.app import ToolathlonVerifiedResourcesServer
+
+    public = ToolathlonVerifiedResourcesServer.model_construct()
     rows = [
         {"reward": 1.0, "evaluation_completed": True, "agent_status": "success"},
         {"reward": 0.0, "evaluation_completed": True, "agent_status": "max_turns_reached"},
@@ -477,15 +480,15 @@ def test_metrics_report_the_pass_rate_and_how_rollouts_ended(world: World) -> No
             "failure_kind": "toolathlon_verified:task_time_limit",
         },
     ]
-    metrics = world.server.compute_metrics([rows[:2], rows[2:]])
+    metrics = public.compute_metrics([rows[:2], rows[2:]])
     assert metrics == {
         "toolathlon_verified/scored_rollouts": 4,
         "toolathlon_verified/pass_rate": 0.25,
         "toolathlon_verified/ran_out_of_steps": 2,
         "toolathlon_verified/ran_out_of_time": 1,
     }
-    assert world.server.get_key_metrics(metrics | {"mean/reward": 0.25}) == metrics
-    assert world.server.compute_metrics([])["toolathlon_verified/pass_rate"] is None
+    assert public.get_key_metrics(metrics | {"mean/reward": 0.25}) == metrics
+    assert public.compute_metrics([])["toolathlon_verified/pass_rate"] is None
 
 
 def test_session_lifecycle_meets_the_resources_session_contract(world: World) -> None:
@@ -506,12 +509,49 @@ def test_session_lifecycle_meets_the_resources_session_contract(world: World) ->
 
 
 def test_tool_calls_reach_the_session_through_the_http_route(world: World) -> None:
-    client = TestClient(world.server.setup_webserver())
-    seeded = client.post("/seed_session", json={"verifier_metadata": metadata()})
-    assert seeded.status_code == 200
-    reply = client.post("/filesystem_read_file", json={"path": "a.txt"})
-    assert (reply.status_code, reply.text) == (200, "filesystem_read_file ok")
-    assert world.tool_calls == [("filesystem_read_file", {"path": "a.txt"})]
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from nemo_gym.client import ServerClient
+    from resources_servers.toolathlon_verified.app import ToolathlonInterfaceConfig, ToolathlonVerifiedResourcesServer
+
+    world.server.config.resources_name = "published"
+    with TestClient(world.server.setup_webserver()) as owner:
+
+        async def post(*, server_name, url_path, cookies, headers, **kwargs):
+            assert server_name == "owner"
+            owner.cookies.clear()
+            if url_path == "/call_tool":
+                assert kwargs.pop("_resend_after_disconnect") is False
+                kwargs["content"] = kwargs.pop("data")
+            upstream = owner.post(url_path, cookies=cookies, headers=headers, **kwargs)
+            return SimpleNamespace(
+                status=upstream.status_code, headers=upstream.headers, read=AsyncMock(return_value=upstream.content)
+            )
+
+        config = ToolathlonInterfaceConfig(
+            name="published",
+            host="127.0.0.1",
+            port=1,
+            entrypoint="app.py",
+            workspace_environment={"type": "environment_servers", "name": "owner"},
+        )
+        relay = MagicMock(spec=ServerClient)
+        relay.post = post
+        with TestClient(
+            ToolathlonVerifiedResourcesServer(config=config, server_client=relay).setup_webserver()
+        ) as client:
+            seeded = client.post("/seed_session", json={"verifier_metadata": metadata()})
+            assert seeded.status_code == 200, seeded.text
+            reply = client.post("/filesystem_read_file", json={"path": "a.txt"})
+            assert (reply.status_code, reply.text) == (200, "filesystem_read_file ok")
+            assert reply.headers["content-type"].startswith("text/plain")
+            assert world.tool_calls == [("filesystem_read_file", {"path": "a.txt"})]
+            rejected = client.post("/unlisted_tool", json={})
+            assert rejected.headers[TOOL_ERROR_HEADER] == "true"
+            result = client.post("/verify", json=verify_body([message("Done.")]).model_dump(mode="json"))
+            assert result.status_code == 200, result.text
+            assert world.running == 0
 
 
 def test_startup_fails_when_the_checkout_is_not_configured(world: World) -> None:

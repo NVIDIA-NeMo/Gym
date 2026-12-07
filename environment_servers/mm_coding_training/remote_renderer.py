@@ -70,7 +70,9 @@ class RemoteRenderer:
             metadata=self.spec.metadata,
             provider_options=self.spec.provider_options,
             files={
-                "/workspace/renderer.py": Path(__file__).with_name("renderer.py").read_text(),
+                "/workspace/renderer.py": (
+                    Path(__file__).resolve().parents[2] / "resources_servers/mm_coding_training/renderer.py"
+                ).read_text(),
                 f"/workspace/{artifact}": source,
             },
         )

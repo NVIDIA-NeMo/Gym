@@ -5,17 +5,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
     AABriefcaseLiteVerifyRequest,
+    AABriefcaseLiteWorkspaces,
 )
 from resources_servers.gdpval.judge_panel import ResolvedJudge, sample_judge
 
 
 async def test_binary_checks_select_only_requested_artifacts_and_capable_judges(monkeypatch, tmp_path):
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    server = AABriefcaseLiteResourcesServer.model_construct(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    server = AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(
             dataset_dir=str(tmp_path), preconvert_office_to_pdf=False
         )
@@ -46,8 +46,8 @@ async def test_binary_checks_select_only_requested_artifacts_and_capable_judges(
         return sample_judge(panel, rng)
 
     call = AsyncMock(return_value=({"passed": True, "reasoning": "test response"}, "{}"))
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.sample_judge", choose)
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "_binary_call", call)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.sample_judge", choose)
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "_binary_call", call)
     reward, results = await server._verify_binary(
         AABriefcaseLiteVerifyRequest.model_construct(task_id="w1_t4", deliverables_dir=str(tmp_path)),
         "Create a video and captions.",
@@ -82,8 +82,8 @@ async def test_binary_checks_select_only_requested_artifacts_and_capable_judges(
 
 
 async def test_a_deliverable_in_another_encoding_is_judged_not_an_evaluation_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    server = AABriefcaseLiteResourcesServer.model_construct(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    server = AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(
             dataset_dir=str(tmp_path), preconvert_office_to_pdf=False
         )
@@ -103,7 +103,7 @@ async def test_a_deliverable_in_another_encoding_is_judged_not_an_evaluation_err
     ]
     judge = ResolvedJudge(name="gpt", model="gpt", base_url="http://judge.invalid/v1")
     call = AsyncMock(return_value=({"passed": True, "reasoning": "test response"}, "{}"))
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "_binary_call", call)
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "_binary_call", call)
 
     reward, _results = await server._verify_binary(
         AABriefcaseLiteVerifyRequest.model_construct(task_id="w1_t1", deliverables_dir=str(tmp_path)),

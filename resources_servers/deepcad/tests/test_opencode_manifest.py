@@ -10,6 +10,7 @@ import yaml
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 
+from environment_servers.deepcad.opencode_app import WorkspaceSeedRequest
 from environment_servers.single_agent_turn_legacy.app import (
     SingleAgentTurnLegacyEnvironmentServer,
     SingleAgentTurnLegacyEnvironmentServerConfig,
@@ -20,7 +21,6 @@ from nemo_gym.core import ModelCallSampling, NeMoGymResponseCreateParamsNonStrea
 from nemo_gym.rollouts import RolloutCollectionHelper
 from nemo_gym.server_runtime import SingleAgentTurnTaskInput
 from resources_servers.deepcad.dataset.augment_inputs import view_prompt
-from resources_servers.deepcad.opencode_app import WorkspaceSeedRequest
 from resources_servers.deepcad.operations import add_operation_hint
 from resources_servers.deepcad.prepare_opencode import prepare
 from resources_servers.deepcad.tests.test_opencode_sessions import seed
@@ -300,8 +300,8 @@ def test_lazy_preparation_defers_rendering_and_applies_workspace_prompt_after_ma
 
 
 def test_real_environment_task_conversion_keeps_resource_seed_images(tmp_path, monkeypatch):
+    from environment_servers.deepcad.opencode_app import WorkspaceSeedRequest
     from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServer
-    from resources_servers.deepcad.opencode_app import WorkspaceSeedRequest
 
     _, row = prepared(tmp_path)
     row.update(_ng_task_index=0, _ng_rollout_index=0)

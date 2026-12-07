@@ -10,12 +10,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_gym.client import ServerClient
-from resources_servers.toolathlon_verified import app as app_module
-from resources_servers.toolathlon_verified.app import (
-    ToolathlonVerifiedResourcesServer,
+from environment_servers.toolathlon_verified import app as app_module
+from environment_servers.toolathlon_verified.app import (
     ToolathlonVerifiedResourcesServerConfig,
+    ToolathlonWorkspaces,
 )
+from nemo_gym.client import ServerClient
 from resources_servers.toolathlon_verified.sandbox import TaskSandboxError, ToolResult
 
 
@@ -124,7 +124,7 @@ class FakeBox:
 
 class World:
     def __init__(self) -> None:
-        self.server: ToolathlonVerifiedResourcesServer
+        self.server: ToolathlonWorkspaces
         self.specs: list[Any] = []
         self.steps: list[str] = []
         self.archives: list[tuple[Path, bool]] = []
@@ -167,5 +167,5 @@ def world(tmp_path, monkeypatch) -> World:
     )
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
-    result.server = ToolathlonVerifiedResourcesServer(config=config, server_client=client)
+    result.server = ToolathlonWorkspaces(config=config, server_client=client)
     return result

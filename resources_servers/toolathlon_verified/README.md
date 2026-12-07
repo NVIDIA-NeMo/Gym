@@ -1,5 +1,7 @@
 # toolathlon_verified resources server
 
+The Environment Server runs the per-task container, tool bridge and evaluation script. The public Resources Server keeps the original tool and scoring endpoints.
+
 Runs [Toolathlon](https://github.com/hkust-nlp/Toolathlon) tasks: long-horizon tool use over real MCP servers,
 local files and external accounts (Google, GitHub, Notion, and others). Each rollout gets its own task container,
 and the task's own evaluation script decides the reward by checking the workspace and the accounts.

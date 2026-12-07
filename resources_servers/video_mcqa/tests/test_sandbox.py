@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.video_workspace import app as video_sandbox
+from environment_servers.video_workspace.app import SANDBOX_IMAGE_DIR, TOOL_FILES, VideoWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
@@ -26,10 +28,8 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
 )
-from resources_servers.video_mcqa import sandbox as video_sandbox
 from resources_servers.video_mcqa.app import VideoMCQAResourcesServerConfig
 from resources_servers.video_mcqa.prepare import prepare_dataset
-from resources_servers.video_mcqa.sandbox import SANDBOX_IMAGE_DIR, TOOL_FILES
 from resources_servers.video_mcqa.tests.helpers import REVISION, media, v1_record
 from resources_servers.videomme_v1.app import VideoMMEV1ResourcesServer
 
@@ -92,7 +92,7 @@ def _cohort(path: Path) -> tuple[Path, dict]:
     return manifest, rows[0]
 
 
-def _server(host: Path, *, check: str = "import sys; sys.exit(0)", **fields) -> VideoMMEV1ResourcesServer:
+def _server(host: Path, *, check: str = "import sys; sys.exit(0)", **fields) -> VideoWorkspaces:
     manifest, _ = _cohort(host)
     config = VideoMCQAResourcesServerConfig(
         name="videomme_v1",
@@ -110,7 +110,7 @@ def _server(host: Path, *, check: str = "import sys; sys.exit(0)", **fields) -> 
             **fields,
         },
     )
-    return VideoMMEV1ResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return VideoWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def _seed(host: Path, session_id: str = "session", **binding: object) -> ResourcesSeedSessionRequest:
@@ -157,6 +157,55 @@ def test_seed_puts_the_checked_video_and_the_tool_settings_into_the_sandbox(host
     assert len(stopped) == 1 and server._lent_sandboxes.get("session") is None
     assert client.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
     assert len(stopped) == 1
+
+
+def test_public_video_seed_and_close_use_one_environment_workspace(host, stopped):
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser, get_first_server_config_dict
+    from resources_servers.video_mcqa.workspace_config import VideoSandboxServerConfig
+    from resources_servers.videomme_v1.app import VideoMMEV1ResourcesServer
+
+    original = _server(host).config.model_dump(mode="json", exclude_defaults=True, exclude={"name"})
+    original["entrypoint"] = "app.py"
+    config = OmegaConf.create({"video": {"resources_servers": {"videomme_v1": original}}})
+    GlobalConfigDictParser().place_workspace_servers(config)
+    public_data = get_first_server_config_dict(config, "video")
+    owner_name = public_data.workspace_environment.name
+    owner_data = dict(get_first_server_config_dict(config, owner_name))
+    owner_data.update(name=owner_name, port=8002)
+    owner = VideoWorkspaces(config=VideoSandboxServerConfig(**owner_data), server_client=MagicMock(spec=ServerClient))
+    public_config = VideoMCQAResourcesServerConfig(name="video", **public_data)
+    assert public_config.sandbox_provider is None
+    with TestClient(owner.setup_webserver()) as service:
+
+        async def post(*, server_name, url_path, cookies, headers, json):
+            assert server_name == owner_name
+            service.cookies.clear()
+            reply = service.post(url_path, headers=headers, cookies=cookies, json=json)
+            return SimpleNamespace(
+                status=reply.status_code, headers=reply.headers, read=AsyncMock(return_value=reply.content)
+            )
+
+        relay = MagicMock(spec=ServerClient)
+        relay.post = post
+        with TestClient(
+            VideoMMEV1ResourcesServer(config=public_config, server_client=relay).setup_webserver()
+        ) as public:
+            seed = _seed(host)
+            first = public.post("/seed_session", json=seed.model_dump(mode="json"))
+            assert first.status_code == 200, first.text
+            assert first.json()["sandbox_access"]["workdir"] == str(host / "testbed" / "work")
+            again = public.post("/seed_session", json=seed.model_dump(mode="json"))
+            assert again.json() == first.json()
+            close = ResourcesCloseSessionRequest(
+                resources_session_id=seed.resources_session_id, episode_id=seed.episode_id
+            )
+            assert public.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
+            assert public.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
+            assert len(stopped) == 1 and not owner._sessions
 
 
 def _refused(server, seed: ResourcesSeedSessionRequest) -> str:
@@ -333,7 +382,7 @@ def _preloaded_seed(host: Path, media: dict, session_id: str = "session") -> Res
     return seed.model_copy(update={"task_data": {**task_data, "preloaded_media": media}})
 
 
-def _preloaded_server(host: Path, **fields) -> VideoMMEV1ResourcesServer:
+def _preloaded_server(host: Path, **fields) -> VideoWorkspaces:
     return _server(host, sandbox_config={}, sandbox_preloaded_images={"set": "unused-by-the-local-provider"}, **fields)
 
 

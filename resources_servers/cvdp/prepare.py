@@ -15,7 +15,7 @@ from typing import Any, Dict, Iterable, Optional
 
 import yaml
 
-from resources_servers.cvdp.app import CVDPResourcesServerConfig
+from resources_servers.cvdp.models import CVDPResourcesServerConfig
 from resources_servers.cvdp.testbench_runner import (
     TestbenchRunner,
     _apply_substitutions,

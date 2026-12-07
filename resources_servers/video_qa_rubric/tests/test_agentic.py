@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from omegaconf import OmegaConf
 
 from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
+from environment_servers.video_workspace.app import VideoWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, TaskId
@@ -30,7 +31,6 @@ from nemo_gym.server_runtime import (
 from resources_servers.video_mcqa.tests.helpers import response
 from resources_servers.video_mcqa.tests.test_sandbox import CLIP, CLIP_SHA256, host, stopped  # noqa: F401
 from resources_servers.video_qa_rubric.app import (
-    VideoQARubricResourcesServer,
     VideoQARubricResourcesServerConfig,
     VideoQARubricVerifyRequest,
 )
@@ -167,7 +167,7 @@ def test_the_agentic_config_runs_the_video_mcqa_agent_and_sandbox_with_a_loopbac
     }
 
 
-def lending_server(host: Path, **fields) -> VideoQARubricResourcesServer:
+def lending_server(host: Path, **fields) -> VideoWorkspaces:
     config = VideoQARubricResourcesServerConfig(
         name="video_qa_rubric",
         host="0.0.0.0",
@@ -184,7 +184,7 @@ def lending_server(host: Path, **fields) -> VideoQARubricResourcesServer:
             **fields,
         },
     )
-    return VideoQARubricResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return VideoWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def seed(host: Path, session_id: str = "session", **binding: object) -> ResourcesSeedSessionRequest:

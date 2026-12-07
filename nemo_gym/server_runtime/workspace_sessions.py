@@ -36,23 +36,43 @@ async def forward_workspace_session(
     client: ServerClient,
     owner_name: str,
     request: Request,
-    operation: Literal["seed_session", "verify", "close_session"],
+    operation: Literal[
+        "seed_session",
+        "verify",
+        "close_session",
+        "call_tool",
+        "finish",
+        "abandon_task_finish",
+        "web_search",
+        "fetch_web_page",
+    ],
     body: BaseModel | dict[str, Any] | None,
     *,
     prefix: str = "",
+    tool_name: str | None = None,
 ) -> Response:
     """Preserve the owner's session cookies, rollout attribution and verifier observations across the HTTP hop."""
     headers = {}
     if CHECKPOINT_CLOSE_FOLLOWS_HEADER in request.headers:
         headers[CHECKPOINT_CLOSE_FOLLOWS_HEADER] = request.headers[CHECKPOINT_CLOSE_FOLLOWS_HEADER]
+    payload = {"json": body.model_dump(mode="json", exclude_unset=True) if isinstance(body, BaseModel) else body}
+    if operation in {"finish", "abandon_task_finish", "web_search", "fetch_web_page"}:
+        payload["_resend_after_disconnect"] = False
+    if tool_name is not None:
+        headers["Content-Type"] = request.headers.get("content-type", "application/json")
+        payload = {"params": {"tool_name": tool_name}, "data": await request.body(), "_resend_after_disconnect": False}
     upstream = await client.post(
         server_name=owner_name,
         url_path=f"{rollout_path_prefix(current_rollout_id())}{prefix}/{operation}",
         cookies=request.cookies,
         headers=headers,
-        json=body.model_dump(mode="json", exclude_unset=True) if isinstance(body, BaseModel) else body,
+        **payload,
     )
-    response = Response(await upstream.read(), status_code=upstream.status, media_type="application/json")
+    response = Response(
+        await upstream.read(),
+        status_code=upstream.status,
+        media_type=upstream.headers.get("Content-Type", "application/json"),
+    )
     for name, value in upstream.headers.items():
         if name.lower() == "set-cookie" or name.lower().startswith(("x-ng-", "x-nemo-")):
             response.raw_headers.append((name.lower().encode("latin-1"), value.encode("latin-1")))

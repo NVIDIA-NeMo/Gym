@@ -14,6 +14,9 @@ import anyio
 import pytest
 from fastapi.testclient import TestClient
 
+from environment_servers.gdpval import app as gdpval_app
+from environment_servers.gdpval import task_sandbox
+from environment_servers.gdpval.app import GDPValResourcesServerConfig, GDPValVerifyRequest, GDPValWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.core import SESSION_LOST, EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult
@@ -24,9 +27,7 @@ from nemo_gym.server_runtime import (
     check_resources_session_contract,
     install_session_routing,
 )
-from resources_servers.gdpval import app as gdpval_app
-from resources_servers.gdpval import persisted_layout, task_sandbox
-from resources_servers.gdpval.app import GDPValResourcesServer, GDPValResourcesServerConfig, GDPValVerifyRequest
+from resources_servers.gdpval import persisted_layout
 
 
 REFERENCE = "reference_files/abc/brief.txt"
@@ -38,8 +39,6 @@ def root(tmp_path, monkeypatch) -> Path:
     root = tmp_path / "root"
     monkeypatch.setattr(task_sandbox, "WORKDIR", str(root))
     monkeypatch.setattr(task_sandbox, "get_global_config_dict", lambda: {"sandbox": {"local": {}}})
-    # The local provider cannot be reattached from another process, so it has no descriptor to hand out.
-    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
     return root
 
 
@@ -66,7 +65,7 @@ def references(tmp_path, monkeypatch) -> Path:
     return references
 
 
-def _server(tmp_path: Path, **extra) -> GDPValResourcesServer:
+def _server(tmp_path: Path, **extra) -> GDPValWorkspaces:
     config = GDPValResourcesServerConfig(
         host="0.0.0.0",
         port=8080,
@@ -80,11 +79,11 @@ def _server(tmp_path: Path, **extra) -> GDPValResourcesServer:
         persist_deliverables_dir=str(tmp_path / "persist"),
         **extra,
     )
-    return GDPValResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return GDPValWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 @pytest.fixture
-def server(tmp_path) -> GDPValResourcesServer:
+def server(tmp_path) -> GDPValWorkspaces:
     return _server(tmp_path)
 
 
@@ -142,6 +141,69 @@ def _close(client: TestClient, seed: ResourcesSeedSessionRequest, **update):
 
 def _files(directory: Path) -> dict[str, str]:
     return {p.relative_to(directory).as_posix(): p.read_text() for p in sorted(directory.rglob("*")) if p.is_file()}
+
+
+def test_public_session_reborrows_its_live_workspace_and_preserves_the_saved_deliverable(
+    tmp_path, root, monkeypatch, stopped
+):
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser, get_first_server_config_dict
+    from nemo_gym.sandbox import SandboxAccess
+    from nemo_gym.server_runtime import borrow
+    from resources_servers.gdpval import app as public
+
+    source = _server(tmp_path).config.model_dump(exclude_unset=True, exclude={"name"})
+    source["entrypoint"] = "app.py"
+    cfg = OmegaConf.create({"published": {"resources_servers": {"gdpval": source}}, "sandbox": {"local": {}}})
+    GlobalConfigDictParser().place_workspace_servers(cfg)
+    interface = get_first_server_config_dict(cfg, "published")
+    name = interface.workspace_environment.name
+    private = get_first_server_config_dict(cfg, name)
+    private.port = 8081
+    owner = GDPValWorkspaces(
+        config=GDPValResourcesServerConfig(name=name, **private), server_client=MagicMock(spec=ServerClient)
+    )
+    monkeypatch.setattr(GDPValWorkspaces, "_sandbox_workdir", str(root))
+    with TestClient(owner.setup_webserver()) as service:
+
+        async def post(*, server_name, url_path, json, cookies, headers, **options):
+            assert server_name == name
+            service.cookies.clear()
+            result = service.post(url_path, json=json, headers=headers, cookies=cookies)
+            return SimpleNamespace(
+                status=result.status_code, headers=result.headers, read=AsyncMock(return_value=result.content)
+            )
+
+        relay = MagicMock(spec=ServerClient)
+        relay.post = post
+        config = public.GDPValResourcesServerConfig(name="published", **interface)
+        with TestClient(
+            public.GDPValResourcesServer(config=config, server_client=relay).setup_webserver()
+        ) as endpoint:
+            seed = _seed(tmp_path)
+            first = _post_seed(endpoint, seed)
+            assert first.status_code == 200, first.text
+            grant = SandboxAccess.model_validate(first.json()["sandbox_access"])
+
+            async def run_command(command):
+                async with await borrow(grant, named_configs=cfg) as workspace:
+                    return await workspace.exec(command)
+
+            assert asyncio.run(run_command(f"cat {REFERENCE}")).stdout.strip() == "the brief"
+            assert asyncio.run(run_command("echo submitted > report.txt")).return_code == 0
+            assert _post_seed(endpoint, seed).json() == first.json()
+            assert asyncio.run(run_command("cat report.txt")).stdout.strip() == "submitted"
+            done = endpoint.post("/finish", json={"reason": "done", "paths": ["report.txt"]})
+            assert done.status_code == 200 and done.json() == "done"
+            verified = _verify(endpoint)
+            saved = Path(verified["deliverables_dir"]) / "report.txt"
+            assert saved.read_text() == "submitted\n"
+            assert _verify(endpoint)["deliverables_dir"] == str(saved.parent)
+            assert _close(endpoint, seed).status_code == _close(endpoint, seed).status_code == 200
+            assert len(stopped) == 1
+            with pytest.raises((RuntimeError, ValueError, FileNotFoundError, ConnectionError)):
+                asyncio.run(run_command("true"))
 
 
 def test_a_finished_task_is_persisted_with_its_files_and_references(server, root, tmp_path, stopped, references):
@@ -274,7 +336,7 @@ def test_an_agent_that_was_asked_to_stop_is_not_a_timeout(server, root, tmp_path
         return 1.0, {"score": 1.0}
 
     monkeypatch.setattr("resources_servers.gdpval.scoring.score_with_rubric_visual", judge)
-    monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
+    monkeypatch.setattr("environment_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
     client = TestClient(server.setup_webserver())
     _post_seed(client, _seed(tmp_path))
     (root / "report.md").write_text("the report")
@@ -413,7 +475,7 @@ def test_task_data_that_is_not_a_task_is_refused_as_final(server, root, tmp_path
     assert _post_seed(client, _seed(tmp_path)).status_code == 200
 
 
-def _app(server: GDPValResourcesServer, *, routed: bool):
+def _app(server: GDPValWorkspaces, *, routed: bool):
     app = server.setup_webserver()
     if routed:
         # As run_webserver does, even for one worker: the router names an episode seed's session by its
@@ -606,7 +668,7 @@ def test_a_request_with_a_gone_session_and_an_explicit_deliverables_dir_is_judge
 
     for scorer in ("score_with_rubric", "score_with_rubric_visual"):
         monkeypatch.setattr(f"resources_servers.gdpval.scoring.{scorer}", judge)
-    monkeypatch.setattr("resources_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
+    monkeypatch.setattr("environment_servers.gdpval.app.get_server_url", lambda name: "http://localhost:9999")
     stored = tmp_path / "stored"
     stored.mkdir()
     (stored / "report.md").write_text("the report")
