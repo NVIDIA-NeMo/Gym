@@ -9,7 +9,7 @@ import logging
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
@@ -79,7 +79,6 @@ class SWEAtlasQAResourcesServerConfig(BaseResourcesServerConfig):
 class SWEAtlasQAWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
     """Keep task execution and private upstream rubric evaluation in separate sandboxes."""
 
-    legacy_session_class: ClassVar[str] = "SWEAtlasQAResourcesServer"
     config: SWEAtlasQAResourcesServerConfig
     _sessions: dict[str, tuple[str, SandboxHandle]] = PrivateAttr(default_factory=dict)
     # A close or a verify fences the session once its task sandbox is deleted, so a seed within

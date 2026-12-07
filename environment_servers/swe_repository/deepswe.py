@@ -27,7 +27,7 @@ from random import uniform
 from shutil import rmtree
 from time import monotonic
 from traceback import format_exc
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any
 
 from fastapi import Request
 from pydantic import BaseModel, BeforeValidator, Field, field_validator
@@ -347,7 +347,6 @@ class DeepSWEWorkspaces(WorkspaceCheckpointIdentity, SandboxSessionResourcesServ
     base's ``_session_id_to_sandbox``, with what the seed recorded about it in ``_episode_agent_sandboxes``.
     """
 
-    legacy_session_class: ClassVar[str] = "DeepSWEResourcesServer"
     config: DeepSWEWorkspaceConfig
 
     def model_post_init(self, context: Any, /) -> None:

@@ -127,7 +127,6 @@ class SWERebenchWorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerConfig
 
 
 class SWERebenchWorkspaces(RepositoryWorkspaces):
-    legacy_session_class = "SWERebenchResourcesServer"
     config: SWERebenchWorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = SWERebenchInstanceRequest
 

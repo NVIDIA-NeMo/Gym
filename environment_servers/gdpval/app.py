@@ -627,7 +627,6 @@ async def resolve_deliverables(
 
 
 class GDPValWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "GDPValResourcesServer"
     # Its judge calls go through an external SDK client that notes no model request.
     grading_may_use_uninstrumented_model = True
 

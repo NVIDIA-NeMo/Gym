@@ -119,7 +119,6 @@ class SwemerV1WorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerConfig, 
 
 
 class SwemerV1Workspaces(RepositoryWorkspaces):
-    legacy_session_class = "SwemerV1ResourcesServer"
     config: SwemerV1WorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = SwemerV1InstanceRequest
 

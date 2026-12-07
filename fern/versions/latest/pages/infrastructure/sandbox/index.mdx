@@ -243,7 +243,7 @@ image, workdir and private inputs in `verifier_group`. A verifier-only deploymen
 agent group. [See the accepted entrypoints and examples.](https://github.com/NVIDIA-NeMo/Gym/blob/main/environment_servers/single_agent_turn/README.md#a-sandbox-only-for-grading)
 
 When upgrading a deployment that stored its task workspace on a Resources Server, start a new run.
-The Environment Server resumes checkpoints written under its own workspace configuration. Remove
+The Environment Server issues fresh session cookies and resumes checkpoints written under its own workspace configuration. Remove
 `require_agent_owned_sandbox` from existing recipes and configure the environment’s task sandbox explicitly.
 
 ## Network Rule

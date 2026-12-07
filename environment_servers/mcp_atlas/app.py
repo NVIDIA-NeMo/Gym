@@ -180,8 +180,6 @@ def usable_claims(meta: dict[str, Any]) -> list[str]:
 
 
 class MCPAtlasResourcesServer(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "MCPAtlasResourcesServer"
-
     model_config = ConfigDict(hide_input_in_errors=True)
     resources_name: str | None = None
     config: MCPAtlasResourcesServerConfig

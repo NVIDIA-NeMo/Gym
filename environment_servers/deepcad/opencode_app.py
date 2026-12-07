@@ -67,7 +67,6 @@ class DeepCADOpenCodeVerifyResponse(DeepCADVerifyResponse):
 
 
 class DeepCADOpenCodeWorkspaces(WorkspaceCheckpointIdentity, DeepCADWorkspaces):
-    legacy_session_class: ClassVar[str] = "DeepCADOpenCodeResourcesServer"
     config: DeepCADOpenCodeConfig
     seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = WorkspaceSeedRequest
     _workspaces: LentSandboxes = PrivateAttr()

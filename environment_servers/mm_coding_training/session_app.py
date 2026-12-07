@@ -62,7 +62,6 @@ class SessionCodingConfig(CodingConfig):
 
 
 class SessionCodingWorkspaces(CodingWorkspaces):
-    legacy_session_class: ClassVar[str] = "SessionCodingTrainingServer"
     """Use the shared hooks, retained verification receipts and public sandbox lender."""
 
     config: SessionCodingConfig

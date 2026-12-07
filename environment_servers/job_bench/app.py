@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -81,7 +81,6 @@ class JobBenchWorkspaces(WorkspaceCheckpointIdentity, SandboxSessionResourcesSer
     # Its judge calls go through an external SDK client that notes no model request.
     grading_may_use_uninstrumented_model = True
 
-    legacy_session_class: ClassVar[str] = "JobBenchResourcesServer"
     config: JobBenchConfig
 
     async def seed_session(

@@ -7,7 +7,7 @@ import logging
 import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import ClassVar, Literal, Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, Request
 from pydantic import Field
@@ -59,7 +59,6 @@ class GdpPdfSandboxConfig(GdpPdfConfig):
 
 
 class GdpPdfWorkspaces(WorkspaceCheckpointIdentity, GdpPdfResourcesServer):
-    legacy_session_class: ClassVar[str] = "GdpPdfSandboxResourcesServer"
     config: GdpPdfSandboxConfig
 
     def model_post_init(self, context: object) -> None:

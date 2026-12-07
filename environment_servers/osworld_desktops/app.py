@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import ClassVar
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -46,8 +45,6 @@ from resources_servers.osworld.session_manager import (
 
 
 class OSWorldWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "OSWorldResourcesServer"
-
     """Own stateful OSWorld environments using Gym's signed session cookie."""
 
     config: OSWorldResourcesServerConfig

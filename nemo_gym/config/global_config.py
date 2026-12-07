@@ -1769,13 +1769,7 @@ the check."""
             "mcp_server_name",
             "mcp_bearer_token",
         }
-        video_resources = {
-            "video_mcqa": "VideoMCQAResourcesServer",
-            "videomme_v1": "VideoMMEV1ResourcesServer",
-            "videomme_v2": "VideoMMEV2ResourcesServer",
-            "lvbench": "LVBenchResourcesServer",
-            "video_qa_rubric": "VideoQARubricResourcesServer",
-        }
+        video_resources = {"video_mcqa", "videomme_v1", "videomme_v2", "lvbench", "video_qa_rubric"}
         video_settings = {
             "sandbox_provider",
             "sandbox_config",
@@ -1876,7 +1870,6 @@ the check."""
                         for key in settings.keys()
                         & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
                     }
-                    owner["legacy_resources_class"] = video_resources[kind]
                 if kind == "wildclawbench":
                     owner = {"execution": settings["execution"]}
                     public_keys = settings.keys()

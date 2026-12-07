@@ -170,7 +170,6 @@ def _sha256(path: Path) -> str:
 
 
 class EnterpriseOpsGymWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "EnterpriseOpsGymResourcesServer"
     config: EnterpriseOpsGymResourcesServerConfig
     ray_enabled: ClassVar[bool] = False
 

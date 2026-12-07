@@ -119,7 +119,6 @@ class SwemerUltraWorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerConfi
 
 
 class SwemerUltraWorkspaces(RepositoryWorkspaces):
-    legacy_session_class = "SwemerUltraResourcesServer"
     config: SwemerUltraWorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = SwemerUltraInstanceRequest
 

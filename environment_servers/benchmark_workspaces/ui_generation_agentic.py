@@ -251,7 +251,6 @@ class _Grade:
 
 
 class UiGenerationWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "UiGenerationAgenticResourcesServer"
     """Lends a stack sandbox per episode through the base session-state hooks and grades the entry file in it."""
 
     config: UiGenerationAgenticConfig

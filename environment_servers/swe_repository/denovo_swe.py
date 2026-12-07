@@ -36,7 +36,7 @@ import sys
 from pathlib import Path
 from time import time
 from traceback import format_exc
-from typing import Any, ClassVar
+from typing import Any
 
 from fastapi import Request
 
@@ -88,7 +88,6 @@ class DeNovoSWEWorkspaceConfig(BaseResourcesServerConfig):
 
 
 class DeNovoSWEWorkspaces(WorkspaceCheckpointIdentity, SandboxSessionResourcesServer):
-    legacy_session_class: ClassVar[str] = "DeNovoSWEResourcesServer"
     config: DeNovoSWEWorkspaceConfig
 
     def model_post_init(self, context: Any, /) -> None:

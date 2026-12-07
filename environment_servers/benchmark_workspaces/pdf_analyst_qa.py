@@ -132,7 +132,6 @@ def _last_assistant_text(body: PdfAnalystQaVerifyRequest) -> str:
 class PdfAnalystQaWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
     """Manage task sandboxes and give OpenCode access to the selected PDFs."""
 
-    legacy_session_class: ClassVar[str] = "PdfAnalystQaResourcesServer"
     config: PdfAnalystQaResourcesServerConfig
     seed_request_model: ClassVar[type[PdfAnalystQaSeedRequest]] = PdfAnalystQaTaskRow
     _sessions: dict[str, _SessionState] = PrivateAttr(default_factory=dict)

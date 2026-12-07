@@ -265,7 +265,6 @@ class DeepsweExternal1Workspaces(DeepSWEWorkspaces, CheckpointedSandboxSessionRe
     sandbox takes part in checkpoints; verifier sandboxes are not session state and keep a provider of their own.
     """
 
-    legacy_session_class = "DeepsweExternal1ResourcesServer"
     config: DeepsweExternal1WorkspaceConfig
     # A restore rebuilds the session's task from the saved seed's row, which holds the whole task.
     task_model: ClassVar[type[BaseModel]] = TaskData

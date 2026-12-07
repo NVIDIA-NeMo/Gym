@@ -22,7 +22,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse
@@ -152,7 +152,6 @@ class LitmusWorkspaceConfig(LitmusAgentConfig):
 
 
 class LitmusWorkspaces(WorkspaceCheckpointIdentity, LitmusAgentResourcesServer):
-    legacy_session_class: ClassVar[str] = "LitmusAgentResourcesServer"
     config: LitmusWorkspaceConfig
 
     # Per-instance sandbox state. _session_locks serializes calls within a
