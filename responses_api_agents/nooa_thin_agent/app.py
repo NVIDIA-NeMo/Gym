@@ -586,8 +586,12 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             *(t.invocation_id for t in episode.tool_calls),
         ] or ["root"]
         invocation_ids = list(dict.fromkeys(ordered))
+        # A run the supervisor stopped at the agent's time budget says so the way Gym's other
+        # harnesses do, so rollout health counts a timeout and not a failed model call.
+        error_type = "timeout" if episode.stop_reason == "timeout_exceeded" else None
         invocations = {
-            i: AgentInvocation(invocation_id=i, status=status, stop_reason=episode.stop_reason) for i in invocation_ids
+            i: AgentInvocation(invocation_id=i, status=status, stop_reason=episode.stop_reason, error_type=error_type)
+            for i in invocation_ids
         }
         invocations[invocation_ids[0]].conversation = episode.conversation
         tools = [

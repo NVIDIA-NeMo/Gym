@@ -445,6 +445,9 @@ def test_a_timed_out_worker_that_checkpointed_is_graded_as_incomplete(monkeypatc
     evidence = _agent()._evidence(state)
     assert {r.status for r in evidence.records if hasattr(r, "stop_reason")} == {"incomplete"}
     assert evidence.gaps[0].code == "timeout_exceeded"
+    # The invocation names the stop as a timeout, which rollout health reads.
+    invocations = [record for record in evidence.records if record.kind == "agent_invocation"]
+    assert invocations and all(i.status == "incomplete" and i.error_type == "timeout" for i in invocations)
 
 
 def test_a_crashed_worker_surfaces_its_log_and_is_recorded_as_the_failure(worker_without_result):
