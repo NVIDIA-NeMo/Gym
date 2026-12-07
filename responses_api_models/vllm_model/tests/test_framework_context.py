@@ -27,7 +27,13 @@ from nemo_gym.models import (
     is_responses_lifecycle_chunk,
 )
 from nemo_gym.models.model_call_capture import _CaptureMiddleware, _reconstruct_streamed_response
-from nemo_gym.models.token_capture import CAPTURE_REFUSAL_HEADER, NG_CAPTURE_FIELD, NG_COMMIT_COORDS_FIELD
+from nemo_gym.models.token_capture import (
+    CAPTURE_REFUSAL_HEADER,
+    NG_CAPTURE_FIELD,
+    NG_COMMIT_COORDS_FIELD,
+    FileLineageStore,
+    assistant_fingerprint,
+)
 from nemo_gym.models.token_capture.staging import (
     INVALID_COMMIT_COORDS_REASON,
     CaptureAdmission,
@@ -261,6 +267,69 @@ def test_sequential_calls_share_attempt_and_store_independent_roots(monkeypatch,
     assert harness.worker_calls[1][0].parent_call_id == manifest.records[0].model_call_id
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("output", ["text", "tool", "reasoning_only"])
+def test_structured_chat_reasoning_survives_persisted_capture(monkeypatch, tmp_path, stream, output):
+    config = VLLMModelConfig(
+        host="127.0.0.1",
+        port=8081,
+        base_url="http://worker.test/v1",
+        api_key="test-key",
+        model="test-model",
+        entrypoint="",
+        name="policy",
+        return_token_id_information=False,
+        uses_reasoning_parser=True,
+        separate_reasoning_in_chat_replies=True,
+    )
+    harness = make_capture_harness(monkeypatch, tmp_path, reasoning=True, model_config=config)
+    worker = NeMoGymAsyncOpenAI.create_chat_completion
+
+    async def structured_worker(client, **body):
+        payload = await worker(client, **body)
+        choice = payload["choices"][0]
+        choice["message"]["content"] = "literal <think>example</think>" if output == "text" else None
+        if output == "tool":
+            choice["finish_reason"] = "tool_calls"
+            choice["message"]["tool_calls"] = [
+                {"id": "call-1", "type": "function", "function": {"name": "check", "arguments": "{}"}}
+            ]
+        return payload
+
+    monkeypatch.setattr(NeMoGymAsyncOpenAI, "create_chat_completion", structured_worker)
+    response = harness.client.post(
+        "/ng-rollout/attempt/ng-agent-instance/openclaw/training-token-capture/v1/chat/completions",
+        json={"messages": HISTORY, "stream": stream},
+    )
+    assert response.status_code == 200, response.text
+    served = _reconstruct_streamed_response(response.content, "chat_completions") if stream else response.json()
+    message = served["choices"][0]["message"]
+    assert message["reasoning_content"] == "reasoning 1"
+    expected = [{"type": "reasoning", "summary": [{"type": "summary_text", "text": "reasoning 1"}]}]
+    if output == "text":
+        assert message["content"] == "literal <think>example</think>"
+        expected.append(
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": message["content"]}]}
+        )
+    elif output == "tool":
+        assert message["tool_calls"][0]["id"] == "call-1"
+        expected.append({"type": "function_call", "call_id": "call-1", "name": "check", "arguments": "{}"})
+    # Read a fresh store, so the assertion covers the persisted manifest rather than an in-process cache.
+    restored = FileLineageStore(tmp_path / "lineage")
+    manifest = RolloutManifest.model_validate(asyncio.run(restored.manifest("attempt")))
+    assert not manifest.failures and not manifest.pending_call_ids
+    (record,) = manifest.records
+    assert record.response_id == served["id"]
+    assert record.output_items == harness.manifest("attempt").records[0].output_items
+    assert len(record.output_items) == len(expected)
+    if output != "reasoning_only":
+        assert record.output_items[-1].fingerprint == assistant_fingerprint([expected[-1]])
+    assert record.output_items[-1].id == ("call-1" if output == "tool" else None)
+    assert record.last_output_item["type"] == expected[-1]["type"]
+    if output == "reasoning_only":
+        assert record.last_output_item["summary"] == [{"text": "reasoning 1"}]
+
+
 @pytest.mark.parametrize("dynamo", [False, True], ids=["vllm", "dynamo"])
 def test_measurement_uses_same_candidate_without_ledger_writes(monkeypatch, tmp_path, dynamo):
     harness = make_capture_harness(monkeypatch, tmp_path, dynamo=dynamo)
@@ -394,6 +463,36 @@ def test_chat_continuation_tolerates_omitted_empty_tool_calls(monkeypatch, tmp_p
     assert admission.mode == ("text" if echo == "edited_text" else "candidate")
     assert admission.parent_call_id == (None if echo == "edited_text" else first_record.model_call_id)
     assert admission.staging_chain == ([] if echo == "edited_text" else [first_record.staging_key])
+    manifest = harness.manifest("attempt")
+    assert len(manifest.records) == 2 and not manifest.failures and not manifest.pending_call_ids
+
+
+def test_chat_continuation_follows_a_reply_with_separate_reasoning(monkeypatch, tmp_path):
+    # A harness that received the reasoning apart returns it apart; that request continues the served call.
+    config = VLLMModelConfig(
+        host="127.0.0.1",
+        port=8081,
+        base_url="http://worker.test/v1",
+        api_key="test-key",  # pragma: allowlist secret
+        model="test-model",
+        entrypoint="",
+        name="policy",
+        return_token_id_information=False,
+        uses_reasoning_parser=True,
+        separate_reasoning_in_chat_replies=True,
+    )
+    harness = make_capture_harness(monkeypatch, tmp_path, reasoning=True, model_config=config)
+    path = "/ng-rollout/attempt/training-token-capture/v1/chat/completions"
+    history = [{"role": "user", "content": "question"}]
+    message = assert_clean(harness.client.post(path, json={"messages": history}))["choices"][0]["message"]
+    assert (message["reasoning_content"], message["content"]) == ("reasoning 1", "answer")
+    echoed = {"role": "assistant", "content": message["content"], "reasoning_content": message["reasoning_content"]}
+    first_record = harness.manifest("attempt").records[0]
+    assert_clean(harness.client.post(path, json={"messages": history + [echoed, {"role": "user", "content": "next"}]}))
+    admission = harness.worker_calls[-1][0]
+    assert admission.mode == "candidate"
+    assert admission.parent_call_id == first_record.model_call_id
+    assert admission.staging_chain == [first_record.staging_key]
     manifest = harness.manifest("attempt")
     assert len(manifest.records) == 2 and not manifest.failures and not manifest.pending_call_ids
 

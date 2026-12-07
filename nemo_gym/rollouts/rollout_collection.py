@@ -62,6 +62,7 @@ from nemo_gym.artifacts.rollout_rows import (
     NG_NO_PERSIST_KEY,
     NG_TERMINAL_KEY,
     _rollout_for_export,
+    _without_inline_media,
 )
 from nemo_gym.artifacts.run_files import AGGREGATION_ERROR_KEY
 from nemo_gym.config.config_types import (
@@ -90,6 +91,8 @@ from nemo_gym.config.global_config import (
     SKILLS_REF_KEY_NAME,
     TASK_INDEX_KEY_NAME,
     TASK_SOURCE_KEY_NAME,
+    TASKSET_STAMP_KEY_NAME,
+    TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME,
     allowed_agents_for,
     dataset_agent_pins,
     environment_server_agent_names,
@@ -116,12 +119,13 @@ from nemo_gym.core.failure_kinds import (
     JUDGE_FAILURE_KINDS,
     PROVIDER_CREDENTIALS_REJECTED,
     PROVIDER_QUOTA_EXHAUSTED,
+    TRANSPORT_PEER_DROP,
     is_namespaced,
     is_registered,
     quota_reset_text,
 )
 from nemo_gym.core.failure_records import EpisodeFailure, FailureBoundary, FailureReport
-from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
+from nemo_gym.core.failure_transport import SCORED_DESPITE_FAILURE_OPERATION, FailureHeader, FailureReportRow
 from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.data.prompt import apply_prompt_to_row, load_prompt_config, validate_prompt_compatibility
 from nemo_gym.models.model_call_capture import ModelCallCaptureConfig
@@ -136,11 +140,15 @@ from nemo_gym.rollouts.batch_status import (
 )
 from nemo_gym.rollouts.health.types import RunHealthConfig
 from nemo_gym.rollouts.model_calls import (
+    CaptureSnapshot,
     await_model_call_capture_quiescence,
+    clear_model_call_capture_after_snapshot,
     clear_model_call_captures_for_rollouts,
     merge_model_call_capture_into_record,
     model_call_capture_dirs_from_config,
+    model_call_payloads_from_config,
     observability_enabled_from_config,
+    snapshot_model_call_capture,
 )
 from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
 from nemo_gym.rollouts.rollout_outcomes import InvalidRolloutResult, RolloutFailureRecord, StaleRolloutResult
@@ -152,6 +160,7 @@ from nemo_gym.rollouts.rollout_records import (
     journal_path_for,
     logical_rollout_id,
     read_record_rows,
+    read_records,
     resolve_rollout_path,
 )
 from nemo_gym.rollouts.rollout_recovery import (
@@ -180,9 +189,10 @@ from nemo_gym.rollouts.rollout_recovery import (
 from nemo_gym.rollouts.rollout_recovery import (
     record_resubmit_offset as record_resubmit_offset,
 )
-from nemo_gym.rollouts.rollout_store import RolloutStore
+from nemo_gym.rollouts.rollout_store import RolloutStore, incomplete_run_export_error
+from nemo_gym.rollouts.token_metadata import strip_duplicate_token_metadata
 from nemo_gym.rollouts.tool_telemetry import record_tool_telemetry
-from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap
+from nemo_gym.rollouts.trajectory_builder import _attach_trajectory_record, _has_observation_gap, _turn_content
 from nemo_gym.server_runtime.base_resources_server import AggregateMetrics, AggregateMetricsRequest
 from nemo_gym.telemetry._fallbacks import is_span_group_enabled, managed_span
 from nemo_gym.telemetry.concurrency import MeteredSemaphore
@@ -247,6 +257,7 @@ from nemo_gym.client.server_client import (
 )
 from nemo_gym.data.task_materialization import TASK_ID_FIELDS
 from nemo_gym.data.task_selection import select_task_rows, select_tasks
+from nemo_gym.models.model_call_capture import ModelCallPayloads
 from nemo_gym.models.token_capture.config import TokenCaptureConfig, token_capture_enabled_for_agent
 from nemo_gym.models.token_capture.consumer import (
     clear_token_captures_for_rollouts,
@@ -810,8 +821,22 @@ def _episode_record(response: Dict[str, Any]) -> Dict[str, Any]:
         and isinstance(result.get(NG_FAILURE_CLASS_KEY), str)
         else set()
     )
+    # A verifier with its own ``<server>:<kind>`` failure kind, such as GDPVal, also sets the routing class to the
+    # ``<kind>`` part and marks the failure terminal. Accept only that complete masked form, so the failure reaches
+    # the failures file instead of aborting the whole batch.
+    verifier_markers = (
+        {NG_FAILURE_CLASS_KEY, NG_TERMINAL_KEY}
+        if isinstance(kind, str)
+        and is_namespaced(kind)
+        and result.get(NG_FAILURE_CLASS_KEY) == kind.partition(":")[2]
+        and result.get("mask_sample") is True
+        and result.get(NG_TERMINAL_KEY) is True
+        else set()
+    )
     reserved = sorted(
-        key for key in result if _is_collector_key(key) and key not in judge_markers | final_zero_markers
+        key
+        for key in result
+        if _is_collector_key(key) and key not in judge_markers | final_zero_markers | verifier_markers
     )
     if reserved:
         raise ValueError(
@@ -999,6 +1024,7 @@ async def enrich_run_result(
     capture_dirs: list[Path],
     observability_enabled: bool,
     include_payloads: bool = True,
+    model_call_payloads: ModelCallPayloads = "inline",
     rollout_latency_ms: Optional[float] = None,
     delete_capture: bool = False,
     trajectory_schema_version: Literal["1.0", "2.0"] = "1.0",
@@ -1013,15 +1039,52 @@ async def enrich_run_result(
     The row's rollout identity is copied onto the result where the result lacks it, because the capture key is read
     from the record. Harness output and reward are never modified. A row that names no task (no task id field,
     task index or trajectory identity) gets no ``ng_trajectory`` rather than a guessed task id.
-    ``include_payloads=False`` keeps call metadata only; ``delete_capture`` removes the rollout's capture file once it
-    has been merged, so it requires the payloads to be kept.
+    ``model_call_payloads`` says where the record keeps each call's request: ``inline`` copies it, ``reference``
+    names its capture line (``payload_ref``), ``none`` keeps call metadata and that ``payload_ref`` but no request or
+    response. ``include_payloads=False`` keeps call metadata only.
+    ``delete_capture`` removes the rollout's capture file once it has been merged, so it requires inline payloads.
+    A record an earlier ``reference`` enrichment left referencing its requests gets them copied in; while one stays
+    only referenced, its capture is kept. The deletion starts in a worker thread as this returns and is not awaited,
+    so a cancel cannot drop a result whose capture is already gone.
     """
+    snapshot = await _enrich_run_result(
+        row,
+        result,
+        capture_dirs=capture_dirs,
+        observability_enabled=observability_enabled,
+        include_payloads=include_payloads,
+        model_call_payloads=model_call_payloads,
+        rollout_latency_ms=rollout_latency_ms,
+        delete_capture=delete_capture,
+        trajectory_schema_version=trajectory_schema_version,
+    )
+    _start_capture_deletion(snapshot)
+    return result
+
+
+def _start_capture_deletion(snapshot: Optional[CaptureSnapshot]) -> None:
+    """Delete a merged capture in a worker thread, without waiting for it."""
+    if snapshot is not None:
+        asyncio.get_running_loop().run_in_executor(None, clear_model_call_capture_after_snapshot, snapshot)
+
+
+async def _enrich_run_result(
+    row: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    capture_dirs: list[Path],
+    observability_enabled: bool,
+    include_payloads: bool = True,
+    model_call_payloads: ModelCallPayloads = "inline",
+    rollout_latency_ms: Optional[float] = None,
+    delete_capture: bool = False,
+    trajectory_schema_version: Literal["1.0", "2.0"] = "1.0",
+) -> Optional[CaptureSnapshot]:
+    """``enrich_run_result`` without the deletion: the snapshot of the capture to delete once the result is safe."""
     if not isinstance(result, dict):
-        return result
-    if delete_capture and not include_payloads:
-        raise ValueError(
-            "delete_capture would drop the model-call bodies that include_payloads=False leaves in the store"
-        )
+        return None
+    if delete_capture and (not include_payloads or model_call_payloads != "inline"):
+        raise ValueError("delete_capture would drop the model-call bodies the record leaves in the capture store")
     for key in (ROLLOUT_ID_KEY_NAME, TASK_INDEX_KEY_NAME, ROLLOUT_INDEX_KEY_NAME, ATTEMPT_INDEX_KEY_NAME):
         if key in row and key not in result:
             result[key] = row[key]
@@ -1033,8 +1096,13 @@ async def enrich_run_result(
     # The capture file may go only once its bodies are safely on the record: writes drained, readback complete,
     # nothing unreadable, and the bodies kept (not redacted).
     safe_to_delete = False
+    snapshot = None
     redacted = _has_observation_gap(result, "multimodal_history_redacted")
-    payloads_kept = include_payloads and not redacted
+    # What the record keeps of each call's payloads: none when they are redacted or not wanted.
+    kept: ModelCallPayloads = model_call_payloads if include_payloads and not redacted else "none"
+    # `none` asked for by name still names each call's capture line (`payload_ref`), so the health check can read a
+    # conversation's opening from the capture; payloads left out for redaction or `include_payloads=False` do not.
+    names_lines = kept == "none" and model_call_payloads == "none" and include_payloads and not redacted
     if capture_dirs and (
         not no_persist
         or NG_AGENT_OBSERVATIONS_KEY in result
@@ -1048,14 +1116,18 @@ async def enrich_run_result(
         quiesced = False
         if rollout_id_for_capture is not None:
             quiesced = await await_model_call_capture_quiescence(rollout_id_for_capture, capture_dirs)
-        # Available unredacted responses verify exact tool requests before output omission.
-        merge_model_call_capture_into_record(
-            result,
-            capture_dirs,
-            include_payloads=not redacted if trajectory_schema_version == "2.0" else payloads_kept,
+            if delete_capture:
+                # Before the merge reads: every row the deletion could remove is then one the merge read.
+                snapshot = await asyncio.to_thread(snapshot_model_call_capture, rollout_id_for_capture, capture_dirs)
+        # Available unredacted responses verify exact tool requests before output omission, so a v2 record reads
+        # them even when it keeps no payloads. Only `inline` reads request histories.
+        read: ModelCallPayloads = (
+            "reference" if kept == "none" and trajectory_schema_version == "2.0" and not redacted else kept
         )
+        # Off the event loop: the merge reads the capture and waits on the claims file's lock.
+        await asyncio.to_thread(merge_model_call_capture_into_record, result, capture_dirs, model_call_payloads=read)
         capture = result.get("ng_model_call_capture")
-        safe_to_delete = quiesced and payloads_kept and isinstance(capture, dict) and not capture.get("gaps")
+        safe_to_delete = quiesced and kept == "inline" and isinstance(capture, dict) and not capture.get("gaps")
 
     if _names_its_task(row) and (
         "ng_model_call_capture" in result
@@ -1064,14 +1136,18 @@ async def enrich_run_result(
         or NG_VERIFIER_INVOCATIONS_KEY in result
     ):
         _attach_trajectory_record(
-            row, result, schema_version=trajectory_schema_version, include_payloads=payloads_kept
+            row, result, schema_version=trajectory_schema_version, include_payloads=kept != "none"
         )
         trajectory = result.get(NG_TRAJECTORY_KEY)
         if isinstance(trajectory, dict):
-            if not payloads_kept:
+            if kept == "none":
                 for call in trajectory.get("model_calls", []):
                     call["request"] = None
                     call["response"] = None
+                    if not names_lines:
+                        call.pop("payload_ref", None)
+                for turn in trajectory.get("turns", []):
+                    turn.pop("payload_ref", None)
                 if trajectory_schema_version == "2.0":
                     gaps = trajectory.setdefault("gaps", [])
                     for tool in trajectory.get("tool_calls", []):
@@ -1085,21 +1161,60 @@ async def enrich_run_result(
                         if tool.get("model_call_id") is not None and gap not in gaps:
                             gaps.append(gap)
 
+    trajectory = result.get(NG_TRAJECTORY_KEY)
+    if kept == "inline" and isinstance(trajectory, dict) and _inline_referenced_payloads(trajectory):
+        # A request an earlier enrichment only referenced is not on the record yet: its capture stays.
+        safe_to_delete = False
+
     # Omission applies even when malformed capture prevents trajectory projection.
-    if not payloads_kept:
+    if kept == "none":
         capture = result.get("ng_model_call_capture")
         calls = capture.get("calls") if isinstance(capture, dict) else None
+        dropped = ("request", "response", "request_raw", "response_raw") + (() if names_lines else ("payload_ref",))
         for call in calls if isinstance(calls, list) else []:
             if isinstance(call, dict):
-                for key in ("request", "response", "request_raw", "response_raw"):
+                for key in dropped:
                     call.pop(key, None)
 
     # Assembles ng_perf from ng_trajectory when observability is enabled.
     _attach_ng_perf(result, observability_enabled=observability_enabled, rollout_latency_ms=rollout_latency_ms)
 
-    if delete_capture and safe_to_delete:
-        clear_model_call_captures_for_rollouts([result], capture_dirs)
-    return result
+    return snapshot if delete_capture and safe_to_delete else None
+
+
+def _inline_referenced_payloads(trajectory: dict[str, Any]) -> bool:
+    """Copy in what an earlier ``model_call_payloads: reference`` enrichment left only referenced; True if any remains.
+
+    Re-enriching such a record inline copies each captured call's request, but keeps the record's turns and the
+    calls' ``payload_ref``. A reference whose call now carries its request is dropped, and a turn naming the same
+    capture line takes its question from that request.
+    """
+
+    def line(ref: dict[str, Any]) -> tuple[Any, ...]:
+        return ref.get("capture_file"), ref.get("call_index"), ref.get("model_call_id")
+
+    copied: dict[tuple[Any, ...], Any] = {}
+    remaining = False
+    for call in trajectory.get("model_calls") or []:
+        ref = call.get("payload_ref") if isinstance(call, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        if call.get("request") is None:
+            remaining = True
+            continue
+        copied[line(ref)] = call["request"]
+        del call["payload_ref"]
+    for turn in trajectory.get("turns") or []:
+        ref = turn.get("payload_ref") if isinstance(turn, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        if line(ref) not in copied:
+            remaining = True
+            continue
+        if turn.get("question") is None:
+            turn["question"] = _turn_content(copied[line(ref)], None)[0]
+        del turn["payload_ref"]
+    return remaining
 
 
 _ENRICHMENT_KEYS = ("ng_model_call_capture", NG_TRAJECTORY_KEY, NG_PERF_KEY)
@@ -1161,6 +1276,11 @@ def _stamp_collector_fields(completed: "_CompletedRollout", result: dict[str, An
         result[NG_ENVIRONMENT_SERVER_KEY] = row[NG_ENVIRONMENT_SERVER_KEY]
     if completed.environment_server_type is not None:
         result[NG_RESULT_TYPE_KEY] = completed.environment_server_type
+    # Every record of a dataset that declares a taskset names it: an episode request in task_id, a flat row in the
+    # stamp collation wrote.
+    taskset = _materialized_taskset(row) or row.get(TASKSET_STAMP_KEY_NAME)
+    if taskset is not None:
+        result[TASKSET_STAMP_KEY_NAME] = taskset
 
 
 @dataclass
@@ -1376,6 +1496,8 @@ class _RunRecordWriter:
         # The kinds of the staged records not yet handed to the sink, in write order, and the rows settled so far.
         self._undelivered: List[str] = []
         self._settled = 0
+        # Merged captures of staged records, deleted once the shard is published.
+        self._captures_to_delete: List[CaptureSnapshot] = []
         with self._locked() as lock:
             if self._staging is None:
                 self.failures_fpath.unlink(missing_ok=True)
@@ -1502,14 +1624,17 @@ class _RunRecordWriter:
                 if self._status_expected is not None and self._status_written >= self._status_expected:
                     self.flush_status()
                 return None
-            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted_rollout_record(result))
+            omitted = _without_inline_media(omitted_rollout_record(result))
+            kind, fpath, line = "omitted", self.failures_fpath, orjson.dumps(omitted)
         elif result.get(NG_FAILURE_CLASS_KEY) is not None:
             # The cap this attempt ran under travels with it, as collection stamps it from the run manifest.
             kind, fpath = "failure", self.failures_fpath
             line = orjson.dumps(
-                result
-                if NG_FAILURE_MAX_ATTEMPTS_KEY in result
-                else {**result, NG_FAILURE_MAX_ATTEMPTS_KEY: get_max_rollout_attempts()}
+                _without_inline_media(
+                    result
+                    if NG_FAILURE_MAX_ATTEMPTS_KEY in result
+                    else {**result, NG_FAILURE_MAX_ATTEMPTS_KEY: get_max_rollout_attempts()}
+                )
             )
         else:
             kind, fpath, line = "rollout", self.rollouts_fpath, orjson.dumps(result)
@@ -1543,6 +1668,15 @@ class _RunRecordWriter:
             # (renaming a field for its table) must not change them.
             self.sink(kind, orjson.loads(line))
         return fpath
+
+    @property
+    def staged(self) -> bool:
+        """Whether records still go to the staging folder, so they reach the run folder only when it is published."""
+        return self._staging is not None
+
+    def delete_capture_on_publish(self, snapshot: CaptureSnapshot) -> None:
+        """Delete a staged record's merged capture once the shard is published; never if it is not."""
+        self._captures_to_delete.append(snapshot)
 
     def row_settled(self) -> None:
         """Count one of the shard's rows as settled, whether it wrote a record or raised; end the shard after the last.
@@ -1632,6 +1766,9 @@ class _RunRecordWriter:
         self._staging = None
         if self._status is not None:
             self._status.status_fpath = self.status_fpath
+        captures, self._captures_to_delete = self._captures_to_delete, []
+        for snapshot in captures:
+            _start_capture_deletion(snapshot)
         try:
             self._deliver(staging)
         finally:
@@ -1689,6 +1826,15 @@ class SharedRolloutCollectionConfig(
     )
     require_complete: bool = Field(
         default=False, description="Fail on missing rollouts; enabled by default by eval submit."
+    )
+    allow_incomplete_aggregate: bool = Field(
+        default=False,
+        description=(
+            "With require_complete, still write the aggregate of a run that is not complete and has no rollout left "
+            "to retry, computed over the scored rows: the settled rollouts and any failures counted as zero. The run "
+            "still ends incomplete and its denominator can be smaller than the expected rollouts, so reading the "
+            "score is the user's explicit choice. A provider stop for credentials or quota writes no aggregate."
+        ),
     )
     num_samples_in_parallel: Optional[int] = Field(
         default=None,
@@ -2780,6 +2926,7 @@ def _record_rollout_health(
     outcome: str,
     ignored_checks: frozenset[str],
     dispatch_span_context: Optional["SpanContext"] = None,
+    capture_dirs: Sequence[Path] = (),
 ) -> None:
     """Evaluate the trajectory health checks on a finished rollout and count the verdict and flagged checks.
 
@@ -2790,7 +2937,7 @@ def _record_rollout_health(
     from nemo_gym.rollouts.rollout_health import evaluate_record
 
     try:
-        digest = evaluate_record(result, ignored_checks)
+        digest = evaluate_record(result, ignored_checks, capture_dirs=capture_dirs)
         checks = sorted({finding.check for finding in digest.findings})
         record_rollout_health(digest.verdict, outcome=outcome, flagged_checks=checks)
         if dispatch_span_context is not None:
@@ -3043,12 +3190,13 @@ def _raise_for_aggregation_errors(metrics_fpath: Optional[Path]) -> None:
 
 
 def _refresh_shard_status_aggregation(
-    input_paths: List[str],
-    aggregate_metrics_fpath: Optional[Path],
+    input_paths: list[str],
+    aggregate_metrics_fpath: Path | None,
     *,
     scored_rows: Iterable[Mapping[str, Any]] = (),
+    incomplete: bool = False,
 ) -> None:
-    """Mark each shard's run status with the outcome of the aggregation that merged it, keeping its counts.
+    """Refresh each shard's run status from its saved rows and the outcome of aggregation.
 
     EvalRDL sums the shards' status files, so the merged output gets no status file of its own.
     """
@@ -3063,7 +3211,26 @@ def _refresh_shard_status_aggregation(
             members = status.get("members")
             if status.get("tracking") != "enabled" or not isinstance(members, dict):
                 continue
+            store = RolloutStore.read(Path(path), import_legacy=False)
+            if store is not None:
+                status_rows = [_batch_status_row(row, {}) for row in read_records(materialized_path_for(Path(path)))]
+                for row in status_rows:
+                    row.setdefault(AGENT_REF_KEY_NAME, {"name": RolloutCollectionHelper._dispatch_name(row)})
+                agent_refs = {
+                    (row[TASK_INDEX_KEY_NAME], row[ROLLOUT_INDEX_KEY_NAME]): row[AGENT_REF_KEY_NAME]
+                    for row in status_rows
+                }
+                tracker = RunStatusTracker(status_fpath, status_rows)
+                progress = tracker.build_status(
+                    [_batch_status_row(row, agent_refs) for row in store.selected("success")],
+                    [_batch_status_row(row, agent_refs) for row in store.failures()],
+                )
+                status.update(progress)
+                members = status["members"]
             for agent, member in members.items():
+                if incomplete:
+                    member["aggregation_status"] = "pending"
+                    continue
                 entry, _ = _aggregate_entry_for_member(entries, agent, environment_member=agent in environment_members)
                 failed = (
                     aggregate_metrics_fpath is None
@@ -3174,6 +3341,8 @@ def _counted_failure_row(row: Dict[str, Any]) -> Dict[str, Any]:
     # This metrics-only copy honors the explicit denominator policy. The original
     # answer, failure diagnostics, and training mask remain untouched in the sidecar.
     scored["mask_sample"] = False
+    if _matches_failure_class(row, {JUDGE_FAILED}):
+        scored["reward"] = 0.0
     scored.setdefault("reward", 0.0)
     return scored
 
@@ -3351,7 +3520,8 @@ def _iter_jsonl(path: Path) -> Iterator[Dict]:
 
 
 AGENT_COMPLETE_SCHEMA_VERSION = "1"
-# An early /aggregate_metrics call past this is recorded as an aggregation error: the run waits for it.
+# An early /aggregate_metrics call, or the optional one of an incomplete run, past this is recorded as an aggregation
+# error: the run waits for it.
 AGENT_COMPLETE_AGGREGATION_TIMEOUT_S = 1800.0
 
 
@@ -3911,6 +4081,7 @@ class RolloutCollectionHelper(BaseModel):
     _landed_keys: set = PrivateAttr(default_factory=set)
     # The CLI supplies its signal state; library callers need no CLI import or signal handler.
     _termination_requested: Callable[[], bool] | None = PrivateAttr(default=None)
+    _on_deployment_config: Callable[[DictConfig], None] | None = PrivateAttr(default=None)
     _collection_started: bool = PrivateAttr(default=False)
     _store: RolloutStore | None = PrivateAttr(default=None)
 
@@ -4485,6 +4656,8 @@ executions → not run again (left to recovery)
         # With --no-serve, local config may contain only collector options.
         # Fingerprint the running servers, as dispatch does, in every route mode.
         identity_client = environment_server_client or self.setup_server_client()
+        if self._on_deployment_config is not None:
+            self._on_deployment_config(identity_client.global_config_dict)
         global_config = (
             environment_server_client.global_config_dict
             if environment_server_client is not None
@@ -4632,6 +4805,8 @@ executions → not run again (left to recovery)
         # The post-run health check times failed rollouts from the same captures.
         self._health_capture_dirs = capture_dirs
         observability_enabled = observability_enabled_from_config(global_config)
+        model_call_payloads = model_call_payloads_from_config(global_config)
+        strip_token_metadata = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
         # Live health metrics follow the metrics exporter alone: `disable_health_check` only gates the post-run
         # report. A traced dispatch also gets a `gym.rollout.health` span, whatever the metrics exporter does.
         health_metrics_enabled = is_metrics_exporter_active()
@@ -4979,6 +5154,7 @@ executions → not run again (left to recovery)
                     result,
                     capture_dirs=capture_dirs,
                     observability_enabled=observability_enabled,
+                    model_call_payloads=model_call_payloads,
                     rollout_latency_ms=rollout_latency_ms,
                     trajectory_schema_version=ModelCallCaptureConfig.model_validate(
                         global_config.get("model_call_capture") or {}
@@ -5023,6 +5199,10 @@ executions → not run again (left to recovery)
                                 f"Mask reasons: {dict(mask_reasons)}. Aborting instead of collecting "
                                 "mostly token-less data."
                             )
+
+                # Last change to the record: everything that copies token metadata has been built by now.
+                if strip_token_metadata and not no_result:
+                    strip_duplicate_token_metadata(result)
 
                 if failure_class is not None:
                     result[NG_FAILURE_MAX_ATTEMPTS_KEY] = store.attempt_cap
@@ -5218,6 +5398,7 @@ executions → not run again (left to recovery)
                         health_outcome,
                         health_ignored_checks,
                         health_span_context,
+                        capture_dirs,
                     )
                 if health_metrics_enabled or health_span_context is not None:
                     await asyncio.to_thread(record_tool_telemetry, result, health_span_context)
@@ -5322,6 +5503,7 @@ executions → not run again (left to recovery)
             rejection = await asyncio.to_thread(
                 lambda: _credentials_rejected_stop(store.failures()) or _quota_exhausted_stop(store.failures())
             )
+        provider_stop = rejection is not None
         if rejection is None:
             rejection = config.completion_rejection(
                 expected=completion["expected"],
@@ -5338,7 +5520,9 @@ executions → not run again (left to recovery)
                 "Run `gym eval aggregate` after all shards finish to compute the global metrics."
             )
             aggregate_metrics_fpath = None
-        elif rejection is not None:
+        elif rejection is not None and not (
+            config.allow_incomplete_aggregate and not provider_stop and completion["retryable"] == 0
+        ):
             # An aggregate an earlier segment left describes a different set of rows: remove it with the score.
             await asyncio.to_thread(aggregate_metrics_path_for(output_fpath).unlink, missing_ok=True)
             print(
@@ -5347,6 +5531,15 @@ executions → not run again (left to recovery)
             )
             aggregate_metrics_fpath = None
         else:
+            if rejection is not None:
+                # Recomputed below from this segment's rows. With none scored no aggregate is written, so an
+                # earlier segment's must not stay behind.
+                await asyncio.to_thread(aggregate_metrics_path_for(output_fpath).unlink, missing_ok=True)
+                print(
+                    "The run is incomplete and allow_incomplete_aggregate is set: the aggregate covers the scored "
+                    "rows (the settled rollouts and any failures counted as zero) and is not exported. Its "
+                    "denominator can be smaller than the expected rollouts, and the run stays incomplete."
+                )
             print("Computing aggregate metrics")
             if config.count_failure_classes_as_zero:
                 print(
@@ -5370,19 +5563,27 @@ executions → not run again (left to recovery)
                 [metadata_rows[i] for i in order],
                 output_fpath,
                 raise_on_error=False,  # Write batch status before reporting aggregation failures below.
+                # An incomplete run's aggregate is not exported, so no tracker shows it as the run's score. It is
+                # optional, so a server that never answers cannot hold back the run's rejection.
+                export=rejection is None,
+                timeout_s=None if rejection is None else AGENT_COMPLETE_AGGREGATION_TIMEOUT_S,
             )
 
         if batch_tracker is not None and getattr(batch_tracker, "enabled", True):
             batch_tracker.write_status(
                 batch_completed_rows,
                 batch_failure_rows,
-                aggregate_metrics_fpath=aggregate_metrics_fpath,
+                # An incomplete run's optional aggregate is not the run's score: its aggregation stays pending.
+                aggregate_metrics_fpath=aggregate_metrics_fpath if rejection is None else None,
                 aggregation_deferred=config.disable_aggregation,
                 force=True,
             )
             final_status_written = True
 
-        _raise_for_aggregation_errors(aggregate_metrics_fpath)
+        if rejection is None:
+            _raise_for_aggregation_errors(aggregate_metrics_fpath)
+        # An incomplete run's failed aggregation stays recorded in its entries, and the rejection below is raised, so
+        # the CLI still re-judges the saved answers of the incomplete run.
 
         expected_rollouts = completion["expected"]
         scored_rollouts = completion["successful"] - completion["unscored"] + len(counted)
@@ -5595,8 +5796,13 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         output_fpath: Path,
         *,
         raise_on_error: bool = True,
+        export: bool = True,
+        timeout_s: Optional[float] = None,
     ) -> Optional[Path]:
         """Aggregate ``results`` per environment server and write the run's _aggregate_metrics.json.
+
+        ``export=False`` writes the file without exporting the metrics, for an aggregate that is not the score of a
+        complete run. ``timeout_s`` bounds each server's call, as in ``_aggregate_entries``.
 
         See ``_aggregate_entries`` for how rows are grouped. Writes a single _aggregate_metrics.json with
         one entry per environment server (same shape as the old _agent_metrics.json, plus the server
@@ -5610,11 +5816,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
         if not results:
             return None
 
-        all_agent_metrics, first_error = await self._aggregate_entries(results, rows)
+        all_agent_metrics, first_error = await self._aggregate_entries(results, rows, timeout_s=timeout_s)
 
-        metrics_to_log = flatten_aggregate_metrics(all_agent_metrics)
-
-        export_metrics(metrics_to_log)
+        if export:
+            export_metrics(flatten_aggregate_metrics(all_agent_metrics))
 
         # Write single file with all agents
         metrics_fpath = aggregate_metrics_path_for(output_fpath)
@@ -6234,12 +6439,10 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                                     url_path="/run",
                                     json=request_body,
                                     **({"_resend_after_disconnect": False} if not retry_requests else {}),
+                                    # Observed whether or not the attempts are bounded, so a resent /run is recorded.
+                                    _on_transport_failure=lambda error, _: attempt_errors.append(error),
                                     **(
-                                        {
-                                            "_max_num_tries": _max_num_tries,
-                                            "_retry_other_errors": False,
-                                            "_on_transport_failure": lambda error, _: attempt_errors.append(error),
-                                        }
+                                        {"_max_num_tries": _max_num_tries, "_retry_other_errors": False}
                                         if _max_num_tries is not None
                                         else {}
                                     ),
@@ -6280,6 +6483,25 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     # from summed model-call/tool latencies to account for additional overhead.
                     rollout_latency_ms = (time.time() - started_at) * 1000
                     succeeded = True
+                    reply_report = FailureHeader.decode(getattr(res, "headers", None))
+                    resent = [error for error in attempt_errors if not is_unsent_connection_failure(error)]
+                    if resent:
+                        # A connection that dropped after the request may have been delivered, then /run was resent and
+                        # answered. The episode may have run twice, so the row says so; the result is used as before.
+                        reply_report = (reply_report or FailureReport()).merged(
+                            failure_report_for(
+                                NgFailureEvent(
+                                    boundary=FailureBoundary.COLLECTION,
+                                    failure_kind=TRANSPORT_PEER_DROP,
+                                    failure_reason=(
+                                        f"{len(resent)} /run attempt(s) dropped after the request may have been "
+                                        f"delivered ({type(resent[0]).__name__}); it was resent and answered, so the "
+                                        "episode may have run more than once"
+                                    ),
+                                    operation=SCORED_DESPITE_FAILURE_OPERATION,
+                                )
+                            )
+                        )
                     return _CompletedRollout(
                         row=row,
                         result=outcome,
@@ -6290,7 +6512,7 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         environment_server_type=server_type,
                         elapsed_s=time.monotonic() - started,
                         dispatch_span_context=dispatch_span_context,
-                        failure_report=FailureHeader.decode(getattr(res, "headers", None)),
+                        failure_report=reply_report,
                     )
                 except Exception as e:
                     print(
@@ -6514,11 +6736,14 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
 
         ``enrich_results`` runs :func:`enrich_run_result` on each result before it is returned, so the caller receives
         what ``ng_collect_rollouts`` records: the row's rollout identity, the captured model calls
-        (``ng_model_call_capture``, with request and response bodies unless ``include_model_call_payloads`` is false),
+        (``ng_model_call_capture``, with request and response bodies as the global ``model_call_payloads`` places them,
+        or none when ``include_model_call_payloads`` is false),
         the standardized ``ng_trajectory`` and ``ng_perf``. Model calls are captured only when the global config
-        enables ``observability_enabled``. ``delete_model_call_capture`` removes each rollout's capture file after it
-        is merged, and needs the payloads kept. With ``enrich_results`` the rows are dispatched as collection
-        dispatches them, on copies that name this call's run: results are validated, and under
+        enables ``observability_enabled``. ``delete_model_call_capture`` removes each rollout's capture file once it
+        is merged and its row is saved (with ``record_staging_dir``, once the shard is published; never for a row the
+        shard does not keep), or as its result is returned, and needs the payloads kept. With ``enrich_results`` the
+        rows are dispatched as collection dispatches them, on copies that name this call's run: results are
+        validated, and under
         ``route_failures_to_sidecar`` a failed `/run` comes back as the typed ``RolloutFailureRecord``, as
         ``run_outcomes`` returns it; rows without a rollout identity keep the plain dispatch. With ``enrich_results``
         off, results are exactly what `/run` returned.
@@ -6587,12 +6812,16 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             global_config = self.setup_server_client(head_server_config).global_config_dict
             capture_dirs = model_call_capture_dirs_from_config(global_config)
             observability_enabled = observability_enabled_from_config(global_config)
+            model_call_payloads = model_call_payloads_from_config(global_config)
+            if delete_model_call_capture and model_call_payloads != "inline":
+                raise ValueError("delete_model_call_capture needs model_call_payloads: inline")
 
             async def enrich(completed: _CompletedRollout) -> None:
                 options = dict(
                     capture_dirs=capture_dirs,
                     observability_enabled=observability_enabled,
                     include_payloads=include_model_call_payloads,
+                    model_call_payloads=model_call_payloads,
                     delete_capture=delete_model_call_capture,
                     trajectory_schema_version=trajectory_schema_version
                     or ModelCallCaptureConfig.model_validate(
@@ -6612,11 +6841,19 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                     global_config=global_config,
                     agent_name=self._agent_name_for_row(completed.row, global_config),
                 )
-                await enrich_run_result(
+                snapshot = await _enrich_run_result(
                     completed.row, record, rollout_latency_ms=completed.rollout_latency_ms, **options
                 )
+                if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
+                    strip_duplicate_token_metadata(record)
                 _reflect_enrichment(completed.result, record)
-                writer.write(record)
+                # Deleted only once the row is saved: never for a row the shard does not keep, and for a staged row
+                # only when its shard is published.
+                if writer.write(record) is not None and snapshot is not None:
+                    if writer.staged:
+                        writer.delete_capture_on_publish(snapshot)
+                    else:
+                        await asyncio.to_thread(clear_model_call_capture_after_snapshot, snapshot)
 
         else:
             returned_schema = trajectory_schema_version
@@ -7173,18 +7410,28 @@ class RolloutAggregationHelper(BaseModel):
         if config.count_missing_rollouts_as_zero:
             print(f"Counting {len(missing)} materialized rollout(s) with no row as scored zeros")
         scored = sorted(results + counted, key=_rollout_order_key)
+        incomplete = incomplete_run_export_error(output_fpath) is not None
         aggregate_metrics_fpath = await helper._call_aggregate_metrics(
-            scored, scored, output_fpath, raise_on_error=False
+            scored,
+            scored,
+            output_fpath,
+            raise_on_error=False,
+            # A strict run that is still incomplete, re-aggregated after its saved answers were graded again, is not
+            # exported and its optional aggregate cannot hang the caller, as at collection.
+            export=not incomplete,
+            timeout_s=AGENT_COMPLETE_AGGREGATION_TIMEOUT_S if incomplete else None,
         )
         if batch_tracker is not None:
             batch_tracker.write_status(
                 batch_completed_rows,
                 batch_failure_rows,
-                aggregate_metrics_fpath=aggregate_metrics_fpath,
+                aggregate_metrics_fpath=aggregate_metrics_fpath if not incomplete else None,
                 force=True,
             )
         else:
-            _refresh_shard_status_aggregation(input_paths, aggregate_metrics_fpath, scored_rows=scored)
+            _refresh_shard_status_aggregation(
+                input_paths, aggregate_metrics_fpath, scored_rows=scored, incomplete=incomplete
+            )
 
         _raise_for_aggregation_errors(aggregate_metrics_fpath)
 

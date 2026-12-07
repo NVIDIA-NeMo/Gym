@@ -25,14 +25,17 @@ import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import orjson
-from pydantic import ValidationError
+from omegaconf import OmegaConf
+from pydantic import TypeAdapter, ValidationError
 
+from nemo_gym.artifacts.rollout_rows import _without_inline_media
 from nemo_gym.config.config_types import ConfigError
 from nemo_gym.config.global_config import ATTEMPT_INDEX_KEY_NAME
 from nemo_gym.core.failure_kinds import ROLLOUT_ALLOCATION_ENDED
@@ -64,6 +67,7 @@ from nemo_gym.rollouts.rollout_recovery import (
     RunManifest,
     _get_max_rollout_attempts,
     atomic_write_json,
+    has_only_intentional_gaps,
     manifest_path_for,
     record_resubmit_offset,
     saved_failure_classification,
@@ -76,6 +80,7 @@ from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
     failures_path_for,
     rerun_masked_journal_path_for,
+    resolved_config_path_for,
     resubmit_offset_path_for,
     task_selection_path_for,
 )
@@ -485,6 +490,9 @@ class RolloutStore:
                 settled["_ng_rejudge_verifier_invocation_ids"] = ids
             except (TypeError, ValueError) as error:
                 raise ConfigError("Canonical rejudge requires fresh observed verifier invocation evidence.") from error
+        if settled.get("_ng_failure_class") is not None:
+            # As record_outcome saves it, so a settlement already saved compares equal below.
+            settled = _without_inline_media(settled)
         saved = current.record.read()
         if saved == settled:
             return None  # already saved: no new write, judge call or attempt
@@ -606,8 +614,13 @@ class RolloutStore:
         self.allocate_attempts([row for row in rows if self._state._key(row) not in self._allocated])
 
     def record_outcome(self, result: dict, *, sync: bool = False) -> None:
-        """Append the outcome once; a complete JSONL row is the recovery record."""
+        """Append the outcome once; a complete JSONL row is the recovery record.
+
+        A failure row is saved without its inline media (``_without_inline_media``), and the state indexes it as saved.
+        """
         self._require_open()
+        if result.get("_ng_failure_class") is not None:
+            result = _without_inline_media(result)
         self._state.check_outcome(result)
         file = self._failures_file if result.get("_ng_failure_class") is not None else self._results_file
         raw = orjson.dumps(result) + b"\n"
@@ -648,7 +661,7 @@ class RolloutStore:
         It is not an outcome: the history skips it on load, and resume still runs the rollout.
         """
         self._require_open()
-        raw = orjson.dumps(row) + b"\n"
+        raw = orjson.dumps(_without_inline_media(row)) + b"\n"
         write_started = perf_counter()
         self._failures_file.write(raw)
         self._failures_file.flush()
@@ -796,3 +809,38 @@ class RolloutStore:
                 "allocation_id": os.environ.get("SLURM_JOB_ID"),
             },
         )
+
+
+def coverage_complete(coverage: Mapping[str, Any]) -> bool:
+    """Whether a Store's coverage meets ``check_completion``: every rollout settled, or only intentional gaps."""
+    completed = coverage["settled"]
+    return completed == coverage["expected"] or has_only_intentional_gaps(
+        expected=coverage["expected"], completed=completed, intentionally_omitted=coverage["intentionally_omitted"]
+    )
+
+
+def incomplete_run_export_error(output: Path) -> str | None:
+    """Why the saved run at ``output`` must not be exported, or None when it may.
+
+    A run with ``require_complete`` scores only when it is complete, by the rule ``check_completion`` applies. The
+    aggregate ``allow_incomplete_aggregate`` writes for it otherwise covers the settled rollouts only and is not the
+    run's score, so no exporter publishes it. A run without ``require_complete`` accepts its aggregate as it is, and a
+    run with no Store predates coverage: neither is judged here.
+    """
+    saved_config = resolved_config_path_for(output)
+    if not saved_config.is_file():
+        return None
+    # Read as collection reads it, so a quoted "true" is strict here too.
+    if not TypeAdapter(bool).validate_python(OmegaConf.load(saved_config).get("require_complete", False)):
+        return None
+    store = RolloutStore.read(output, import_legacy=False)
+    if store is None:
+        return None
+    coverage = store.coverage()
+    if coverage_complete(coverage):
+        return None
+    return (
+        f"The run is incomplete: {coverage['settled']}/{coverage['expected']} rollouts settled "
+        f"(details in {output.stem}_coverage.json). Its aggregate covers the settled rollouts only and is not the "
+        "run's score, so it is not exported."
+    )
