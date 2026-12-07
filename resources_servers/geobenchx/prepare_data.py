@@ -48,7 +48,7 @@ UPSTREAM_TASKS_URL = (
     f"https://raw.githubusercontent.com/Solirinai/GeoBenchX/{UPSTREAM_COMMIT}"
     "/benchmark_set/tasks_and_reference_solutions.json"
 )
-UPSTREAM_TASKS_SHA256 = "ec21a16df85279093e3a599b9b4ecb6906510c549972955eca9b92f2dac64ae3"
+UPSTREAM_TASKS_SHA256 = "ec21a16df85279093e3a599b9b4ecb6906510c549972955eca9b92f2dac64ae3"  # pragma: allowlist secret
 DATA_DIR = ROOT / "data"
 DATASET_PATH = DATA_DIR / "benchmark.jsonl"
 VALIDATION_FRACTION = 0.26
