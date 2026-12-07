@@ -77,6 +77,10 @@ def mysqld_command(data_dir: Path) -> list[str]:
         "--mysqlx=OFF",
         # No file import or export: nothing here needs it, and the server-only package has no default folder for it.
         "--secure-file-priv=NULL",
+        # The kernel's asynchronous I/O contexts are one pool for the whole host (fs.aio-max-nr). A server that finds
+        # it used up by other containers fails to start, so the image's server never takes from it.
+        "--innodb-use-native-aio=OFF",
+        "--skip-log-bin",  # nothing replicates from here, and the log would add its size to the image
         "--socket=/tmp/bird_sql_mysql.sock",
         "--pid-file=/tmp/bird_sql_mysqld.pid",
         "--log-error=/tmp/bird_sql_mysqld.log",
@@ -121,6 +125,8 @@ def stop_mysql(admin_dsn: str = MYSQL_ADMIN_DSN) -> None:
         time.sleep(0.5)
     if pid_file.exists():
         raise RuntimeError("MySQL did not shut down")
+    # Not part of the image: a sandbox that fails to start its server reports this log, and must report its own.
+    Path("/tmp/bird_sql_mysqld.log").unlink(missing_ok=True)
 
 
 def load_mysql_dumps(dumps_dir: Path, data_dir: Path) -> int:

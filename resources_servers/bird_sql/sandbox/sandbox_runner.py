@@ -28,6 +28,7 @@ server treats as an infrastructure failure and masks.
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -102,6 +103,10 @@ def _start_mysql(data_dir: str, dsn: str) -> None:
         "--port=3306",
         "--mysqlx=OFF",
         "--secure-file-priv=NULL",  # no file import or export for model-written SQL
+        # The kernel's asynchronous I/O contexts are one pool for the whole host (fs.aio-max-nr), shared by every
+        # sandbox on it. With native AIO a server that finds the pool used up fails to start.
+        "--innodb-use-native-aio=OFF",
+        "--skip-log-bin",
         "--socket=/tmp/bird_sql_mysql.sock",
         "--pid-file=/tmp/bird_sql_mysqld.pid",
         "--log-error=/tmp/bird_sql_mysqld.log",
@@ -109,6 +114,9 @@ def _start_mysql(data_dir: str, dsn: str) -> None:
     ]
     if os.geteuid() == 0:
         command.append("--user=mysql")  # the server refuses to run as root
+    log = Path("/tmp/bird_sql_mysqld.log")
+    with contextlib.suppress(OSError):
+        log.unlink()  # so a failure below reports this start, not an earlier one
     started = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     deadline = time.monotonic() + _MYSQL_START_TIMEOUT_S
     while started.returncode == 0:
@@ -119,7 +127,6 @@ def _start_mysql(data_dir: str, dsn: str) -> None:
             if time.monotonic() > deadline:
                 break
             time.sleep(0.25)
-    log = Path("/tmp/bird_sql_mysqld.log")
     tail = log.read_text(errors="replace")[-2000:] if log.exists() else ""
     raise RuntimeError(f"MySQL did not start (exit {started.returncode}): {started.stdout[-1000:]}\n{tail}")
 
