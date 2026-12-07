@@ -73,7 +73,7 @@ provisioning the remaining images.
 | Section | Important fields |
 | --- | --- |
 | `connection` | SDK credentials, hosted or gateway URLs, headers, proxy, and control-plane `request_timeout_s`. |
-| `create` | Default template/mapping, sandbox `timeout_s`, timeout action `auto_resume`, `secure`, `allow_internet_access`, `network` (`allow_out`/`deny_out`), `custom_extension_params` (AgentENV `customExtensionParams`; creates through `POST /sandboxes`), `strict_resources`, the lease `renew_ttl_s`, the wait for a new sandbox `reachable_timeout_s`, and `restore_login_env`. |
+| `create` | Default template/mapping, sandbox `timeout_s`, timeout action `auto_resume`, `secure`, `allow_internet_access`, `network` (`allow_out`/`deny_out`), `custom_extension_params` (AgentENV `customExtensionParams`; creates through `POST /sandboxes`), `strict_resources`, the lease `renew_ttl_s`, the wait for a new sandbox `reachable_timeout_s`, `restore_login_env`, and the `idle_policy` with its `idle_timeout_s`. |
 | `exec` | Fallback command timeout, default user, stream-open request timeout, background execution, and reconnect attempts. |
 | `snapshots` | `send_names` (send checkpoint snapshot names; off by default), `list_by_name` (ask the service when snapshots are listed by a name prefix; off by default) and `keep_guest_clock` (AgentENV: a sandbox created from a snapshot keeps the snapshot's wall clock). |
 | `operations` | Retry count and exponential-backoff delays for safe, retryable operations, `new_sandbox_grace_s`, the window in which a new sandbox's "not found" is retried rather than believed, and `snapshot_list_timeout_s`, the budget of one whole snapshot listing. |
@@ -153,6 +153,12 @@ metadata.
 - Serialized handles contain the E2B sandbox ID so another process can reconnect through a
   separately configured `E2BProvider`. E2B's public connect operation may extend a
   near-expiry sandbox to its SDK-default connection lifetime (300 seconds in E2B 2.36).
+- With `create.idle_policy: pause`, a sandbox that no request has touched for
+  `create.idle_timeout_s` is paused and resumed before the next request, with its original
+  lifetime (one lease with `create.renew_ttl_s`; the lease is not extended before a pause).
+  Requests in flight are never cut off. A failed resume makes `exec` return code 125 with
+  `error_type="sandbox"`, and the next request retries. An `endpoint()` or `serialize()` keeps
+  the sandbox running from then on, because that traffic bypasses the provider.
 
 - With `create.renew_ttl_s` (the key OpenSandbox uses for its lease), a sandbox is created with the
   lease as its timeout and the provider that created it renews it every third of a lease (64 at a
