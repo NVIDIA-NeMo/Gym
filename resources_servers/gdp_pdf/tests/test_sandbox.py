@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import Request
 
+from environment_servers.gdp_pdf import app as module
 from nemo_gym.client import ServerClient
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
@@ -15,7 +16,6 @@ from nemo_gym.server_runtime import (
     ResourcesSessionConflictError,
     check_resources_session_contract,
 )
-from resources_servers.gdp_pdf import sandbox_app as module
 from resources_servers.gdp_pdf.tests.test_app import _verify_request, config  # noqa: F401
 
 
@@ -37,7 +37,7 @@ def setup(config, tmp_path, monkeypatch):  # noqa: F811
     pdf.write_bytes(b"%PDF-1.7\n")
     monkeypatch.setattr(module, "PARENT_DIR", tmp_path)
     monkeypatch.chdir(component)  # Gym starts resources from their component directory.
-    server = module.GdpPdfSandboxResourcesServer(
+    server = module.GdpPdfWorkspaces(
         config=module.GdpPdfSandboxConfig(**config.model_dump(), sandbox_provider="sandbox", sandbox_image="tools"),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -151,7 +151,7 @@ def _model_only_server(config, **overrides):  # noqa: F811
         "sandbox_model_server": {"type": "responses_api_models", "name": "policy_model"},
         **overrides,
     }
-    return module.GdpPdfSandboxResourcesServer(
+    return module.GdpPdfWorkspaces(
         config=module.GdpPdfSandboxConfig(**config.model_dump(), **fields),
         server_client=MagicMock(spec=ServerClient),
     )

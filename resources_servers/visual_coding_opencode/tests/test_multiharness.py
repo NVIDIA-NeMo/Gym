@@ -151,8 +151,9 @@ def _resolve():
     ],
 )
 def test_each_harness_routes_a_prepared_row_through_its_stock_input_boundary(
-    tmp_path, harness, class_name, boundary
+    tmp_path, monkeypatch, harness, class_name, boundary
 ) -> None:
+    monkeypatch.setenv("VISUAL_CODING_OPENCODE_SANDBOX_IMAGE", "visual-coding-fixture")
     config = _resolve()
     source = tmp_path / "rows.jsonl"
     source.write_text(json.dumps(ROW) + "\n")

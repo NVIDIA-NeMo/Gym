@@ -2,8 +2,7 @@ use_absolute_ip: true
 absolute_ip_server_types:
   - responses_api_models
 
-# DeepAgents in a task sandbox: the one the resources server lends the session, or one the agent starts from
-# sandbox_provider. It runs only in agent sessions, so an Environment Server composes it with a benchmark.
+# The Environment Server creates the workspace and lends it to the builtin agent for the episode.
 # langchain_deepagents_agent.yaml runs the in-process graph with Tavily search instead.
 langchain_deepagents_sandbox_agent:
   responses_api_agents:

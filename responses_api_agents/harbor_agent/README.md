@@ -11,7 +11,10 @@
 > README links to its documentation.
 
 This agent integrates [Harbor](https://github.com/laude-institute/harbor) into NeMo Gym.
-It runs Harbor agents (e.g., `terminus-2`) in Harbor-managed environments and returns NeMo Gym-compatible outputs.
+The public Agent Server forwards each trial to a dedicated Environment Server, which runs the original Harbor
+job, creates and closes its workspace, and collects the grader result. Existing recipes automatically get this
+server on the same host. Job paths and saved rollout artifacts keep their existing locations. With Docker,
+`harbor_no_delete` can preserve built images. Disable `keep_containers` so trial containers are released.
 
 ## Table of Contents
 

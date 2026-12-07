@@ -176,6 +176,7 @@ if TYPE_CHECKING:
         observe_verifier,
         observe_verifier_sandbox,
     )
+    from nemo_gym.server_runtime.workspace_inputs import WorkspaceInputs
 
 
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
@@ -199,6 +200,7 @@ _PUBLIC_API = {
     "ResourcesPrepareSandboxRequest": "attempt_sandbox",
     "ResourcesPrepareSandboxResponse": "attempt_sandbox",
     "SandboxGroupSidecar": "attempt_sandbox",
+    "WorkspaceInputs": "workspace_inputs",
     "SandboxGroupSpec": "attempt_sandbox",
     "VerifierMode": "attempt_sandbox",
     "BaseEnvironmentServer": "base_environment_server",

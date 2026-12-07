@@ -109,7 +109,7 @@ LEGACY_TIMEOUT_SIGNALS = (
         'failure_reason="Episode timed out"',
     ),
     LegacySignal("agent_timed_out", None, "responses_api_agents/codex_agent/app.py", '"agent_timed_out": timed_out}'),
-    LegacySignal("agent_timeout_error", None, "responses_api_agents/harbor_agent/app.py", "agent_timeout_error=int("),
+    LegacySignal("agent_timeout_error", None, "environment_servers/harbor_trial/app.py", "agent_timeout_error=int("),
     LegacySignal(
         "opencode_error_type",
         "timeout",

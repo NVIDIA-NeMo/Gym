@@ -4,7 +4,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,10 +12,12 @@ from PIL import Image
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
-from nemo_gym.sandbox import AsyncSandbox
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, SandboxSpec
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
+    borrow,
     check_resources_session_contract,
 )
 from resources_servers.agentic_mme import app as agentic_mme_app
@@ -27,16 +29,8 @@ PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-not-a-real-image-but-bytes"
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch) -> Path:
-    """The sandbox working directory on the host; the local provider runs commands there."""
-    root = tmp_path / "workspace"
-    monkeypatch.setattr(agentic_mme_app, "WORKDIR", str(root))
-    monkeypatch.setattr(
-        "nemo_gym.server_runtime.sandbox_lending.get_global_config_dict", lambda: {"sandbox": {"local": {}}}
-    )
-    # The local provider cannot be reattached from another process, so it has no descriptor to hand out.
-    monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
-    return root
+def root(tmp_path) -> Path:
+    return tmp_path / "workspace"
 
 
 @pytest.fixture
@@ -67,8 +61,7 @@ def _server(image_root: Path, **extra) -> AgenticMMEServer:
         port=8080,
         entrypoint="",
         name="agentic_mme",
-        sandbox_provider="sandbox",
-        sandbox_config={"image": "unused-by-the-local-provider"},
+        workspace_enabled=True,
         image_root=str(image_root),
         **extra,
     )
@@ -98,33 +91,41 @@ def _verify_body() -> dict:
     }
 
 
-def test_seed_lends_a_sandbox_that_holds_the_task_images(root, image_root, stopped) -> None:
+async def test_prepare_uploads_validated_images_and_preserves_agent_edits(root, image_root, monkeypatch) -> None:
     server = _server(image_root)
-    client = TestClient(server.setup_webserver())
+    seed = _seed()
+    declared = await server.seed_session(SimpleNamespace(session={}), seed)
+    assert declared.sandbox_access is None and declared.sandbox_group.prepare
+    assert declared == await server.seed_session(SimpleNamespace(session={}), seed)
+    owner = AsyncSandbox({"local": {}})
+    await owner.start(SandboxSpec(workdir=str(root)))
 
-    seeded = client.post("/seed_session", json=_seed().model_dump(mode="json"))
+    async def connect(access):
+        return await borrow(access, named_configs={"provider": {"local": {}}})
 
-    assert seeded.status_code == 200, seeded.text
-    access = seeded.json()["sandbox_access"]
-    assert access["workdir"] == str(root)
-    assert access["connection"] == {
-        "kind": "direct",
-        "provider_config_ref": "sandbox",
-        "descriptor": {"sandbox_id": "local"},
-    }
-    assert (root / "images" / "0.png").read_bytes() == PNG
-    # A repeated seed returns the same session and starts no second sandbox.
-    again = client.post("/seed_session", json=_seed().model_dump(mode="json"))
-    assert again.status_code == 200
-    assert len(server._sessions) == 1
-
-    close = ResourcesCloseSessionRequest(resources_session_id="session", episode_id=_seed().episode_id)
-    assert client.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
-    assert len(stopped) == 1
-    assert server._sessions == {}
-    # A repeated close succeeds and stops nothing more.
-    assert client.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
-    assert len(stopped) == 1
+    monkeypatch.setattr("nemo_gym.server_runtime.workspace_inputs.borrow", connect)
+    try:
+        grant = SandboxAccess(
+            workdir=str(root),
+            connection={"provider_config_ref": "provider", "descriptor": await owner.serialize(scope="operate")},
+        )
+        body = ResourcesPrepareSandboxRequest(
+            **seed.model_dump(exclude={"responses_create_params"}), sandbox_access=grant
+        )
+        await server.prepare_sandbox(body)
+        path = root / "images/0.png"
+        assert path.read_bytes() == PNG
+        path.write_bytes(b"agent edits")
+        await server.prepare_sandbox(body)
+        assert path.read_bytes() == b"agent edits"
+        await server.close_resources_session(
+            ResourcesCloseSessionRequest(resources_session_id="session", episode_id=seed.episode_id)
+        )
+        assert not server._sessions
+        async with await connect(grant) as box:
+            assert (await box.exec("cat images/0.png")).stdout.strip() == "agent edits"
+    finally:
+        await owner.stop()
 
 
 def test_seed_can_lend_an_empty_sandbox_next_to_the_server_tools(root, image_root, stopped) -> None:
@@ -137,14 +138,14 @@ def test_seed_can_lend_an_empty_sandbox_next_to_the_server_tools(root, image_roo
     seeded = client.post("/seed_session", json=_seed().model_dump(mode="json"))
 
     assert seeded.status_code == 200, seeded.text
-    assert seeded.json()["sandbox_access"]["workdir"] == str(root)
-    assert root.is_dir() and list(root.iterdir()) == []
+    assert seeded.json()["sandbox_access"] is None and seeded.json()["sandbox_group"]["prepare"]
+    assert not server._sessions["session"].inputs.files
     # The server still loaded the task image into the tool workspace.
     assert server._sessions["session"].workspace is not None
 
     close = ResourcesCloseSessionRequest(resources_session_id="session", episode_id=_seed().episode_id)
     assert client.post("/close_session", json=close.model_dump(mode="json")).status_code == 200
-    assert len(stopped) == 1 and server._sessions == {}
+    assert not stopped and server._sessions == {}
 
 
 def test_an_empty_sandbox_without_server_tools_reads_no_task_images(root, stopped) -> None:
@@ -153,8 +154,7 @@ def test_an_empty_sandbox_without_server_tools_reads_no_task_images(root, stoppe
         port=8080,
         entrypoint="",
         name="agentic_mme",
-        sandbox_provider="sandbox",
-        sandbox_config={"image": "unused-by-the-local-provider"},
+        workspace_enabled=True,
         task_images_in_sandbox=False,
     )
     server = AgenticMMEServer(config=config, server_client=MagicMock(spec=ServerClient))
@@ -166,8 +166,7 @@ def test_an_empty_sandbox_without_server_tools_reads_no_task_images(root, stoppe
     seeded = client.post("/seed_session", json=seed.model_dump(mode="json"))
 
     assert seeded.status_code == 200, seeded.text
-    assert seeded.json()["sandbox_access"] is not None
-    assert list(root.iterdir()) == []
+    assert seeded.json()["sandbox_group"]["prepare"] and not server._sessions["session"].inputs.files
 
 
 def test_lent_sandbox_follows_the_session_contract(root, image_root, stopped) -> None:
@@ -181,29 +180,13 @@ def test_lent_sandbox_follows_the_session_contract(root, image_root, stopped) ->
     )
 
 
-async def test_close_releases_the_lent_sandbox_by_session_id(root, image_root, stopped) -> None:
-    """Close stops the sandbox lent under the closed resources_session_id, whatever else the server recorded."""
-    server = _server(image_root)
-    await server._lent_sandboxes.lend("session", _seed().task_id)
-    assert server._sessions == {}
-
-    await server.close_resources_session(
-        ResourcesCloseSessionRequest(resources_session_id="session", episode_id=_seed().episode_id)
-    )
-
-    assert len(stopped) == 1
-    assert server._lent_sandboxes.get("session") is None
-
-
-def test_shutdown_stops_every_sandbox_still_lent(root, image_root, stopped) -> None:
+def test_shutdown_releases_pending_images_for_every_session(root, image_root, stopped) -> None:
     server = _server(image_root)
     with TestClient(server.setup_webserver()) as client:
         for session in ("a", "b"):
             assert client.post("/seed_session", json=_seed(session).model_dump(mode="json")).status_code == 200
-        assert stopped == []
-
-    assert len(stopped) == 2
-    assert server._lent_sandboxes.get("a") is None and server._lent_sandboxes.get("b") is None
+        assert len(server._sessions) == 2
+    assert not server._sessions and not stopped
 
 
 def test_a_relative_image_root_is_relative_to_the_gym_checkout(root, stopped, monkeypatch, tmp_path) -> None:
@@ -213,12 +196,13 @@ def test_a_relative_image_root_is_relative_to_the_gym_checkout(root, stopped, mo
     (checkout / "data" / "task-1" / "0.png").write_bytes(PNG)
     monkeypatch.setattr(agentic_mme_app, "PARENT_DIR", checkout)
     monkeypatch.chdir(tmp_path)
-    client = TestClient(_server(Path("data")).setup_webserver())
+    server = _server(Path("data"))
+    client = TestClient(server.setup_webserver())
 
     seeded = client.post("/seed_session", json=_seed().model_dump(mode="json"))
 
     assert seeded.status_code == 200, seeded.text
-    assert (root / "images" / "0.png").read_bytes() == PNG
+    assert server._sessions["session"].inputs.files == {"images/0.png": PNG}
 
 
 @pytest.mark.parametrize(
@@ -260,36 +244,18 @@ def test_seed_refuses_an_unreadable_image_without_a_retry(root, image_root, stop
     assert refused.status_code == 422
     assert "'task-1/0.png' cannot be read" in refused.json()["detail"]
     assert server._sessions == {}
-    assert server._lent_sandboxes.get("session") is None
     assert stopped == []
 
 
-async def test_retire_releases_the_lent_sandbox_without_close_s_fence(root, image_root, stopped, monkeypatch) -> None:
-    """A checkpoint retire frees what close frees. A failed stop keeps both for a retry, and no fence is left."""
+async def test_retirement_discards_pending_images_and_allows_the_resume_seed(image_root, stopped) -> None:
     server = _server(image_root)
-    await server.seed_session(SimpleNamespace(session={}), _seed())
-    assert server._lent_sandboxes.get("session") is not None
-    recorded_stop = AsyncSandbox.stop
-    failures = [RuntimeError("stop failed")]
-
-    async def stop_failing_once(self: AsyncSandbox, **kwargs: object) -> None:
-        if failures:
-            raise failures.pop()
-        await recorded_stop(self, **kwargs)
-
-    monkeypatch.setattr(AsyncSandbox, "stop", stop_failing_once)
-
-    with pytest.raises(RuntimeError, match="stop failed"):
-        await server.retire_session_state("session")
-    assert "session" in server._sessions
-    assert server._lent_sandboxes.get("session") is not None
-
+    seed = _seed()
+    await server.seed_session(SimpleNamespace(session={}), seed)
     await server.retire_session_state("session")
-    assert server._sessions == {}
-    assert server._lent_sandboxes.get("session") is None
-    assert len(stopped) == 1
-    # The checkpoint participant refuses the retired attempt; a fence would also refuse a later restore of the ID.
+    assert not server._sessions and not stopped
     assert server._fences.get("session") is None
+    await server.seed_session(SimpleNamespace(session={}), seed)
+    assert server._sessions["session"].inputs.files == {"images/0.png": PNG}
 
 
 # A malformed typed seed: it names a resources session but has no episode, task or task_data.
@@ -339,19 +305,12 @@ def test_without_a_sandbox_provider_the_server_stays_stateless(image_root) -> No
     check_resources_session_contract(server.setup_webserver(), _seed("stateless"), keeps_state=False)
 
 
-@pytest.mark.parametrize(
-    "fields, message",
-    [
-        ({"sandbox_config": {}, "image_root": "/images"}, "sandbox_config.image"),
-        ({"sandbox_config": {"image": "image"}}, "image_root"),
-    ],
-)
-def test_a_sandbox_provider_needs_an_image_and_an_image_root(fields, message) -> None:
-    config = AgenticMMEConfig(
-        host="0.0.0.0", port=8080, entrypoint="", name="agentic_mme", sandbox_provider="sandbox", **fields
-    )
-    with pytest.raises(ValueError, match=message):
-        AgenticMMEServer(config=config, server_client=MagicMock(spec=ServerClient))
+def test_workspace_with_task_images_needs_an_image_root():
+    with pytest.raises(ValueError, match="image_root"):
+        AgenticMMEServer(
+            config=AgenticMMEConfig(host="localhost", port=1, entrypoint="", name="mme", workspace_enabled=True),
+            server_client=MagicMock(spec=ServerClient),
+        )
 
 
 def test_task_images_in_sandbox_off_needs_a_sandbox_provider(image_root) -> None:
@@ -364,53 +323,5 @@ def test_task_images_in_sandbox_off_needs_a_sandbox_provider(image_root) -> None
         image_root=str(image_root),
         task_images_in_sandbox=False,
     )
-    with pytest.raises(ValueError, match="needs sandbox_provider"):
-        AgenticMMEServer(config=config, server_client=MagicMock(spec=ServerClient))
-
-
-@pytest.mark.parametrize(
-    ("network_access", "extra", "tool_servers"),
-    [
-        ("model_only", {}, []),
-        ("model_and_tools", {"expose_tools_over_mcp": True}, ["agentic_mme"]),
-    ],
-)
-def test_the_lent_sandbox_gets_the_configured_network(
-    image_root, monkeypatch, network_access, extra, tool_servers
-) -> None:
-    made = []
-    monkeypatch.setattr(agentic_mme_app, "LentSandboxes", lambda *args, **kwargs: made.append(kwargs) or MagicMock())
-
-    _server(
-        image_root,
-        sandbox_network_access=network_access,
-        sandbox_model_server={"type": "responses_api_models", "name": "policy_model"},
-        **extra,
-    )
-
-    (kwargs,) = made
-    assert kwargs["network_access"] == network_access
-    assert kwargs["model_server"] == "policy_model"
-    assert list(kwargs["tool_servers"]) == tool_servers
-
-
-def test_model_and_tools_needs_the_tools_over_mcp(image_root) -> None:
-    with pytest.raises(ValueError, match="needs expose_tools_over_mcp"):
-        _server(
-            image_root,
-            sandbox_network_access="model_and_tools",
-            sandbox_model_server={"type": "responses_api_models", "name": "policy_model"},
-        )
-
-
-def test_a_network_rule_needs_a_lent_sandbox(image_root) -> None:
-    config = AgenticMMEConfig(
-        host="0.0.0.0",
-        port=8080,
-        entrypoint="",
-        name="agentic_mme",
-        image_root=str(image_root),
-        sandbox_network_access="model_only",
-    )
-    with pytest.raises(ValueError, match="applies to a lent sandbox"):
+    with pytest.raises(ValueError, match="needs an environment workspace"):
         AgenticMMEServer(config=config, server_client=MagicMock(spec=ServerClient))

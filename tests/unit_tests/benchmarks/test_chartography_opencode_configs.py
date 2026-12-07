@@ -59,17 +59,17 @@ def test_benchmark_config_routes_the_rows_through_an_agent_session():
     # OpenCode works with its own tools in the sandbox; the resources server grants none.
     assert list(pairing["resources_tool_transports"]) == []
 
-    # The resources server grades as in the simple_agent setting, and lends each episode a sandbox that reaches
-    # only the policy model.
+    # The grader stays the same, and the Environment Server restricts the workspace to the policy model.
     resources = config["chartography_opencode"]["resources_servers"]["chartography"]
     _, plain_config = resolve(*PLAIN)
     plain = plain_config["chartography"]["resources_servers"]["chartography"]
     for field in plain.keys() - {"description", "value", "host"}:
         assert resources[field] == plain[field], field
     assert "sandbox_provider" not in plain
-    assert resources["sandbox_provider"] in config
-    assert resources["sandbox_network_access"] == "model_only"
-    assert resources["sandbox_model_server"]["name"] == "policy_model"
+    assert resources["workspace_enabled"] and "sandbox_provider" not in resources
+    assert pairing["sandbox_provider"] in config
+    assert pairing["sandbox_config"]["network"] == "model_only"
+    assert pairing["sandbox_config"]["model_server"] == "policy_model"
 
     # The agent borrows that sandbox, so it keeps the default network and starts no sandbox of its own.
     agent = config["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]
@@ -120,7 +120,7 @@ def test_episodes_are_admitted_at_the_agent_s_rate_and_end_before_the_sandbox_ex
     _, config = resolve(BENCHMARK)
     pairing = config["chartography_opencode_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
     agent = config["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]
-    sandbox = config["chartography_opencode"]["resources_servers"]["chartography"]["sandbox_config"]
+    sandbox = pairing["sandbox_config"]
     # Each seed starts a sandbox, so admitting more episodes than OpenCode runs would leave sandboxes idle.
     assert pairing["max_concurrent_episodes"] == agent["concurrency"]
     # The episode covers the sandbox start and OpenCode's run, and ends before the sandbox's TTL.
@@ -143,16 +143,20 @@ def test_the_agent_pins_the_opencode_build_of_the_shared_sandbox_image():
         "sandbox_plugin_dependencies_sha256",
     ):
         assert agent[field] == image_agent[field], field
-    resources = ours["chartography_opencode"]["resources_servers"]["chartography"]
-    image_resources = theirs["visual_coding_opencode"]["resources_servers"]["visual_coding_opencode"]
-    assert resources["sandbox_workdir"] == image_resources["sandbox_workdir"]  # the image's WORKDIR
+    workspace = ours["chartography_opencode_environment_server"]["environment_servers"][
+        "single_agent_turn_legacy"
+    ].sandbox_config
+    image_workspace = theirs["visual_coding_opencode_environment_server"]["environment_servers"][
+        "single_agent_turn_legacy"
+    ].sandbox_config
+    assert workspace["workdir"] == image_workspace["workdir"]  # the image's WORKDIR
     dockerfile = (ROOT / "resources_servers/visual_coding_opencode/sandbox_image/Dockerfile").read_text()
     # The build installs this OpenCode release, checks the binary against the pinned digest and copies the
     # plugin archive to the pinned path.
     assert f"/download/v{agent['opencode_version']}/" in dockerfile
     assert f"{agent['sandbox_executable_sha256']}  {agent['sandbox_executable_path']}" in dockerfile
     assert PurePosixPath(agent["sandbox_plugin_dependencies_path"]).name in dockerfile
-    assert f"WORKDIR {resources['sandbox_workdir']}" in dockerfile
+    assert f"WORKDIR {workspace['workdir']}" in dockerfile
 
 
 def test_only_the_opencode_setting_scores_unfinished_runs_zero():

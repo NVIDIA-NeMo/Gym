@@ -48,12 +48,13 @@ def test_benchmark_config_routes_the_rows_through_an_agent_session(benchmark):
     assert pairing["resources_server"]["name"] == "visual_coding_opencode"
     assert pairing["agent_server"]["name"] == "visual_coding_opencode_agent"
 
-    # The resources server lends each episode a sandbox that reaches only the policy model.
+    # The Environment Server enforces model-only egress for each episode.
     resources = config["visual_coding_opencode"]["resources_servers"]["visual_coding_opencode"]
-    assert resources["sandbox_provider"] in config
-    assert resources["sandbox_network_access"] == "model_only"
-    assert resources["sandbox_model_server"]["name"] == "policy_model"
-    assert resources["sandbox_config"]["resources"] == {"cpu": 2, "memory_mib": 8192}
+    assert resources["workspace_enabled"] and "sandbox_provider" not in resources
+    assert pairing["sandbox_provider"] in config
+    assert pairing["sandbox_config"]["network"] == "model_only"
+    assert pairing["sandbox_config"]["model_server"] == "policy_model"
+    assert pairing["sandbox_config"]["resources"] == {"cpu": 2, "memory_mib": 8192}
 
     # The agent borrows that sandbox, so it keeps the default network and starts no sandbox of its own.
     agent = config["visual_coding_opencode_agent"]["responses_api_agents"]["opencode_agent"]
@@ -96,7 +97,7 @@ def test_episodes_are_admitted_at_the_agent_s_rate_and_end_before_the_sandbox_ex
     _, config = resolve("benchmarks/babyvision_opencode/config.yaml")
     pairing = config["visual_coding_opencode_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
     agent = config["visual_coding_opencode_agent"]["responses_api_agents"]["opencode_agent"]
-    sandbox = config["visual_coding_opencode"]["resources_servers"]["visual_coding_opencode"]["sandbox_config"]
+    sandbox = pairing["sandbox_config"]
     # Each seed starts a sandbox, so admitting more episodes than OpenCode runs would leave sandboxes idle.
     assert pairing["max_concurrent_episodes"] == agent["concurrency"]
     # The episode covers the sandbox start and OpenCode's run, and ends before the sandbox's TTL.

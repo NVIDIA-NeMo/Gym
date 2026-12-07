@@ -82,6 +82,14 @@ def test_each_harness_routes_a_prepared_row_through_its_stock_input_boundary(tmp
     )
     assert env.agent_server.name == f"aga_{harness}_agent" and env.resources_server.name == "aga_visual_tasks"
 
+    assert env.sandbox_provider == "sandbox"
+    assert (env.sandbox_config.network, env.sandbox_config.model_server, env.sandbox_config.image) == (
+        "model_only",
+        "policy_model",
+        "unused-image",
+    )
+    assert "sandbox_provider" not in config.aga_visual_tasks.resources_servers.aga_visual_tasks
+
     class_name, boundary = BOUNDARY[harness]
     module = import_module(f"responses_api_agents.{harness}_agent.app")
     values = OmegaConf.to_container(
