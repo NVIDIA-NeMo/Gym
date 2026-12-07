@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Whether a task's test script failed to reach the network before it ran any test.
+
+Many test scripts download their test tools first (uv, pytest) and only then run the tests. When the sandbox cannot
+reach the download host, for example one the sandbox's network rule does not allow, the script writes a 0 or no
+reward without running a test, which says nothing about the model.
+"""
+
+import re
+
+
+# What a download tool prints when it cannot resolve, connect to or open TLS to a host. An HTTP error status is an
+# answer from the host and matches none of them.
+_UNREACHABLE = (
+    # curl: "curl: (6) Could not resolve host: astral.sh" or
+    # "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to releases.astral.sh:443".
+    re.compile(r"curl: \((?:6|7|35)\) [^\n]*?(?:resolve host: |connect to |connection to )(?P<host>[\w.-]+)"),
+    # uv: "Caused by: error sending request for url (https://download-r2.pytorch.org/whl/cpu/...)".
+    re.compile(r"error sending request for url \(https?://(?P<host>[\w.-]+)"),
+    # urllib3, which requests, pip and huggingface_hub use: "HTTPSConnectionPool(host='huggingface.co', port=443): Max
+    # retries exceeded with url: /api/models (Caused by SSLError(SSLEOFError(8, ...". A ResponseError cause is an
+    # error status, so it is left out.
+    re.compile(
+        r"HTTPS?ConnectionPool\(host='(?P<host>[\w.-]+)', port=\d+\): Max retries exceeded with url: [^\n]*?"
+        r"\(Caused by (?:SSLError|NewConnectionError|NameResolutionError|ConnectTimeoutError)"
+    ),
+)
+# pytest's closing line, with or without the "=" borders: "==== 2 failed, 1 passed in 0.10s ====".
+_PYTEST_SUMMARY = re.compile(r"^(?:=+ )?(?:\d+ \w+(?:, \d+ \w+)*|no tests ran) in [\d.]+s\b", re.MULTILINE)
+_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LOCAL_HOSTS = ("localhost", "127.", "0.0.0.0")
+
+
+def unreachable_host_before_tests(output: str) -> str | None:
+    """The external host a test script failed to reach while no test ran, or ``None``.
+
+    ``output`` is the script's combined stdout and stderr. A printed pytest summary means tests ran, so the script's
+    verdict stands. A failed connection to a local service, which the task itself may be about, is not counted.
+    """
+    text = _TERMINAL_ESCAPE.sub("", output).replace("\r", "")
+    if _PYTEST_SUMMARY.search(text):
+        return None
+    matches = sorted((match for pattern in _UNREACHABLE for match in pattern.finditer(text)), key=lambda m: m.start())
+    for match in matches:
+        if not match["host"].startswith(_LOCAL_HOSTS):
+            return match["host"]
+    return None

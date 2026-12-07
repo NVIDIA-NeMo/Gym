@@ -421,7 +421,7 @@ def test_configured_patches_match_the_pinned_task_scripts(subfolder: str, task: 
     [
         ("echo '========== 2 failed, 1 passed in 0.10s =========='; exit 1", True, True),
         ("echo '========== 2 failed, 1 passed in 0.10s =========='; exit 1", False, False),
-        ("echo 'curl: (6) Could not resolve host: astral.sh' >&2; exit 6", True, False),
+        ("echo 'Collecting pytest' >&2; exit 2", True, False),
         # A failing summary with a zero exit: the script below then exits before writing reward.txt.
         ("echo '========== 2 failed, 1 passed in 0.10s =========='; exit 0", True, False),
     ],
@@ -556,6 +556,41 @@ async def test_verifier_infrastructure_failure_is_masked(tmp_path: Path, failing
     assert result.failure_kind == "verifier_error"
     assert result.failure_reason
     assert result.reward == 0.0 and result.evaluation_completed is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "curl_error,reward,named",
+    [
+        ("curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to releases.astral.sh:443", "0", True),
+        ("curl: (6) Could not resolve host: astral.sh", None, True),
+        ("curl: (7) Failed to connect to localhost port 8000 after 0 ms: Couldn't connect to server", "0", False),
+    ],
+    ids=["tls-to-external-host", "dns-without-reward", "local-service"],
+)
+async def test_a_test_script_that_cannot_reach_an_external_host_is_a_named_zero(
+    tmp_path: Path, curl_error: str, reward: str | None, named: bool
+) -> None:
+    async def execute(command, **kwargs):
+        if "test.sh" in command:
+            return _ok(stdout=f"{curl_error}\n/tests/test.sh: line 19: uvx: command not found", return_code=0)
+        return _ok(return_code=1) if command.startswith("test -f") else _ok()
+
+    async def download(remote_path, local_path):
+        if reward is None:
+            raise FileNotFoundError(remote_path)
+        Path(local_path).write_text(reward)
+
+    server, request = _infra_server(tmp_path, execute, download)
+    result = await server.verify(request, _verify_request(tmp_path))
+
+    # test.sh runs in the agent's own sandbox, whose network the agent could have broken: never masked.
+    assert result.reward == 0.0 and result.mask_sample is False
+    if named:
+        assert result.failure_kind == "verifier_error" and "could not reach" in result.failure_reason
+    else:
+        # The task's own service did not answer: the script's verdict, with no failure named.
+        assert result.failure_kind is None and result.evaluation_completed is True
 
 
 @pytest.mark.asyncio

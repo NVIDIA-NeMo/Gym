@@ -721,6 +721,20 @@ async def test_a_declared_prepare_runs_once_the_group_has_started() -> None:
     assert seen == [["sb-1"]]
 
 
+async def test_a_sandbox_request_the_provider_refuses_as_invalid_ends_the_episode() -> None:
+    provider = _Provider()
+    server = _server(provider)
+    provider.fail_create = ValueError("provider_options.allowed_domains has an empty host")
+
+    with pytest.raises(NgFailureEvent) as error:
+        await server.seed_attempt_sandbox(_request(), key="a")
+
+    # Every attempt would send the same request, so it is not retried.
+    assert _refusal(error) == ("seed", True)
+    assert error.value.failure_kind == PROVIDER_SETUP_FAILED
+    assert provider.running() == []
+
+
 async def test_a_separate_group_that_cannot_start_fails_the_attempt_for_a_retry_and_leaves_nothing_running() -> None:
     provider = _Provider()
     server = _server(provider)

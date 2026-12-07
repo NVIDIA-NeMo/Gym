@@ -1973,6 +1973,24 @@ class TestVerify:
         assert result.failure_kind == "harbor:missing_reward" and result.verifier_return_code == 75
         assert "exited 75 in the agent's sandbox" in result.failure_reason
 
+    async def test_a_test_script_that_cannot_reach_a_host_is_masked_only_on_the_separate_path(
+        self, tmp_path, monkeypatch
+    ):
+        unreachable = {
+            "test-stdout.txt": "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to releases.astral.sh:443\n"
+            "/tests/test.sh: line 19: uvx: command not found\n",
+            "reward.txt": "0",
+        }
+        response = await self.separately_verified(tmp_path, monkeypatch, FakeSandbox(verifier_files=unreachable))
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is True and result.failure_kind == "verifier_error"
+        assert "could not reach releases.astral.sh" in result.failure_reason
+        # In the agent's sandbox the agent could have broken the network itself: the 0 stands, the failure is named.
+        _, _, _, response = await self.verified(tmp_path, monkeypatch, FakeSandbox(verifier_files=unreachable))
+        result = response.result
+        assert result.reward == 0.0 and result.mask_sample is False and result.failure_kind == "verifier_error"
+        assert "could not reach releases.astral.sh" in result.failure_reason
+
     async def test_invalid_reward_scores_zero(self, tmp_path, monkeypatch):
         sandbox = FakeSandbox(verifier_files={"reward.txt": "maybe"})
         _, _, _, response = await self.verified(tmp_path, monkeypatch, sandbox)
