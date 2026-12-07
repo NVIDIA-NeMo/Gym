@@ -18,8 +18,10 @@ supervisor. Shell commands run in the sandbox; task tools are the resources serv
 """
 
 import asyncio
+import json
 import time
 from asyncio import Semaphore
+from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Mapping, Optional
 from uuid import uuid4
 
@@ -31,16 +33,19 @@ from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
     AgentCloseSessionResponse,
     AgentOutcome,
+    AgentSeedRejectedError,
     AgentSeedSessionRequest,
     AgentSessionConflictError,
     AgentSessionSetupError,
     AgentSessionState,
     BaseResponsesAPIAgentConfig,
     Body,
+    ModelSidecarConfig,
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
     sandbox_server_url,
+    start_model_sidecar,
 )
 from nemo_gym.config import ModelServerRef, get_global_config_dict
 from nemo_gym.core import (
@@ -70,8 +75,10 @@ from nemo_gym.trajectory import (
     ToolCallObservation,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
-from responses_api_agents.stirrup_agent.sandbox import StirrupSessionState
+from resources_servers.gdpval.completion_record import COMPLETION_RECORD_PATH
+from responses_api_agents.stirrup_agent.sandbox import COMPLETION_TOOL_NAMES, StirrupSessionState
 from responses_api_agents.stirrup_agent.stirrup_utils import messages_from_input
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 def _usage(usages: list[dict[str, Any]]) -> Optional[NeMoGymResponseUsage]:
@@ -176,6 +183,30 @@ _REMOVED_OPTION_MESSAGE = (
     "Stirrup config includes removed options that are no longer supported: `{name}`\n"
     "See migration guide for details: benchmarks/gdpval/README.md"
 )
+
+
+class StirrupWebToolsConfig(WebToolsSettings):
+    """``web_tools``: the request's web search and page fetch tools, answered by the runner over an Exa-shaped API."""
+
+    exclusions_fpath: Optional[str] = Field(
+        default=None,
+        description="An exclusion file in the format of benchmarks/hle/search_exclusions.json. Its domain rules add to "
+        "exclude_domains and its url_substring rules to blocked_url_substrings.",
+    )
+
+    def runner_settings(self) -> Dict[str, Any]:
+        """The runner's settings, with the exclusion file's rules added."""
+        domains, substrings = list(self.exclude_domains), list(self.blocked_url_substrings)
+        if self.exclusions_fpath:
+            notices = json.loads(Path(self.exclusions_fpath).read_text())["notices"]
+            rules = [rule for notice in notices for rule in notice["properties"]]
+            unknown = {rule["type"] for rule in rules} - {"domain", "url_substring"}
+            if unknown:
+                raise ValueError(f"Unsupported web exclusion types in {self.exclusions_fpath}: {sorted(unknown)}")
+            domains += [rule["value"].lower().rstrip(".") for rule in rules if rule["type"] == "domain"]
+            substrings += [rule["value"].lower() for rule in rules if rule["type"] == "url_substring"]
+        update = {"exclude_domains": domains, "blocked_url_substrings": substrings}
+        return self.model_copy(update=update).model_dump(exclude={"exclusions_fpath"})
 
 
 class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
@@ -293,6 +324,19 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
         default=None,
         description="Request tools that end the episode when they succeed. None uses Stirrup's own finish tool.",
     )
+    web_tools: Optional[StirrupWebToolsConfig] = Field(
+        default=None,
+        description="Answer the request's web search and page fetch tools in the runner through an API with Exa's "
+        "/search and /contents routes, instead of the resources server's routes. The API takes no key from the runner, "
+        "so no search key reaches the sandbox. None keeps the resources server's routes.",
+    )
+    gdpval_completion_record: bool = Field(
+        default=False,
+        description="Answer GDPVal's finish and abandon_task_finish in the runner: check the submitted files and write "
+        "GDPVal's completion record in the sandbox, which the resources server reads at verification, instead of "
+        "calling its routes. For a sandbox with no route to the resources server. Needs a sandbox lent by GDPVal with "
+        "sandbox_config.completion_record, and finish_tool_names that include both tools.",
+    )
     code_exec: bool = Field(
         default=True,
         description="Give the model the code_exec shell tool. Off for tasks whose only tools are the request's.",
@@ -303,9 +347,34 @@ class StirrupAgentWrapperConfig(BaseResponsesAPIAgentConfig):
     sandbox_config: Dict[str, Any] = Field(
         default_factory=dict, description="SandboxSpec fields for a sandbox started from sandbox_provider."
     )
+    model_sidecar: Optional[ModelSidecarConfig] = Field(
+        default=None,
+        description="Serve the policy model from a sidecar of the task sandbox, so the runner calls the model inside "
+        "the sandbox. A lent sandbox must declare the sidecar, and a sandbox Stirrup starts declares it itself.",
+    )
     sandbox_install_timeout_seconds: float = Field(default=900, gt=0, allow_inf_nan=False)
     sandbox_runner_timeout_seconds: float = Field(default=12600, gt=0, allow_inf_nan=False)
     session_close_timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _gdpval_completion_record_finishes_on_the_recorded_tools(self) -> "StirrupAgentWrapperConfig":
+        # Otherwise Stirrup's own finish ends the run without a completion record, and the task scores as unfinished.
+        if self.gdpval_completion_record and not set(COMPLETION_TOOL_NAMES) <= set(self.finish_tool_names or []):
+            raise ValueError(
+                "gdpval_completion_record needs finish_tool_names to include finish and abandon_task_finish"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_model_sidecar(self) -> "StirrupAgentWrapperConfig":
+        if self.model_sidecar is not None and self.model_server.name != "policy_model":
+            raise ValueError("model_sidecar requires the policy_model vLLM model server")
+        if self.model_sidecar is not None and (
+            self.model_sidecar.max_lifetime_s
+            < self.sandbox_runner_timeout_seconds + self.session_close_timeout_seconds
+        ):
+            raise ValueError("model_sidecar.max_lifetime_s must cover the run and the session close")
+        return self
 
 
 class StirrupAgentWrapper(SimpleResponsesAPIAgent):
@@ -313,14 +382,25 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
     # The runner runs inside the sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
     sem: Semaphore = None
+    # The runner's web_tools settings, read once at startup.
+    web_tools_settings: Optional[Dict[str, Any]] = None
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
+        if self.config.web_tools is not None:
+            self.web_tools_settings = self.config.web_tools.runner_settings()
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> StirrupSessionState:
         owns_sandbox = body.sandbox_access is None
+        if self.config.model_sidecar is not None and self._token_id_capture_configured():
+            raise AgentSeedRejectedError("Stirrup model_sidecar cannot export training-token capture")
         if owns_sandbox:
+            if self.config.gdpval_completion_record:
+                # GDPVal reads the record from the sandbox it lent; one started here is never read.
+                raise HTTPException(
+                    422, "gdpval_completion_record requires a sandbox lent by the GDPVal resources server"
+                )
             if self.config.sandbox_provider is None:
                 raise HTTPException(422, "Stirrup requires sandbox_access or a configured sandbox_provider")
             provider_ref = self.config.sandbox_provider
@@ -340,9 +420,10 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             raise HTTPException(422, "Stirrup supports at most one direct HTTP tool access")
         tool_access = direct_accesses[0] if direct_accesses else None
 
-        provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
+        global_config = get_global_config_dict()
+        provider = create_provider(resolve_provider_config(provider_ref, global_config))
         try:
-            if provider.name != "local":
+            if provider.name != "local" and self.config.model_sidecar is None:
                 # The runner calls the model server from the sandbox, which cannot reach a loopback address.
                 sandbox_server_url(self.config.model_server.name, require_reachable=True)
             if owns_sandbox:
@@ -353,6 +434,12 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
                     "ttl_s",
                     self.config.sandbox_install_timeout_seconds + self.config.sandbox_runner_timeout_seconds + 600,
                 )
+                if self.config.model_sidecar is not None:
+                    # A lender declares the sidecar in its own spec; a sandbox started here declares it with the rest.
+                    sandbox_config["sidecars"] = [
+                        *sandbox_config.get("sidecars", []),
+                        *self.config.model_sidecar.sidecars(),
+                    ]
                 await sandbox.start(SandboxSpec(**sandbox_config))
             else:
                 sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
@@ -370,9 +457,18 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             ),
             tool_access=tool_access,
             resources_cookies=dict(tool_access.cookies) if tool_access else {},
+            completion_record_path=COMPLETION_RECORD_PATH if self.config.gdpval_completion_record else None,
         )
         try:
             await state.install_runtime(timeout=self.config.sandbox_install_timeout_seconds)
+            if self.config.model_sidecar is not None:
+                state.session.model_sidecar = await start_model_sidecar(
+                    sandbox,
+                    global_config,
+                    self.config.model_sidecar,
+                    rollout_id=body.episode_id.capture_key,
+                    on_launch=state.session.hold_model_sidecar,
+                )
         except BaseException as error:
             try:
                 await state.close(self.config.session_close_timeout_seconds)
@@ -390,9 +486,12 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         if not isinstance(state, StirrupSessionState):
             raise TypeError("Expected Stirrup session state")
         await state.close(self.config.session_close_timeout_seconds)
+        observations = _observations(state.session.artifacts, self.config.model_server)
+        if (gap := state.session.model_sidecar_gap()) is not None:
+            observations.gaps.append(gap)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
-            agent_observations=_observations(state.session.artifacts, self.config.model_server),
+            agent_observations=observations,
             resources_cookies=state.resources_cookies,
         )
 
@@ -409,9 +508,15 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
     async def _run_sandbox_episode(
         self, body: NeMoGymResponseCreateParamsNonStreaming, state: StirrupSessionState
     ) -> NeMoGymResponse:
-        if body.tools and state.tool_access is None:
-            raise HTTPException(422, "The request has tools, but the session grants no tool access to call them")
         params = body.model_dump(mode="json")
+        # The web tools the runner answers need no tool access, unless their API is a resources server route, and
+        # neither do the finish tools it records in the sandbox.
+        web = self.config.web_tools
+        answered_here = {web.search_tool, web.fetch_tool} if web and not web.base_url.startswith("/") else set()
+        if state.completion_record_path is not None:
+            answered_here |= set(COMPLETION_TOOL_NAMES)
+        if {tool.get("name") for tool in params["tools"] or []} - answered_here and state.tool_access is None:
+            raise HTTPException(422, "The request has tools, but the session grants no tool access to call them")
         # Checked here, before the runner starts, so a request that can never run is a terminal 422 and not a
         # retryable 500 that re-seeds a sandbox and installs the runtime again.
         try:
@@ -425,11 +530,18 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
         if body.max_output_tokens is not None:
             max_completion_tokens_cap = min(max_completion_tokens_cap, body.max_output_tokens)
         model_name = body.model or "default"
+        model_base_url = self.resolve_model_base_url(
+            self.config.model_server.name, state.request.episode_id.capture_key
+        )
+        if state.session.model_sidecar is not None:
+            model_base_url = state.session.model_sidecar.local_url(model_base_url)
         payload = {
             "input": params["input"],
             "instructions": params["instructions"],
             "tools": params["tools"],
             "finish_tool_names": self.config.finish_tool_names,
+            "completion_record_path": state.completion_record_path,
+            "web_tools": self.web_tools_settings,
             "code_exec": self.config.code_exec,
             "tool_access": state.tool_access.model_dump(mode="json") if state.tool_access else None,
             "workdir": state.session.workdir,
@@ -439,10 +551,8 @@ class StirrupAgentWrapper(SimpleResponsesAPIAgent):
             "context_summarization_cutoff": self.config.context_summarization_cutoff,
             "client": {
                 "model": model_name,
-                # The sandbox reaches the Model Server directly; the rollout prefix keeps its calls correlated.
-                "base_url": self.resolve_model_base_url(
-                    self.config.model_server.name, state.request.episode_id.capture_key
-                ),
+                # The sandbox reaches the Model Server, or its sidecar; the rollout prefix keeps its calls correlated.
+                "base_url": model_base_url,
                 "max_tokens": self.config.context_window_tokens,
                 "completion_token_buffer": self.config.completion_token_buffer,
                 "image_token_estimate": self.config.image_token_estimate,

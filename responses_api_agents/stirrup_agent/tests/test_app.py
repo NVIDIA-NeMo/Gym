@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from omegaconf import OmegaConf
 from pydantic import ValidationError
 from stirrup.core.models import AssistantMessage, Reasoning, TokenUsage, ToolCall, ToolMessage, UserMessage
@@ -42,6 +45,7 @@ from responses_api_agents.stirrup_agent.app import StirrupAgentWrapper, StirrupA
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent, NeMoUserMessage
 from responses_api_agents.stirrup_agent.nemo_client import DynamicMaxTokensChatCompletionsClient
 from responses_api_agents.stirrup_agent.stirrup_utils import convert_stirrup_history_to_output_items
+from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS
 
 
 def _make_config(**fields) -> StirrupAgentWrapperConfig:
@@ -116,7 +120,19 @@ def _report(**fields) -> dict:
     }
 
 
-async def _run_episode(config, body, report=None, *, execute_error=None, artifacts=None):
+_TOOL_ACCESS = DirectHTTPToolAccess(name="tools", required=True, base_url="http://resources:8000")
+
+
+async def _run_episode(
+    config,
+    body,
+    report=None,
+    *,
+    execute_error=None,
+    artifacts=None,
+    tool_access=_TOOL_ACCESS,
+    completion_record_path=None,
+):
     """Run one episode against a state whose sandbox runner returns ``report`` (or raises); return response, payload, state."""
     sent = []
 
@@ -131,10 +147,15 @@ async def _run_episode(config, body, report=None, *, execute_error=None, artifac
     state = SimpleNamespace(
         request=SimpleNamespace(episode_id=EpisodeId(rollout_id="rollout", attempt=0)),
         session=SimpleNamespace(
-            workdir="/root", stop_request_path="/tmp/stop-requested", artifacts=artifacts, expired=False
+            workdir="/root",
+            stop_request_path="/tmp/stop-requested",
+            artifacts=artifacts,
+            expired=False,
+            model_sidecar=None,
         ),
-        tool_access=DirectHTTPToolAccess(name="tools", required=True, base_url="http://resources:8000"),
+        tool_access=tool_access,
         resources_cookies={},
+        completion_record_path=completion_record_path,
         execute=execute,
     )
     with patch.object(StirrupAgentWrapper, "resolve_model_base_url", return_value="http://policy.invalid/v1"):
@@ -193,6 +214,78 @@ class TestApp:
 
         # Unset means off: a rejected request ends the episode unless the benchmark's config opts in.
         assert payload["client"]["context_overflow_recovery"] is bool(recovery)
+
+    @pytest.mark.asyncio
+    async def test_web_tools_reach_the_runner_with_the_exclusion_file_rules(self, tmp_path) -> None:
+        exclusions = tmp_path / "exclusions.json"
+        rules = [{"type": "domain", "value": "HF.co."}, {"type": "url_substring", "value": "/Leaked/"}]
+        exclusions.write_text(json.dumps({"notices": [{"properties": rules}]}))
+        web_tools = {"base_url": "http://search.test", "exclude_domains": ["huggingface.co"]}
+        config = _make_config(web_tools={**web_tools, "exclusions_fpath": str(exclusions)})
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy")
+
+        payload = await _runner_payload(config, body)
+
+        assert payload["web_tools"]["base_url"] == "http://search.test"
+        assert payload["web_tools"]["exclude_domains"] == ["huggingface.co", "hf.co"]
+        assert payload["web_tools"]["blocked_url_substrings"] == ["/leaked/"]
+        assert "exclusions_fpath" not in payload["web_tools"]
+
+    def test_the_readme_exclusion_file_path_loads_from_the_agent_directory(self, monkeypatch) -> None:
+        # The agent server starts in its own directory, which the README's relative path starts from.
+        agent_dir = Path(__file__).resolve().parents[1]
+        (documented,) = re.findall(r"exclusions_fpath: (\S+)", (agent_dir / "README.md").read_text())
+        monkeypatch.chdir(agent_dir)
+        web_tools = {"base_url": "http://search.test", "exclusions_fpath": documented}
+
+        agent = StirrupAgentWrapper(
+            config=_make_config(web_tools=web_tools), server_client=MagicMock(spec=ServerClient)
+        )
+
+        notices = json.loads((agent_dir / documented).read_text())["notices"]
+        domains = [rule["value"] for notice in notices for rule in notice["properties"] if rule["type"] == "domain"]
+        assert domains and agent.web_tools_settings["exclude_domains"] == domains
+
+    def test_web_tools_take_no_api_key(self) -> None:
+        # The runner runs in the sandbox, so a key in its settings would reach the sandbox.
+        with pytest.raises(ValidationError, match="api_key"):
+            _make_config(web_tools={"base_url": "http://search.test", "api_key": "fake"})
+
+    @pytest.mark.parametrize(("base_url", "needs_tool_access"), [("http://search.test", False), ("/exa", True)])
+    @pytest.mark.asyncio
+    async def test_web_tools_the_runner_answers_need_no_tool_access(self, base_url, needs_tool_access) -> None:
+        tools = [tool for tool in _TOOLS if tool["name"] in {"web_search", "fetch_web_page"}]
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy", tools=tools)
+        config = _make_config(web_tools={"base_url": base_url})
+
+        if needs_tool_access:
+            with pytest.raises(HTTPException, match="grants no tool access"):
+                await _run_episode(config, body, tool_access=None)
+        else:
+            _, payload, _ = await _run_episode(config, body, tool_access=None)
+            assert payload["tool_access"] is None
+            assert [tool["name"] for tool in payload["tools"]] == ["web_search", "fetch_web_page"]
+
+    @pytest.mark.asyncio
+    async def test_finish_tools_recorded_in_the_sandbox_need_no_tool_access(self) -> None:
+        body = NeMoGymResponseCreateParamsNonStreaming(input="ignored", model="policy", tools=_TOOLS)
+        config = _make_config(
+            web_tools={"base_url": "http://search.test"},
+            finish_tool_names=["finish", "abandon_task_finish"],
+            gdpval_completion_record=True,
+        )
+
+        _, payload, _ = await _run_episode(config, body, tool_access=None, completion_record_path="/tmp/record.json")
+
+        assert payload["tool_access"] is None
+        assert payload["completion_record_path"] == "/tmp/record.json"
+        assert {tool["name"] for tool in payload["tools"]} == {tool["name"] for tool in _TOOLS}
+
+    @pytest.mark.parametrize("finish_tool_names", [None, ["finish"]])
+    def test_gdpval_completion_record_needs_both_finish_tools(self, finish_tool_names) -> None:
+        # Stirrup's own finish, or a missing abandon_task_finish, would end the run without a completion record.
+        with pytest.raises(ValidationError, match="finish_tool_names to include finish and abandon_task_finish"):
+            _make_config(gdpval_completion_record=True, finish_tool_names=finish_tool_names)
 
     @pytest.mark.parametrize("code_exec", [None, False, True])
     @pytest.mark.asyncio
@@ -470,9 +563,11 @@ class TestApp:
                 expired=True,
                 expire_reason="task_ended",
                 expire_completed=completed,
+                model_sidecar=None,
             ),
             tool_access=None,
             resources_cookies={},
+            completion_record_path=None,
             execute=execute,
         )
         body = NeMoGymResponseCreateParamsNonStreaming(input="x", model="policy")

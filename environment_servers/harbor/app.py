@@ -96,6 +96,7 @@ from nemo_gym.agents import (
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     AgentSessionCapabilitiesResponse,
+    ModelSidecarConfig,
     OutcomeAction,
     agent_outcome_credentials_rejected,
     agent_outcome_policy,
@@ -352,6 +353,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     tasksets: dict[str, HarborTasksetConfig] = Field(default_factory=dict)
     # Name of the top-level sandbox provider block in the merged config.
     sandbox_provider: str = "sandbox"
+    model_sidecar: ModelSidecarConfig | None = None
     sandbox_ready_timeout_s: float = Field(default=900, gt=0)
     # The sandbox outlives the episode's full budget (setup, queued agent work, verification) and the
     # final cleanup, so both must be finite here.
@@ -386,6 +388,7 @@ class HarborEnvironmentServerConfig(BaseEnvironmentServerConfig):
     # against it; the sandbox lifetime covers both. Off ignores task timeouts.
     enforce_task_timeouts: bool = True
     # Seconds a harness may spend setting itself up in the sandbox before the task's `[agent].timeout_sec` starts.
+    # With `model_sidecar` set, the episode budget adds its `start_timeout_s`: the harness starts the sidecar then.
     harness_setup_allowance_s: float = Field(default=300, ge=0)
     # Seconds a step's `workdir/setup.sh` may run before the step fails (Harbor bounds it by nothing but the trial's
     # own timeout). Unset: the step's agent budget, `[steps.agent].timeout_sec` else `[agent].timeout_sec`, the
@@ -753,9 +756,9 @@ class HarborEnvironmentServer(
     def _post_seed_budget_s(self, task: HarborTask) -> float:
         """What an episode may take once its sandbox is ready: the per-task deadline.
 
-        The harness's setup, `[agent].timeout_sec`, the `[[verifier.collect]]` hooks (run one after the
-        other in both verifier modes, each within its own `timeout_sec` plus the exec grace), then
-        `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
+        The harness's setup (:meth:`_harness_setup_budget_s`), `[agent].timeout_sec`, the `[[verifier.collect]]`
+        hooks (run one after the other in both verifier modes, each within its own `timeout_sec` plus the exec
+        grace), then `[verifier].timeout_sec` with its grace, plus a second sandbox start (and overlay) for a separate
         verifier. A multi-step task sums that per step, plus the bound of each step's `setup.sh` when it ships
         one (:meth:`_step_setup_budget_s`) and the worst case of its `[steps.healthcheck]` when it declares one
         (:meth:`_step_healthcheck_budget_s`). The seed is not counted: its own bounds are the sandbox ready timeout
@@ -768,7 +771,7 @@ class HarborEnvironmentServer(
             # has them, the task's hooks and the step's own, and the step's verifier, plus a verifier sandbox start
             # (and overlay) for every turn that verifies separately.
             budget = sum(
-                self.config.harness_setup_allowance_s
+                self._harness_setup_budget_s()
                 + self._step_setup_budget_s(task, turn)
                 + self._step_healthcheck_budget_s(turn)
                 + task.config.step_agent_timeout_sec(turn.config)
@@ -785,7 +788,7 @@ class HarborEnvironmentServer(
                         budget += task.config.environment.build_timeout_sec
             return budget
         budget = (
-            self.config.harness_setup_allowance_s
+            self._harness_setup_budget_s()
             + task.config.agent.timeout_sec
             + hooks
             + task.config.verifier.timeout_sec
@@ -797,6 +800,11 @@ class HarborEnvironmentServer(
             if _verifier_gets_overlay(task, separate):
                 budget += task.config.environment.build_timeout_sec
         return budget
+
+    def _harness_setup_budget_s(self) -> float:
+        """The harness's setup allowance, plus the model sidecar's start window when the agent's sandbox has one."""
+        sidecar = self.config.model_sidecar
+        return self.config.harness_setup_allowance_s + (sidecar.start_timeout_s if sidecar else 0.0)
 
     def _seed_bound_s(self, task: HarborTask) -> float:
         """The most the seed may take before the task's own deadline opens: every sandbox start it may make

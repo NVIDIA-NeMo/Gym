@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import dataclasses
 import json
 import sys
 from pathlib import Path
@@ -638,6 +639,11 @@ class TestPlannedBenchmark:
         assert restored == planned
         assert restored.task_digests() == planned.task_digests()
 
+    def test_json_carries_the_required_images(self) -> None:
+        planned = dataclasses.replace(_planned("a"), required_images=("model-sidecar",))
+
+        assert PlannedBenchmark.from_json(planned.to_json()) == planned
+
     def test_json_refuses_a_row_it_cannot_represent(self) -> None:
         planned = _planned("a")
         planned.rows[0]["score"] = float("nan")
@@ -675,6 +681,54 @@ class TestPlanBenchmark:
         assert planned.plan == "the plan"
         assert [row["task_id"] for row in planned.rows] == ["a", "a"]
         assert maybe_get_global_config_dict() is None
+
+    @pytest.mark.parametrize(
+        ("servers", "required_images"),
+        [
+            ({"responses_api_agents": {"agent": {"model_sidecar": None}}}, ()),
+            # An alias counts by what it points to, so one to null asks for no sidecar.
+            ({"responses_api_agents": {"agent": {"model_sidecar": "${no_sidecar}"}}}, ()),
+            ({"responses_api_agents": {"agent": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            (
+                {"responses_api_agents": {"agent": {"model_sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}}}},
+                ("model-sidecar",),
+            ),
+            ({"environment_servers": {"env": {"model_sidecar": "${sidecar}"}}}, ("model-sidecar",)),
+            ({"resources_servers": {"res": {"tool_sidecar": None}}}, ()),
+            ({"resources_servers": {"res": {"tool_sidecar": "${no_sidecar}"}}}, ()),
+            ({"resources_servers": {"res": {"tool_sidecar": "${sidecar}"}}}, ("tool-sidecar",)),
+            (
+                {"resources_servers": {"res": {"tool_sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}}}},
+                ("tool-sidecar",),
+            ),
+            # Both are named, the model sidecar first, whichever server comes first in the config.
+            (
+                {
+                    "resources_servers": {"res": {"tool_sidecar": "${sidecar}"}},
+                    "environment_servers": {"env": {"model_sidecar": "${sidecar}"}},
+                },
+                ("model-sidecar", "tool-sidecar"),
+            ),
+        ],
+    )
+    def test_the_plan_names_the_images_the_servers_ask_for(
+        self, monkeypatch: pytest.MonkeyPatch, servers: dict, required_images: tuple
+    ) -> None:
+        # The sidecar's image comes from the runtime environment, which planning does not have.
+        config = OmegaConf.create(
+            {"sidecar": {"image": "${oc.env:UNSET_SIDECAR_IMAGE}"}, "no_sidecar": None, "bench_server": servers}
+        )
+        monkeypatch.setattr(planning, "_benchmark_config", lambda path, overrides: config)
+        monkeypatch.setattr("nemo_gym.environment.in_process.planning.plan_for_config", lambda *args: "the plan")
+        monkeypatch.setattr(
+            "nemo_gym.environment.in_process.planning.PrepareBenchmarkConfig.model_validate", lambda config: "prepare"
+        )
+        monkeypatch.setattr(
+            "nemo_gym.environment.in_process.planning.asset_config_path", lambda flag, name: "bench.yaml"
+        )
+        monkeypatch.setattr(planning, "_collated_rows", lambda config, directory: [])
+
+        assert plan_benchmark("bench").required_images == required_images
 
     def test_the_prepare_step_sees_the_given_config_and_the_previous_one_comes_back(
         self, monkeypatch: pytest.MonkeyPatch

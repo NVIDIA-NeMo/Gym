@@ -29,6 +29,7 @@ pytestmark = pytest.mark.sandbox
 pytest.importorskip("tenacity", reason="tenacity optional sandbox dependency is not installed")
 pytest.importorskip("opensandbox", reason="opensandbox optional sandbox dependency is not installed")
 
+from nemo_gym.agents.utils.model_sidecar import ModelSidecarConfig
 from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
@@ -470,6 +471,26 @@ async def test_the_main_sandbox_reaches_only_the_ports_a_sidecar_names(provider,
         "egress": [*_reach("10.0.0.1", 8080), {"action": "allow", "target": "models.example.com"}],
     }
     assert hosts == {"sandbox-3": {"tools": "10.0.0.1", "grader": "10.0.0.2"}}
+
+
+async def test_a_model_sidecar_that_names_its_own_policy_keeps_it(provider, monkeypatch) -> None:
+    _peers(provider, monkeypatch)
+    upstream = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "models.example.com"}]}
+    sidecars = ModelSidecarConfig(
+        image="gym:1",
+        upstream_base_url="https://models.example.com/v1",
+        provider_options={"network_policy": upstream},
+    ).sidecars()
+    task_policy = {"defaultAction": "deny", "egress": []}
+
+    await provider.create(
+        SandboxSpec(image="task:1", provider_options={"network_policy": task_policy}, sidecars=sidecars)
+    )
+
+    model, main = FakeSandbox.created
+    # The sidecar is a sandbox of its own: it reaches the upstream its policy names, and the task only its model port.
+    assert model["network_policy"] == upstream
+    assert main["network_policy"] == {"defaultAction": "deny", "egress": _reach("10.0.0.1", 19001)}
 
 
 async def test_a_sandbox_without_a_policy_gives_its_sidecars_none(provider, monkeypatch) -> None:

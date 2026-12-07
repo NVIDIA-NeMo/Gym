@@ -18,14 +18,21 @@ import shutil
 import tempfile
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from fastapi import HTTPException
+from pydantic import Field
 
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.sandbox import AsyncSandbox, SandboxConfig, resolve_provider_config
 from resources_servers.gdpval import persisted_layout
+from resources_servers.gdpval.completion_record import (
+    COMPLETION_RECORD_PATH,
+    MAX_COMPLETION_RECORD_BYTES,
+    parse_completion_record,
+)
 from resources_servers.gdpval.preconvert import (
     OFFICE_EXTENSIONS,
     OOXML_EXTENSIONS,
@@ -54,6 +61,12 @@ def sandbox_path(path: str, workdir: Optional[str] = None) -> str:
 class GDPValSandboxConfig(SandboxConfig):
     # An OCI image built from containers/Dockerfile; see README.md.
     image: Optional[str] = None
+    # Containers started with each task sandbox, such as the model sidecar of an agent that borrows it.
+    sidecars: list[dict[str, Any]] = Field(default_factory=list)
+    # Start each task sandbox with an empty completion record and take the finish from it at /verify: for a harness
+    # that answers finish and abandon_task_finish in the sandbox (completion_record.py), because the sandbox cannot
+    # call this server's routes. A finish made through the /finish route still counts while the record stays empty.
+    completion_record: bool = False
 
 
 async def start_task_sandbox(
@@ -78,8 +91,10 @@ async def start_task_sandbox(
         image=sandbox_config.image,
         workdir=workdir or WORKDIR,
         metadata={"task_id": task_id},
+        files={COMPLETION_RECORD_PATH: "null"} if sandbox_config.completion_record else None,
         named_configs=global_config_dict,
     )
+    spec = replace(spec, sidecars=sandbox_config.sidecars)
     sandbox = AsyncSandbox(resolve_provider_config(sandbox_provider, global_config_dict))
     await sandbox.start(spec)
     return sandbox
@@ -104,6 +119,34 @@ async def missing_files(sandbox: AsyncSandbox, paths: list[str], workdir: Option
         raise HTTPException(status_code=503, detail=f"Could not check the submitted files: {result.stderr}")
     missing = {int(index) for index in (result.stdout or "").split()}
     return [path for i, path in enumerate(paths) if i in missing]
+
+
+async def read_completion_record(sandbox: AsyncSandbox) -> Optional[dict[str, Any]]:
+    """Read the completion record from the task sandbox; None when the agent did not finish.
+
+    The model's shell can write the record, so a missing, oversized or malformed record is the agent's doing and
+    counts as no submission. Only a failure to run the read is an infrastructure error.
+    """
+    path = shlex.quote(COMPLETION_RECORD_PATH)
+    result = await sandbox.exec(
+        f"test -f {path} || exit 3; head -c {MAX_COMPLETION_RECORD_BYTES + 1} {path}", cwd="/", timeout_s=60
+    )
+    if result.error_type is not None or result.return_code not in (0, 3):
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not read the completion record: exit={result.return_code}, error={result.error_type}; "
+            f"{(result.stderr or '')[-2000:]}",
+        )
+    text = result.stdout or ""
+    try:
+        if result.return_code == 3:
+            raise ValueError("the completion record was removed")
+        if len(text.encode()) > MAX_COMPLETION_RECORD_BYTES:
+            raise ValueError("the completion record is larger than the finish tools write")
+        return parse_completion_record(text)
+    except ValueError as error:
+        LOGGER.warning("Treating the task as not finished: %s", error)
+        return None
 
 
 async def collect_deliverables(

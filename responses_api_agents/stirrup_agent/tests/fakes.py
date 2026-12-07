@@ -120,6 +120,37 @@ def _resources_app(calls: list[tuple[str, dict, dict]]) -> FastAPI:
     return app
 
 
+def _exa_app(seen: list[tuple[str, str | None, str | None]]) -> FastAPI:
+    """An API with Exa's /search and /contents routes that records each call's path, cookies and key header."""
+    app = FastAPI()
+
+    def record(request: Request) -> None:
+        seen.append((request.url.path, request.headers.get("cookie"), request.headers.get("x-api-key")))
+
+    @app.post("/search")
+    async def search(request: Request) -> dict:
+        record(request)
+        return {"results": [{"title": "GDP", "url": "https://stats.test/gdp", "highlights": ["GDP grew."]}]}
+
+    @app.post("/contents")
+    async def contents(request: Request) -> dict:
+        record(request)
+        return {"results": [{"url": url, "text": "GDP grew."} for url in (await request.json())["urls"]]}
+
+    return app
+
+
+def _malformed_exa_app() -> FastAPI:
+    """An API whose /search reply has ``results`` that are not a list."""
+    app = FastAPI()
+
+    @app.post("/search")
+    async def search() -> dict:
+        return {"results": 1}
+
+    return app
+
+
 class _Resources:
     def __init__(self, app: FastAPI) -> None:
         with socket.socket() as probe:

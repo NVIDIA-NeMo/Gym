@@ -21,7 +21,7 @@ from stirrup.clients.utils import to_openai_tools
 from responses_api_agents.stirrup_agent import nemo_agent as runner_agent
 from responses_api_agents.stirrup_agent import sandbox_runner
 from responses_api_agents.stirrup_agent.nemo_agent import NeMoAgent
-from responses_api_agents.stirrup_agent.sandbox import HARNESS_FILES, _stopped_without_output
+from responses_api_agents.stirrup_agent.sandbox import GDPVAL_COMPLETION_FILES, HARNESS_FILES, _stopped_without_output
 from responses_api_agents.stirrup_agent.sandbox_runner import (
     InvocationStatus,
     LocalShell,
@@ -30,7 +30,16 @@ from responses_api_agents.stirrup_agent.sandbox_runner import (
     remote_tool,
     run,
 )
-from responses_api_agents.stirrup_agent.tests.fakes import _TOOLS, _call, _ModelServer, _Resources, _resources_app
+from responses_api_agents.stirrup_agent.tests.fakes import (
+    _TOOLS,
+    _call,
+    _exa_app,
+    _malformed_exa_app,
+    _ModelServer,
+    _Resources,
+    _resources_app,
+)
+from responses_api_agents.stirrup_agent.web_tools import WebToolsSettings
 
 
 @pytest.fixture(autouse=True)
@@ -349,6 +358,126 @@ def _run_main(tmp_path: Path, payload: dict) -> dict:
     input_path.write_text(json.dumps(payload))
     main(str(input_path), str(output_path))
     return json.loads(output_path.read_text())
+
+
+def test_web_tools_are_answered_by_the_runner_and_not_the_resources_server(tmp_path, calls, resources):
+    seen = []
+    exa = _Resources(_exa_app(seen))
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("fetch_web_page", json.dumps({"url": "https://stats.test/gdp"})),
+            _call("web_search", json.dumps({"q": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == (
+        "<results>\n<result>\n<title>GDP</title>\n<url>https://stats.test/gdp</url>\n<content>GDP grew.</content>"
+        "\n</result>\n</results>"
+    )
+    assert results[1] == "<web_fetch><url>https://stats.test/gdp</url><body>GDP grew.</body></web_fetch>"
+    # A call the tool's arguments reject reaches the model as the resources server's 422 would.
+    assert results[2] == (
+        "Tool arguments are not valid: query: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"q": "gdp"}\''
+    )
+    # Only the finish call reaches the resources server, and the API gets neither its cookies nor a key.
+    assert [name for name, *_ in calls] == ["finish"]
+    assert seen == [("/search", None, None), ("/contents", None, None)]
+
+
+def test_the_model_continues_after_a_malformed_web_reply(tmp_path, calls, resources):
+    exa = _Resources(_malformed_exa_app())
+    model = _ModelServer(
+        [
+            _call("web_search", json.dumps({"query": "gdp"})),
+            _call("finish", json.dumps({"reason": "done", "paths": []})),
+        ]
+    )
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(base_url=exa.base_url).model_dump()
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+        exa.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    assert results[0] == "<error>search failed: a reply whose results are not a list</error>"
+    assert len(model.requests) == 2
+    assert [name for name, *_ in calls] == ["finish"]
+
+
+def test_the_model_sees_the_web_tools_description_from_the_settings(tmp_path, resources):
+    model = _ModelServer([_call("finish", json.dumps({"reason": "done"}))])
+    payload = _payload(model.base_url, resources.base_url, tmp_path)
+    payload["web_tools"] = WebToolsSettings(
+        base_url="http://search.test", search_description="Look things up."
+    ).model_dump()
+    try:
+        asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    tools = {t["function"]["name"]: t["function"] for t in model.requests[0]["tools"]}
+    rows = {t["name"]: t for t in _TOOLS}
+    assert tools["web_search"]["description"] == "Look things up."
+    assert tools["fetch_web_page"]["description"] == WebToolsSettings(base_url="").fetch_description
+    assert tools["web_search"]["parameters"] == rows["web_search"]["parameters"]
+    assert tools["finish"]["description"] == rows["finish"]["description"]
+
+
+def test_finish_tools_write_the_completion_record_and_never_call_the_resources_server(tmp_path, calls, resources):
+    workdir, record = tmp_path / "work", tmp_path / "completion.json"
+    workdir.mkdir()
+    record.write_text("null")
+    model = _ModelServer(
+        [
+            _call("finish", json.dumps({"reason": "done", "paths": ["report.txt"]})),
+            _call("finish", json.dumps({"why": "done"})),
+            _call("code_exec", json.dumps({"cmd": "echo report > report.txt"})),
+            _call("finish", json.dumps({"reason": "done", "paths": '["report.txt"]'})),
+        ]
+    )
+    payload = {**_payload(model.base_url, resources.base_url, workdir), "completion_record_path": str(record)}
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    results = [item["output"] for item in output["output_items"] if item["type"] == "function_call_output"]
+    # Each call is answered as the route answers it: missing files and invalid arguments reach the model.
+    assert results[0] == "ERROR: Files do not exist: ['report.txt']. Verify paths and ensure files were saved."
+    assert results[1] == (
+        "Tool arguments are not valid: reason: Field required (type=missing); paths: Field required (type=missing). "
+        'Submitted arguments (first 500 chars): \'{"why": "done"}\''
+    )
+    assert results[-1] == "done"
+    assert json.loads(record.read_text()) == {"tool": "finish", "reason": "done", "paths": ["report.txt"]}
+    assert calls == []
+
+
+def test_abandon_task_finish_records_its_reason_in_the_sandbox(tmp_path, calls, resources):
+    record = tmp_path / "completion.json"
+    model = _ModelServer([_call("abandon_task_finish", json.dumps({"reason": "the inputs are missing"}))])
+    payload = {**_payload(model.base_url, resources.base_url, tmp_path), "completion_record_path": str(record)}
+    try:
+        output = asyncio.run(run(payload, tmp_path, Observer()))
+    finally:
+        model.close()
+
+    assert output["observations"]["status"] == "completed"
+    assert json.loads(record.read_text()) == {"tool": "abandon_task_finish", "reason": "the inputs are missing"}
+    assert calls == []
 
 
 def test_task_tool_calls_retry_the_connection_before_the_request_is_sent(tmp_path, resources, monkeypatch):
@@ -744,8 +873,13 @@ class TestLocalShell:
 def test_the_staged_files_have_no_broken_imports():
     """Tests run with the whole repo importable, so a module missing from the sandbox would go unnoticed."""
     package = Path(__file__).resolve().parents[1]
-    for name in HARNESS_FILES:
-        tree = ast.parse((package / name).read_text())
+    files = [
+        *(package / name for name in HARNESS_FILES),
+        *(package.parents[1] / "resources_servers/gdpval" / name for name in GDPVAL_COMPLETION_FILES),
+    ]
+    for path in files:
+        name = path.name
+        tree = ast.parse(path.read_text())
         type_checking_only = {
             id(node)
             for block in ast.walk(tree)
@@ -756,7 +890,11 @@ def test_the_staged_files_have_no_broken_imports():
             if not isinstance(node, ast.ImportFrom | ast.Import) or id(node) in type_checking_only:
                 continue
             for module in [node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]:
-                assert not module.startswith(("nemo_gym", "resources_servers")), f"{name} imports {module}"
+                assert not module.startswith("nemo_gym"), f"{name} imports {module}"
+                if module.startswith("resources_servers"):
+                    # Only GDPVal's completion-record modules, which gdpval_completion_record stages beside the harness.
+                    staged = {f"resources_servers.gdpval.{Path(staged).stem}" for staged in GDPVAL_COMPLETION_FILES}
+                    assert module in staged, f"{name} imports {module}"
                 if module.startswith("responses_api_agents"):
                     assert f"{module.rsplit('.', 1)[-1]}.py" in HARNESS_FILES, f"{name} imports {module}"
 
