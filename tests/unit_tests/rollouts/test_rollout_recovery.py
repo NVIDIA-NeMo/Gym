@@ -2672,6 +2672,89 @@ def test_an_unrecorded_create_counts_only_on_the_failures_explicit_causes():
     assert not collection._sandbox_creates_unrecorded(row)
 
 
+async def test_a_failed_run_caused_by_unrecorded_creates_stops_the_run_with_routing_off(runner_config, monkeypatch):
+    """With route_failures_to_sidecar off a failed /run ends the run. When the failure its reply selected was caused by
+    a deployment that takes no create requests up, the run ends with that typed stop (exit 76), not the bare error."""
+    from types import SimpleNamespace
+
+    from aiohttp import ClientResponseError
+
+    from nemo_gym.core.failure_transport import FailureHeader
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+
+    runner_config.route_failures_to_sidecar = False
+    error = ClientResponseError(
+        SimpleNamespace(method="POST", url="http://agent/run", real_url="http://agent/run"),
+        (),
+        status=500,
+        message="Internal Server Error",
+        headers=FailureHeader.encode(failure_report_for(_seed_failure("provider_create_unrecorded"))),
+    )
+    install_fake_server_client(monkeypatch, AsyncMock(side_effect=error))
+
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        await RolloutCollectionHelper().run_from_config(runner_config)
+
+    assert raised.value.failure_kind == "provider_create_unrecorded" and raised.value.exit_code == 76
+    assert raised.value.__cause__ is error
+    # The failed /run is still recorded first, as for any failed /run with routing off.
+    [saved] = list(read_records(collection.failures_path_for(Path(runner_config.output_jsonl_fpath))))
+    assert saved["_ng_unrouted_run_error"] is True
+
+
+async def test_the_unrecorded_create_stop_keeps_the_outcomes_already_completed(tmp_path, monkeypatch):
+    """Rollouts that finished while the stop's result was collected are saved, not dropped with it; only unfinished
+    ones are cancelled. A resume then runs the stopped and the cancelled tasks."""
+    from nemo_gym.core.typed_exceptions import failure_report_for
+    from nemo_gym.rollouts.rollout_recovery import IncompleteEvaluationError
+    from nemo_gym.rollouts.rollout_store import RolloutStore
+
+    source = tmp_path / "tasks.jsonl"
+    tasks = [{"task_id": {"taskset": "tasks", "task_id": str(i)}, "task_input": {}} for i in range(4)]
+    source.write_text("".join(json.dumps(row) + "\n" for row in tasks))
+    released = asyncio.Event()
+    stopped = {"stop": True}
+
+    async def post(**kwargs):
+        request = kwargs["json"]
+        task = request["task"]["task_id"]["task_id"]
+        identity = {"episode_id": request["episode_id"], "task_id": request["task"]["task_id"]}
+        if stopped["stop"] and task == "2":
+            released.set()  # tasks 0 and 1 finish right after this reply, before collection reads it
+            failure = {"failure_reason": "Could not set up sandbox", "terminal": False, "stage": "seed"}
+            report = failure_report_for(_seed_failure("provider_create_unrecorded")).model_dump(mode="json")
+            return FakeResponse(200, identity | {"failure": failure, "failure_report": report})
+        if stopped["stop"] and task == "3":
+            await asyncio.Event().wait()  # still running at the stop
+        if stopped["stop"]:
+            await released.wait()
+        return FakeResponse(200, identity | {"result": {"reward": 1.0}})
+
+    client = install_fake_server_client(monkeypatch, AsyncMock(side_effect=post))
+    client.global_config_dict = OmegaConf.create({"environment": {"environment_servers": {"harbor": {}}}})
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath=str(source),
+        output_jsonl_fpath=str(tmp_path / "out.jsonl"),
+        environment_server_routes={"tasks": "environment"},
+        route_failures_to_sidecar=True,
+        disable_aggregation=True,
+        disable_health_check=True,
+        dispatch_reservation_interval_s=0.0,
+    )
+    with pytest.raises(IncompleteEvaluationError) as raised:
+        await RolloutCollectionHelper().run_from_config(config)
+
+    assert raised.value.failure_kind == "provider_create_unrecorded"
+    store = RolloutStore.read(Path(config.output_jsonl_fpath))
+    assert sorted(row["_ng_task_index"] for row in store.selected("success")) == [0, 1]
+
+    stopped["stop"] = False
+    config.resume_from_cache = True
+    await RolloutCollectionHelper().run_from_config(config)
+    assert RolloutStore.read(Path(config.output_jsonl_fpath)).coverage()["complete"]
+
+
 def test_run_outcomes_forwards_the_connection_bounds_and_is_unbounded_without_them(monkeypatch):
     seen = []
 

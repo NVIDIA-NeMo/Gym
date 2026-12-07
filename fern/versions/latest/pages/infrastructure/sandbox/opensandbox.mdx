@@ -165,7 +165,9 @@ Three create settings work against the task's `ready_timeout_s`:
 
 `create.fail_fast_after_unrecorded_creates` (`10` in the shipped config, `0`, off, in code) tells a deployment that
 has stopped creating sandboxes from one that is full. A create request that times out with no sandbox recorded for
-it was never taken up by the service, while a capacity wait leaves a `Pending` sandbox. After this many such
+it was never taken up by the service, while a capacity wait leaves a `Pending` sandbox. Only the create request's
+own timeout counts: once it returns, the SDK deletes the sandbox when a later endpoint read or readiness wait fails,
+which leaves nothing recorded either. After this many such
 requests on one deployment since it last created a sandbox, a failed create is reported at once as
 `provider_create_unrecorded` instead of retried, until a create succeeds. Each task's seed then fails within about one
 request timeout instead of its whole retry budget, and collection stops the run at the first such failure (see

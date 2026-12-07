@@ -83,8 +83,9 @@ the server or the benchmark pairing is wrong, so a retry cannot help; fix it and
 reports `provider_create_unrecorded` (its deployment recorded no sandbox for its recent create requests, see the
 OpenSandbox `create.fail_fast_after_unrecorded_creates` setting), every later task would fail to start the same way, so
 the first result whose failure it caused stops the run with a typed `provider_create_unrecorded` stop (exit 76, no
-chaining). Fix the deployment, then continue with `gym eval resubmit --recover`, which runs those tasks again. A create
-that only timed out or waited `Pending` stays a task failure: a full cluster can hold sandboxes that long.
+chaining); rollouts that already finished are kept. Fix the deployment, then continue with
+`gym eval resubmit --recover`, which runs those tasks again. A create that only timed out or waited `Pending` stays a
+task failure: a full cluster can hold sandboxes that long.
 Environment replies establish delivery; gateway/throttling errors
 (429, 502, 503, 504) leave delivery uncertain because they do not prove the Environment Server received the request.
 

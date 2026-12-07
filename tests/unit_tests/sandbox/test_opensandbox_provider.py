@@ -5885,9 +5885,10 @@ async def test_orphan_reap_failures_never_hide_the_create_timeout(
 
 
 def script_creates(monkeypatch: pytest.MonkeyPatch, outcomes: list[str], service: FakeLifecycleService) -> list[str]:
-    """Answer each create request with the next outcome: ``created``, or the SDK's read timeout after which the
-    service holds ``nothing`` for the request or a ``pending`` sandbox; ``nothing`` past the end. Returns the
-    outcomes used, in order."""
+    """Answer each create request with the next outcome: ``created``, or the create request's own read timeout after
+    which the service holds ``nothing`` for it or a ``pending`` sandbox; ``endpoint``, a read timeout of the endpoint
+    lookup after the create returned and the SDK deleted the sandbox; ``unnamed``, a timeout that names no request.
+    ``nothing`` past the end. Returns the outcomes used, in order."""
     from opensandbox.exceptions import SandboxInternalException
 
     install_lifecycle(monkeypatch, service)
@@ -5901,7 +5902,12 @@ def script_creates(monkeypatch: pytest.MonkeyPatch, outcomes: list[str], service
             if outcome == "created":
                 return cls("created")
             service.sandboxes = [orphan("left-behind", dict(kwargs["metadata"]))] if outcome == "pending" else []
-            read_timeout = httpx.ReadTimeout("Timeout on reading data from socket")
+            requests = {
+                "endpoint": httpx.Request("GET", "http://gpu.example/v1/sandboxes/created/endpoints/44772"),
+                "unnamed": None,
+            }
+            request = requests.get(outcome, httpx.Request("POST", "http://gpu.example/v1/sandboxes"))
+            read_timeout = httpx.ReadTimeout("Timeout on reading data from socket", request=request)
             raise SandboxInternalException("Network connectivity error: read", cause=read_timeout)
 
     monkeypatch.setattr(
@@ -5984,16 +5990,18 @@ async def test_a_create_waiting_to_retry_sends_no_request_once_the_deployment_fa
     assert len(used) == 2  # the waiting create sent no second request
 
 
-@pytest.mark.parametrize("left", ["pending", "unknown"])
+@pytest.mark.parametrize("left", ["pending", "unknown", "endpoint", "unnamed"])
 async def test_only_a_create_the_service_never_recorded_counts(monkeypatch: pytest.MonkeyPatch, left: str) -> None:
-    """A capacity wait leaves a Pending sandbox, and a failed lookup says nothing of what the service holds: neither
-    is evidence that the deployment stopped taking creates, so every retry still runs."""
+    """A capacity wait leaves a Pending sandbox, and a failed lookup says nothing of what the service holds. A timeout
+    after the create returned (an endpoint read, after which the SDK deletes the sandbox it made) and one that names no
+    request are not the create request's own. None is evidence that the deployment stopped taking creates, so every
+    retry still runs."""
     from opensandbox.exceptions import SandboxApiException
 
     service = FakeLifecycleService([])
     if left == "unknown":
         service.list_sandboxes = AsyncMock(side_effect=SandboxApiException("list failed", status_code=500))
-    used = script_creates(monkeypatch, ["pending" if left == "pending" else "nothing"] * 3, service)
+    used = script_creates(monkeypatch, [left if left != "unknown" else "nothing"] * 3, service)
 
     with raises_failure(PROVIDER_CREATE_PENDING if left == "pending" else PROVIDER_CREATE_TIMEOUT):
         await provider_on("gpu.example", fail_fast_after_unrecorded_creates=1, retries=2).create(
@@ -6001,6 +6009,26 @@ async def test_only_a_create_the_service_never_recorded_counts(monkeypatch: pyte
         )
     assert len(used) == 3
     assert opensandbox_provider._UNRECORDED_CREATES == {}
+
+
+async def test_a_retry_policy_never_retries_the_deployment_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A policy that retries every failure still reports provider_create_unrecorded at once, inside a caller's own
+    deadline, instead of spending its backoffs until that deadline ends the create with a bare timeout."""
+    import tenacity.wait
+
+    monkeypatch.setattr(tenacity.wait.random, "uniform", lambda low, high: high)  # every backoff is its longest
+    used = script_creates(monkeypatch, [], FakeLifecycleService([]))
+    provider = provider_on(
+        "gpu.example",
+        fail_fast_after_unrecorded_creates=1,
+        retry_delay_s=0.2,
+        retry_max_delay_s=0.2,
+        outcome_policy={"default_action": "retry"},
+    )
+    with raises_failure(PROVIDER_CREATE_UNRECORDED):
+        async with asyncio.timeout(0.5):  # an environment server's seed deadline
+            await provider.create(SandboxSpec(image="image:tag", ready_timeout_s=1200))
+    assert len(used) == 1
 
 
 def test_a_negative_unrecorded_create_limit_is_refused() -> None:

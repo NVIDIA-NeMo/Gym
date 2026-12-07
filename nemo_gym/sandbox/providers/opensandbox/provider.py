@@ -431,6 +431,25 @@ def _is_request_timeout(exception: BaseException) -> bool:
     return False
 
 
+def _is_create_request_timeout(exception: BaseException) -> bool:
+    """Whether the request that timed out is the create request itself, ``POST .../sandboxes``.
+
+    Once that request returns, the SDK deletes the sandbox it created when a later endpoint read or its readiness wait
+    fails, so such a timeout leaves no sandbox behind either. Only the create request's own timeout says the service
+    never took the sandbox up. HTTPX names the request a timeout ended; without one, the request is unknown.
+    """
+    import httpx
+
+    for link in explicit_causes(exception):
+        if isinstance(link, httpx.TimeoutException):
+            try:
+                request = link.request
+            except RuntimeError:
+                return False
+            return request.method == "POST" and request.url.path.rstrip("/").endswith("/sandboxes")
+    return False
+
+
 def _request_was_not_sent(exception: BaseException) -> bool:
     """Whether the transport failed before the request left the client, so sending it again cannot run it twice.
 
@@ -2926,7 +2945,12 @@ class OpenSandboxProvider:
             # sandbox it may have left behind without telling the client its id.
             request_bound_s = SDK_DEFAULT_REQUEST_TIMEOUT_S if request_timeout_s is None else request_timeout_s
             await self._raise_timed_out_create(
-                e, spec, metadata, attempt_key, f"at the SDK's request timeout of {request_bound_s:g}s ({e})"
+                e,
+                spec,
+                metadata,
+                attempt_key,
+                f"at the SDK's request timeout of {request_bound_s:g}s ({e})",
+                count_unrecorded=_is_create_request_timeout(e),
             )
         if sandbox_id is None:
             raise opensandbox_failure(
@@ -3024,19 +3048,22 @@ class OpenSandboxProvider:
         attempt_key: str,
         how: str,
         request: asyncio.Future[Any] | None = None,
+        *,
+        count_unrecorded: bool = True,
     ) -> NoReturn:
         """Reap what a timed-out create left behind and raise the error that describes it.
 
         Report provider_create_pending only for an observed Pending sandbox; otherwise report
         provider_create_timeout. The create policy chooses retry, with fail_fast_on_pending
         preventing another attempt for a Pending sandbox when configured. A request the service recorded no
-        sandbox for is counted toward ``create.fail_fast_after_unrecorded_creates``.
+        sandbox for is counted toward ``create.fail_fast_after_unrecorded_creates`` when ``count_unrecorded`` says
+        the create request itself was still open.
         ``request`` is the create request if still open; it is cancelled once its sandbox is deleted.
         """
         orphans = await asyncio.shield(self._reap_orphaned_create(metadata, attempt_key))
         if orphans is None:
             orphans = []
-        elif not orphans:
+        elif not orphans and count_unrecorded:
             self._count_unrecorded_create()
         if orphans and request is not None:
             request.cancel()
@@ -3145,6 +3172,8 @@ class OpenSandboxProvider:
         return 0 < limit <= _UNRECORDED_CREATES.get(self._deployment(), 0)
 
     def _retryable(self, failure: BaseException) -> bool:
+        if isinstance(failure, NgFailureEvent) and failure.failure_kind == PROVIDER_CREATE_UNRECORDED:
+            return False  # reported at once, whatever create.outcome_policy says
         return _is_retryable_create_error(
             failure, config=self._create.outcome_policy, fail_fast_on_pending=self._create.fail_fast_on_pending
         )
