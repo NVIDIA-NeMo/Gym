@@ -143,7 +143,7 @@ class SynClawAgentConfig(BaseResponsesAPIAgentConfig):
             "Default Responses `reasoning.effort`, used when a row sets none; a row's own "
             "`responses_create_params.reasoning.effort` takes precedence. "
             "Which values work depends on the endpoint: OpenAI's top effort is `xhigh`, "
-            "while the patched vllm-router accepts low, medium, high and max."
+            "while the patched vllm-router accepts low, medium, high, xhigh and max."
         ),
     )
     # Each task sets its own turn, tool-call, output and context budgets, and its prompt states them, so the agent

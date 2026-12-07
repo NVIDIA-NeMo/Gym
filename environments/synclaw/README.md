@@ -122,7 +122,7 @@ in your task set. To use a smaller limit, build the task set with it (see [Colle
 Match `++num_samples_in_parallel` (or `gym eval run --concurrency`)
 to how many rollout histories your replicas can keep cached.
 
-The patched router accepts the agent's `reasoning_effort` values `low`, `medium`, `high` and
+The patched router accepts the agent's `reasoning_effort` values `low`, `medium`, `high`, `xhigh` and
 `max`.
 
 ### Hosted model endpoint
