@@ -66,7 +66,9 @@ def test_a_completion_record_parses_to_the_recorded_call(text, expected):
     assert parse_completion_record(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "{", "[]", '{"tool": "unknown"}', '{"tool": "finish", "reason": "x"}'])
+@pytest.mark.parametrize(
+    "text", ["", "{", "[]", '{"tool": "unknown"}', '{"tool": []}', '{"tool": {}}', '{"tool": "finish", "reason": "x"}']
+)
 def test_a_malformed_completion_record_is_rejected(text):
     with pytest.raises(ValueError, match="completion record"):
         parse_completion_record(text)
