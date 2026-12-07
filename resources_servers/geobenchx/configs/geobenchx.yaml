@@ -6,12 +6,7 @@ geobenchx_resources_server:
       verified: false
       description: GeoBenchX 202-task multistep geospatial tool-calling regression benchmark.
       datasets:
-      - name: benchmark
-        type: benchmark
-        jsonl_fpath: resources_servers/geobenchx/data/benchmark.jsonl
-        prepare_script: resources_servers/geobenchx/prepare_data.py
-        num_repeats: 1
-        license: MIT
+      # The 202-task benchmark itself is declared by benchmarks/geobenchx.
       # Fixed split from prepare_data.split_of(): 149 train, 53 validation tasks,
       # with near-duplicate families kept on one side. Train only on `train`.
       - name: train

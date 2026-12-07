@@ -114,9 +114,9 @@ def test_reference_solutions_score_full_match() -> None:
             if is_well_formed(solution["steps"]):
                 assert score["geobenchx_match"] == 2
             else:
-                # Upstream references that consume a handle no earlier step produced.
+                # Upstream references that consume a handle no earlier step produced: never full credit.
                 malformed += 1
-                assert score["geobenchx_match"] == 1
+                assert score["geobenchx_match"] < 2
                 assert score["match_detail"]["reference_well_formed"] is False
     assert malformed == 5
 
@@ -248,9 +248,9 @@ def test_scoring_prefers_a_late_exact_correction() -> None:
 
 
 def test_malformed_reference_caps_at_partial_but_alternatives_still_score() -> None:
-    malformed = _task(_load("Countries", "a"), _show("never_produced"))["reference_solutions"][0]
+    malformed = _task(_load("Countries", "a"), _load("Rivers", "b"), _show("never_produced"))["reference_solutions"][0]
     well_formed = TWO_LAYERS["reference_solutions"][0]
-    calls = [_load("Countries", "a"), _show("never_produced")]
+    calls = [_load("Countries", "a"), _load("Rivers", "b"), _show("never_produced")]
     assert score_task(calls, {"reference_solutions": [malformed]})["geobenchx_match"] == 1
     good = [_load("Countries", "x"), _load("Rivers", "y"), _show("x", "y")]
     assert score_task(good, {"reference_solutions": [malformed, well_formed]})["geobenchx_match"] == 2
@@ -282,3 +282,159 @@ def test_scoring_time_is_bounded_for_interchangeable_calls() -> None:
     result = score_task(calls, task)
     assert time.monotonic() - started < 5
     assert result["geobenchx_match"] == 1
+
+
+def _table(dataset: str, handle: str) -> tuple[str, dict]:
+    return "load_data", {"dataset": dataset, "output_dataframe_name": handle}
+
+
+def _filter(source: str, target: str, **filters) -> tuple[str, dict]:
+    return "filter_categorical", {"dataframe_name": source, "filters": filters, "output_dataframe_name": target}
+
+
+def _map(source: str, mappingkey: str = "2022") -> tuple[str, dict]:
+    return "make_choropleth_map", {"dataframe_name": source, "mappingkey": mappingkey, "colormap": "Reds"}
+
+
+FILTERED_MAP = _task(
+    _table("GDP", "t"),
+    _load("Countries", "g"),
+    _filter("g", "africa", CONTINENT="Africa"),
+    _map("t"),
+)
+
+
+def test_tool_names_alone_earn_no_partial_credit() -> None:
+    names_only = [("load_data", {}), ("load_geodata", {}), ("filter_categorical", {}), ("make_choropleth_map", {})]
+    assert score_task(names_only, FILTERED_MAP)["geobenchx_match"] == 0
+    # Right tools, right arguments, a wrong dataset: the step that loads the data is wrong.
+    wrong_data = [
+        _table("Population", "t"),
+        _load("Countries", "g"),
+        _filter("g", "africa", CONTINENT="Africa"),
+        _map("t"),
+    ]
+    assert score_task(wrong_data, FILTERED_MAP)["geobenchx_match"] == 0
+    # The categorical filter is not repeated: no partial credit either.
+    wrong_filter = [_table("GDP", "t"), _load("Countries", "g"), _filter("g", "africa", CONTINENT="Asia"), _map("t")]
+    assert score_task(wrong_filter, FILTERED_MAP)["geobenchx_match"] == 0
+    # Data and filters are right and most steps match: a wrong map argument keeps partial credit.
+    right_data = [
+        _table("GDP", "t"),
+        _load("Countries", "g"),
+        _filter("g", "africa", CONTINENT="Africa"),
+        _map("t", "2000"),
+    ]
+    assert score_task(right_data, FILTERED_MAP)["geobenchx_match"] == 1
+    # A map with the right arguments but no data loaded earns nothing.
+    assert score_task([_map("t")], FILTERED_MAP)["geobenchx_match"] == 0
+
+
+def test_a_call_that_overwrites_a_handle_breaks_the_dataflow() -> None:
+    overwritten = [
+        _load("Countries", "x"),
+        _load("Rivers", "y"),
+        _load("Lakes", "x"),
+        _show("x", "y"),
+    ]
+    assert score_task(overwritten, TWO_LAYERS)["geobenchx_match"] < 2
+    # Overwriting before the producer is fine: the producer is then the latest writer.
+    reordered = [_load("Lakes", "x"), _load("Countries", "x"), _load("Rivers", "y"), _show("x", "y")]
+    assert score_task(reordered, TWO_LAYERS)["geobenchx_match"] == 2
+
+
+def _merge(statkey: str, geokey: str) -> tuple[str, dict]:
+    return "merge_dataframes", {
+        "dataframe_name": "t",
+        "geodataframe_name": "g",
+        "statkey": statkey,
+        "geokey": geokey,
+        "output_dataframe_name": "m",
+    }
+
+
+def test_valid_country_join_keys_are_interchangeable() -> None:
+    task = _task(_table("GDP", "t"), _load("Countries", "g"), _merge("Country Code", "WB_A3"), _map("m"))
+
+    def score(statkey: str, geokey: str) -> int:
+        calls = [_table("GDP", "t"), _load("Countries", "g"), _merge(statkey, geokey), _map("m")]
+        return score_task(calls, task)["geobenchx_match"]
+
+    assert score("Country Code", "WB_A3") == 2
+    assert score("Country Code", "ISO_A3") == 2
+    assert score("Country Name", "NAME_EN") == 2
+    # An invalid pairing joins nothing.
+    assert score("Country Name", "WB_A3") < 2
+    assert score("Country Code", "NAME_EN") < 2
+
+
+def test_steps_the_reference_marks_optional_may_be_left_out() -> None:
+    task = _task(_load("Countries", "a"), _show("a"))
+    task["reference_solutions"][0]["steps"][1]["comment"] = "Optional step."
+    assert score_task([_load("Countries", "a")], task)["geobenchx_match"] == 2
+    assert score_task([_load("Countries", "a"), _show("a")], task)["geobenchx_match"] == 2
+    # A required step is never skipped, and a mismatched optional step costs nothing.
+    assert score_task([], task)["geobenchx_match"] == 0
+    wrong_layer = [_load("Countries", "a"), _show("missing")]
+    assert score_task(wrong_layer, task)["geobenchx_match"] == 2
+
+
+def test_arguments_the_task_text_does_not_fix_do_not_cost_credit() -> None:
+    source = _table("GDP", "t")
+    reference = {
+        "dataframe_name": "t",
+        "var1": "2018_x",
+        "var2": "2018_y",
+        "var1_name": "Freshwater withdrawals",
+        "var2_name": "Rail lines",
+    }
+    task = _task(source, ("make_bivariate_map", reference))
+    renamed = {**reference, "var1_name": "Water", "var2_name": "Railways"}
+    assert score_task([source, ("make_bivariate_map", renamed)], task)["geobenchx_match"] == 2
+    contours = _task(
+        (
+            "generate_contours_display",
+            {"output_filename": "c.shp", "contour_interval": 36, "min_value": 0, "column_title": "snow"},
+        )
+    )
+    other = {"output_filename": "c.shp", "contour_interval": 20, "max_value": 900, "column_title": "depth"}
+    assert score_task([("generate_contours_display", other)], contours)["geobenchx_match"] == 2
+    points = _load("Stations", "p")
+    heatmap = _task(points, ("make_heatmap", {"geodataframe_name": "p", "value_column": "A", "output_html_name": "a"}))
+    html = ("make_heatmap", {"geodataframe_name": "p", "value_column": "A", "output_html_name": "b"})
+    assert score_task([points, html], heatmap)["geobenchx_match"] == 2
+    # The column a heatmap is weighted by is not free.
+    column = ("make_heatmap", {"geodataframe_name": "p", "value_column": "B", "output_html_name": "a"})
+    assert score_task([points, column], heatmap)["geobenchx_match"] < 2
+
+
+def test_numeric_conditions_ignore_spaces_around_comparison_operators() -> None:
+    def condition(text: str) -> tuple[str, dict]:
+        return "filter_numerical", {"dataframe_name": "t", "conditions": text, "output_dataframe_name": "r"}
+
+    source = _table("Population", "t")
+    task = _task(source, condition("pop_2010 > 5000"))
+    for spelled in ("pop_2010>5000", "pop_2010  >  5000", "pop_2010 >5000"):
+        assert score_task([source, condition(spelled)], task)["geobenchx_match"] == 2
+    assert score_task([source, condition("pop_2010 > 6000")], task)["geobenchx_match"] < 2
+    assert score_task([source, condition("pop_2010 >= 5000")], task)["geobenchx_match"] < 2
+
+
+def test_call_limit_scores_zero_with_a_reference_index() -> None:
+    good = [_load("Countries", "x"), _load("Rivers", "y"), _show("x", "y")]
+    padding = [("get_unique_values", {"dataframe_name": "x", "column": "NAME_EN"})] * MAX_TOOL_CALLS
+    scored = score_task(good + padding, TWO_LAYERS)
+    assert scored["reward"] == 0.0
+    assert scored["matched_reference_index"] == -1
+
+
+def test_family_signature_ignores_the_order_of_the_tools() -> None:
+    from resources_servers.geobenchx.prepare_data import _solution_signature
+
+    def task(order: list[str]) -> dict:
+        steps = [{"function_name": name, "arguments": {"dataset": "Population"}} for name in order]
+        return {"reference_solutions": [{"steps": steps}]}
+
+    assert _solution_signature(task(["load_data", "merge_dataframes"])) == _solution_signature(
+        task(["merge_dataframes", "load_data"])
+    )

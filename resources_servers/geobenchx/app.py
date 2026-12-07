@@ -18,32 +18,38 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
-from nemo_gym.base_resources_server import (
+from nemo_gym.client.server_client import SESSION_ID_KEY
+from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionResponse,
     BaseVerifyRequest,
     BaseVerifyResponse,
     ResourcesCloseSessionRequest,
     ResourcesCloseSessionResponse,
+    ResourcesSessionConflictError,
+    ResourcesSessionLostError,
     ReverifyMode,
     SimpleResourcesServer,
+    lost_session_verification,
 )
-from nemo_gym.server_utils import SESSION_ID_KEY
-from nemo_gym.verifier_fixture import VerifierFixture
+from nemo_gym.verification import VerifierFixture
 from resources_servers.geobenchx.catalog import (
     RASTER_DATASETS,
     STATISTICAL_DATASETS,
     TOOL_DEFINITIONS,
     VECTOR_DATASETS,
 )
+from resources_servers.geobenchx.fixture_tasks import FIXTURE_TASKS
 from resources_servers.geobenchx.prepare_data import TASKS
 from resources_servers.geobenchx.scoring import parse_calls, score_task
+from resources_servers.geobenchx.task_data import TaskData
 from resources_servers.geobenchx.upstream_backend import UpstreamToolPool
 
 
@@ -67,16 +73,16 @@ class GeoBenchXResourcesServerConfig(BaseResourcesServerConfig):
     session_idle_ttl_s: float = 3600.0
 
 
-class GeoBenchXVerifyRequest(BaseVerifyRequest):
-    model_config = ConfigDict(extra="allow")
+class GeoBenchXVerifyRequest(TaskData, BaseVerifyRequest):
+    """A verify request carries the dataset row's task fields, so it inherits the row schema."""
 
-    task_id: str
-    activity: Literal["geobenchx"]
-    group: str
-    task_kind: str
+    model_config = ConfigDict(extra="allow")
 
 
 class GeoBenchXVerifyResponse(BaseVerifyResponse):
+    # The task fields the request carries (group, task_kind, task_labels) must reach rollouts.jsonl.
+    model_config = ConfigDict(extra="allow")
+
     geobenchx_match: int
     rejected: bool
     candidate_steps: int
@@ -180,24 +186,35 @@ def execute_tool(name: str, arguments: dict[str, Any], state: dict[str, Any]) ->
     }
 
 
+UNSCORED = {
+    "reward": 0.0,
+    "geobenchx_match": 0,
+    "rejected": False,
+    "candidate_steps": 0,
+    "reference_steps_mean": 0.0,
+    "relative_length_delta": 0.0,
+    "matched_reference_index": -1,
+    "match_detail": {},
+}
+LOST_SESSION_MESSAGE = "The tool session for this task was lost (the tool worker restarted or the session expired)."
+
+
 class GeoBenchXVerifier:
+    # The official tasks. The verifier fixture swaps in synthetic ones, so CI needs no task rows.
+    tasks: ClassVar[Mapping[str, dict[str, Any]]] = TASKS
+
     async def verify(self, body: GeoBenchXVerifyRequest) -> GeoBenchXVerifyResponse:
-        task = TASKS.get(body.task_id)
+        task = self.tasks.get(body.task_id)
         if task is None:
             return GeoBenchXVerifyResponse(
-                **body.model_dump(),
-                reward=0.0,
-                geobenchx_match=0,
-                rejected=False,
-                candidate_steps=0,
-                reference_steps_mean=0.0,
-                relative_length_delta=0.0,
-                matched_reference_index=-1,
-                match_detail={},
-                failure_reason=f"unknown GeoBenchX task_id {body.task_id}",
+                **body.model_dump(), **UNSCORED, failure_reason=f"unknown GeoBenchX task_id {body.task_id}"
             )
         scored = score_task(parse_calls(body.response.output), task)
         return GeoBenchXVerifyResponse(**body.model_dump(), **scored)
+
+
+class _FixtureVerifier(GeoBenchXVerifier):
+    tasks = FIXTURE_TASKS
 
 
 class GeoBenchXResourcesServer(GeoBenchXVerifier, SimpleResourcesServer):
@@ -205,6 +222,8 @@ class GeoBenchXResourcesServer(GeoBenchXVerifier, SimpleResourcesServer):
     config: GeoBenchXResourcesServerConfig
     _sessions: dict[str, dict[str, Any]] = PrivateAttr(default_factory=dict)
     _closed_sessions: set[str] = PrivateAttr(default_factory=set)
+    # Sessions whose tool state was lost mid-rollout: their reward would measure the outage, not the policy.
+    _lost_sessions: set[str] = PrivateAttr(default_factory=set)
     _upstream: UpstreamToolPool | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any) -> None:
@@ -225,16 +244,22 @@ class GeoBenchXResourcesServer(GeoBenchXVerifier, SimpleResourcesServer):
         if not session_id:
             return {"ok": True}
         self._sessions.pop(session_id, None)
+        self._lost_sessions.discard(session_id)
         if self._upstream is None:
             return {"ok": True}
         return await self._upstream.release(session_id)
 
     async def verify(self, request: Request, body: GeoBenchXVerifyRequest) -> GeoBenchXVerifyResponse:
+        session_id = request.session.get(SESSION_ID_KEY)
         # Scoring reads only the trajectory, so the rollout's tool state can go.
         try:
+            if session_id in self._lost_sessions:
+                # A worker restart is not a policy failure: mask the sample instead of scoring the gap.
+                fields = body.model_dump() | UNSCORED | lost_session_verification(LOST_SESSION_MESSAGE)
+                return GeoBenchXVerifyResponse(**fields)
             return await GeoBenchXVerifier.verify(self, body)
         finally:
-            await self._release(request.session.get(SESSION_ID_KEY))
+            await self._release(session_id)
 
     async def close_resources_session(
         self, request: Request, body: ResourcesCloseSessionRequest
@@ -256,6 +281,9 @@ class GeoBenchXResourcesServer(GeoBenchXVerifier, SimpleResourcesServer):
             arguments = body.model_dump(exclude_none=True)
             if self._upstream is not None:
                 out = await self._upstream.call(session_id, tool_name, arguments)
+                if out.get("lost_state"):
+                    self._lost_sessions.add(session_id)
+                    raise ResourcesSessionLostError(LOST_SESSION_MESSAGE)
                 return {"result": out["result"]}
             state = self._sessions.setdefault(
                 session_id, {"task_id": None, "objects": {}, "artifacts": [], "rejected": False}
@@ -268,7 +296,7 @@ class GeoBenchXResourcesServer(GeoBenchXVerifier, SimpleResourcesServer):
     async def seed_session(self, request: Request, body: SeedBody) -> BaseSeedSessionResponse:
         session_id = request.session.get(SESSION_ID_KEY)
         if session_id in self._closed_sessions:
-            raise HTTPException(status_code=409, detail="GeoBenchX session is already closed")
+            raise ResourcesSessionConflictError("GeoBenchX session is already closed")
         if session_id and self._upstream is not None:
             reset = await self._upstream.reset(session_id)
             if not reset.get("ok"):
@@ -309,7 +337,7 @@ def _build_upstream_pool(config: GeoBenchXResourcesServerConfig) -> UpstreamTool
 
 
 VERIFIER_FIXTURE = VerifierFixture(
-    server_factory=GeoBenchXVerifier,
+    server_factory=_FixtureVerifier,
     request_model=GeoBenchXVerifyRequest,
     cases_path=Path(__file__).parent / "tests" / "verifier_cases.jsonl",
 )

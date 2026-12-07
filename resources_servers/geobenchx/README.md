@@ -147,67 +147,6 @@ references: dataframes that were never created, raster files that are not in
 the catalog, a column title over the tools' 10-character limit, and selections
 over upstream's feature-count limit.
 
-## Nemotron 3.5 Super VL GA candidates
-
-Four GA release candidates are evaluated; only GA BF16 is trained.
-
-| Variant | Checkpoint | Role |
-| --- | --- | --- |
-| `bf16` | `Nemotron-3.5-Super-VL-120B-A12B-GA-candidate-MTP-boosted-20261001` | Training start |
-| `nvfp4` | `Nemotron-Super-3.5-GA-FINAL-row105-QAD-PreStitched-BoostedMTP` | Quantization reference |
-| `lilicorr` | NVFP4 target + `NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4-LiLiCorr` draft | Speculative-decoding reference |
-| `base` | `NVIDIA-Nemotron-3.5-Super-midtrain-67B-vision-pretrained` | Pretrained lower bound |
-
-GA BF16 is the only candidate that is both full precision and post-trained.
-NVFP4 is quantized and meant for deployment. LiLiCorr is a draft model that does
-not generate on its own; its accuracy should match NVFP4, and the numbers worth
-recording are throughput, latency, and draft acceptance. The base model has no
-instruction or RL tuning.
-
-Evaluate them one at a time, in this order, then train:
-
-1. `bf16`: `benchmark.jsonl` and `validation.jsonl`, real tools.
-2. `nvfp4`: the same evals.
-3. `lilicorr`: the same evals, with nothing else on the node.
-4. `base`: the same evals.
-5. GRPO on `bf16` with `train.jsonl` only, using all eight GPUs.
-6. The trained model on `validation.jsonl`, with the same settings as step 1.
-
-Each candidate takes the whole 8x B200 node as data-parallel replicas of its
-model card's layout (TP 2 x DP 4; LiLiCorr runs one low-concurrency replica):
-
-```bash
-resources_servers/geobenchx/local_model/download_super_vl.sh      # about 575 GB
-resources_servers/geobenchx/local_model/serve_super_vl.sh bf16
-curl -s http://127.0.0.1:8300/v1/models
-```
-
-The serve script refuses to start while another candidate is served or the GPUs
-hold memory. Stop a candidate with `docker rm -f super-vl-<variant>`.
-
-Point `env.yaml` at the server, changing the model name with the variant:
-
-```yaml
-policy_base_url: http://127.0.0.1:8300/v1
-policy_api_key: EMPTY
-policy_model_name: nvidia/super-vl-ga-bf16
-```
-
-```bash
-.venv/bin/gym env start \
-  "+config_paths=[resources_servers/geobenchx/configs/super_vl_local.yaml,resources_servers/geobenchx/configs/geobenchx.yaml,resources_servers/geobenchx/configs/geobenchx_real_tools.yaml]"
-
-.venv/bin/gym eval run --no-serve \
-  --agent geobenchx_simple_agent \
-  --input resources_servers/geobenchx/data/validation.jsonl \
-  --output resources_servers/geobenchx/data/super_vl_bf16_validation.jsonl \
-  --num-repeats 4 --concurrency 32
-```
-
-`super_vl_local.yaml` uses the model card's sampling (temperature 1.0, top-p
-0.95) in place of the rows' temperature 0, so evals and GRPO rollouts sample the
-same way. Report the mean over repeats.
-
 ## Regression metrics
 
 Each rollout returns:

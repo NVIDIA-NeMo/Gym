@@ -31,8 +31,12 @@ WORKER_SCRIPT = Path(__file__).with_name("upstream_worker.py")
 STREAM_LIMIT = 64 * 1024 * 1024
 
 
-def _error(message: str) -> dict[str, Any]:
-    return {"ok": False, "result": f"Error: {message}"}
+def _error(message: str, *, lost_state: bool = False) -> dict[str, Any]:
+    reply: dict[str, Any] = {"ok": False, "result": f"Error: {message}"}
+    if lost_state:
+        # The session's dataframes lived in a worker that is gone.
+        reply["lost_state"] = True
+    return reply
 
 
 class _WorkerProcess:
@@ -100,7 +104,7 @@ class _WorkerProcess:
             try:
                 proc = await self._ensure_started()
             except Exception:
-                return _error("tool worker failed to start; session state was lost.")
+                return _error("tool worker failed to start; session state was lost.", lost_state=True)
             self._next_id += 1
             request_id = self._next_id
             try:
@@ -110,7 +114,7 @@ class _WorkerProcess:
                     line = await proc.stdout.readline()
             except TimeoutError:
                 await self._kill()
-                return _error(f"tool timed out after {timeout:.0f}s; session state was lost.")
+                return _error(f"tool timed out after {timeout:.0f}s; session state was lost.", lost_state=True)
             except (ConnectionError, OSError):
                 line = b""
             try:
@@ -119,7 +123,7 @@ class _WorkerProcess:
                 response = None
             if not isinstance(response, dict) or response.pop("id", None) != request_id:
                 await self._kill()
-                return _error("tool worker crashed; session state was lost.")
+                return _error("tool worker crashed; session state was lost.", lost_state=True)
             return response
 
     async def _kill(self) -> None:
