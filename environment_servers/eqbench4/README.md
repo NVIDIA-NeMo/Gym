@@ -68,6 +68,7 @@ calls into no single chain: it would mask every multi-turn rollout. No activatio
 | The persona gave no usable reply in its format attempts or no content in its calls, or its endpoint or session failed | Failed, `eqbench4:persona_failed`; retryable unless the request itself was refused (a 4xx) |
 | A policy or persona model call timed out (`model_policy_response_timeout`) | Failed; retryable (`agent_outcome_policy`'s default here, as in `single_agent_turn`) |
 | The policy's call failed (an endpoint outage, or a failed reply that the agent outcome policy retries) | Failed; retryable unless the request itself was refused |
+| The policy's or the persona's endpoint refused the key (HTTP 401 or 403) | Failed, `provider_credentials_rejected`, as in `single_agent_turn`: the run ends as stopped with the `gym eval resubmit --recover` hint, and a Slurm chain does not resubmit it |
 | A judge outage | Graded by the resources server as `judge_failed`, masked, and re-judged from the saved conversation |
 | The verifier or a session seed or close failed | Failed at that stage; retryable when the dependency's failure is |
 

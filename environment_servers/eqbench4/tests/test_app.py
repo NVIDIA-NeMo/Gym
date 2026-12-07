@@ -41,6 +41,8 @@ from nemo_gym.core import (
     TaskId,
     encode_model_sampling,
 )
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop
 from nemo_gym.server_runtime import SimpleServer, SingleAgentTurnTaskInput
 from nemo_gym.trajectory import (
     AgentInvocation,
@@ -575,6 +577,25 @@ async def test_a_failed_call_the_persona_session_reports_is_the_environments_fai
     assert response.failure.failure_kind == PERSONA_FAILED and response.failure.terminal is terminal
     assert reply["error"]["message"] in response.failure.failure_reason
     assert not [path for _, path, _ in servers.calls if path == "/verify"]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("participant", [POLICY, PERSONA])
+async def test_a_key_the_endpoint_refuses_stops_the_run_with_the_recover_hint(participant: str, status: int) -> None:
+    refused = FakeResponse(failed_reply(status, "invalid api key"))
+    if participant == POLICY:
+        server, servers = make_server(policy=[refused], persona=[])
+    else:
+        server, servers = make_server(policy=["Hi."], persona=[refused])
+    response = await server.run_request(make_request())
+
+    # No conversation can succeed until the key is fixed, so the run stops with the recover hint instead of failing
+    # each of the 120 conversations on its own.
+    assert response.failure.failure_kind == PROVIDER_CREDENTIALS_REJECTED and response.failure.terminal is True
+    assert _credentials_rejected_stop([{"failure_kind": response.failure.failure_kind}]) is not None
+    assert len(servers.bodies(participant)) == 1
+    assert not [path for _, path, _ in servers.calls if path == "/verify"]
+    assert closed_every_session(servers)
 
 
 async def test_a_policy_session_that_cannot_be_seeded_fails_the_episode_for_a_retry() -> None:

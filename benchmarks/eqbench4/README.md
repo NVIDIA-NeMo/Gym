@@ -106,7 +106,10 @@ conversation: the environment server fails the episode with the retryable enviro
 outage fails the whole conversation as the retryable environment failure `eqbench4:persona_failed`; a policy outage
 fails it as a retryable failure of the policy's call. Neither is scored. Once the endpoint is back, `--resume` (or
 `gym eval resubmit --recover` on Slurm) runs those conversations again. A judge outage masks the row as
-`judge_failed` with its conversation kept, and the resume re-judges it without calling the policy again.
+`judge_failed` with its conversation kept, and the resume re-judges it without calling the policy again. A policy or
+persona endpoint that refuses the key (HTTP 401 or 403) fails the conversation as `provider_credentials_rejected`.
+The run then ends as stopped, with the hint to fix the key and continue with `gym eval resubmit --recover`, and a
+Slurm chain does not resubmit it.
 
 ## Prepare and validate
 

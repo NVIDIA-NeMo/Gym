@@ -44,6 +44,7 @@ from nemo_gym.agents import (
     AgentSeedSessionRequest,
     AgentSeedSessionResponse,
     OutcomeAction,
+    agent_outcome_credentials_rejected,
     agent_outcome_policy,
 )
 from nemo_gym.client import format_exception_with_response_body, get_response_json, raise_boundary_failure
@@ -67,6 +68,7 @@ from nemo_gym.core import (
     accumulate_response_usage,
     model_sampling_path_segment,
 )
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.metrics import add_perf_metrics
 from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
 from nemo_gym.server_runtime import (
@@ -560,9 +562,13 @@ class EQBench4EnvironmentServer(BaseEnvironmentServer[EQBench4EpisodeRequest, EQ
             if response.status == "failed":
                 action = agent_outcome_policy(response, config=self.config.agent_outcome_policy)
                 message = response.error.message if response.error else "the persona's agent reported a failure"
+                # A refused key ends the run as stopped, with the recover hint (see agent_outcome_credentials_rejected).
+                rejected = agent_outcome_credentials_rejected(response)
                 # A request refused as it stands would be refused again on a retry.
                 raise self._persona_failure(
-                    f"The persona simulator failed in turn {turn}: {message}", terminal=action != OutcomeAction.RETRY
+                    f"The persona simulator failed in turn {turn}: {message}",
+                    terminal=action != OutcomeAction.RETRY,
+                    failure_kind=PROVIDER_CREDENTIALS_REJECTED if rejected else None,
                 )
             text = visible_text(response)
             if text:
@@ -722,19 +728,23 @@ class EQBench4EnvironmentServer(BaseEnvironmentServer[EQBench4EpisodeRequest, EQ
         await raise_boundary_failure(response)
 
     @staticmethod
-    def _persona_failure(failure_reason: str, *, terminal: bool) -> NgFailureEvent:
+    def _persona_failure(failure_reason: str, *, terminal: bool, failure_kind: str | None = None) -> NgFailureEvent:
         """The persona simulator, part of the environment, broke the conversation."""
         return handled_episode_failure(
             stage="agent",
             operation="episode",
             failure_reason=failure_reason[:2000],
             terminal=terminal,
-            failure_kind=PERSONA_FAILED,
+            failure_kind=failure_kind or PERSONA_FAILED,
         )
 
     @staticmethod
     def _failed_reply_failure(reply: NeMoGymResponse, *, terminal: bool) -> NgFailureEvent:
-        """A failed policy call that the agent session reported, under the cause it gave."""
+        """A failed policy call that the agent session reported, under the cause it gave.
+
+        A refused key (401 or 403) is reported as ``PROVIDER_CREDENTIALS_REJECTED``, as single_agent_turn does: the
+        collector then ends the run as stopped, with the recover hint.
+        """
         failure_kind = None
         try:
             failure_kind = AgentOutcome.model_validate_json(
@@ -742,6 +752,8 @@ class EQBench4EnvironmentServer(BaseEnvironmentServer[EQBench4EpisodeRequest, EQ
             ).failure_kind
         except (KeyError, ValidationError):
             pass
+        if agent_outcome_credentials_rejected(reply):
+            failure_kind = PROVIDER_CREDENTIALS_REJECTED
         return handled_episode_failure(
             stage="agent",
             operation="episode",
