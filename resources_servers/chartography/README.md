@@ -119,21 +119,28 @@ the outcome policy still sends to verify) scores 0 without a judge call in the O
 grades it on its last assistant message. A `failed` run whose agent outcome (`ng_agent_outcome`) is not a model
 failure at the agent stage, such as an unreachable sandbox (`provider_unavailable`), is masked with that failure kind in
 either setting: the infrastructure, not the model, ended it. A sandbox killed at its memory limit while the agent ran
-(`provider_oom_killed`) is the model's failure at that stage (its commands filled the sandbox), so that run scores 0. An
-outcome that names no cause is masked as `agent_run_error`. The sandbox image is `visual_coding_opencode`'s
+(`provider_oom_killed`) is the model's failure at that stage (its commands filled the sandbox), so that run scores 0. A
+model request that failed with a status another attempt could pass (408, 425, 429 or 5xx, such as an upstream rate
+limit) is masked as `model_request_error`, as the live route retries it. An outcome that names no cause is masked as
+`agent_run_error`. The sandbox image is `visual_coding_opencode`'s
 (`resources_servers/visual_coding_opencode/sandbox_image`); `benchmarks/chartography_opencode/README.md` covers the run.
 
-The training setting grades as the OpenCode setting, with the benchmark's own judge prompt, in the same sandbox image,
-and changes only the harness:
+The training setting grades as the OpenCode setting, with the benchmark's own judge prompt, in the same sandbox image.
+It writes the chart into the sandbox and changes the harness:
 
 - OpenCode's system prompt is its own `default.txt` (the prompt the model sees in the OpenCode setting) without the three
   sentences that cap the answer's length (both "fewer than 4 lines" rules and "One word answers are best"), which conflict with
-  questions that ask for a list, and with one line naming the sandbox's Python libraries;
-- the chart's path: `prompt_media_name: chart` attaches it as `<workdir>/chart.<ext>`;
+  questions that ask for a list, and with two lines added: the sandbox's Python libraries, and the chart's path;
+- the chart's path: `sandbox_chart_path: /workspace/chart.png` writes the task's chart there at each seed (the image's
+  own bytes, whatever their type), so the model opens a short path instead of the attachment's content-named one, with
+  any harness the setting lends the sandbox to;
 - `report_agent_sandbox_oom` and `raise_oom_score_adj`, so a memory kill takes OpenCode's processes and the rollout is
-  verified, and scored 0, rather than ending the episode with an error;
-- `forward_task_chat_template_kwargs`, so a row's `metadata.chat_template_kwargs` (such as a per-task reasoning
-  effort) reaches every model call.
+  verified, and scored 0, rather than ending the episode with an error.
+
+A row's per-task reasoning effort (`metadata.chat_template_kwargs`) reaches every model call in either OpenCode setting:
+`opencode_agent` applies it in place of its configured `reasoning_effort`, as the chat request's `reasoning_effort`. For a
+model whose chat template reads the effort from `chat_template_kwargs`, set `reasoning_effort_to_chat_template_kwargs`
+on the policy's vLLM model server so the effort reaches the template.
 
 The benchmark keeps the OpenCode setting, whose prompt matches the published protocol.
 

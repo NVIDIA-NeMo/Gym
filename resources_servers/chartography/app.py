@@ -57,7 +57,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import asynccontextmanager, nullcontext
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, Request
@@ -69,11 +69,15 @@ from nemo_gym.config import ModelServerRef
 from nemo_gym.core import (
     AGENT_RUN_ERROR,
     MODEL_CONTEXT_LIMIT,
+    MODEL_REQUEST_ERROR,
     FailureClass,
     NeMoGymChatCompletion,
     NeMoGymChatCompletionCreateParamsNonStreaming,
     NeMoGymResponse,
+    NeMoGymResponseCreateParamsNonStreaming,
+    UnsupportedContentError,
     classify_failure,
+    split_text_and_media,
 )
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.sandbox import SandboxAccess, SandboxConfig
@@ -89,6 +93,7 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionResponse,
     ReverifyMode,
     SimpleResourcesServer,
+    is_retryable_dependency_status,
     lost_session_verification,
     observe_llm_judge_grading,
     reject_partial_typed_seed,
@@ -148,6 +153,18 @@ class ChartographyConfig(BaseResourcesServerConfig):
     # model_only: the lent sandbox reaches only sandbox_model_server's host. inherit keeps the provider's network.
     sandbox_network_access: Literal["inherit", "model_only"] = "inherit"
     sandbox_model_server: Optional[ModelServerRef] = None
+    # With sandbox_provider set: an absolute path in the lent sandbox where each episode's seed writes the chart of
+    # the task's prompt (its one image), so the harness's tools can open it at a short, fixed path. The file holds the
+    # image's own bytes whatever the path's extension; image libraries read the type from the content. Unset writes
+    # nothing (the harness still attaches the image).
+    sandbox_chart_path: Optional[str] = None
+
+
+class ChartographySeedRequest(BaseSeedSessionRequest):
+    """A seed's ``task_data``, with the task's ``responses_create_params`` that a typed seed carries beside it, whose
+    prompt image ``sandbox_chart_path`` writes into the lent sandbox."""
+
+    responses_create_params: Optional[NeMoGymResponseCreateParamsNonStreaming] = None
 
 
 # ---------------------------------------------------------------------------
@@ -192,9 +209,11 @@ def unmeasurable_failure_kind(response: NeMoGymResponse) -> str | None:
     anything but a model failure, such as an unreachable sandbox (``provider_unavailable``), says nothing about the
     answer: its run was cut short by the infrastructure. The outcome comes from the agent's run, so it is classified
     at the ``agent`` stage, where a sandbox killed at its memory limit (``provider_oom_killed``) is the model's
-    failure: the commands it ran filled the sandbox. An outcome that does not parse, or names no cause (``unknown``),
-    is reported as ``agent_run_error``. A failed response without an outcome, and every other status, is the
-    model's own result.
+    failure: the commands it ran filled the sandbox. A model request that failed with a status another attempt could
+    pass (``is_retryable_dependency_status``: 408, 425, 429 or 5xx, such as an upstream rate limit) is masked as
+    ``model_request_error`` too, as the live route retries it rather than grading it. An outcome that does not parse,
+    or names no cause (``unknown``), is reported as ``agent_run_error``. A failed response without an outcome, and
+    every other status, is the model's own result.
     """
     raw = (response.metadata or {}).get(AGENT_OUTCOME_METADATA_KEY)
     if response.status != "failed" or raw is None:
@@ -203,6 +222,8 @@ def unmeasurable_failure_kind(response: NeMoGymResponse) -> str | None:
         outcome = AgentOutcome.model_validate_json(raw)
     except ValidationError:
         return AGENT_RUN_ERROR
+    if outcome.failure_kind == MODEL_REQUEST_ERROR and is_retryable_dependency_status(outcome.status_code):
+        return MODEL_REQUEST_ERROR
     if (
         classify_failure(failure_kind=outcome.failure_kind, stage="agent", http_status=outcome.status_code)
         == FailureClass.MODEL
@@ -231,6 +252,7 @@ def extract_final_answer(response: NeMoGymResponse) -> str:
 
 class ChartographyResourcesServer(SimpleResourcesServer):
     config: ChartographyConfig
+    seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = ChartographySeedRequest
 
     # Sessions open under this server, and the sandbox access lent to each one (OpenCode setting only).
     _live_sessions: set[str] = PrivateAttr(default_factory=set)
@@ -271,6 +293,11 @@ class ChartographyResourcesServer(SimpleResourcesServer):
             )
         elif cfg.sandbox_network_access != "inherit":
             raise ValueError("sandbox_network_access applies to a lent sandbox; set sandbox_provider")
+        if cfg.sandbox_chart_path is not None:
+            if cfg.sandbox_provider is None:
+                raise ValueError("sandbox_chart_path applies to a lent sandbox; set sandbox_provider")
+            if not PurePosixPath(cfg.sandbox_chart_path).is_absolute():
+                raise ValueError("sandbox_chart_path must be an absolute path in the sandbox")
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
@@ -301,6 +328,33 @@ class ChartographyResourcesServer(SimpleResourcesServer):
     def has_session_state(self, session_id: str) -> bool:
         return session_id in self._live_sessions
 
+    def _chart_files(self, body: BaseSeedSessionRequest) -> Optional[dict[str, bytes]]:
+        """The files the lent sandbox receives: the task's chart at ``sandbox_chart_path``, or None when unset.
+
+        Raises ``ResourcesSeedRejectedError`` when the seed carries no prompt, or its prompt does not hold exactly
+        one image as a data URI: no retry of the seed would write the chart.
+        """
+        path = self.config.sandbox_chart_path
+        if path is None:
+            return None
+        params = getattr(body, "responses_create_params", None)
+        if params is None:
+            raise ResourcesSeedRejectedError("sandbox_chart_path needs the task's responses_create_params in the seed")
+        media = []
+        for item in [] if isinstance(params.input, str) else params.input:
+            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", None)
+            if content is None:
+                continue
+            try:
+                media.extend(split_text_and_media(content)[1])
+            except UnsupportedContentError as error:
+                raise ResourcesSeedRejectedError(f"sandbox_chart_path cannot read the task's prompt: {error}")
+        if len(media) != 1:
+            raise ResourcesSeedRejectedError(
+                f"sandbox_chart_path writes the task's one chart; its prompt holds {len(media)} images"
+            )
+        return {path: media[0].data}
+
     async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
         if self._lent_sandboxes is None:
             self._live_sessions.add(session_id)
@@ -311,9 +365,10 @@ class ChartographyResourcesServer(SimpleResourcesServer):
             raise ResourcesSeedRejectedError(
                 "This server lends a sandbox only to an Environment Server's episode seed"
             )
+        files = self._chart_files(body)
         self._live_sessions.add(session_id)
         # On failure lend() stops the sandbox it started, and the base calls release_session_state.
-        self._sandbox_access[session_id] = await self._lent_sandboxes.lend(session_id, identity[1])
+        self._sandbox_access[session_id] = await self._lent_sandboxes.lend(session_id, identity[1], files=files)
 
     async def release_session_state(self, session_id: str) -> None:
         if self._lent_sandboxes is not None:

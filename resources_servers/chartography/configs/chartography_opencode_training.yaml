@@ -3,17 +3,20 @@
 # System prompt: adapted from OpenCode's default.txt, MIT, Copyright (c) 2025 opencode.
 # Source: https://github.com/anomalyco/opencode/blob/67aec2212010d67775c35e696d8b8b54902eb338/packages/opencode/src/session/prompt/default.txt
 # NVIDIA modifications (Apache-2.0): the three sentences that cap the answer's length removed (both "You MUST answer
-# concisely with fewer than 4 lines ..." and "One word answers are best."), and one line naming the sandbox's Python
-# libraries added. Full license: ATTRIBUTIONS.md, section "OpenCode MIT License".
+# concisely with fewer than 4 lines ..." and "One word answers are best."), and two lines added: one naming the
+# sandbox's Python libraries, one giving the chart's path. Full license: ATTRIBUTIONS.md, section "OpenCode MIT License".
 #
 # Chartography with tools, set up for training: chartography_opencode.yaml, graded the same way (the benchmark's own
 # judge prompt), with these changes to the harness:
 #  - OpenCode's own system prompt (default.txt, the one the model sees in the OpenCode setting) without its answer-length
 #    cap, which conflicts with questions that ask for a list, and with the sandbox's libraries named;
-#  - the chart copied to <workdir>/chart.<ext>, a short path the model does not mistype;
-#  - a sandbox killed at its memory limit reported as such, so the resources server masks the rollout instead of
-#    scoring it 0 (OpenCode's processes are the ones the kill picks);
-#  - the task's metadata.chat_template_kwargs (a per-task reasoning effort, say) sent with every model call.
+#  - the chart written into the sandbox at /workspace/chart.png (sandbox_chart_path), a short path the prompt gives and
+#    the model does not mistype;
+#  - a sandbox killed at its memory limit reported as such, so the rollout is verified and scored 0 rather than ending
+#    the episode with an error (OpenCode's processes are the ones the kill picks).
+# A task's reasoning effort (metadata.chat_template_kwargs) reaches every model call without a setting here:
+# opencode_agent applies it in place of its configured reasoning_effort. For a template that reads the effort from
+# chat_template_kwargs, set reasoning_effort_to_chat_template_kwargs on the policy's vLLM model server.
 #
 # The sandbox image is the OpenCode setting's (resources_servers/visual_coding_opencode/sandbox_image), whose Python
 # libraries the prompt names. The benchmark (benchmarks/chartography_opencode) keeps chartography_opencode.yaml.
@@ -24,6 +27,7 @@ chartography_opencode:
   resources_servers:
     chartography:
       verified: false
+      sandbox_chart_path: /workspace/chart.png
 
 chartography_opencode_agent:
   responses_api_agents:
@@ -93,6 +97,7 @@ chartography_opencode_agent:
         When making changes to files, first understand the file's code conventions. Mimic code style, use existing libraries and utilities, and follow existing patterns.
         - NEVER assume that a given library is available, even if it is well known. Whenever you write code that uses a library or framework, first check that this codebase already uses the given library. For example, you might look at neighboring files, or check the package.json (or cargo.toml, and so on depending on the language).
         - The Python libraries in this sandbox are Pillow, NumPy, SciPy, OpenCV (cv2) and Matplotlib. No other library is installed, and none can be installed.
+        - The task's chart is saved at /workspace/chart.png. Open that path in your tools.
         - When you create a new component, first look at existing components to see how they're written; then consider framework choice, naming conventions, typing, and other conventions.
         - When you edit a piece of code, first look at the code's surrounding context (especially its imports) to understand the code's choice of frameworks and libraries. Then consider how to make the given change in a way that is most idiomatic.
         - Always follow security best practices. Never introduce code that exposes or logs secrets and keys. Never commit secrets or keys to the repository.
@@ -124,7 +129,5 @@ chartography_opencode_agent:
         user: Where are errors from the client handled?
         assistant: Clients are marked as failed in the `connectToServer` function in src/services/process.ts:712.
         </example>
-      prompt_media_name: chart
       report_agent_sandbox_oom: true
       raise_oom_score_adj: true
-      forward_task_chat_template_kwargs: true

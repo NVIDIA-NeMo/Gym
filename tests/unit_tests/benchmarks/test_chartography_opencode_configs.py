@@ -306,36 +306,37 @@ LIBRARY_LINE = (
     "- The Python libraries in this sandbox are Pillow, NumPy, SciPy, OpenCV (cv2) and Matplotlib. No other library is"
     " installed, and none can be installed.\n"
 )
+CHART_LINE = "- The task's chart is saved at /workspace/chart.png. Open that path in your tools.\n"
 
 
 def test_the_training_setting_grades_as_the_opencode_setting_and_changes_only_agent_controls():
     _, training = resolve(*TRAINING)
     _, base = resolve(*JUDGE_PAIRING)
-    assert (
-        training["chartography_opencode"]["resources_servers"]["chartography"]
-        == base["chartography_opencode"]["resources_servers"]["chartography"]
-    )
+    resources = dict(training["chartography_opencode"]["resources_servers"]["chartography"])
+    # The one resources setting it adds writes the chart where the prompt says it is.
+    assert resources.pop("sandbox_chart_path") == "/workspace/chart.png"
+    assert resources == base["chartography_opencode"]["resources_servers"]["chartography"]
     agent = training["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]
     base_agent = base["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]
     assert set(agent.keys()) - set(base_agent.keys()) == {
         "system_prompt",
         "system_prompt_mode",
-        "prompt_media_name",
         "report_agent_sandbox_oom",
         "raise_oom_score_adj",
-        "forward_task_chat_template_kwargs",
     }
     for field in base_agent.keys():
         assert agent[field] == base_agent[field], field
-    assert agent["system_prompt_mode"] == "replace" and agent["prompt_media_name"] == "chart"
+    assert agent["system_prompt_mode"] == "replace"
+    assert CHART_LINE.strip() in agent["system_prompt"]
 
 
 def test_the_training_prompt_is_opencode_s_default_without_the_length_caps():
-    """Only the answer-length caps are removed and the library line added, so the prompt stays the one the model saw."""
+    """Only the answer-length caps are removed and the library and chart lines added, so the prompt stays the one the
+    model saw."""
     _, training = resolve(*TRAINING)
     prompt = training["chartography_opencode_agent"]["responses_api_agents"]["opencode_agent"]["system_prompt"]
     assert all(sentence not in prompt for sentence in REMOVED)
-    restored = prompt.replace(LIBRARY_LINE, "", 1)
+    restored = prompt.replace(LIBRARY_LINE + CHART_LINE, "", 1)
     anchor = "Here are some examples to demonstrate appropriate verbosity:"
     restored = restored.replace(
         "Answer the user's question directly, without elaboration, explanation, or details. Avoid",

@@ -380,6 +380,25 @@ class TestFailedRuns:
         assert mock.await_count == 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [429, 503])
+    async def test_a_model_request_another_attempt_could_pass_is_masked(
+        self, config: ChartographyConfig, status: int
+    ) -> None:
+        """An upstream rate limit or outage, which the live route retries, is masked when such a response is graded
+        directly (a regrade of a saved response, say)."""
+        server = ChartographyResourcesServer(
+            config=config.model_copy(update={"score_unfinished_as_zero": True}),
+            server_client=MagicMock(spec=ServerClient),
+        )
+        mock = _mock_judge(server, _judge_content(1))
+        outcome = AgentOutcome(failure_kind=MODEL_REQUEST_ERROR, status_code=status).model_dump_json(exclude_none=True)
+        result = await server.verify(
+            verify_http_request(), _failed(_request([_assistant_msg("Head: 34.8 m")]), outcome)
+        )
+        assert (result.mask_sample, result.reward, result.failure_kind) == (True, 0.0, MODEL_REQUEST_ERROR)
+        assert mock.await_count == 0
+
+    @pytest.mark.asyncio
     async def test_model_failure_scores_zero_when_unfinished_runs_score_zero(self, config: ChartographyConfig) -> None:
         server = ChartographyResourcesServer(
             config=config.model_copy(update={"score_unfinished_as_zero": True}),
