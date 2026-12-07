@@ -65,6 +65,7 @@ from nemo_gym.core.failure_kinds import (
     is_registered,
     is_server_status,
 )
+from nemo_gym.core.failure_transport import FailureReportRow
 from nemo_gym.core.outcome_policy import OutcomeAction
 from nemo_gym.utils.path_utils import (
     attempt_extension_path_for,
@@ -72,6 +73,26 @@ from nemo_gym.utils.path_utils import (
     rerun_masked_journal_path_for,
     resubmit_offset_path_for,
 )
+
+
+def retries_verifier_timeout(row: Mapping[str, Any]) -> bool:
+    """An explicit retry decision for an ungraded deadline in the selected failure chain."""
+    if (
+        row.get("failure_outcome_action") != "retry"
+        or row.get("_ng_failure_stage") != "verification"
+        or row.get("_ng_failure_terminal")
+        or row.get("_ng_failure_counts_as_zero")
+        or row.get("evaluation_completed") is True
+    ):
+        return False
+    report = FailureReportRow.report(row)
+    selected = report.failure_id
+    while selected is not None:
+        event = report.events[selected]
+        if event.is_verifier_timeout:
+            return event.failure_kind == (row.get("failure_kind") or row.get("_ng_failure_kind"))
+        selected = event.cause_id
+    return False
 
 
 def has_saved_generation(row: Mapping[str, Any]) -> bool:

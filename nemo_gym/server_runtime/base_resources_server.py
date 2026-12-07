@@ -256,6 +256,10 @@ class BaseRunRequest(BaseModel):
 # sandbox descriptor.
 NG_SANDBOX_ACCESS_KEY = "ng_sandbox_access"
 
+# On /verify, the caller owns the final timeout decision. The value bounds additional same-answer attempts
+# the verifier may safely execute inside this request. Zero leaves all retry handling with the caller.
+VERIFIER_TIMEOUT_RETRIES_HEADER = "x-ng-verifier-timeout-retries"
+
 
 class BaseVerifyRequest(BaseRunRequest):
     response: NeMoGymResponse

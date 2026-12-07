@@ -19,11 +19,13 @@ The section is a report. It changes no row, reward, score or health verdict, and
 
 A rollout counts as timed out on one of two kinds of evidence:
 
-- ``typed``: a :class:`TimeoutEvent` in the row's ``timeouts`` list, added by the component that enforces
-  the limit. The operation records in ``ng_trajectory`` have no field for it, so the event goes on the row.
-- ``legacy``: a field that a Gym component writes today when its own deadline fires. Each one is listed in
+- ``typed``: a confirmed verifier timeout in the selected failure chain. If the row selects no failure,
+  its ``failure_kind`` can match a recorded verifier timeout.
+  A row can also carry a :class:`TimeoutEvent` in its ``timeouts`` list, which some agents still write.
+- ``legacy``: a field that a Gym component writes when its own time limit expires. Each one is listed in
   :data:`LEGACY_TIMEOUT_SIGNALS` together with the component that writes it.
 
+The distinct origin event IDs across final rows and earlier failed attempts give the occurrence count.
 How long a rollout took never makes it count as timed out.
 
 For the timed-out rollouts, the section also splits their time between the policy model, other model
@@ -38,6 +40,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from nemo_gym.core.failure_records import VerifierTimeoutDetails
+from nemo_gym.core.failure_transport import FailureReportRow
 
 
 if TYPE_CHECKING:
@@ -72,7 +77,7 @@ class TimeoutEvent(BaseModel):
 
 
 class LegacySignal(NamedTuple):
-    """A row field that a Gym component sets when its own deadline fires; a dotted name reaches a nested field.
+    """A row field that a Gym component sets when its own time limit expires. A dotted name reaches a nested field.
 
     ``value`` is the field's value on a timeout, or None for a flag that is set when nonzero. ``written_as``
     is the source text in ``producer`` that writes it; the tests check that it is still there.
@@ -216,13 +221,13 @@ def read_rollout_timing(row: Mapping[str, Any], *, tool_boundary: str = "lifecyc
     policy_server = policy_server if isinstance(policy_server, str) and policy_server else POLICY_MODEL_SERVER
     policy_calls = [call for call in model_calls if _is_policy_call(call, policy_server)]
     other_calls = [call for call in model_calls if not _is_policy_call(call, policy_server)]
-    events, invalid_events = _timeout_events(row)
+    events, final, invalid_events = _timeout_evidence(row)
     speeds = (_tokens_per_s(call) for call in policy_calls)
     tool_spans = _tool_spans(trajectory, boundary=tool_boundary)
     elapsed_s = _number(row.get(ELAPSED_S_KEY))
     return RolloutTiming(
         failed=row.get("_ng_failure_class") is not None,
-        timed_out=classify_timeout(row),
+        timed_out=_classify_timeout(row, final),
         event_ids=tuple(event.event_id for event in events),
         invalid_events=invalid_events,
         elapsed_s=elapsed_s if elapsed_s and elapsed_s > 0 else None,
@@ -278,10 +283,40 @@ def _timeout_events(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], int]:
     return list(events.values()), invalid
 
 
+def _timeout_evidence(row: Mapping[str, Any]) -> tuple[list[TimeoutEvent], list[TimeoutEvent], int]:
+    """Collect distinct timeout events and identify which ones count toward the final outcome."""
+    legacy, invalid = _timeout_events(row)
+    events = {event.event_id: event for event in legacy}
+    final = dict(events)
+    report = FailureReportRow.report(row)
+    selected = report.failure_id
+    causes = set()
+    while selected is not None and selected not in causes:
+        causes.add(selected)
+        selected = report.events[selected].cause_id
+    for event in report.events.values():
+        if not event.is_verifier_timeout:
+            continue
+        fields = (
+            event.details.model_dump()
+            if isinstance(event.details, VerifierTimeoutDetails)
+            else {"enforcer": event.boundary.value}
+        )
+        observed = TimeoutEvent(event_id=event.event_id, evidence="internal", **fields)
+        events[event.event_id] = observed
+        if event.event_id in causes or (not causes and row.get("failure_kind") == event.failure_kind):
+            final[event.event_id] = observed
+    return list(events.values()), list(final.values()), invalid
+
+
 def classify_timeout(row: Mapping[str, Any]) -> Optional[TimedOut]:
     """Why a rollout's record counts as timed out, or None: the one classifier for this section and the run timing
     table. A typed event wins over a legacy signal; of several events, the first one names the limit."""
-    events, _ = _timeout_events(row)
+    _, final, _ = _timeout_evidence(row)
+    return _classify_timeout(row, final)
+
+
+def _classify_timeout(row: Mapping[str, Any], events: list[TimeoutEvent]) -> Optional[TimedOut]:
     if events:
         return TimedOut("typed", events[0].limit, events[0].enforcer)
     for signal in LEGACY_TIMEOUT_SIGNALS:
@@ -410,6 +445,7 @@ class TimeoutsSection(BaseModel):
     by_limit: dict[str, int]
     by_enforcer: dict[str, int]
     events: int
+    observed_events: int
     invalid_events: int
     # Failures that no evidence ties to a time limit: not known to be timeouts, and not known not to be.
     failed_without_signal: int
@@ -426,7 +462,12 @@ def summarize_timeouts(timings: Iterable[RolloutTiming], attempts: Iterable[Roll
     """
     timings = list(timings)
     timed_out = [timing for timing in timings if timing.timed_out]
-    named = [timing.timed_out for timing in attempts if timing.timed_out]
+    observed_ids = {event_id for timing in timings for event_id in timing.event_ids}
+    named = []
+    for attempt in attempts:
+        observed_ids.update(attempt.event_ids)
+        if attempt.timed_out:
+            named.append(attempt.timed_out)
     by_limit = Counter(dict.fromkeys((t.limit or "unknown" for t in named), 0))
     by_limit.update(t.timed_out.limit or "unknown" for t in timed_out)
     by_enforcer = Counter(dict.fromkeys((t.enforcer for t in named if t.enforcer), 0))
@@ -440,6 +481,7 @@ def summarize_timeouts(timings: Iterable[RolloutTiming], attempts: Iterable[Roll
         by_limit=dict(sorted(by_limit.items())),
         by_enforcer=dict(sorted(by_enforcer.items())),
         events=sum(len(t.event_ids) for t in timed_out),
+        observed_events=len(observed_ids),
         invalid_events=sum(t.invalid_events for t in timings),
         failed_without_signal=sum(t.failed and not t.timed_out for t in timings),
         elapsed_s=_percentiles([t.elapsed_s for t in timed_out if t.elapsed_s], p50=50, p95=95),

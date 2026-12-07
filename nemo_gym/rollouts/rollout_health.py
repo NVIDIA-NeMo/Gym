@@ -80,7 +80,7 @@ from nemo_gym.rollouts.health.types import (
     _WorkerInput,
 )
 from nemo_gym.rollouts.rollout_records import RUN_ID_KEY, resolve_rollout_path
-from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for
+from nemo_gym.rollouts.rollout_recovery import is_answered_agent_deadline, manifest_path_for, retries_verifier_timeout
 from nemo_gym.rollouts.rollout_store import RolloutStore, logical_rollout_id
 from nemo_gym.utils.path_utils import (
     aggregation_sources_path_for,
@@ -1196,10 +1196,50 @@ def run_health_checks(
 
     digests = worker_results
     _mark_duplicate_identities(digests, lines, ignored)
-    summary = _reduce(digests, ignored)
-    artifacts = summary["run"]["artifacts"]
     keys = [(line.source_index, d.task_index, d.rollout_index) for d, line in zip(digests, lines, strict=True)]
     landed = set(keys)
+    scored = landed - {key for key, digest in zip(keys, digests, strict=True) if not digest.scored}
+    timings = [digest.timing for digest in digests if digest.timing is not None]
+    summary = _reduce(digests, ignored)
+    run = summary["run"]
+    artifacts = run["artifacts"]
+    deadline_check = "rollout_verifier_timeout_exhausted"
+    deadline_coverage = artifacts["coverage"][deadline_check]
+    failed_rows = []
+    for source_index, path in enumerate(paths):
+        history = histories[path]
+        for row in _last_failed_attempts(_landed_in(landed, source_index), [path], histories=histories):
+            failed_rows.append(row)
+            # Legacy sidecars do not record a retry budget. Only the owning Store can confirm exhaustion.
+            if history is None or row.get("_ng_failure_stage") != "verification":
+                continue
+            if deadline_check in ignored:
+                deadline_coverage["ignored"] += 1
+                continue
+            deadline_coverage["evaluated"] += 1
+            if history.retry_budget_exhausted(row) and retries_verifier_timeout(row):
+                rollout_id = logical_rollout_id(row)
+                task, rollout = row.get(TASK_INDEX_KEY, rollout_id), row.get(ROLLOUT_INDEX_KEY, 0)
+                finding = Finding(
+                    check=deadline_check,
+                    subject=_subject(task, rollout),
+                    detail={"failure_kind": row.get("failure_kind") or row.get("_ng_failure_kind")},
+                )
+                digests.append(
+                    RolloutDigest(
+                        task_index=task,
+                        rollout_index=rollout,
+                        stage_index=row.get("stage_index"),
+                        rollout_id=rollout_id,
+                        verdict="unhealthy",
+                        findings=[finding],
+                        unobserved=[],
+                        capture_observed=False,
+                    )
+                )
+                run["issues"][deadline_check] += 1
+                run["verdicts"]["unhealthy"] += 1
+    timings.extend(read_rollout_timing(row) for row in _with_captured_calls(failed_rows, model_call_capture_dirs))
     artifacts.update(
         _rollout_accounting(
             landed,
@@ -1208,14 +1248,8 @@ def run_health_checks(
             limits_source=limits_source,
             duplicated=summary["run"]["issues"]["rollout_duplicate_identity"],
             run_coverage=run_coverage,
-            scored=landed - {key for key, digest in zip(keys, digests) if not digest.scored},
+            scored=scored,
         )
-    )
-    # Every rollout's final record: its saved row, or the last failed attempt of one that never landed.
-    timings = [digest.timing for digest in digests if digest.timing is not None]
-    timings += map(
-        read_rollout_timing,
-        _with_captured_calls(_last_failed_attempts(landed, paths, histories=histories), model_call_capture_dirs),
     )
     # Every failed attempt in the sidecars, so a limit or enforcer that only an earlier attempt named is sent as 0.
     attempts = (

@@ -10,6 +10,39 @@ Other interaction patterns should define their own task input, episode result, a
 
 `/verify` receives the Resources Server's own flat verify body, the same one an Agent's `/run` sends: the task's `task_data` fields, `responses_create_params`, and the agent's `response`. The request carries the Resources session cookie from seeding, which identifies the episode, so an existing Resources Server verifies these episodes without changes. The verify response becomes the episode result, with the agent's session observations added as `ng_agent_observations`.
 
+### Verifier timeouts
+
+`verifier_timeout_seconds` sets a wall-clock limit on each complete `/verify` call for any bound resources server.
+The limit is disabled by default. When it expires, the environment records `verifier_timeout` at the verification
+stage. A resources server can also report its own confirmed timeout by selecting its `verifier_timeout` event
+(operation `verify`, stage `verification`) in its `failure_report`. Observations from a recovered attempt do not
+select a timeout. Transport, provider and episode deadlines keep their own causes.
+
+```yaml
+environment_servers:
+  single_agent_turn:
+    verifier_timeout_seconds: 120
+    verifier_retries: 1
+    outcome_policy:
+      by_stage:
+        verification:
+          by_failure_kind:
+            verifier_timeout: retry
+```
+
+With `retry`, the environment retries the same answer up to `verifier_retries` additional times (default one)
+when the resources server declares verification replayable at session seed. Otherwise it sends the allowance in the
+`X-NG-Verifier-Timeout-Retries` request header. A verifier that can safely retry inside one call may spend that
+allowance on the same answer. Zero requests no internal timeout retries. On a replayable HTTP call the header
+is always zero, so both boundaries cannot spend the same budget. If verification still times out, the environment returns a retryable episode failure.
+Collection can then start a fresh rollout within its own attempt budget. If a managed run exhausts that budget
+on the verifier timeout, the rollout health check records one unhealthy verdict. A timeout followed by a
+successful retry still contributes an occurrence to `observed_events`.
+
+Use `fail` to stop ungraded or `count_as_zero` to score zero. The environment uses this policy for its own timer and for unresolved timeouts returned by the resources server.
+A resources server that already chose `count_as_zero` or `fail` owns that outcome and its attribution.
+The environment retains the verifier invocation records it receives across retries.
+
 Set `forward_agent_evidence: true` when the Resources verifier needs execution evidence, such as tool-use reward shaping. It defaults to `false`. When enabled, `/verify` also receives the available `ng_trajectory` and `ng_agent_observations`. This setting only controls the verifier request; saved episode results retain that evidence with either value.
 
 ```yaml

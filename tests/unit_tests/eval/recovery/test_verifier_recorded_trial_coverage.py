@@ -60,6 +60,67 @@ def test_an_early_return_zero_score_with_its_verifier_record_is_observed():
     assert "1 verifier-recorded" in reason
 
 
+def _timeout(invocation_id, **changes):
+    return {
+        "invocation_id": invocation_id,
+        "status": "incomplete",
+        "failure_kind": "verifier_timeout",
+        "model_calls": [],
+        **changes,
+    }
+
+
+@pytest.mark.parametrize("case", ["healthy", "wrong"])
+@pytest.mark.parametrize("source", [_in_process, fixture])
+def test_verification_retry_uses_the_final_bound_grade(case, source):
+    collected = source(case)
+    attempts = collected.results[0]["ng_trial_observations"]["verifier_invocations"]
+    attempts[:0] = [_timeout("verify-first"), _timeout("verify-second", status="failed")]
+    passed, _, counts, covered = _gate(collected)
+    assert covered is True and passed is True
+    assert counts["observed_healthy"] == 1 and counts["unobserved"] == 0
+    assert counts["verifier_recorded"] == int(source is _in_process)
+    assert collected.results[0]["reward"] == int(case == "healthy")
+    assert len(attempts) == 3
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"failure_kind": "verifier_error"},
+        {"status": "completed"},
+        {"grading_record": {"verdict": "scored", "score": 1.0}},
+        {"model_calls": [{"model_call_id": "unresolved-judge"}]},
+        {"grading_operations": [{"outcome": "unknown"}]},
+    ],
+)
+def test_a_competing_or_unresolved_attempt_prevents_exact_coverage(change):
+    collected = _in_process("healthy")
+    attempts = collected.results[0]["ng_trial_observations"]["verifier_invocations"]
+    attempts.insert(0, _timeout("verify-first", **change))
+    passed, _, counts, covered = _gate(collected)
+    assert covered is False and passed is None
+    assert counts["unobserved"] == 1 and counts["verifier_recorded"] == 0
+
+
+@pytest.mark.parametrize("change", ["duplicate", "unbound", "last_timeout"])
+def test_verification_retry_requires_a_distinct_final_bound_grade(change):
+    collected = _in_process("healthy")
+    attempts = collected.results[0]["ng_trial_observations"]["verifier_invocations"]
+    final = attempts[0]
+    prior = _timeout("verify-first")
+    attempts.insert(0, prior)
+    if change == "duplicate":
+        prior["invocation_id"] = final["invocation_id"]
+    elif change == "unbound":
+        final["grading_record"]["result_binding_sha256"] = "0" * 64
+    else:
+        attempts.reverse()
+    passed, _, counts, covered = _gate(collected)
+    assert covered is False and passed is None
+    assert counts["unobserved"] == 1 and counts["verifier_recorded"] == 0
+
+
 @pytest.mark.parametrize("change", ["absent", "verifier", "score", "binding", "masked", "owned_call", "operation"])
 def test_a_reward_without_the_verifiers_own_record_stays_unobserved(change):
     collected = _in_process("healthy")

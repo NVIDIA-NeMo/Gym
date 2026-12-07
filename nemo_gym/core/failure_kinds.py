@@ -168,6 +168,8 @@ JUDGE_UNPARSEABLE = "judge_unparseable"
 # the verifier's failure-rate limit. It is final: the row is not masked and its answer is never judged again.
 JUDGE_NO_VERDICT = "judge_no_verdict"
 VERIFIER_ERROR = "verifier_error"
+# The verification boundary confirmed expiry of its own deadline.
+VERIFIER_TIMEOUT = "verifier_timeout"
 # Verification was skipped by configuration (a smoke mode): a masked result of this kind is complete and is never
 # re-judged or rerun; the run is UNVERIFIED by construction.
 JUDGE_SKIPPED = "judge_skipped"
@@ -302,6 +304,7 @@ FAILURE_KINDS: frozenset[str] = frozenset(
         JUDGE_UNPARSEABLE,
         JUDGE_NO_VERDICT,
         VERIFIER_ERROR,
+        VERIFIER_TIMEOUT,
         JUDGE_SKIPPED,
         *PROVIDER_FAILURE_KINDS,
         SESSION_LOST,
