@@ -136,7 +136,7 @@ def test_sandbox_response_keeps_the_native_final_id_and_reasoning(setup):
 
 
 @pytest.mark.parametrize("mode", [None, "fingerprint", "source_history"])
-def test_capture_configuration_refuses_prefix_matching_across_openclaw_rewrites(mode, tmp_path):
+def test_capture_mode_is_a_run_choice(mode, tmp_path):
     agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
     capture = {"enabled": True, "all_agents": True, "dir": str(tmp_path)}
     if mode is not None:
@@ -147,13 +147,8 @@ def test_capture_configuration_refuses_prefix_matching_across_openclaw_rewrites(
     baseline = {"tools": {"deny": ["message"]}}
     original = deepcopy(baseline)
     with patch.object(type(agent), "resolve_model_base_url", return_value="http://policy/v1"):
-        if mode == "source_history":
-            config = agent._build_openclaw_config(baseline, "rollout")
-            assert config["models"]["providers"]["nemo"]["baseUrl"] == "http://policy/v1"
-        else:
-            with pytest.raises(HTTPException, match="parent_resolution='source_history'") as rejected:
-                agent._build_openclaw_config(baseline, "rollout")
-            assert rejected.value.status_code == 422
+        config = agent._build_openclaw_config(baseline, "rollout")
+        assert config["models"]["providers"]["nemo"]["baseUrl"] == "http://policy/v1"
         # An uncorrelated inference request does not participate in rollout capture.
         assert agent._build_openclaw_config(baseline)["models"]["providers"]["nemo"]["baseUrl"]
     assert baseline == original
@@ -228,6 +223,20 @@ def test_uncorrelated_inline_call_is_not_qualified_by_global_source_history_sett
     }
     with pytest.raises(HTTPException, match="inline model token arrays"):
         agent._build_openclaw_config({})
+
+
+@pytest.mark.parametrize("inline_tokens", [True, "true"])
+def test_fingerprint_capture_retains_inline_samples_without_forcing_forest(tmp_path, inline_tokens):
+    agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
+    agent.server_client.global_config_dict = OmegaConf.create(
+        {
+            "policy": {"responses_api_models": {"vllm_model": {"return_token_id_information": inline_tokens}}},
+            "token_id_capture": {"enabled": True, "all_agents": True, "dir": str(tmp_path)},
+        }
+    )
+    with patch.object(type(agent), "resolve_model_base_url", return_value="http://policy/v1"):
+        config = agent._build_openclaw_config({}, "rollout")
+    assert config["models"]["providers"]["nemo"]["baseUrl"] == "http://policy/v1"
 
 
 def test_capture_guard_does_not_infer_inline_training_from_an_unlisted_model():

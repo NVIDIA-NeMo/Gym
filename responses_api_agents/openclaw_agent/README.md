@@ -17,17 +17,23 @@ Token IDs and generation log probabilities reach the Gym capture store when the 
 checked for one single-turn call without tools. Multi-turn tool episodes can change sampled output before replay:
 OpenClaw drops whitespace-only text and rewrites `bash` to `exec`. Capturing the original sample does not prove
 that the returned transcript can select it for training. Exact returned-history selection can fail, and changed
-model-visible history must not reuse the original token prefix. Correlated token capture now requires
-`token_id_capture.parent_resolution: source_history`; the adapter refuses `fingerprint` capture before starting
-model inference. A bound model that returns inline token arrays without this supported capture path is also refused,
-because OpenClaw does not return those arrays in its rewritten transcript. Uncaptured inference remains available
-with `return_token_id_information: false` on the bound model.
+model-visible history must not reuse the original token prefix. Capture mode remains a run-level choice:
+`fingerprint` is allowed with its existing strict continuation checks, and an unmatched rewrite can invalidate
+capture and cause the framework to mask that rollout. Users who want to retain changed contexts can explicitly
+choose `source_history` with the framework's forest training integration. The adapter does not require Forest or
+choose a training selection policy.
+
+A bound model that returns inline token arrays requires actual correlated Gym token capture in either mode,
+because OpenClaw does not return those arrays in its rewritten transcript. Without that capture the adapter
+rejects the activation before inference. Uncaptured inference remains available with
+`return_token_id_information: false` on the bound model.
 
 A local framework probe using the saved CLI exchanges
 represented all four sampled calls as separate roots with source-history capture, `forest_training: true`, and
 `selection_policy: all_captured`. That policy includes usable attempts even if OpenClaw later discards them. Its token
 IDs and log probabilities were synthetic; this does not qualify real-model training, resumed sessions, or compaction.
-The ordinary single-chain segment path retained only the final root in that probe and omitted earlier sampled calls.
+The ordinary single-chain fingerprint delivery used in that probe retained only the final root and omitted earlier
+sampled calls; that observation does not qualify other multi-row capture implementations.
 Keep the original exchanges for validation and use a framework version supporting the selected forest configuration.
 Configs that call their own provider instead of `model_server`, such as `environments/openclaw_math`, do not capture.
 
