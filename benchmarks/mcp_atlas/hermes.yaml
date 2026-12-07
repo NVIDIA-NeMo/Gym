@@ -11,6 +11,12 @@ config_paths:
 
 # Hermes calls the model server and the resources server's /mcp from its sandbox.
 absolute_ip_server_types: [responses_api_models, resources_servers]
+# That moves the judge's model server too, and the sandbox's egress allowlist names hosts, not ports: the judge
+# stays on loopback, where only the resources server calls it.
+mcp_atlas_judge_model:
+  responses_api_models:
+    vllm_model:
+      host: 127.0.0.1
 
 # Drop config.yaml's simple_agent and its environment server, and the server config's instances they inherit;
 # the environment server below runs Hermes.
@@ -23,6 +29,10 @@ mcp_atlas:
   resources_servers:
     mcp_atlas:
       expose_tools_over_mcp: true
+      # The name harnesses prefix each tool with. Under `mcp_atlas`, two catalog tools exceed Pi's 64-character limit
+      # (`mcp_atlas_clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends`); every preset sets the same name,
+      # so presets selected together agree on it.
+      mcp_server_name: atlas
 
 mcp_atlas_hermes_agent:
   _inherit_from: hermes_agent

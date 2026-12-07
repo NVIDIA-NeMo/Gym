@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from resources_servers.mcp_atlas.app import BUNDLED_TOOL_CATALOG, MCPAtlasResourcesServerConfig, tool_catalog_file
+from resources_servers.mcp_atlas import app as mcp_atlas_app
 from resources_servers.mcp_atlas.backends.base import ToolOutcome, ToolResult
 from resources_servers.mcp_atlas.tests.test_app import META, TOOLS, judge_client, make_server, typed_seed
 
@@ -68,12 +68,11 @@ def _catalog(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def client(tmp_path: Path):
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from nemo_gym.server_runtime import maybe_auto_expose
 
-    server = make_server(
-        "http://127.0.0.1:1", judge_client(), expose_tools_over_mcp=True, tool_catalog_path=str(_catalog(tmp_path))
-    )
+    monkeypatch.setattr(mcp_atlas_app, "TOOL_CATALOG", _catalog(tmp_path))
+    server = make_server("http://127.0.0.1:1", judge_client(), expose_tools_over_mcp=True)
     backend = FakeBackend()
     server._backend = backend
     app = server.setup_webserver()
@@ -179,20 +178,3 @@ def test_a_deeply_nested_tool_body_is_not_a_server_error(client) -> None:
         "/calculator_calculate", content=b'{"a":' + b"[" * depth + b"]" * depth + b"}", headers=RPC_HEADERS
     )
     assert 400 <= response.status_code < 500, response.status_code
-
-
-def test_a_blank_catalog_path_is_the_bundled_catalog_and_a_wrong_one_fails_at_startup(tmp_path: Path) -> None:
-    config = MCPAtlasResourcesServerConfig(
-        host="0.0.0.0",
-        port=0,
-        entrypoint="app.py",
-        name="mcp_atlas",
-        judge_model_server={"type": "responses_api_models", "name": "judge"},
-        tool_catalog_path="  ",
-    )
-    assert config.tool_catalog_path is None
-    assert tool_catalog_file(config.tool_catalog_path) == BUNDLED_TOOL_CATALOG
-    # Relative paths are the checkout's, whatever the server's working directory.
-    assert tool_catalog_file("resources_servers/mcp_atlas/tool_catalog.json") == BUNDLED_TOOL_CATALOG
-    with pytest.raises(ValueError, match="is not a file"):
-        tool_catalog_file(str(tmp_path))

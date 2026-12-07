@@ -11,6 +11,12 @@ config_paths:
 
 # OpenClaw calls the model server and the resources server's /mcp from its sandbox.
 absolute_ip_server_types: [responses_api_models, resources_servers]
+# That moves the judge's model server too, and the sandbox's egress allowlist names hosts, not ports: the judge
+# stays on loopback, where only the resources server calls it.
+mcp_atlas_judge_model:
+  responses_api_models:
+    vllm_model:
+      host: 127.0.0.1
 
 # Drop config.yaml's simple_agent and its environment server, and the server config's instances they inherit;
 # the environment server below runs OpenClaw.
@@ -23,6 +29,10 @@ mcp_atlas:
   resources_servers:
     mcp_atlas:
       expose_tools_over_mcp: true
+      # The name harnesses prefix each tool with. Under `mcp_atlas`, two catalog tools exceed Pi's 64-character limit
+      # (`mcp_atlas_clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends`); every preset sets the same name,
+      # so presets selected together agree on it.
+      mcp_server_name: atlas
 
 mcp_atlas_openclaw_agent:
   _inherit_from: openclaw_agent
@@ -50,8 +60,9 @@ mcp_atlas_openclaw_agent:
       # The OpenClaw process, inside the environment server's default_episode_timeout_seconds.
       timeout: 2400
       model_timeout_seconds: 1800
-      # Above the resources server's tool_call_timeout_s (1,860 s), so its own timeout message reaches the model.
-      mcp_tool_timeout_seconds: 1900
+      # Above the resources server's tool_call_timeout_s (60 s) and the 10 s its provider adds, so the server's
+      # own timeout message reaches the model.
+      mcp_tool_timeout_seconds: 120
       datasets:
         - name: mcp_atlas
           type: benchmark

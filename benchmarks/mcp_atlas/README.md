@@ -31,16 +31,16 @@ policy. Set `MCP_ATLAS_JUDGE_API_KEY` through the runtime's secret configuration
 
 | Preset | `--agent-type` | Tools reach the model as | Output per call / context | Stops at |
 | --- | --- | --- | --- | --- |
-| `opencode` | `opencode_agent` | `mcp_atlas_<tool>` (MCP) | 32,768 / 229,376 | `timeout` 2,400 s |
-| `openclaw` | `openclaw_agent` | `mcp_atlas__<tool>` (MCP) | 32,768 / 262,144 | `timeout` 2,400 s |
-| `hermes` | `hermes_agent` | `mcp__mcp_atlas__<tool>`, `-` as `_` (MCP) | 32,768 / 262,144 | `max_turns` 256, 2,400 s |
+| `opencode` | `opencode_agent` | `atlas_<tool>` (MCP) | 32,768 / 229,376 | `timeout` 2,400 s |
+| `openclaw` | `openclaw_agent` | `atlas__<tool>` (MCP) | 32,768 / 262,144 | `timeout` 2,400 s |
+| `hermes` | `hermes_agent` | `mcp__atlas__<tool>`, `-` as `_` (MCP) | 32,768 / 262,144 | `max_turns` 256, 2,400 s |
 | `pi` | `pi_agent` | `atlas_<tool>` (MCP) | 32,768 / 229,376 | `timeout` 2,400 s |
-| `codex` | `codex_agent` | the `mcp__mcp_atlas` namespace (MCP) | none / 262,144, compacts at 196,608 | `timeout` 2,400 s |
+| `codex` | `codex_agent` | the `mcp__atlas` namespace (MCP) | none / 262,144, compacts at 196,608 | `timeout` 2,400 s |
 
-- **Tools.** The presets set `expose_tools_over_mcp` on the resources server, which then serves every tool of its
-  `tool_catalog_path` (the bundled `tool_catalog.json` by default) over MCP through the same route as direct HTTP,
-  and grants each rollout only its row's `verifier_metadata.enabled_tools`. The harnesses take their tools from that
-  grant (`resources_tool_transports: [mcp]`) and refuse a tool list in the request, so they run on
+- **Tools.** The presets set `expose_tools_over_mcp` on the resources server, which then serves every tool of the
+  bundled `tool_catalog.json` over MCP through the same route as direct HTTP, and grants each rollout only its row's
+  `verifier_metadata.enabled_tools`. The harnesses take their tools from that grant
+  (`resources_tool_transports: [mcp]`) and refuse a tool list in the request, so they run on
   `prepare_harness_neutral.py`'s rows: `prepare.py`'s rows without `responses_create_params.tools`. Nothing in the
   presets changes the rows of other benchmarks in the same run.
 - **Model server.** The rows carry no sampling or output budget, and the sandboxed harnesses refuse them in the
@@ -54,20 +54,19 @@ policy. Set `MCP_ATLAS_JUDGE_API_KEY` through the runtime's secret configuration
   the output limit.
 - **Time.** Each episode has 7,200 s (`default_episode_timeout_seconds`) for the task sandbox's start (up to
   `sandbox_startup_timeout_s`, 600 s), the harness's sandbox and runtime, the harness's run and the judge. Each
-  harness stops on its own at 2,400 s and is scored on its last message. OpenCode, OpenClaw, Pi and Codex wait 1,900 s
-  for one MCP tool call, longer than the resources server's `tool_call_timeout_s` (1,860 s): the server serializes
-  a rollout's calls, so a call the harness abandoned would hold the next one anyway, and the model reads the
-  server's own timeout message instead. Hermes stops at 256 turns, `simple_agent`'s `max_steps`; the resources
-  server ends every harness's tool use at 100 calls.
+  harness stops on its own at 2,400 s and is scored on its last message. OpenCode, OpenClaw, Pi and Codex wait 120 s
+  for one MCP tool call, longer than the resources server's `tool_call_timeout_s` (60 s, the upstream harness's
+  per-call deadline) and the 10 s its provider adds: the server serializes a rollout's calls, so a call the harness
+  abandoned would hold the next one anyway, and the model reads the server's own timeout message instead. Hermes
+  stops at 256 turns, `simple_agent`'s `max_steps`; the resources server ends every harness's tool use at 100 calls.
 - **Concurrency.** An environment server starts at most `sandbox_max_concurrency` episodes at once (32), the task
   sandboxes its resources server runs; later episodes wait in the queue (`queue_timeout_seconds` 86,400) before their
   deadline starts, and each harness runs that many sessions. Presets selected together share `mcp_atlas`'s
   sandboxes, so lower `max_concurrent_episodes` on each when a run selects several.
-- **Pi.** Pi names each tool `<resources server>_<tool>` and refuses a name over 64 characters, which two catalog tools
-  exceed under `mcp_atlas` (`clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends`); 59 of the 500 tasks offer
-  one. `pi.yaml` therefore runs a copy of `config.yaml`'s resources server named `atlas` (`_copy`, with the same
-  settings and its own sandboxes). The original `mcp_atlas` stays in the run for other presets and benchmarks, and
-  starts idle in a Pi-only run.
+- **Tool names.** Each preset sets the resources server's `mcp_server_name` to `atlas`, the name harnesses
+  prefix its tools with. Pi refuses a tool name over 64 characters, which two catalog tools exceed under
+  `mcp_atlas` (`clinicaltrialsgov-mcp-server_clinicaltrials_analyze_trends`, offered by 59 of the 500 tasks).
+  Every preset sets the same name, so presets selected together agree on it.
 - **Sandbox.** Each harness runs in a sandbox it creates through the `sandbox` provider, as set up by the
   agent's `configs/profiles/benchmark.yaml` (OpenSandbox); the task needs no files there. The presets set
   `sandbox_provider: sandbox` on their own agent too, because the config `--agent-type` loads after the preset resets
@@ -100,17 +99,20 @@ policy. Set `MCP_ATLAS_JUDGE_API_KEY` through the runtime's secret configuration
 
 - **Development runs.** A run on a deployment that does not enforce egress policies is not isolated, and its scores
   are not reportable. For such a development run, the harness can download its runtime over the provider's network
-  instead of taking it from an image, for example for OpenCode:
+  instead of taking it from an image. The OpenSandbox provider denies a sandbox's egress unless something asks for
+  more, so switch its default rule off too, for example for OpenCode:
 
   ```bash
+  ++sandbox.opensandbox.create.network_rule=inherit \
   ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.network_access=inherit \
   ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_path=null \
   ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_sha256=null \
   ++mcp_atlas_opencode_agent.responses_api_agents.opencode_agent.sandbox_config.image=python:3.12
   ```
 
-  For Pi and Codex, set `network_access=inherit`, `sandbox_runtime_dir=null` and `sandbox_config.image=python:3.12`
-  on `mcp_atlas_pi_agent.responses_api_agents.pi_agent` or `mcp_atlas_codex_agent.responses_api_agents.codex_agent`.
+  For Pi and Codex, keep the provider override and set `network_access=inherit`, `sandbox_runtime_dir=null` and
+  `sandbox_config.image=python:3.12` on `mcp_atlas_pi_agent.responses_api_agents.pi_agent` or
+  `mcp_atlas_codex_agent.responses_api_agents.codex_agent`.
   OpenClaw and Hermes need no image of their own and run as shipped.
 - **Reachable routes.** The harness calls the resources server's `/mcp` from its sandbox, so the presets set
   `absolute_ip_server_types: [responses_api_models, resources_servers]`, and `model_and_tools` allows the resources

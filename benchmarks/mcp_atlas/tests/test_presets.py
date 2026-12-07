@@ -33,8 +33,8 @@ PRESETS = {
 SERVED = 262144
 # Each sandboxed harness stops on its own after this long.
 HARNESS_S = 2400
-# The resources server instance each preset runs: Pi's own short name keeps `<server>_<tool>` within 64 characters.
-RESOURCES = {"pi": "atlas"}
+# The name the resources server's MCP endpoint lists itself under, which harnesses prefix its tools with.
+MCP_NAME = "atlas"
 # The image each preset's sandbox starts from, with the image variables set as in _compose.
 IMAGES = {
     "codex": "codex-image",
@@ -45,10 +45,6 @@ IMAGES = {
 }
 # Another benchmark the presets must leave alone when a run selects them together.
 OTHER = "benchmarks/nullable_tool_args/config.yaml"
-
-
-def _resources(preset: str) -> str:
-    return RESOURCES.get(preset, "mcp_atlas")
 
 
 def _compose(paths: list[str], monkeypatch: pytest.MonkeyPatch):
@@ -133,15 +129,15 @@ def test_the_preset_runs_the_tasks_once_on_its_harness(preset: str, monkeypatch:
     assert _instances(config, "responses_api_agents") == [instance]
     assert _instances(config, "environment_servers") == [f"mcp_atlas_{preset}_environment_server"]
     harness = _harness(config, preset)
-    assert harness.resources_server.name == _resources(preset)
+    assert harness.resources_server.name == "mcp_atlas"
     assert [dataset.type for dataset in harness.datasets] == ["benchmark"]
     environment = _environment(config, preset)
-    assert (environment.agent_server.name, environment.resources_server.name) == (instance, _resources(preset))
+    assert (environment.agent_server.name, environment.resources_server.name) == (instance, "mcp_atlas")
 
     # The resources server (backend, sandbox, limits) and judge are config.yaml's, which also serves its tools over MCP.
-    served = _settings(config, _resources(preset))
+    served = _settings(config, "mcp_atlas")
     expected = _settings(base, "mcp_atlas")
-    expected["resources_servers"]["mcp_atlas"]["expose_tools_over_mcp"] = True
+    expected["resources_servers"]["mcp_atlas"] |= {"expose_tools_over_mcp": True, "mcp_server_name": MCP_NAME}
     assert served == expected
     assert _settings(config, "mcp_atlas_judge_model") == _settings(base, "mcp_atlas_judge_model")
     # `--agent-type` accepts it: every row runs on an agent of the selected harness.
@@ -184,6 +180,8 @@ def test_the_sandbox_reaches_only_the_model_and_tools(preset: str, monkeypatch: 
     _, config = compose(preset, monkeypatch)
     harness = _harness(config, preset)
     assert harness.network_access == "model_and_tools"
+    # Moving the model servers to an address the sandbox reaches leaves the judge's on loopback.
+    assert config.mcp_atlas_judge_model.responses_api_models.vllm_model.host == "127.0.0.1"
     if preset == "opencode":
         assert harness.opencode_version == "1.17.11"
         assert harness.sandbox_executable_path == "/usr/local/bin/opencode" and harness.sandbox_executable_sha256
@@ -196,9 +194,9 @@ def test_the_sandbox_reaches_only_the_model_and_tools(preset: str, monkeypatch: 
 
 
 def test_pi_tool_names_fit_its_64_character_limit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pi names each MCP tool `<resources server>_<tool>` and refuses one over 64 characters."""
+    """Pi names each MCP tool `<mcp_server_name>_<tool>` and refuses one over 64 characters."""
     _, config = compose("pi", monkeypatch)
-    server = _environment(config, "pi").resources_server.name
+    server = config.mcp_atlas.resources_servers.mcp_atlas.mcp_server_name
     catalog = json.loads((GYM / "resources_servers/mcp_atlas/tool_catalog.json").read_text())
     names = [tool["name"] for tool in catalog["tools"]]
     assert max(len(f"{server}_{name}") for name in names) <= 64
@@ -213,7 +211,7 @@ def test_the_episode_fits_its_deadline_and_admission(preset: str, monkeypatch: p
     _, config = compose(preset, monkeypatch)
     harness = _harness(config, preset)
     environment = _environment(config, preset)
-    server = config[_resources(preset)].resources_servers.mcp_atlas
+    server = config.mcp_atlas.resources_servers.mcp_atlas
     cap = server.sandbox_max_concurrency
 
     assert environment.max_concurrent_episodes == cap and environment.queue_timeout_seconds >= 86400
@@ -230,7 +228,7 @@ def test_the_episode_fits_its_deadline_and_admission(preset: str, monkeypatch: p
     # harness waits that long and the model reads the server's timeout message.
     mcp_timeout = {"pi": "sandbox_mcp_timeout_seconds"}.get(preset, "mcp_tool_timeout_seconds")
     if preset != "hermes":
-        assert harness[mcp_timeout] > server.tool_call_timeout_s
+        assert harness[mcp_timeout] > server.tool_call_timeout_s + 10
 
 
 @pytest.mark.parametrize("preset", sorted(PRESETS))
@@ -268,8 +266,9 @@ def test_presets_compose_with_each_other_and_another_benchmark(
     for preset in presets:
         environment = _environment(config, preset)
         assert environment.agent_server.name == f"mcp_atlas_{preset}_agent"
-        assert environment.resources_server.name == _resources(preset)
-        assert _harness(config, preset).resources_server.name == _resources(preset)
+        assert environment.resources_server.name == "mcp_atlas"
+        assert _harness(config, preset).resources_server.name == "mcp_atlas"
+    assert config.mcp_atlas.resources_servers.mcp_atlas.mcp_server_name == MCP_NAME
     # Every environment server the presets add is their own; none is a generated legacy_agent relay.
     added = set(_instances(config, "environment_servers")) - set(_instances(other, "environment_servers"))
     assert added == {f"mcp_atlas_{preset}_environment_server" for preset in presets}
