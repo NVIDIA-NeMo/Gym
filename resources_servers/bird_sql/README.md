@@ -70,14 +70,31 @@ startup stops with an error on one loaded with mixed-case column names until it 
 and loaded again. `psycopg` and `psycopg_pool` are dependencies of this server (`pyproject.toml`); the default SQLite
 dialect never imports them.
 
+## Gold queries written in the target dialect, and MySQL (experimental)
+
+BIRD's gold queries are SQLite, so by default the gold query runs on the SQLite database and only the model's query
+runs on the other engine. A dataset can instead ship its gold queries and databases per dialect. For those:
+
+- `dialect: postgres` with `postgres_gold: true` runs the gold query on the PostgreSQL server too, on the same schema
+  as the model's query, read-only and with the same timeout. No SQLite file is needed.
+- `dialect: mysql` with `mysql_gold: true` does the same on a MySQL server that holds one database per `db_id`. The
+  grader connects with `mysql_dsn` (`mysql://user[:password]@host:port`, a SELECT-only user). Each query runs alone
+  (the connection does not accept several statements) in a `READ ONLY` transaction with a server-side
+  `max_execution_time`. `mysql_gold` is required for now: BIRD itself is not loaded into MySQL.
+
+`setup_bird_postgres.load_pg_dump` and `setup_bird_mysql.load_sql_script` load such a dataset from its own dumps
+(a plain-format `pg_dump`, a `mysqldump`, or a plain SQL script), one schema or database per `db_id`. The comparison
+is the same as for BIRD: unordered result-set equality, floats rounded, dates as strings.
+
 ## Running SQL in a sandbox
 
 By default the gold and the model's SQL run on the server's own host. Set `sandbox_provider` to run them in a fresh
 sandbox per verification from any [sandbox provider](https://docs.nvidia.com/nemo/gym/main/infrastructure/sandbox)
 instead, so model-written SQL stays off the machine that runs Gym (for RL, the training cluster). It works for every
 dialect: the gold query runs on the image's SQLite file, and the model's query on SQLite, on a PostgreSQL server the
-runner starts inside the sandbox, or on a local Spark session over the image's Parquet tables. The server then needs
-no databases, JDK, pyspark or PostgreSQL server of its own.
+runner starts inside the sandbox, or on a local Spark session over the image's Parquet tables. With `postgres_gold`
+or `mysql_gold`, both queries run on the PostgreSQL or MySQL server the runner starts inside the sandbox. The server
+then needs no databases, JDK, pyspark, PostgreSQL or MySQL server of its own.
 
 Where each part runs:
 
@@ -119,7 +136,14 @@ Where each part runs:
    host path masks its rows. Only `db_id` and `gt_sql` are read from the file; a row whose gold query is not in the
    image is graded as before, by running it.
 
-   TODO: MySQL, once the server has that dialect.
+   A dataset with its own databases per dialect goes into the same image: `--sqlite-databases-dir` adds a folder of
+   `<db_id>/<db_id>.sqlite` files as they are (no Spark or PostgreSQL copy is made from them),
+   `--postgres-dumps-dir` loads a folder of `<db_id>.sql` dumps into the image's PostgreSQL data directory, and
+   `--mysql-dumps-dir` loads a folder of `<db_id>.sql` dumps into a MySQL 8.4 data directory at
+   `/data/bird_sql/mysql`. Each dump becomes one schema or database named after its `db_id`, and the build fails if
+   one does not load. `db_id`s must be unique across everything in the image.
+
+   TODO: publish a prebuilt image for BIRD dev and train to a registry, so a run does not start with a build.
 
 2. Add a provider config and enable the sandbox path:
 
@@ -194,6 +218,10 @@ runner and the comparison but not the image.
 `--dialect spark` or `--dialect postgres` runs the prediction on that engine. Use `--predictions stored` with a
 rollout file of that dialect, since the other choices would feed SQLite queries to the engine. For PostgreSQL,
 `--host-postgres-dsn` adds the comparison with a server loaded as the host path loads it.
+
+`--dialect postgres --gold-on-server` or `--dialect mysql --gold-on-server` checks a dataset whose gold queries are
+written in that dialect: both queries run on the engine inside the sandbox, as with `postgres_gold` and `mysql_gold`.
+The default and `--predictions gold` work here, since the rows' gold queries are already in the engine's dialect.
 
 ## Example usage
 
