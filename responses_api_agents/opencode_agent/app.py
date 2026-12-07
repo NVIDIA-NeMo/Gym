@@ -2817,6 +2817,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 ),
                 **({"harness_hostname": runtime.hostname, "harness_pid": str(runtime.pid)} if runtime else {}),
                 AGENT_TIMEOUT_METADATA_KEY: str(timeout),
+                **({"opencode_export_error": state.transcript_error} if state.transcript_error else {}),
                 **({"graded_agent_error": graded_error[:500]} if graded_error is not None else {}),
             },
         )
@@ -3421,8 +3422,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         """Build the reply from the last launch's artifacts, or raise what the activation failed with."""
         error = None
         export = {}
-        # A run whose output could not be read is a harness failure, never graded.
-        output_captured = True
+        output_captured = state.transcript_error is None
         observations = state.activation_observations if state.is_continuation else state.observations
         if observations is None:
             confirmed_oom = isinstance(failure, NgFailureEvent) and state.session.execution_oom is failure
@@ -3468,7 +3468,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     raise ValueError("expected message info objects")
                 export = parsed
             except (ValueError, TypeError) as exc:
-                error = error or f"OpenCode output parse failed: {exc}"
+                if state.is_continuation or state.checkpointed:
+                    error = error or f"OpenCode output parse failed: {exc}"
+                else:
+                    state.record_transcript_error(exc, stage="parse")
                 output_captured = False
         output = []
         usage = None
@@ -3488,7 +3491,11 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         )
                     )
             except Exception as exc:
-                error = error or f"OpenCode output parse failed: {exc}"
+                if state.is_continuation or state.checkpointed:
+                    error = error or f"OpenCode output parse failed: {exc}"
+                else:
+                    state.record_transcript_error(exc, stage="parse")
+                output, usage = [], None
                 output_captured = False
         result = state.session.cleanup
         assistants = [m["info"] for m in export.get("messages", []) if m["info"].get("role") == "assistant"]
@@ -3504,14 +3511,33 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             observations.gaps.append(ObservationGap(code="runtime_info_unavailable"))
         if result is not None and result["return_code"] is None:
             observations.gaps.append(ObservationGap(code="worker_exit_code_unavailable"))
-        outcome = classify_opencode_run(
-            export,
-            cleanup=result,
-            previous_session_id=previous_session_id,
-            session_id=state.harness_session_id,
-            stdout=state.activation_log,
-            continuation=state.is_continuation,
-        )
+        try:
+            outcome = classify_opencode_run(
+                export,
+                cleanup=result,
+                previous_session_id=previous_session_id,
+                session_id=state.harness_session_id,
+                stdout=state.activation_log,
+                continuation=state.is_continuation,
+                transcript_available=state.transcript_error is None,
+            )
+        except Exception as exc:
+            if state.is_continuation or state.checkpointed:
+                raise
+            state.record_transcript_error(exc, stage="classify")
+            output, usage = [], None
+            output_captured = False
+            outcome = classify_opencode_run(
+                {},
+                cleanup=result,
+                previous_session_id=previous_session_id,
+                session_id=state.harness_session_id,
+                stdout=state.activation_log,
+                continuation=False,
+                transcript_available=False,
+            )
+        if state.transcript_error:
+            observations.gaps.append(ObservationGap(code="agent_artifact_unavailable", detail=state.transcript_error))
         error = error or outcome.error
         # Without a recorded status, work the model did cannot count: the required tools were never confirmed.
         # A run that failed for another reason, or made no model call and ended early (timeout), keeps its cause.
@@ -3523,7 +3549,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if (
             mcp_unconfirmed
             and not (error or failure or reported_error)
-            and (model_called or outcome.status == "completed")
+            and (model_called or outcome.status == "completed" or state.transcript_error is not None)
         ):
             error, mcp_failed = mcp_unconfirmed, True
         if context_limit:

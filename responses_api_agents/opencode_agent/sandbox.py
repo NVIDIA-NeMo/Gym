@@ -228,6 +228,7 @@ class OpenCodeSandboxSession(AgentSessionState):
     message_ids: list[str] = field(default_factory=list)
     system_instructions: str | None = None
     activation_log: str = ""
+    transcript_error: str | None = None
     activation_observations: AgentObservationBundle | None = None
     trajectory: TrajectoryRecord | None = None
     activation_trajectory: TrajectoryRecord | None = None
@@ -658,6 +659,16 @@ class OpenCodeSandboxSession(AgentSessionState):
         gaps, self._export_gaps = self._export_gaps, []
         return gaps
 
+    def record_transcript_error(self, error: Exception, *, stage: str) -> None:
+        """Retain a bounded diagnostic when optional transcript collection fails."""
+        self.transcript_error = f"{stage}: {type(error).__name__}: {error}"[:2000]
+        LOG.warning(
+            "OpenCode transcript unavailable for rollout %s, agent session %s: %s",
+            self.request.episode_id.capture_key,
+            self.request.agent_session_id,
+            self.transcript_error,
+        )
+
     async def collect_artifacts(self, *, timeout: float) -> str:
         """Snapshot only after cleanup; keep observations before sandbox release.
 
@@ -812,29 +823,39 @@ class OpenCodeSandboxSession(AgentSessionState):
     async def _collect_artifacts(self, directory: Path, *, timeout: float) -> str:
         capture_started_at = time.time()
         previous_session_id = self.harness_session_id
+        self.transcript_error = None
         try:
             self.stderr = (await self.read_text("stderr.log"))[-16000:]
         except Exception:
             LOG.warning("OpenCode stderr log unavailable", exc_info=True)
         try:
             await self.snapshot(directory, timeout)
+            if self._launch_failed() and not (directory / "export.json").exists():
+                raise await self._nothing_captured(
+                    "OpenCode sandbox runner returned no valid result: no session database"
+                )
+            export_text = await self._read_export(directory)
         except NoRootSessionError as error:
             if self._launch_failed():
                 raise await self._nothing_captured(str(error)) from None
-            error = RuntimeError(f"OpenCode transcript capture failed: {error}")
-            if self.stderr:
-                raise RuntimeError(format_error_message(str(error), stderr=self.stderr)) from error
-            raise error
-        except Exception as error:
-            if self.stderr:
-                raise RuntimeError(format_error_message(str(error), stderr=self.stderr)) from error
+            if self.is_continuation or self.checkpointed:
+                raise
+            self.record_transcript_error(error, stage="snapshot")
+            export_text = "{}"
+        except NothingCapturedError:
             raise
-        if self._launch_failed() and not (directory / "export.json").exists():
-            raise await self._nothing_captured("OpenCode sandbox runner returned no valid result: no session database")
+        except Exception as error:
+            # A continuation/checkpoint needs the captured identity to resume safely. A single turn's
+            # verifier can grade the sandbox files even when its transcript could not be downloaded.
+            if self.is_continuation or self.checkpointed:
+                if self.stderr:
+                    raise RuntimeError(format_error_message(str(error), stderr=self.stderr)) from error
+                raise
+            self.record_transcript_error(error, stage="snapshot")
+            export_text = "{}"
         # Messages that predate this activation (earlier activations, an imported prefix) are history, not output.
         scoped = self.is_continuation or bool(self.message_ids)
         if self.is_continuation or self.checkpointed:
-            export_text = await self._read_export(directory)
             export = json.loads(export_text)
             harness_session_id = export.get("session_id")
             if not isinstance(harness_session_id, str) or not harness_session_id:
@@ -846,7 +867,14 @@ class OpenCodeSandboxSession(AgentSessionState):
                 # A one-activation session's reply covers the whole conversation, across every launch.
                 self.message_ids = export["message_ids"]
         elif scoped:
-            export = json.loads(await self._read_export(directory))
+            try:
+                export = json.loads(export_text)
+                if not isinstance(export, dict):
+                    raise ValueError("expected a session object")
+            except (ValueError, TypeError) as error:
+                self.record_transcript_error(error, stage="parse")
+                export = {}
+                export_text = "{}"
         try:
             self.activation_log = await self.read_text("stdout.jsonl")
         except Exception:
@@ -902,7 +930,8 @@ class OpenCodeSandboxSession(AgentSessionState):
                 self.observations = observations
                 self.trajectory = trajectory
         except Exception:
-            LOG.exception("Failed to parse OpenCode observations")
+            if self.transcript_error is None:
+                LOG.exception("Failed to parse OpenCode observations")
             observations = AgentObservationBundle(
                 schema_version="2.0",
                 source="opencode",
@@ -924,10 +953,8 @@ class OpenCodeSandboxSession(AgentSessionState):
             runtime = None
         self.runtime_info = parse_runtime_info(runtime)
         if not self.is_continuation:
-            # Preserve the single-turn evidence/error order. The response layer
-            # parses this raw export and translates malformed content to 502.
             await self._check_task_environment()
-            return await self._read_export(directory)
+            return export_text
         try:
             await self._check_task_environment()
         except Exception as error:

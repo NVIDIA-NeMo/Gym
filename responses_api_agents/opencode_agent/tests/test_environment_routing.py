@@ -80,16 +80,20 @@ def _resolved_config():
     )
 
 
-@pytest.mark.parametrize("outcome", ["completed", "initial-rejection", "later-rejection"])
+@pytest.mark.parametrize("outcome", ["completed", "initial-rejection", "later-rejection", "transcript-unavailable"])
 async def test_session_composition_routes_collector_through_environment_and_responses(
     setup, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outcome: str
 ):
     agent, sandbox = setup
-    if outcome != "completed":
+    if outcome == "transcript-unavailable":
+        sandbox.events = "{malformed"
+    elif outcome != "completed":
         sandbox.events = rejected_events(after_work=outcome == "later-rejection")
         sandbox.result["return_code"] = 1
         capture_observations(sandbox, tmp_path)
-    reward = {"completed": 1.0, "initial-rejection": 0.0, "later-rejection": 0.5}[outcome]
+    reward = {"completed": 1.0, "initial-rejection": 0.0, "later-rejection": 0.5, "transcript-unavailable": 1.0}[
+        outcome
+    ]
     monkeypatch.chdir(Path(__file__).resolve().parents[3])
     # The benchmark's existing allowlist is unchanged; this integration is opt-in.
     monkeypatch.setenv("NEMO_GYM_ALLOW_UNSUPPORTED_PAIRING", "1")
@@ -200,11 +204,18 @@ async def test_session_composition_routes_collector_through_environment_and_resp
     assert calls[0][0] == environment_name
     assert calls[3][2]["input"] == "Fix the code"
     assert "grader-only" not in json.dumps(calls[3][2])
-    assert responses_body["status"] == ("completed" if outcome == "completed" else "failed")
-    if outcome == "initial-rejection":
+    if outcome == "transcript-unavailable":
+        assert responses_body["status"] == "incomplete"
+        assert responses_body["output"] == []
+        assert responses_body["usage"] is None
+        assert responses_body["metrics"]["opencode_finished"] is False
+        assert "parse" in responses_body["metadata"]["opencode_export_error"]
+    elif outcome == "initial-rejection":
+        assert responses_body["status"] == "failed"
         assert responses_body["output"] == []
         assert responses_body["usage"]["total_tokens"] == 0
     else:
+        assert responses_body["status"] == ("completed" if outcome == "completed" else "failed")
         assert responses_body["output"][-1]["content"][0]["text"] == "Fixed"
         assert responses_body["usage"]["total_tokens"] == 16
     assert not any(record.state is not None for record in agent._session_records.values())

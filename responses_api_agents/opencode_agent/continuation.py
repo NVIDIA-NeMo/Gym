@@ -30,8 +30,9 @@ def classify_opencode_run(
     session_id: str | None,
     stdout: str,
     continuation: bool,
+    transcript_available: bool = True,
 ) -> OpenCodeRunOutcome:
-    """Require an OpenCode terminal result or a confirmed interrupted checkpoint."""
+    """Classify execution without claiming completion when its transcript is unavailable."""
     error = cleanup["error"] if cleanup is not None else None
     timed_out = bool(cleanup is not None and cleanup["timed_out"])
     if cleanup is not None and cleanup["return_code"] not in (0, None) and not timed_out:
@@ -40,7 +41,9 @@ def classify_opencode_run(
     for message in assistants:
         if message["info"].get("error"):
             error = error or json.dumps(message["info"]["error"])
-    if continuation and timed_out and (event := opencode_error_event(stdout)) is not None:
+    if ((continuation and timed_out) or not transcript_available) and (
+        event := opencode_error_event(stdout)
+    ) is not None:
         error = error or f"OpenCode emitted an error event: {event}"
     resumable_checkpoint = bool(
         continuation
@@ -51,10 +54,10 @@ def classify_opencode_run(
         and cleanup["cleanup_confirmed"]
         and error is None
     )
-    if not assistants and not resumable_checkpoint:
+    if transcript_available and not assistants and not resumable_checkpoint:
         error = error or "OpenCode produced no assistant result"
     permission_denied = False
-    incomplete = timed_out
+    incomplete = timed_out or not transcript_available
     if assistants and not incomplete:
         last = assistants[-1]
         info = last["info"]
@@ -88,6 +91,8 @@ def classify_opencode_run(
         return OpenCodeRunOutcome(status="failed", error_type="server_error", error=error)
     if timed_out:
         return OpenCodeRunOutcome(status="incomplete", error_type="timeout")
+    if not transcript_available:
+        return OpenCodeRunOutcome(status="incomplete")
     if permission_denied:
         return OpenCodeRunOutcome(status="incomplete", error_type="permission_denied")
     if incomplete:

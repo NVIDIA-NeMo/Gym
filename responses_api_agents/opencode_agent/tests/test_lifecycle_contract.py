@@ -95,8 +95,10 @@ async def test_output_failure_does_not_erase_cleanup_confirmation(setup):
         return await execute(command, **kwargs)
 
     sandbox.exec.side_effect = fail_output
-    with pytest.raises(RuntimeError, match="transcript capture failed"):
-        await state.execute(payload, timeout=5, close_timeout=1)
+    artifacts = await state.execute(payload, timeout=5, close_timeout=1)
+    assert json.loads(artifacts) == {}
+    assert "transcript capture failed" in state.transcript_error
+    assert state.session.capture_error is None
     assert state.session.cleanup["cleanup_confirmed"] is True
     assert state.session.cleanup["error"] is None
     await state.close(1)

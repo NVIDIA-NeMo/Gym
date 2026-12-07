@@ -122,7 +122,7 @@ def test_observation_parse_failure_preserves_response(setup, caplog):
 
 @pytest.mark.parametrize("failure", ["provider_timeout", "missing_database", "snapshot"])
 @pytest.mark.parametrize("model_rejected", [False, True])
-def test_execution_failure_keeps_cleanup_observations_and_diagnostics(setup, tmp_path, failure, model_rejected):
+def test_capture_failure_does_not_hide_execution_failure(setup, tmp_path, failure, model_rejected):
     agent, sandbox = setup
     if model_rejected:
         sandbox.events = rejected_events(after_work=True)
@@ -156,21 +156,30 @@ def test_execution_failure_keeps_cleanup_observations_and_diagnostics(setup, tmp
         created.raise_for_status()
         session_id = created.json()["agent_session_id"]
         state = active_sessions(agent)[session_id]
-        expected = TimeoutError if failure == "provider_timeout" else RuntimeError
-        with raises_agent_failure(expected) as error:
-            client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+        if failure == "provider_timeout" or (model_rejected and failure == "missing_database"):
+            expected = TimeoutError if failure == "provider_timeout" else RuntimeError
+            with raises_agent_failure(expected) as error:
+                client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+            if failure == "missing_database":
+                assert "returned no valid result" in str(error.value)
+                assert "OUTPUT TAIL" in str(error.value)
+                assert "ROOT CAUSE" in str(error.value)
+                assert len(str(error.value)) <= 16000
+        else:
+            result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
+            if model_rejected:
+                assert result.status_code == 502
+                assert "OpenCode exited with code 1" in result.json()["detail"]
+                assert "ROOT CAUSE" in result.json()["detail"]
+            else:
+                assert result.status_code == 200, result.text
+                assert result.json()["output"] == []
+                assert result.json()["metrics"]["opencode_finished"] is False
+                assert result.json()["metadata"]["opencode_export_error"]
         if failure == "provider_timeout":
             assert state.session.artifacts == sandbox.events
             invocation = next(record for record in state.observations.records if record.kind == "agent_invocation")
             assert invocation.conversation[-1].content[0].text == "Fixed"
-        else:
-            assert "ROOT CAUSE" in str(error.value)
-            assert len(str(error.value)) <= 16000
-            if failure == "missing_database":
-                assert "returned no valid result" in str(error.value)
-                assert "OUTPUT TAIL" in str(error.value)
-            else:
-                assert "OpenCode transcript capture failed" in str(error.value)
         assert len(state.stderr) == 16000
         assert state.session.cleanup["cleanup_confirmed"] is True
         assert any(record.kind == "sandbox" for record in state.observations.records)
@@ -265,7 +274,7 @@ def test_model_error_502_uses_the_same_combined_diagnostic_bound(setup):
         client.post("/v1/agent_sessions/close", json=close_body(created.json()["agent_session_id"])).raise_for_status()
 
 
-@pytest.mark.parametrize("failure,status", [("receipt", 500), ("missing_database", 500), ("malformed_export", 502)])
+@pytest.mark.parametrize("failure,status", [("receipt", 500), ("missing_database", 200), ("malformed_export", 200)])
 def test_single_turn_failure_preserves_observations_and_runtime(setup, tmp_path, failure, status):
     agent, sandbox = setup
     capture_observations(sandbox, tmp_path)
@@ -288,6 +297,10 @@ def test_single_turn_failure_preserves_observations_and_runtime(setup, tmp_path,
         state = active_sessions(agent)[session_id]
         result = client.post("/ng-rollout/opencode-smoke-a2/v1/responses", json={"input": "task"})
         assert result.status_code == status, result.text
+        if status == 200:
+            assert result.json()["output"] == []
+            assert result.json()["metrics"]["opencode_finished"] is False
+            assert result.json()["metadata"]["opencode_export_error"]
         assert state.runtime_info.hostname == "task-container"
         closed = client.post("/v1/agent_sessions/close", json=close_body(session_id))
         closed.raise_for_status()
