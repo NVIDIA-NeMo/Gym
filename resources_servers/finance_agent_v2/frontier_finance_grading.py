@@ -230,7 +230,7 @@ def frontier_finance_repeat_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
 
 def frontier_finance_key_metrics(agent_metrics: Dict[str, Any]) -> Dict[str, Any]:
     key_prefixes = ("mean/", f"{METRIC_PREFIX}failed_checks/", f"{METRIC_PREFIX}tool_limit_hit_rate/")
-    key = {k: v for k, v in agent_metrics.items() if k.startswith(key_prefixes)}
+    key = {k: v for k, v in agent_metrics.items() if k.startswith(key_prefixes) and not k.startswith("mean/obs_")}
     for name in (*HEADLINE_METRICS, "num_records", "num_failed_queries"):
         if f"{METRIC_PREFIX}{name}" in agent_metrics:
             key[f"{METRIC_PREFIX}{name}"] = agent_metrics[f"{METRIC_PREFIX}{name}"]

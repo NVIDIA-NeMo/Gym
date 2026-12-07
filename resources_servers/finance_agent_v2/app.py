@@ -1636,7 +1636,7 @@ class FinanceAgentV2ResourcesServer(SimpleResourcesServer):
         """
         if self._frontier_finance_grader is not None:
             return frontier_finance_key_metrics(agent_metrics)
-        key = {k: v for k, v in agent_metrics.items() if k.startswith("mean/")}
+        key = {k: v for k, v in agent_metrics.items() if k.startswith("mean/") and not k.startswith("mean/obs_")}
         for k in (
             "rubric/rollouts_without_submission",
             "rubric/dealbreakers_failed",

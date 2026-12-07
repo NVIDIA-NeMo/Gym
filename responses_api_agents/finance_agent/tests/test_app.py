@@ -1868,7 +1868,9 @@ class TestObservabilityAndTokenAccounting:
             _RETRIEVAL_USAGE_HEADER,
             _TOOL_ERROR_TYPE_HEADER,
             FinanceAgentRunRequest,
+            FinanceAgentVerifyResponse,
             compute_rollout_observability,
+            postprocess_observability_metrics,
         )
 
         agent, _ = _make_agent_and_client()
@@ -2068,36 +2070,54 @@ class TestObservabilityAndTokenAccounting:
         # Shadow mode: reward is untouched
         assert result.reward == 1.0
         # Tool errors classified cleanly
-        assert result.tool_calls_total == 7
-        assert result.tool_err_invalid_tool == 1
-        assert result.tool_err_invalid_args == 1
-        assert result.tool_err_usage == 1
-        assert result.tool_err_unknown == 1
-        assert result.tool_err_external == 0
-        assert result.tool_err_budget_limit == 0
+        assert result.obs_tool_calls_total == 7
+        assert result.obs_tool_calls_by_name == {
+            "nonexistent_tool": 1,
+            "edgar_search": 2,
+            "retrieve_information": 3,
+            "submit_final_result": 1,
+        }
+        assert result.obs_tool_errors_by_name == {
+            "nonexistent_tool": 1,
+            "edgar_search": 2,
+            "retrieve_information": 1,
+        }
+        assert result.obs_tool_calls_edgar_search == 2
+        assert result.obs_tool_calls_retrieve_information == 3
+        assert result.obs_tool_calls_submit_final_result == 1
+        assert result.obs_tool_calls_other == 1
+        assert result.obs_tool_calls_web_search == 0
+        assert result.obs_agent_steps == 2
+        assert result.obs_tool_call_turns == 2
+        assert result.obs_parallel_tool_call_turns == 2
+        assert result.obs_stopped_done_tool is True
+        assert result.obs_stopped_max_turns is False
+        assert result.obs_tool_err_invalid_tool == 1
+        assert result.obs_tool_err_invalid_args == 1
+        assert result.obs_tool_err_usage == 1
+        assert result.obs_tool_err_unknown == 1
+        assert result.obs_tool_err_external == 0
+        assert result.obs_tool_err_budget_limit == 0
         # unknown_error is excluded from model error total (fail-safe)
-        assert result.tool_err_model_total == 3
-        assert result.has_model_tool_error is True
-        assert result.has_unknown_tool_error is True
-        assert result.positive_reward_with_model_tool_error is True
-        assert result.tool_call_markup_leak_turns == 1
+        assert result.obs_tool_err_model_total == 3
+        assert result.obs_has_model_tool_error is True
+        assert result.obs_positive_reward_with_model_tool_error is True
+        assert result.obs_tool_call_markup_leak_turns == 1
 
         # Main agent tokens strictly exclude retrieval LLM tokens
-        assert result.agent_input_tokens == 300
-        assert result.agent_output_tokens == 140
-        assert result.agent_reasoning_tokens == 90
-        assert result.agent_non_reasoning_tokens == 50
-        assert result.agent_reasoning_tokens_available is True
+        assert result.obs_agent_input_tokens == 300
+        assert result.obs_agent_output_tokens == 140
+        assert result.obs_agent_reasoning_tokens == 90
+        assert result.obs_agent_non_reasoning_tokens == 50
 
         # Retrieval tokens accumulated separately
-        assert result.retrieval_calls == 2
-        assert result.retrieval_input_tokens == 900
-        assert result.retrieval_output_tokens == 210
-        assert result.retrieval_reasoning_tokens == 110
-        assert result.retrieval_non_reasoning_tokens == 100
-        assert result.retrieval_reasoning_tokens_available is True
+        assert result.obs_retrieval_calls == 2
+        assert result.obs_retrieval_input_tokens == 900
+        assert result.obs_retrieval_output_tokens == 210
+        assert result.obs_retrieval_reasoning_tokens == 110
+        assert result.obs_retrieval_non_reasoning_tokens == 100
 
-        # When reasoning_tokens is omitted (None), *_reasoning_tokens_available stays False
+        # When reasoning_tokens is omitted (None), both reasoning & non_reasoning are None (no fake 0)
         no_reas_response = NeMoGymResponse(
             id="resp_nr",
             created_at=0.0,
@@ -2127,9 +2147,78 @@ class TestObservabilityAndTokenAccounting:
             },
         )
         obs = compute_rollout_observability(no_reas_response, reward=0.0)
-        assert obs["agent_reasoning_tokens_available"] is False
-        assert obs["agent_reasoning_tokens"] == 0
-        assert obs["agent_non_reasoning_tokens"] == 25
-        assert obs["retrieval_reasoning_tokens_available"] is False
-        assert obs["retrieval_reasoning_tokens"] == 0
-        assert obs["retrieval_non_reasoning_tokens"] == 40
+        assert obs["obs_agent_input_tokens"] == 50
+        assert obs["obs_agent_output_tokens"] == 25
+        assert obs["obs_agent_reasoning_tokens"] is None
+        assert obs["obs_agent_non_reasoning_tokens"] is None
+        assert obs["obs_retrieval_calls"] == 1
+        assert obs["obs_retrieval_input_tokens"] == 100
+        assert obs["obs_retrieval_output_tokens"] == 40
+        assert obs["obs_retrieval_reasoning_tokens"] is None
+        assert obs["obs_retrieval_non_reasoning_tokens"] is None
+
+        # Crash fallback with no usage -> agent tokens are None; zero retrieval calls -> retrieval tokens are 0
+        crash_response = NeMoGymResponse(
+            id="error",
+            created_at=0.0,
+            model="error",
+            object="response",
+            output=[],
+            tools=[],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            metadata={"stop_reason": "error"},
+        )
+        crash_obs = compute_rollout_observability(crash_response, reward=0.0)
+        assert crash_obs["obs_agent_input_tokens"] is None
+        assert crash_obs["obs_agent_output_tokens"] is None
+        assert crash_obs["obs_agent_reasoning_tokens"] is None
+        assert crash_obs["obs_agent_non_reasoning_tokens"] is None
+        assert crash_obs["obs_retrieval_calls"] == 0
+        assert crash_obs["obs_retrieval_output_tokens"] == 0
+        assert crash_obs["obs_retrieval_reasoning_tokens"] == 0
+        assert crash_obs["obs_stopped_error"] is True
+
+        # End-to-end metrics aggregation: official metrics FIRST & pure key_metrics;
+        # obs_* averages (with unbiased None handling) + pooled error rates AFTER official metrics in agent_metrics.
+        no_reas_rollout = FinanceAgentVerifyResponse(
+            responses_create_params=run_req.responses_create_params,
+            response=no_reas_response,
+            reward=0.0,
+            **obs,
+        )
+        rows = [
+            {TASK_INDEX_KEY_NAME: 0, ROLLOUT_INDEX_KEY_NAME: 0, **result.model_dump()},
+            {TASK_INDEX_KEY_NAME: 1, ROLLOUT_INDEX_KEY_NAME: 0, **no_reas_rollout.model_dump()},
+        ]
+        agg = postprocess_observability_metrics(compute_aggregate_metrics(rows), rows)
+
+        # key_metrics has ZERO obs_* keys (official headline metrics only)
+        assert all(not k.startswith("mean/obs_") and not k.startswith("obs/") for k in agg.key_metrics)
+        assert "mean/reward" in agg.key_metrics
+
+        # agent_metrics keeps all official metrics strictly BEFORE all obs_* / obs/* keys
+        agent_keys = list(agg.agent_metrics.keys())
+        first_obs_idx = next(i for i, k in enumerate(agent_keys) if "obs_" in k or k.startswith("obs/"))
+        assert all(("obs_" in k or k.startswith("obs/")) for k in agent_keys[first_obs_idx:])
+        assert agent_keys.index("mean/reward") < first_obs_idx
+
+        # Per-rollout averages & unbiased reasoning token means (None dropped by pandas)
+        assert agg.agent_metrics["mean/obs_tool_calls_total"] == pytest.approx(3.5)
+        assert agg.agent_metrics["mean/obs_tool_calls_edgar_search"] == pytest.approx(1.0)
+        assert agg.agent_metrics["mean/obs_tool_calls_retrieve_information"] == pytest.approx(1.5)
+        assert agg.agent_metrics["mean/obs_tool_calls_other"] == pytest.approx(0.5)
+        assert agg.agent_metrics["mean/obs_agent_steps"] == pytest.approx(1.0)
+        assert agg.agent_metrics["mean/obs_tool_call_turns"] == pytest.approx(1.0)
+        assert agg.agent_metrics["mean/obs_parallel_tool_call_turns"] == pytest.approx(1.0)
+        assert agg.agent_metrics["mean/obs_agent_reasoning_tokens"] == pytest.approx(90.0)
+        assert agg.agent_metrics["mean/obs_retrieval_reasoning_tokens"] == pytest.approx(110.0)
+
+        # Derived pooled & per-tool error rates + coverage
+        assert agg.agent_metrics["obs/rollouts_with_obs"] == 2
+        assert agg.agent_metrics["obs/agent_reasoning_tokens_coverage"] == pytest.approx(0.5)
+        assert agg.agent_metrics["obs/retrieval_reasoning_tokens_coverage"] == pytest.approx(0.5)
+        assert agg.agent_metrics["obs/tool_error_rate"] == pytest.approx(4 / 7)
+        assert agg.agent_metrics["obs/tool_errors_per_rollout/edgar_search"] == pytest.approx(1.0)
+        assert agg.agent_metrics["obs/tool_error_rate/edgar_search"] == pytest.approx(1.0)
+        assert agg.agent_metrics["obs/tool_error_rate/retrieve_information"] == pytest.approx(1 / 3)

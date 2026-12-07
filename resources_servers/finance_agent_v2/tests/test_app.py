@@ -1718,3 +1718,25 @@ class TestToolErrorAndRetrievalUsageHeaders:
         r_missing_key = client.post("/retrieve_information", json={"prompt": "Read {{no_such_key}}"})
         assert r_missing_key.headers.get(_TOOL_ERROR_TYPE_HEADER) == "tool_usage_error"
         assert _RETRIEVAL_USAGE_HEADER not in r_missing_key.headers
+
+    def test_get_key_metrics_excludes_obs_means(self) -> None:
+        from resources_servers.finance_agent_v2.frontier_finance_grading import frontier_finance_key_metrics
+
+        agent_metrics = {
+            "mean/reward": 0.6,
+            "mean/rubric_partial_credit": 0.6,
+            "mean/obs_tool_calls_total": 5.0,
+            "mean/obs_agent_output_tokens": 1200.0,
+            "frontier_finance/num_records": 10,
+        }
+        v2_key = _make_server().get_key_metrics(agent_metrics)
+        assert "mean/reward" in v2_key
+        assert "mean/rubric_partial_credit" in v2_key
+        assert "mean/obs_tool_calls_total" not in v2_key
+        assert "mean/obs_agent_output_tokens" not in v2_key
+
+        ff_key = frontier_finance_key_metrics(agent_metrics)
+        assert "mean/reward" in ff_key
+        assert "frontier_finance/num_records" in ff_key
+        assert "mean/obs_tool_calls_total" not in ff_key
+        assert "mean/obs_agent_output_tokens" not in ff_key

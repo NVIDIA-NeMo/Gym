@@ -2516,8 +2516,8 @@ class FinanceAgentResourcesServer(SimpleResourcesServer):
         the run's failure accounting counts.
         """
         if self.config.reward_mode != "rubric":
-            return super().get_key_metrics(agent_metrics)
-        key = {k: v for k, v in agent_metrics.items() if k.startswith("mean/")}
+            return {k: v for k, v in super().get_key_metrics(agent_metrics).items() if not k.startswith("mean/obs_")}
+        key = {k: v for k, v in agent_metrics.items() if k.startswith("mean/") and not k.startswith("mean/obs_")}
         for k in (
             "rubric/rollouts_without_submission",
             "rubric/dealbreakers_failed",

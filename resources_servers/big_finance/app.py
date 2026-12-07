@@ -826,6 +826,10 @@ class BigFinanceResourcesServer(SimpleResourcesServer):
                 failure_reason=error,
             )
 
+    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
+        """Keep official headline means in key_metrics; leave obs_* averages in agent_metrics."""
+        return {k: v for k, v in super().get_key_metrics(agent_metrics).items() if not k.startswith("mean/obs_")}
+
 
 if __name__ == "__main__":
     BigFinanceResourcesServer.run_webserver()

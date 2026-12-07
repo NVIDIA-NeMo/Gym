@@ -328,20 +328,99 @@ def _count_tool_call_markup_leaks(outputs: List[Any]) -> int:
     return leaks
 
 
-def compute_rollout_observability(response: NeMoGymResponse, reward: float) -> Dict[str, Any]:
-    """Build flat numeric/boolean observability fields for NeMo-RL and Gym metrics.
+_KNOWN_FINANCE_TOOLS: Tuple[str, ...] = (
+    "web_search",
+    "edgar_search",
+    "sec_filing_search",
+    "parse_html_page",
+    "fetch_url",
+    "retrieve_information",
+    "calculator",
+    "price_history",
+    "python_exec",
+    "submit_final_result",
+    "final_answer",
+)
+_KNOWN_FINANCE_TOOLS_SET = frozenset(_KNOWN_FINANCE_TOOLS)
 
-    Every rollout emits the exact same key set (defaulting to 0 / False) so trainers
-    that inspect only the first rollout's keys (e.g. NeMo-RL rollout_manager) never
-    drop a metric on clean batches. Main-agent token counts come strictly from
-    ``response.usage``; ``retrieve_information`` tokens are tracked separately via
-    ``response.metadata["retrieval_usage"]``.
+
+def _count_tool_call_turns(outputs: List[Any]) -> Tuple[int, int]:
+    """Count model turns containing >=1 tool call and turns containing >=2 parallel tool calls."""
+    tool_call_turns = 0
+    parallel_tool_call_turns = 0
+    fn_calls_in_turn = 0
+
+    for item in outputs:
+        t = getattr(item, "type", None)
+        is_model_item = t in _MODEL_OUTPUT_TYPES or (t == "message" and getattr(item, "role", None) == "assistant")
+        if is_model_item:
+            if t == "function_call":
+                fn_calls_in_turn += 1
+        else:
+            if fn_calls_in_turn >= 1:
+                tool_call_turns += 1
+            if fn_calls_in_turn >= 2:
+                parallel_tool_call_turns += 1
+            fn_calls_in_turn = 0
+
+    if fn_calls_in_turn >= 1:
+        tool_call_turns += 1
+    if fn_calls_in_turn >= 2:
+        parallel_tool_call_turns += 1
+    return tool_call_turns, parallel_tool_call_turns
+
+
+def compute_rollout_observability(response: NeMoGymResponse, reward: float) -> Dict[str, Any]:
+    """Build flat ``obs_*`` observability fields for NeMo-RL and Gym metrics.
+
+    Every rollout emits the exact same key set so trainers that inspect only the
+    first rollout's keys (e.g. NeMo-RL ``rollout_manager``) stay aligned, and Gym's
+    ``RewardProfiler`` automatically computes per-rollout ``mean/obs_*`` (plus
+    std/min/max/median and across-repeat CIs) in ``agent_metrics`` while official
+    ``key_metrics`` exclude ``mean/obs_*``.
+
+    Token ``None`` vs ``0`` semantics:
+    - When ``response.usage`` is missing (e.g. crash fallback), all ``obs_agent_*``
+      token fields are ``None`` so crashes do not bias token means downward.
+    - When ``response.usage`` is present but the backend omitted ``reasoning_tokens``,
+      ``obs_agent_reasoning_tokens`` and ``obs_agent_non_reasoning_tokens`` are ``None``
+      while ``obs_agent_input_tokens`` and ``obs_agent_output_tokens`` stay exact ints.
+    - When ``obs_retrieval_calls == 0``, all ``obs_retrieval_*`` token fields are ``0``
+      (genuinely zero retrieval tokens spent). When ``obs_retrieval_calls > 0`` and any
+      retrieval call omitted ``reasoning_tokens``, ``obs_retrieval_reasoning_tokens``
+      and ``obs_retrieval_non_reasoning_tokens`` are ``None``.
     """
     outputs = list(getattr(response, "output", None) or [])
     metadata = getattr(response, "metadata", None) or {}
 
-    tool_calls_total = sum(1 for item in outputs if getattr(item, "type", None) == "function_call")
+    tool_calls_by_name: Dict[str, int] = {}
+    call_id_to_name: Dict[str, str] = {}
+    per_tool_flat: Dict[str, int] = {f"obs_tool_calls_{name}": 0 for name in _KNOWN_FINANCE_TOOLS}
+    per_tool_flat["obs_tool_calls_other"] = 0
+    tool_calls_total = 0
+    for item in outputs:
+        if getattr(item, "type", None) != "function_call":
+            continue
+        tool_calls_total += 1
+        name = getattr(item, "name", None) or "unknown"
+        tool_calls_by_name[name] = tool_calls_by_name.get(name, 0) + 1
+        call_id = getattr(item, "call_id", None)
+        if isinstance(call_id, str):
+            call_id_to_name[call_id] = name
+        if name in _KNOWN_FINANCE_TOOLS_SET:
+            per_tool_flat[f"obs_tool_calls_{name}"] += 1
+        else:
+            per_tool_flat["obs_tool_calls_other"] += 1
+
+    tool_call_turns, parallel_tool_call_turns = _count_tool_call_turns(outputs)
     markup_leaks = _count_tool_call_markup_leaks(outputs)
+
+    raw_steps = metadata.get("steps")
+    try:
+        agent_steps = int(raw_steps) if raw_steps is not None else 0
+    except (TypeError, ValueError):
+        agent_steps = 0
+    stop_reason = metadata.get("stop_reason")
 
     error_counts = {
         ToolErrorType.INVALID_TOOL.value: 0,
@@ -351,14 +430,19 @@ def compute_rollout_observability(response: NeMoGymResponse, reward: float) -> D
         ToolErrorType.BUDGET_LIMIT.value: 0,
         ToolErrorType.UNKNOWN_ERROR.value: 0,
     }
+    tool_errors_by_name: Dict[str, int] = {}
     raw_error_types = metadata.get("tool_call_error_types")
     parsed_error_types = _decoded_object(raw_error_types) if isinstance(raw_error_types, str) else None
     if parsed_error_types:
-        for err_type in parsed_error_types.values():
+        for call_id, err_type in parsed_error_types.items():
             if err_type in error_counts:
                 error_counts[err_type] += 1
+                tool_name = call_id_to_name.get(call_id, "unknown")
+                tool_errors_by_name[tool_name] = tool_errors_by_name.get(tool_name, 0) + 1
             elif isinstance(err_type, str) and err_type != ToolErrorType.NONE.value:
                 error_counts[ToolErrorType.UNKNOWN_ERROR.value] += 1
+                tool_name = call_id_to_name.get(call_id, "unknown")
+                tool_errors_by_name[tool_name] = tool_errors_by_name.get(tool_name, 0) + 1
 
     model_err_total = (
         error_counts[ToolErrorType.INVALID_TOOL.value]
@@ -368,65 +452,147 @@ def compute_rollout_observability(response: NeMoGymResponse, reward: float) -> D
 
     # Main agent token usage (excludes retrieve_information LLM calls).
     usage = getattr(response, "usage", None)
-    agent_input_tokens = int(getattr(usage, "input_tokens", 0) or 0) if usage is not None else 0
-    agent_output_tokens = int(getattr(usage, "output_tokens", 0) or 0) if usage is not None else 0
-    output_details = getattr(usage, "output_tokens_details", None) if usage is not None else None
-    raw_agent_reasoning = getattr(output_details, "reasoning_tokens", None) if output_details is not None else None
-    agent_reasoning_available = raw_agent_reasoning is not None
-    agent_reasoning_tokens = int(raw_agent_reasoning) if agent_reasoning_available else 0
-    agent_non_reasoning_tokens = (
-        max(0, agent_output_tokens - agent_reasoning_tokens) if agent_reasoning_available else agent_output_tokens
-    )
+    if usage is None:
+        agent_input_tokens: Optional[int] = None
+        agent_output_tokens: Optional[int] = None
+        agent_reasoning_tokens: Optional[int] = None
+        agent_non_reasoning_tokens: Optional[int] = None
+    else:
+        agent_input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        agent_output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        output_details = getattr(usage, "output_tokens_details", None)
+        raw_agent_reasoning = getattr(output_details, "reasoning_tokens", None) if output_details is not None else None
+        if raw_agent_reasoning is None:
+            agent_reasoning_tokens = None
+            agent_non_reasoning_tokens = None
+        else:
+            agent_reasoning_tokens = int(raw_agent_reasoning)
+            agent_non_reasoning_tokens = max(0, agent_output_tokens - agent_reasoning_tokens)
 
     # Retrieval LLM token usage (retrieve_information only, separated from main agent).
     raw_retrieval = metadata.get("retrieval_usage")
     parsed_retrieval = _decoded_object(raw_retrieval) if isinstance(raw_retrieval, str) else None
-    if parsed_retrieval:
+    if parsed_retrieval and int(parsed_retrieval.get("calls") or 0) > 0:
         retrieval_calls = int(parsed_retrieval.get("calls") or 0)
-        retrieval_input_tokens = int(parsed_retrieval.get("input_tokens") or 0)
-        retrieval_output_tokens = int(parsed_retrieval.get("output_tokens") or 0)
-        retrieval_reasoning_available = bool(parsed_retrieval.get("reasoning_tokens_available"))
-        retrieval_reasoning_tokens = (
-            int(parsed_retrieval.get("reasoning_tokens") or 0) if retrieval_reasoning_available else 0
-        )
-        retrieval_non_reasoning_tokens = (
-            max(0, retrieval_output_tokens - retrieval_reasoning_tokens)
-            if retrieval_reasoning_available
-            else retrieval_output_tokens
-        )
+        retrieval_input_tokens: Optional[int] = int(parsed_retrieval.get("input_tokens") or 0)
+        retrieval_output_tokens: Optional[int] = int(parsed_retrieval.get("output_tokens") or 0)
+        if bool(parsed_retrieval.get("reasoning_tokens_available")):
+            retrieval_reasoning_tokens: Optional[int] = int(parsed_retrieval.get("reasoning_tokens") or 0)
+            retrieval_non_reasoning_tokens: Optional[int] = max(
+                0, retrieval_output_tokens - retrieval_reasoning_tokens
+            )
+        else:
+            retrieval_reasoning_tokens = None
+            retrieval_non_reasoning_tokens = None
     else:
         retrieval_calls = 0
         retrieval_input_tokens = 0
         retrieval_output_tokens = 0
         retrieval_reasoning_tokens = 0
         retrieval_non_reasoning_tokens = 0
-        retrieval_reasoning_available = False
 
     return {
-        "tool_calls_total": tool_calls_total,
-        "tool_err_invalid_tool": error_counts[ToolErrorType.INVALID_TOOL.value],
-        "tool_err_invalid_args": error_counts[ToolErrorType.INVALID_ARGS.value],
-        "tool_err_usage": error_counts[ToolErrorType.TOOL_USAGE_ERROR.value],
-        "tool_err_external": error_counts[ToolErrorType.EXTERNAL_ERROR.value],
-        "tool_err_budget_limit": error_counts[ToolErrorType.BUDGET_LIMIT.value],
-        "tool_err_unknown": error_counts[ToolErrorType.UNKNOWN_ERROR.value],
-        "tool_err_model_total": model_err_total,
-        "has_model_tool_error": model_err_total > 0,
-        "has_unknown_tool_error": error_counts[ToolErrorType.UNKNOWN_ERROR.value] > 0,
-        "positive_reward_with_model_tool_error": (reward > 0.0) and (model_err_total > 0),
-        "tool_call_markup_leak_turns": markup_leaks,
-        "agent_input_tokens": agent_input_tokens,
-        "agent_output_tokens": agent_output_tokens,
-        "agent_reasoning_tokens": agent_reasoning_tokens,
-        "agent_non_reasoning_tokens": agent_non_reasoning_tokens,
-        "agent_reasoning_tokens_available": agent_reasoning_available,
-        "retrieval_calls": retrieval_calls,
-        "retrieval_input_tokens": retrieval_input_tokens,
-        "retrieval_output_tokens": retrieval_output_tokens,
-        "retrieval_reasoning_tokens": retrieval_reasoning_tokens,
-        "retrieval_non_reasoning_tokens": retrieval_non_reasoning_tokens,
-        "retrieval_reasoning_tokens_available": retrieval_reasoning_available,
+        "obs_tool_calls_total": tool_calls_total,
+        "obs_tool_calls_by_name": tool_calls_by_name,
+        "obs_tool_errors_by_name": tool_errors_by_name,
+        **per_tool_flat,
+        "obs_agent_steps": agent_steps,
+        "obs_tool_call_turns": tool_call_turns,
+        "obs_parallel_tool_call_turns": parallel_tool_call_turns,
+        "obs_stopped_done_tool": stop_reason == StopReason.DONE_TOOL.value,
+        "obs_stopped_assistant_message": stop_reason == StopReason.ASSISTANT_MESSAGE.value,
+        "obs_stopped_max_turns": stop_reason == StopReason.MAX_TURNS.value,
+        "obs_stopped_max_time": stop_reason == StopReason.MAX_TIME.value,
+        "obs_stopped_max_output_tokens": stop_reason == StopReason.MAX_OUTPUT_TOKENS.value,
+        "obs_stopped_error": stop_reason == StopReason.ERROR.value,
+        "obs_tool_err_invalid_tool": error_counts[ToolErrorType.INVALID_TOOL.value],
+        "obs_tool_err_invalid_args": error_counts[ToolErrorType.INVALID_ARGS.value],
+        "obs_tool_err_usage": error_counts[ToolErrorType.TOOL_USAGE_ERROR.value],
+        "obs_tool_err_external": error_counts[ToolErrorType.EXTERNAL_ERROR.value],
+        "obs_tool_err_budget_limit": error_counts[ToolErrorType.BUDGET_LIMIT.value],
+        "obs_tool_err_unknown": error_counts[ToolErrorType.UNKNOWN_ERROR.value],
+        "obs_tool_err_model_total": model_err_total,
+        "obs_has_model_tool_error": model_err_total > 0,
+        "obs_positive_reward_with_model_tool_error": (reward > 0.0) and (model_err_total > 0),
+        "obs_tool_call_markup_leak_turns": markup_leaks,
+        "obs_agent_input_tokens": agent_input_tokens,
+        "obs_agent_output_tokens": agent_output_tokens,
+        "obs_agent_reasoning_tokens": agent_reasoning_tokens,
+        "obs_agent_non_reasoning_tokens": agent_non_reasoning_tokens,
+        "obs_retrieval_calls": retrieval_calls,
+        "obs_retrieval_input_tokens": retrieval_input_tokens,
+        "obs_retrieval_output_tokens": retrieval_output_tokens,
+        "obs_retrieval_reasoning_tokens": retrieval_reasoning_tokens,
+        "obs_retrieval_non_reasoning_tokens": retrieval_non_reasoning_tokens,
     }
+
+
+def _is_obs_metric_key(key: str) -> bool:
+    """True when any slash-delimited segment of a metric key belongs to observability."""
+    return any(part == "obs" or part.startswith("obs_") for part in key.split("/"))
+
+
+def postprocess_observability_metrics(
+    metrics: AggregateMetrics,
+    verify_responses: List[Dict[str, Any]],
+) -> AggregateMetrics:
+    """Keep official metrics first, move ``obs_*`` metrics to the tail, and append pooled rates.
+
+    - ``key_metrics``: strips any ``mean/obs_*`` keys as defense-in-depth so headline
+      metrics stay 100% official even if a resources server did not override ``get_key_metrics``.
+    - ``agent_metrics``: preserves every official key first in its original order, then
+      places all profiler-computed ``obs_*`` metrics (including across-repeat means and CIs),
+      then appends pooled / per-tool error rates derived from scored (non-masked) rollouts.
+    """
+    result = metrics.model_copy(deep=True)
+    result.key_metrics = {k: v for k, v in result.key_metrics.items() if not _is_obs_metric_key(k)}
+
+    official_agent = {k: v for k, v in result.agent_metrics.items() if not _is_obs_metric_key(k)}
+    obs_agent = {k: v for k, v in result.agent_metrics.items() if _is_obs_metric_key(k)}
+
+    scored = [r for r in verify_responses if isinstance(r, dict) and not r.get("mask_sample")]
+    rows_with_obs = [r for r in scored if "obs_tool_calls_total" in r]
+
+    derived: Dict[str, Any] = {}
+    if rows_with_obs:
+        n_obs = len(rows_with_obs)
+        derived["obs/rollouts_with_obs"] = n_obs
+        derived["obs/agent_reasoning_tokens_coverage"] = (
+            sum(1 for r in rows_with_obs if r.get("obs_agent_reasoning_tokens") is not None) / n_obs
+        )
+        retrieval_rows = [r for r in rows_with_obs if int(r.get("obs_retrieval_calls") or 0) > 0]
+        if retrieval_rows:
+            derived["obs/retrieval_reasoning_tokens_coverage"] = sum(
+                1 for r in retrieval_rows if r.get("obs_retrieval_reasoning_tokens") is not None
+            ) / len(retrieval_rows)
+
+        total_calls_by_tool: Dict[str, int] = {}
+        total_errors_by_tool: Dict[str, int] = {}
+        for r in rows_with_obs:
+            calls_map = r.get("obs_tool_calls_by_name")
+            if isinstance(calls_map, dict):
+                for tool_name, count in calls_map.items():
+                    if isinstance(tool_name, str) and isinstance(count, int) and not isinstance(count, bool):
+                        total_calls_by_tool[tool_name] = total_calls_by_tool.get(tool_name, 0) + count
+            errors_map = r.get("obs_tool_errors_by_name")
+            if isinstance(errors_map, dict):
+                for tool_name, count in errors_map.items():
+                    if isinstance(tool_name, str) and isinstance(count, int) and not isinstance(count, bool):
+                        total_errors_by_tool[tool_name] = total_errors_by_tool.get(tool_name, 0) + count
+
+        pooled_calls = sum(total_calls_by_tool.values())
+        pooled_errors = sum(total_errors_by_tool.values())
+        if pooled_calls > 0:
+            derived["obs/tool_error_rate"] = pooled_errors / pooled_calls
+        for tool_name in sorted(total_errors_by_tool):
+            err_total = total_errors_by_tool[tool_name]
+            derived[f"obs/tool_errors_per_rollout/{tool_name}"] = err_total / n_obs
+            tool_calls = total_calls_by_tool.get(tool_name, 0)
+            if tool_calls > 0:
+                derived[f"obs/tool_error_rate/{tool_name}"] = err_total / tool_calls
+
+    result.agent_metrics = {**official_agent, **obs_agent, **derived}
+    return result
 
 
 class FinanceAgentConfig(BaseResponsesAPIAgentConfig):
@@ -539,34 +705,60 @@ class FinanceAgentVerifyRequest(BaseVerifyRequest):
 class FinanceAgentVerifyResponse(BaseVerifyResponse):
     model_config = ConfigDict(extra="allow")
 
+    # Per-trace tool-call counts (dicts for offline post-processing + flat obs_* scalars
+    # for automatic mean/obs_* aggregation in agent_metrics and NeMo-RL WandB).
+    obs_tool_calls_total: int = 0
+    obs_tool_calls_by_name: Dict[str, int] = Field(default_factory=dict)
+    obs_tool_errors_by_name: Dict[str, int] = Field(default_factory=dict)
+    obs_tool_calls_web_search: int = 0
+    obs_tool_calls_edgar_search: int = 0
+    obs_tool_calls_sec_filing_search: int = 0
+    obs_tool_calls_parse_html_page: int = 0
+    obs_tool_calls_fetch_url: int = 0
+    obs_tool_calls_retrieve_information: int = 0
+    obs_tool_calls_calculator: int = 0
+    obs_tool_calls_price_history: int = 0
+    obs_tool_calls_python_exec: int = 0
+    obs_tool_calls_submit_final_result: int = 0
+    obs_tool_calls_final_answer: int = 0
+    obs_tool_calls_other: int = 0
+
+    # Trajectory turn and termination statistics.
+    obs_agent_steps: int = 0
+    obs_tool_call_turns: int = 0
+    obs_parallel_tool_call_turns: int = 0
+    obs_stopped_done_tool: bool = False
+    obs_stopped_assistant_message: bool = False
+    obs_stopped_max_turns: bool = False
+    obs_stopped_max_time: bool = False
+    obs_stopped_max_output_tokens: bool = False
+    obs_stopped_error: bool = False
+
     # Tool-call error observability (shadow mode; does not modify reward).
-    tool_calls_total: int = 0
-    tool_err_invalid_tool: int = 0
-    tool_err_invalid_args: int = 0
-    tool_err_usage: int = 0
-    tool_err_external: int = 0
-    tool_err_budget_limit: int = 0
-    tool_err_unknown: int = 0
-    tool_err_model_total: int = 0
-    has_model_tool_error: bool = False
-    has_unknown_tool_error: bool = False
-    positive_reward_with_model_tool_error: bool = False
-    tool_call_markup_leak_turns: int = 0
+    obs_tool_err_invalid_tool: int = 0
+    obs_tool_err_invalid_args: int = 0
+    obs_tool_err_usage: int = 0
+    obs_tool_err_external: int = 0
+    obs_tool_err_budget_limit: int = 0
+    obs_tool_err_unknown: int = 0
+    obs_tool_err_model_total: int = 0
+    obs_has_model_tool_error: bool = False
+    obs_positive_reward_with_model_tool_error: bool = False
+    obs_tool_call_markup_leak_turns: int = 0
 
     # Main agent token usage (policy turns only; excludes retrieve_information).
-    agent_input_tokens: int = 0
-    agent_output_tokens: int = 0
-    agent_reasoning_tokens: int = 0
-    agent_non_reasoning_tokens: int = 0
-    agent_reasoning_tokens_available: bool = False
+    # None when usage / reasoning_tokens was not reported by the backend.
+    obs_agent_input_tokens: Optional[int] = None
+    obs_agent_output_tokens: Optional[int] = None
+    obs_agent_reasoning_tokens: Optional[int] = None
+    obs_agent_non_reasoning_tokens: Optional[int] = None
 
-    # Retrieval LLM token usage (retrieve_information only; separated from agent_*).
-    retrieval_calls: int = 0
-    retrieval_input_tokens: int = 0
-    retrieval_output_tokens: int = 0
-    retrieval_reasoning_tokens: int = 0
-    retrieval_non_reasoning_tokens: int = 0
-    retrieval_reasoning_tokens_available: bool = False
+    # Retrieval LLM token usage (retrieve_information only; separated from obs_agent_*).
+    obs_retrieval_calls: int = 0
+    obs_retrieval_input_tokens: Optional[int] = 0
+    obs_retrieval_output_tokens: Optional[int] = 0
+    obs_retrieval_reasoning_tokens: Optional[int] = 0
+    obs_retrieval_non_reasoning_tokens: Optional[int] = 0
 
 
 class FinanceAgent(SimpleResponsesAPIAgent):
@@ -1202,14 +1394,15 @@ class FinanceAgent(SimpleResponsesAPIAgent):
             return self._attach_observability(FinanceAgentVerifyResponse.model_validate(result))
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
-        """Proxy aggregate_metrics to the resources server."""
+        """Proxy aggregate_metrics to the resources server and place obs_* after official metrics."""
         response = await self.server_client.post(
             server_name=self.config.resources_server.name,
             url_path="/aggregate_metrics",
             json=body,
         )
         await raise_for_status(response)
-        return AggregateMetrics.model_validate(await get_response_json(response))
+        metrics = AggregateMetrics.model_validate(await get_response_json(response))
+        return postprocess_observability_metrics(metrics, body.verify_responses)
 
 
 if __name__ == "__main__":

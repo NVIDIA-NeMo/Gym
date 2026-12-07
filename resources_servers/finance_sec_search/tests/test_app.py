@@ -2460,3 +2460,15 @@ class TestToolErrorAndRetrievalUsageHeaders:
             "output_tokens": 1024,
             "reasoning_tokens": None,
         }
+
+        # get_key_metrics excludes mean/obs_* in both binary and rubric modes
+        sample_metrics = {
+            "mean/reward": 0.7,
+            "mean/rubric_partial_credit": 0.7,
+            "mean/obs_tool_calls_sec_filing_search": 2.0,
+            "mean/obs_retrieval_output_tokens": 300.0,
+        }
+        key_bin = server.get_key_metrics(sample_metrics)
+        assert "mean/reward" in key_bin
+        assert "mean/obs_tool_calls_sec_filing_search" not in key_bin
+        assert "mean/obs_retrieval_output_tokens" not in key_bin

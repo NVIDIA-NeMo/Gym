@@ -1245,3 +1245,15 @@ def test_big_finance_emits_tool_error_type_header(exc: Exception | None, expecte
     assert response.status_code == 200
     assert response.headers.get("x-nemo-gym-tool-error") == ("false" if exc is None else "true")
     assert response.headers.get("x-nemo-gym-tool-error-type") == expected_type
+
+
+def test_big_finance_key_metrics_exclude_obs_means() -> None:
+    key = _server().get_key_metrics(
+        {
+            "mean/reward": 0.8,
+            "mean/rubric_points_fraction": 0.75,
+            "mean/obs_tool_calls_web_search": 3.0,
+            "mean/obs_agent_reasoning_tokens": 500.0,
+        }
+    )
+    assert key == {"mean/reward": 0.8, "mean/rubric_points_fraction": 0.75}
