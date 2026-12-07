@@ -1,4 +1,4 @@
-name: nl2repobench/opencode
+name: nl2repobench
 version: 0.1.0
 experimental: true
 kind: benchmark
@@ -6,8 +6,8 @@ integration_profile: custom-gym-agent-loop
 domain: coding
 description: NL2RepoBench greenfield "0-to-1" repository-generation tasks (natural-language
   spec to a complete, installable Python package, no base repository or reference solution)
-  with OpenCode running in the task sandbox and execution-based pytest verification against each
-  task's hidden test suite.
+  in each task's sandbox, with execution-based pytest verification against each task's hidden
+  test suite.
 modality:
 - text
 licensing: unknown
@@ -37,7 +37,7 @@ reward:
   - 1.0
   higher_is_better: true
 determinism: unknown
-config_path: ../opencode.yaml
+config_path: opencode.yaml
 resources_server: nl2repobench
 agent_server: opencode_agent
 datasets:
