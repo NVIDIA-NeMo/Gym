@@ -64,6 +64,65 @@ NOT_HELD_TO_THEIR_DATASET = {
     "benchmarks/hle_diamond/opencode_full.yaml": _FULL_SET_RELAY,
     "benchmarks/hle_diamond/opencode_search_full.yaml": _FULL_SET_RELAY,
 }
+# Configs in a catalog folder that run a measurement no manifest declares yet, so no catalog name fits their tasksets,
+# and why. Their place alone would hold them to a neighbouring entry they do not measure. This list only shrinks: an
+# entry that a manifest points at fails the check.
+_PREFIX_PASS_K_ARM = (
+    "an arm of prefix pass@K whose rows no manifest declares; only the AutomationBench arm has an entry, and the README "
+    "says not to compare an AutomationBench prefix pass@K with a SWE one"
+)
+WITHOUT_A_CATALOG_ENTRY = {
+    "benchmarks/prefix_pass_k/deepswe.yaml": _PREFIX_PASS_K_ARM,
+    "benchmarks/prefix_pass_k/pro.yaml": _PREFIX_PASS_K_ARM,
+    "benchmarks/prefix_pass_k/verified.yaml": _PREFIX_PASS_K_ARM,
+}
+# Training environments' configs whose datasets name no taskset yet, and why. A new environment names its taskset from
+# the start. This list only shrinks: a listed config whose datasets all name their taskset fails the check.
+_AWAITING_TRAINING_OWNERS = (
+    "training set from #6317: adding `taskset:` changes what its rows carry, so it waits for the training owners' OK "
+    "(follow-up)"
+)
+TRAINING_SETS_WITHOUT_A_TASKSET = {
+    "environments/abstention/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/arc_agi/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/blackjack/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/calendar/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/calendar_v2/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/circle_click/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/circle_count/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/claude_code_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/claude_code_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/cline_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/code_gen/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/codex_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/codex_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/hermes_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/hermes_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/instruction_following/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/kilocode_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_orchestrator_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_orchestrator_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_parallel_thinking_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_parallel_thinking_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_reflection_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_reflection_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_rewoo_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/langgraph_rewoo_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/nemo_fabric_deepagents_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/nemo_fabric_deepagents_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/openclaw_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/openclaw_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/opencode_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/opencode_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/pi_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/pi_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/prime_agent_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/prime_agent_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/simple_strands_math/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/simple_strands_reasoning_gym/config.yaml": _AWAITING_TRAINING_OWNERS,
+    "environments/workplace_assistant/config.yaml": _AWAITING_TRAINING_OWNERS,
+}
 
 
 def taskset_problem(taskset: str, catalog_name: str) -> str | None:
@@ -238,13 +297,14 @@ def _owning_catalog_names(config_path: Path) -> frozenset[str]:
     manifests sit beside it, it is held to the one of them that its tasksets and routes name. When several manifests
     declare its files, an entry that gives the model tools nests under the one it extends, so the preset may name any
     of them that is its place's entry or nested under it, or any of them when none is: `hle_diamond/pi_search.yaml`
-    runs the text rows that `hle_diamond/text` runs without tools and its three nested entries run with tools.
+    runs the text rows that `hle_diamond/text` runs without tools and its three nested entries run with tools. A
+    config in `WITHOUT_A_CATALOG_ENTRY` has none.
     """
     config_path = config_path.resolve()
     if (name := _catalog_names_by_config().get(config_path)) is not None:
         return frozenset({name})
     relative = config_path.relative_to(REPO_ROOT)
-    if relative.parts[0] not in CATALOG_TREES:
+    if relative.parts[0] not in CATALOG_TREES or relative.as_posix() in WITHOUT_A_CATALOG_ENTRY:
         return frozenset()
     placed = _placed_catalog_name(config_path)
     owners = frozenset() if relative.as_posix() in NOT_HELD_TO_THEIR_DATASET else _dataset_owners(config_path)
@@ -282,6 +342,32 @@ def test_every_preset_not_held_to_its_dataset_still_needs_the_exception() -> Non
                 f"{relative}: no entry declares its dataset, or its tasksets name one that does; remove it"
             )
     assert not problems, "Entries of NOT_HELD_TO_THEIR_DATASET that are no longer needed:\n" + "\n".join(problems)
+
+
+def test_every_config_without_a_catalog_entry_still_needs_the_exception() -> None:
+    problems = []
+    for relative in sorted(WITHOUT_A_CATALOG_ENTRY):
+        path = REPO_ROOT / relative
+        if not path.is_file():
+            problems.append(f"{relative}: no such config; remove the entry")
+        elif (name := _catalog_names_by_config().get(path.resolve())) is not None:
+            problems.append(f"{relative}: `{name}`'s manifest points at it; remove the entry")
+    assert not problems, "Entries of WITHOUT_A_CATALOG_ENTRY that are no longer needed:\n" + "\n".join(problems)
+
+
+def test_every_training_set_without_a_taskset_still_needs_the_exception() -> None:
+    problems = []
+    for relative in sorted(TRAINING_SETS_WITHOUT_A_TASKSET):
+        path = REPO_ROOT / relative
+        if not path.is_file():
+            problems.append(f"{relative}: no such config; remove the entry")
+            continue
+        own = _load(path)
+        if all(dataset.get("taskset") is not None for dataset in (_datasets(own) if isinstance(own, dict) else ())):
+            problems.append(f"{relative}: every dataset names its taskset; remove the entry")
+    assert not problems, "Entries of TRAINING_SETS_WITHOUT_A_TASKSET that are no longer needed:\n" + "\n".join(
+        problems
+    )
 
 
 def test_a_preset_whose_rows_several_entries_declare_names_one_of_them() -> None:
@@ -342,6 +428,8 @@ def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
     for path in _tracked_yaml():
         if path.name == "manifest.yaml" or not (catalog_names := _owning_catalog_names(path)):
             continue
+        if path.relative_to(REPO_ROOT).as_posix() in TRAINING_SETS_WITHOUT_A_TASKSET:
+            continue
         own = _load(path)
         for dataset in _datasets(own) if isinstance(own, dict) else ():
             if dataset.get("taskset") is None:
@@ -355,6 +443,8 @@ def test_every_dataset_of_a_catalog_config_declares_its_taskset() -> None:
 def test_every_manifests_config_runs_its_taskset() -> None:
     problems = []
     for config_path, catalog_name in sorted(_catalog_names_by_config().items()):
+        if config_path.relative_to(REPO_ROOT).as_posix() in TRAINING_SETS_WITHOUT_A_TASKSET:
+            continue
         try:
             tasksets = _dataset_tasksets(_composed(config_path))
         except ConfigPathNotFoundError:
