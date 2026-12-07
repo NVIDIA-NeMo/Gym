@@ -49,7 +49,10 @@ started with.
 **Idle sandboxes.** An agent's sandbox sits idle while the agent waits on its
 model. With ``create.idle_policy`` the provider parks a sandbox that no request
 has touched for ``create.idle_timeout_s`` and brings it back before the next
-request, so an idle sandbox holds no CPU or memory on the backend.
+request, so an idle sandbox holds no CPU or memory on the backend. ``pause``
+keeps the sandbox on its node. ``suspend`` snapshots it to the backend's durable
+storage and kills it; the next request creates a sandbox from the snapshot
+wherever the backend places it.
 """
 
 import asyncio
@@ -105,7 +108,7 @@ _DIRECT_TEMPLATE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _PORT_ROUTING_MODES = ("auto", "hostname", "gateway")
 
 # What happens to an idle sandbox. See ``E2BCreateConfig.idle_policy``.
-_IDLE_POLICIES = ("never", "pause")
+_IDLE_POLICIES = ("never", "pause", "suspend")
 # How long an explicit pause() waits for in-flight requests before giving up.
 _PAUSE_DRAIN_TIMEOUT_S = 120.0
 
@@ -468,8 +471,12 @@ class E2BCreateConfig:
     # ``idle_timeout_s`` since its create or its last request. ``pause`` pauses
     # it and resumes it before the next request: it holds no CPU or memory while
     # its agent waits on a model, each idle period costs one pause and one
-    # resume, and it resumes on the node that paused it. ``never`` leaves
-    # sandboxes running until they are closed.
+    # resume, and it resumes on the node that paused it. ``suspend`` instead
+    # snapshots the sandbox to the backend's durable storage and kills it; the
+    # next request creates a sandbox from the snapshot (``create_from_snapshot``),
+    # on whichever node the backend picks, and deletes the snapshot. The Gym
+    # handle keeps its ID while the sandbox behind it changes on every restore.
+    # ``never`` leaves sandboxes running until they are closed.
     idle_policy: str = field(default="never", kw_only=True)
     idle_timeout_s: float = field(default=1.0, kw_only=True)
 
@@ -646,6 +653,19 @@ class _E2BSandboxState:
     pause_s: float = 0.0
     resumes: int = 0
     resume_s: float = 0.0
+    # Under suspend: the spec create() was given, which every restore creates
+    # the sandbox from again.
+    spec: SandboxSpec | None = None
+    # Set while suspended: the snapshot is the sandbox, which no longer runs.
+    # Implies ``parked``.
+    snapshot_id: str | None = None
+    # Snapshotted sandboxes whose kill failed; killed again after the next
+    # restore and at close.
+    orphans: list[Any] = field(default_factory=list)
+    suspends: int = 0
+    suspend_s: float = 0.0
+    restores: int = 0
+    restore_s: float = 0.0
 
 
 class E2BProvider:
@@ -861,6 +881,16 @@ class E2BProvider:
             raise RuntimeError(f"Sandbox handle {handle.sandbox_id} carries no e2b sandbox object")
         return sandbox
 
+    def _live_id(self, handle: SandboxHandle) -> str:
+        """The ID of the sandbox behind ``handle``.
+
+        Under ``idle_policy: suspend`` a restore replaces the sandbox and the handle keeps its own ID, so leases,
+        the new-sandbox grace period and the service are addressed by this one.
+        """
+        if handle.raw is not None and handle.sandbox_id in self._states:
+            return str(handle.raw.sandbox_id)
+        return handle.sandbox_id
+
     # ------------------------------------------------------------- lifecycle
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
@@ -874,7 +904,7 @@ class E2BProvider:
         handle = await self._create_sandbox(spec, template, self._create.custom_extension_params)
         if self._create.idle_policy != "never":
             self._states[handle.sandbox_id] = _E2BSandboxState(
-                ttl_s=spec.ttl_s if spec.ttl_s is not None else self._create.timeout_s
+                ttl_s=spec.ttl_s if spec.ttl_s is not None else self._create.timeout_s, spec=spec
             )
             # The first command comes after the agent's first model call; until
             # then the sandbox would hold its resources for nothing.
@@ -1224,8 +1254,11 @@ class E2BProvider:
         Under an idle policy the sandbox stays running from then on: this
         provider cannot see the other process's requests.
         """
+        if handle.sandbox_id not in self._states:
+            return {"sandbox_id": handle.sandbox_id}
         await self._keep_running(handle)
-        return {"sandbox_id": handle.sandbox_id}
+        # The sandbox behind the handle, which a restore may have replaced.
+        return {"sandbox_id": self._live_id(handle)}
 
     async def connect(self, descriptor: Mapping[str, Any]) -> SandboxHandle:
         """Attach to the sandbox described by ``descriptor``.
@@ -1358,7 +1391,9 @@ class E2BProvider:
         params.setdefault("request_timeout", sandbox.connection_config.request_timeout)
         # Resume restarts the sandbox lifetime, which is the SDK's 300 s default without a timeout.
         timeout_s = lifetime_s
-        lease = self._leases.get(handle.sandbox_id)
+        # The sandbox behind the handle, which a restore may have replaced.
+        live_id = self._live_id(handle)
+        lease = self._leases.get(live_id)
         if self._create.renew_ttl_s is not None:
             # A leased sandbox resumes with one lease, as it was created, and never past its own lifetime: a
             # process that dies after the resume must not leave it running for the full lifetime.
@@ -1366,17 +1401,25 @@ class E2BProvider:
             if lease is not None and lease.lifetime_end is not None:
                 timeout_s = min(timeout_s, lease.lifetime_end - monotonic())
         handle.raw = await e2b.AsyncSandbox.connect(
-            handle.sandbox_id,
+            live_id,
             timeout=max(1, math.ceil(timeout_s)) if timeout_s is not None else None,
             **params,
         )
-        if lease is not None and self._leases.get(handle.sandbox_id) is lease:
+        if lease is not None and self._leases.get(live_id) is lease:
             # Renewals go through the SDK object this resume returned.
             lease.sandbox = handle.raw
 
     async def status(self, handle: SandboxHandle) -> SandboxStatus:
-        e2b = _require_e2b_sdk()
         sandbox = self._sandbox(handle)
+        state = self._states.get(handle.sandbox_id)
+        if state is not None and state.snapshot_id is not None:
+            # Suspended: the sandbox lives on as a snapshot; the last one is gone.
+            return SandboxStatus.PAUSED
+        return await self._sandbox_status(sandbox, self._live_id(handle))
+
+    async def _sandbox_status(self, sandbox: Any, sandbox_id: str) -> SandboxStatus:
+        """The service's state of one SDK sandbox."""
+        e2b = _require_e2b_sdk()
         not_found = tuple(
             exc
             for exc in (getattr(e2b, "SandboxNotFoundException", None), getattr(e2b, "NotFoundException", None))
@@ -1387,7 +1430,7 @@ class E2BProvider:
             info = await sandbox.get_info(**self._request_params())
         except not_found:
             # A new sandbox the gateway cannot route yet is not known to be stopped.
-            return SandboxStatus.UNKNOWN if self._in_grace(handle.sandbox_id) else SandboxStatus.STOPPED
+            return SandboxStatus.UNKNOWN if self._in_grace(sandbox_id) else SandboxStatus.STOPPED
         except Exception:  # noqa: BLE001 - status must not raise for transient issues
             return SandboxStatus.UNKNOWN
         return {"running": SandboxStatus.RUNNING, "paused": SandboxStatus.PAUSED}.get(
@@ -1407,18 +1450,29 @@ class E2BProvider:
             # A pause or resume already sent finishes first; killing under it
             # would only collide with the transition.
             async with state.lock:
-                await self._close_sandbox(handle)
+                if state.snapshot_id is None:
+                    await self._close_sandbox(handle)
+                else:
+                    # Suspended: nothing runs; the snapshot is all that is left.
+                    await self._delete_snapshot(state.snapshot_id)
+                    state.snapshot_id = None
+                    handle.raw = None
+                await self._kill_orphans(state)
         except BaseException:
             state.closed = False
             raise
         self._states.pop(handle.sandbox_id, None)
         LOGGER.debug(
-            "e2b: closed %s after %d pauses (%.1fs) and %d resumes (%.1fs)",
+            "e2b: closed %s after %d pauses (%.1fs), %d resumes (%.1fs), %d suspends (%.1fs) and %d restores (%.1fs)",
             handle.sandbox_id,
             state.pauses,
             state.pause_s,
             state.resumes,
             state.resume_s,
+            state.suspends,
+            state.suspend_s,
+            state.restores,
+            state.restore_s,
         )
 
     async def _close_sandbox(self, handle: SandboxHandle) -> None:
@@ -1426,8 +1480,9 @@ class E2BProvider:
         sandbox = handle.raw
         if sandbox is None:
             return
-        self._leases.pop(handle.sandbox_id, None)
-        await self._stop(sandbox, handle.sandbox_id)
+        live_id = self._live_id(handle)
+        self._leases.pop(live_id, None)
+        await self._stop(sandbox, live_id)
         handle.raw = None
 
     async def _stop(self, sandbox: Any, sandbox_id: str) -> None:
@@ -1453,9 +1508,7 @@ class E2BProvider:
             return
         # The kill found nothing after the grace period: look once more.
         await asyncio.sleep(KILL_RECHECK_DELAY_S)
-        if await self.status(SandboxHandle(sandbox_id=sandbox_id, provider_name=self.name, raw=sandbox)) is (
-            SandboxStatus.RUNNING
-        ):
+        if await self._sandbox_status(sandbox, sandbox_id) is SandboxStatus.RUNNING:
             LOGGER.warning("e2b sandbox %s still runs after a kill that did not find it; killing again", sandbox_id)
             await self._kill(sandbox, not_found)
         else:
@@ -1532,6 +1585,19 @@ class E2BProvider:
         parks = [task for task in self._park_tasks if task.get_loop() is loop]
         if parks:
             await asyncio.gather(*parks, return_exceptions=True)
+        # Only this provider knows which snapshot holds which suspended
+        # sandbox, and snapshots do not expire, so delete those nobody closed.
+        suspended = [state for state in self._states.values() if state.snapshot_id is not None]
+        if suspended:
+            LOGGER.warning(
+                "e2b: provider closed with %d sandboxes suspended; deleting their snapshots", len(suspended)
+            )
+            for state in suspended:
+                if await self._delete_snapshot(state.snapshot_id):
+                    state.snapshot_id = None
+        for state in self._states.values():
+            if state.orphans:
+                await self._kill_orphans(state)
         self._leases.clear()
         if self._lease_task is not None:
             self._lease_task.cancel()
@@ -1571,10 +1637,11 @@ class E2BProvider:
             self._sandbox(handle)
             state.epoch += 1
             if state.parked:
+                action = "restored" if state.snapshot_id is not None else "resumed"
                 try:
                     await self._unpark_locked(handle, state, reason="request")
                 except Exception as exc:
-                    raise E2BResumeError(f"e2b sandbox {handle.sandbox_id} could not be resumed: {exc}") from exc
+                    raise E2BResumeError(f"e2b sandbox {handle.sandbox_id} could not be {action}: {exc}") from exc
             state.inflight += 1
         try:
             yield self._sandbox(handle)
@@ -1648,11 +1715,13 @@ class E2BProvider:
             state.parking -= 1
 
     async def _park_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> bool:
-        """Pause the sandbox; the caller holds ``state.lock`` with nothing in flight.
+        """Pause or suspend the sandbox; the caller holds ``state.lock`` with nothing in flight.
 
-        Returns whether the sandbox is now paused. An exception leaves the
+        Returns whether the sandbox is now parked. An exception leaves the
         outcome unknown, so the next request reconnects first.
         """
+        if self._create.idle_policy == "suspend":
+            return await self._suspend_locked(handle, state, reason=reason)
         loop = asyncio.get_running_loop()
         started = loop.time()
         sandbox = self._sandbox(handle)
@@ -1673,7 +1742,13 @@ class E2BProvider:
         return True
 
     async def _unpark_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> None:
-        """Reconnect to a paused sandbox with its own lifetime; the caller holds ``state.lock``."""
+        """Reconnect to a paused sandbox with its own lifetime; the caller holds ``state.lock``.
+
+        A suspended sandbox is restored from its snapshot instead.
+        """
+        if state.snapshot_id is not None:
+            await self._restore_locked(handle, state, reason=reason)
+            return
         loop = asyncio.get_running_loop()
         started = loop.time()
         await self._reconnect(handle, lifetime_s=state.ttl_s)
@@ -1686,6 +1761,130 @@ class E2BProvider:
         LOGGER.debug(
             "e2b: resumed %s (%s) in %.2fs after %.1fs paused", handle.sandbox_id, reason, elapsed, parked_for
         )
+
+    async def _suspend_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> bool:
+        """Snapshot the sandbox to durable storage, then kill it.
+
+        The caller holds ``state.lock`` with nothing in flight. Once the
+        snapshot exists it is the sandbox: a kill that fails leaves the source
+        as an orphan, killed later, rather than discarding the only copy.
+        """
+        if state.snapshot_id is not None:
+            return True
+        loop = asyncio.get_running_loop()
+        sandbox = self._sandbox(handle)
+        live_id = self._live_id(handle)
+        started = loop.time()
+        try:
+            snapshot_id = await self._snapshot_sandbox(handle, sandbox, None)
+        except BaseException:
+            # The capture may have left the sandbox paused: the next request reconnects.
+            state.parked = True
+            raise
+        snapped = loop.time()
+        state.snapshot_id = snapshot_id
+        state.parked = True
+        state.parked_at = snapped
+        state.suspends += 1
+        # The snapshot holds the sandbox now; its lease would only renew a sandbox being killed.
+        self._leases.pop(live_id, None)
+        try:
+            await self._stop(sandbox, live_id)
+        except BaseException as exc:
+            state.orphans.append(sandbox)
+            LOGGER.warning(
+                "e2b: suspended %s to snapshot %s but could not kill %s: %s",
+                handle.sandbox_id,
+                snapshot_id,
+                live_id,
+                exc,
+            )
+            if isinstance(exc, Exception):
+                return True
+            raise
+        done = loop.time()
+        state.suspend_s += done - started
+        LOGGER.debug(
+            "e2b: suspended %s (%s) to snapshot %s in %.2fs (snapshot %.2fs, kill %.2fs)",
+            handle.sandbox_id,
+            reason,
+            snapshot_id,
+            done - started,
+            snapped - started,
+            done - snapped,
+        )
+        return True
+
+    async def _restore_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> None:
+        """Create a sandbox from the snapshot, take it over, then delete the snapshot.
+
+        The sandbox is created by :meth:`create_from_snapshot` from the spec
+        create() was given, so it gets its lifetime, lease, network rules and
+        metadata again. The caller holds ``state.lock``. A failed restore keeps
+        the snapshot, so the next request tries again.
+        """
+        loop = asyncio.get_running_loop()
+        snapshot_id = state.snapshot_id
+        assert snapshot_id is not None and state.spec is not None
+        started = loop.time()
+        # Not retried: creating a sandbox is not idempotent.
+        restored = await self._create_detached(handle, snapshot_id, state.spec)
+        elapsed = loop.time() - started
+        parked_for = loop.time() - state.parked_at if state.parked_at is not None else 0.0
+        handle.raw = restored.raw
+        state.snapshot_id = None
+        state.parked = False
+        state.parked_at = None
+        state.restores += 1
+        state.restore_s += elapsed
+        LOGGER.debug(
+            "e2b: restored %s (%s) as %s from snapshot %s in %.2fs after %.1fs suspended",
+            handle.sandbox_id,
+            reason,
+            restored.sandbox_id,
+            snapshot_id,
+            elapsed,
+            parked_for,
+        )
+        # Only now: until the new sandbox existed the snapshot was the only copy.
+        await self._delete_snapshot(snapshot_id)
+        await self._kill_orphans(state)
+
+    async def _create_detached(self, handle: SandboxHandle, snapshot_id: str, spec: SandboxSpec) -> SandboxHandle:
+        """Restore in a task of its own, so a cancelled caller leaves the new sandbox to be killed, not leaked."""
+        task = asyncio.get_running_loop().create_task(self.create_from_snapshot(snapshot_id, spec))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._run_cleanup(
+                self._reap(task), f"e2b-abandoned-restore-cleanup:{handle.sandbox_id}", self._abandoned_creates
+            )
+            raise
+
+    async def _reap(self, task: asyncio.Task[SandboxHandle]) -> None:
+        try:
+            restored = await task
+        except Exception:  # noqa: BLE001 - nothing was created
+            return
+        await self._cleanup_failed_create(restored.raw, "restore cancelled")
+
+    async def _delete_snapshot(self, snapshot_id: str) -> bool:
+        """Delete a snapshot, best effort; a failure is logged with its ID."""
+        try:
+            await self.delete_snapshot(snapshot_id)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not fail the request
+            LOGGER.warning("e2b: could not delete snapshot %s: %s; it stays in storage", snapshot_id, exc)
+            return False
+        return True
+
+    async def _kill_orphans(self, state: _E2BSandboxState) -> None:
+        for sandbox in list(state.orphans):
+            try:
+                await self._stop(sandbox, str(sandbox.sandbox_id))
+            except Exception as exc:  # noqa: BLE001 - retried at the next restore or close
+                LOGGER.warning("e2b: %s still not killed: %s", sandbox.sandbox_id, exc)
+                continue
+            state.orphans.remove(sandbox)
 
     # ------------------------------------------------------------- snapshots
 
@@ -1727,9 +1926,8 @@ class E2BProvider:
             snapshot_id = getattr(info, "snapshot_id", None)
         except Exception as error:
             refused = _is_refused(error)
-            if not self._in_grace(handle.sandbox_id) and await self._gone_behind_unparsed_reply(
-                error, handle.sandbox_id
-            ):
+            live_id = self._live_id(handle)
+            if not self._in_grace(live_id) and await self._gone_behind_unparsed_reply(error, live_id):
                 raise E2BSnapshotError(
                     f"e2b sandbox {handle.sandbox_id!r} is gone and cannot be snapshotted (HTTP 404)"
                 ) from error
