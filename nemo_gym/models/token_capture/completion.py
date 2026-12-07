@@ -44,6 +44,7 @@ def completion_items(response: dict[str, Any]) -> list[dict]:
     """Describe served output without reinterpreting Chat text as reasoning."""
     if isinstance(response.get("choices"), list):
         # Keep importing capture records independent of the OpenAI client stack.
+        from nemo_gym.core.responses_api_types import NeMoGymResponseReasoningItem, NeMoGymSummary
         from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 
         # The gateway has already applied its configured reasoning conversion.
@@ -52,7 +53,18 @@ def completion_items(response: dict[str, Any]) -> list[dict]:
         converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=False)
         items = []
         for choice in response["choices"]:
-            for output in converter.postprocess_assistant_message_dict(choice["message"]):
+            message = choice["message"]
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                item = NeMoGymResponseReasoningItem(
+                    id="", type="reasoning", summary=[NeMoGymSummary(type="summary_text", text=reasoning)]
+                ).model_dump(mode="json")
+                item.pop("id")
+                items.append(item)
+                # The converter's empty-message fallback is not part of a reasoning-only reply.
+                if not any(message.get(key) for key in ("content", "tool_calls", "refusal")):
+                    continue
+            for output in converter.postprocess_assistant_message_dict(message):
                 item = output.model_dump(mode="json")
                 if item.get("type") != "function_call":
                     item.pop("id", None)
