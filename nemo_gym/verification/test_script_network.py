@@ -23,20 +23,29 @@ import re
 
 
 # What a download tool prints when it cannot resolve, connect to or open TLS to a host. An HTTP error status is an
-# answer from the host and matches none of them.
+# answer from the host and matches none of them. curl and urllib3 also run inside tests, so their errors count only
+# with _RUNNER_MISSING. uv fetches only while it builds the environment the tests would run in, so its error is enough.
 _UNREACHABLE = (
     # curl: "curl: (6) Could not resolve host: astral.sh" or
     # "curl: (35) OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to releases.astral.sh:443".
-    re.compile(r"curl: \((?:6|7|35)\) [^\n]*?(?:resolve host: |connect to |connection to )(?P<host>[\w.-]+)"),
+    (re.compile(r"curl: \((?:6|7|35)\) [^\n]*?(?:resolve host: |connect to |connection to )(?P<host>[\w.-]+)"), False),
     # uv: "Caused by: error sending request for url (https://download-r2.pytorch.org/whl/cpu/...)".
-    re.compile(r"error sending request for url \(https?://(?P<host>[\w.-]+)"),
+    (re.compile(r"error sending request for url \(https?://(?P<host>[\w.-]+)"), True),
     # urllib3, which requests, pip and huggingface_hub use: "HTTPSConnectionPool(host='huggingface.co', port=443): Max
     # retries exceeded with url: /api/models (Caused by SSLError(SSLEOFError(8, ...". A ResponseError cause is an
     # error status, so it is left out.
-    re.compile(
-        r"HTTPS?ConnectionPool\(host='(?P<host>[\w.-]+)', port=\d+\): Max retries exceeded with url: [^\n]*?"
-        r"\(Caused by (?:SSLError|NewConnectionError|NameResolutionError|ConnectTimeoutError)"
+    (
+        re.compile(
+            r"HTTPS?ConnectionPool\(host='(?P<host>[\w.-]+)', port=\d+\): Max retries exceeded with url: [^\n]*?"
+            r"\(Caused by (?:SSLError|NewConnectionError|NameResolutionError|ConnectTimeoutError)"
+        ),
+        False,
     ),
+)
+# What the shell or Python prints when the test runner a script went on to call was never installed:
+# "/tests/test.sh: line 19: uvx: command not found", "sh: pytest: not found", "No module named pytest".
+_RUNNER_MISSING = re.compile(
+    r"\b(?:uvx|uv|pytest|py\.test): (?:command )?not found$|No module named '?pytest'?$", re.MULTILINE
 )
 # What a test runner prints once it has started, at any verbosity. A test can fail on a host it cannot reach, and
 # that failure is the model's, so any of these keeps the script's verdict.
@@ -62,16 +71,26 @@ _LOCAL_HOSTS = ("localhost", "127.", "0.0.0.0")
 
 
 def unreachable_host_before_tests(output: str) -> str | None:
-    """The external host a test script failed to reach while no test ran, or ``None``.
+    """The external host a test script failed to reach while setting up its tests, or ``None``.
 
     ``output`` is the script's combined stdout and stderr. Any sign that pytest or unittest started means tests ran,
-    so the script's verdict stands. A failed connection to a local service, which the task itself may be about, is not
-    counted.
+    so the script's verdict stands. A connection error with no evidence that the tests never started (uv failing to
+    build their environment, or the test runner missing) is left to that verdict too, since a test may have printed
+    it. A failed connection to a local service, which the task itself may be about, is not counted.
     """
     text = _TERMINAL_ESCAPE.sub("", output).replace("\r", "")
     if _TESTS_STARTED.search(text):
         return None
-    matches = sorted((match for pattern in _UNREACHABLE for match in pattern.finditer(text)), key=lambda m: m.start())
+    runner_missing = _RUNNER_MISSING.search(text) is not None
+    matches = sorted(
+        (
+            match
+            for pattern, setup_only in _UNREACHABLE
+            if setup_only or runner_missing
+            for match in pattern.finditer(text)
+        ),
+        key=lambda m: m.start(),
+    )
     for match in matches:
         if not match["host"].startswith(_LOCAL_HOSTS):
             return match["host"]
