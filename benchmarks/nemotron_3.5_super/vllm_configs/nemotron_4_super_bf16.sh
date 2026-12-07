@@ -110,11 +110,12 @@ VLLM_PREFILL_ARGS=(
     --enable-prefill-batching-metrics
 )
 # @bxyu-nvidia: We set "enable_lookup": false for the Mooncake store connector because the prefill worker handles the prefix cache lookup and decode just needs to receive the transferred kv cache.
-# Match prefill's TP4 cache layout; one local DP rank per node keeps EP8 across two decode nodes.
+# TP1 decode with four local DP ranks per node forms DP8/EP8 groups across two nodes.
+# Prefill remains TP4; NIXL transfers the GDP and attention state across TP layouts.
 VLLM_DECODE_ARGS=(
     --speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${NUM_SPECULATIVE_TOKENS}}"
     --tensor-parallel-size 4
-    --data-parallel-size 2
+    --data-parallel-size 8
     --data-parallel-size-local 1
     --enable-expert-parallel
     --moe-backend flashinfer_trtllm

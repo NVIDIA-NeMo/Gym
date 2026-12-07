@@ -30,7 +30,7 @@ shared_run_warmup_env_vars:
   VLLM_PREFILL_ENGINES_PER_NODE: 1
   SEGMENT: 4
 
-num_samples_in_parallel: 256
+num_samples_in_parallel: 512
 
 gym: null
 vllm_router: null
@@ -46,8 +46,9 @@ run:
     # AGA sets this independently; keep warmup and serving on the same checkpoint.
     MODEL: ${shared_run_warmup_env_vars.MODEL}
     NUM_PREFILL_NODES: 2
-    NUM_DECODE_NODES: 2
-    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-p2d2
+    NUM_DECODE_NODES: 8
+    SEGMENT: 10
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-p2d8
     SBATCH_TIMELIMIT: "04:00:00"
   args: |
     --config responses_api_models/vllm_model/configs/vllm_model.yaml \
