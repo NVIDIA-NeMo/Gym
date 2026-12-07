@@ -41,6 +41,7 @@ class AttemptSandboxConfig(SandboxConfig):
     entrypoint: list[str] | None = None
     files: dict[str, str] = Field(default_factory=dict)
     user: str | int | None = None
+    require_image: bool = False
     only_declared_groups: bool = False
     derive_cpu_env: bool = False
     ports: list[Annotated[int, Field(ge=1, le=65535)]] = Field(default_factory=list)
@@ -48,6 +49,8 @@ class AttemptSandboxConfig(SandboxConfig):
 
     @model_validator(mode="after")
     def _explicit_network(self) -> "AttemptSandboxConfig":
+        if self.require_image and not self.image:
+            raise ValueError("This workspace requires sandbox_config.image")
         if self.network is None:
             raise ValueError("an attempt sandbox needs a network rule, such as network: model_only")
         return self

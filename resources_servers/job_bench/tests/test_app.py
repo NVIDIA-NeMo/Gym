@@ -12,8 +12,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import Request
 
+from environment_servers.job_bench import app
 from nemo_gym.verification import JudgeError
-from resources_servers.job_bench import app, dataset
+from resources_servers.job_bench import dataset
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
@@ -33,7 +34,7 @@ async def test_seed_failure_preserves_original_error_and_closes_sandbox(
     monkeypatch.setattr(app, "resolve_provider_metadata", lambda *args: {})
     monkeypatch.setattr(app, "create_provider", lambda *args: None)
     monkeypatch.setattr(app, "AsyncSandbox", lambda provider: sandbox)
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(sandbox_provider="sandbox", sandbox_config={"image": "test"})
     )
     request = Request({"type": "http", "session": {app.SESSION_ID_KEY: "session"}})
@@ -88,7 +89,7 @@ async def test_verify_collects_regular_outputs_without_runtime_links(
         download=AsyncMock(side_effect=download),
         stop=AsyncMock(side_effect=cleanup_error if cleanup_fails else None),
     )
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(
             judge_model="judge",
             judge_max_completion_tokens=32768,
@@ -126,7 +127,7 @@ async def test_verify_collects_regular_outputs_without_runtime_links(
             "total_count": 1,
         }, []
 
-    monkeypatch.setattr(app.JobBenchResourcesServer, "_judge", judge)
+    monkeypatch.setattr(app.JobBenchWorkspaces, "_judge", judge)
     request = Request({"type": "http", "session": {app.SESSION_ID_KEY: "session"}})
     body = app.JobBenchVerifyRequest(
         task_id="task",
@@ -177,7 +178,7 @@ async def test_verify_collects_regular_outputs_without_runtime_links(
         first_receipts = {path.name: path.read_bytes() for path in saved.glob("judge-receipt-*.json")}
         assert len(first_receipts) == 1
         rubrics_file.unlink()  # Replay must use the frozen rubric, not the original task directory.
-        restarted = app.JobBenchResourcesServer.model_construct(config=server.config)
+        restarted = app.JobBenchWorkspaces.model_construct(config=server.config)
         recovered = await restarted.verify(request, body)
         assert recovered.reward == 1
         assert recovered.judge_max_completion_tokens == 32768
@@ -199,7 +200,7 @@ async def test_verify_collects_regular_outputs_without_runtime_links(
             saved = server.config.artifact_root / body.artifact_id
             snapshot = (saved / "output.tar.gz").read_bytes()
             assert json.loads((saved / "result.json").read_text()) == result.model_dump(mode="json")
-            restarted = app.JobBenchResourcesServer.model_construct(config=server.config)
+            restarted = app.JobBenchWorkspaces.model_construct(config=server.config)
             assert await restarted.verify(request, body) == result
             assert len(list(saved.glob("judge-receipt-*.json"))) == 1
             assert (saved / "output.tar.gz").read_bytes() == snapshot
@@ -301,7 +302,7 @@ def test_server_passes_configured_completion_budget(monkeypatch, tmp_path: Path)
         return {"index": index, "weight": 1, "result": {"passed": True, "score": 1}}, {"api_exit_code": 0}
 
     monkeypatch.setattr(app.judge, "judge_rubric", fake_judge)
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(
             judge_model="judge",
             judge_base_url="https://judge.example",
@@ -338,7 +339,7 @@ def test_judge_retry_classification_uses_terminal_attempt(monkeypatch, tmp_path,
     rubrics = tmp_path / "rubrics.json"
     rubrics.write_text(json.dumps({"rubrics": [rubric]}))
     monkeypatch.setattr(app.judge, "judge_rubric", lambda *_: (result, debug))
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(
             judge_model="judge", judge_base_url="https://judge.example", judge_api_key="test", max_judge_workers=1
         )
@@ -371,7 +372,7 @@ def test_judge_uses_official_weighted_score(monkeypatch, tmp_path: Path) -> None
         }, {"api_exit_code": 0}
 
     monkeypatch.setattr(app.judge, "judge_rubric", fake_judge)
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(
             judge_model="grok-4.3",
             judge_base_url="https://api.x.ai/v1",
@@ -393,9 +394,7 @@ def test_empty_output_fails_without_calling_judge(monkeypatch, tmp_path: Path) -
     rubrics_file = tmp_path / "RUBRICS.json"
     rubrics_file.write_text(json.dumps({"rubrics": [{"rubric": "required", "weight": 5}]}), encoding="utf-8")
     monkeypatch.setattr(app.judge, "judge_rubric", lambda *_args: (_ for _ in ()).throw(AssertionError()))
-    server = app.JobBenchResourcesServer.model_construct(
-        config=app.JobBenchConfig.model_construct(max_judge_workers=1)
-    )
+    server = app.JobBenchWorkspaces.model_construct(config=app.JobBenchConfig.model_construct(max_judge_workers=1))
 
     scorecard, _ = server._judge(output_dir, rubrics_file)
 
@@ -477,8 +476,8 @@ async def test_grade_view_excludes_runtime_files_without_changing_archive(monkey
         ]
         return {"normalized_score": 1, "total_score": 1, "max_score": 1, "passed_count": 1, "total_count": 1}, []
 
-    monkeypatch.setattr(app.JobBenchResourcesServer, "_judge", judge)
-    server = app.JobBenchResourcesServer.model_construct(
+    monkeypatch.setattr(app.JobBenchWorkspaces, "_judge", judge)
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(artifact_root=saved.parent, judge_model="fixed")
     )
     result = await server.verify(Request({"type": "http", "session": {app.SESSION_ID_KEY: "replay"}}), body)
@@ -509,7 +508,7 @@ def test_judge_failure_is_not_scored(monkeypatch, tmp_path: Path, caplog, receip
             },
         ),
     )
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(
             judge_model="grok-4.3",
             judge_base_url="https://api.x.ai/v1",
@@ -551,7 +550,7 @@ def test_unparseable_judge_response_is_scored_as_failure(monkeypatch, tmp_path: 
             {"api_exit_code": 1, "error": "unparseable response"},
         ),
     )
-    server = app.JobBenchResourcesServer.model_construct(
+    server = app.JobBenchWorkspaces.model_construct(
         config=app.JobBenchConfig.model_construct(
             judge_model="grok-4.3",
             judge_base_url="https://api.x.ai/v1",

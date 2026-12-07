@@ -23,12 +23,12 @@ from benchmarks.skillsbench.observations import (
     verifier_exit_code,
 )
 from benchmarks.skillsbench.openhands_agent import SkillsBenchAgent, SkillsBenchLLM
+from environment_servers.harbor_general import app
+from environment_servers.harbor_general.skillsbench_app import SkillsBenchHarborTrialServer
 from nemo_gym.config import ModelServerRef
 from nemo_gym.sandbox import SandboxExecResult
 from responses_api_agents.harbor_agent.tests.test_environment import _make_environment, _provider
 from responses_api_agents.harbor_agent.tests.test_environment import _reset_fake_provider as _reset_fake_provider
-from responses_api_agents.harbor_agent_general import app
-from responses_api_agents.harbor_agent_general.skillsbench_app import SkillsBenchHarborAgent
 from responses_api_agents.harbor_agent_general.tests.test_skillsbench_config import _config
 
 
@@ -257,8 +257,8 @@ def test_host_verifier_evidence_survives_response_and_collection(tmp_path, monke
     from nemo_gym.eval.recovery.grading import grading_artifact
     from tests.helpers.recovery_evidence import SAVED_ANSWER, collect_with_score, write_job_dir
 
-    monkeypatch.setattr(SkillsBenchHarborAgent, "model_post_init", lambda self, context: None)
-    agent = SkillsBenchHarborAgent.model_construct(config=_config(opensandbox=True))
+    monkeypatch.setattr(SkillsBenchHarborTrialServer, "model_post_init", lambda self, context: None)
+    agent = SkillsBenchHarborTrialServer.model_construct(config=_config(opensandbox=True))
     body = app.HarborRunRequest(task_name="task", task_index=0, rollout_index=0, responses_create_params={"input": []})
     official = app.HarborVerifyResponse.model_validate(
         body.model_dump(by_alias=True)
@@ -274,7 +274,7 @@ def test_host_verifier_evidence_survives_response_and_collection(tmp_path, monke
             },
         }
     )
-    monkeypatch.setattr(app.HarborAgent, "success_response", lambda *args: official)
+    monkeypatch.setattr(app.HarborTrialServer, "success_response", lambda *args: official)
     trial = SimpleNamespace(
         id="trial-1",
         step_results=[],

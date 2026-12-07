@@ -1,5 +1,7 @@
 # Workspace-Bench resources server
 
+The Environment Server creates and closes the task workspace. The public Resources Server routes seed, grading and recovery to that owner. Dataset files, grader credentials and saved artifacts must be available on the Environment Server host.
+
 Gives each task a sandbox with its input files in `/workspace/input`. After the agent runs, a separate judge sandbox
 runs the pinned upstream agent-as-a-judge on `/workspace/output`. Reward is passed rubrics over total rubrics.
 

@@ -1563,7 +1563,10 @@ the check."""
         for agent in self._agent_instances(config):
             package = WORKSPACE_TRIAL_PACKAGES.get(agent.agent_type)
             profile = agent.server_config
-            if package is None or profile.get("entrypoint") != "app.py" or profile.get("workspace_environment"):
+            entrypoints = (
+                {"app.py", "skillsbench_app.py"} if agent.agent_type == "harbor_agent_general" else {"app.py"}
+            )
+            if package is None or profile.get("entrypoint") not in entrypoints or profile.get("workspace_environment"):
                 continue
             if agent.agent_type == "mini_swe_agent" and not profile.get("env"):
                 continue
@@ -1730,12 +1733,20 @@ the check."""
             if not isinstance(instance, DictConfig):
                 continue
             for kind, resource in (instance.get("resources_servers") or {}).items():
-                if not resource.get("sandbox_provider"):
+                if resource.get("workspace_environment"):
+                    continue
+                if not resource.get("sandbox_provider") and kind != "vision2code":
                     continue
                 if kind == "partner_if" and resource.get("entrypoint") == "swe_app.py":
                     package, entrypoint = "partner_if_swe", "app.py"
+                elif kind == "gdp_pdf" and resource.get("entrypoint") == "sandbox_app.py":
+                    package, entrypoint = "gdp_pdf", "app.py"
                 elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "opencode_search", "app.py"
+                elif (
+                    kind in {"job_bench", "workspace_bench", "vision2code"} and resource.get("entrypoint") == "app.py"
+                ):
+                    package, entrypoint = kind, "app.py"
                 elif kind in variants and resource.get("entrypoint") == "app.py":
                     package, entrypoint = "swe_repository", f"{kind}.py"
                 else:
@@ -1749,7 +1760,7 @@ the check."""
                     for key, value in settings.items()
                     if key not in {"host", "port", "datasets", "allowed_agents", "description", "verified"}
                 }
-                public_keys = public
+                public_keys = public | {"preparation"} if kind == "vision2code" else public
                 if kind == "opencode_search":
                     cache_keys = {key for key in settings if key.startswith("exa_")}
                     public_keys = public | cache_keys
@@ -1870,6 +1881,7 @@ the check."""
         resources = {}
         workspace_checkpoints = set()
         nested_terminal = {}
+        visual_profiles = {}
         for name, value in config.items_ex(resolve=False):
             if not isinstance(value, DictConfig):
                 continue
@@ -1880,6 +1892,31 @@ the check."""
                 if backend:
                     nested_terminal[name] = backend.get("name")
             block = entries.get("terminal_bench_2_1")
+            visual_package = next(
+                (
+                    key
+                    for key in ("aga_visual_tasks", "agentic_mme", "visual_coding_opencode", "chartography")
+                    if key in entries
+                ),
+                None,
+            )
+            visual = entries.get(visual_package) if visual_package else None
+            if isinstance(visual, DictConfig):
+                if visual.get("sandbox_provider"):
+                    resources[name] = visual
+                    visual_profiles[name] = visual_package
+                else:
+                    if visual.get("sandbox_network_access", "inherit") != "inherit":
+                        raise ConfigError(f"{name}: restricted workspace egress requires sandbox_provider")
+                    with open_dict(visual):
+                        for key in (
+                            "sandbox_provider",
+                            "sandbox_config",
+                            "sandbox_workdir",
+                            "sandbox_network_access",
+                            "sandbox_model_server",
+                        ):
+                            visual.pop(key, None)
             classic = entries.get("swebench")
             if block is None and isinstance(classic, DictConfig) and classic.get("sandbox_provider"):
                 pairings = bindings.get(name, [])
@@ -1912,6 +1949,46 @@ the check."""
                     environment.import_resources_workspace_checkpoints = True
                     if resource.get("sandbox_checkpoint"):
                         environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
+                if name in visual_profiles:
+                    spec = dict(resource.get("sandbox_config") or {})
+                    existing = environment.get("sandbox_config")
+                    spec["require_image"] = True
+                    if existing is not None:
+                        with open_dict(existing):
+                            existing.require_image = True
+                    spec["workdir"] = resource.get("sandbox_workdir", "/workspace")
+                    spec["network"] = resource.get("sandbox_network_access", "inherit")
+                    if visual_profiles[name] == "aga_visual_tasks":
+                        spec["image"] = resource.get("sandbox_image") or spec.get("image")
+                        spec["network"] = "model_only"
+                        spec["model_server"] = resource.get("model_server", "policy_model")
+                    elif spec["network"] in {"model_only", "model_and_tools"}:
+                        model = (resource.get("sandbox_model_server") or {}).get("name")
+                        if not model:
+                            raise ConfigError(f"{name}: a restricted workspace needs sandbox_model_server")
+                        spec["model_server"] = model
+                        if spec["network"] == "model_and_tools":
+                            if visual_profiles[name] != "agentic_mme" or not resource.get("expose_tools_over_mcp"):
+                                raise ConfigError(f"{name}: model_and_tools needs expose_tools_over_mcp")
+                            spec["tool_servers"] = [name]
+                    if (
+                        existing is not None
+                        and spec["network"] != "inherit"
+                        and (
+                            existing.get("network") != spec["network"]
+                            or existing.get("model_server") != spec["model_server"]
+                            or existing.get("allowed_hosts")
+                            or list(existing.get("tool_servers") or []) != spec.get("tool_servers", [])
+                        )
+                    ):
+                        raise ConfigError(f"{name}: the environment must enforce the visual profile's egress")
+                    if existing is None:
+                        deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
+                        cleanup = environment.get("cleanup_timeout_seconds", 180)
+                        spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
+                        environment.sandbox_config = spec
+                        environment.sandbox_provider = resource.sandbox_provider
+                    continue
                 if environment.get("sandbox_config") is None:
                     spec = dict(resource.get("sandbox_config") or {})
                     spec.pop("image_rewrites", None)
@@ -1924,8 +2001,16 @@ the check."""
                     spec["ttl_s"] = max(spec.get("ttl_s") or 0, deadline + cleanup + 1)
                     environment.sandbox_provider = resource.sandbox_provider
                     environment.sandbox_config = spec
-        for resource in resources.values():
+        for resource_name, resource in resources.items():
             with open_dict(resource):
+                if resource_name in visual_profiles:
+                    if visual_profiles[resource_name] == "aga_visual_tasks":
+                        resource.pop("sandbox_image", None)
+                        resource.pop("model_server", None)
+                    else:
+                        resource.workspace_enabled = True
+                    for key in ("sandbox_workdir", "sandbox_model_server", "sandbox_network_access"):
+                        resource.pop(key, None)
                 spec = resource.pop("sandbox_config", {})
                 if spec.get("image_rewrites"):
                     resource.image_rewrites = spec.image_rewrites
@@ -1942,6 +2027,7 @@ the check."""
             for agent in self._agent_instances(config)
             if agent.agent_type
             in {
+                "langchain_deepagents_agent",
                 "pool_agent",
                 "openclaw_agent",
                 "hermes_agent",
@@ -1975,6 +2061,8 @@ the check."""
                     continue
                 legacy = agent.agent_type in {"pi_sandboxed_agent", "opencode_sandboxed_agent"}
                 profile = agent.server_config
+                if agent.agent_type == "langchain_deepagents_agent" and profile.get("tool_profile") != "builtin":
+                    raise ConfigError(f"{agent.name}: sandbox_provider requires tool_profile=builtin")
                 if agent.agent_type == "opencode_sandboxed_agent":
                     # These host judges can seed a legacy relay without allocating their own sandbox.
                     reference = (profile.get("resources_server") or {}).get("name")
@@ -2067,6 +2155,7 @@ the check."""
                         + 600,
                     )
                 elif agent.agent_type in {
+                    "langchain_deepagents_agent",
                     "pool_agent",
                     "cline_agent",
                     "copilot_agent",
@@ -2075,6 +2164,12 @@ the check."""
                     "browsecomp_agent",
                 }:
                     setup_key, setup_default, run_key, run_default = {
+                        "langchain_deepagents_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            12600,
+                        ),
                         "pool_agent": ("setup_timeout", 900, "timeout", 900),
                         "cline_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
                         "copilot_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),

@@ -21,11 +21,13 @@ def load(recipe: str):
     _, configs = parser.load_extra_config_paths([str(BENCHMARKS / f"{recipe}.yaml")])
     config = OmegaConf.merge(*configs, {"policy_model_name": "served-policy-model"})
     parser._recursively_swap_keys(config)
+    parser.place_workspace_servers(config)
     return config
 
 
 @pytest.mark.parametrize("recipe", ["opencode", "opencode_server_tools"])
-def test_the_lent_sandbox_outlives_the_episode(recipe: str) -> None:
+def test_the_lent_sandbox_outlives_the_episode(recipe: str, monkeypatch) -> None:
+    monkeypatch.setenv("AGENTIC_MME_SANDBOX_IMAGE", "image-fixture")
     config = load(recipe)
     environment = SingleAgentTurnLegacyEnvironmentServerConfig(
         **{
@@ -42,7 +44,13 @@ def test_the_lent_sandbox_outlives_the_episode(recipe: str) -> None:
     agent = OmegaConf.to_container(config.agentic_mme_opencode_agent.responses_api_agents.opencode_agent, resolve=True)
 
     deadline = environment.default_episode_timeout_seconds
-    ttl = resources["sandbox_config"]["ttl_s"]
+    assert resources["workspace_enabled"] and "sandbox_provider" not in resources
+    assert environment.sandbox_provider == "sandbox"
+    spec = environment.sandbox_config
+    assert spec.image == "image-fixture" and spec.model_server == "policy_model"
+    assert spec.network == ("model_only" if recipe == "opencode" else "model_and_tools")
+    assert spec.tool_servers == ([] if recipe == "opencode" else ["agentic_mme"])
+    ttl = spec.ttl_s
     # The resources session expires with the sandbox, so a verify after the TTL is masked as a lost session.
     assert deadline is not None and deadline + environment.cleanup_timeout_seconds + MARGIN_S <= ttl
     # OpenCode's own timeout and the session close fit inside the episode, with room for the seed and the judge.

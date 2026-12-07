@@ -12,8 +12,9 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException, Request
 
+from environment_servers.workspace_bench import app
 from nemo_gym.verification import JudgeError
-from resources_servers.workspace_bench import app, dataset
+from resources_servers.workspace_bench import dataset
 
 
 @pytest.mark.parametrize(
@@ -66,7 +67,7 @@ async def test_verify_collects_files_without_runtime_links(monkeypatch, tmp_path
         download=AsyncMock(side_effect=download),
         stop=AsyncMock(side_effect=cleanup_error if cleanup_fails else None),
     )
-    server = app.WorkspaceBenchResourcesServer.model_construct(
+    server = app.WorkspaceBenchWorkspaces.model_construct(
         config=app.WorkspaceBenchConfig.model_construct(
             judge_model="judge",
             artifact_root=tmp_path / "saved" if mode != "temporary" else None,
@@ -146,7 +147,7 @@ async def test_verify_collects_files_without_runtime_links(monkeypatch, tmp_path
             raise judge_error
         return rubrics, {}
 
-    monkeypatch.setattr(app.WorkspaceBenchResourcesServer, "_judge", judge)
+    monkeypatch.setattr(app.WorkspaceBenchWorkspaces, "_judge", judge)
     body = app.WorkspaceBenchVerifyRequest(
         task_id="task",
         task_dir=str(tmp_path),
@@ -206,7 +207,7 @@ async def test_verify_collects_files_without_runtime_links(monkeypatch, tmp_path
         assert json.loads(next(iter(first_receipts.values())))["judge"]["error"] == "judge interrupted"
         (tmp_path / "metadata.json").unlink()
         original.unlink()
-        restarted = app.WorkspaceBenchResourcesServer.model_construct(config=server.config)
+        restarted = app.WorkspaceBenchWorkspaces.model_construct(config=server.config)
         recovered = await restarted.verify(request, body)
         assert recovered.reward == 1
         assert recovered.grading_protocol == "workspace-frozen-inputs-v1"
@@ -230,7 +231,7 @@ async def test_verify_collects_files_without_runtime_links(monkeypatch, tmp_path
             saved = server.config.artifact_root / body.artifact_id
             snapshot = (saved / "workspace.tar.gz").read_bytes()
             assert json.loads((saved / "result.json").read_text()) == result.model_dump(mode="json")
-            restarted = app.WorkspaceBenchResourcesServer.model_construct(config=server.config)
+            restarted = app.WorkspaceBenchWorkspaces.model_construct(config=server.config)
             assert await restarted.verify(request, body) == result
             assert len(list(saved.glob("judge-receipt-*.json"))) == 1
             assert (saved / "workspace.tar.gz").read_bytes() == snapshot
@@ -291,7 +292,7 @@ async def test_seed_installs_native_harness_skills(monkeypatch, tmp_path, caplog
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {})
     monkeypatch.setattr(app, "create_provider", lambda _: "provider")
     monkeypatch.setattr(app, "AsyncSandbox", lambda _: sandbox)
-    server = app.WorkspaceBenchResourcesServer.model_construct(
+    server = app.WorkspaceBenchWorkspaces.model_construct(
         config=app.WorkspaceBenchConfig.model_construct(
             sandbox_provider="sandbox", sandbox_config={"image": "runtime"}
         )
@@ -341,7 +342,7 @@ async def test_seed_installs_native_harness_skills(monkeypatch, tmp_path, caplog
 
 
 async def test_shutdown_stops_open_sandboxes_and_cleans_frozen_reference_directories(caplog):
-    server = app.WorkspaceBenchResourcesServer.model_construct(config=app.WorkspaceBenchConfig.model_construct())
+    server = app.WorkspaceBenchWorkspaces.model_construct(config=app.WorkspaceBenchConfig.model_construct())
     directories = {session_id: tempfile.TemporaryDirectory() for session_id in ("open", "stuck")}
     sandboxes = {
         "open": SimpleNamespace(stop=AsyncMock()),
@@ -366,7 +367,7 @@ async def test_judge_uses_isolated_upstream_evaluator(
     (tmp_path / "metadata.json").write_text(json.dumps({"__metadata_path": str(tmp_path / "metadata.json")}))
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "reference.txt").write_text("original reference")
-    server = app.WorkspaceBenchResourcesServer.model_construct(
+    server = app.WorkspaceBenchWorkspaces.model_construct(
         config=app.WorkspaceBenchConfig.model_construct(
             judge_base_url="https://judge.example",
             judge_api_key="test",

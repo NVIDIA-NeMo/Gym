@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import TypeVar
 
 from PIL import Image
-from pydantic import BaseModel, Field, JsonValue
+from pydantic import JsonValue
 
 from nemo_gym.sandbox import AsyncSandbox, SandboxSpec
+from resources_servers.vision2code.models import RenderResult
 
 
 MAX_BYTES = 32 * 1024 * 1024
@@ -30,15 +31,6 @@ ISOLATED = (
     "MPLBACKEND=Agg MPLCONFIGDIR=/workspace/.matplotlib OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "
 )
 UNSHARE = "/usr/bin/unshare --user --map-current-user --net --pid --fork --kill-child --mount-proc "
-
-
-class RenderResult(BaseModel):
-    status: str = "infrastructure_failure"
-    diagnostics: dict[str, JsonValue] = Field(default_factory=dict)
-    timings: dict[str, float] = Field(default_factory=dict)
-    width: int | None = None
-    height: int | None = None
-    dimension_mismatch: bool | None = None
 
 
 class InfrastructureError(RuntimeError):
@@ -182,7 +174,7 @@ async def render(
     try:
         # Enroot inherits these at provider construction. Cluster defaults often
         # mount $HOME, which must not expose references or credentials.
-        profile = Path(__file__).with_name("enroot").resolve()
+        profile = Path(__file__).resolve().parents[2] / "resources_servers/vision2code/enroot"
         environment = {
             "ENROOT_MOUNT_HOME": "no",
             "ENROOT_REMAP_ROOT": "no",
@@ -220,7 +212,9 @@ async def render(
         await finish_task(asyncio.create_task(sandbox.start()))
         result.timings["startup_s"] = time.perf_counter() - started
         await sandbox.upload(code_path, "/workspace/code.py")
-        await sandbox.upload(Path(__file__).with_name("launcher.py"), "/workspace/launcher.py")
+        await sandbox.upload(
+            Path(__file__).resolve().parents[2] / "resources_servers/vision2code/launcher.py", "/workspace/launcher.py"
+        )
         # This also probes network/PID namespace creation: a failed unshare never
         # reaches Python. A separate /bin/true probe would repeat the same exec.
         mount_check = (

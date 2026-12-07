@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from environment_servers.harbor_trial.app import HarborTrialConfig, HarborTrialServer
+from nemo_gym.agents.workspace_trial import WorkspaceTrialAgentConfig
 from nemo_gym.config import AggregateMetricsRequest
 from nemo_gym.core import (
     ModelCallSampling,
@@ -30,11 +32,8 @@ from nemo_gym.core import (
     RequestFailureLog,
     encode_model_sampling,
 )
-from responses_api_agents.harbor_agent.app import (
-    HarborAgent,
-    HarborAgentConfig,
-    HarborRunRequest,
-)
+from responses_api_agents.harbor_agent.app import HarborAgent
+from responses_api_agents.harbor_agent.models import HarborRunRequest
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
 
 
@@ -236,7 +235,7 @@ TRAJECTORY_NO_TOKEN_DETAILS = _make_trajectory(
 # ---------------------------------------------------------------------------
 
 
-def _make_server(**config_overrides) -> HarborAgent:
+def _make_server(**config_overrides) -> HarborTrialServer:
     """Create Harbor agent server with test defaults."""
     defaults: Dict[str, Any] = dict(
         name="harbor_agent",
@@ -251,12 +250,23 @@ def _make_server(**config_overrides) -> HarborAgent:
         harbor_jobs_dir="/tmp/harbor_jobs",
     )
     defaults.update(config_overrides)
-    config = HarborAgentConfig(**defaults)
-    return HarborAgent.model_construct(
+    config = HarborTrialConfig(**defaults)
+    return HarborTrialServer.model_construct(
         config=config,
         server_client=MagicMock(),
         sem=Semaphore(config.concurrency),
     )
+
+
+def _public_agent() -> HarborAgent:
+    config = WorkspaceTrialAgentConfig(
+        name="public",
+        host="localhost",
+        port=1,
+        entrypoint="app.py",
+        workspace_environment={"type": "environment_servers", "name": "harbor_owner"},
+    )
+    return HarborAgent.model_construct(config=config, server_client=MagicMock())
 
 
 def _make_run_request(instance_id="scientific::test_task_123", **kwargs) -> HarborRunRequest:
@@ -283,10 +293,10 @@ def _harbor_run_mocks(
 ):
     """Patch external deps and wire up mocks for HarborAgent.run()."""
     with (
-        patch("responses_api_agents.harbor_agent.app.get_global_config_dict") as mock_gc,
-        patch("responses_api_agents.harbor_agent.app.runner_ray_remote") as mock_ray,
+        patch("environment_servers.harbor_trial.app.get_global_config_dict") as mock_gc,
+        patch("environment_servers.harbor_trial.app.runner_ray_remote") as mock_ray,
         patch("asyncio.to_thread") as mock_to_thread,
-        patch.object(HarborAgent, "_build_job_config", return_value={"job_name": "mock_job"}),
+        patch.object(HarborTrialServer, "_build_job_config", return_value={"job_name": "mock_job"}),
     ):
         mock_gc.return_value = _GLOBAL_CONFIG
 
@@ -328,10 +338,7 @@ def _harbor_run_mocks(
 
 class TestApp:
     def test_setup_webserver_registers_aggregate_metrics_route(self):
-        # Regression test: HarborAgent.setup_webserver() replaces (rather than extends)
-        # SimpleResponsesAPIAgent.setup_webserver(), so /aggregate_metrics must be
-        # re-registered explicitly or ng_collect_rollouts's post-collection call 404s.
-        server = _make_server()
+        server = _public_agent()
         app = server.setup_webserver()
         route_paths = {route.path for route in app.routes}
         assert "/aggregate_metrics" in route_paths
@@ -341,7 +348,7 @@ class TestApp:
     async def test_aggregate_metrics_uses_default_reward_aggregation(self):
         # HarborAgent doesn't override compute_metrics/get_key_metrics, so this exercises
         # the inherited AggregateMetricsMixin default: mean/max/min/median/std over `reward`.
-        server = _make_server()
+        server = _public_agent()
         request = AggregateMetricsRequest(
             verify_responses=[
                 {"reward": 1.0, "_ng_task_index": 0, "_ng_rollout_index": 0},
@@ -363,7 +370,7 @@ class TestApp:
 
         with _harbor_run_mocks(trajectory=DEFAULT_TRAJECTORY):
             await server.run(request)
-            api_base = HarborAgent._build_job_config.call_args.args[3]
+            api_base = HarborTrialServer._build_job_config.call_args.args[3]
 
         segment = f"/ng-sampling/{encode_model_sampling(sampling)}" if sampled else ""
         assert api_base == f"http://policy-host:9000{segment}/v1"
@@ -568,7 +575,7 @@ class TestApp:
         ],
     )
     def test_extract_model_name(self, model_name, expected) -> None:
-        assert HarborAgent._extract_model_name(model_name) == expected
+        assert HarborTrialServer._extract_model_name(model_name) == expected
 
     def test_path_sanitization(self) -> None:
         server = _make_server()
@@ -647,6 +654,21 @@ class TestApp:
         assert config["datasets"][0]["version"] == "2.0"
         assert config["datasets"][0]["task_names"] == ["fix-git"]
 
+    def test_builtin_backend_releases_its_workspace(self):
+        job = dict(
+            dataset_alias="scientific",
+            task_name="fixture",
+            model_name="fixture",
+            api_base="http://policy/v1",
+            job_name="check",
+            jobs_dir=Path("/tmp/jobs"),
+        )
+        server = _make_server(harbor_environment_type="gke", harbor_no_delete=True)
+        assert server._build_job_config(**job)["environment"]["delete"] is True
+        server = _make_server(harbor_environment_type="docker", harbor_environment_kwargs={"keep_containers": True})
+        with pytest.raises(ValueError, match="disable keep_containers"):
+            server._build_job_config(**job)
+
     def test_build_job_config_harbor_no_delete(self) -> None:
         pytest.importorskip("harbor")
         server = _make_server(harbor_no_delete=True, harbor_environment_type="docker")
@@ -679,14 +701,14 @@ class TestApp:
         ],
     )
     def test_parse_instance_id(self, instance_id: str, expected_alias: str, expected_task: str) -> None:
-        alias, task = HarborAgent._parse_instance_id(instance_id)
+        alias, task = HarborTrialServer._parse_instance_id(instance_id)
         assert alias == expected_alias
         assert task == expected_task
 
     @pytest.mark.parametrize("instance_id", ["", "scientific", "::task", "scientific::"])
     def test_parse_instance_id_rejects_invalid_values(self, instance_id: str) -> None:
         with pytest.raises(ValueError, match="instance_id must be in the form"):
-            HarborAgent._parse_instance_id(instance_id)
+            HarborTrialServer._parse_instance_id(instance_id)
 
 
 # ===========================================================================
@@ -999,7 +1021,7 @@ class TestLLMClientTeardown:
 
 def test_startup_logs_the_deprecation_notice(caplog) -> None:
     """The server says on startup that it is deprecated, where its replacement lives, and that users need not act yet."""
-    server = _make_server()
+    server = _public_agent()
     with caplog.at_level("WARNING", logger="responses_api_agents.harbor_agent.app"):
         server.model_post_init(None)
     notices = {record.getMessage() for record in caplog.records if "deprecated" in record.getMessage()}
@@ -1011,4 +1033,3 @@ def test_startup_logs_the_deprecation_notice(caplog) -> None:
     assert "docs.nvidia.com" not in notice
     # Users of the built-in benchmarks did not pick this agent, so the notice says no action is needed yet.
     assert "no action is needed" in notice
-    assert server.sem is not None
