@@ -41,7 +41,7 @@ opencode_sandboxed_agent:
       remote_opencode_binary_path: null
       local_ripgrep_binary_path: ${oc.env:LOCAL_RIPGREP_BINARY_PATH,/lustre/fs1/portfolios/nemotron/projects/nemotron_evals_dev/users/bxyu/Gym/results/rg}
       ripgrep_upload_concurrency: 1024
-      # cache_prompt_date is an opencode_agent-only option.
+      cache_prompt_date: true
       opencode_config:
         compaction:
           auto: false
@@ -86,6 +86,9 @@ swe_next_opencode_sandboxed_agent:
 deepswe_external1_opencode_sandboxed_agent:
   responses_api_agents:
     opencode_sandboxed_agent:
+      # The resources server blocks internet egress, so the download installer cannot run here.
+      remote_opencode_install_script_path: /mnt/s3-data/data/harness/opencode/install.sh
+      remote_opencode_binary_path: /mnt/s3-data/data/harness/opencode/linux-x64/1.17.11/opencode
       # This pairing overrides the base agent's timeout.
       sandbox_timeout: 3600
       datasets: []

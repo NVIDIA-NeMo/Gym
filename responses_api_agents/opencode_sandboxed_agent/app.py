@@ -19,6 +19,7 @@ import binascii
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import sys
@@ -31,12 +32,13 @@ from pathlib import Path
 from random import uniform
 from shlex import quote
 from tempfile import TemporaryDirectory
-from time import monotonic, time
+from time import monotonic, perf_counter, time
 from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
 from uuid import uuid4
 
 from fastapi import Request
+from numpy import percentile
 from openai.types.responses import ResponseInputTextParam
 from pydantic import ConfigDict, Field, FilePath
 
@@ -564,6 +566,10 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     remote_opencode_binary_path: Optional[str] = None
     remote_opencode_musl_binary_path: Optional[str] = None
     local_ripgrep_binary_path: FilePath | None = None
+    cache_prompt_date: bool = Field(
+        default=False,
+        description="Keep OpenCode's first rendered environment date for the runtime, including subagent calls.",
+    )
     ripgrep_upload_concurrency: int = Field(
         default=2, gt=0, description="Maximum concurrent ripgrep uploads per agent-server worker."
     )
@@ -735,6 +741,9 @@ class OpenCodeSandboxedAgentVerifyResponse(BaseVerifyResponse):
     opencode_run_stdout: str
     opencode_run_stderr: str
     opencode_finished: bool
+    opencode_runtime: float = Field(
+        description="Wall-clock seconds awaiting the sandbox install-and-run command, excluding export and verification."
+    )
     opencode_export_found: bool
     opencode_exit_code: Optional[int] = None
     opencode_error_type: Optional[str] = None
@@ -796,6 +805,28 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
     config: OpenCodeSandboxedAgentConfig
     # The harness runs inside the task sandbox and calls the model server from there.
     calls_model_from_sandbox: ClassVar[bool] = True
+
+    def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
+        """Summarize measured command runtimes in seconds across scored rollouts."""
+        runtimes = [
+            value
+            for task in tasks
+            for rollout in task
+            if isinstance(value := rollout.get("opencode_runtime"), (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value >= 0
+        ]
+        metrics = super().compute_metrics(tasks)
+        if runtimes:
+            metrics.update({f"p{p}/opencode_runtime": float(percentile(runtimes, p)) for p in (50, 90)})
+        return metrics
+
+    def get_key_metrics(self, agent_metrics: dict[str, Any]) -> dict[str, Any]:
+        """Include runtime percentiles alongside the default headline metrics."""
+        return super().get_key_metrics(agent_metrics) | {
+            key: agent_metrics[key] for key in ("p50/opencode_runtime", "p90/opencode_runtime") if key in agent_metrics
+        }
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
@@ -975,7 +1006,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             if not local.is_file():
                 raise FileNotFoundError(f"opencode plugin not found: {local}")
             uploads.append((local, f"/tmp/nemo-gym-plugin-{name}"))
-        policy_plugins = []
+        policy_plugins = ["cached-date.js"] if self.config.cache_prompt_date else []
         if self.config.output_token_policy == "remaining_context":
             policy_plugins.append("remaining-context.js")
         if self.config.tool_servers:
@@ -1518,6 +1549,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             print("Starting OpenCode (runtime configuration omitted to protect credentials)", file=sys.stderr)
 
         run_error_type = None
+        run_started = perf_counter()
         exec_started = monotonic()
         try:
             result = await sandbox.exec(
@@ -1550,6 +1582,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 "opencode_run_stderr": str(exc),
                 "opencode_export_found": False,
                 "opencode_finished": False,
+                "opencode_runtime": perf_counter() - run_started,
                 "_ng_agent_observations": AgentObservationBundle(
                     source="opencode",
                     records=(
@@ -1595,6 +1628,8 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 operation="opencode.execute",
                 stage="agent",
             ) from error
+        finally:
+            opencode_runtime = perf_counter() - run_started
 
         if (
             result.error_type is None
@@ -1722,7 +1757,9 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 boundary="harness",
                 failure_kind=AGENT_ROUTE_FAILED,
                 operation="opencode.session_list",
-                failure_reason=command_failure_reason("Failed to list OpenCode sessions", session_list_result),
+                failure_reason=command_failure_reason("Failed to list OpenCode sessions", session_list_result)
+                + "; "
+                + command_failure_reason("Preceding OpenCode install-and-run command", result),
             )
         try:
             session_id = _extract_opencode_session_id(session_list_result.stdout or "")
@@ -1741,6 +1778,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 "opencode_run_stderr": result.stderr or "",
                 "opencode_export_found": False,
                 "opencode_finished": opencode_finished,
+                "opencode_runtime": opencode_runtime,
                 "opencode_attachment_count": len(attachments),
                 "opencode_session_list_error": reason,
             }
@@ -1999,6 +2037,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
             "opencode_run_stderr": result_stderr,
             "opencode_export_found": opencode_export_found,
             "opencode_finished": opencode_finished,
+            "opencode_runtime": opencode_runtime,
             "opencode_plugins_loaded": plugins_loaded,
             # Terminal reason the turn-budget plugin reported, if any. Stock emits nothing here,
             # so an empty string means the run ended some other way (answered, or infra failure).

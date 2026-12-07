@@ -13,6 +13,8 @@ opencode_sandboxed_agent:
       # The release this deprecated agent's plugins and capture were checked on; the code default follows
       # opencode_agent's (OPENCODE_VERSION in responses_api_agents/opencode_agent/runtime.py).
       opencode_version: 1.17.11
+      # Pin the first system-prompt environment date for the runtime, independently of token capture.
+      cache_prompt_date: false
 
       debug: false
 

@@ -32,10 +32,10 @@ from unittest.mock import AsyncMock, MagicMock, call
 import anyio
 from fastapi import Request
 from pydantic import ValidationError
-from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
+from pytest import LogCaptureFixture, MonkeyPatch, approx, fixture, mark, raises
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import AggregateMetricsRequest, ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     PROVIDER_IO_TIMEOUT,
     PROVIDER_OOM_KILLED,
@@ -97,6 +97,87 @@ def sandbox_oom(reason: str, *, sandbox_id: str = "task-5") -> NgFailureEvent:
 
 
 class TestOpenCodeSandboxedAgent:
+    async def test_aggregate_runtime_percentiles_use_individual_rollouts(self) -> None:
+        server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
+        result = await server.aggregate_metrics(
+            AggregateMetricsRequest(
+                verify_responses=[
+                    {
+                        "_ng_task_index": task,
+                        "_ng_rollout_index": repeat,
+                        "reward": 0.0 if failed else 1.0,
+                        "opencode_failed": failed,
+                        "opencode_runtime": runtime,
+                    }
+                    for task, repeat, runtime, failed in [
+                        (0, 0, 10.0, False),
+                        (0, 1, 20.0, False),
+                        (1, 0, 100.0, True),
+                    ]
+                ]
+                + [{"_ng_task_index": 2, "reward": 1.0}]
+            )
+        )
+        for metrics in (result.agent_metrics, result.key_metrics):
+            assert metrics["p50/opencode_runtime"] == 20.0
+            assert metrics["p90/opencode_runtime"] == approx(84.0)
+        assert "mean/reward" in result.key_metrics
+
+    @mark.parametrize("runtimes", [[], [None, True, -1, float("nan"), float("inf"), "10"]])
+    def test_runtime_percentiles_omit_unmeasured_values(self, runtimes) -> None:
+        server = OpenCodeSandboxedAgent(config=self._create_config(), server_client=MagicMock(spec=ServerClient))
+        tasks = [[{"opencode_runtime": value} for value in runtimes]]
+        assert server.compute_metrics(tasks) == {}
+        tasks[0].append({"opencode_runtime": 0.0})
+        assert server.compute_metrics(tasks) == {"p50/opencode_runtime": 0.0, "p90/opencode_runtime": 0.0}
+
+    @mark.parametrize("failure", ["exit", "timeout", "exception"])
+    async def test_runtime_includes_failed_execution_but_excludes_export(
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, failure: str
+    ) -> None:
+        config = self._create_config()
+        config.artifacts_dir = str(tmp_path)
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+        sandbox = self._mock_sandbox(monkeypatch, server)
+        elapsed = 100.0
+
+        async def execute(*, command, timeout_s, env=None):
+            nonlocal elapsed
+            if "opencode run --title" in command:
+                elapsed += 12.5
+                if failure == "exception":
+                    raise TimeoutError("execution timed out")
+                return SimpleNamespace(
+                    stdout="Shell: bash",
+                    stderr="",
+                    return_code=1 if failure == "exit" else None,
+                    error_type="timeout" if failure == "timeout" else None,
+                )
+            elapsed += 50.0
+            if "session list" in command:
+                return SimpleNamespace(stdout='[{"id":"session-id"}]', stderr="", return_code=0, error_type=None)
+            return SimpleNamespace(stdout="", stderr="", return_code=0, error_type=None)
+
+        sandbox.exec = AsyncMock(side_effect=execute)
+        monkeypatch.setattr(app_module, "perf_counter", lambda: elapsed)
+        terminated = AsyncMock()
+        monkeypatch.setattr(server, "_confirm_agent_terminated", terminated)
+        request = self._responses_request()
+        body = NeMoGymResponseCreateParamsNonStreaming(input=[{"role": "user", "content": "Solve"}])
+        if failure == "exception":
+            # Main treats an unknown execution outcome as infrastructure failure, not a scored partial run.
+            with raises(NgFailureEvent, match="opencode.execute failed"):
+                await server.responses(request, body)
+            assert "" not in server._sandbox_id_to_run_result
+            return
+        await server.responses(request, body)
+        run_result = server._sandbox_id_to_run_result[""]
+        assert run_result["opencode_runtime"] == 12.5
+        assert run_result["opencode_failed"]
+        assert not run_result["opencode_finished"]
+        assert elapsed > 112.5  # Export work is outside the recorded command runtime.
+        assert terminated.await_count == int(failure == "timeout")
+
     def test_import_only_loads_shared_opencode_modules(self) -> None:
         code = (
             f"import sys; import responses_api_agents; responses_api_agents.__path__ = [{str(Path(__file__).resolve().parents[2])!r}]; "
@@ -372,6 +453,7 @@ class TestOpenCodeSandboxedAgent:
     @mark.parametrize("stage_ripgrep", [False, True])
     @mark.parametrize("remaining_context", [False, True])
     @mark.parametrize("observability_enabled", [False, True])
+    @mark.parametrize("cache_prompt_date", [False, True])
     async def test_responses_sanity(
         self,
         opencode_export_test_data: Dict[str, Any],
@@ -380,9 +462,12 @@ class TestOpenCodeSandboxedAgent:
         stage_ripgrep: bool,
         remaining_context: bool,
         observability_enabled: bool,
+        cache_prompt_date: bool,
     ) -> None:
         config = self._create_config()
         config.artifacts_dir = str(tmp_path)
+        config.token_id_capture = False
+        config.cache_prompt_date = cache_prompt_date
         config.output_token_policy = "remaining_context" if remaining_context else "fixed"
         if stage_ripgrep:
             binary = tmp_path / "rg with spaces"
@@ -441,6 +526,8 @@ class TestOpenCodeSandboxedAgent:
             "nemo_gym.models.chat_completions_converter.uuid4", MagicMock(return_value=MagicMock(hex=""))
         )
         monkeypatch.setattr("responses_api_agents.opencode_sandboxed_agent.app.time", MagicMock(return_value=0.0))
+
+        monkeypatch.setattr(app_module, "perf_counter", MagicMock(side_effect=[100.0, 112.5]))
 
         actual_response = await server.responses(
             request=MagicMock(
@@ -548,8 +635,13 @@ class TestOpenCodeSandboxedAgent:
         )
 
         assert expected_response == actual_response
+        assert server._sandbox_id_to_run_result[""]["opencode_runtime"] == 12.5
         # Execution uploads plugins even when a resource supplied this sandbox.
         expected_uploads = []
+        if cache_prompt_date:
+            expected_uploads.append(
+                call(Path(app_module.__file__).with_name("cached-date.js"), "/tmp/nemo-gym-cached-date.js")
+            )
         if remaining_context:
             expected_uploads.append(
                 call(Path(app_module.__file__).with_name("remaining-context.js"), "/tmp/nemo-gym-remaining-context.js")
@@ -560,7 +652,7 @@ class TestOpenCodeSandboxedAgent:
             expected_uploads.append(call(binary, "/tmp/nemo-gym-ripgrep-"))
         assert sandbox_mock.upload.await_args_list == expected_uploads
         # Each plugin upload is followed by its read-back; the patch and ripgrep stay plain uploads.
-        expected_calls = ["upload", "download"] * int(remaining_context)
+        expected_calls = ["upload", "download"] * (int(cache_prompt_date) + int(remaining_context))
         expected_calls += ["upload"] * (int(observability_enabled) + int(stage_ripgrep))
         assert [mock_call[0] for mock_call in sandbox_mock.mock_calls[: len(expected_calls) + 1]] == [
             *expected_calls,
@@ -2053,6 +2145,7 @@ class TestBenchmarkLifecycle:
                 "opencode_results_fpath": "/tmp/captured-export.json" if export_found else "",
                 "opencode_run_stdout": "",
                 "opencode_run_stderr": "",
+                "opencode_runtime": 12.5,
                 "opencode_finished": False,
                 "opencode_export_found": export_found,
                 "opencode_failed": True,
@@ -2650,6 +2743,7 @@ class TestBenchmarkLifecycle:
         ("list_exception", "Failed to list OpenCode sessions"),
         ("list_command", "Failed to list OpenCode sessions"),
         ("list_status", "Failed to list OpenCode sessions"),
+        ("list_missing_binary", "Failed to list OpenCode sessions"),
         ("exception", "Failed to export OpenCode session"),
         ("command", "Failed to export OpenCode session"),
         ("export_status", "Failed to export OpenCode session"),
@@ -2662,7 +2756,7 @@ class TestBenchmarkLifecycle:
         ("invalid_json", "Failed to read OpenCode export"),
     ],
 )
-async def test_export_failure_raises_without_a_scored_response(tmp_path, failure, error):
+async def test_export_failure_raises_without_a_scored_response(tmp_path: Path, failure: str, error: str) -> None:
     config = TestOpenCodeSandboxedAgent()._create_config()
     config.artifacts_dir = str(tmp_path)
     config.execution_failure_reward_zero = True
@@ -2673,6 +2767,13 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
         if "session list" in command:
             if failure == "list_exception":
                 raise OSError("session listing unavailable")
+            if failure == "list_missing_binary":
+                return SimpleNamespace(
+                    stdout="bash: opencode: command not found",
+                    stderr="exit status 127",
+                    return_code=127,
+                    error_type=None,
+                )
             return SimpleNamespace(
                 stdout='[{"id":"session"}]',
                 stderr="list diagnostic",
@@ -2687,6 +2788,10 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
                 stderr="export diagnostic",
                 return_code=1 if failure == "command" else 0,
                 error_type="timeout" if failure == "export_status" else None,
+            )
+        if failure == "list_missing_binary":
+            return SimpleNamespace(
+                stdout="Shell: bash", stderr="curl: download blocked", return_code=1, error_type=None
             )
         return SimpleNamespace(stdout="Shell: bash\nOpenCode run finished", stderr="", return_code=0, error_type=None)
 
@@ -2732,6 +2837,11 @@ async def test_export_failure_raises_without_a_scored_response(tmp_path, failure
         else "opencode.capture"
     )
     assert caught.value.operation == expected_operation
+    if failure == "list_missing_binary":
+        assert "return_code=127" in caught.value.failure_reason
+        assert "opencode: command not found" in caught.value.failure_reason
+        assert "Preceding OpenCode install-and-run command" in caught.value.failure_reason
+        assert "curl: download blocked" in caught.value.failure_reason
     if failure in {"list_command", "list_status", "command", "export_status"}:
         reason = caught.value.failure_reason
         assert f"return_code={1 if failure in {'list_command', 'command'} else 0}" in reason
@@ -2934,12 +3044,15 @@ async def test_required_mcp_failure_is_not_exported_or_scored(monkeypatch, liste
     assert not server._sandbox_id_to_run_result
 
 
+@mark.parametrize("cache_prompt_date", [False, True])
 @mark.parametrize("token_id_capture", [False, True])
 async def test_plugin_registration_and_upload_come_from_one_list(
-    monkeypatch: MonkeyPatch, token_id_capture: bool
+    monkeypatch: MonkeyPatch, cache_prompt_date: bool, token_id_capture: bool
 ) -> None:
     """Config-named and policy-driven plugins share one ordered list, one registration, one upload."""
     config = TestOpenCodeSandboxedAgent()._create_config()
+    assert config.cache_prompt_date is False
+    config.cache_prompt_date = cache_prompt_date
     config.opencode_plugins = ["nemo_gym_sentinel.js", "nemo_gym_web_guard.js"]
     config.output_token_policy = "remaining_context"
     config.tool_servers = [ResourcesServerRef(type="resources_servers", name="search")]
@@ -2956,6 +3069,7 @@ async def test_plugin_registration_and_upload_come_from_one_list(
     assert (await server._create_opencode_config(request))["plugin"] == [
         "file:///tmp/nemo-gym-plugin-nemo_gym_sentinel.js",
         "file:///tmp/nemo-gym-plugin-nemo_gym_web_guard.js",
+        *(["file:///tmp/nemo-gym-cached-date.js"] if cache_prompt_date else []),
         "file:///tmp/nemo-gym-remaining-context.js",
         "file:///tmp/nemo-gym-required-mcp.js",
         *(["file:///tmp/nemo-gym-stable-date.js"] if token_id_capture else []),
@@ -3555,3 +3669,12 @@ async def test_agent_deadline_without_output_is_graded_once_and_scores_zero_when
     assert result.opencode_failed is True
     assert result.opencode_error_type == "timeout"
     assert result.reward == (0 if force_zero else 1)
+
+
+@mark.skipif(shutil.which("node") is None, reason="Node.js is needed to exercise the OpenCode plugin hooks")
+def test_cached_date_plugin_hooks() -> None:
+    subprocess.run(
+        [shutil.which("node"), "--test", str(Path(__file__).with_name("test_cached_date.mjs"))],
+        check=True,
+        timeout=30,
+    )
