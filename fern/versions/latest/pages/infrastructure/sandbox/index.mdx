@@ -242,6 +242,10 @@ and starts the grader on the provider named in `verifier_sandbox.provider`. A Re
 image, workdir and private inputs in `verifier_group`. A verifier-only deployment with a model-only agent can omit the
 agent group. [See the accepted entrypoints and examples.](https://github.com/NVIDIA-NeMo/Gym/blob/main/environment_servers/single_agent_turn/README.md#a-sandbox-only-for-grading)
 
+When upgrading a deployment that stored its task workspace on a Resources Server, start a new run.
+The Environment Server resumes checkpoints written under its own workspace configuration. Remove
+`require_agent_owned_sandbox` from existing recipes and configure the environment’s task sandbox explicitly.
+
 ## Network Rule
 
 A server that owns its sandboxes through `self.sandboxes` declares each sandbox's egress in its typed `SandboxConfig` block, and `self.sandboxes.spec(config, ...)` turns the rule into the provider's own options before the sandbox starts. The server lists those blocks in `owned_sandbox_blocks`, each with the config field that names its provider:

@@ -760,7 +760,6 @@ class OwnedSandboxes:
         provider_field: str,
         global_config: Mapping[str, Any],
         on: Callable[[str], "OwnedSandboxes"] | None = None,
-        checkpoint_owner_name: str | None = None,
     ) -> "OwnedSandboxes":
         """The instance a server holds for the provider its config names in ``provider_field``.
 
@@ -785,7 +784,7 @@ class OwnedSandboxes:
         concurrency = resolve_provider_owner_concurrency(reference, global_config)
         default_metadata = resolve_provider_metadata(reference, global_config)
         state_dir = _configured_state_dir(global_config)
-        server_name = _path_component(checkpoint_owner_name or config.name, "server name")
+        server_name = _path_component(config.name, "server name")
         other_field = None if provider_field == "sandbox_provider" else _path_component(provider_field, "field")
         if state_dir is not None:
             _open_index(state_dir, server_name, other_field)
@@ -796,7 +795,7 @@ class OwnedSandboxes:
                 config.name,
             )
         provider = create_provider(provider_config)
-        snapshot_config = getattr(config, "sandbox_checkpoint", None) if checkpoint_owner_name is not None else None
+        snapshot_config = getattr(config, "sandbox_checkpoint", None) if provider_field == "sandbox_provider" else None
         owned = cls(
             provider,
             state_dir=state_dir,

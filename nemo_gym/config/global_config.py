@@ -1549,7 +1549,7 @@ the check."""
         raise AgentCompositionError(message)
 
     def place_workspace_servers(self, global_config_dict: DictConfig) -> None:
-        """Place composed workspace settings on their owners, including when comparing a saved run configuration."""
+        """Place composed workspace settings on their owners."""
         self._place_swe_patch_graders(global_config_dict)
         self._place_task_sandboxes(global_config_dict)
         self._place_session_harness_sandboxes(global_config_dict)
@@ -2099,7 +2099,6 @@ the check."""
                     environment.resources_server = reference
                 elif name in workspace_checkpoints:
                     environment.checkpoint_workspace = "when_supported"
-                    environment.import_resources_workspace_checkpoints = True
                     if resource.get("sandbox_checkpoint"):
                         environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
                 if name in visual_profiles:
