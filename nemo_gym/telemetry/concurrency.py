@@ -36,12 +36,14 @@ All three are bounded: no rollout, request, or sandbox ID is ever an attribute.
 Limits with the same attributes in one process are summed.
 
 A component without a configured limit creates no ``MeteredSemaphore``, so it reports no series at all rather than a limit of zero.
+:class:`AdjustableSemaphore` reports the same series for a limit whose number of slots changes while it is in use.
 Acquiring and releasing cost a few integer updates and no OpenTelemetry call.
 The exporter's background thread reads the totals through observable instruments,
 which exist only while the process observer runs, that is, while metrics are exported.
 """
 
 import asyncio
+import collections
 import logging
 import threading
 import weakref
@@ -171,6 +173,121 @@ class MeteredSemaphore(asyncio.BoundedSemaphore):
         self._active -= 1
 
 
+class AdjustableSemaphore:
+    """A concurrency limit whose number of slots can change while callers hold and wait for slots.
+
+    It is used like a :class:`MeteredSemaphore` (``async with``, ``acquire``, ``release``) and reports the same
+    ``gym.concurrency.*`` series. It is no ``asyncio.Semaphore``: the base class cannot take back slots that are
+    held, so this class keeps its own queue.
+
+    * A higher limit admits waiting callers at once, in the order they came.
+    * A lower limit takes effect as slots are released. No holder is interrupted.
+    * A limit of zero admits no new caller until it is raised.
+
+    Args:
+        limit: The number of slots to start with, zero or more.
+        component: The kind of component that owns the limit.
+        limit_name: A fixed name for what the limit bounds, such as ``rollouts``.
+        server_name: The owning server's configured name, or None outside a server.
+    """
+
+    def __init__(
+        self,
+        limit: int,
+        *,
+        component: ConcurrencyComponent,
+        limit_name: str,
+        server_name: str | None = None,
+    ) -> None:
+        if limit < 0:
+            raise ValueError(f"A concurrency limit cannot be negative, got {limit} for {limit_name}")
+        self._limit = limit
+        self._active = 0
+        self._queued = 0
+        self._waiters: collections.deque[asyncio.Future[None]] = collections.deque()
+        self._admission_timeout_s: float | None = None
+        self._key = _LimitKey(component, limit_name, server_name)
+        _register(self)
+
+    @property
+    def limit(self) -> int:
+        """The number of slots right now."""
+        return self._limit
+
+    @property
+    def active(self) -> int:
+        """Slots held right now. Above ``limit`` while a lowered limit waits for holders to finish."""
+        return self._active
+
+    @property
+    def queued(self) -> int:
+        """Callers waiting for a slot right now."""
+        return self._queued
+
+    @property
+    def attributes(self) -> dict[str, str]:
+        """The metric attributes this limit reports under."""
+        return self._key.attributes()
+
+    def locked(self) -> bool:
+        """Whether a caller would have to wait for a slot."""
+        return self._active >= self._limit or bool(self._waiters)
+
+    def set_limit(self, limit: int) -> None:
+        """Change the number of slots. More slots admit waiting callers at once; fewer hold new callers back."""
+        if limit < 0:
+            raise ValueError(f"A concurrency limit cannot be negative, got {limit} for {self._key.limit_name}")
+        self._limit = limit
+        self._admit_waiters()
+
+    async def acquire(self) -> Literal[True]:
+        """Take a slot, waiting in line for one if all are held."""
+        if not self.locked():
+            self._active += 1
+            return True
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        self._queued += 1
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if waiter.done() and not waiter.cancelled():
+                # The slot was granted in the turn the caller was cancelled: hand it to the next in line.
+                self.release()
+            else:
+                try:
+                    self._waiters.remove(waiter)
+                except ValueError:
+                    pass
+            _count_admission_failure(_ADMISSION_CANCELLED, self._key)
+            raise
+        finally:
+            self._queued -= 1
+        return True
+
+    def release(self) -> None:
+        """Return a slot; raises ``ValueError`` when no slot is held."""
+        if self._active <= 0:
+            raise ValueError(f"{self._key.limit_name}: released more slots than were held")
+        self._active -= 1
+        self._admit_waiters()
+
+    def _admit_waiters(self) -> None:
+        # Every change of state happens here and in acquire without suspending, so a cancelled caller can neither
+        # keep a slot nor lose one.
+        while self._waiters and self._active < self._limit:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                self._active += 1
+                waiter.set_result(None)
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        self.release()
+
+
 def register_concurrency_instruments(meter: Any) -> None:
     """Create the ``gym.concurrency.*`` instruments on ``meter``. The process observer calls this once per meter."""
     for name, read, unit, description in (
@@ -226,14 +343,14 @@ class _LimitState(NamedTuple):
 
 #: Guards the registry and the failure totals against the exporter thread reading them while a limit is created.
 _LOCK = threading.Lock()
-_LIMITS: "weakref.WeakSet[MeteredSemaphore]" = weakref.WeakSet()
+_LIMITS: "weakref.WeakSet[MeteredSemaphore | AdjustableSemaphore]" = weakref.WeakSet()
 #: Cumulative per process, so a total survives the limit that counted it.
 #: Only keys of limits that have existed are present, so a missing key is never reported as zero.
 _ADMISSION_TIMEOUTS: dict[_LimitKey, int] = {}
 _ADMISSION_CANCELLED: dict[_LimitKey, int] = {}
 
 
-def _register(semaphore: MeteredSemaphore) -> None:
+def _register(semaphore: MeteredSemaphore | AdjustableSemaphore) -> None:
     with _LOCK:
         _LIMITS.add(semaphore)
         _ADMISSION_CANCELLED.setdefault(semaphore._key, 0)
