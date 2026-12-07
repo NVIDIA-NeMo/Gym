@@ -2529,6 +2529,31 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
         )
 
+    @staticmethod
+    def _task_reasoning_effort(body: NeMoGymResponseCreateParamsNonStreaming) -> str | None:
+        """The reasoning effort a task sets in ``metadata.chat_template_kwargs``, or None when it sets none.
+
+        Rows of single-turn environments carry a per-task effort there, as a JSON object encoded as a string. Only
+        ``reasoning_effort`` is read; any other template argument is refused, as OpenCode would not send it.
+        """
+        raw = (body.metadata or {}).get("chat_template_kwargs")
+        if raw is None:
+            return None
+        try:
+            kwargs = json.loads(raw)
+        except (TypeError, ValueError):
+            kwargs = None
+        if not isinstance(kwargs, dict) or not kwargs.keys() <= {"reasoning_effort"}:
+            raise HTTPException(
+                422,
+                "OpenCode sandbox execution accepts metadata.chat_template_kwargs only as a JSON object string whose "
+                "one key is reasoning_effort",
+            )
+        effort = kwargs.get("reasoning_effort")
+        if effort is not None and (not isinstance(effort, str) or not effort):
+            raise HTTPException(422, "metadata.chat_template_kwargs reasoning_effort must be a non-empty string")
+        return effort
+
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:
         """Return the user prompt, the system instructions and the prompt's media files."""
         # Sampling is applied to every OpenCode agent (see _session_response); other controls are rejected.
@@ -2551,7 +2576,8 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
             value = getattr(body, key)
             if key in ("stream", "background") and value is False:
                 continue
-            if key == "metadata" and value and set(value) <= {AGENT_TIMEOUT_METADATA_KEY}:
+            # A task's reasoning effort (metadata.chat_template_kwargs) is checked below and applied at launch.
+            if key == "metadata" and value and set(value) <= {AGENT_TIMEOUT_METADATA_KEY, "chat_template_kwargs"}:
                 continue
             # Gym agents read a request's max_output_tokens as the limit for each model call (simple_agent copies it
             # into every call), and NeMo RL sets it on every row as its generation limit. OpenCode's own limit for
@@ -2564,6 +2590,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     422,
                     f"OpenCode sandbox execution does not support request field {key}; configure Gym model limits/sampling",
                 )
+        if self._task_reasoning_effort(body) is not None and self._opencode2:
+            raise HTTPException(
+                422, "OpenCode sandbox execution applies a task's reasoning_effort only with OpenCode 1 sessions"
+            )
         if body.model not in (None, "", "dummy_model", self.config.model_server.name):
             raise HTTPException(422, "OpenCode sandbox execution uses the configured Gym model_server")
         items = (
@@ -3264,8 +3294,10 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "input": self.config.context_window,
                 "output": self.config.max_output_tokens,
             }
-        if self.config.reasoning_effort:
-            model["options"] = {"reasoningEffort": self.config.reasoning_effort}
+        # A task's own effort replaces the configured one for this session, as request sampling does.
+        reasoning_effort = self._task_reasoning_effort(body) or self.config.reasoning_effort
+        if reasoning_effort:
+            model["options"] = {"reasoningEffort": reasoning_effort}
         if state.declares_image_input:
             model.update(copy.deepcopy(IMAGE_INPUT_MODEL_OPTIONS))
         config = {

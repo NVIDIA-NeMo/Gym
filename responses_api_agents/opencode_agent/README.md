@@ -354,7 +354,10 @@ sessions refuse `reasoning_effort`, `interleaved_reasoning_field`, `output_token
 `declare_model_limits` and `argv_prompt_quoting`, which set OpenCode 1's provider configuration and launch.
 
 - `reasoning_effort`: sent as chat `reasoning_effort` on every request (the model's `reasoningEffort`
-  option), e.g. `max`.
+  option), e.g. `max`. A task that sets `reasoning_effort` in its `metadata.chat_template_kwargs` (a JSON object as a
+  string, as rows of single-turn environments carry a per-task effort) overrides it for its session, as request
+  `temperature` and `top_p` override sampling. Any other key there is refused (422), as is a task effort in an
+  OpenCode 2 session.
 - `interleaved_reasoning_field`: the assistant-message field that replays each turn's reasoning
   (default `reasoning_content`; set the field the endpoint reads, e.g. `reasoning`).
 - `output_token_policy: remaining_context`: requests carry no `max_tokens`, so the endpoint chooses the
