@@ -151,9 +151,7 @@ def test_identical_calls_collapse_exactly_as_pinned_hermes(tmp_path, reserialize
         marker.unlink()
         assert output["result"]["completed"]
         assert len(model.requests) == 2
-        assert all(
-            request["metadata"]["ng_capture_parent_resolution"] == "source_history" for request in model.requests
-        )
+        assert all("ng_capture_parent_resolution" not in (request.get("metadata") or {}) for request in model.requests)
         histories.append([request["messages"] for request in model.requests])
     assert histories[0] == histories[1]
     assistant = next(message for message in histories[1][1] if message.get("tool_calls"))
