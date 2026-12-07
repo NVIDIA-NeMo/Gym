@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Supervised harness activations over one retained sandbox connection."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -12,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from shlex import quote
 from time import monotonic
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 
 from pydantic import TypeAdapter
 
@@ -49,8 +51,12 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.providers.base import SandboxExecResult
 from nemo_gym.sandbox.utils import read_text, upload_text
-from nemo_gym.trajectory.trajectory_record import SandboxObservation
+from nemo_gym.trajectory.trajectory_record import ObservationGap, SandboxObservation
 from nemo_gym.utils.deadlines import monotonic_timeout
+
+
+if TYPE_CHECKING:
+    from nemo_gym.agents.utils.model_sidecar import ModelSidecar
 
 
 LOG = logging.getLogger(__name__)
@@ -273,6 +279,8 @@ class SandboxSession[Artifacts]:
     workdir: str | None
     harness: str
     owns_sandbox: bool = False
+    model_sidecar: ModelSidecar | None = field(default=None, init=False)
+    model_sidecar_error: BaseException | None = field(default=None, init=False)
     pausable: bool = False
     pause_mode: PauseMode = "stop"
     launch_started: bool = field(default=False, init=False)
@@ -501,6 +509,8 @@ class SandboxSession[Artifacts]:
                 max_pause=pause_allowance_s or None,
                 pause_mode=self.pause_mode,
             )
+            if self.model_sidecar is not None:
+                self.model_sidecar.check_running()
             self.launch_started = True
             return asyncio.create_task(self._exec_launch(command_line, provider_timeout=provider_timeout))
 
@@ -706,6 +716,21 @@ class SandboxSession[Artifacts]:
         """Wait for the launch ``launch`` starts, then finish it: stop, collect, release; artifacts survive errors."""
         try:
             self._exec_task = await launch()
+            if self.model_sidecar is not None:
+                try:
+                    await self.model_sidecar.wait_for_activation(self._exec_task)
+                except NgFailureEvent as error:
+                    # The provider confirms an OOM only for the sandbox's main container, to any exec on that
+                    # sandbox, so the sidecar listener can hear of the harness's OOM first. Any other sidecar
+                    # failure says nothing about the task container's OOM state.
+                    sandbox_id = getattr(error.details, "sandbox_id", None)
+                    if (
+                        _provider_oom_killed(error)
+                        and sandbox_id is not None
+                        and sandbox_id == self.sandbox.sandbox_id
+                    ):
+                        self.execution_oom = error
+                    raise
             try:
                 result = await asyncio.shield(self._exec_task)
             except NgFailureEvent as error:
@@ -1099,6 +1124,27 @@ class SandboxSession[Artifacts]:
         ) and self._exec_task is not None:
             await self._cancel_and_wait(self._exec_task, timeout=timeout)
 
+    def hold_model_sidecar(self, sidecar: ModelSidecar) -> None:
+        """Hold ``sidecar`` from before its process starts, so that close also reports the stop of a failed start."""
+        self.model_sidecar = sidecar
+
+    @property
+    def model_sidecar_stopped(self) -> bool:
+        """Whether the sidecar shut down cleanly or its process was seen to exit after an unclean shutdown."""
+        return self.model_sidecar_error is None or (self.model_sidecar is not None and self.model_sidecar.stopped)
+
+    def model_sidecar_gap(self) -> ObservationGap | None:
+        """The sidecar's shutdown error with its exception type, or None. The run's outcome stays as it was settled.
+
+        An exited sidecar keeps the error as a diagnosis. A sidecar whose exit was not seen is an observation gap and
+        leaves ``cleanup_confirmed``, which reports harness termination, as it was.
+        """
+        error = self.model_sidecar_error
+        if error is None:
+            return None
+        code = "model_sidecar_shutdown_unclean" if self.model_sidecar_stopped else "model_sidecar_shutdown_failed"
+        return ObservationGap(code=code, detail=f"{type(error).__name__}: {error}")
+
     async def close(self, *, timeout: float) -> None:
         """Join finalization before release; concurrent/retried closes never duplicate capture."""
         self._close_task = _reuse_or_start(self._close_task, lambda: self._close(timeout=timeout))
@@ -1122,6 +1168,16 @@ class SandboxSession[Artifacts]:
                 )
             if not self._capture_attempted:
                 self.capture_error = error
+        if self.model_sidecar is not None:
+            try:
+                # Bounded like the other close phases. A stop that takes longer is reported below, not waited for.
+                async with asyncio.timeout(timeout):
+                    await self.model_sidecar.shutdown()
+            except Exception as error:
+                # The close response reports it as an observation gap, so a dead sidecar or a lost capture is not
+                # only a log line. The owner's teardown removes the sidecar, and a borrowed client is released below.
+                self.model_sidecar_error = error
+                LOG.exception("%s model sidecar shutdown could not be confirmed", self.harness)
         if self.owns_sandbox:
             if not self.sandbox_stopped:
                 try:

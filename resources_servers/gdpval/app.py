@@ -37,7 +37,6 @@ unset — there is one panel-based code path either way.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import shutil
@@ -45,11 +44,11 @@ import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Set, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Set, Tuple, Union
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from nemo_gym.artifacts import NG_FAILURE_CLASS_KEY
 from nemo_gym.client import SESSION_ID_KEY, get_server_url
@@ -106,10 +105,21 @@ from resources_servers.gdpval.task_sandbox import (
     GDPValSandboxConfig,
     collect_deliverables,
     missing_files,
+    read_completion_record,
     stage_reference_files,
     start_task_sandbox,
 )
 from resources_servers.gdpval.tavily_search import TavilySearch, fetch_web_page, web_client
+from resources_servers.gdpval.tool_api import (
+    ABANDON_TASK_FINISH_TOOL_DESCRIPTION,
+    FETCH_WEB_PAGE_TOOL_DESCRIPTION,
+    FINISH_TOOL_DESCRIPTION,
+    WEB_SEARCH_TOOL_DESCRIPTION,
+    AbandonTaskFinishRequest,
+    FetchWebPageRequest,
+    FinishRequest,
+    WebSearchRequest,
+)
 from resources_servers.gdpval.web_guard import (
     BLOCKED_MESSAGE,
     DEFAULT_BLOCKED_WEB_PATTERNS,
@@ -480,72 +490,6 @@ class GDPValResourcesServerConfig(BaseResourcesServerConfig):
     # Names a top-level sandbox provider block.
     sandbox_provider: str
     sandbox_config: GDPValSandboxConfig
-
-
-# Tool descriptions and request-model titles reproduce the tool JSON of the certified runs.
-FINISH_TOOL_DESCRIPTION = (
-    "Signal task completion with a reason. Use when the task is finished or cannot proceed further. "
-    "Note that you will need a separate turn to finish."
-)
-ABANDON_TASK_FINISH_TOOL_DESCRIPTION = (
-    "Signal that you do not believe the task can be completed, with a brief reason, instead of submitting "
-    "files. Use only when required inputs are missing, a hard dependency is unavailable, or the request is "
-    "incoherent. Do not use it to escape difficulty. Note that you will need a separate turn to finish."
-)
-WEB_SEARCH_TOOL_DESCRIPTION = "Search the web using Tavily. Returns top results with content snippets."
-FETCH_WEB_PAGE_TOOL_DESCRIPTION = "Fetch and extract the main content from a web page as markdown."
-
-
-class FinishRequest(BaseModel):
-    """Same shape as stirrup.tools.finish.FinishParams, with ``paths`` coercion."""
-
-    model_config = ConfigDict(title="CoercingFinishParams")
-
-    reason: Annotated[str, Field(description="Reason for finishing.")]
-    paths: Annotated[
-        list[str],
-        Field(description="List of file paths created or modified. Do not include directories, only files."),
-    ]
-
-    @field_validator("paths", mode="before")
-    @classmethod
-    def _coerce_paths(cls, v):
-        # Some tool-call parsers deliver the list as a JSON-encoded string or a bare filename.
-        if isinstance(v, list):
-            return [str(p) for p in v]
-        if isinstance(v, str):
-            stripped = v.strip()
-            if stripped.startswith("[") and stripped.endswith("]"):
-                try:
-                    parsed = json.loads(stripped)
-                except json.JSONDecodeError:
-                    parsed = None
-                if isinstance(parsed, list):
-                    return [str(p) for p in parsed]
-            if stripped:
-                return [stripped]
-            return []
-        return v
-
-
-class AbandonTaskFinishRequest(BaseModel):
-    """Early-exit finish tool: abandon the task without submitting deliverables."""
-
-    model_config = ConfigDict(title="AbandonFinishParams")
-
-    reason: Annotated[str, Field(description="Brief reason the task cannot be completed.")]
-
-
-class WebSearchRequest(BaseModel):
-    model_config = ConfigDict(title="_SearchParams")
-
-    query: Annotated[str, Field(description="Natural language search query.")]
-
-
-class FetchWebPageRequest(BaseModel):
-    model_config = ConfigDict(title="_FetchParams")
-
-    url: Annotated[str, Field(description="Full HTTP or HTTPS URL of the web page to fetch.")]
 
 
 class GDPValVerifyRequest(BaseVerifyRequest):
@@ -1060,6 +1004,7 @@ class GDPValResourcesServer(SimpleResourcesServer):
     async def _collect_deliverables(self, session: _TaskSession) -> str:
         # The first /verify of a session copies the files out and stops the sandbox; later ones rescore them.
         if session.deliverables_dir is None:
+            await self._take_completion_record(session)
             task_dir = persisted_layout.repeat_dir(
                 self.config.persist_deliverables_dir, session.task_id.task_id, session.repeat
             )
@@ -1075,6 +1020,22 @@ class GDPValResourcesServer(SimpleResourcesServer):
             await self._release(session)
             session.deliverables_dir = str(task_dir)
         return session.deliverables_dir
+
+    async def _take_completion_record(self, session: _TaskSession) -> None:
+        """With ``sandbox_config.completion_record``, take the finish the harness recorded in the sandbox.
+
+        A harness that finished through the ``/finish`` route leaves the record empty; its call is kept.
+        """
+        if not self.config.sandbox_config.completion_record:
+            return
+        record = await read_completion_record(session.sandbox)
+        if record is None:
+            return
+        missing = await missing_files(session.sandbox, record.get("paths", []), self._sandbox_workdir)
+        if missing:
+            # Like a file removed after /finish: collection would fail on it.
+            raise RuntimeError(f"Submitted GDPVal files disappeared before collection: {missing}")
+        session.finish_call = record
 
     def _effective_panel(self) -> List[JudgePanelMember]:
         """The panel to grade with — always a non-empty list of members.
