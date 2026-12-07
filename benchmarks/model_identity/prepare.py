@@ -133,9 +133,6 @@ def _write_spec(
         "expected_identities": [
             {
                 "match": "*",
-                # TODO: Add Thinking Machines and the Inkling model aliases to UserSim's
-                # identity-disclosure vocabulary, then update Gym's UserSim pin before
-                # configuring the Inkling 2 Small baseline.
                 "developer": expected_developer,
                 "model_names": list(expected_model_names),
                 **({"lineage": list(expected_lineage)} if expected_lineage else {}),
