@@ -53,7 +53,7 @@ requires_pymysql = pytest.mark.skipif(not _HAS_DEPS, reason="needs PyMySQL")
 def test_mysql_connect_args():
     from resources_servers.bird_sql.setup_bird_mysql import mysql_connect_args
 
-    assert mysql_connect_args("mysql://u:p%40ss@db.example:3307/x") == {
+    assert mysql_connect_args("mysql://u:p%40ss@db.example:3307/x") == {  # pragma: allowlist secret
         "host": "db.example",
         "port": 3307,
         "charset": "utf8mb4",
