@@ -95,6 +95,12 @@ Under Atom's benchmark policy the receipt names the tools. A tool that cannot be
   token ids, so Gym rebuilds the verified chain of calls from its own records. Checked by
   `tests/test_training_capture.py` against a fake engine behind the real `vllm_model` server: one chain,
   delivered whole, in both modes.
+  - A model that thinks needs two settings, or every call becomes its own chain and the rollout is masked:
+    `replay_reasoning: true` on this agent, so NOOA sends earlier thinking back, and a chat template that keeps
+    it. Atom's cell outputs are user messages, and templates such as Nemotron 3.5's drop the thinking of every
+    assistant turn before the last user message; for that template set
+    `chat_template_kwargs: {truncate_history_thinking: false}` on the `vllm_model` server. Checked against a real
+    vLLM server: 0 of 40 links held without the two settings, 25 of 25 with them.
   - A rollout that compacts its history is masked by Gym's local rebuild: after a collapse the next request no
     longer continues the call before it. Training through a collapse needs the framework-owned
     `source_history` mode.
@@ -148,5 +154,5 @@ sandbox is Gym's local provider, so sandboxed mode there uses the host's Python 
 - A run in a remote sandbox: the runtime is built and installed locally, but not yet in a cluster pod.
 - The result file stores every request body, so it grows with the square of the rollout's length.
 - A cluster comparison against `nooa_agent`.
-- Training capture against a real vLLM server: the local check uses a fake engine, so it cannot show that a real
-  model's chat template renders each prompt as an exact extension of the tokens before it.
+- Training capture has run against one real model (Nemotron 3.5 Lightning 30B on vLLM 0.26). Each other
+  model's chat template has to be checked the same way before training on it.
