@@ -35,4 +35,6 @@ gym eval run --benchmark medxpertqa_text --model-type vllm_model --split benchma
 
 ## Licensing
 
-Code: Apache 2.0. Data: MIT ([dataset card](https://huggingface.co/datasets/TsinghuaC3I/MedXpertQA)).
+Code: Apache 2.0, except the prompts and answer handling adapted from MedXpertQA, which are MIT (see
+[ATTRIBUTIONS.md](../../ATTRIBUTIONS.md#medxpertqa-zero-shot-cot-protocol)). Data: MIT
+([dataset card](https://huggingface.co/datasets/TsinghuaC3I/MedXpertQA)).
