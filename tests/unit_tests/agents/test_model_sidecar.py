@@ -122,6 +122,81 @@ def test_reject_unresolved_config():
         )
 
 
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"remote_dir": "tmp/nemo-gym-model"}, "remote_dir must be an absolute normalized sandbox path"),
+        ({"remote_dir": "/tmp/../etc"}, "remote_dir must be an absolute normalized sandbox path"),
+        ({"port": 19000, "registry_port": 19000}, "model and registry must use different ports"),
+        ({"upstream_base_url": "ftp://inference.invalid/v1"}, "upstream_base_url must be an HTTP"),
+        ({"upstream_base_url": "https://user:key@inference.invalid/v1"}, "without credentials"),
+        ({"upstream_base_url": "https://inference.invalid/v1?key=secret"}, "without credentials, query"),
+    ],
+)
+def test_a_sidecar_config_that_cannot_run_safely_is_refused_with_its_reason(overrides, reason):
+    with pytest.raises(ValidationError, match=re.escape(reason)):
+        ModelSidecarConfig(image="local-only", **{"upstream_base_url": "https://inference.invalid/v1", **overrides})
+
+
+@pytest.mark.parametrize(
+    ("resolved", "reason"),
+    [
+        ({"judge_model": {}}, "model_sidecar requires policy_model.responses_api_models.vllm_model"),
+        (
+            {"policy_model": {"responses_api_models": {"vllm_model": "not-a-mapping"}}},
+            "resolved policy_model.responses_api_models.vllm_model must be a mapping",
+        ),
+        (
+            {"policy_model": {"responses_api_models": {"vllm_model": {"endpoint_file": "/run/endpoint"}}}},
+            "requires a static upstream without an endpoint file",
+        ),
+    ],
+)
+def test_a_model_the_sidecar_cannot_serve_is_refused_before_staging(resolved, reason):
+    config = ModelSidecarConfig(image="local-only", upstream_base_url="https://inference.invalid/v1")
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        model_only_config(resolved, config)
+
+
+@pytest.mark.parametrize(
+    ("root", "min_free_gib", "exported"),
+    [
+        ("missing", 0, True),
+        ("missing", 0.001, False),
+        ("present", 0.001, True),
+        ("present", 2**40, False),
+    ],
+    ids=["no-floor", "unreadable-root-fails-closed", "above-floor", "below-floor"],
+)
+def test_the_capture_export_free_space_gate(tmp_path, root, min_free_gib, exported):
+    # The host's floor guards the run's capture directory: without one nothing is checked, and a directory whose free
+    # space cannot be read counts as full.
+    path = tmp_path if root == "present" else tmp_path / "missing"
+    assert model_sidecar._has_free_space(path, min_free_gib) is exported
+
+
+@pytest.mark.asyncio
+async def test_a_task_image_without_python3_or_bash_fails_the_route_check(tmp_path):
+    class TaskShell:
+        """The task container: a shell whose PATH has neither python3 nor bash."""
+
+        async def exec(self, command, *, cwd, timeout_s):
+            process = await asyncio.create_subprocess_shell(
+                command,
+                cwd=cwd,
+                env={"PATH": str(tmp_path)},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await process.communicate()
+            return SandboxExecResult(stdout.decode(), stderr.decode(), process.returncode)
+
+    with pytest.raises(
+        ModelSidecarError, match=r"neither python3 nor bash to check its route to http://gym-model:19001"
+    ):
+        await model_sidecar._check_route(TaskShell(), "http://gym-model:19001", timeout_s=5)
+
+
 class LocalSidecarSandbox:
     """Run provider execs as local subprocesses with a separate capture directory."""
 
@@ -824,6 +899,14 @@ _SCRIPTED_MODEL = {"policy_model": {"responses_api_models": {"vllm_model": {"bas
 
 def _scripted_config(**overrides):
     return ModelSidecarConfig(image="x", upstream_base_url="http://127.0.0.1:1/v1", **overrides)
+
+
+@pytest.mark.asyncio
+async def test_a_rollout_id_that_is_not_a_correlation_key_is_refused_before_anything_runs():
+    sandbox = ScriptedSidecarSandbox()
+    with pytest.raises(ValueError, match="rollout_id must be a valid Gym correlation key"):
+        await start_model_sidecar(sandbox, _SCRIPTED_MODEL, _scripted_config(), rollout_id="ep/../other")
+    assert sandbox.token is None
 
 
 @pytest.mark.asyncio
