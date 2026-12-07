@@ -356,6 +356,61 @@ def test_seed_stages_the_runtime_and_opens_a_session(seeding):
     assert state.session is not None and state.session.session_dir.startswith("/tmp/nemo-gym-nooa/")
 
 
+def _mcp_access(name: str, *, required: bool = True, url: str = "http://tools.internal:8000/mcp"):
+    from nemo_gym.tool_access import MCPStreamableHTTPConnection, MCPToolAccess
+
+    return MCPToolAccess(
+        name=name, required=required, connection=MCPStreamableHTTPConnection(url=url, headers={"X-Key": "k"})
+    )
+
+
+def test_seed_keeps_granted_mcp_servers_under_their_own_names(seeding):
+    agent, provider, sandbox, _, monkeypatch = seeding
+
+    async def staged(*args, **kwargs):
+        return "/tmp/nemo-gym-nooa-runtime/abcd/python/bin/python3"
+
+    monkeypatch.setattr(app_module, "stage_runtime", staged)
+    grants = [_mcp_access("docs"), _mcp_access("issue-tracker", required=False)]
+    monkeypatch.setattr(NOOAThinAgent, "effective_tool_accesses", lambda self, body: grants)
+    state = asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    # The worker's format: NOOA's transport name, and the grant's own name as the key.
+    assert state.mcp_servers == {
+        "docs": {
+            "url": "http://tools.internal:8000/mcp",
+            "transport": "streamable-http",
+            "headers": {"X-Key": "k"},
+            "required": True,
+        },
+        "issue-tracker": {
+            "url": "http://tools.internal:8000/mcp",
+            "transport": "streamable-http",
+            "headers": {"X-Key": "k"},
+            "required": False,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("names", "message"),
+    [
+        (["docs.v2"], "cannot be an attribute"),
+        (["2fa"], "cannot be an attribute"),
+        (["class"], "cannot be an attribute"),
+        (["a-b", "a_b"], "would both be self.a_b"),
+    ],
+)
+def test_seed_refuses_mcp_servers_the_agent_could_not_name(seeding, names, message):
+    agent, provider, sandbox, _, monkeypatch = seeding
+    # Optional grants are refused too: a server under an invented name would mislead the task.
+    grants = [_mcp_access(name, required=False) for name in names]
+    monkeypatch.setattr(NOOAThinAgent, "effective_tool_accesses", lambda self, body: grants)
+    with pytest.raises(HTTPException) as info:
+        asyncio.run(agent._seed_agent_session_state(_seed_request()))
+    assert info.value.status_code == 422 and message in info.value.detail
+    assert sandbox.commands == [] and not sandbox.disconnected  # refused before the sandbox is touched
+
+
 # -- activation outcome and close -----------------------------------------------------------------
 
 

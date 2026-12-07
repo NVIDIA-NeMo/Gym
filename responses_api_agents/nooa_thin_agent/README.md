@@ -84,6 +84,22 @@ tool grant per rollout, so the tools must come from one resources server, and th
 
 Under Atom's benchmark policy the receipt names the tools. A tool that cannot be bound is refused, never dropped.
 
+### MCP servers
+
+An MCP server granted to the rollout (an `mcp` tool access, for example a Harbor task's
+`[[environment.mcp_servers]]` with `task_mcp_grants` on) reaches the agent under the server's own name, because a
+task's instructions refer to its servers by name:
+
+- Atom connects it through its own MCP support and calls it as `await self.<server>.<tool>(...)`.
+- Any other NOOA agent gets it as `agent.<server>`, and a tool-calling agent such as `ShellAgent` also gets each
+  tool as the function `<server>__<tool>`.
+
+A `-` in the name is read as `_`. A name that cannot be an attribute, two names that would be the same attribute,
+and a name the agent already uses are refused, not renamed. A required server that does not connect fails the
+rollout; an optional one is left out with a warning. Only streamable-HTTP servers can be granted, which is Gym's
+rule. The agent does not read `/tmp/.nemo-gym/task.json`, so it does not declare `supports_task_tool_context`: a
+task with a stdio or SSE server is refused by the environment server.
+
 ## What Gym gets back
 
 - **Model calls:** every call goes to Gym's model server with the rollout's session header, so Gym's capture is the

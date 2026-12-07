@@ -22,7 +22,9 @@ import functools
 import hashlib
 import importlib.metadata
 import json
+import keyword
 import os
+import re
 import shlex
 import subprocess
 import tarfile
@@ -79,7 +81,7 @@ from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, create_provider
 from nemo_gym.sandbox.access import DirectSandboxConnection
 from nemo_gym.sandbox.config import resolve_provider_config
 from nemo_gym.sandbox.utils import read_text, upload_text
-from nemo_gym.tool_access import DirectHTTPToolAccess
+from nemo_gym.tool_access import DirectHTTPToolAccess, MCPToolAccess
 
 
 class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
@@ -122,6 +124,8 @@ class NOOAThinSession(AgentSessionState):
     owns_sandbox: bool = False
     workdir: str = "/app"
     tool_access: DirectHTTPToolAccess | None = None
+    # MCP servers granted to the rollout, in the worker's format: name -> definition.
+    mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_python: str | None = None
     model_cookies: dict[str, str] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -132,6 +136,40 @@ class NOOAThinSession(AgentSessionState):
     episode: GymEpisode | None = None
     failure: str | None = None
     artifact_failure: str | None = None
+
+
+_MCP_ATTRIBUTE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+
+
+def _mcp_grants(accesses: list[MCPToolAccess]) -> dict[str, dict[str, Any]]:
+    """Gym's MCP grants in the NOOA worker's format, refused here when the agent could not name them.
+
+    The agent knows a server by the server's own name, as ``self.<name>`` with ``-`` read as ``_``: a task's
+    instructions refer to its servers by name. A name that cannot be an attribute, or two that would be the
+    same attribute, is refused at the seed, before a sandbox is taken; a required server is never dropped.
+    """
+    servers: dict[str, dict[str, Any]] = {}
+    attributes: dict[str, str] = {}
+    for access in accesses:
+        attribute = access.name.replace("-", "_")
+        if not _MCP_ATTRIBUTE.fullmatch(access.name) or keyword.iskeyword(attribute):
+            raise HTTPException(
+                422,
+                f"NOOA names an MCP server by its own name; {access.name!r} cannot be an attribute "
+                "(letters, digits, '_' and '-', starting with a letter)",
+            )
+        if attribute in attributes:
+            raise HTTPException(
+                422, f"MCP servers {attributes[attribute]!r} and {access.name!r} would both be self.{attribute}"
+            )
+        attributes[attribute] = access.name
+        servers[access.name] = {
+            "url": str(access.connection.url),
+            "transport": "streamable-http",
+            "headers": dict(access.connection.headers),
+            "required": access.required,
+        }
+    return servers
 
 
 def _text(content: Any, role: str) -> str:
@@ -213,8 +251,9 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
         # Everything that can be refused without a sandbox is refused first: nothing to clean up.
         accesses = self.effective_tool_accesses(body)
         direct = [a for a in accesses if isinstance(a, DirectHTTPToolAccess)]
-        if any(a.required for a in accesses if not isinstance(a, DirectHTTPToolAccess)) or len(direct) > 1:
+        if len(direct) > 1:
             raise HTTPException(422, "NOOA supports at most one direct HTTP tool grant")
+        mcp_servers = _mcp_grants([a for a in accesses if isinstance(a, MCPToolAccess)])
         provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
         if self.config.execution_mode == "sandboxed":
             # The worker in the container dials the model server: a loopback URL would make every
@@ -242,6 +281,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             owns_sandbox=owns,
             workdir=workdir,
             tool_access=direct[0] if direct else None,
+            mcp_servers=mcp_servers,
         )
         try:
             await self._prepare(state)
@@ -409,6 +449,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             }
             if state.tool_access
             else None,
+            "mcp_servers": state.mcp_servers or None,
         }
 
     async def _run_sandboxed(
