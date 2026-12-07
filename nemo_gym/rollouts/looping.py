@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from math import ceil
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
+from pydantic import BaseModel, Field, PositiveInt
 
 from nemo_gym.metrics.looping import (
     LoopingLimits,
@@ -29,55 +29,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_LOOPING_WORKERS = 4
 LOOPING_TIMEOUT_RATE_LIMIT = 0.01
-_MAX_RESPONSES_PER_WORKER = 256
 _QUEUE_WAIT_BUCKETS_MS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 20000, 30000, 60000)
 _AssessmentOutcome = Literal[
-    "labeled", "queue_timeout", "execution_timeout", "input_unavailable", "search_budget", "worker_error"
+    "assessed", "queue_timeout", "execution_timeout", "input_unavailable", "search_budget", "worker_error"
 ]
 
 
-class LoopingCapacity(BaseModel):
-    """Nominal in-flight rollout capacity and optional CPU budget for one shard."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    inflight_prompt_groups: PositiveInt
-    replicas: PositiveInt
-    generations_per_prompt: PositiveInt
-    assessment_cpus: PositiveInt | None = None
-
-    def validate_workers(self, workers: int) -> None:
-        """Reject incompatible worker counts for the default 30-second assessment deadline."""
-        if workers < 1:
-            raise ValueError("looping_workers must be greater than 0")
-        if self.assessment_cpus is not None and workers > self.assessment_cpus:
-            raise ValueError(
-                f"looping_workers={workers} exceeds the assessment CPU budget of {self.assessment_cpus} per replica."
-            )
-
-        groups_per_replica = (self.inflight_prompt_groups + self.replicas - 1) // self.replicas
-        responses_per_replica = groups_per_replica * self.generations_per_prompt
-        # Size for nominal in-flight groups landing together on each evenly loaded replica.
-        max_responses = _MAX_RESPONSES_PER_WORKER * workers
-        if responses_per_replica > max_responses:
-            needed_workers = (responses_per_replica + _MAX_RESPONSES_PER_WORKER - 1) // _MAX_RESPONSES_PER_WORKER
-            groups_per_replica_limit = max_responses // self.generations_per_prompt
-            replica_option = ""
-            if groups_per_replica_limit:
-                needed_replicas = (
-                    self.inflight_prompt_groups + groups_per_replica_limit - 1
-                ) // groups_per_replica_limit
-                replica_option = f" or at least {needed_replicas} replicas"
-            raise ValueError(
-                f"Looping assessment has {responses_per_replica} nominal in-flight responses per replica, "
-                f"above the {max_responses} allowed for {workers} looping workers. "
-                f"Use at least {needed_workers} looping workers per replica{replica_option}, "
-                "or lower the in-flight prompt group limit."
-            )
-
-
 class LoopingAssessmentConfig(BaseModel):
-    """Shared collection and submission options for severe repetition assessment."""
+    """Options for severe repetition assessment."""
 
     assess_looping: bool = Field(
         default=False,
@@ -86,15 +45,6 @@ class LoopingAssessmentConfig(BaseModel):
     looping_workers: PositiveInt = Field(
         default=DEFAULT_LOOPING_WORKERS, description="CPU processes for looping assessment in this collection."
     )
-    looping_capacity: LoopingCapacity | None = Field(
-        default=None, description="When supplied, validate nominal looping assessment load before collection."
-    )
-
-    @model_validator(mode="after")
-    def validate_looping_capacity(self) -> "LoopingAssessmentConfig":
-        if self.assess_looping and self.looping_capacity is not None:
-            self.looping_capacity.validate_workers(self.looping_workers)
-        return self
 
 
 @dataclass
@@ -119,12 +69,12 @@ class LoopingAssessmentStats:
         self.max_queue_wait_ms = max(self.max_queue_wait_ms, other.max_queue_wait_ms)
 
     def metrics(self) -> dict[str, int | float]:
-        """Return operational metrics for the responses sent to assessment."""
+        """Return worker diagnostics for attempted assessments, separate from saved rollout metrics."""
         attempted = self.outcomes.total()
         timeouts = self.outcomes["queue_timeout"] + self.outcomes["execution_timeout"]
         metrics: dict[str, int | float] = {
             "looping/attempted_total": attempted,
-            "looping/assessment_labeled_total": self.outcomes["labeled"],
+            "looping/assessed_total": self.outcomes["assessed"],
             "looping/queue_timeout_total": self.outcomes["queue_timeout"],
             "looping/execution_timeout_total": self.outcomes["execution_timeout"],
             "looping/input_unavailable_total": self.outcomes["input_unavailable"],
@@ -135,7 +85,7 @@ class LoopingAssessmentStats:
             timeout_rate = timeouts / attempted
             metrics.update(
                 {
-                    "looping/assessment_coverage": self.outcomes["labeled"] / attempted,
+                    "looping/coverage": self.outcomes["assessed"] / attempted,
                     "looping/timeout_rate": timeout_rate,
                     "looping/timeout_budget_exceeded": int(timeout_rate > LOOPING_TIMEOUT_RATE_LIMIT),
                     "looping/p95_queue_wait_ms": self._p95_queue_wait_ms(attempted),
@@ -151,8 +101,8 @@ class LoopingAssessmentStats:
             return "Looping assessment has no completed attempts."
         status = "degraded" if metrics["looping/timeout_budget_exceeded"] else "ok"
         return (
-            f"Looping assessment {status} | {metrics['looping/assessment_labeled_total']}/{attempted} labeled "
-            f"({metrics['looping/assessment_coverage']:.2%}) | timeouts {metrics['looping/timeout_rate']:.2%} "
+            f"Looping assessment {status} | {metrics['looping/assessed_total']}/{attempted} assessed "
+            f"({metrics['looping/coverage']:.2%}) | timeouts {metrics['looping/timeout_rate']:.2%} "
             f"({self.outcomes['queue_timeout']} queue, {self.outcomes['execution_timeout']} execution) | "
             f"{self.outcomes['input_unavailable']} input unavailable, {self.outcomes['search_budget']} search budget, "
             f"{self.outcomes['worker_error']} worker errors | p95 queue wait ≤ "
@@ -242,7 +192,7 @@ class LoopingAssessor:
 
                     wrapped.add_done_callback(consume_exception)
                     label = await asyncio.shield(wrapped)
-                    record("search_budget" if label is None else "labeled")
+                    record("search_budget" if label is None else "assessed")
                     return label
                 finally:
                     if not submitted:

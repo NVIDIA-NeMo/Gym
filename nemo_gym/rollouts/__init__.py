@@ -17,7 +17,6 @@ if TYPE_CHECKING:
         LoopingAssessmentConfig,
         LoopingAssessmentStats,
         LoopingAssessor,
-        LoopingCapacity,
         LoopingLimits,
     )
     from nemo_gym.rollouts.model_calls import (
@@ -71,7 +70,6 @@ _PUBLIC_API = {
     "LoopingAssessmentConfig": "looping",
     "LoopingAssessmentStats": "looping",
     "LoopingAssessor": "looping",
-    "LoopingCapacity": "looping",
     "LoopingLimits": "looping",
     "enrich_run_result": "rollout_collection",
     "AGENT_REQUEST_FAILED_FAILURE_CLASS": "rollout_collection",

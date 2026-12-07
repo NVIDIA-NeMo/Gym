@@ -2568,6 +2568,30 @@ class RolloutCollectionConfig(SharedRolloutCollectionConfig):
         return self
 
     @model_validator(mode="after")
+    def _validate_looping_workers(self) -> "RolloutCollectionConfig":
+        if not self.assess_looping:
+            return self
+        # Resident tasks include assessment; request concurrency alone is only a sizing heuristic.
+        limit_name = (
+            "max_resident_rollout_tasks" if self.max_resident_rollout_tasks is not None else "num_samples_in_parallel"
+        )
+        responses = getattr(self, limit_name)
+        if responses is None:
+            logger.warning(
+                "Looping assessment is enabled without max_resident_rollout_tasks or num_samples_in_parallel; "
+                "cannot check nominal assessment load. Set max_resident_rollout_tasks for an end-to-end admission "
+                "cap, or num_samples_in_parallel for a request concurrency sizing heuristic."
+            )
+        elif responses > 256 * self.looping_workers:
+            raise ValueError(
+                f"{limit_name}={responses} exceeds 256 nominal responses per looping worker "
+                f"with looping_workers={self.looping_workers}. "
+                f"Set looping_workers to at least {(responses + 255) // 256}, "
+                f"or lower {limit_name} to at most {256 * self.looping_workers}."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_fan_out(self) -> "RolloutCollectionConfig":
         for key, agents in (self.fan_out or {}).items():
             if not agents:
@@ -5375,10 +5399,6 @@ executions → not run again (left to recovery)
                 _atomic_write_json(assessment_path, assessment_metrics)
             except OSError:
                 logger.exception("Could not write looping assessment summary %s.", assessment_path)
-            try:
-                export_metrics(assessment_metrics)
-            except Exception:
-                logger.exception("Could not export looping assessment metrics.")
 
         # The collection API already retains returned results. Reuse those
         # objects instead of rereading another copy of every saved trajectory.

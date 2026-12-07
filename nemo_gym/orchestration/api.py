@@ -543,15 +543,6 @@ class BenchmarkRunConfig(_StrictModel):
     # the exports (see ReverifyStepConfig).
     reverify: dict[str, ReverifyStepConfig] = {}
 
-    @field_validator("run")
-    @classmethod
-    def _validate_looping_options(cls, run: dict[str, Any]) -> dict[str, Any]:
-        if "looping_capacity" in run:
-            from nemo_gym.rollouts.looping import LoopingAssessmentConfig
-
-            LoopingAssessmentConfig.model_validate(run)
-        return run
-
     @model_validator(mode="after")
     def _validate_command(self, info: ValidationInfo) -> "BenchmarkRunConfig":
         if unnamed := [name for name in self.reverify if not _REVERIFY_STEP_NAME_RE.fullmatch(name)]:

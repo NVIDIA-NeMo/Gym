@@ -15,8 +15,7 @@ from nemo_gym.eval.comparison.loading import LoadedRun
 from nemo_gym.eval.comparison.pooling import pool_loaded_runs
 from nemo_gym.metrics.looping import LoopingLimits, assess_text, collect_response_text
 from nemo_gym.metrics.reward_profile import compute_aggregate_metrics
-from nemo_gym.orchestration.api import BenchmarkRunConfig
-from nemo_gym.rollouts.looping import LoopingAssessmentStats, LoopingAssessor
+from nemo_gym.rollouts.looping import LoopingAssessmentConfig, LoopingAssessmentStats, LoopingAssessor
 from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig, _counted_failure_row
 
 
@@ -64,7 +63,7 @@ async def test_spawned_assessment_recovers_after_worker_crash():
         assert (await assessor.assess({"output": []})) is False
         assert assessor._pool is not broken_pool
         assert (await assessor.assess({})) is None
-        assert assessor.stats.outcomes == {"labeled": 2, "worker_error": 1, "input_unavailable": 1}
+        assert assessor.stats.outcomes == {"assessed": 2, "worker_error": 1, "input_unavailable": 1}
     finally:
         if assessor._pool is not None:
             processes.update((assessor._pool._processes or {}).values())
@@ -122,29 +121,59 @@ async def test_interrupted_assessment_reserves_capacity_until_work_finishes(monk
     exception_handler.assert_not_called()
 
 
-def test_collection_preflight_checks_worker_defaults_and_capacity(tmp_path):
-    config = {
-        "input_jsonl_fpath": str(tmp_path / "inputs.jsonl"),
-        "output_jsonl_fpath": str(tmp_path / "rollouts.jsonl"),
-        "looping_capacity": {
-            "inflight_prompt_groups": 1024,
-            "replicas": 16,
-            "generations_per_prompt": 16,
-            "assessment_cpus": 4,
-        },
+@pytest.mark.parametrize("limit_name", ["max_resident_rollout_tasks", "num_samples_in_parallel"])
+@pytest.mark.parametrize("worker_options, workers", [({}, 4), ({"looping_workers": 1}, 1)])
+def test_collection_checks_nominal_responses_per_worker(limit_name, worker_options, workers):
+    options = {
+        "input_jsonl_fpath": "inputs.jsonl",
+        "output_jsonl_fpath": "rollouts.jsonl",
+        "assess_looping": True,
+        **worker_options,
+        limit_name: 256 * workers,
     }
-    assert not RolloutCollectionConfig(**config, looping_workers=1).assess_looping
-    assert RolloutCollectionConfig(**config, assess_looping=True).looping_workers == 4
-    with pytest.raises(ValidationError, match="at least 4 looping workers per replica or at least 32 replicas"):
-        RolloutCollectionConfig(**config, assess_looping=True, looping_workers=2)
-    with pytest.raises(ValidationError, match="exceeds the assessment CPU budget of 4"):
-        RolloutCollectionConfig(**config, assess_looping=True, looping_workers=5)
+    assert RolloutCollectionConfig(**options).looping_workers == workers
+    options[limit_name] += 1
+    with pytest.raises(
+        ValidationError, match=rf"Set looping_workers to at least {workers + 1}, or lower {limit_name}"
+    ):
+        RolloutCollectionConfig(**options)
 
-    config["looping_capacity"]["inflight_prompt_groups"] = 1025
-    with pytest.raises(ValidationError, match="1040 nominal in-flight responses"):
-        RolloutCollectionConfig(**config, assess_looping=True)
-    with pytest.raises(ValidationError, match="1040 nominal in-flight responses"):
-        BenchmarkRunConfig(run={"assess_looping": True, "looping_capacity": config["looping_capacity"]})
+
+def test_collection_uses_resident_task_cap_before_request_concurrency():
+    options = {
+        "input_jsonl_fpath": "inputs.jsonl",
+        "output_jsonl_fpath": "rollouts.jsonl",
+        "assess_looping": True,
+        "looping_workers": 1,
+        "max_resident_rollout_tasks": 256,
+        "num_samples_in_parallel": 1024,
+    }
+    assert RolloutCollectionConfig(**options).num_samples_in_parallel == 1024
+    options.update(max_resident_rollout_tasks=257, num_samples_in_parallel=1)
+    with pytest.raises(ValidationError, match="max_resident_rollout_tasks=257"):
+        RolloutCollectionConfig(**options)
+
+
+def test_collection_without_bounds_warns_without_changing_concurrency(caplog):
+    config = RolloutCollectionConfig(
+        input_jsonl_fpath="inputs.jsonl", output_jsonl_fpath="rollouts.jsonl", assess_looping=True
+    )
+    assert "cannot check nominal assessment load" in caplog.text
+    assert "end-to-end admission cap" in caplog.text
+    assert config.num_samples_in_parallel is config.max_resident_rollout_tasks is None
+
+
+def test_disabled_assessment_does_not_check_load_or_warn(caplog):
+    options = {"input_jsonl_fpath": "inputs.jsonl", "output_jsonl_fpath": "rollouts.jsonl"}
+    assert not RolloutCollectionConfig(**options, max_resident_rollout_tasks=100_000).assess_looping
+    assert not RolloutCollectionConfig(**options, num_samples_in_parallel=100_000).assess_looping
+    assert not RolloutCollectionConfig(**options).assess_looping
+    assert "nominal assessment load" not in caplog.text
+
+
+def test_shared_assessment_options_do_not_apply_collection_heuristic(caplog):
+    assert LoopingAssessmentConfig(assess_looping=True).looping_workers == 4
+    assert "nominal assessment load" not in caplog.text
 
 
 async def test_classifies_timeouts_before_and_after_acquiring_a_slot(monkeypatch):
@@ -170,14 +199,15 @@ async def test_classifies_timeouts_before_and_after_acquiring_a_slot(monkeypatch
         await asyncio.sleep(0)
 
 
-def test_timeout_budget_uses_merged_attempts_and_keeps_missing_labels_separate():
+def test_timeout_budget_uses_merged_attempts_and_keeps_unassessed_attempts_separate():
     stats = LoopingAssessmentStats()
     for _ in range(98):
-        stats.record("labeled", queue_wait_ms=8)
+        stats.record("assessed", queue_wait_ms=8)
     stats.record("search_budget", queue_wait_ms=5)
     stats.record("queue_timeout", queue_wait_ms=30_000)
     assert stats.metrics()["looping/timeout_budget_exceeded"] == 0
-    assert stats.metrics()["looping/assessment_coverage"] == 0.98
+    assert stats.metrics()["looping/assessed_total"] == 98
+    assert stats.metrics()["looping/coverage"] == 0.98
     other = LoopingAssessmentStats()
     other.record("execution_timeout", queue_wait_ms=5)
     stats.merge(other)
@@ -186,6 +216,7 @@ def test_timeout_budget_uses_merged_attempts_and_keeps_missing_labels_separate()
     assert metrics["looping/timeout_budget_exceeded"] == 1
     assert metrics["looping/p95_queue_wait_ms"] == 10
     assert "degraded" in stats.summary()
+    assert "98/101 assessed" in stats.summary()
 
 
 def test_metrics_include_masked_outputs_and_exclude_imputed_zeros():

@@ -883,9 +883,10 @@ class TestRolloutCollection:
         assert all(row["is_looping"] is True for row in saved)
         assert all(row["reward"] == 1.0 and row["response"] == {"output": []} for row in saved)
         stats = orjson.loads((tmp_path / "output_looping_assessment.json").read_bytes())
-        assert stats["looping/attempted_total"] == stats["looping/assessment_labeled_total"] == 8
+        assert stats["looping/attempted_total"] == stats["looping/assessed_total"] == 8
+        assert stats["looping/coverage"] == 1
         assert stats["looping/timeout_budget_exceeded"] == 0
-        metric_exporter.assert_any_call(stats)
+        assert all("looping/attempted_total" not in call.args[0] for call in metric_exporter.call_args_list)
 
         def identity(row: dict) -> tuple[str, int, int, int]:
             extra_body = json.loads(row["responses_create_params"]["metadata"]["extra_body"])
