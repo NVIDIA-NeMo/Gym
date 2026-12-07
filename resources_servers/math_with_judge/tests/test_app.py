@@ -1984,7 +1984,7 @@ class TestLentSandboxCheck:
         _, flag, script, request = shlex.split(provider.commands[-1].partition("; rc=$?")[0])
         assert (flag, Path(script).name, Path(request).name) == ("-I", "library_check.py", "request.json")
 
-    def test_eight_requests_without_a_loan_share_one_owned_sandbox(
+    def test_sixteen_requests_without_a_loan_share_one_owned_sandbox(
         self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
     ) -> None:
         from fastapi.testclient import TestClient
@@ -2011,10 +2011,10 @@ class TestLentSandboxCheck:
         assert "ng_sandbox_access" not in row
 
         with TestClient(server.setup_webserver()) as client:
-            for index in range(8):
+            for index in range(16):
                 response = client.post("/verify", json=row)
                 assert response.status_code == 200 and response.json()["reward"] == 1.0
-                assert providers[0].closed == ([] if index < 7 else ["own-1"])
+                assert providers[0].closed == ([] if index < 15 else ["own-1"])
         ((spec,),) = [provider.created for provider in providers]
         assert (spec.image, spec.workdir, spec.provider_options["network"]) == (
             server.config.verifier_sandbox_image,
@@ -2337,7 +2337,7 @@ async def test_the_seed_reply_declares_a_separate_verifier_and_its_image() -> No
     assert reply.verifier_mode == "separate"
     assert reply.sandbox_group is None
     assert reply.verifier_group == SandboxGroupSpec(
-        image="python:3.13-slim", workdir="/workspace", max_verifier_uses=8
+        image="python:3.13-slim", workdir="/workspace", max_verifier_uses=16
     )
     wire = reply.model_dump()
     assert wire["verifier_mode"] == "separate"

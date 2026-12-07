@@ -122,7 +122,7 @@ class LibraryJudgeMathResourcesServerConfig(BaseResourcesServerConfig):
     # x86_64 or aarch64.
     verifier_sandbox_image: str = "python:3.13-slim"
     # The owner lends each offline verifier exclusively for this many requests before stopping it.
-    verifier_sandbox_max_uses: PositiveInt = 8
+    verifier_sandbox_max_uses: PositiveInt = 16
     # Bounds building (on the first check) and installing the check's Python runtime in the verifier's sandbox.
     sandbox_install_timeout_seconds: PositiveFloat = 900.0
     # For a /verify without a loan, such as re-verification, this server owns the offline verifier.
