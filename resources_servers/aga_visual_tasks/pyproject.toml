@@ -3,7 +3,7 @@
 [project]
 name = "gym-resources-servers-aga-visual-tasks"
 version = "0.0.0"
-requires-python = ">=3.13.14"
+requires-python = ">=3.13.18"
 dependencies = ["nemo-gym[dev,sandbox]", "Pillow==12.3.0", "math-verify==0.8.0"]
 
 [tool.uv]

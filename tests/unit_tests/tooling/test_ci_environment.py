@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,31 @@ SETUP_DEV = REPO_ROOT / "scripts" / "ci" / "setup_dev.sh"
 TEST_TEMPLATE_ACTION = REPO_ROOT / ".github" / "actions" / "test-template" / "action.yml"
 UNIT_TEST_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "unit-tests.yml"
 QWEN_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+# docker/Dockerfile is the source of truth for the uv pin; every other site must agree with it.
+_V = r"(\d+\.\d+\.\d+)"
+UV_PIN_SOURCES = {
+    "docker/Dockerfile": rf"^ARG UV_VERSION={_V}$",
+    "resources_servers/visual_browser/docker/visual-browser-runtime.Dockerfile": rf"ghcr\.io/astral-sh/uv:{_V}",
+    "scripts/ci/setup_dev.sh": rf"astral\.sh/uv/{_V}/install\.sh|uv-{_V}\"|== \"{_V}\"|= \"{_V}\"",
+    ".github/workflows/component-locks.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+    ".github/workflows/unit-tests.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+    ".github/workflows/full-test-suite.yml": rf"astral\.sh/uv/{_V}/install\.sh",
+}
+[UV_PIN] = set(
+    re.findall(UV_PIN_SOURCES["docker/Dockerfile"], (REPO_ROOT / "docker" / "Dockerfile").read_text(), re.M)
+)
+
+
+def test_uv_pin_is_identical_everywhere() -> None:
+    found: dict[str, set[str]] = {}
+    for rel, pattern in UV_PIN_SOURCES.items():
+        text = (REPO_ROOT / rel).read_text()
+        versions = {v for m in re.finditer(pattern, text, re.M) for v in m.groups() if v}
+        assert versions, f"{rel}: no uv pin matched {pattern!r}"
+        found[rel] = versions
+    assert set().union(*found.values()) == {UV_PIN}, f"uv pin drift: {found}"
+
 
 BEHAVIOR_CHANGING_ENV = {
     "GYM_CI_DEV_VENV_DIR": "/tmp/injected-driver-venv",
@@ -202,6 +228,135 @@ def test_full_suite_retry_is_bounded_and_reruns_only_failed_jobs() -> None:
     assert "actions: write" in workflow
 
 
+RETRY_FAILED_JOBS_FILTER = '.jobs[] | select(.conclusion == "failure" and .name != "Server suite") | .id'
+RETRY_RUN_FIELDS = (
+    "name",
+    "path",
+    "run_attempt",
+    "status",
+    "conclusion",
+    "head_branch",
+    "head_sha",
+    "head_repository",
+)
+RETRY_HEAD_SHA = "a" * 40
+FAILED_FULL_SUITE_RUN = {
+    "name": "Full test suite",
+    "path": ".github/workflows/full-test-suite.yml",
+    "run_attempt": 1,
+    "status": "completed",
+    "conclusion": "failure",
+    "head_branch": "main",
+    "head_sha": RETRY_HEAD_SHA,
+    "head_repository": "NVIDIA-NeMo/Gym",
+}
+
+
+def test_full_suite_retry_confines_actions_write_to_the_retry_job() -> None:
+    workflow = yaml.safe_load(RETRY_FULL_TEST_WORKFLOW.read_text())
+    classify = workflow["jobs"]["classify-failed-jobs"]
+    retry = workflow["jobs"]["retry-failed-jobs"]
+
+    assert workflow["permissions"] == {}
+    assert set(workflow["jobs"]) == {"classify-failed-jobs", "retry-failed-jobs"}
+    assert classify["permissions"] == {"actions": "read", "contents": "read"}
+    assert retry["permissions"] == {"actions": "write"}
+    assert retry["name"] == "Retry failed jobs"
+    assert retry["needs"] == ["classify-failed-jobs"]
+    assert retry["if"] == f"!cancelled() && {classify['if']}"
+    assert "is_retryable_full_suite_failure.sh?ref=${HEAD_SHA}" in classify["steps"][0]["run"]
+    assert RETRY_FAILED_JOBS_FILTER in classify["steps"][0]["run"]
+    assert retry["env"]["HEAD_SHA"] == "${{ github.event.workflow_run.head_sha }}"
+    assert retry["env"]["RUN_ID"] == "${{ github.event.workflow_run.id }}"
+    assert retry["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.default_branch }}"
+    assert retry["env"]["RETRYABLE"] == "${{ needs.classify-failed-jobs.outputs.retryable }}"
+    assert retry["env"]["CLASSIFIED_JOB_IDS"] == "${{ needs.classify-failed-jobs.outputs.failed_job_ids }}"
+    [step] = retry["steps"]
+    assert set(step) == {"name", "run"}, "the retry job must not run actions or a checkout"
+    for repository_code in ("/contents/", "is_retryable", "/tmp/", "source ", "bash "):
+        assert repository_code not in step["run"], repository_code
+    assert RETRY_FAILED_JOBS_FILTER in step["run"]
+    assert f"[{', '.join(f'.{field}' for field in RETRY_RUN_FIELDS)}.full_name] | @tsv" in step["run"]
+
+
+def _run_retry_job(
+    tmp_path: Path, run: dict, failed_job_ids: list[int], **env: str
+) -> tuple[subprocess.CompletedProcess, str]:
+    job = yaml.safe_load(RETRY_FULL_TEST_WORKFLOW.read_text())["jobs"]["retry-failed-jobs"]
+    values = {
+        "GH_TOKEN": "token",
+        "CLASSIFY_RESULT": "success",
+        "CLASSIFIED_JOB_IDS": "7 11",
+        "DEFAULT_BRANCH": "main",
+        "HEAD_SHA": RETRY_HEAD_SHA,
+        "REPOSITORY": "NVIDIA-NeMo/Gym",
+        "RETRYABLE": "true",
+        "RUN_ID": "99",
+        **env,
+    }
+    assert set(values) == set(job["env"])
+    gh = tmp_path / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        'printf "%s\\n" "$*" >> "$GH_CALLS"\n'
+        'case "$*" in\n'
+        '  "api repos/NVIDIA-NeMo/Gym/actions/runs/99 --jq "*) printf "%s\\n" "$RUN_TSV";;\n'
+        '  "api --paginate repos/NVIDIA-NeMo/Gym/actions/runs/99/attempts/1/jobs?per_page=100 --jq "*)\n'
+        '    printf "%s" "$FAILED_JOB_IDS";;\n'
+        '  "api --method POST repos/NVIDIA-NeMo/Gym/actions/runs/99/rerun-failed-jobs") ;;\n'
+        '  *) echo "unexpected gh call: $*" >&2; exit 99;;\n'
+        "esac\n"
+    )
+    gh.chmod(0o755)
+    calls = tmp_path / "calls"
+    result = subprocess.run(
+        ["bash", "-e", "-c", job["steps"][0]["run"]],
+        env={
+            **os.environ,
+            **values,
+            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            "GH_CALLS": str(calls),
+            "RUN_TSV": "\t".join(str(run[field]) for field in RETRY_RUN_FIELDS),
+            "FAILED_JOB_IDS": "".join(f"{job_id}\n" for job_id in failed_job_ids),
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, calls.read_text() if calls.exists() else ""
+
+
+@pytest.mark.parametrize(
+    ("run_change", "failed_job_ids", "env", "outcome"),
+    [
+        ({}, [11, 7], {}, "retried"),
+        ({"run_attempt": 2}, [11, 7], {}, "skipped"),
+        ({"name": "Other workflow"}, [11, 7], {}, "skipped"),
+        ({"path": ".github/workflows/other.yml"}, [11, 7], {}, "skipped"),
+        ({"head_branch": "feature"}, [11, 7], {}, "skipped"),
+        ({"head_sha": "b" * 40}, [11, 7], {}, "skipped"),
+        ({"head_repository": "fork/Gym"}, [11, 7], {}, "skipped"),
+        ({"status": "in_progress"}, [11, 7], {}, "skipped"),
+        ({"conclusion": "success"}, [11, 7], {}, "skipped"),
+        ({}, [11, 7, 3], {}, "failed"),
+        ({}, [11], {}, "failed"),
+        ({}, [], {"CLASSIFIED_JOB_IDS": ""}, "failed"),
+        ({}, [11, 7], {"RETRYABLE": "false"}, "deterministic"),
+        ({}, [11, 7], {"CLASSIFY_RESULT": "failure", "RETRYABLE": "", "CLASSIFIED_JOB_IDS": ""}, "failed"),
+    ],
+)
+def test_full_suite_retry_rechecks_the_run_before_retrying(
+    tmp_path: Path, run_change: dict, failed_job_ids: list[int], env: dict, outcome: str
+) -> None:
+    result, calls = _run_retry_job(tmp_path, {**FAILED_FULL_SUITE_RUN, **run_change}, failed_job_ids, **env)
+
+    assert ("api --method POST" in calls) == (outcome == "retried"), calls
+    assert (result.returncode == 0) == (outcome != "failed"), result.stdout + result.stderr
+    if outcome == "skipped":
+        assert "is no longer a failed first attempt of Full test suite on main; not retrying." in result.stdout
+    if outcome == "deterministic":
+        assert "At least one failed job was deterministic; not retrying the run." in result.stdout
+
+
 def test_github_full_test_jobs_reclaim_disk_before_dependency_restore() -> None:
     for workflow_path, expected_jobs in [(FULL_TEST_WORKFLOW, 2), (UNIT_TEST_WORKFLOW, 5)]:
         jobs = yaml.safe_load(workflow_path.read_text())["jobs"]
@@ -260,7 +415,7 @@ def test_full_test_server_setup_exposes_uv_in_current_and_later_steps(tmp_path: 
         "#!/bin/sh\n"
         'echo "$*" >> "$UV_TEST_CALLS"\n'
         'case "$1" in\n'
-        "  --version) echo 'uv 0.13.7' ;;\n"
+        f"  --version) echo 'uv {UV_PIN}' ;;\n"
         "  venv) mkdir -p .venv/bin; : > .venv/bin/activate ;;\n"
         "  sync) ;;\n"
         "  *) exit 2 ;;\n"
@@ -306,7 +461,7 @@ def test_full_test_server_setup_exposes_uv_in_current_and_later_steps(tmp_path: 
         text=True,
     )
     assert later_step.returncode == 0, later_step.stderr
-    assert later_step.stdout.strip() == "uv 0.13.7"
+    assert later_step.stdout.strip() == f"uv {UV_PIN}"
 
 
 def test_full_test_suite_installs_telemetry_extra_for_coverage_gate() -> None:
@@ -587,7 +742,7 @@ def test_notify_failure_ref_check_allows_only_main_and_release_branches(
 
 def test_notification_workflows_use_pinned_shared_summary_without_checkout() -> None:
     expected_action = (
-        "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6"
+        "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@60ab30e64eef6e68648a3c6c31c7521ac686420b"
     )
     ref_scripts = []
     for workflow_file in (CICD_MAIN_WORKFLOW, FULL_TEST_WORKFLOW):
@@ -826,7 +981,7 @@ def test_provider_e2e_matrix_selects_config_model_and_secret_by_name() -> None:
     assert "runs-on: ubuntu-latest" in workflow
     assert "UV_VERSION=\"$(sed -n 's/^ARG UV_VERSION=//p' docker/Dockerfile)\"" in workflow
     assert 'curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh' in workflow
-    assert "https://astral.sh/uv/0.13.4/install.sh" not in workflow
+    assert not re.search(r"astral\.sh/uv/\d", workflow)  # no hard-coded uv version; read from docker/Dockerfile
     assert "E2E_MODEL: ${{ matrix.model }}" in workflow
     assert "E2E_PROVIDER_CONFIG: ${{ matrix.config }}" in workflow
     assert "run: bash tests/e2e/run_inference_provider_e2e.sh" in workflow
@@ -1155,7 +1310,7 @@ def test_server_tests_propagates_absolute_cache_and_venv_roots(tmp_path: Path) -
         """#!/usr/bin/env bash
 set -eu
 case "${1:-}" in
-    --version) printf '%s\\n' 'uv 0.13.7' ;;
+    --version) printf '%s\\n' 'uv __UV_PIN__' ;;
     cache) printf '%s\\n' "${UV_CACHE_DIR:-${HOME}/.cache/uv}" ;;
     venv)
         venv_dir="${@: -1}"
@@ -1167,7 +1322,7 @@ case "${1:-}" in
     lock|sync) ;;
     *) printf 'unexpected fake uv command: %s\\n' "$*" >&2; exit 2 ;;
 esac
-""",
+""".replace("__UV_PIN__", UV_PIN),
     )
     _write_executable(
         bin_dir / "ng_test_all",
@@ -1292,13 +1447,13 @@ def test_setup_dev_checks_lock_before_sync(tmp_path: Path, container: bool, lock
         """#!/usr/bin/env bash
 set -eu
 case "$1" in
-    --version) echo 'uv 0.13.7' ;;
+    --version) echo 'uv __UV_PIN__' ;;
     cache) echo "${UV_CACHE_DIR}" ;;
     lock) echo "$*" >> "${GYM_CI_CAPTURE}"; exit "${LOCK_STATUS}" ;;
     sync) echo "$*" >> "${GYM_CI_CAPTURE}" ;;
     *) echo "unexpected uv command: $*" >&2; exit 2 ;;
 esac
-""",
+""".replace("__UV_PIN__", UV_PIN),
     )
     venv = tmp_path / "venv"
     (venv / "bin").mkdir(parents=True)

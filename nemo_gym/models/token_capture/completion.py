@@ -6,6 +6,7 @@
 from typing import Any
 
 from nemo_gym._moved_paths import moved_names_getattr
+from nemo_gym.core.responses_api_types import NeMoGymResponseReasoningItem, NeMoGymSummary
 from nemo_gym.models.anthropic_converter import AnthropicConverter
 from nemo_gym.models.chat_completions_converter import ChatCompletionsConverter
 from nemo_gym.models.token_capture.fingerprint import assistant_fingerprint
@@ -48,7 +49,18 @@ def completion_items(response: dict[str, Any]) -> list[dict]:
         converter = ChatCompletionsConverter(return_token_id_information=False, uses_reasoning_parser=False)
         items = []
         for choice in response["choices"]:
-            for output in converter.postprocess_assistant_message_dict(choice["message"]):
+            message = choice["message"]
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                item = NeMoGymResponseReasoningItem(
+                    id="", type="reasoning", summary=[NeMoGymSummary(type="summary_text", text=reasoning)]
+                ).model_dump(mode="json")
+                item.pop("id")
+                items.append(item)
+                # The converter's empty-message fallback is not part of a reasoning-only reply.
+                if not any(message.get(key) for key in ("content", "tool_calls", "refusal")):
+                    continue
+            for output in converter.postprocess_assistant_message_dict(message):
                 item = output.model_dump(mode="json")
                 if item.get("type") != "function_call":
                     item.pop("id", None)
@@ -108,8 +120,16 @@ def output_validation_item(item: dict[str, Any]) -> OutputValidationItem:
 
 
 def output_item_fingerprint(item: dict[str, Any]) -> str:
-    """Reuse dialect-neutral visible fingerprints and exact reasoning evidence."""
-    if item.get("type") == "reasoning":
+    """Reuse dialect-neutral visible fingerprints and exact evidence for reasoning and custom tool calls.
+
+    A custom tool call's ``input`` is free-form text in which whitespace and JSON formatting carry meaning,
+    so its evidence is the replay digest. That digest hashes every field of the item except ``id``,
+    ``status``, the token fields and null fields. A ``namespace`` or a ``caller`` field therefore counts:
+    ``{namespace: "functions", name: "exec"}`` and ``{name: "functions__exec"}`` differ for a custom tool
+    call, where the fingerprint of a function call joins them. Each such difference refuses a match and
+    none accepts a false one.
+    """
+    if item.get("type") in ("reasoning", "custom_tool_call"):
         return replay_context([item]).items[0].digest
     result = assistant_fingerprint([item])
     if not result:

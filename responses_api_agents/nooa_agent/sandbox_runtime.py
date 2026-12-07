@@ -88,6 +88,8 @@ _INSTALLER_PATH = "responses_api_agents/nooa_agent/install_nooa_runtime.sh"
 _PYTHON_SHA256 = {
     "x86_64/gnu": "126343c54daff4068efc1ac269518d0cc202d57857794948103dd1454e8881be",  # pragma: allowlist secret
     "aarch64/gnu": "b48451865bde9a39e2f3e71d7fdcbf1f32615f50f24d78dc50d04ede6501cf81",  # pragma: allowlist secret
+    "x86_64/musl": "73311f36fbb303345d10d658b6a9f939de9c51a2eed7997e257d55c12a9d4293",  # pragma: allowlist secret
+    "aarch64/musl": "2ee36197b4a57926ed6052ce1c54eae1e34a2d75c8fdaf8a52c5e7ffda00f8d4",  # pragma: allowlist secret
 }
 _IMPORT_CHECK = (
     "import sys; assert sys.version_info[:3] == (3,13,18); "
@@ -165,6 +167,17 @@ def _runtime_archive(root: Path) -> tuple[bytes, str]:
     return output.getvalue(), digest.hexdigest()
 
 
+def _installer_archive() -> bytes:
+    """Package the installed controller's installer; offline code comes from wheels."""
+    contents = Path(__file__).with_name("install_nooa_runtime.sh").read_bytes()
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w:gz") as archive:
+        entry = tarfile.TarInfo(_INSTALLER_PATH)
+        entry.size = len(contents)
+        archive.addfile(entry, io.BytesIO(contents))
+    return output.getvalue()
+
+
 def _python_download_url(target: str) -> str:
     arch, libc = target.split("/")
     return (
@@ -174,20 +187,59 @@ def _python_download_url(target: str) -> str:
     )
 
 
-async def prepare_nooa_runtime(sandbox: AsyncSandbox, *, wheelhouse_path: Path | None = None) -> str:
+async def _check_libc(sandbox: AsyncSandbox, libc: str, manifest: dict[str, object]) -> None:
+    """Refuse a bundle whose wheels were built for a newer C library than the task image carries."""
+    kind = "glibc" if libc == "gnu" else "musl"
+    required = str(manifest.get("libc_version") or manifest.get("glibc") or "")
+    if libc == "gnu":
+        result = await sandbox.exec("getconf GNU_LIBC_VERSION", cwd="/", timeout_s=30)
+        fields = (result.stdout or "").strip().split()
+        found = fields[1] if len(fields) == 2 and fields[0] == "glibc" else None
+    else:
+        # musl prints its version on stderr: "musl libc (x86_64)\nVersion 1.2.5\n...". Alpine's snapshot builds
+        # append the git date ("Version 1.2.4_git20230717"); the release they derive from is what matters.
+        result = await sandbox.exec("ldd --version", cwd="/", timeout_s=30)
+        match = re.search(
+            r"^Version ([0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:[_-]\S*)?$",
+            f"{result.stdout or ''}\n{result.stderr or ''}",
+            re.M,
+        )
+        found = match.group(1) if match and "musl" in f"{result.stdout or ''}{result.stderr or ''}" else None
+    if (
+        found is None
+        or re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", required) is None
+        or tuple(map(int, found.split("."))) < tuple(map(int, required.split(".")))
+    ):
+        raise RuntimeError(
+            f"Offline NOOA runtime requires {kind} >= {required}; got {found or (result.stdout or '').strip().split()}"
+        )
+
+
+async def prepare_nooa_runtime(
+    sandbox: AsyncSandbox, *, wheelhouse_path: Path | None = None, musl_wheelhouse_path: Path | None = None
+) -> str:
     """Stage verified artifacts and return the target's healthy private Python.
 
-    Cold setup requires Linux x86_64/aarch64 with glibc, bash, tar, gzip,
+    Cold setup requires Linux x86_64/aarch64 with glibc or musl, bash, tar, gzip,
     sha256sum, flock, tee, mv with -T support, and writable /opt/nemo-gym-nooa
     and /tmp. No root or system
     package manager is invoked. The controller supplies Python; the sandbox still
-    needs outbound package/build dependency access unless wheelhouse_path selects
-    a source-bound bundle prepared outside the task. Offline setup installs only
-    local wheels, without package indexes, URL requirements or build isolation.
-    A healthy preinstalled or mounted runtime is reused without writing into it.
+    needs outbound package/build dependency access unless a wheelhouse selects
+    a source-bound bundle prepared outside the task: ``wheelhouse_path`` for glibc
+    images, ``musl_wheelhouse_path`` for musl images (Alpine and BusyBox based
+    task images). When a bundle is configured for one C library and the task
+    image carries the other, setup fails rather than installing from the network.
+    Offline setup installs only local wheels, without package indexes, URL
+    requirements or build isolation. A healthy preinstalled or mounted runtime is
+    reused without writing into it.
     """
-    root = Path(__file__).resolve().parents[2]
-    source, fingerprint = await _runtime_io(_runtime_archive, root)
+    if wheelhouse_path is None and musl_wheelhouse_path is None:
+        source, fingerprint = await _runtime_io(_runtime_archive, Path(__file__).resolve().parents[2])
+    else:
+        # The bundle already contains Gym, NOOA and their dependencies. Do not
+        # inspect a checkout or substitute local source for its installed wheels.
+        source = await _runtime_io(_installer_archive)
+        fingerprint = None
     scratch = f"/tmp/nemo-gym-nooa-setup-{uuid4().hex}"
     script = scratch + ".sh"
     completed = False
@@ -206,26 +258,26 @@ async def prepare_nooa_runtime(sandbox: AsyncSandbox, *, wheelhouse_path: Path |
                 )
             arch, libc = target.split("/")
             wheelhouse = None
+            bundles = {"gnu": wheelhouse_path, "musl": musl_wheelhouse_path}
+            if any(bundles.values()) and bundles[libc] is None:
+                setting = "runtime_wheelhouse_musl" if libc == "musl" else "runtime_wheelhouse"
+                raise RuntimeError(
+                    f"Offline NOOA runtime bundle for {target} is not configured ({setting}); the task image uses "
+                    f"{'musl' if libc == 'musl' else 'glibc'} and this agent does not install from the network"
+                )
+            wheelhouse_path = bundles[libc]
             if wheelhouse_path is not None:
                 from responses_api_agents.nooa_agent.offline_runtime import load_runtime_wheelhouse
 
                 wheelhouse = await _runtime_io(
                     load_runtime_wheelhouse, wheelhouse_path, target=target, source_fingerprint=fingerprint
                 )
-                libc_result = await sandbox.exec("getconf GNU_LIBC_VERSION", cwd="/", timeout_s=30)
-                libc_fields = (libc_result.stdout or "").strip().split()
-                required_glibc = str(wheelhouse["glibc"])
-                if (
-                    libc_result.return_code != 0
-                    or len(libc_fields) != 2
-                    or libc_fields[0] != "glibc"
-                    or re.fullmatch(r"[0-9]+\.[0-9]+", libc_fields[1]) is None
-                    or tuple(map(int, libc_fields[1].split("."))) < tuple(map(int, required_glibc.split(".")))
-                ):
-                    raise RuntimeError(f"Offline NOOA runtime requires glibc >= {required_glibc}; got {libc_fields}")
+                fingerprint = str(wheelhouse["source_fingerprint"])
+                await _check_libc(sandbox, libc, wheelhouse)
                 # Dependency resolution can change independently of source; never reuse
                 # a runtime installed from different wheel bytes.
                 fingerprint = hashlib.sha256(f"{fingerprint}:{wheelhouse['wheels_sha256']}".encode()).hexdigest()
+            assert fingerprint is not None
             runtime = f"{_RUNTIME_ROOT}/{fingerprint}-{arch}-{libc}"
             python = f"{runtime}/python/bin/python3"
             check = shlex.join(["bash", script, "check", runtime, fingerprint, _IMPORT_CHECK])

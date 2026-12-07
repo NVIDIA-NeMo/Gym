@@ -51,8 +51,11 @@ class SSE:
             delta = choice.get("delta", {})
             if delta.get("role", "assistant") != "assistant":
                 raise ValueError("Unexpected streamed role")
-            if delta.get("tool_calls") or delta.get("function_call"):
-                raise ValueError("Native call in text-only delivery")
+            for key in ["tool_calls", "function_call"]:
+                if delta.get(key):
+                    # A tool call is the model's own ending, not a transport fault: keep its deltas as received.
+                    # delivered() refuses the message, so it is never a selected answer.
+                    self.message.setdefault(key, []).append(delta[key])
             reasoning = delta.get("reasoning")
             if reasoning is not None:
                 if not isinstance(reasoning, str):

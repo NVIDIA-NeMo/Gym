@@ -14,6 +14,7 @@ from nemo_gym.client.server_client import ServerClient
 from nemo_gym.core.failure_records import FailureBoundary
 from nemo_gym.core.failure_transport import FailureHeader, observe_failure
 from nemo_gym.core.typed_exceptions import NgFailureEvent
+from nemo_gym.models.anthropic_converter import ANTHROPIC_PING_SSE
 from nemo_gym.models.base_responses_api_model import BaseResponsesAPIModelConfig
 from tests.unit_tests.models.test_chat_completions_streaming import _EchoChatModel
 from tests.unit_tests.models.test_responses_api_model_streaming import _EchoModel
@@ -88,7 +89,11 @@ def _keepalive_client(server, app) -> TestClient:
             # Release only after the real stream has sent its first keepalive.
             if message["type"] == "http.response.body":
                 body = message.get("body", b"")
-                if b"response.in_progress" in body or body.startswith(b": keep-alive"):
+                if (
+                    b"response.in_progress" in body
+                    or body.startswith(b": keep-alive")
+                    or body == ANTHROPIC_PING_SSE.encode()
+                ):
                     keepalive_sent.set()
 
         await app(scope, receive, send_and_release)
@@ -123,6 +128,22 @@ def test_a_keepalive_responses_stream_reports_late_failures_on_its_terminal_even
     assert FailureHeader.decode(reply.headers) is None
     terminal = events[-1]
     assert terminal["type"] == ("response.failed" if fail else "response.completed")
+    _assert_report(terminal, final=fail)
+    assert all(FailureHeader.STREAM_FIELD not in event for event in events[:-1])
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_a_keepalive_messages_stream_reports_late_failures_on_its_terminal_event(fail: bool) -> None:
+    client = _client(_LateResponses, fail=fail, wait_for_keepalive=True, stream_keepalive_s=_KEEPALIVE_S)
+    reply = client.post(
+        "/v1/messages", json={"stream": True, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+    )
+    assert reply.status_code == 200
+    events = _payloads(reply.text)
+    assert events[0]["type"] == "ping", "a ping opened the stream before the backend finished"
+    assert FailureHeader.decode(reply.headers) is None
+    terminal = events[-1]
+    assert terminal["type"] == ("error" if fail else "message_stop")
     _assert_report(terminal, final=fail)
     assert all(FailureHeader.STREAM_FIELD not in event for event in events[:-1])
 

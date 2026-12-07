@@ -207,6 +207,51 @@ class TestStartStop:
         assert len(provider.exec_calls) == 1
         assert provider.exec_calls[0]["command"] == "mkdir -p /logs/agent /logs/verifier"
 
+    @pytest.mark.parametrize("provider", ["opensandbox", "e2b"])
+    def test_a_task_that_allows_internet_keeps_it_and_one_that_does_not_gets_the_provider_default(
+        self, tmp_path, provider
+    ):
+        options = {"resource_requests": {"cpu": 0.25}}
+        env = _make_environment(tmp_path, sandbox_provider={provider: {}}, sandbox_provider_options=options)
+        assert env.task_env_config.allow_internet is True
+        assert env._build_spec().provider_options == {
+            **options,
+            "network_policy": {"defaultAction": "allow", "egress": []},
+        }
+
+        # No policy of its own: the provider applies its default rule, which denies all but the model servers.
+        offline = TaskEnvironmentConfig(docker_image="example/task:1.0", allow_internet=False)
+        env = _make_environment(
+            tmp_path,
+            task_env_config=offline,
+            sandbox_provider={provider: {}},
+            sandbox_provider_options=options,
+            allow_unenforced_internet_isolation=True,
+        )
+        assert env._build_spec().provider_options == options
+
+    @pytest.mark.parametrize(
+        "provider",
+        [
+            {"e2b": {"create": {"allow_internet_access": False}}},
+            {"e2b": {"create": {"allow_internet_access": True}}},
+            {"opensandbox": {"create": {"network_rule": "no_network"}}},
+        ],
+    )
+    def test_a_task_that_allows_internet_does_not_override_the_egress_the_provider_block_chooses(
+        self, tmp_path, provider
+    ):
+        env = _make_environment(tmp_path, sandbox_provider=provider)
+        assert env.task_env_config.allow_internet is True
+        assert env._build_spec().provider_options == {}
+
+    def test_a_configured_network_policy_is_kept_for_a_task_that_allows_internet(self, tmp_path):
+        policy = {"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]}
+        env = _make_environment(
+            tmp_path, sandbox_provider={"opensandbox": {}}, sandbox_provider_options={"network_policy": policy}
+        )
+        assert env._build_spec().provider_options == {"network_policy": policy}
+
     @pytest.mark.asyncio
     async def test_start_passes_provider_options_through(self, tmp_path):
         env = _make_environment(

@@ -26,7 +26,7 @@ boundaries. Other headers, custom configuration fields, and task parameters rema
 should not assume arbitrary credential names are automatically excluded. Gym resolves configuration
 for the materialized agents, their selected Environment Servers, and referenced servers; unused server configurations need not resolve in the collector.
 Changing a model, sampling settings, task data paths, prompts, tasks, or Environment Server orchestration does invalidate saved results.
-Memory retention, resident-task limits, dispatch budgets, longest-first scheduling, and explicit retry controls can change on resume without changing task identity.
+Memory retention, resident-task limits, dispatch budgets, longest-first scheduling, explicit retry controls, and `environment_protocol_violation_stop_after` can change on resume without changing task identity.
 
 Keep the manifest, materialized inputs, rollout output, and failure sidecar together.
 Before dispatch, Gym atomically reserves the next execution number in the manifest. It then appends and flushes each
@@ -409,6 +409,11 @@ default. Local `gym eval run` and standalone collection default to `require_comp
 partial results; use `+require_complete=true` to require completion. With completion required and aggregation enabled, the
 built-in collector saves a rejected incomplete run's rollouts, failures and coverage but writes no
 `rollouts_aggregate_metrics.json` and exports no score. It writes the aggregate when a resume completes the run.
+Set `+allow_incomplete_aggregate=true` to write it anyway when no more rollouts can be retried: the aggregate then covers
+the scored rows, which are the settled rollouts and any failures `count_failure_classes_as_zero` counts as zero, so its
+denominator can be smaller than the expected rollouts. Completion still counts the settled rollouts only. The run still
+ends incomplete, and the aggregate is not exported: no exporter that publishes metrics takes it, live or after the run,
+so nothing publishes it as the run's score. `gym eval export atif` still exports the trajectories.
 Custom collection drivers can differ: GDPVal multistage keeps its stage-aware aggregate before checking completion.
 
 With completion required, the CLI exits with **75** if the evaluation is incomplete, tasks remain eligible for resume,
