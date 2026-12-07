@@ -100,9 +100,10 @@ policy-call budget, and the guard also checks each request just before it is sen
 The runner owns the guard's receipt file: it writes a fresh JSON file per rollout,
 `<artifacts_dir>/embedded/<rollout_id>-<id>.atom-policy.json` for embedded runs, or a new temporary directory
 when there is no trace directory (sandboxed runs today). A configured `init_kwargs.benchmark_policy_path` is refused.
-After the invocation the runner reads the final receipt and logs its verdict and path at INFO; the file stays on disk
-as evidence. A missing receipt or any verdict other than `pass` fails an otherwise successful rollout, naming the
-violation codes (for example `Atom benchmark policy verdict 'fail': reflection`). A rollout that already failed or
+After the invocation the runner reads the final receipt and logs its verdict and path at INFO. An embedded run keeps
+the receipt under `artifacts_dir`; a sandboxed run keeps it only until the sandbox closes and does not export the
+receipt to the agent server. A missing receipt or any verdict other than `pass` fails an otherwise successful rollout,
+naming the violation codes (for example `Atom benchmark policy verdict 'fail': reflection`). A rollout that already failed or
 stopped keeps its own cause.
 
 Workspace trust is on by default under the policy: the benchmark chose the workspace, and the home folder and `/`

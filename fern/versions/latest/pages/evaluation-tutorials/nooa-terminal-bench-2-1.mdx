@@ -24,6 +24,9 @@ in your local configuration. Set `use_absolute_ip: true` in that overlay and con
 necessary so the advertised model URL is reachable from the sandbox, rather than loopback. Runtime installation
 also needs outbound package access unless the agent’s `runtime_wheelhouse` points to a prepared offline wheelhouse
 on the controller. The resources server owns sandbox creation, verification, and cleanup.
+The overlay must also set the NOOA agent's required `context_window`, `max_output_tokens`, `temperature`, `top_p`,
+`reasoning_effort`, and `media_inputs` for the served model. See the [NOOA policy model settings](https://github.com/NVIDIA-NeMo/Gym/blob/main/responses_api_agents/nooa_agent/README.md#policy-model-settings)
+and pass the overlay to every command that resolves the agent config.
 Keep the private overlay last in the config list so its values take precedence. Benchmark overrides belong
 under `benchmark.resources_servers.terminal_bench_2_1`; NOOA overrides belong under
 `agent.responses_api_agents.nooa_agent`.
@@ -31,7 +34,8 @@ under `benchmark.resources_servers.terminal_bench_2_1`; NOOA overrides belong un
 From the repository root:
 
 ```bash
-gym eval prepare --config benchmarks/terminal_bench_2_1/nooa.yaml
+gym eval prepare --config benchmarks/terminal_bench_2_1/nooa.yaml \
+    --config private-policy-provider.yaml
 
 gym env resolve \
     --config benchmarks/terminal_bench_2_1/nooa.yaml \
