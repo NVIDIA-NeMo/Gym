@@ -149,6 +149,12 @@ What [model-call capture](/main/model-server/model-call-capture) writes for each
 
 ### Evaluation
 
+**Looping assessment** detects severe repetition in an episode's assistant and reasoning text. Enable it during collection with `++assess_looping=true`; it is off by default. The checks look for long repeating spans and repeated paragraphs.
+
+The saved `is_looping` field is `true` when severe repetition is detected and `false` when the checks finish without detecting it. A `null` value means the text could not be assessed because it was unreadable, exceeded a resource limit, or assessment failed.
+
+`looping/rate` is the fraction of checked outputs with severe repetition. `looping/coverage` is the fraction of completed outputs that were checked. Completed outputs count even when excluded from quality scores by a mask; failed attempts and missing outputs assigned a zero score do not count.
+
 | Term | Definition |
 | --- | --- |
 | **Evaluation** | Run an agent on tasks, score results, and measure performance. See [Evaluation](/about/concepts/evaluation) and the [Evaluate](/evaluation) workflow. |
