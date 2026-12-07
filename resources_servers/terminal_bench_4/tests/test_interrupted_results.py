@@ -8,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from resources_servers.terminal_bench_4 import lifecycle
-from resources_servers.terminal_bench_4.app import TerminalBench4ResourcesServer
+from environment_servers.terminal_bench_4 import lifecycle
+from environment_servers.terminal_bench_4.sessions import TerminalBench4Sessions
 from resources_servers.terminal_bench_4.models import AgentTermination
 
 
@@ -91,7 +91,7 @@ async def test_a_preparation_cancelled_by_shutdown_is_marked_interrupted(monkeyp
         session_id="session-1", started=asyncio.Event(), request=SimpleNamespace(capture_rollout_id=None)
     )
 
-    await TerminalBench4ResourcesServer._prepare_session(SimpleNamespace(_loader=None), session)
+    await TerminalBench4Sessions._prepare_session(SimpleNamespace(_loader=None), session)
 
     assert session.termination.reason == "cancelled"
     assert session.result["interrupted"]["reason"] == "resources_shutdown"

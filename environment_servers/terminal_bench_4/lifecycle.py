@@ -9,11 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from environment_servers.terminal_bench_4.environment import Environment
+from environment_servers.terminal_bench_4.shared_logs import SharedLogs
 from resources_servers.terminal_bench_4.collection import collect
-from resources_servers.terminal_bench_4.environment import Environment
 from resources_servers.terminal_bench_4.models import AgentTermination
 from resources_servers.terminal_bench_4.resource_limits import sandbox_resource_limit
-from resources_servers.terminal_bench_4.shared_logs import SharedLogs
 from resources_servers.terminal_bench_4.transfers import download_dir
 from resources_servers.terminal_bench_4.verifier import restore, run_verifier
 

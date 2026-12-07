@@ -42,8 +42,8 @@ the turn. Every call, replayed or generated, goes to the grant's
 `POST /<tool name>`, and its text comes back as the tool turn.
 """
 
-import asyncio
 import json
+import logging
 import math
 import re
 import sys
@@ -55,6 +55,7 @@ from traceback import format_exc
 from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
+import anyio
 from aiohttp import ClientConnectionError, ClientResponseError
 from fastapi import HTTPException, Request
 from omegaconf import OmegaConf
@@ -99,15 +100,23 @@ from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, create_provider, sandbox_failure
-from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.server_runtime import TOOL_CALL_ID_HEADER, AgentContextArtifact, DirectHTTPToolAccess, borrow
+from nemo_gym.sandbox import STOP_TIMEOUT_S, AsyncSandbox, SandboxAccess, sandbox_failure
+from nemo_gym.server_runtime import (
+    TOOL_CALL_ID_HEADER,
+    AgentContextArtifact,
+    BorrowedSandbox,
+    DirectHTTPToolAccess,
+    borrow,
+)
 from nemo_gym.server_utils import (
     SESSION_ID_KEY,
     get_response_json,
     is_nemo_gym_fastapi_entrypoint,
     raise_for_status,
 )
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 # The action envelope of mini-swe-agent's backticks mode. The dataset builder
@@ -755,9 +764,6 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         )
 
     async def _connect_sandbox(self, seed_session_result: Dict[str, Any]) -> AsyncSandbox:
-        provider = create_provider(
-            resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
-        )
         # Prefer the full descriptor: it carries the workdir commands must run in
         # (the harness ran every DeepSWE command in /app). A bare id falls back
         # to the image's WORKDIR, which happens to agree on the images probed but
@@ -765,7 +771,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         descriptor = seed_session_result.get("sandbox_descriptor") or {
             "sandbox_id": seed_session_result["sandbox_handle"]
         }
-        return await AsyncSandbox.connect(descriptor, provider=provider)
+        if not self.config.sandbox_provider:
+            raise ValueError("A task workspace descriptor requires its configured sandbox_provider")
+        return await BorrowedSandbox.from_descriptor(
+            descriptor,
+            provider_config_ref=self.config.sandbox_provider,
+            named_configs=self.server_client.global_config_dict,
+        )
 
     def _wrap(self, command: str) -> str:
         """The command as the sandbox shell must run it to behave like the harness.
@@ -1368,14 +1380,30 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         )
         return response, stats
 
-    async def _release(self, session_key: str, sandbox: AsyncSandbox, *, borrowed: bool) -> None:
-        """Release the session even if the agent failed or its caller cancelled the run."""
+    async def _release(
+        self, session_key: str, sandbox: AsyncSandbox | None, seed_cookies: dict[str, Any] | None
+    ) -> None:
+        """Disconnect the harness and close any task session it requested through its owner's public endpoint."""
         self._session_id_to_sandbox.pop(session_key, None)
         self._session_id_to_stats.pop(session_key, None)
-        try:
-            await asyncio.shield(sandbox.disconnect() if borrowed else sandbox.stop())
-        except Exception:
-            print("prefix_pass_k: failed to release sandbox", format_exc(), file=sys.stderr)
+        with anyio.CancelScope(shield=True):
+            if sandbox is not None:
+                try:
+                    await sandbox.disconnect()
+                except Exception:
+                    LOGGER.exception("Failed to disconnect Prefix Pass@K from its workspace")
+            if seed_cookies is not None:
+                try:
+                    with anyio.fail_after(STOP_TIMEOUT_S):
+                        reply = await self.server_client.post(
+                            server_name=self.config.resources_server.name,
+                            url_path="/close_session",
+                            json={},
+                            cookies=seed_cookies,
+                        )
+                        await raise_for_status(reply)
+                except Exception:
+                    LOGGER.exception("Failed to close the Prefix Pass@K task session")
 
     async def run(self, request: Request, body: PrefixPassKRunRequest) -> PrefixPassKVerifyResponse:
         if self.config.tool_executor != "sandbox":
@@ -1388,22 +1416,25 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         cookies = request.cookies
         session_key = request.session[SESSION_ID_KEY]
 
-        if body.ng_sandbox_access is not None:
-            sandbox = await borrow(body.ng_sandbox_access)
-        else:
-            seed_session_response = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/seed_session",
-                json=body.model_dump(),
-                cookies=cookies,
-            )
-            await raise_for_status(seed_session_response)
-            cookies = cookies | seed_session_response.cookies
-            seed_session_result = await seed_session_response.json()
-
-            sandbox = await self._connect_sandbox(seed_session_result)
-        self._session_id_to_sandbox[session_key] = sandbox
+        sandbox = None
+        seed_cookies = None
         try:
+            if body.ng_sandbox_access is not None:
+                sandbox = await borrow(body.ng_sandbox_access)
+            else:
+                seed_session_response = await self.server_client.post(
+                    server_name=self.config.resources_server.name,
+                    url_path="/seed_session",
+                    json=body.model_dump(),
+                    cookies=cookies,
+                )
+                await raise_for_status(seed_session_response)
+                cookies = cookies | seed_session_response.cookies
+                seed_cookies = cookies
+                seed_session_result = await seed_session_response.json()
+
+                sandbox = await self._connect_sandbox(seed_session_result)
+            self._session_id_to_sandbox[session_key] = sandbox
             if self.config.offline:
                 await self._take_offline(sandbox)
 
@@ -1457,7 +1488,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             result = FailureReportRow.merged_into(verify_json | stats, FailureReportRow.report(verify_json))
             return PrefixPassKVerifyResponse.model_validate(result)
         finally:
-            await self._release(session_key, sandbox, borrowed=body.ng_sandbox_access is not None)
+            await self._release(session_key, sandbox, seed_cookies)
 
 
 if __name__ == "__main__":

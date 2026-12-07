@@ -224,7 +224,7 @@ class TestSeedSessionMavenSettings:
     async def test_seed_sandbox_follows_config(self, overwrite: bool) -> None:
         from unittest.mock import AsyncMock
 
-        from resources_servers.swemer_v1.app import SwemerV1ResourcesServer
+        from environment_servers.swe_repository.swemer_v1 import SwemerV1Workspaces
 
         create_sandbox = AsyncMock(side_effect=self._Stop)
         server = SimpleNamespace(
@@ -236,7 +236,7 @@ class TestSeedSessionMavenSettings:
             _session_id_to_base_commit={},
         )
         with pytest.raises(self._Stop):
-            await SwemerV1ResourcesServer._start_task_sandbox(server, "s", SimpleNamespace())
+            await SwemerV1Workspaces._start_task_sandbox(server, "s", SimpleNamespace())
 
         files = create_sandbox.await_args.kwargs["files"]
         assert (MAVEN_SETTINGS_PATH in files) is overwrite
@@ -475,7 +475,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swemer_v1.app import SwemerV1VerifyResponse
+        from environment_servers.swe_repository.swemer_v1 import SwemerV1VerifyResponse
 
         response = SwemerV1VerifyResponse.model_validate(
             self._body()
@@ -495,7 +495,7 @@ class TestVerifyResponseShape:
         assert response.test_framework == "pytest"
 
     def test_building_from_scratch_without_the_request_fields_fails(self) -> None:
-        from resources_servers.swemer_v1.app import SwemerV1VerifyResponse
+        from environment_servers.swe_repository.swemer_v1 import SwemerV1VerifyResponse
 
         with pytest.raises(Exception):
             SwemerV1VerifyResponse.model_validate(
@@ -524,7 +524,7 @@ class TestAntiCheating:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swemer_v1.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -532,9 +532,9 @@ class TestAntiCheating:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_it_by_default(self) -> None:
-        from resources_servers.swemer_v1.app import SwemerV1ResourcesServerConfig
+        from environment_servers.swe_repository.swemer_v1 import SwemerV1WorkspaceConfig
 
-        assert SwemerV1ResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert SwemerV1WorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_seed_session_ensures_a_git_repo_before_scrubbing(self) -> None:
         source = self._source()
@@ -564,12 +564,12 @@ class TestMultiWorkerEntrypoint:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swemer_v1.py").read_text()
 
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SwemerV1ResourcesServer.run_webserver()" in source
+        assert "app = SwemerV1Workspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_still_sets_num_workers(self) -> None:
         """Pins the pair: if num_workers is configured, the entrypoint branch must exist."""

@@ -101,14 +101,14 @@ async def check_repo_task_checkpoints(
     records_base_commit: bool,
     base_commit: str | None = None,
 ) -> None:
-    """Run ``scenario`` (one of ``SCENARIOS``) against ``resources_servers.<module_name>.app``.
+    """Run ``scenario`` (one of ``SCENARIOS``) against ``environment_servers.swe_repository.<module_name>``.
 
     ``records_base_commit`` says the seed reads the commit the patch is taken against, and a checkpoint exports it.
     Otherwise the patch is taken against ``base_commit``, or the row's ``base_commit`` when that is ``None``.
     """
-    app = importlib.import_module(f"resources_servers.{module_name}.app")
+    app = importlib.import_module(f"environment_servers.swe_repository.{module_name}")
     verification = importlib.import_module(f"resources_servers.{module_name}.verification")
-    row = json.loads((Path(app.__file__).parent / "data/example.jsonl").read_text().splitlines()[0])
+    row = json.loads((Path(verification.__file__).parent / "data/example.jsonl").read_text().splitlines()[0])
     row = row.get("verifier_metadata", row) | {"responses_create_params": {"input": []}}
     verify = row | {"response": RESPONSE}
     # The server's fixed checkout, or the row's.
@@ -129,7 +129,7 @@ async def check_repo_task_checkpoints(
     grade = AsyncMock(return_value=passing)
     monkeypatch.setattr(app, "run_verification", grade)
 
-    class OnProvider(getattr(app, prefix + "ResourcesServer")):
+    class OnProvider(getattr(app, prefix + "Workspaces")):
         """The server on the provider the scenario gives it."""
 
         provider: Any = None
@@ -141,7 +141,7 @@ async def check_repo_task_checkpoints(
         client = MagicMock(spec=ServerClient)
         client.global_config_dict = global_config
         server = OnProvider(
-            config=getattr(app, prefix + "ResourcesServerConfig")(
+            config=getattr(app, prefix + "WorkspaceConfig")(
                 host="",
                 port=0,
                 entrypoint="",

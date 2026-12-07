@@ -11,15 +11,15 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from environment_servers.partner_if_swe.app import SWEIFWorkspaces
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode, check_resources_session_contract
-from resources_servers.partner_if.swe_app import SWEIFResourcesServer
 
 
 JUDGE = "resources_servers.partner_if.grading_service.call_judge"
-SCALE_SWE_VERIFY = "resources_servers.scale_swe.app.ScaleSWEResourcesServer.verify"
-ANTI_CHEAT = "resources_servers.partner_if.swe_app.apply_anti_cheat_setup"
+SCALE_SWE_VERIFY = "environment_servers.swe_repository.scale_swe.ScaleSWEWorkspaces.verify"
+ANTI_CHEAT = "environment_servers.partner_if_swe.app.apply_anti_cheat_setup"
 ACTOR_PROMPT = "You are a coding agent. End every reply with HELLO."
 ADDITIONS = {"bash": "Keep each command short."}
 REASONING = {"type": "reasoning", "id": "r", "summary": []}
@@ -38,7 +38,7 @@ HELLO = {
 
 
 def test_swe_evidence_preserves_actions_and_excludes_hidden_reasoning():
-    from resources_servers.partner_if.swe_app import build_swe_evidence
+    from environment_servers.partner_if_swe.app import build_swe_evidence
 
     bundle = build_swe_evidence(
         context=[{"role": "user", "content": "Fix it"}],
@@ -58,14 +58,14 @@ def test_swe_evidence_preserves_actions_and_excludes_hidden_reasoning():
 
 
 def test_unknown_trajectory_kind_is_a_capture_error():
-    from resources_servers.partner_if.swe_app import build_swe_evidence
+    from environment_servers.partner_if_swe.app import build_swe_evidence
 
     result = build_swe_evidence(context=[], system_prompt="Rules", output=[{"type": "unknown_new_kind"}])
     assert result.trajectory_error
 
 
 def test_a_long_tool_output_keeps_its_start_and_end_and_says_how_much_is_left_out():
-    from resources_servers.partner_if.swe_app import TOOL_OUTPUT_LIMIT, shorten_tool_output
+    from environment_servers.partner_if_swe.app import TOOL_OUTPUT_LIMIT, shorten_tool_output
 
     assert shorten_tool_output("x" * TOOL_OUTPUT_LIMIT) == "x" * TOOL_OUTPUT_LIMIT
     start, marker, end = shorten_tool_output("A" * 300 + "B" * 1000 + "C" * 300).split("\n")
@@ -74,7 +74,7 @@ def test_a_long_tool_output_keeps_its_start_and_end_and_says_how_much_is_left_ou
 
 
 def test_swe_evidence_shortens_only_tool_outputs_and_answers_with_the_final_message():
-    from resources_servers.partner_if.swe_app import TOOL_OUTPUT_LIMIT, build_swe_evidence
+    from environment_servers.partner_if_swe.app import TOOL_OUTPUT_LIMIT, build_swe_evidence
 
     # The SWE rubrics grade the agent's messages and tool calls, so those stay whole however long.
     long = "x" * (TOOL_OUTPUT_LIMIT * 4)
@@ -97,7 +97,7 @@ def test_swe_evidence_shortens_only_tool_outputs_and_answers_with_the_final_mess
 
 
 def swe_server(**config):
-    from resources_servers.partner_if.swe_app import SWEIFConfig
+    from environment_servers.partner_if_swe.app import SWEIFConfig
 
     config = SWEIFConfig(
         host="127.0.0.1",
@@ -109,7 +109,7 @@ def swe_server(**config):
         judge_model_server={"type": "responses_api_models", "name": "judge"},
         **config,
     )
-    return SWEIFResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    return SWEIFWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def opencode_response(output, *, status="completed", cutoff=False):
@@ -125,7 +125,7 @@ def opencode_response(output, *, status="completed", cutoff=False):
 
 
 def swe_request(answer="HELLO", *, output=None, status="completed", cutoff=False, rubrics=1, **contract):
-    from resources_servers.partner_if.swe_app import SWEIFVerifyRequest
+    from environment_servers.partner_if_swe.app import SWEIFVerifyRequest
     from resources_servers.partner_if.tests.test_app import response
     from resources_servers.partner_if.tests.test_shared_adapter import shared_request
 
@@ -143,7 +143,7 @@ def swe_request(answer="HELLO", *, output=None, status="completed", cutoff=False
 
 
 def scale_swe_outcome(body, reward=0):
-    from resources_servers.scale_swe.app import ScaleSWEVerifyResponse
+    from resources_servers.scale_swe.models import ScaleSWEVerifyResponse
 
     return ScaleSWEVerifyResponse.model_validate(
         body.model_dump()
@@ -299,7 +299,8 @@ class FakeSandbox:
             return SandboxExecResult(stdout="", stderr="Permission denied", return_code=1)
         return SandboxExecResult(stdout="base\n" if "rev-parse HEAD" in command else "", stderr="", return_code=0)
 
-    async def serialize(self):
+    async def serialize(self, *, scope: str):
+        assert scope == "operate"
         return dict(DESCRIPTOR)
 
     async def stop(self):
@@ -327,7 +328,7 @@ def seed_body(session_id="session-one", **task_data):
 
 def started(*sandboxes):
     """Hand out these sandboxes, in order, as the ones the server starts."""
-    return patch.object(SWEIFResourcesServer, "_create_sandbox", AsyncMock(side_effect=list(sandboxes)))
+    return patch.object(SWEIFWorkspaces, "_create_sandbox", AsyncMock(side_effect=list(sandboxes)))
 
 
 def test_a_seed_hands_the_prepared_sandbox_to_the_agent():

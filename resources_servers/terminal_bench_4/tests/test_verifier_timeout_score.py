@@ -19,8 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from environment_servers.terminal_bench_4.sessions import _scored_verifier_failure
 from resources_servers.terminal_bench_4 import verifier
-from resources_servers.terminal_bench_4.app import _scored_verifier_failure
 
 
 class _Environment:

@@ -18,7 +18,7 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-import resources_servers.swe_rebench.app as app
+import environment_servers.swe_repository.swe_rebench as app
 import resources_servers.swebench.agent_network as agent_network
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
@@ -60,7 +60,7 @@ def make_server(monkeypatch):
         monkeypatch.setattr(app, "AsyncSandbox", _RecordingAsyncSandbox)
         # A session's sandbox is made on the provider the server's task sandboxes share; record its spec too.
         monkeypatch.setattr(
-            app.SWERebenchResourcesServer,
+            app.SWERebenchWorkspaces,
             "new_task_sandbox",
             lambda self, session_id, spec: _RecordingAsyncSandbox(None),
         )
@@ -69,7 +69,7 @@ def make_server(monkeypatch):
         monkeypatch.setattr(app, "resolve_provider_metadata", lambda *_: {})
         monkeypatch.setattr(agent_network, "resolve_provider_config", lambda *_: {provider: {}})
         monkeypatch.setattr(agent_network, "get_server_url", lambda name: model_url)
-        config = app.SWERebenchResourcesServerConfig(
+        config = app.SWERebenchWorkspaceConfig(
             host="",
             port=0,
             name="swe_rebench",
@@ -79,7 +79,7 @@ def make_server(monkeypatch):
             enforce_agent_no_network=enforce,
             sandbox_model_server=MODEL_SERVER if enforce else None,
         )
-        return app.SWERebenchResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        return app.SWERebenchWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
     return make
 
@@ -137,9 +137,9 @@ def test_startup_refuses_a_provider_without_network_policies(make_server) -> Non
 def test_config_refuses_the_flag_without_a_model_server_or_with_a_set_policy() -> None:
     base = dict(host="", port=0, name="swe_rebench", entrypoint="", sandbox_provider="sandbox")
     with pytest.raises(ValidationError, match="needs sandbox_model_server"):
-        app.SWERebenchResourcesServerConfig(**base, sandbox_config={}, enforce_agent_no_network=True)
+        app.SWERebenchWorkspaceConfig(**base, sandbox_config={}, enforce_agent_no_network=True)
     with pytest.raises(ValidationError, match="not both"):
-        app.SWERebenchResourcesServerConfig(
+        app.SWERebenchWorkspaceConfig(
             **base,
             sandbox_config={"provider_options": {"network_policy": {"defaultAction": "deny"}}},
             enforce_agent_no_network=True,
@@ -148,6 +148,6 @@ def test_config_refuses_the_flag_without_a_model_server_or_with_a_set_policy() -
 
 
 def test_config_fields_default_to_open_egress() -> None:
-    fields = app.SWERebenchResourcesServerConfig.model_fields
+    fields = app.SWERebenchWorkspaceConfig.model_fields
     assert fields["enforce_agent_no_network"].default is False
     assert fields["sandbox_model_server"].default is None

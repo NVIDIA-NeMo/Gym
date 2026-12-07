@@ -14,8 +14,10 @@ import stat
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_gym.config.config_types import ConfigError
+from nemo_gym.config.global_config import GlobalConfigDictParser
 from nemo_gym.rollouts.rollout_recovery import (
     RunManifest,
     _configuration_identity,
@@ -172,3 +174,30 @@ def test_a_run_saved_by_an_earlier_gym_is_compared_on_its_credential_safe_form(t
     assert validate_resume(path, current(tmp_path, credentialed_config(OTHER_CANARY)), materialized) is not None
     with pytest.raises(ConfigError, match="semantic settings differ: .*model"):
         validate_resume(path, current(tmp_path, credentialed_config(CANARY, model="other-model")), materialized)
+
+
+@pytest.mark.parametrize("implementation", ["scale_swe", "deepswe_external1", "swebench_pro"])
+def test_workspace_relocation_accepts_the_old_manifest_and_still_detects_a_changed_grader(tmp_path, implementation):
+    authored = {
+        "tasks": {
+            "resources_servers": {
+                implementation: {
+                    "entrypoint": "app.py",
+                    "sandbox_provider": "sandbox",
+                    "sandbox_config": {"ttl_s": 1200},
+                    "is_verifying_golden_patch": False,
+                }
+            }
+        },
+    }
+    path, materialized = save_run(tmp_path, authored)
+    new = OmegaConf.create(authored)
+    GlobalConfigDictParser().place_workspace_servers(new)
+    owner = new.tasks.resources_servers[implementation].workspace_environment.name
+    assert new[owner].environment_servers
+    assert validate_resume(path, current(tmp_path, new), materialized) is not None
+
+    group = next(iter(new[owner].environment_servers.values()))
+    group.is_verifying_golden_patch = True
+    with pytest.raises(ConfigError, match="semantic settings differ"):
+        validate_resume(path, current(tmp_path, new), materialized)

@@ -272,7 +272,7 @@ class TestVerifyResponseShape:
         }
 
     def test_spreading_the_request_body_satisfies_the_response_model(self) -> None:
-        from resources_servers.swe_next.app import SWENextVerifyResponse
+        from environment_servers.swe_repository.swe_next import SWENextVerifyResponse
 
         response = SWENextVerifyResponse.model_validate(
             self._body()
@@ -291,7 +291,7 @@ class TestVerifyResponseShape:
         assert response.instance_id == "23andMe__Yamale-113e5b0d3993ed291d92eff92893fadcaa58f413"
 
     def test_building_from_scratch_without_the_request_fields_fails(self) -> None:
-        from resources_servers.swe_next.app import SWENextVerifyResponse
+        from environment_servers.swe_repository.swe_next import SWENextVerifyResponse
 
         with pytest.raises(Exception):
             SWENextVerifyResponse.model_validate(
@@ -320,7 +320,7 @@ class TestAntiCheating:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swe_next.py").read_text()
 
     def test_seed_session_calls_the_shared_anti_cheat_helper(self) -> None:
         source = self._source()
@@ -328,9 +328,9 @@ class TestAntiCheating:
         assert "apply_anti_cheat_setup(" in source
 
     def test_config_enables_it_by_default(self) -> None:
-        from resources_servers.swe_next.app import SWENextResourcesServerConfig
+        from environment_servers.swe_repository.swe_next import SWENextWorkspaceConfig
 
-        assert SWENextResourcesServerConfig.model_fields["apply_anti_cheating"].default is True
+        assert SWENextWorkspaceConfig.model_fields["apply_anti_cheating"].default is True
 
     def test_seed_session_inits_a_git_repo_before_scrubbing(self) -> None:
         source = self._source()
@@ -357,7 +357,7 @@ class _ShellSandbox:
 class TestHidesGradingArtifacts:
     @pytest.mark.asyncio
     async def test_deletes_every_grading_artifact_through_the_testbed_symlink(self, tmp_path) -> None:
-        from resources_servers.swe_next.app import hide_grading_artifacts
+        from environment_servers.swe_repository.swe_next import hide_grading_artifacts
 
         workspace = tmp_path / "workspace"
         (workspace / "r2e_tests").mkdir(parents=True)
@@ -383,7 +383,7 @@ class TestHidesGradingArtifacts:
 
     @pytest.mark.asyncio
     async def test_keeps_a_repo_owned_run_tests_sh(self, tmp_path) -> None:
-        from resources_servers.swe_next.app import hide_grading_artifacts
+        from environment_servers.swe_repository.swe_next import hide_grading_artifacts
 
         (tmp_path / "run_tests.sh").write_text("pytest tests/\n")
 
@@ -406,12 +406,12 @@ class TestMultiWorkerEntrypoint:
     def _source() -> str:
         from pathlib import Path
 
-        return (Path(__file__).resolve().parent.parent / "app.py").read_text()
+        return (Path(__file__).resolve().parents[3] / "environment_servers/swe_repository/swe_next.py").read_text()
 
     def test_exposes_a_module_level_app_for_forked_workers(self) -> None:
         source = self._source()
         assert "is_nemo_gym_fastapi_entrypoint(__file__)" in source
-        assert "app = SWENextResourcesServer.run_webserver()" in source
+        assert "app = SWENextWorkspaces.run_webserver()" in source
 
     def test_the_config_that_needs_it_still_sets_num_workers(self) -> None:
         """Pins the pair: if num_workers is configured, the entrypoint branch must exist."""

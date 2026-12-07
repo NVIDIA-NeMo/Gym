@@ -436,15 +436,9 @@ class HermesSandboxedAgent(SimpleResponsesAPIAgent):
                         )
                         await raise_for_status(cleaned)
                 except Exception:
-                    LOG.exception("Failed to stop Hermes sandbox")
-                    if sandbox is not None:
-                        try:
-                            await sandbox.stop(timeout_s=self.config.cleanup_timeout)
-                        except Exception:
-                            LOG.exception("Sandbox fallback cleanup also failed")
+                    LOG.exception("Workspace owner did not confirm Hermes session cleanup")
                 finally:
-                    # The resources server owns the container, but this process
-                    # owns the transport used to attach to it (also on failed connect).
+                    # Release the client transport even when connecting or requesting cleanup failed.
                     if provider is not None:
                         try:
                             async with asyncio.timeout(self.config.cleanup_timeout):

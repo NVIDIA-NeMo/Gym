@@ -90,11 +90,11 @@ def test_swe_recipe_uses_borrowed_sandbox_and_single_agent_turn_environment(
     from omegaconf import OmegaConf
 
     from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
+    from environment_servers.swebench_pro.app import SWEBenchProEnvironmentConfig
     from nemo_gym.cli.env import _configured_servers
     from nemo_gym.config import GlobalConfigDictParser
     from nemo_gym.rollouts import RolloutCollectionHelper
     from nemo_gym.sandbox import AsyncSandbox
-    from resources_servers.swebench_pro.app import SWEBenchProResourcesServerConfig
     from responses_api_agents.nooa_agent.config import NOOAAgentConfig
 
     for key, value in {
@@ -137,7 +137,8 @@ def test_swe_recipe_uses_borrowed_sandbox_and_single_agent_turn_environment(
     assert "sandbox" not in config  # The caller explicitly selects a provider overlay.
     assert resources.datasets[0].jsonl_fpath == "benchmarks/swebench/data/swebench_pro_benchmark.jsonl"
     assert resources.datasets[0].prepare_script == "benchmarks/swebench/pro/prepare.py"
-    resource_config = SWEBenchProResourcesServerConfig(
+    resource_config = SWEBenchProEnvironmentConfig(
+        resources_name=environment.resources_server.name,
         name=environment.resources_server.name,
         host="localhost",
         port=8002,

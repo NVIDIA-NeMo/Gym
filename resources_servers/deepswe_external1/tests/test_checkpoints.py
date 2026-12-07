@@ -17,14 +17,18 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-import resources_servers.deepswe_external1.app as module
+import environment_servers.swe_repository.deepswe_external1 as module
+from environment_servers.swe_repository.deepswe import VerifierResult
+from environment_servers.swe_repository.deepswe_external1 import (
+    DeepsweExternal1Workspaces,
+    loaded_capture,
+    saved_capture,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.server_runtime import ResourcesSeedSessionRequest, seed_restarts
-from resources_servers.deepswe.app import VerifierResult
 from resources_servers.deepswe.validate_golden import _empty_response
-from resources_servers.deepswe_external1.app import DeepsweExternal1ResourcesServer, loaded_capture, saved_capture
 from resources_servers.deepswe_external1.inline_task import InlineTask
 from resources_servers.deepswe_external1.prepare_examples import task_row
 from resources_servers.swebench.testing.checkpoint_conformance import (
@@ -66,8 +70,8 @@ def verifiers(monkeypatch: pytest.MonkeyPatch) -> VerifierProvider:
     return provider
 
 
-def make_server(provider: Any, global_config: dict, **config: Any) -> DeepsweExternal1ResourcesServer:
-    class OnProvider(DeepsweExternal1ResourcesServer):
+def make_server(provider: Any, global_config: dict, **config: Any) -> DeepsweExternal1Workspaces:
+    class OnProvider(DeepsweExternal1Workspaces):
         """The server on the provider a test gives it."""
 
         provider: Any = None
@@ -78,7 +82,7 @@ def make_server(provider: Any, global_config: dict, **config: Any) -> DeepsweExt
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = global_config
     server = OnProvider(
-        config=module.DeepsweExternal1ResourcesServerConfig(
+        config=module.DeepsweExternal1WorkspaceConfig(
             host="",
             port=0,
             entrypoint="",
@@ -109,7 +113,7 @@ def verify_body(task: InlineTask) -> dict[str, Any]:
     return task_row(task.data, "original instruction\n") | {"response": _empty_response()}
 
 
-def http(server: DeepsweExternal1ResourcesServer) -> httpx.AsyncClient:
+def http(server: DeepsweExternal1Workspaces) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=server.setup_webserver()), base_url="http://deepswe")
 
 
@@ -150,7 +154,7 @@ def collections(provider: FakeSandboxProvider, sandbox_id: str | None = None) ->
     return sum("> /logs/artifacts/model.patch" in command for box in boxes for command in box["commands"])
 
 
-def graded_patches(server: DeepsweExternal1ResourcesServer) -> list[bytes]:
+def graded_patches(server: DeepsweExternal1Workspaces) -> list[bytes]:
     return [call.args[2] for call in server._run_verifier.await_args_list]
 
 
@@ -362,9 +366,9 @@ async def test_a_restore_forks_the_agent_sandbox_with_the_restoring_job_s_egress
 ) -> None:
     """The saved rule allows the host of the model server that ran when the checkpoint was taken."""
     model_host = {"now": "10.0.0.1"}
-    monkeypatch.setattr("resources_servers.deepswe.app.get_global_config_dict", lambda: {})
+    monkeypatch.setattr("environment_servers.swe_repository.deepswe.get_global_config_dict", lambda: {})
     monkeypatch.setattr(
-        "resources_servers.deepswe.app.get_first_server_config_dict",
+        "environment_servers.swe_repository.deepswe.get_first_server_config_dict",
         lambda _config, _name: {"host": model_host["now"]},
     )
 
