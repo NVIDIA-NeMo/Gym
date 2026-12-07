@@ -403,16 +403,6 @@ _VISUAL_SYSTEM_PROMPT = "You are an expert evaluator. You must respond with vali
 # File-reader omission notes ("[attachment omitted ...]") and the page-cut marker are lossy by
 # design and already reach the judge today; they must not make a task unjudgeable.
 _RUBRIC_IGNORED_REASONS = frozenset({"lossy_attachment_omission"})
-# A page the rasterizer dropped for its size, or for the payload budget, may render at a lower DPI tier.
-_RENDER_OMISSION_PREFIXES = ("[remaining rendered pages omitted: aggregate judge payload budget]",)
-
-
-def _is_render_omission(block: dict) -> bool:
-    text = str(block.get("text", "")) if block.get("type") == "text" else ""
-    first_line = text.splitlines()[0] if text else ""
-    return first_line.startswith(_RENDER_OMISSION_PREFIXES) or (
-        first_line.startswith("[page ") and first_line.endswith("omitted: raster dimensions too large]")
-    )
 
 
 class JudgeTransportError(ValueError):
@@ -480,6 +470,7 @@ def _fit_member_transport(
         plan_native_pdf_overflow,
         preflight_request_transport,
     )
+    from resources_servers.gdpval.file_reader import is_render_omission
 
     mode = judge.media_mode
     raster = mode == "images_and_text"
@@ -533,7 +524,7 @@ def _fit_member_transport(
             ignore_reasons=_RUBRIC_IGNORED_REASONS,
         )
         reasons = [exclusion["reason"] for exclusion in exclusions] + list(receipt["reasons"])
-        omitted = raster and any(_is_render_omission(block) for block in blocks)
+        omitted = raster and any(is_render_omission(block) for block in blocks)
         attempts.append(
             {
                 "render_dpi": dpi,

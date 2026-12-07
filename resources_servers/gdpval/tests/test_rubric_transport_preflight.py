@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from resources_servers.gdpval import file_reader
 from resources_servers.gdpval.file_reader import convert_deliverables_to_content_blocks
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 from resources_servers.gdpval.scoring import JudgeTransportError, RubricRender, score_with_rubric_visual
@@ -203,21 +204,23 @@ async def test_payload_fitting_no_member_fails_without_calling_a_judge() -> None
     json.loads(detail[detail.index("rejected: ") + len("rejected: ") : -1])
 
 
-def _pdf(path, *, pages: int, width: float = 612, height: float = 792) -> None:
+def _pdf(path, *, pages: int, width: float = 612, height: float = 792, text: str = "") -> None:
     fitz = pytest.importorskip("fitz")
     document = fitz.open()
     for index in range(pages):
-        document.new_page(width=width, height=height).insert_text((72, 72), f"page {index + 1}")
+        document.new_page(width=width, height=height).insert_text((72, 72), text or f"page {index + 1}")
     document.save(path)
     document.close()
 
 
-def _deliverable_render(directory, *, media_mode: str, max_pages: int) -> tuple[RubricRender, list[dict]]:
+def _deliverable_render(
+    directory, *, media_mode: str, max_pages: int, include_text: bool = False
+) -> tuple[RubricRender, list[dict]]:
     """The server's own rendering of a deliverables directory, as GDPValResourcesServer builds it."""
 
     def build(mode: str, dpi: int, pages: int) -> list[dict]:
         return convert_deliverables_to_content_blocks(
-            str(directory), media_mode=mode, render_dpi=dpi, max_pages=pages, include_text=False
+            str(directory), media_mode=mode, render_dpi=dpi, max_pages=pages, include_text=include_text
         )
 
     render = RubricRender(
@@ -249,6 +252,27 @@ async def test_a_page_too_large_to_raster_steps_down_to_a_tier_that_shows_it(tmp
     assert transport["render_dpi"] == 72
     assert [a["reasons"] for a in transport["attempts"]] == [["render_omission"], []]
     assert "render_omission" not in transport
+
+
+@pytest.mark.asyncio
+async def test_a_page_too_large_to_raster_steps_down_when_text_fills_the_budget(tmp_path, monkeypatch) -> None:
+    # The notes' text fills the aggregate text budget before the poster's omission note comes.
+    monkeypatch.setattr(file_reader, "MAX_TOTAL_TEXT_BLOCK_CHARS", 200)
+    _pdf(tmp_path / "a_notes.pdf", pages=1, text="x" * 150)
+    _pdf(tmp_path / "b_notes.pdf", pages=1, text="y" * 150)
+    _pdf(tmp_path / "c_poster.pdf", pages=1, width=4000, height=2600)
+    render, base = _deliverable_render(
+        tmp_path, media_mode="images_and_text", max_pages=TOTAL_PAGES, include_text=True
+    )
+    omission = "[page 1 omitted: raster dimensions too large]"
+    assert omission in [block.get("text") for block in base]
+
+    _, metadata, client = await _score([_raster_member("gpt", cap=10**9, tiers=(144, 72))], render, base)
+
+    sent = _sent_blocks(client)
+    assert len([block for block in sent if block["type"] == "image_url"]) == 3
+    assert omission not in [block.get("text") for block in sent]
+    assert metadata["judge_transport"]["render_dpi"] == 72
 
 
 @pytest.mark.asyncio
