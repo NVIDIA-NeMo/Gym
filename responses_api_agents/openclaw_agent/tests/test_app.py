@@ -1120,7 +1120,14 @@ class _SQLiteHostRun:
         self.export_call: tuple[list[str], dict] | None = None
 
     def stub(
-        self, *, agent_result, export_result=(0, "", ""), exported_id=None, reasoning=(None, None), also_exported=()
+        self,
+        *,
+        agent_result,
+        export_result=(0, "", ""),
+        exported_id=None,
+        reasoning=(None, None),
+        also_exported=(),
+        transcript: str | None = None,
     ):
         """Fake the CLI and the exporter. A failing export first writes a tool-call prefix of the transcript; each
         session in ``also_exported`` is written later, with a newer mtime, and answers with its own id."""
@@ -1134,9 +1141,9 @@ class _SQLiteHostRun:
                 session_id = exported_id or self.agent_cmd[self.agent_cmd.index("--session-id") + 1]
                 sessions = Path(cmd[4]) / "main" / "sessions"
                 sessions.mkdir(parents=True)
-                transcript = _sqlite_era_transcript(session_id, reasoning)
+                session_text = transcript if transcript is not None else _sqlite_era_transcript(session_id, reasoning)
                 root = sessions / f"{session_id}.jsonl"
-                root.write_text("\n".join(transcript.splitlines()[:3]) if failed else transcript)
+                root.write_text("\n".join(session_text.splitlines()[:3]) if failed else session_text)
                 index = {"agent:main:main": {"sessionId": session_id, "sessionFile": root.name}}
                 for offset, other_id in enumerate(also_exported, 1):
                     other = sessions / f"{other_id}.jsonl"
@@ -1191,6 +1198,78 @@ def test_sqlite_history_is_exported_and_read_by_session_id(tmp_path: Path, repor
     assert [(key, parent) for key, parent, *_ in collector.call_args.args[2]] == [("agent:main:main", None)]
     assert collector.call_args.args[3] == []
     assert not run.work_dir.exists()
+
+
+def test_local_output_preserves_structured_reasoning_from_exported_session(tmp_path: Path) -> None:
+    messages = [
+        {"role": "system", "content": "instructions"},
+        {"role": "developer", "content": "use the available tools"},
+        {"role": "user", "content": "solve"},
+        {"role": "assistant", "reasoning_content": "check first", "content": None},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "read the file"},
+                {"type": "toolCall", "id": "call-1", "name": "read", "arguments": {}},
+            ],
+        },
+        {"role": "toolResult", "toolCallId": "call-1", "content": [{"type": "text", "text": "42"}]},
+        {
+            "role": "assistant",
+            "content": [{"type": "reasoning", "text": "use the result"}, {"type": "text", "text": "42"}],
+        },
+    ]
+    transcript = "\n".join(json.dumps({"type": "message", "message": message}) for message in messages)
+    run = _SQLiteHostRun(tmp_path)
+    with run.stub(agent_result=(0, _envelope([{"text": "fallback"}]), ""), transcript=transcript):
+        output, _, _ = run.run()
+
+    assert [item.type for item in output] == [
+        "reasoning",
+        "reasoning",
+        "function_call",
+        "function_call_output",
+        "reasoning",
+        "message",
+    ]
+    assert [item.summary[0].text for item in output if item.type == "reasoning"] == [
+        "check first",
+        "read the file",
+        "use the result",
+    ]
+    assert output[2].call_id == output[3].call_id == "call-1"
+    assert output[3].output == output[5].content[0].text == "42"
+
+
+@pytest.mark.parametrize("user_content", ["question", [{"type": "image", "mimeType": "image/png"}]])
+def test_local_output_ignores_input_before_assigning_message_ids(tmp_path: Path, user_content) -> None:
+    messages = [
+        {"role": "user", "content": user_content},
+        {"role": "assistant", "content": [{"type": "text", "text": "answer"}]},
+    ]
+    transcript = "\n".join(json.dumps({"type": "message", "message": message}) for message in messages)
+    run = _SQLiteHostRun(tmp_path)
+    with run.stub(agent_result=(0, _envelope([]), ""), transcript=transcript):
+        output, _, _ = run.run()
+
+    [answer] = output
+    assert answer.id == "msg-0"
+    assert answer.content[0].text == "answer"
+
+
+@pytest.mark.parametrize("envelope_answer", ["answer from the envelope", None])
+def test_local_reasoning_only_transcript_keeps_any_envelope_answer(tmp_path: Path, envelope_answer) -> None:
+    transcript = json.dumps(
+        {"type": "message", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "work"}]}}
+    )
+    run = _SQLiteHostRun(tmp_path)
+    with run.stub(agent_result=(0, _envelope([], final_text=envelope_answer), ""), transcript=transcript):
+        output, _, _ = run.run()
+
+    assert [item.type for item in output] == (["reasoning", "message"] if envelope_answer else ["reasoning"])
+    assert output[0].summary[0].text == "work"
+    if envelope_answer:
+        assert output[1].content[0].text == envelope_answer
 
 
 def test_timed_out_run_reads_partial_sqlite_history_by_forced_session_id(tmp_path: Path) -> None:
@@ -1353,3 +1432,21 @@ def test_generated_config_requests_streaming_usage_and_keeps_tools_direct() -> N
     agent.config.openclaw_config = {"tools": {"toolSearch": True}}
     with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
         assert agent._build_openclaw_config({})["tools"]["toolSearch"] is True
+
+
+def test_replay_profile_sets_up_both_sides_of_the_tool_followup() -> None:
+    profile = yaml.safe_load((Path(__file__).parents[1] / "configs/profiles/replay_reasoning.yaml").read_text())
+    model_settings = profile["policy_model"]["responses_api_models"]["vllm_model"]
+    assert model_settings["uses_reasoning_parser"] and model_settings["separate_reasoning_in_chat_replies"]
+    assert model_settings["use_completions_api"] is False
+    agent = _make_agent(
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        **profile["openclaw_agent"]["responses_api_agents"]["openclaw_agent"],
+    )
+    assert agent.config.thinking == "off"
+    with patch.object(agent, "_resolve_model_base_url", return_value="http://model/v1"):
+        cfg = agent._build_openclaw_config({})
+    assert cfg["models"]["providers"]["nemo"]["models"][0]["compat"] == {
+        "supportsUsageInStreaming": True,
+        "requiresReasoningContentOnAssistantMessages": True,
+    }

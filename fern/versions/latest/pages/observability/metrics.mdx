@@ -105,6 +105,27 @@ The share of `full` rollouts is a live view, not the benchmark score. Scores lik
 per-task averages are computed from all rollouts at the end by `/aggregate_metrics` and can differ
 from it.
 
+### Severe Text Repetition
+
+```yaml
+assess_looping: true
+looping_workers: 4
+```
+
+Enable this option in the collection config, or pass `++assess_looping=true` on the command line, to check assistant and reasoning text for severe repetition. It is off by default.
+
+`looping_workers` sets the number of CPU processes used for these checks and defaults to four. Finished rollouts share a persistent pool, and checks run concurrently with HTTP requests. The 30-second assessment deadline includes waiting for a worker.
+
+Collection checks a sizing limit of 256 nominal responses per worker before dispatch. It uses `max_resident_rollout_tasks` when set, since that caps tasks through assessment, and otherwise uses the resolved `num_samples_in_parallel`. Request concurrency is only a sizing heuristic: completed requests can accumulate while assessment continues. If neither limit is set, collection warns and leaves concurrency unchanged. Increase `looping_workers` or lower the applicable limit if the check fails.
+
+Each saved row gets `is_looping`: `true` means severe repetition was detected, `false` means the checks finished without detecting it, and `null` means unreadable text, a resource limit, or an assessment failure prevented a result. Verifier scores are unchanged.
+
+`looping/rate` is the fraction of checked outputs with severe repetition. `looping/coverage` is the fraction of completed outputs that were checked. The counts are saved as `looping/flagged_total`, `looping/assessed_total`, and `looping/completed_total`. A completed output with `null` or no saved assessment is unchecked. Completed outputs excluded from quality scores by a mask still count. Failed attempts and missing outputs assigned a zero score are excluded.
+
+Collection logs a worker summary and saves its diagnostics in `<output_stem>_looping_assessment.json`. The report includes assessment attempts, assessed responses, queue and execution timeouts, unavailable input, exhausted search budgets, worker errors, and an upper bound on p95 queue wait. Its `looping/coverage` is the assessed fraction of attempts in the current invocation, which can differ from completed saved outputs after retries or resume. These diagnostics stay in logs and the separate JSON report; configured metric exporters receive only `looping/rate` and `looping/coverage` from the saved-output metrics above. A timeout rate above 1% marks assessment as degraded. Collection still saves rollout results and computes scores.
+
+Combined reports add the counts before computing these fractions. Rate is omitted when no outputs were checked; coverage is omitted when none completed.
+
 ### Startup Metrics
 
 The stage histogram carries `nemo.gym.server.name`, `nemo.gym.server.type`, `nemo.gym.startup.stage`, and `nemo.gym.server.worker`. Stages are contiguous, so one process's stages add up to the time from its start to the moment it accepts connections.

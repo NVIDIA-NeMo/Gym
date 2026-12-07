@@ -34,6 +34,7 @@ from nooa.unifiedllm import (
     UnifiedLLM,
 )
 from nooa.unifiedllm.limits import REPLY_CAP_KEYS, ContextLimits
+from nooa.unifiedllm.unifiedllm import ResponsesClient
 from pydantic import BaseModel
 
 from nemo_gym.client import get_response_json, raise_for_status
@@ -82,6 +83,7 @@ class GymModelCall:
     request: NeMoGymResponseCreateParamsNonStreaming
     response: NeMoGymResponse | None = None
     invocation_id: str | None = None
+    auxiliary: bool = False
 
 
 @dataclass(slots=True)
@@ -216,6 +218,16 @@ def _portable_assistant_items(response: LLMResponse) -> list[dict[str, Any]]:
     return items
 
 
+def _responses_blocks(blocks: list[dict[str, Any]], text_kind: str = "input_text") -> list[dict[str, Any]]:
+    """Convert NOOA's portable content blocks (what show() puts in a message) to Responses input blocks."""
+    converted = ResponsesClient._transform_content_blocks(blocks, text_kind)
+    for block in converted:
+        if block.get("type") == "input_image":
+            # Gym's request schema requires detail; "auto" is the Responses API default.
+            block.setdefault("detail", "auto")
+    return converted
+
+
 def _responses_input(
     messages: list[dict[str, Any] | LLMResponse | CacheBoundary],
     gaps: list[ObservationGap] | None = None,
@@ -258,11 +270,12 @@ def _responses_input(
             result.append(_dump(message))
             continue
         if message.get("role") == "tool":
+            output = message.get("content", "")
             result.append(
                 {
                     "type": "function_call_output",
                     "call_id": message["tool_call_id"],
-                    "output": message.get("content", ""),
+                    "output": _responses_blocks(output) if isinstance(output, list) else output,
                 }
             )
             continue
@@ -296,7 +309,11 @@ def _responses_input(
                     }
                 )
             continue
-        result.append(_dump(message))
+        message = _dump(message)
+        if isinstance(message.get("content"), list):
+            text_kind = "output_text" if message.get("role") == "assistant" else "input_text"
+            message = {**message, "content": _responses_blocks(message["content"], text_kind)}
+        result.append(message)
     return result, "\n\n".join(instructions) or None
 
 
@@ -353,8 +370,11 @@ class GymResponsesLLM(UnifiedLLM):
         on_response: Callable[[], None] | None = None,
         sampling_overrides: dict[str, Any] | None = None,
         context_window: int | None = None,
+        media_inputs: tuple[str, ...] = (),
+        instructions: str | None = None,
+        current_invocation: Callable[[], str | None] | None = None,
     ) -> None:
-        super().__init__(model=model, context_window=context_window)
+        super().__init__(model=model, context_window=context_window, media_inputs=media_inputs)
         self._server_client = server_client
         self._model_server_name = model_server_name
         self._model_url_path = model_url_path
@@ -362,12 +382,30 @@ class GymResponsesLLM(UnifiedLLM):
         self._on_call = on_call
         self._on_response = on_response
         self._sampling_overrides = dict(sampling_overrides or {})
+        self._instructions = instructions
         # Rollout IDs in model_url_path change across restores; the configured
         # model server and alias identify the compatible inference route.
         self._gym_replay_scope = _GYM_REPLAY_SCOPE + json.dumps([model_server_name, model])
         self._cookies = cookies
         self._calls = 0
         self._lock = asyncio.Lock()
+        # The NOOA invocation each policy call belongs to, for an episode policy guard (see bind_episode_policy).
+        self._current_invocation = current_invocation
+        self._episode_policy_guard: Any = None
+
+    def bind_episode_policy(self, guard: Any) -> None:
+        """Bind a harness's episode policy guard (Atom's benchmark policy) to every later call of this client.
+
+        The guard refuses forbidden calls (``check_model``) before a request is built or charged, and checks each
+        request (``check_dispatch``) before it is sent. Its violations propagate to the caller unchanged.
+        """
+        if self._episode_policy_guard is not None:
+            raise RuntimeError("episode policy was already bound")
+        self._episode_policy_guard = guard
+        guard.bind_client(self)
+
+    def _invocation_id(self) -> str | None:
+        return self._current_invocation() if self._current_invocation is not None else None
 
     def get_context_limits(
         self, overrides: dict[str, Any] | None = None, *, fallback_reserve: int = 0
@@ -397,6 +435,15 @@ class GymResponsesLLM(UnifiedLLM):
     ) -> LLMResponse:
         raise RuntimeError("GymResponsesLLM supports async NOOA entrypoints only")
 
+    def _call_once(
+        self,
+        messages: list[dict[str, Any] | LLMResponse | CacheBoundary],
+        tools: list[Tool] | None = None,
+        output_model: type[BaseModel] | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        return self.call(messages, tools, output_model, **kwargs)
+
     async def acall(
         self,
         messages: list[dict[str, Any] | LLMResponse | CacheBoundary],
@@ -404,18 +451,27 @@ class GymResponsesLLM(UnifiedLLM):
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
+        # Overrides NOOA's media-recovery template: this adapter applies the media policy itself in
+        # _acall_once, and one rollout's requests are serialized here.
         async with self._lock:
-            return await self._acall(messages, tools, output_model, **kwargs)
+            return await self._acall_once(messages, tools, output_model, **kwargs)
 
-    async def _acall(
+    async def _acall_once(
         self,
         messages: list[dict[str, Any] | LLMResponse | CacheBoundary],
         tools: list[Tool] | None = None,
         output_model: type[BaseModel] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
+        guard = self._episode_policy_guard
+        if guard is not None:
+            # Before preparation and charging: a refused call never reaches the model and is not counted.
+            guard.check_model(self._invocation_id(), output_model)
         try:
             limits = self.get_context_limits(kwargs)
+            # NOOA's own clients apply the media policy in their acall; this adapter replaces that path, so media
+            # the declared model does not accept is replaced with NOOA's note here, before the request is built.
+            messages = self._prepare_media_messages(messages, {})
             input_items, instructions = _responses_input(
                 messages, gaps=self._state.gaps, replay_scope=self._gym_replay_scope
             )
@@ -444,6 +500,11 @@ class GymResponsesLLM(UnifiedLLM):
 
             # Explicit Gym rollout controls take precedence over NOOA's per-call settings.
             request.update(self._sampling_overrides)
+            # Benchmark instructions precede the harness prompt on every call,
+            # including calls made by wrappers and child agents sharing this LLM.
+            request["instructions"] = (
+                "\n\n".join(text for text in (self._instructions, request.get("instructions")) if text) or None
+            )
             if limits.reserve_is_fallback:
                 request.pop("max_output_tokens", None)
             else:
@@ -454,12 +515,16 @@ class GymResponsesLLM(UnifiedLLM):
                 self._state.fatal_error = error
             raise
 
+        if guard is not None:
+            # The exact request about to be sent; a refusal is a policy violation, not a transport failure.
+            guard.check_dispatch(self._invocation_id(), body.model_dump(mode="json", exclude_none=True))
         # Preparation failures are recorded but never consume a policy request.
         self._state.charge()
         self._calls += 1
         call = GymModelCall(
             model_ref=ModelServerRef(name=self._model_server_name, type="responses_api_models"),
             request=body.model_copy(deep=True),
+            auxiliary=summary_fork_active(),
         )
         self._state.calls.append(call)
         if self._on_call is not None:
