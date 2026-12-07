@@ -14,7 +14,5 @@ droid_agent:
       max_output_tokens: 8192  # max_tokens Droid sends on each model call
       context_window: null  # the model's context window; Droid compacts against it
       system_prompt: null  # appended to Droid's own system prompt
-      sandbox_provider: null  # top-level provider ref for agent-owned sandboxes; unused with borrowed SandboxAccess
-      sandbox_config: {}  # SandboxSpec for an owned sandbox, e.g. {image: ubuntu:24.04, workdir: /app}
       sandbox_install_timeout_seconds: 600
       session_close_timeout_seconds: 60

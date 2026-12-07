@@ -13,28 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Grade a candidate in a fresh provider sandbox.
+"""Run code_gen's grading harness in a workspace provided by its Environment Server."""
 
-This module runs in the Gym server. Each verification uploads ``sandbox/sandbox_runner.py``, which
-runs only in the sandbox, and the unchanged grading harness from ``lcb_integration/``, the same
-grading code used for every candidate; nothing else from this server is uploaded. The upload and run go through
-``nemo_gym.verification.sandbox_verification.run_verification_sandbox``, which raises
-``SandboxVerificationError`` on a sandbox or runner failure so the caller can mask the sample.
-Candidate failures (wrong answer, timeout, crash) come back as normal harness results.
-"""
-
-import dataclasses
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, StrictBool, StrictInt
 
-from nemo_gym.sandbox import SandboxProvider
+from nemo_gym.sandbox import AsyncSandbox, cpu_cap_env
 from nemo_gym.verification import (
     RUNNER_FILE,
     SandboxVerificationConfig,
-    run_verification_sandbox,
+    run_verification_in_sandbox,
 )
 
 
@@ -54,7 +44,7 @@ DEFAULT_WORK_DIR = "/tmp/code_gen_verify"
 # harness's own global deadline.
 _EXEC_OVERHEAD_S = 60
 # Sandbox memory on top of a task's own limit, for the runner, the harness and the tests.
-_SANDBOX_MEMORY_HEADROOM_MIB = 2048
+SANDBOX_MEMORY_HEADROOM_MIB = 2048
 
 
 class _RunnerResult(BaseModel):
@@ -73,13 +63,6 @@ def task_deadline_s(time_limit_s: float, num_tests: int) -> float:
     return time_limit_s + (time_limit_s + 1) * num_tests + 5
 
 
-def _with_memory(config: SandboxVerificationConfig, memory_limit_mb: int) -> SandboxVerificationConfig:
-    needed = memory_limit_mb + _SANDBOX_MEMORY_HEADROOM_MIB
-    if (config.resources.memory_mib or 0) >= needed:
-        return config
-    return config.model_copy(update={"resources": dataclasses.replace(config.resources, memory_mib=needed)})
-
-
 def _runner_files() -> dict[str, str]:
     return {
         RUNNER_FILE: _RUNNER.read_text(encoding="utf-8"),
@@ -94,34 +77,25 @@ async def check_correctness_in_sandbox(
     debug: bool,
     *,
     num_tests: int,
-    provider: Mapping[str, Any] | SandboxProvider,
     config: SandboxVerificationConfig,
-    metadata: Mapping[str, str],
+    sandbox: AsyncSandbox,
     work_dir: str = DEFAULT_WORK_DIR,
     memory_limit_mb: int | None = None,
     deadline_s: float | None = None,
 ) -> tuple[list[bool | int], dict[str, Any] | None]:
-    """Sandboxed equivalent of ``check_correctness``; raises ``SandboxVerificationError`` on infra failure.
-
-    *memory_limit_mb* caps the task's memory; *deadline_s* replaces ``check_correctness``'s own deadline.
-    """
+    """Run the LiveCodeBench tests in the lent workspace with the supplied task and deadline limits."""
     request: dict[str, Any] = {"sample": sample, "generation": generation, "timeout": timeout, "debug": debug}
     if memory_limit_mb is not None:
         request["memory_limit_mb"] = memory_limit_mb
-        config = _with_memory(config, memory_limit_mb)
     if deadline_s is not None:
         request["deadline_s"] = deadline_s
-    parsed = await run_verification_sandbox(
-        provider=provider,
+    return await _grade(
+        request,
+        exec_timeout=exec_timeout_s(timeout, num_tests, deadline_s=deadline_s),
         config=config,
-        files=_runner_files(),
-        request=request,
-        exec_timeout_s=exec_timeout_s(timeout, num_tests, deadline_s=deadline_s),
-        parse_result=_RunnerResult.model_validate_json,
-        metadata=metadata,
+        sandbox=sandbox,
         work_dir=work_dir,
     )
-    return parsed.result, parsed.metadata
 
 
 async def check_assertions_in_sandbox(
@@ -130,19 +104,15 @@ async def check_assertions_in_sandbox(
     *,
     time_limit_s: float,
     memory_limit_mb: int,
-    provider: Mapping[str, Any] | SandboxProvider,
     config: SandboxVerificationConfig,
-    metadata: Mapping[str, str],
+    sandbox: AsyncSandbox,
     work_dir: str = DEFAULT_WORK_DIR,
 ) -> tuple[list[bool | int], dict[str, Any] | None]:
-    """Sandboxed equivalent of ``check_assertions``; raises ``SandboxVerificationError`` on infra failure."""
+    """Run assertion tests in the lent workspace and return their per-test results."""
     # One time limit covers the candidate and all its tests; the 5 s slack matches check_correctness's.
     deadline_s = time_limit_s + 5
-    parsed = await run_verification_sandbox(
-        provider=provider,
-        config=_with_memory(config, memory_limit_mb),
-        files=_runner_files(),
-        request={
+    return await _grade(
+        {
             "format": "assertions",
             "generation": generation,
             "tests": tests,
@@ -150,9 +120,31 @@ async def check_assertions_in_sandbox(
             "memory_limit_mb": memory_limit_mb,
             "deadline_s": deadline_s,
         },
-        exec_timeout_s=exec_timeout_s(time_limit_s, len(tests), deadline_s=deadline_s),
-        parse_result=_RunnerResult.model_validate_json,
-        metadata=metadata,
+        exec_timeout=exec_timeout_s(time_limit_s, len(tests), deadline_s=deadline_s),
+        config=config,
+        sandbox=sandbox,
         work_dir=work_dir,
+    )
+
+
+async def _grade(
+    request: dict[str, Any],
+    *,
+    exec_timeout: float,
+    config: SandboxVerificationConfig,
+    sandbox: AsyncSandbox,
+    work_dir: str,
+) -> tuple[list[bool | int], dict[str, Any] | None]:
+    """Run the grading harness in the caller's workspace and leave the workspace available to its owner."""
+    parsed = await run_verification_in_sandbox(
+        sandbox,
+        files=_runner_files(),
+        request=request,
+        exec_timeout_s=exec_timeout,
+        parse_result=_RunnerResult.model_validate_json,
+        work_dir=work_dir,
+        python=config.python,
+        # The same thread caps a fresh sandbox of config.resources gets.
+        env=cpu_cap_env(config.resources.cpu) | config.env,
     )
     return parsed.result, parsed.metadata

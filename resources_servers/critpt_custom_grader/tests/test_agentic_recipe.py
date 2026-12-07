@@ -56,6 +56,7 @@ def test_agentic_recipe_routes_remote_tools_and_stateless_verification(monkeypat
     assert config.REVERIFY_MODE.value == "stateless"
     assert config.agentic_execution.command_timeout_s == 300
     agent = resolved[AGENT]["responses_api_agents"]["stirrup_agent"]
+    assert "sandbox_provider" not in agent and "sandbox_config" not in agent
     assert agent["code_exec"] is False
     assert agent["finish_tool_names"] == ["finish"]
     assert agent["context_overflow_recovery"] is True
@@ -69,13 +70,17 @@ def test_agentic_recipe_routes_remote_tools_and_stateless_verification(monkeypat
     environment = resolved["critpt_custom_grader_agentic_environment"]["environment_servers"][
         "single_agent_turn_legacy"
     ]
+    assert environment["sandbox_provider"] == "orchestration_sandbox"
+    assert environment["sandbox_config"]["workdir"] == "/sandbox"
+    assert environment["sandbox_config"]["image"] == "example/orchestration@sha256:" + "3" * 64
     assert environment["agent_server"]["name"] == AGENT
     assert environment["resources_server"]["name"] == "critpt_custom_grader"
     assert environment["resources_tool_transports"] == ["direct_http"]
     deny = {"defaultAction": "deny", "egress": []}
     assert config.agentic_execution.sandbox_spec.provider_options["network_policy"] == deny
     assert config.sandbox_spec.provider_options["network_policy"] == deny
-    assert "network_policy" not in agent["sandbox_config"].get("provider_options", {})
+    assert environment["sandbox_config"]["network"] == "inherit"
+    assert "network_policy" not in environment["sandbox_config"].get("provider_options", {})
 
 
 def test_agentic_dataset_uses_resources_schema_and_environment_route(monkeypatch, tmp_path):

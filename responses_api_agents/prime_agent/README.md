@@ -71,9 +71,7 @@ single_agent_turn_legacy:
   `runtime/python-build-constraints.txt` fixes the isolated build dependencies. uv applies both files;
   Python package artifacts still come from the index and are not individually hash-locked. The sandbox
   needs access to PyPI. The kernel takes about 440 MB. IPython and Jupyter may write under the task's `HOME`.
-- **Network.** A sandbox the agent creates keeps the provider's egress: `network_access` accepts only
-  `inherit`, since setup needs the npm registry and PyPI. The Prime Agent release archives come from
-  GitHub through the agent server, not the sandbox. A borrowed sandbox keeps its lender's network.
+- **Network.** Configure the task workspace on the Environment Server. Runtime setup needs access to the npm registry and PyPI. The Agent Server downloads the Prime Agent release archives from GitHub.
 - **Isolation.** Models, tools and state live under `PRIME_AGENT_CODING_AGENT_DIR` in a private
   session directory, so tool shells keep the task's `HOME`. `SandboxAccess.env` is forwarded except
   `PRIME_AGENT_*`, `PI_*` and `OPENAI_*`. Close removes only the session directory.

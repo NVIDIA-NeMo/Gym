@@ -32,6 +32,3 @@ simple_strands_agent:
       workspace_root: outputs/simple_strands_agent/workspaces
       keep_workspaces: false
       session_close_timeout_seconds: 60
-      # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
-      sandbox_provider: null
-      sandbox_config: {}

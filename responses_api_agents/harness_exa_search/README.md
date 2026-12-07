@@ -8,42 +8,19 @@ harness, so use a one-task smoke test before a full run.
 
 ## Configuration
 
-```yaml
-responses_api_agents:
-  harness_exa_search:
-    model_server: {type: responses_api_models, name: policy_model}
-    resources_server: {type: resources_servers, name: my_verifier}
-    agent: claude_code
-    agent_kwargs:
-      model: nvidia/qwen/qwen3.8-27b
-      max_turns: 30
-      timeout: 900
-      bare: true
-      system_prompt: You must call an Exa MCP search tool before answering.
-      claude_code_version: null
-    image: nikolaik/python-nodejs:python3.13-nodejs22-slim
-    setup_command: python3 -m pip install -q https://github.com/NVIDIA-NeMo/Gym/archive/4b30acc3eb3a316e5d6e0475e6959606c8512cbf.zip && npm install -g @anthropic-ai/claude-code
-    sandbox_provider: sandbox
-    sandbox_spec:
-      ttl_s: 1800
-    exa_api_key: <exa-api-key>
-```
+The Environment Server starts a fresh sandbox, lends it to the search harness and returns it to the provider at episode cleanup. It sends the response to the benchmark's verifier. Set the image, network rule, resources and lifetime on the Environment Server. Publish port 18080 when the harness uses the model relay.
 
-| Option | Description |
+The [Claude Code example](configs/harness_exa_search_claude_code.yaml) pairs the harness with an Environment Server. Set its `resources_server.name` to the benchmark's verifier.
+
+| Agent option | Description |
 | --- | --- |
 | `model_server` | Gym model server. |
-| `resources_server` | Benchmark-specific verifier that receives the completed response. |
-| `agent` | Agent name from Gym’s shared `harness_agent` registry, such as `claude_code`, `codex`, or `opencode`. |
-| `agent_kwargs` | Arguments forwarded to the selected agent’s config class. Supported keys depend on the agent. |
-| `image` | Sandbox base image containing Python and required system dependencies. |
-| `python` | Python executable used to launch `agent_runner.py`. It defaults to `python3`. |
-| `runtime_archive` | Optional AnySWE-style portable harness runtime. Gym uploads and unpacks it once per sandbox. |
-| `setup_command` | Optional sandbox setup command run before the agent. |
-| `sandbox_provider` | Gym sandbox provider reference. |
-| `sandbox_spec` | Sandbox lifetime, resources, workdir, environment, and provider options. |
-| `sandbox_model_base_url` | Optional model URL directly reachable from the sandbox. When omitted, endpoint-capable sandbox providers relay requests through the configured Gym model server. |
-| `exa_api_key` | Exa credential passed only to the sandboxed runner for MCP configuration. |
-| `runner_timeout_seconds` | Optional timeout passed to the sandbox provider for the harness command. A harness that runs past it ends the rollout as a failed sandboxed harness. If unset, the provider's existing timeout behavior applies; this does not disable provider defaults. `sandbox_spec.ttl_s` is a separate lifetime limit where supported. |
+| `agent`, `agent_kwargs` | Harness from Gym's registry and arguments forwarded to its config. |
+| `python` | Python executable for the runner. Defaults to `python3`. |
+| `runtime_archive`, `setup_command` | Optional portable runtime or setup command executed inside the borrowed sandbox. |
+| `sandbox_model_base_url` | Optional model URL reachable from the sandbox. Otherwise endpoint-capable providers relay requests through the Gym model server. |
+| `exa_api_key` | Credential passed to the runner for Exa MCP. |
+| `runner_timeout_seconds` | Optional timeout for the harness command. The Environment Server's `sandbox_config.ttl_s` bounds the sandbox lifetime on supported providers. |
 
 For Claude Code, `agent_kwargs` are fields from `ClaudeCodeAgentConfig`.
 `model` selects the hosted model, `max_turns` and `timeout` bound execution,

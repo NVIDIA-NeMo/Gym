@@ -10,9 +10,7 @@ code_gen:
       num_processes: 8
       unit_test_timeout_secs: 10
       debug: false
-      # Configure a sandbox provider and CODE_GEN_SANDBOX_IMAGE before starting.
-      # num_processes caps concurrent sandboxes; see the README for provider setup.
-      sandbox_provider: sandbox
+      # The Environment Server owns the offline verifier sandbox.
       sandbox_config:
         image: ${oc.env:CODE_GEN_SANDBOX_IMAGE,null}
         # One test runs at a time. Memory stays above the harness's 4 GiB
@@ -22,13 +20,6 @@ code_gen:
           memory_mib: 6144
         metadata:
           benchmark: code-gen
-        provider_options:
-          # Candidate code needs no network, and must not fetch answers. OpenSandbox enforces this;
-          # Docker ignores it (set its `network: none` instead), and Daytona, E2B and OpenShell reject
-          # the key, so remove it for them.
-          network_policy:
-            defaultAction: deny
-            egress: []
 code_gen_simple_agent:
   responses_api_agents:
     simple_agent:
@@ -74,5 +65,18 @@ code_gen_environment_server:
       agent_server:
         type: responses_api_agents
         name: code_gen_simple_agent
-      resources_tool_transports:
-      - direct_http
+      # Each admitted episode can allocate a verifier group. Queue excess episodes before allocating those groups.
+      max_concurrent_episodes: 8
+      queue_timeout_seconds: 21600
+      # Simple Agent calls the model in its own process. The Environment Server creates one network-isolated
+      # group just before grading, using the verifier image and working directory declared by code_gen.
+      verifier_sandbox:
+        provider: sandbox
+        # Covers the default episode and cleanup timeouts.
+        ttl_s: 25200
+        # Keep the CPU count in sync with code_gen's sandbox_config.resources for the grading thread limit.
+        resources:
+          cpu: 1
+          memory_mib: 6144
+        metadata:
+          benchmark: code-gen

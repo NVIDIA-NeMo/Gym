@@ -32,16 +32,9 @@ single_agent_turn_legacy:
   only bash, and coreutils `timeout` to bound each command: without it, a command that outlives its
   deadline is reported as exit 124 but may keep running, since a provider deadline such as Docker's
   stops only the local client. The provider configuration reaches the runner on stdin, never on disk.
-- **Network.** An agent-owned sandbox keeps the provider's egress: there is no `network_access`
-  setting yet. Model calls stay on the agent server, so the sandbox itself needs no network.
-- **Lifecycle.** Seed connects to the borrowed sandbox (or starts an agent-owned one with
-  `sandbox_provider`) and checks the workdir. One activation runs the agent once, and identical retries
-  join it. Close stops the runner process group if it is still running, then disconnects from a
-  borrowed sandbox or stops an owned one. A tool command running when the runner stops ends at its
-  `shell_timeout` where coreutils `timeout` exists. An agent-owned sandbox needs a connectable provider
-  (docker, apptainer, opensandbox or e2b), since the runner reconnects to it from its own process.
-- **Refusals.** Required tool grants, a `SandboxAccess` user override, a relative workdir and an
-  agent-owned sandbox on a provider that cannot reconnect are refused at seed with HTTP 422. `/run` needs `resources_server` (the host path).
+- **Network.** The Environment Server sets the workspace network policy. The Agent Server makes model calls, so the workspace can operate offline.
+- **Lifecycle.** Seed connects to the granted workspace and checks its workdir. Identical activation retries join the running attempt. Close stops the runner process group and disconnects. The Environment Server closes the workspace. When coreutils `timeout` is available, a tool command interrupted by the runner ends at its `shell_timeout`.
+- **Refusals.** Seed requires a direct workspace grant with an absolute workdir. It rejects required tool grants and a `SandboxAccess` user override. The host `/run` path needs `resources_server`.
 - **Results.** Output and usage are converted as on the host path. When SSA's iteration limit (`max_turns`)
   or the `timeout` deadline ends the run, the transcript so far is returned as an `incomplete` response,
   which is still verified. At the deadline that is the transcript SSA last saved, every four messages.

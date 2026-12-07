@@ -12,19 +12,10 @@ from nemo_gym.sandbox import get_provider_class
 
 
 class LendableLocalProvider(get_provider_class("local")):
-    """The local provider, made connectable by sandbox id so a test can lend its sandbox to the agent, as a
-    Resources Server lends a Docker or OpenSandbox sandbox. Records each provider close of a sandbox."""
+    """Use real local lending and record any attempt to close a workspace through the provider."""
 
     name = "lendable_local"
-    handles: ClassVar[dict] = {}
     closed: ClassVar[list] = []
-
-    async def serialize_handle(self, handle, *, scope=None) -> dict:
-        self.handles[handle.sandbox_id] = handle
-        return {"sandbox_id": handle.sandbox_id}
-
-    async def connect(self, descriptor):
-        return self.handles[descriptor["sandbox_id"]]
 
     async def close(self, handle) -> None:
         self.closed.append(handle.sandbox_id)

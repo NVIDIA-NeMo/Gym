@@ -8,14 +8,13 @@ custom-model support. It needs no Factory account, login or API key.
 - Harness version: Droid **1.1.0** (`droid_version`), installed from the npm platform packages
   `@factory/cli-linux-x64`, `@factory/cli-linux-x64-baseline` (x86-64 without AVX2) and
   `@factory/cli-linux-arm64`.
-- Execution: sandbox only. A borrowed sandbox from the benchmark's Resources Server, or an
-  agent-owned sandbox from `sandbox_provider`. There is no host path and no compatibility `/run`.
+- Execution: sandbox only. Droid uses the workspace provided with the Environment Server's session seed. There is no host path and no compatibility `/run`.
 - Capability level: Evaluation. The close bundle carries the invocation, the conversation, tool
   timing and outcome, the sandbox record and the run's usage; see [Observations](#observations).
 - Model API: Chat Completions (streaming), through the rollout-prefixed Gym Model Server URL.
 - Tool grants: none. Required Resources tool grants are refused at seed; keep
   `resources_tool_transports: []`.
-- Validated pairings (smoke runs with Droid 1.1.0): reasoning_gym with an agent-owned sandbox, and
+- Pairings validated before the ownership migration (smoke runs with Droid 1.1.0): reasoning_gym with an agent-owned sandbox, and
   five Terminal-Bench 2.1 tasks with Resources-owned Docker sandboxes. No full benchmark evaluation.
 
 ## Configure and run
@@ -65,9 +64,22 @@ evaluation has not been run, so this adapter does not claim Terminal-Bench 2.1 s
 Terminal-Bench 2.1 does not list `droid_agent` in its `allowed_agents`: start the servers with
 `--allow-unsupported-pairing`.
 
-An agent-owned sandbox gets `ttl_s` of `sandbox_install_timeout_seconds + timeout + 600` seconds
-unless `sandbox_config` sets one. The lifetime starts at seed, so raise it (or set `ttl_s: null`)
-when episodes can wait for one of the `concurrency` slots after seeding.
+For a benchmark that provides only questions and a verifier, such as reasoning_gym,
+put the following settings on its `single_agent_turn` or `single_agent_turn_legacy`
+Environment Server. The image and workdir belong to the Environment Server. Its
+lifetime must cover setup, the activation and cleanup. The model URL must be reachable from this workspace.
+
+```yaml
+sandbox_provider: sandbox
+default_episode_timeout_seconds: 2700
+cleanup_timeout_seconds: 180
+sandbox_config:
+  image: ubuntu:24.04
+  workdir: /app
+  ttl_s: 3000
+  network: model_only
+  model_server: policy_model
+```
 
 ## Runtime installation
 

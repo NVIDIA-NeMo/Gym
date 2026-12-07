@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# CrewAI runs inside the task sandbox, one crew turn per agent session: the SandboxAccess the Environment Server
-# forwards, or, with sandbox_provider, a sandbox the agent starts itself. MCP tool grants add the benchmark's tools.
+# CrewAI uses the workspace the Environment Server lends to the session. MCP grants add the benchmark's tools.
 # The run configuration binds the benchmark and this agent; see the README for compositions.
 crewai_agent:
   responses_api_agents:

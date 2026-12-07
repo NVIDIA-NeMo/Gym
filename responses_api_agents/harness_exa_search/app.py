@@ -7,28 +7,30 @@ import logging
 import shlex
 import tempfile
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, Request
-from pydantic import ConfigDict, Field, SecretStr
+from fastapi import Body, HTTPException, Request
+from pydantic import Field, SecretStr
 
-from nemo_gym.agents import BaseResponsesAPIAgentConfig, SimpleResponsesAPIAgent
-from nemo_gym.client import get_response_json, raise_for_status, trace_context_path_segment
+from nemo_gym.agents import (
+    ActivationConflictError,
+    AgentCloseSessionResponse,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    AgentSessionConflictError,
+    AgentSessionState,
+    BaseResponsesAPIAgentConfig,
+    OrderedOperationLedger,
+    SimpleResponsesAPIAgent,
+)
+from nemo_gym.client import trace_context_path_segment
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_first_server_config_dict
 from nemo_gym.config.harness_version import hermes_source_spec
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    SandboxEndpoint,
-    SandboxResources,
-    SandboxSpec,
-    SupportsSandboxEndpoint,
-    create_provider,
-    resolve_provider_config,
-    resolve_provider_metadata,
-)
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
+from nemo_gym.sandbox import AsyncSandbox, SandboxEndpoint, SupportsSandboxEndpoint
+from nemo_gym.server_runtime import borrow
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.harness_agent.app import _FABRIC_ADAPTERS, resolve_agent
 
@@ -147,16 +149,14 @@ async def _pump_model_relay(endpoint: SandboxEndpoint, upstream: str) -> None:
 
 
 class HarnessExaSearchConfig(BaseResponsesAPIAgentConfig):
-    resources_server: ResourcesServerRef
+    # Dataset tooling resolves row schemas on the benchmark Resources Server.
+    resources_server: ResourcesServerRef | None = None
     model_server: ModelServerRef
     agent: str
     agent_kwargs: dict[str, Any] = Field(default_factory=dict)
-    image: str
     python: str = "python3"
     runtime_archive: Path | None = None
     setup_command: str | None = None
-    sandbox_provider: str | dict[str, Any] = "sandbox"
-    sandbox_spec: dict[str, Any] = Field(default_factory=dict)
     sandbox_model_base_url: str | None = None
     exa_api_key: SecretStr | None = None
     # Time limit, in seconds, passed to the sandbox provider for the harness command. A harness that runs past it ends
@@ -165,16 +165,9 @@ class HarnessExaSearchConfig(BaseResponsesAPIAgentConfig):
     runner_timeout_seconds: float | None = Field(default=None, gt=0)
 
 
-class HarnessExaSearchRunRequest(BaseRunRequest):
-    model_config = ConfigDict(extra="allow")
-
-
-class HarnessExaSearchVerifyRequest(HarnessExaSearchRunRequest, BaseVerifyRequest):
-    pass
-
-
-class HarnessExaSearchResponse(BaseVerifyResponse):
-    model_config = ConfigDict(extra="allow")
+@dataclass
+class _SearchSession(AgentSessionState):
+    operations: OrderedOperationLedger[NeMoGymResponse] = field(default_factory=OrderedOperationLedger)
 
 
 class HarnessExaSearchAgent(SimpleResponsesAPIAgent):
@@ -193,37 +186,54 @@ class HarnessExaSearchAgent(SimpleResponsesAPIAgent):
         self._agent_types = resolve_agent(self.config.agent)
         model = get_first_server_config_dict(self.server_client.global_config_dict, self.config.model_server.name)
         self._model_url = self.server_client._build_server_base_url(model)
-        self._provider = resolve_provider_config(self.config.sandbox_provider, self.server_client.global_config_dict)
-        self._metadata = resolve_provider_metadata(self.config.sandbox_provider, self.server_client.global_config_dict)
         super().model_post_init(context)
+
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> AgentSessionState:
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("The search harness requires a sandbox from the Environment Server")
+        required = [grant.name for grant in self.effective_tool_accesses(body) if grant.required]
+        if required:
+            raise AgentSeedRejectedError(f"The search harness does not support required tools: {', '.join(required)}")
+        return _SearchSession(request=body)
+
+    async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+        if not isinstance(state, _SearchSession):
+            raise TypeError("Expected a search harness session")
+        await state.operations.close(timeout=30)
+        return AgentCloseSessionResponse(agent_session_id=state.request.agent_session_id)
 
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
+    ) -> NeMoGymResponse:
+        session_id = self._agent_session_id_from_request(request)
+        if session_id is None:
+            raise HTTPException(422, "The search harness requires an Environment Server session")
+        state = self._require_agent_session(session_id)
+        if not isinstance(state, _SearchSession) or state.request.sandbox_access is None:
+            raise TypeError("Expected a search harness session with sandbox access")
+        if request.path_params.get("rollout_id") != state.request.episode_id.capture_key:
+            raise AgentSessionConflictError("Activation requires the seeded session's rollout path")
+        access = state.request.sandbox_access
+
+        async def activate() -> NeMoGymResponse:
+            async with await borrow(access, named_configs=self.server_client.global_config_dict) as sandbox:
+                return await self._run_in_sandbox(sandbox, request, body)
+
+        try:
+            return await state.operations.execute(index=1, request=body, operation=activate)
+        except ActivationConflictError as error:
+            raise AgentSessionConflictError(str(error)) from error
+
+    async def _run_in_sandbox(
+        self, sandbox: AsyncSandbox, request: Request, body: NeMoGymResponseCreateParamsNonStreaming
     ) -> NeMoGymResponse:
         root = f"/tmp/nemo-gym-harness-exa-search-{uuid.uuid4().hex}"
         input_path, output_path = f"{root}/input.json", f"{root}/response.json"
         runner_path, config_path = f"{root}/agent_runner.py", f"{root}/runner.json"
         pi_extension_path = f"{root}/exa_pi_extension.ts"
-        values = dict(self.config.sandbox_spec)
-        provider = create_provider(self._provider)
-        use_model_relay = self.config.sandbox_model_base_url is None and isinstance(provider, SupportsSandboxEndpoint)
-        ports = list(values.pop("ports", ()))
-        if use_model_relay and _MODEL_RELAY_PORT not in ports:
-            ports.append(_MODEL_RELAY_PORT)
-        spec = SandboxSpec(
-            image=self.config.image.removeprefix("docker://"),
-            ttl_s=values.pop("ttl_s", None),
-            ready_timeout_s=values.pop("ready_timeout_s", 1200),
-            workdir=values.pop("workdir", root),
-            env=values.pop("env", {}),
-            metadata={**self._metadata, **values.pop("metadata", {}), "nemo_gym_agent": "harness_exa_search"},
-            resources=SandboxResources.from_mapping(values.pop("resources", {})),
-            entrypoint=values.pop("entrypoint", None),
-            provider_options=values.pop("provider_options", {}),
-            ports=ports,
+        use_model_relay = self.config.sandbox_model_base_url is None and isinstance(
+            sandbox.provider, SupportsSandboxEndpoint
         )
-        if values:
-            raise ValueError(f"unknown sandbox_spec keys: {sorted(values)}")
         upstream_model_url = self._upstream_model_url(request)
         agent_kwargs = dict(self.config.agent_kwargs)
         if adapter := _FABRIC_ADAPTERS.get(self.config.agent):
@@ -243,88 +253,64 @@ class HarnessExaSearchAgent(SimpleResponsesAPIAgent):
         }
         if self.config.agent == "hermes" and (source := hermes_source_spec(agent_kwargs)):
             runner_config["hermes_source"] = source
-        sandbox = AsyncSandbox(provider, spec)
-        try:
-            await sandbox.start()
-            with tempfile.TemporaryDirectory() as temporary:
-                local = Path(temporary)
-                (local / "input.json").write_text(body.model_dump_json(exclude_none=True))
-                (local / "runner.json").write_text(json.dumps(runner_config))
-                await sandbox.upload(Path(__file__).with_name("agent_runner.py"), runner_path)
-                await sandbox.upload(Path(__file__).with_name("exa_pi_extension.ts"), pi_extension_path)
-                await sandbox.upload(local / "input.json", input_path)
-                await sandbox.upload(local / "runner.json", config_path)
-                python = self.config.python
-                if self.config.runtime_archive:
-                    archive_path = f"{root}/runtime.tar.gz"
-                    runtime_path = f"{root}/runtime"
-                    await sandbox.upload(self.config.runtime_archive, archive_path)
-                    unpack = await sandbox.exec(
-                        f"mkdir -p {runtime_path} && tar -xzf {archive_path} -C {runtime_path} --strip-components=1",
-                        timeout_s=None,
-                    )
-                    if unpack.return_code != 0:
-                        raise RuntimeError(f"failed to unpack harness runtime: {(unpack.stderr or '')[-2000:]}")
-                    python = f"{runtime_path}/bin/python"
-                command = (
-                    f"PATH={shlex.quote(str(Path(python).parent))}:$PATH "
-                    f"{shlex.quote(python)} {runner_path} {config_path}"
+        with tempfile.TemporaryDirectory() as temporary:
+            local = Path(temporary)
+            (local / "input.json").write_text(body.model_dump_json(exclude_none=True))
+            (local / "runner.json").write_text(json.dumps(runner_config))
+            await sandbox.upload(Path(__file__).with_name("agent_runner.py"), runner_path)
+            await sandbox.upload(Path(__file__).with_name("exa_pi_extension.ts"), pi_extension_path)
+            await sandbox.upload(local / "input.json", input_path)
+            await sandbox.upload(local / "runner.json", config_path)
+            python = self.config.python
+            if self.config.runtime_archive:
+                archive_path = f"{root}/runtime.tar.gz"
+                runtime_path = f"{root}/runtime"
+                await sandbox.upload(self.config.runtime_archive, archive_path)
+                unpack = await sandbox.exec(
+                    f"mkdir -p {runtime_path} && tar -xzf {archive_path} -C {runtime_path} --strip-components=1",
+                    timeout_s=None,
                 )
-                if self.config.setup_command:
-                    setup = await sandbox.exec(self.config.setup_command, timeout_s=1200)
-                    if setup.return_code != 0:
-                        raise RuntimeError(
-                            f"sandbox dependency setup failed: {(setup.stderr or setup.stdout or '')[-2000:]}"
-                        )
-                runner = asyncio.create_task(sandbox.exec(command, timeout_s=self.config.runner_timeout_seconds))
-                relay = None
-                if use_model_relay:
-                    endpoint = await sandbox.endpoint(_MODEL_RELAY_PORT)
-                    relay = asyncio.create_task(_pump_model_relay(endpoint, upstream_model_url))
-                try:
-                    if relay is None:
-                        result = await runner
-                    else:
-                        done, _ = await asyncio.wait({runner, relay}, return_when=asyncio.FIRST_COMPLETED)
-                        if relay in done:
-                            await relay
-                            raise RuntimeError("model relay stopped before the harness returned")
-                        result = await runner
-                finally:
-                    if relay is not None:
-                        relay.cancel()
-                        await asyncio.gather(relay, return_exceptions=True)
-                    if not runner.done():
-                        runner.cancel()
-                        await asyncio.gather(runner, return_exceptions=True)
-                if result.return_code != 0:
-                    diagnostics = "\n".join(part for part in (result.stdout, result.stderr) if part)
-                    raise RuntimeError(f"sandboxed harness failed: {diagnostics[-4000:]}")
-                await sandbox.download(output_path, local / "response.json")
-                response = NeMoGymResponse.model_validate_json((local / "response.json").read_text())
-                if response.usage and response.usage.total_tokens == 0 and result.stderr:
-                    LOG.warning("sandboxed harness diagnostics: %s", result.stderr[-2000:])
-                return response
-        finally:
-            await sandbox.stop()
-
-    async def run(self, body: HarnessExaSearchRunRequest = Body()) -> HarnessExaSearchResponse:
-        response = await self.server_client.post(
-            server_name=self.config.name,
-            url_path=self.url_path_for_run("/v1/responses", body),
-            json=body.responses_create_params,
-        )
-        await raise_for_status(response)
-        verify_request = HarnessExaSearchVerifyRequest.model_validate(
-            body.model_dump() | {"response": await get_response_json(response)}
-        )
-        verified = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/verify",
-            json=verify_request.model_dump(),
-        )
-        await raise_for_status(verified)
-        return HarnessExaSearchResponse.model_validate(await get_response_json(verified))
+                if unpack.return_code != 0:
+                    raise RuntimeError(f"failed to unpack harness runtime: {(unpack.stderr or '')[-2000:]}")
+                python = f"{runtime_path}/bin/python"
+            command = (
+                f"PATH={shlex.quote(str(Path(python).parent))}:$PATH {shlex.quote(python)} {runner_path} {config_path}"
+            )
+            if self.config.setup_command:
+                setup = await sandbox.exec(self.config.setup_command, timeout_s=1200)
+                if setup.return_code != 0:
+                    raise RuntimeError(
+                        f"sandbox dependency setup failed: {(setup.stderr or setup.stdout or '')[-2000:]}"
+                    )
+            runner = asyncio.create_task(sandbox.exec(command, timeout_s=self.config.runner_timeout_seconds))
+            relay = None
+            if use_model_relay:
+                endpoint = await sandbox.endpoint(_MODEL_RELAY_PORT)
+                relay = asyncio.create_task(_pump_model_relay(endpoint, upstream_model_url))
+            try:
+                if relay is None:
+                    result = await runner
+                else:
+                    done, _ = await asyncio.wait({runner, relay}, return_when=asyncio.FIRST_COMPLETED)
+                    if relay in done:
+                        await relay
+                        raise RuntimeError("model relay stopped before the harness returned")
+                    result = await runner
+            finally:
+                if relay is not None:
+                    relay.cancel()
+                    await asyncio.gather(relay, return_exceptions=True)
+                if not runner.done():
+                    runner.cancel()
+                    await asyncio.gather(runner, return_exceptions=True)
+            if result.return_code != 0:
+                diagnostics = "\n".join(part for part in (result.stdout, result.stderr) if part)
+                raise RuntimeError(f"sandboxed harness failed: {diagnostics[-4000:]}")
+            await sandbox.download(output_path, local / "response.json")
+            response = NeMoGymResponse.model_validate_json((local / "response.json").read_text())
+            if response.usage and response.usage.total_tokens == 0 and result.stderr:
+                LOG.warning("sandboxed harness diagnostics: %s", result.stderr[-2000:])
+            return response
 
 
 if __name__ == "__main__":

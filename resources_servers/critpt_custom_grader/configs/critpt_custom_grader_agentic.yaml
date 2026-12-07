@@ -99,13 +99,6 @@ critpt_custom_grader_stirrup_agent:
       context_overflow_recovery: true
       code_exec: false
       finish_tool_names: [finish]
-      sandbox_provider: orchestration_sandbox
-      sandbox_config:
-        image: ${oc.env:CRITPT_AGENTIC_ORCHESTRATION_IMAGE}
-        workdir: /sandbox
-        ready_timeout_s: 300
-        ttl_s: 36000
-        resources: {cpu: 1, memory_mib: 4096}
       sandbox_install_timeout_seconds: 900
       sandbox_runner_timeout_seconds: 21600
       session_close_timeout_seconds: 60
@@ -121,6 +114,14 @@ critpt_custom_grader_agentic_environment:
         type: responses_api_agents
         name: critpt_custom_grader_stirrup_agent
       resources_tool_transports: [direct_http]
+      sandbox_provider: orchestration_sandbox
+      sandbox_config:
+        network: inherit
+        image: ${oc.env:CRITPT_AGENTIC_ORCHESTRATION_IMAGE}
+        workdir: /sandbox
+        ready_timeout_s: 300
+        ttl_s: 36000
+        resources: {cpu: 1, memory_mib: 4096}
       max_concurrent_episodes: 8
       queue_timeout_seconds: 32400
       # Includes model/command turns, runtime setup, one grading job and cleanup.

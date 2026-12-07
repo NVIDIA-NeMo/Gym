@@ -10,18 +10,26 @@ from unittest.mock import MagicMock
 
 from aiohttp import ClientSession, web
 from fastapi import Request
-from pytest import mark, raises
+from fastapi.testclient import TestClient
+from pytest import fixture, mark, raises
 
 from nemo_gym.client import ServerClient
-from nemo_gym.config import ModelServerRef, ResourcesServerRef
+from nemo_gym.config import ModelServerRef
 from nemo_gym.core import NeMoGymEasyInputMessage, NeMoGymResponseCreateParamsNonStreaming
-from nemo_gym.sandbox import SandboxEndpoint
+from nemo_gym.sandbox import AsyncSandbox, SandboxEndpoint, SandboxSpec
 from responses_api_agents.harness_exa_search.agent_runner import start_model_relay
 from responses_api_agents.harness_exa_search.app import (
     HarnessExaSearchAgent,
     HarnessExaSearchConfig,
     _pump_model_relay,
 )
+
+
+@fixture
+async def search_sandbox(tmp_path):
+    async with AsyncSandbox({"local": {}}, SandboxSpec(image="test", workdir=str(tmp_path))) as sandbox:
+        await sandbox.start()
+        yield sandbox
 
 
 async def test_model_relay_round_trip(unused_tcp_port_factory) -> None:
@@ -69,7 +77,9 @@ async def test_model_relay_round_trip(unused_tcp_port_factory) -> None:
 
 @mark.parametrize("task_index", [0, 1])
 @mark.parametrize("setup_fails", [False, True])
-async def test_smoke_rollout_runs_harness_through_sandbox_api(monkeypatch, task_index: int, setup_fails: bool) -> None:
+async def test_smoke_rollout_runs_harness_through_sandbox_api(
+    search_sandbox, monkeypatch, task_index: int, setup_fails: bool
+) -> None:
     lines = (Path(__file__).parents[3] / "resources_servers/deepsearchqa/data/example.jsonl").read_text().splitlines()
     task = json.loads(lines[task_index])
     monkeypatch.setattr(
@@ -90,25 +100,23 @@ async def test_smoke_rollout_runs_harness_through_sandbox_api(monkeypatch, task_
         entrypoint="app.py",
         name="test",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-        resources_server=ResourcesServerRef(type="resources_servers", name="verifier"),
         agent="sample",
         agent_kwargs={"answer_prefix": "forwarded:"},
         setup_command="exit 7" if setup_fails else "true",
-        image="unused-by-local-provider",
         python=sys.executable,
-        sandbox_provider={"local": {}},
-        sandbox_spec={"env": {"MOCK_EXA_SEARCH_RESULT": task["answer"]}},
         exa_api_key="temporary-test-key",
     )
     agent = HarnessExaSearchAgent(config=config, server_client=client)
     if setup_fails:
         with raises(RuntimeError, match="sandbox dependency setup failed"):
-            await agent.responses(
+            await agent._run_in_sandbox(
+                search_sandbox,
                 Request({"type": "http", "path": "/v1/responses", "path_params": {}, "headers": []}),
                 NeMoGymResponseCreateParamsNonStreaming(input=[], model="model"),
             )
         return
-    result = await agent.responses(
+    result = await agent._run_in_sandbox(
+        search_sandbox,
         Request({"type": "http", "path": "/v1/responses", "path_params": {}, "headers": []}),
         NeMoGymResponseCreateParamsNonStreaming(
             input=[NeMoGymEasyInputMessage(role="user", content=task["problem"])], model="model"
@@ -123,7 +131,7 @@ async def test_smoke_rollout_runs_harness_through_sandbox_api(monkeypatch, task_
     assert "temporary-test-key" not in config.model_dump_json()
 
 
-async def test_smoke_rollout_uses_prebuilt_runtime(monkeypatch, tmp_path: Path) -> None:
+async def test_smoke_rollout_uses_prebuilt_runtime(search_sandbox, monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(
         "responses_api_agents.harness_exa_search.app.resolve_agent",
         lambda _: (
@@ -151,14 +159,12 @@ async def test_smoke_rollout_uses_prebuilt_runtime(monkeypatch, tmp_path: Path) 
         entrypoint="app.py",
         name="test",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-        resources_server=ResourcesServerRef(type="resources_servers", name="verifier"),
         agent="sample",
-        image="unused-by-local-provider",
         runtime_archive=archive,
-        sandbox_provider={"local": {}},
     )
     agent = HarnessExaSearchAgent(config=config, server_client=client)
-    result = await agent.responses(
+    result = await agent._run_in_sandbox(
+        search_sandbox,
         Request({"type": "http", "path": "/v1/responses", "path_params": {}, "headers": []}),
         NeMoGymResponseCreateParamsNonStreaming(
             input=[NeMoGymEasyInputMessage(role="user", content="Say hello")], model="model"
@@ -190,22 +196,22 @@ def _hung_harness_agent(monkeypatch, tmp_path: Path, **overrides) -> HarnessExaS
         entrypoint="app.py",
         name="test",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-        resources_server=ResourcesServerRef(type="resources_servers", name="verifier"),
         agent="sample",
-        image="unused-by-local-provider",
         python=str(hung),
-        sandbox_provider={"local": {}},
         **overrides,
     )
     return HarnessExaSearchAgent(config=config, server_client=client)
 
 
-async def test_a_harness_that_outlasts_the_runner_timeout_fails_the_rollout(monkeypatch, tmp_path: Path) -> None:
+async def test_a_harness_that_outlasts_the_runner_timeout_fails_the_rollout(
+    search_sandbox, monkeypatch, tmp_path: Path
+) -> None:
     agent = _hung_harness_agent(monkeypatch, tmp_path, runner_timeout_seconds=1)
 
     started = time.monotonic()
     with raises(RuntimeError, match="sandboxed harness failed"):
-        await agent.responses(
+        await agent._run_in_sandbox(
+            search_sandbox,
             Request({"type": "http", "path": "/v1/responses", "path_params": {}, "headers": []}),
             NeMoGymResponseCreateParamsNonStreaming(input=[], model="model"),
         )
@@ -222,9 +228,7 @@ def test_the_runner_has_no_time_limit_unless_one_is_configured() -> None:
             entrypoint="app.py",
             name="test",
             model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-            resources_server=ResourcesServerRef(type="resources_servers", name="verifier"),
             agent="sample",
-            image="unused",
             runner_timeout_seconds=0,
         )
 
@@ -253,10 +257,7 @@ def test_upstream_model_url_carries_the_rollout_prefix_and_the_current_span(monk
             entrypoint="app.py",
             name="test",
             model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
-            resources_server=ResourcesServerRef(type="resources_servers", name="verifier"),
             agent="sample",
-            image="unused",
-            sandbox_provider={"local": {}},
             **overrides,
         )
         return HarnessExaSearchAgent(config=config, server_client=client)
@@ -270,3 +271,64 @@ def test_upstream_model_url_carries_the_rollout_prefix_and_the_current_span(monk
     assert agent(sandbox_model_base_url="http://gateway:9000/")._upstream_model_url(prefixed) == (
         f"http://gateway:9000/ng-rollout/3-0{segment}"
     )
+
+
+def test_search_session_requires_a_sandbox_and_reuses_the_grant_on_retry(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from nemo_gym.core import NeMoGymResponse
+
+    agent = _hung_harness_agent(monkeypatch, tmp_path)
+    grants = []
+
+    @asynccontextmanager
+    async def connection():
+        yield object()
+
+    async def connect(access, *, named_configs):
+        grants.append(access.connection.descriptor)
+        return connection()
+
+    run = AsyncMock(
+        return_value=NeMoGymResponse(
+            id="search",
+            created_at=0,
+            model="sample",
+            output=[],
+            object="response",
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+        )
+    )
+    monkeypatch.setattr("responses_api_agents.harness_exa_search.app.borrow", connect)
+    monkeypatch.setattr(HarnessExaSearchAgent, "_run_in_sandbox", run)
+    seed = {
+        "agent_session_id": "search",
+        "episode_id": {"rollout_id": "research", "attempt": 1},
+        "task_id": {"taskset": "test", "task_id": "one"},
+    }
+    with TestClient(agent.setup_webserver()) as client:
+        assert client.post("/v1/agent_sessions", json=seed).status_code == 422
+        seed["agent_session_id"] = "seeded-search"
+        seed["sandbox_access"] = {
+            "connection": {"provider_config_ref": "sandbox", "descriptor": {"sandbox_id": "environment-group"}},
+            "workdir": "/workspace",
+        }
+        seeded = client.post("/v1/agent_sessions", json=seed)
+        assert seeded.status_code == 200, seeded.text
+        path = "/ng-rollout/research-a1/v1/responses"
+        body = {"model": "sample", "input": []}
+        for _ in range(2):
+            response = client.post(path, json=body)
+            assert response.status_code == 200, response.text
+        run.assert_awaited_once()
+        assert grants == [{"sandbox_id": "environment-group"}]
+        assert (
+            client.post(
+                "/v1/agent_sessions/close",
+                json={"agent_session_id": seed["agent_session_id"], "episode_id": seed["episode_id"]},
+            ).status_code
+            == 200
+        )

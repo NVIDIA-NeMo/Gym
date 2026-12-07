@@ -19,7 +19,7 @@ import logging
 import os
 import signal
 import sys
-from json import loads
+from json import dumps, loads
 from pathlib import Path
 from shlex import join, quote
 
@@ -405,3 +405,61 @@ async def test_caller_workdir_and_exec_overrides(tmp_path: Path, monkeypatch, ab
     finally:
         await sandbox.stop()
     assert workdir.is_dir() and override.is_dir()
+
+
+@pytest.mark.parametrize("caller_supplied", [False, True])
+async def test_another_process_can_operate_the_local_workspace_until_its_owner_closes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caller_supplied: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    provider = LocalProvider(workspace_root=str(tmp_path))
+    owner = AsyncSandbox(provider)
+    await owner.start(SandboxSpec(workdir="supplied" if caller_supplied else None, env={"FROM_OWNER": "episode"}))
+    try:
+        descriptor = await owner.serialize(scope="operate")
+        assert "FROM_OWNER" not in dumps(descriptor)
+        (tmp_path / "borrower").mkdir()
+        child = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            """
+import asyncio, json, sys
+from nemo_gym.sandbox.api import AsyncSandbox
+from nemo_gym.sandbox.providers.local import LocalProvider
+
+async def main():
+    box = await AsyncSandbox.connect(json.loads(sys.argv[1]), provider=LocalProvider())
+    try:
+        result = await box.exec('printf %s "$FROM_OWNER" > written-by-agent')
+        assert result.return_code == 0, result.stderr
+    finally:
+        await box.disconnect()
+
+asyncio.run(main())
+""",
+            dumps(descriptor),
+            cwd=tmp_path / "borrower",
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[3])},
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await asyncio.wait_for(child.communicate(), timeout=45)
+        assert child.returncode == 0, stderr.decode(errors="replace")
+        received = await owner.exec("cat written-by-agent")
+        assert received.stdout == "episode"
+        handle = await provider.connect(descriptor)
+        with pytest.raises(PermissionError, match="only the creator"):
+            await provider.close(handle)
+        for invalid in ({"grant": "../arbitrary"}, {"hostname": "other-host"}, {"sandbox_id": "wrong"}):
+            with pytest.raises(ValueError):
+                await provider.connect(descriptor | invalid)
+    finally:
+        await owner.stop()
+    assert await provider.status(handle) == SandboxStatus.STOPPED
+    with pytest.raises(ValueError, match="expired"):
+        await provider.exec(handle, "true")
+    with pytest.raises(ValueError, match="expired"):
+        await provider.connect(descriptor)
+    if caller_supplied:
+        assert (tmp_path / "supplied" / "written-by-agent").read_text() == "episode"
+    else:
+        assert not list(tmp_path.glob("local-*"))
