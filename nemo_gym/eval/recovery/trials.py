@@ -250,6 +250,7 @@ def _observed_trial_operations(
     }
     recovered_policy = {"policy_recovered_attempts": 0, "policy_recovered_operations": 0}
     recovered_events = {}
+    context_refusal_event_ids = set()
     invalid_grades = []
     recorded_trials = []
     artifact_trials = []
@@ -272,14 +273,14 @@ def _observed_trial_operations(
             and (ref.get("response_id") is None or ref["response_id"] == meta["response_id"])
         )
 
-    def one_recorded_failure(meta, model_ref):
-        """The call is the named model's and records exactly one operation with one event, nothing omitted."""
-        operations, report = meta.get("model_operations"), meta.get("failure_report")
-        if meta.get("model_ref") != model_ref:
+    def one_recorded_failure(meta, judge_ref):
+        """The call is the judge model's and records exactly one operation with one event, nothing omitted."""
+        operations, report = meta["model_operations"], meta["failure_report"]
+        if meta.get("model_ref") != judge_ref:
             return False
-        if not isinstance(operations, list) or len(operations) != 1 or not isinstance(report, dict):
+        if not isinstance(operations, list) or len(operations) != 1:
             return False
-        return isinstance(report.get("events"), dict) and len(report["events"]) == 1 and report.get("omitted") is False
+        return isinstance(report["events"], dict) and len(report["events"]) == 1 and report["omitted"] is False
 
     def new_call_before(call, final_started):
         """The call id is not used yet and the call started before the completed reply grading rests on."""
@@ -307,11 +308,14 @@ def _observed_trial_operations(
             return False
         return op_id not in populations[2] and attempt_id not in populations[4]
 
+    def event_already_registered(key):
+        return key in recovered_events or key in context_refusal_event_ids
+
     def event_matches_operation(operation, report, key, event):
         """The operation, the report and the event name the same failure, and that event was not counted before."""
         if operation.get("failure_id") != key or report["failure_id"] != key:
             return False
-        if not isinstance(event, dict) or key != event.get("event_id") or key in recovered_events:
+        if not isinstance(event, dict) or key != event.get("event_id") or event_already_registered(key):
             return False
         if event.get("attempt_id") != operation.get("final_attempt_id"):
             return False
@@ -389,7 +393,7 @@ def _observed_trial_operations(
             failed["model_call_id"] in populations[0]
             or op_id in populations[2]
             or attempt_id in populations[4]
-            or key in recovered_events
+            or event_already_registered(key)
         )
 
     def terminal_context_refusals(row, calls, terminal):
@@ -415,33 +419,44 @@ def _observed_trial_operations(
             return {}
         model = terminal["response_metadata"]["model_ref"]
         saved = row.get(FAILURE_EVENTS, {})
-        refusals, evidence_ids = {}, set()
+        refusals = {}
+        call_ids, operation_ids, attempt_ids = set(), set(), set()
         next_start = math.inf
         for call in reversed(calls):
             meta = call.get("response_metadata") if isinstance(call, dict) else None
             if _length_refusal_kind(meta) != MODEL_CONTEXT_LIMIT:
                 break
             start = call.get("started_at")
+            call_id = call.get("model_call_id")
             if (
                 type(start) not in (int, float)
                 or not math.isfinite(start)
                 or start >= next_start
-                or not nonempty(call.get("model_call_id"))
+                or not nonempty(call_id)
                 or sum(
-                    isinstance(ref, dict) and ref.get("model_call_id") == call["model_call_id"] and matches(ref, call)
+                    isinstance(ref, dict) and ref.get("model_call_id") == call_id and matches(ref, call)
                     for ref in refs
                 )
                 != 1
                 or meta.get("status_code") != 400
                 or meta.get("upstream_status_code") != 400
-                or not one_recorded_failure(meta, model)
+                or meta.get("model_ref") != model
             ):
                 return {}
-            (operation,) = meta["model_operations"]
+            operations, report = meta.get("model_operations"), meta.get("failure_report")
+            events = report.get("events") if isinstance(report, dict) else None
+            if (
+                not isinstance(operations, list)
+                or len(operations) != 1
+                or not isinstance(events, dict)
+                or len(events) != 1
+                or report.get("omitted") is not False
+            ):
+                return {}
+            (operation,) = operations
             if not isinstance(operation, dict):
                 return {}
-            report = meta["failure_report"]
-            ((event_id, event),) = report["events"].items()
+            ((event_id, event),) = events.items()
             op_id, attempt_id = operation.get("operation_id"), operation.get("final_attempt_id")
             http_status = event.get("http_status") if isinstance(event, dict) else None
             saved_event = saved.get(event_id)
@@ -453,6 +468,10 @@ def _observed_trial_operations(
                 or not event_matches_operation(operation, report, event_id, event)
                 or not is_model_request_error(event, http_status)
                 or http_status != 400
+                or call_id in call_ids
+                or event_id in refusals
+                or op_id in operation_ids
+                or attempt_id in attempt_ids
                 or not isinstance(saved_event, dict)
                 or any(saved_event.get(key) != value for key, value in event.items())
                 or classify_failure(
@@ -464,11 +483,10 @@ def _observed_trial_operations(
                 != FailureClass.MODEL
             ):
                 return {}
-            ids = set(enumerate((call["model_call_id"], event_id, op_id, attempt_id)))
-            if ids & evidence_ids:
-                return {}
             refusals[event_id] = event
-            evidence_ids.update(ids)
+            call_ids.add(call_id)
+            operation_ids.add(op_id)
+            attempt_ids.add(attempt_id)
             next_start = start
         if len(refusals) < 2:
             return {}
@@ -477,7 +495,7 @@ def _observed_trial_operations(
             if not isinstance(call, dict):
                 continue
             meta = call.get("response_metadata")
-            if (0, call.get("model_call_id")) in evidence_ids:
+            if call.get("model_call_id") in call_ids:
                 return {}
             if not isinstance(meta, dict):
                 continue
@@ -488,13 +506,18 @@ def _observed_trial_operations(
             if isinstance(operations, list) and any(
                 isinstance(operation, dict)
                 and (
-                    (1, operation.get("failure_id")) in evidence_ids
-                    or (2, operation.get("operation_id")) in evidence_ids
-                    or (3, operation.get("final_attempt_id")) in evidence_ids
+                    operation.get("failure_id") in refusals
+                    or operation.get("operation_id") in operation_ids
+                    or operation.get("final_attempt_id") in attempt_ids
                 )
                 for operation in operations
             ):
                 return {}
+        # Claim the calls only after the whole sequence has been verified.
+        populations[0].update(call_ids)
+        populations[2].update(operation_ids)
+        populations[4].update(attempt_ids)
+        context_refusal_event_ids.update(refusals)
         return refusals
 
     def register_failed_attempts(failed_attempts, grade, cut_reply):
@@ -614,7 +637,7 @@ def _observed_trial_operations(
                         or eid in ids
                         or eid in populations[4]
                         or key in used
-                        or key in recovered_events
+                        or event_already_registered(key)
                         or event.get("boundary") != "model"
                         or event.get("operation") != "model_request"
                         or event.get("failure_kind") != "model_request_error"
@@ -702,7 +725,7 @@ def _observed_trial_operations(
                 or event["attempt_id"] in failed_ids
                 or event["attempt_id"] in populations[4]
                 or event["attempt_id"] == operation["final_attempt_id"]
-                or key in recovered_events
+                or event_already_registered(key)
                 or event.get("boundary") != "model"
                 or event.get("operation") != "model_request"
                 or event.get("operation_id") != operation["operation_id"]
