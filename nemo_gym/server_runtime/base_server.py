@@ -371,6 +371,10 @@ class SimpleServer(BaseServer):
         """
         return self._sandboxes_on(self._primary_sandbox_provider_field)
 
+    def _sandbox_checkpoint_name(self, provider_field: str) -> str | None:
+        """Snapshot index name when a deployment takes over workspaces indexed by a previous owner."""
+        return None
+
     def _sandboxes_on(self, provider_field: str) -> "OwnedSandboxes":
         owned = self._owned_sandboxes.get(provider_field)
         if owned is None:
@@ -383,6 +387,7 @@ class SimpleServer(BaseServer):
                 provider_field=provider_field,
                 global_config=self._global_config(),
                 on=self._sandboxes_on,
+                checkpoint_owner_name=self._sandbox_checkpoint_name(provider_field),
             )
             self._owned_sandboxes[provider_field] = owned
         return owned

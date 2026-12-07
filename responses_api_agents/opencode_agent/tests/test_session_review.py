@@ -72,7 +72,7 @@ def test_no_sandbox_or_provider_returns_422_before_connecting(setup):
         body = seed().model_copy(update={"sandbox_access": None})
         response = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
     assert response.status_code == 422
-    assert "sandbox_access or a configured sandbox_provider" in response.text
+    assert "sandbox_access from the Environment Server" in response.text
     assert not active_sessions(agent)
     sandbox.exec.assert_not_awaited()
 

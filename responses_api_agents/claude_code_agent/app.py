@@ -51,7 +51,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
     shell_assignments,
     stage_skills,
 )
@@ -76,7 +75,7 @@ from nemo_gym.rollouts import (
     model_call_capture_dirs_from_config,
     read_available_model_call_records,
 )
-from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxSpec, create_provider, resolve_provider_config
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, create_provider, resolve_provider_config
 from nemo_gym.server_runtime import NEMO_GYM_MCP_METADATA_KEY, BaseRunRequest, BaseVerifyResponse
 from nemo_gym.trajectory import (
     AgentEpisode,
@@ -207,11 +206,7 @@ class ClaudeCodeAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox Claude creates: `model_only` allows only the model endpoint's host. Claude uses no "
-            "tool grants, so `model_and_tools` is rejected. A borrowed task sandbox keeps its owner's network, so a "
-            "session that borrows one rejects any other value than `inherit`."
-        ),
+        description="Harness profile egress, applied by the Environment Server when the deployment is composed.",
     )
     sandbox_executable_path: str | None = None
     sandbox_local_executable_path: str | None = None
@@ -793,12 +788,13 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
         ) and not self.config.sandbox_executable_sha256:
             raise HTTPException(422, "A supplied Claude binary requires sandbox_executable_sha256")
         access = body.sandbox_access
-        owns_sandbox = access is None
+        if access is None:
+            raise AgentSeedRejectedError("Claude Code requires sandbox_access from the Environment Server")
         if self.config.network_access == "model_and_tools":
             raise AgentSeedRejectedError("Claude uses no tool grants; set network_access to model_only or inherit")
-        if not owns_sandbox and self.config.network_access != "inherit":
+        if self.config.network_access != "inherit":
             raise AgentSeedRejectedError(
-                "Claude network_access applies only to a sandbox it creates, not a borrowed one"
+                "The Environment Server controls workspace egress. Configure network on its sandbox_config."
             )
         # The activation stages these entries as NAME=VALUE words for env(1). env(1) could take a name that is not a
         # shell variable name for an option or for an assignment to another variable, and a bash word cannot hold a
@@ -814,10 +810,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 "Claude does not accept SandboxAccess.env entries whose name is not a shell variable name or whose "
                 f"value holds a NUL character: {sorted(invalid)}"
             )
-        if owns_sandbox and not self.config.sandbox_provider:
-            raise HTTPException(422, "Claude requires sandbox_access or a configured sandbox_provider")
-        spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config}) if owns_sandbox else None
-        workdir = access.workdir if access else spec.workdir
+        workdir = access.workdir
         path = PurePosixPath(workdir or "")
         root_workdir = self.config.allow_root_workdir and path == PurePosixPath("/")
         if (
@@ -832,28 +825,13 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
             )
         if self.config.timeout <= 0:
             raise HTTPException(422, "Claude sandbox execution timeout must be positive")
-        provider_ref = access.connection.provider_config_ref if access else self.config.sandbox_provider
+        provider_ref = access.connection.provider_config_ref
         provider = create_provider(resolve_provider_config(provider_ref, self.server_client.global_config_dict))
-        if owns_sandbox:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    # With neither a Gym model server nor anthropic_base_url, the CLI calls Anthropic's own API.
-                    # Only the allowlist needs that host; activation still leaves ANTHROPIC_BASE_URL unset.
-                    model_base_url=self._resolve_base_url() or "https://api.anthropic.com",
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         directory = f"/tmp/nemo-gym-claude-sessions/{uuid4().hex}"
         runtime = f"/tmp/nemo-gym-claude-runtime-{version}"
         state = ClaudeCodeSandboxSession(
@@ -864,7 +842,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 session_dir=directory,
                 workdir=workdir,
                 harness="Claude Code",
-                owns_sandbox=owns_sandbox,
+                owns_sandbox=False,
             ),
             logs_dir=self.config.sandbox_logs_dir,
         )
@@ -874,10 +852,6 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 self.config.system_dependencies_timeout_seconds if dependencies else 0
             )
             async with asyncio.timeout(setup_limit):
-                if owns_sandbox:
-                    await sandbox.start(spec)
-                    result = await sandbox.exec(f"mkdir -p -- {quote(workdir)}", cwd="/", timeout_s=30)
-                    self._check_sandbox_setup(result)
                 if dependencies:
                     # Before anything else, as Harbor's install() runs it before installing Claude Code.
                     await self._run_system_dependencies(sandbox)
@@ -1113,7 +1087,7 @@ class ClaudeCodeAgent(SimpleResponsesAPIAgent):
                 SandboxObservation(
                     role="agent",
                     sandbox_id=state.sandbox_id,
-                    provider=access.connection.provider_config_ref if access else self.config.sandbox_provider,
+                    provider=access.connection.provider_config_ref if access else None,
                     outcome=(
                         "timeout"
                         if cleanup["timed_out"]

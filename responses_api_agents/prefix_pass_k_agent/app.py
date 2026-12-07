@@ -99,9 +99,9 @@ from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.sandbox import AsyncSandbox, create_provider, sandbox_failure
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, create_provider, sandbox_failure
 from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.server_runtime import TOOL_CALL_ID_HEADER, AgentContextArtifact, DirectHTTPToolAccess
+from nemo_gym.server_runtime import TOOL_CALL_ID_HEADER, AgentContextArtifact, DirectHTTPToolAccess, borrow
 from nemo_gym.server_utils import (
     SESSION_ID_KEY,
     get_response_json,
@@ -563,6 +563,7 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
 
 
 class PrefixPassKRunRequest(BaseRunRequest):
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
     # Rows carry the SWE-bench schema plus a `prefix_pass_k` block.
     model_config = ConfigDict(extra="allow")
 
@@ -1367,20 +1368,14 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         )
         return response, stats
 
-    async def _release(self, session_key: str, sandbox: AsyncSandbox) -> None:
-        """Forget the session and stop its sandbox.
-
-        The bookkeeping goes first, so it happens even if the stop is cancelled; the
-        stop is shielded, so a cancelled rollout still releases the sandbox rather
-        than abandoning the stop halfway. A failed stop is logged, not raised: it
-        must not replace the error that ended the attempt.
-        """
+    async def _release(self, session_key: str, sandbox: AsyncSandbox, *, borrowed: bool) -> None:
+        """Release the session even if the agent failed or its caller cancelled the run."""
         self._session_id_to_sandbox.pop(session_key, None)
         self._session_id_to_stats.pop(session_key, None)
         try:
-            await asyncio.shield(sandbox.stop())
+            await asyncio.shield(sandbox.disconnect() if borrowed else sandbox.stop())
         except Exception:
-            print("prefix_pass_k: failed to stop sandbox", format_exc(), file=sys.stderr)
+            print("prefix_pass_k: failed to release sandbox", format_exc(), file=sys.stderr)
 
     async def run(self, request: Request, body: PrefixPassKRunRequest) -> PrefixPassKVerifyResponse:
         if self.config.tool_executor != "sandbox":
@@ -1393,17 +1388,20 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         cookies = request.cookies
         session_key = request.session[SESSION_ID_KEY]
 
-        seed_session_response = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/seed_session",
-            json=body.model_dump(),
-            cookies=cookies,
-        )
-        await raise_for_status(seed_session_response)
-        cookies = cookies | seed_session_response.cookies
-        seed_session_result = await seed_session_response.json()
+        if body.ng_sandbox_access is not None:
+            sandbox = await borrow(body.ng_sandbox_access)
+        else:
+            seed_session_response = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path="/seed_session",
+                json=body.model_dump(),
+                cookies=cookies,
+            )
+            await raise_for_status(seed_session_response)
+            cookies = cookies | seed_session_response.cookies
+            seed_session_result = await seed_session_response.json()
 
-        sandbox = await self._connect_sandbox(seed_session_result)
+            sandbox = await self._connect_sandbox(seed_session_result)
         self._session_id_to_sandbox[session_key] = sandbox
         try:
             if self.config.offline:
@@ -1459,9 +1457,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             result = FailureReportRow.merged_into(verify_json | stats, FailureReportRow.report(verify_json))
             return PrefixPassKVerifyResponse.model_validate(result)
         finally:
-            # Whatever ended the attempt -- a model or verifier error, a cancelled
-            # rollout -- the session is forgotten and its sandbox stopped.
-            await self._release(session_key, sandbox)
+            await self._release(session_key, sandbox, borrowed=body.ng_sandbox_access is not None)
 
 
 if __name__ == "__main__":

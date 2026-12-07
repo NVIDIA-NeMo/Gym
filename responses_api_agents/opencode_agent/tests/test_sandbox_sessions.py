@@ -346,19 +346,13 @@ def test_gzip_accepts_latest_opencode_version_at_config_validation():
 
 @pytest.mark.parametrize("stage", ["prepare", "install"])
 @pytest.mark.parametrize("error_type", ["timeout", "sandbox"])
-@pytest.mark.parametrize("owned", [False, True])
-async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage, error_type, owned):
+async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage, error_type):
     agent, sandbox = setup
     request = Request({"type": "http", "session": {}})
     body = seed()
-    if owned:
-        agent.config.sandbox_provider = "sandbox"
-        agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-        body = body.model_copy(update={"sandbox_access": None})
-        sandbox.start = AsyncMock()
     ok = SimpleNamespace(return_code=0, error_type=None, stdout="", stderr="")
     error = SimpleNamespace(return_code=0, error_type=error_type, stdout="bootstrap output", stderr="provider failed")
-    sandbox.exec.side_effect = ([ok] if owned else []) + ([error, ok] if stage == "prepare" else [ok, error, ok])
+    sandbox.exec.side_effect = [error, ok] if stage == "prepare" else [ok, error, ok]
     with patch("responses_api_agents.opencode_agent.app.AsyncSandbox", return_value=sandbox) as sandbox_class:
         sandbox_class.connect = AsyncMock(return_value=sandbox)
         with pytest.raises(NgFailureEvent, match=f"error_type={error_type}") as failed:
@@ -371,12 +365,8 @@ async def test_provider_error_type_blocks_setup_even_with_zero_exit(setup, stage
     assert "return_code=0" in failed.value.failure_reason
     assert not request.session
     sandbox.launch.assert_not_awaited()
-    if owned:
-        sandbox.start.assert_awaited_once()
-        sandbox.stop.assert_awaited_once()
-    else:
-        sandbox.disconnect.assert_awaited_once()
-        sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.stop.assert_not_awaited()
     assert not any(record.state is not None for record in agent._session_records.values())
 
 
@@ -743,18 +733,11 @@ def test_http_session_flow_runs_opencode_in_borrowed_sandbox(setup, output_budge
     agent.server_client.post.assert_not_called()
 
 
-@pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("origin_stage", [None, "agent", "seed", "verification"])
-def test_confirmed_agent_execution_oom_retains_sandbox_id_and_closes_dead_session(setup, owned, origin_stage):
+def test_confirmed_agent_execution_oom_retains_sandbox_id_and_closes_dead_session(setup, origin_stage):
     agent, sandbox = setup
     agent.config.report_agent_sandbox_oom = True
     body = seed()
-    if owned:
-        agent.config.sandbox_provider = "agent-provider"
-        agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-        body.sandbox_access = None
-        sandbox.sandbox_id = "agent-owned"
-        sandbox.start = AsyncMock()
     error = sandbox_oom(
         f"Sandbox was OOM-killed. OpenSandbox status: reason='OOMKilled'; sandbox_id='{sandbox.sandbox_id}'",
         sandbox_id=sandbox.sandbox_id,
@@ -828,12 +811,8 @@ def test_confirmed_agent_execution_oom_retains_sandbox_id_and_closes_dead_sessio
     assert sandbox.launch.await_count == 1
     assert sandbox.exec.await_count == exec_count_at_failure
     assert not any("rm -rf" in call.args[0] for call in sandbox.exec.await_args_list)
-    if owned:
-        sandbox.stop.assert_awaited_once()
-        sandbox.disconnect.assert_not_awaited()
-    else:
-        sandbox.disconnect.assert_awaited_once()
-        sandbox.stop.assert_not_awaited()
+    sandbox.disconnect.assert_awaited_once()
+    sandbox.stop.assert_not_awaited()
 
 
 async def test_agent_execution_oom_reporting_is_opt_in(setup):
@@ -2400,15 +2379,12 @@ async def test_failed_setup_cleanup_retains_state_for_cookieless_close(setup, fa
     sandbox.stop.assert_not_awaited()
 
 
-@pytest.mark.parametrize("owned", [False, True])
-def test_sandbox_source_controls_ownership_and_session_routing(setup, owned):
+def test_borrowed_workspace_preserves_session_routing(setup):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"
     agent.config.sandbox_config = {"image": "test-image", "workdir": "/agent-workspace"}
-    sandbox.expected_workdir = "/agent-workspace" if owned else "/app"
+    sandbox.expected_workdir = "/app"
     body = seed()
-    if owned:
-        body.sandbox_access = None
     sandbox.start = AsyncMock()
     module = "responses_api_agents.opencode_agent.app"
     with (
@@ -2420,23 +2396,14 @@ def test_sandbox_source_controls_ownership_and_session_routing(setup, owned):
         created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
         assert created.status_code == 200, created.text
         state = active_sessions(agent)[body.agent_session_id]
-        assert state.session.owns_sandbox is owned
+        assert state.session.owns_sandbox is False
         assert state.sandbox_id == sandbox.sandbox_id
         assert state.session.workdir == sandbox.expected_workdir
-        resolve.assert_called_once_with("agent-provider" if owned else "sandbox", {})
+        resolve.assert_called_once_with("sandbox", {})
         workspace_calls = [call for call in sandbox.exec.await_args_list if call.args[0].startswith("mkdir -p --")]
-        assert len(workspace_calls) == int(owned)
-        if owned:
-            assert workspace_calls[0].args[0] == "mkdir -p -- /agent-workspace"
-            assert workspace_calls[0].kwargs["cwd"] == "/"
-        if owned:
-            factory.connect.assert_not_awaited()
-            spec = sandbox.start.await_args.args[0]
-            assert spec.image == "test-image"
-            assert spec.workdir == "/agent-workspace"
-        else:
-            factory.assert_not_called()
-            factory.connect.assert_awaited_once()
+        assert len(workspace_calls) == 0
+        factory.assert_not_called()
+        factory.connect.assert_awaited_once()
         response = client.post(
             f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "Fix the code"}
         )
@@ -2448,14 +2415,10 @@ def test_sandbox_source_controls_ownership_and_session_routing(setup, owned):
             record for record in closed.json()["agent_observations"]["records"] if record["kind"] == "sandbox"
         )
         assert observation["sandbox_id"] == sandbox.sandbox_id
-        assert observation["provider"] == ("agent-provider" if owned else "sandbox")
+        assert observation["provider"] == ("sandbox")
         assert client.post("/v1/agent_sessions/close", json=close_request).json() == closed.json()
-        if owned:
-            sandbox.stop.assert_awaited_once()
-            sandbox.disconnect.assert_not_awaited()
-        else:
-            sandbox.stop.assert_not_awaited()
-            sandbox.disconnect.assert_awaited_once()
+        sandbox.stop.assert_not_awaited()
+        sandbox.disconnect.assert_awaited_once()
         assert (
             client.post(f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "task"}).status_code
             == 409
@@ -2497,38 +2460,6 @@ def owned_seed_with_several_grants(*, required: bool = True) -> dict:
     return body
 
 
-@pytest.mark.parametrize(
-    ("network_access", "required", "allowed"),
-    [
-        ("inherit", True, None),
-        # A required grant under model_only is refused (see the next test), so this case grants only optional ones.
-        ("model_only", False, ["model.example"]),
-        ("model_and_tools", True, ["docs.example", "model.example", "resources.example"]),
-    ],
-)
-def test_owned_sandbox_egress_allows_only_model_and_granted_tool_hosts(setup, network_access, required, allowed):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
-    agent.config.network_access = network_access
-    sandbox.expected_workdir = "/workspace"
-    sandbox.start = AsyncMock()
-    module = "responses_api_agents.opencode_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox", return_value=sandbox),
-        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        created = client.post("/v1/agent_sessions", json=owned_seed_with_several_grants(required=required))
-        assert created.status_code == 200, created.text
-    # Every MCP grant's host, required or optional, and never the direct HTTP grant OpenCode does not use.
-    policy = sandbox.start.await_args.args[0].provider_options.get("network_policy")
-    if allowed is None:
-        assert policy is None
-    else:
-        assert policy == {"defaultAction": "deny", "egress": [{"action": "allow", "target": host} for host in allowed]}
-
-
 @pytest.mark.parametrize("network_access", ["model_only", "model_and_tools"])
 def test_network_access_with_borrowed_sandbox_is_rejected_before_connecting(setup, network_access):
     agent, sandbox = setup
@@ -2541,126 +2472,8 @@ def test_network_access_with_borrowed_sandbox_is_rejected_before_connecting(setu
         factory.connect = AsyncMock(return_value=sandbox)
         created = client.post("/v1/agent_sessions", json=seed().model_dump(mode="json"))
         assert created.status_code == 422
-        assert "borrowed" in created.text
+        assert "Environment Server controls workspace egress" in created.text
         factory.connect.assert_not_awaited()
-
-
-def test_network_access_and_explicit_policy_conflict_is_a_terminal_seed_refusal(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {
-        "image": "test-image",
-        "workdir": "/workspace",
-        "provider_options": {"network_policy": {}},
-    }
-    agent.config.network_access = "model_only"
-    provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
-    module = "responses_api_agents.opencode_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox") as factory,
-        patch(f"{module}.create_provider", return_value=provider),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        refused = client.post("/v1/agent_sessions", json=owned_seed_with_search_grant())
-    # A configuration another attempt cannot fix: HTTP 422 fails the episode once instead of a retried 500.
-    assert refused.status_code == 422, refused.text
-    assert "not both" in refused.text
-    factory.assert_not_called()
-    provider.aclose.assert_awaited_once()
-
-
-def test_required_tool_grant_under_model_only_is_a_terminal_seed_refusal(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
-    agent.config.network_access = "model_only"
-    provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
-    body = owned_seed_with_several_grants(required=True)
-    module = "responses_api_agents.opencode_agent.app"
-    with (
-        patch(f"{module}.AsyncSandbox") as factory,
-        patch(f"{module}.create_provider", return_value=provider),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        refused = client.post("/v1/agent_sessions", json=body)
-    # model_only blocks the grant's host, so the session would fail only after the sandbox and runtime exist.
-    assert refused.status_code == 422, refused.text
-    assert "model_and_tools" in refused.json()["detail"]
-    factory.assert_not_called()
-    provider.aclose.assert_awaited_once()
-    assert body["agent_session_id"] not in agent._session_records
-
-
-def test_owned_stop_failure_blocks_close_until_retry(setup):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
-    sandbox.start = AsyncMock()
-    body = seed()
-    body.sandbox_access = None
-    with (
-        patch("responses_api_agents.opencode_agent.app.AsyncSandbox", return_value=sandbox),
-        TestClient(agent.setup_webserver(), raise_server_exceptions=False) as client,
-    ):
-        created = client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert created.status_code == 200, created.text
-        state = active_sessions(agent)[body.agent_session_id]
-        assert state.session.workdir == "/workspace"
-        # An owned sandbox can be destroyed even when no runner receipt was returned.
-        state.session.launch_started = True
-        sandbox.stop.side_effect = [RuntimeError("provider stop failed"), None]
-        close_request = {"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()}
-        assert client.post("/v1/agent_sessions/close", json=close_request).status_code == 500
-        assert not state.session.closed
-        assert (
-            client.post(f"/ng-rollout/{body.episode_id.capture_key}/v1/responses", json={"input": "task"}).status_code
-            == 409
-        )
-        assert client.post("/v1/agent_sessions/close", json=close_request).status_code == 200
-        assert sandbox.stop.await_count == 2
-        sandbox.disconnect.assert_not_awaited()
-
-
-@pytest.mark.parametrize("stage", ["start", "workdir", "install"])
-def test_owned_setup_failure_preserves_error_and_retryable_cleanup(setup, stage):
-    agent, sandbox = setup
-    agent.config.sandbox_provider = "agent-provider"
-    agent.config.sandbox_config = {"image": "test-image", "workdir": "/app"}
-    sandbox.start = AsyncMock()
-    body = seed()
-    body.sandbox_access = None
-    original = RuntimeError(f"{stage} failed")
-    if stage == "start":
-        sandbox.start.side_effect = original
-    else:
-        execute = sandbox.exec.side_effect
-
-        async def fail_at_stage(command, **kwargs):
-            if (stage == "workdir" and command.startswith("mkdir -p --")) or (
-                stage == "install" and command.startswith("bash ") and "install_opencode_runtime.sh" in command
-            ):
-                raise original
-            return await execute(command, **kwargs)
-
-        sandbox.exec.side_effect = fail_at_stage
-    sandbox.stop.side_effect = [RuntimeError("stop failed"), None]
-    with (
-        patch("responses_api_agents.opencode_agent.app.AsyncSandbox", return_value=sandbox),
-        TestClient(agent.setup_webserver()) as client,
-    ):
-        with raises_agent_failure(RuntimeError) as error:
-            client.post("/v1/agent_sessions", json=body.model_dump(mode="json"))
-        assert error.value is original
-        assert client.post("/v1/agent_sessions", json=body.model_dump(mode="json")).status_code == 409
-        state = active_sessions(agent)[body.agent_session_id]
-        assert state.session.closing and not state.session.closed
-        response = client.post(
-            "/v1/agent_sessions/close",
-            json={"agent_session_id": body.agent_session_id, "episode_id": body.episode_id.model_dump()},
-        )
-        assert response.status_code == 200, response.text
-        assert sandbox.stop.await_count == 2
-        sandbox.disconnect.assert_not_awaited()
 
 
 def test_failed_connection_closes_provider_without_publishing_session(setup):
@@ -2683,7 +2496,7 @@ def test_failed_connection_closes_provider_without_publishing_session(setup):
 
 
 @pytest.mark.parametrize("workdir", [None, "relative"])
-def test_owned_workdir_is_validated_before_creation(setup, workdir):
+def test_missing_grant_cannot_fall_back_to_configured_workspace(setup, workdir):
     agent, sandbox = setup
     agent.config.sandbox_provider = "agent-provider"
     agent.config.sandbox_config = {"workdir": workdir}
@@ -2698,15 +2511,10 @@ def test_owned_workdir_is_validated_before_creation(setup, workdir):
         sandbox.exec.assert_not_awaited()
 
 
-@pytest.mark.parametrize("owned", [False, True])
 @pytest.mark.parametrize("invalid_runtime", [False, True])
-async def test_close_keeps_captured_events_after_sandbox_release(setup, tmp_path, owned, invalid_runtime):
+async def test_close_keeps_captured_events_after_sandbox_release(setup, tmp_path, invalid_runtime):
     agent, sandbox = setup
     body = seed()
-    if owned:
-        body.sandbox_access = None
-        agent.config.sandbox_provider = "agent-provider"
-        agent.config.sandbox_config = {"image": "test-image"}
     if invalid_runtime:
         sandbox.runtime_info = {"hostname": "worker", "pid": "not-an-integer"}
         sandbox.result["return_code"] = "not-an-integer"
@@ -2744,8 +2552,8 @@ async def test_close_keeps_captured_events_after_sandbox_release(setup, tmp_path
         assert tools and all(record.agent_instance == state.agent_instance for record in tools)
         assert state.session.closed
         assert await agent.close_agent_session(request, close) == response
-        (sandbox.stop if owned else sandbox.disconnect).assert_awaited_once()
-        (sandbox.disconnect if owned else sandbox.stop).assert_not_awaited()
+        sandbox.disconnect.assert_awaited_once()
+        sandbox.stop.assert_not_awaited()
 
 
 @pytest.mark.parametrize("diagnostics", [{"return_code": "0"}, {"extra": 1}])

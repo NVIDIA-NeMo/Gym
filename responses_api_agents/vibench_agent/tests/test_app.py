@@ -15,11 +15,12 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from nemo_gym.client import ServerClient
+from nemo_gym.sandbox import SandboxAccess
 from responses_api_agents.vibench_agent.app import (
     EXPORT_FILENAME,
     PRD_FILENAME,
@@ -42,7 +43,6 @@ def make_agent(tmp_path: Path, **overrides) -> VibenchAgent:
         sandbox_provider="sandbox",
         sandbox_config={"ttl_s": 100, "resources": {"cpu": 2}},
         sandbox_timeout=60.0,
-        build_image="app-bench-base:latest",
         artifact_dir=str(tmp_path / "artifacts"),
         **overrides,
     )
@@ -166,101 +166,41 @@ class TestHarvest:
 
 class TestBuildSandbox:
     @pytest.mark.asyncio
-    async def test_stages_the_prd_and_assets_without_leaking_test_assets(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("fail_upload", [False, True])
+    async def test_prepare_stages_only_the_brief_and_assets(self, tmp_path, monkeypatch, fail_upload):
         agent = make_agent(tmp_path)
-        sandbox = _FakeSandbox()
-        captured = {}
+        access = SandboxAccess.model_validate(
+            {
+                "connection": {"provider_config_ref": "sandbox", "descriptor": {"id": "build"}},
+                "workdir": "/app",
+            }
+        )
+        uploaded = {}
 
-        class _Async:
-            def __init__(self, provider, spec):
-                captured["spec"] = spec
+        async def upload(path, destination):
+            if fail_upload and destination.endswith(".csv"):
+                raise OSError("asset upload failed")
+            uploaded[destination] = Path(path).read_text()
 
-            async def start(self):
-                return None
-
-            def __getattr__(self, item):
-                return getattr(sandbox, item)
-
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.create_provider", lambda c: MagicMock())
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.resolve_provider_config", lambda *a: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.resolve_provider_metadata", lambda *a: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.AsyncSandbox", _Async)
-
+        sandbox = AsyncMock()
+        sandbox.upload.side_effect = upload
+        monkeypatch.setattr("responses_api_agents.vibench_agent.app.borrow", AsyncMock(return_value=sandbox))
         assets = tmp_path / "assets"
         assets.mkdir()
         (assets / "data.csv").write_text("a,b")
-
-        await agent._create_build_sandbox("MY PRD TEXT", [str(assets)])
-
-        spec = captured["spec"]
-        assert spec.image == "app-bench-base:latest"
-        assert spec.workdir == "/app"
-        # Staged via SandboxSpec.files so it exists before the harness starts.
-        assert spec.files[f"/app/{PRD_FILENAME}"] == "MY PRD TEXT"
-        assert sandbox.uploads == [(str(assets / "data.csv"), "/app/assets/data.csv")]
-
-    @pytest.mark.asyncio
-    async def test_failed_asset_upload_stops_the_started_sandbox(self, tmp_path, monkeypatch):
-        """Past start() a container exists; the caller only registers cleanup once this
-        returns, so a raise here would leak it until TTL."""
-        agent = make_agent(tmp_path)
-        sandbox = _FakeSandbox()
-
-        async def boom(local, remote):
-            raise RuntimeError("upload failed")
-
-        sandbox.upload = boom
-
-        class _Async:
-            def __init__(self, provider, spec):
-                pass
-
-            async def start(self):
-                return None
-
-            def __getattr__(self, item):
-                return getattr(sandbox, item)
-
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.create_provider", lambda c: MagicMock())
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.resolve_provider_config", lambda *a: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.resolve_provider_metadata", lambda *a: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.AsyncSandbox", _Async)
-
-        assets = tmp_path / "assets"
-        assets.mkdir()
-        (assets / "data.csv").write_text("a,b")
-
-        with pytest.raises(RuntimeError, match="upload failed"):
-            await agent._create_build_sandbox("PRD", [str(assets)])
-
-        assert sandbox.stopped is True, "sandbox leaked after a failed upload"
-
-    @pytest.mark.asyncio
-    async def test_absent_asset_dir_is_skipped(self, tmp_path, monkeypatch):
-        agent = make_agent(tmp_path)
-        sandbox = _FakeSandbox()
-
-        class _Async:
-            def __init__(self, provider, spec):
-                pass
-
-            async def start(self):
-                return None
-
-            def __getattr__(self, item):
-                return getattr(sandbox, item)
-
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.create_provider", lambda c: MagicMock())
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.resolve_provider_config", lambda *a: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.resolve_provider_metadata", lambda *a: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.get_global_config_dict", lambda: {})
-        monkeypatch.setattr("responses_api_agents.vibench_agent.app.AsyncSandbox", _Async)
-
-        await agent._create_build_sandbox("PRD", [str(tmp_path / "missing")])
-
-        assert sandbox.uploads == []
+        (tmp_path / "grader.csv").write_text("private")
+        if fail_upload:
+            with pytest.raises(OSError, match="asset upload failed"):
+                await agent._prepare_build_sandbox(access, "MY PRD", [str(assets)])
+            sandbox.disconnect.assert_awaited_once()
+        else:
+            assert (
+                await agent._prepare_build_sandbox(access, "MY PRD", [str(assets), str(tmp_path / "absent")])
+                is sandbox
+            )
+            assert uploaded == {"/app/prd.txt": "MY PRD", "/app/assets/data.csv": "a,b"}
+        sandbox.start.assert_not_awaited()
+        sandbox.stop.assert_not_awaited()
 
 
 class TestAggregateMetricsProxy:
@@ -308,7 +248,7 @@ class TestSandboxModelUrl:
     async def test_opencode_config_rewrites_only_the_host(self, tmp_path, monkeypatch, provider_id):
         """Loopback is the container itself inside a bridged sandbox."""
         agent = make_agent(tmp_path, opencode_provider_id=provider_id)
-        monkeypatch.setattr(agent, "_uses_docker_provider", lambda: True)
+        monkeypatch.setattr(agent, "_uses_docker_provider", lambda request: True)
         monkeypatch.setattr(
             "nemo_gym.agents.agent_tools.get_server_url",
             lambda name: "http://127.0.0.1:9000",
@@ -323,7 +263,7 @@ class TestSandboxModelUrl:
         """The parent builds this through base_url_for_run, so the URL carries the rollout
         prefix. Rebuilding it from get_server_url would silently disable token capture."""
         agent = make_agent(tmp_path)
-        monkeypatch.setattr(agent, "_uses_docker_provider", lambda: True)
+        monkeypatch.setattr(agent, "_uses_docker_provider", lambda request: True)
         monkeypatch.setattr(
             "nemo_gym.agents.agent_tools.get_server_url",
             lambda name: "http://127.0.0.1:9000",
@@ -356,7 +296,7 @@ class TestSandboxModelUrl:
     @pytest.mark.asyncio
     async def test_non_docker_provider_leaves_the_url_alone(self, tmp_path, monkeypatch):
         agent = make_agent(tmp_path)
-        monkeypatch.setattr(agent, "_uses_docker_provider", lambda: False)
+        monkeypatch.setattr(agent, "_uses_docker_provider", lambda request: False)
         monkeypatch.setattr(
             "nemo_gym.agents.agent_tools.get_server_url",
             lambda name: "http://10.0.0.5:9000",

@@ -52,7 +52,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
     stage_skills,
 )
 from nemo_gym.client import get_response_json, raise_for_status
@@ -86,7 +85,6 @@ from nemo_gym.models.token_capture import CONTEXT_LENGTH_EXCEEDED_ERROR_CODE
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     SandboxStatus,
     create_provider,
     media_path,
@@ -750,11 +748,7 @@ class CodexAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox Codex creates: `model_only` allows only the model server's host, `model_and_tools` "
-            "also each MCP grant's host. A borrowed task sandbox keeps its owner's network, so a session that "
-            "borrows one rejects any other value than `inherit`."
-        ),
+        description="Harness profile egress, applied by the Environment Server when the deployment is composed.",
     )
     sandbox_runtime_dir: Optional[str] = Field(
         default=None,
@@ -904,32 +898,26 @@ class CodexAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> CodexSandboxSession:
         # Match Hermes: session initialization owns the sandbox runtime setup,
         # with the same AgentSeedSessionRequest/SandboxAccess wire contracts.
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise HTTPException(422, "Codex requires sandbox_access or a configured sandbox_provider")
-            spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config})
-            workdir = spec.workdir
-            provider_ref = self.config.sandbox_provider
-        else:
-            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                raise HTTPException(422, "Codex requires direct SandboxAccess")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "Codex network_access applies only to a sandbox it creates, not a borrowed one"
-                )
-            # CODEX_* and OPENAI_* variables could redirect Codex's configuration or model calls, and Gym sets
-            # NEMO_GYM_* variables for the harness itself. The refusal lists names only: a value can be a credential.
-            reserved = sorted(
-                name for name in body.sandbox_access.env if name.startswith(("CODEX_", "OPENAI_", "NEMO_GYM_"))
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("Codex requires sandbox_access from the Environment Server")
+        if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+            raise HTTPException(422, "Codex requires direct SandboxAccess")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError(
+                "The Environment Server controls workspace egress. Configure network on its sandbox_config."
             )
-            if reserved:
-                raise AgentSeedRejectedError(
-                    "Codex does not accept SandboxAccess.env variables named CODEX_*, OPENAI_* or NEMO_GYM_*: "
-                    + ", ".join(reserved)
-                )
-            workdir = body.sandbox_access.workdir
-            provider_ref = body.sandbox_access.connection.provider_config_ref
+        # CODEX_* and OPENAI_* variables could redirect Codex's configuration or model calls, and Gym sets
+        # NEMO_GYM_* variables for the harness itself. The refusal lists names only: a value can be a credential.
+        reserved = sorted(
+            name for name in body.sandbox_access.env if name.startswith(("CODEX_", "OPENAI_", "NEMO_GYM_"))
+        )
+        if reserved:
+            raise AgentSeedRejectedError(
+                "Codex does not accept SandboxAccess.env variables named CODEX_*, OPENAI_* or NEMO_GYM_*: "
+                + ", ".join(reserved)
+            )
+        workdir = body.sandbox_access.workdir
+        provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/") or ".." in PurePosixPath(workdir).parts:
             raise HTTPException(422, "Codex sandbox workdir must be absolute")
         normalized_workdir = PurePosixPath(workdir)
@@ -985,55 +973,22 @@ class CodexAgent(SimpleResponsesAPIAgent):
         provider_config = resolve_provider_config(provider_ref, get_global_config_dict())
         tool_bwrap = self._tool_namespace_bwrap(provider_config) if self.config.tool_pid_namespace else None
         provider = create_provider(provider_config)
-        if owns_sandbox:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    tool_urls=[
-                        # Only the grants Codex writes into config.toml; it leaves out optional ones it cannot name.
-                        str(access.connection.url)
-                        for access in tool_accesses
-                        if isinstance(access, MCPToolAccess) and _codex_mcp_server_name(access.name)
-                    ],
-                    # model_only blocks these hosts, so a required grant is refused before the sandbox exists.
-                    required_tool_urls=[
-                        str(access.connection.url)
-                        for access in tool_accesses
-                        if isinstance(access, MCPToolAccess) and access.required
-                    ],
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         directory = f"/tmp/nemo-gym-codex-sessions/{uuid4().hex}"
         runtime = self.config.sandbox_runtime_dir or f"/tmp/nemo-gym-codex-node-22.19.0-{self.config.codex_version}"
         state = CodexSandboxSession(
             request=body,
             session=SandboxSession(
-                sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=owns_sandbox, harness="Codex"
+                sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=False, harness="Codex"
             ),
             runtime=runtime,
             logs_dir=self.config.sandbox_logs_dir,
         )
         try:
-            if owns_sandbox:
-                await sandbox.start(spec)
-                # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
-                workspace = await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30)
-                if workspace.return_code != 0 or workspace.error_type:
-                    raise RuntimeError(
-                        f"Cannot create Codex sandbox workdir {workdir}: {workspace.stderr or workspace.stdout}"
-                    )
             prepare = _sandbox_prepare_command(workdir, directory, runtime)
             prepared = await sandbox.exec(prepare, timeout_s=self.config.sandbox_install_timeout_seconds)
             if prepared.return_code != 0 or prepared.error_type:

@@ -21,6 +21,8 @@ def recipe():
     _, configs = parser.load_extra_config_paths([str(RECIPE)])
     config = OmegaConf.merge(*configs, {"policy_model_name": "served-policy-model"})
     parser._recursively_swap_keys(config)
+    parser._place_swe_patch_graders(config)
+    parser._place_task_sandboxes(config)
     return config
 
 
@@ -50,12 +52,12 @@ def test_recipe_routes_the_verified_taskset_to_a_session_environment(recipe) -> 
     assert block["allowed_agents"] == ["hermes_agent"] and block["num_workers"] == 1
     assert resources.apply_anti_cheating is False
     # The session lives as long as the sandbox, so it must outlive the episode deadline the agent runs under.
-    assert resources.sandbox_provider == "sandbox" and resources.sandbox_config["ttl_s"] == 25200
-    assert environment.default_episode_timeout_seconds < resources.sandbox_config["ttl_s"]
-    assert resources.sandbox_config["ready_timeout_s"] == 1200, "the override keeps the inherited sandbox settings"
+    assert environment.sandbox_provider == "sandbox" and environment.sandbox_config.ttl_s == 25200
+    assert environment.default_episode_timeout_seconds < environment.sandbox_config.ttl_s
+    assert environment.sandbox_config.ready_timeout_s == 1200, "the override keeps the inherited sandbox settings"
 
     agent = recipe[environment.agent_server.name].responses_api_agents.hermes_agent
-    assert agent.resources_server is None  # the agent borrows the resources server's task sandbox
+    assert agent.resources_server is None  # the agent borrows the environment's task sandbox
     assert agent.model == "served-policy-model"
     assert list(agent.enabled_toolsets) == ["terminal"]
     assert agent.get("datasets") is None

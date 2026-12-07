@@ -64,8 +64,14 @@ from nemo_gym.core import (
 )
 from nemo_gym.core.failure_kinds import CANCELLED
 from nemo_gym.data.tasks.harbor import AGENT_TIMEOUT_METADATA_KEY
-from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, create_provider, resolve_provider_config
-from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
+from nemo_gym.sandbox import (
+    AsyncSandbox,
+    DirectSandboxConnection,
+    SandboxAccess,
+    create_provider,
+    resolve_provider_config,
+)
+from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse, borrow
 from nemo_gym.trajectory import (
     AgentInvocation,
     AgentObservationBundle,
@@ -174,6 +180,7 @@ class Terminus2SessionState(AgentSessionState):
 
 
 class Terminus2AgentRunRequest(BaseRunRequest):
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
     model_config = ConfigDict(extra="allow")
 
 
@@ -1020,19 +1027,22 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         if self.config.resources_server is None:
             raise HTTPException(422, "The legacy /run path needs a resources_server; use episode sessions instead")
         cookies = request.cookies
-        seed_session_response = await self.server_client.post(
-            server_name=self.config.resources_server.name,
-            url_path="/seed_session",
-            json=body.model_dump(),
-            cookies=cookies,
-        )
-        await raise_for_status(seed_session_response)
-        cookies = cookies | seed_session_response.cookies
-        seed_session_result = await seed_session_response.json()
+        if body.ng_sandbox_access is not None:
+            sandbox = await borrow(body.ng_sandbox_access)
+        else:
+            seed_session_response = await self.server_client.post(
+                server_name=self.config.resources_server.name,
+                url_path="/seed_session",
+                json=body.model_dump(),
+                cookies=cookies,
+            )
+            await raise_for_status(seed_session_response)
+            cookies = cookies | seed_session_response.cookies
+            seed_session_result = await seed_session_response.json()
 
-        sandbox_id = seed_session_result["sandbox_handle"]
+            sandbox_id = seed_session_result["sandbox_handle"]
 
-        sandbox = await self._connect_sandbox(sandbox_id)
+            sandbox = await self._connect_sandbox(sandbox_id)
         session_key = request.session[SESSION_ID_KEY]
         self._session_sandboxes[session_key] = sandbox
 
@@ -1051,7 +1061,10 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         finally:
             self._session_sandboxes.pop(session_key, None)
             try:
-                await sandbox.stop()
+                if body.ng_sandbox_access is not None:
+                    await sandbox.disconnect()
+                else:
+                    await sandbox.stop()
             except Exception:
                 print("Failed to stop sandbox", format_exc(), file=sys.stderr)
 

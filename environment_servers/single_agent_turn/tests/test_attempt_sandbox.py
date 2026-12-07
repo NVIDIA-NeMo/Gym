@@ -525,9 +525,12 @@ def test_the_attempt_sandbox_must_outlive_the_episode_and_its_cleanup() -> None:
         )
 
 
-async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("legacy_owner", [False, True], ids=["environment", "resources-before-upgrade"])
+async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_owner: bool
+) -> None:
     from nemo_gym.core import EpisodeId
-    from nemo_gym.server_runtime import EnvironmentParticipant
+    from nemo_gym.server_runtime import EnvironmentParticipant, write_participant_state
     from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
 
     provider = FakeSnapshotProvider()
@@ -546,7 +549,9 @@ async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp
             provider_config_ref="attempt_sandboxes",
             global_config=client.global_config_dict,
         )
-        server._checkpoint = EnvironmentParticipant(mode="exported", sandbox_owner=lambda: server.sandboxes)
+        server._checkpoint = EnvironmentParticipant(
+            mode="exported", sandbox_owner=lambda: server.sandboxes, legacy_workspace_owner="resources"
+        )
         return server, client
 
     original, client = environment(delay=1)
@@ -569,7 +574,37 @@ async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp
         await asyncio.gather(running, return_exceptions=True)
 
     fresh, fresh_client = environment()
-    fresh._checkpoint.restore_records([record])
+    checkpoint = tmp_path / "saved"
+    environment_record = record.to_json_record()
+    if legacy_owner:
+        # Before the migration the snapshot lived in the Resources participant file. The
+        # Environment participant only recorded that its agent had borrowed the task.
+        handles = environment_record["boundary"]["handles"]
+        handles.update(borrowed_sandbox=True, attempt_sandbox=None)
+        resources_record = {
+            "episode_id": environment_record["episode_id"],
+            "session_id": handles["resources_session_id"],
+            "state": {
+                "version": 1,
+                "workdir": "/workspace",
+                "sandboxes": {"task": environment_record.pop("sandbox_snapshot")},
+            },
+        }
+        write_participant_state(
+            checkpoint, kind="resources", instance="resources", checkpoint_id="checkpoint1", records=[resources_record]
+        )
+        fresh_client.responses.insert(1, _Response({}))
+    write_participant_state(
+        checkpoint,
+        kind="environment",
+        instance="environment",
+        checkpoint_id="checkpoint1",
+        records=[environment_record],
+    )
+    _, saved, _ = fresh._checkpoint.read_restore_records(
+        checkpoint, instance="environment", scope={request.episode_id.capture_key}
+    )
+    fresh._checkpoint.restore_records(saved)
     await fresh._checkpoint.open_admission()
     request.episode_id = EpisodeId(rollout_id=request.episode_id.rollout_id, attempt=request.episode_id.attempt + 1)
     # A transient provider failure must keep the saved boundary available and the
@@ -588,9 +623,44 @@ async def test_replacement_episode_lends_the_saved_workspace_and_skips_setup(tmp
     assert result.failure is None, result.failure
     grant = next(kw["json"]["sandbox_access"] for _, path, kw in fresh_client.calls if path == "/v1/agent_sessions")
     restored_id = grant["connection"]["descriptor"]["sandbox_id"]
+    if legacy_owner:
+        [rebind] = [kw["json"] for _, path, kw in fresh_client.calls if path == "/prepare_sandbox"]
+        assert rebind["restored"] is True
+        assert rebind["sandbox_access"] == grant
     assert restored_id != first_id
     assert provider.files(restored_id).count("recorded before crash") == 1
     assert not fresh.sandboxes.keys
     assert provider.boxes[restored_id]["state"] == "stopped"
     await fresh._checkpoint.release(frozenset())
     assert not provider.snapshots
+
+
+@pytest.mark.parametrize("wrong", ["checkpoint", "session", "attempt", "missing_snapshot"])
+def test_incomplete_or_unrelated_resources_checkpoints_cannot_replace_an_attempt(tmp_path: Path, wrong: str) -> None:
+    from nemo_gym.server_runtime import EnvironmentParticipant, write_participant_state
+
+    episode = {"rollout_id": "original", "attempt": 2}
+    handles = {"resources_session_id": "session", "agent_session_id": "agent", "borrowed_sandbox": True}
+    environment = {
+        "episode_id": episode,
+        "task_digest": "original-task",
+        "boundary": {"next": "invoke_agent", "handles": handles},
+    }
+    resource = {
+        "episode_id": episode if wrong != "attempt" else {"rollout_id": "original", "attempt": 1},
+        "session_id": "other" if wrong == "session" else "session",
+        "state": {"version": 1, "workdir": "/work", "capture_ready": False},
+    }
+    write_participant_state(tmp_path, kind="environment", instance="env", checkpoint_id="c1", records=[environment])
+    write_participant_state(
+        tmp_path,
+        kind="resources",
+        instance="tasks",
+        checkpoint_id="other" if wrong == "checkpoint" else "c1",
+        records=[resource],
+    )
+    participant = EnvironmentParticipant(mode="exported", legacy_workspace_owner="tasks")
+    with pytest.raises(
+        ValueError, match="different checkpoints|Missing resources session|neither a resumable workspace"
+    ):
+        participant.read_restore_records(tmp_path, instance="env", scope={"original-a2"})

@@ -21,6 +21,8 @@ def load(recipe: str):
     _, configs = parser.load_extra_config_paths([str(BENCHMARKS / recipe)])
     config = OmegaConf.merge(*configs, {"policy_model_name": "served-policy-model"})
     parser._recursively_swap_keys(config)
+    parser._place_swe_patch_graders(config)
+    parser._place_task_sandboxes(config)
     return config
 
 
@@ -53,7 +55,8 @@ def test_a_test_recipe_routes_its_own_taskset_to_a_row_evaluating_server(recipe,
         "swebench:multimodal_test",
         "benchmarks/swebench/multimodal_test/prepare.py",
     )
-    assert resources.sandbox_config["ttl_s"] == 25200
+    assert resources.session_ttl_s == 25200
+    assert config[environment_name].environment_servers.single_agent_turn.sandbox_config.ttl_s == 25200
 
 
 @pytest.mark.parametrize(

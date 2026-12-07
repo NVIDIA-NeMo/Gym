@@ -19,14 +19,13 @@ import json
 import logging
 from asyncio import Semaphore
 from contextvars import ContextVar
-from copy import deepcopy
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from shlex import join, quote
 from tempfile import TemporaryDirectory
 from time import time
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 from uuid import uuid4
 
 from fastapi import Request
@@ -36,13 +35,11 @@ from pydantic import Field, field_validator
 from nemo_gym.agents import (
     Body,
     SimpleResponsesAPIAgent,
-    restricted_network_policy,
     sandbox_server_url,
     seed_mcp_servers,
     verify_agent_response,
 )
-from nemo_gym.client import get_response_json, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     PROVIDER_IO_TIMEOUT,
     PROVIDER_REQUEST_FAILED,
@@ -60,16 +57,8 @@ from nemo_gym.core import (
     sdk_error_details,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_COMMAND_OUTCOME_UNKNOWN
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    SandboxResources,
-    SandboxSpec,
-    cpu_cap_env,
-    create_provider,
-    resolve_provider_config,
-    resolve_provider_metadata,
-    sandbox_failure,
-)
+from nemo_gym.sandbox import AsyncSandbox, SandboxAccess, sandbox_failure
+from nemo_gym.server_runtime import borrow
 from nemo_gym.trajectory import AgentInvocation, SandboxObservation, ToolCallObservation
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, is_nemo_gym_fastapi_worker
 from nemo_gym.utils.exception_inspection import error_to_http_status
@@ -102,12 +91,9 @@ def _warn_deprecated_once() -> None:
 
 
 class PiSandboxedAgentConfig(PiAgentConfig):
-    """Pi CLI settings plus provider allocation and host-side tool services."""
+    """Pi CLI settings and host-side tool services for the legacy relay."""
 
     model_server: ModelServerRef
-    sandbox_provider: str
-    sandbox_config: dict[str, Any]
-    network_access: Literal["inherit", "model_only", "model_and_tools"] = "inherit"
     tool_servers: list[ResourcesServerRef] = Field(default_factory=list)
     execution_failure_reward_zero: bool = False
     artifacts_dir: str = "results/pi_sandboxed"
@@ -129,6 +115,12 @@ class PiSandboxedAgentConfig(PiAgentConfig):
         if actions - {OutcomeAction.FAIL, OutcomeAction.COUNT_AS_ZERO}:
             raise ValueError("Pi sandboxed agent-stage policy supports only fail and count_as_zero")
         return policy
+
+
+class PiSandboxedAgentRunRequest(PiAgentRunRequest):
+    """An environment-prepared workspace and the task for the legacy Pi CLI."""
+
+    ng_sandbox_access: SandboxAccess = Field(exclude=True)
 
 
 class PiSandboxedAgentVerifyResponse(PiAgentVerifyResponse):
@@ -162,35 +154,6 @@ class PiSandboxedAgent(PiAgent):
             ).rstrip("/")
             + "/v1"
         )
-
-    async def _start_sandbox(self, seed: dict) -> AsyncSandbox:
-        global_config = get_global_config_dict()
-        provider = create_provider(resolve_provider_config(self.config.sandbox_provider, global_config))
-        descriptor = seed.get("sandbox_descriptor")
-        if not descriptor and seed.get("sandbox_handle"):
-            descriptor = {"sandbox_id": seed["sandbox_handle"]}
-        if descriptor:
-            if self.config.network_access != "inherit":
-                raise ValueError("Cannot verify network policy on a resource-owned sandbox")
-            return await AsyncSandbox.connect(descriptor, provider=provider)
-        options = deepcopy(self.config.sandbox_config)
-        resources = SandboxResources.from_mapping(options.pop("resources", {}))
-        env = cpu_cap_env(resources.cpu) if options.pop("derive_cpu_env", True) else {}
-        env.update(options.pop("env", {}))
-        metadata = resolve_provider_metadata(self.config.sandbox_provider, global_config)
-        metadata = metadata | options.pop("metadata", {}) | {"nemo_gym_agent": self.config.name}
-        if self.config.network_access != "inherit":
-            urls = [sandbox_server_url(self.config.model_server.name, require_reachable=True)]
-            if self.config.network_access == "model_and_tools":
-                if not self.config.tool_servers:
-                    raise ValueError("model_and_tools requires tool_servers")
-                urls.extend(sandbox_server_url(s.name, require_reachable=True) for s in self.config.tool_servers)
-            options.setdefault("provider_options", {})["network_policy"] = restricted_network_policy(
-                provider.name, urls
-            )
-        sandbox = AsyncSandbox(provider)
-        await sandbox.start(SandboxSpec(resources=resources, env=env, metadata=metadata, **options))
-        return sandbox
 
     async def _run_pi(
         self,
@@ -412,19 +375,11 @@ class PiSandboxedAgent(PiAgent):
         request: Request,
         body: NeMoGymResponseCreateParamsNonStreaming = Body(),
     ) -> NeMoGymResponse:
-        raise ValueError("PiSandboxedAgent requires /run to seed tools and allocate its sandbox")
+        raise ValueError("PiSandboxedAgent requires /run with an Environment Server workspace")
 
-    async def run(self, request: Request, body: PiAgentRunRequest) -> PiSandboxedAgentVerifyResponse:
+    async def run(self, request: Request, body: PiSandboxedAgentRunRequest) -> PiSandboxedAgentVerifyResponse:
         async with self.sem:
-            seeded = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/seed_session",
-                json=body.model_dump(),
-                cookies=request.cookies,
-            )
-            await raise_for_status(seeded)
-            cookies = request.cookies | seeded.cookies
-            seed = await get_response_json(seeded)
+            cookies = request.cookies
             mcp = await seed_mcp_servers(
                 self.server_client,
                 self.config.tool_servers,
@@ -433,7 +388,7 @@ class PiSandboxedAgent(PiAgent):
                 timeout_s=self.config.timeout,
                 require_reachable=self.config.network_access != "inherit",
             )
-            sandbox = await self._start_sandbox(seed)
+            sandbox = await borrow(body.ng_sandbox_access)
             rollout_id = self.rollout_id_from_run(body) or uuid4().hex
             context = {"sandbox": sandbox, "body": body, "mcp": mcp}
             token = _RUN.set(context)
@@ -494,11 +449,10 @@ class PiSandboxedAgent(PiAgent):
                 )
             finally:
                 _RUN.reset(token)
-                # Connected resource-owned sandboxes remain alive through verification, just like OpenCode.
                 try:
-                    await sandbox.stop()
+                    await sandbox.disconnect()
                 except Exception:
-                    LOG.exception("Failed to stop Pi sandbox")
+                    LOG.exception("Failed to disconnect Pi from its workspace")
 
 
 if __name__ == "__main__":

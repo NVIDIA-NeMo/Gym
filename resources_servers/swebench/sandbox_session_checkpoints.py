@@ -112,10 +112,17 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
             self._provider = create_provider(resolved)
         return self._provider
 
+    @property
+    def _environment_owns_task(self) -> bool:
+        """Whether the Environment participant records the workspace and this participant records task state."""
+        return False
+
     def checkpoint_mode_in_effect(self) -> CheckpointMode:
         """``exported`` on a provider that can snapshot; ``restart_only`` otherwise, with one warning."""
         if self.checkpoint_mode != "exported":
             return self.checkpoint_mode
+        if self._environment_owns_task:
+            return "exported"
         provider = self.shared_provider()
         if isinstance(provider, SupportsSandboxSnapshot):
             return "exported"
@@ -157,7 +164,8 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
                     f"task_data, not {task_model!r}"
                 )
             # Built here, once the participant says whether sessions are exported: that decides its state_dir.
-            self._checkpointer()
+            if not self._environment_owns_task:
+                self._checkpointer()
 
     async def shutdown(self) -> None:
         """Stop the task sandboxes as the base does, then close the shared provider.
@@ -268,6 +276,19 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
         session then keeps its export lock only until its own snapshot is done, so a slow snapshot of one session
         does not hold up a capture or a stop of another.
         """
+        if self._environment_owns_task:
+            states = {}
+            for session_id in sorted(set(session_ids)):
+                async with self._export_locks.locked(session_id):
+                    record = self._task_sessions.get(session_id)
+                    if (
+                        record is not None
+                        and record.seed is not None
+                        and record.response is not None
+                        and not record.expired
+                    ):
+                        states[session_id] = self._session_state(session_id).model_dump(mode="json")
+            return states
         checkpointer = self._checkpointer()
         locks: dict[str, AsyncExitStack] = {}
         # Releases the locks no session released itself, such as after a refusal below.
@@ -384,6 +405,17 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
             if session_id in self._task_sessions or session_id in self._session_id_to_sandbox:
                 raise ValueError(f"resources session {session_id!r} is already held by this worker")
             parsed[session_id] = (session, task)
+        if self._environment_owns_task:
+            try:
+                for session_id, (session, task) in parsed.items():
+                    await self._install_restored_session(session_id, session, task)
+            except BaseException:
+                for session_id in parsed:
+                    self._task_sessions.pop(session_id, None)
+                    self._open_task_sessions.pop(session_id, None)
+                    self._forget_task_sandbox_state(session_id)
+                raise
+            return
         checkpointer = self._checkpointer()
         await checkpointer.restore(
             {
@@ -405,13 +437,14 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
     async def _install_restored_session(
         self, session_id: str, session: "_CheckpointedSession", task: BaseModel
     ) -> None:
-        sandbox = self._checkpointer().get(self._sandbox_key(session_id))
+        sandbox = None if self._environment_owns_task else self._checkpointer().get(self._sandbox_key(session_id))
         if sandbox is not None:
             self._session_id_to_sandbox[session_id] = sandbox
         record = _TaskSession(
             seed=session.seed.model_copy(update={"episode_id": next_attempt(session.seed.episode_id)}),
             task=task,
             workdir=session.workdir,
+            restored=True,
             capture=session.capture,
             capture_ready=session.capture_ready,
         )
@@ -451,7 +484,8 @@ class CheckpointedSandboxSessionResourcesServer(SandboxSessionResourcesServer):
 
     async def delete_external_state(self, kept: frozenset[str]) -> None:
         # Also in a process that has not created a sandbox yet: the index holds what a crashed process took.
-        await self._checkpointer().delete_snapshots(kept)
+        if not self._environment_owns_task:
+            await self._checkpointer().delete_snapshots(kept)
 
 
 _SESSION_VERSION = 1

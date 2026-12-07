@@ -88,6 +88,104 @@ def test_run_relays_body_headers_and_cookies_to_the_agent() -> None:
     assert relayed.isdisjoint({"cookie", "host", "content-length"})
 
 
+class _WorkspaceClient(_Client):
+    workspace: Path | None = None
+    abort: bool = False
+
+    async def post(self, server_name: str, url_path: str, **kwargs) -> _Upstream:
+        self.calls.append((server_name, url_path, kwargs))
+        if url_path == "/seed_session":
+            session_id = kwargs["json"]["resources_session_id"]
+            reply = _Upstream(orjson.dumps({"resources_session_id": session_id}))
+            reply.cookies = {"session": "resource-cookie"}
+            return reply
+        if url_path == "/run":
+            grant = orjson.loads(kwargs["data"])["ng_sandbox_access"]
+            self.workspace = Path(grant["workdir"])
+            assert self.workspace.is_dir()
+            (self.workspace / "artifact").write_text("created during the episode")
+            if self.abort:
+                raise TimeoutError("agent disconnected")
+        return _Upstream(b"{}")
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_run_lends_and_releases_local_directory_and_resource_session(abort: bool) -> None:
+    client = _WorkspaceClient(
+        head_server_config=BaseServerConfig(host="head", port=1),
+        global_config_dict=OmegaConf.create({"workspaces": {"local": {}}}),
+        calls=[],
+        responses=[],
+        abort=abort,
+    )
+    config = _config(
+        sandbox_provider="workspaces",
+        sandbox_config={"network": "inherit", "ttl_s": 22000},
+        resources_server={"type": "resources_servers", "name": "resources"},
+    )
+    server = LegacyAgentEnvironmentServer(config=config, server_client=client)
+    with TestClient(server.setup_webserver()) as app:
+        assert app.post("/run", json={"ng_sandbox_access": {}}).status_code == 422
+        assert not client.calls
+        if abort:
+            with pytest.raises(TimeoutError, match="agent disconnected"):
+                app.post("/run", json={"task_id": "test"})
+        else:
+            assert app.post("/run", json={"task_id": "test"}).status_code == 200
+    assert [path for _, path, _ in client.calls] == ["/seed_session", "/run", "/close_session"]
+    assert all(kwargs["cookies"]["session"] == "resource-cookie" for _, _, kwargs in client.calls[1:])
+    assert client.workspace is not None and not client.workspace.exists()
+
+
+class _ReferenceClient(_Client):
+    workdir: Path | None = None
+
+    async def post(self, server_name: str, url_path: str, **kwargs) -> _Upstream:
+        self.calls.append((server_name, url_path, kwargs))
+        if url_path == "/verify":
+            assert "ng_sandbox_access" not in orjson.loads(kwargs["data"])
+            assert (self.workdir / "reference.txt").read_text() == "prepared"
+            return _Upstream(b'{"reward": 1.0}')
+        session = kwargs["json"]["resources_session_id"]
+        if url_path == "/prepare_sandbox":
+            self.workdir = Path(kwargs["json"]["sandbox_access"]["workdir"])
+            (self.workdir / "reference.txt").write_text("prepared")
+        answer = {"resources_session_id": session}
+        if url_path == "/seed_session":
+            answer.update(sandbox_group={"prepare": True, "verifier_only": True}, verifier_mode="shared")
+        reply = _Upstream(orjson.dumps(answer))
+        reply.cookies = {"session": "grader"}
+        return reply
+
+
+def test_reference_solution_prepares_grades_and_closes_without_an_agent() -> None:
+    client = _ReferenceClient(
+        head_server_config=BaseServerConfig(host="head", port=1),
+        global_config_dict=OmegaConf.create({"workspaces": {"local": {}}}),
+        calls=[],
+        responses=[],
+    )
+    config = LegacyAgentEnvironmentServerConfig.model_validate(
+        _config().model_dump()
+        | {
+            "agent_server": None,
+            "resources_server": {"type": "resources_servers", "name": "grader"},
+            "sandbox_provider": "workspaces",
+            "sandbox_config": {"ttl_s": 22000, "network": "inherit"},
+        }
+    )
+    with TestClient(LegacyAgentEnvironmentServer(config=config, server_client=client).setup_webserver()) as app:
+        response = app.post("/reverify", json={"task_id": "reference", "response": {}})
+    assert response.status_code == 200 and response.json() == {"reward": 1.0}
+    assert [(server, path) for server, path, _ in client.calls] == [
+        ("grader", "/seed_session"),
+        ("grader", "/prepare_sandbox"),
+        ("grader", "/verify"),
+        ("grader", "/close_session"),
+    ]
+    assert client.workdir is not None and not client.workdir.exists()
+
+
 def test_run_returns_upstream_status_and_repeated_set_cookie_headers() -> None:
     headers = CIMultiDict([("set-cookie", "a=1"), ("set-cookie", "b=2"), ("transfer-encoding", "chunked")])
     app, _ = _app(_Upstream(b'{"detail": "boom"}', status=500, headers=headers))

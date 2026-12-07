@@ -51,7 +51,6 @@ from nemo_gym.agents import (
     SandboxSession,
     SimpleResponsesAPIAgent,
     resolve_agent_timeout,
-    restrict_sandbox_network,
 )
 from nemo_gym.client import get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
@@ -77,7 +76,6 @@ from nemo_gym.models import ChatCompletionsConverter
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
-    SandboxSpec,
     SandboxStatus,
     create_provider,
     media_path,
@@ -711,11 +709,7 @@ class PiAgentConfig(BaseResponsesAPIAgentConfig):
     sandbox_config: dict[str, Any] = Field(default_factory=dict)
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
-        description=(
-            "Egress of a sandbox Pi creates: `model_only` allows only the model server's host, `model_and_tools` "
-            "also each MCP grant's host. A borrowed task sandbox keeps its owner's network, so a session that "
-            "borrows one rejects any other value than `inherit`."
-        ),
+        description="Harness profile egress, applied by the Environment Server when the deployment is composed.",
     )
     sandbox_runtime_dir: Optional[str] = Field(
         default=None,
@@ -863,22 +857,16 @@ class PiAgent(SimpleResponsesAPIAgent):
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PiSandboxSession:
         # Match Hermes: session initialization owns the sandbox runtime setup,
         # with the same AgentSeedSessionRequest/SandboxAccess wire contracts.
-        owns_sandbox = body.sandbox_access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise HTTPException(422, "Pi requires sandbox_access or a configured sandbox_provider")
-            spec = SandboxSpec(**{"workdir": "/app", **self.config.sandbox_config})
-            workdir = spec.workdir
-            provider_ref = self.config.sandbox_provider
-        else:
-            if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
-                raise HTTPException(422, "Pi requires direct SandboxAccess")
-            if self.config.network_access != "inherit":
-                raise AgentSeedRejectedError(
-                    "Pi network_access applies only to a sandbox it creates, not a borrowed one"
-                )
-            workdir = body.sandbox_access.workdir
-            provider_ref = body.sandbox_access.connection.provider_config_ref
+        if body.sandbox_access is None:
+            raise AgentSeedRejectedError("Pi requires sandbox_access from the Environment Server")
+        if not isinstance(body.sandbox_access.connection, DirectSandboxConnection):
+            raise HTTPException(422, "Pi requires direct SandboxAccess")
+        if self.config.network_access != "inherit":
+            raise AgentSeedRejectedError(
+                "The Environment Server controls workspace egress. Configure network on its sandbox_config."
+            )
+        workdir = body.sandbox_access.workdir
+        provider_ref = body.sandbox_access.connection.provider_config_ref
         if not isinstance(workdir, str) or not workdir.startswith("/"):
             raise HTTPException(422, "Pi sandbox workdir must be absolute")
         tool_accesses = self.effective_tool_accesses(body)
@@ -905,54 +893,21 @@ class PiAgent(SimpleResponsesAPIAgent):
             raise HTTPException(422, "Pi does not support command, extra_args, or env overrides")
 
         provider = create_provider(resolve_provider_config(provider_ref, get_global_config_dict()))
-        if owns_sandbox:
-            try:
-                spec = restrict_sandbox_network(
-                    spec,
-                    network_access=self.config.network_access,
-                    provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
-                    # Only the grants Pi keeps; activation leaves out the optional ones listed in `problems`.
-                    tool_urls=[
-                        str(access.connection.url)
-                        for access in tool_accesses
-                        if isinstance(access, MCPToolAccess) and access.name not in problems
-                    ],
-                    # A required grant Pi cannot use was refused above, so every one left here is kept.
-                    required_tool_urls=[
-                        str(access.connection.url)
-                        for access in tool_accesses
-                        if isinstance(access, MCPToolAccess) and access.required
-                    ],
-                )
-            except BaseException:
-                await provider.aclose()
-                raise
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await AsyncSandbox.connect(body.sandbox_access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         directory = f"/tmp/nemo-gym-pi-sessions/{uuid4().hex}"
         runtime = self.config.sandbox_runtime_dir or f"/tmp/nemo-gym-pi-node-22.19.0-{self.config.pi_version}"
         state = PiSandboxSession(
             request=body,
             session=SandboxSession(
-                sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=owns_sandbox, harness="Pi"
+                sandbox=sandbox, session_dir=directory, workdir=workdir, owns_sandbox=False, harness="Pi"
             ),
             runtime=runtime,
         )
         try:
-            if owns_sandbox:
-                await sandbox.start(spec)
-                # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
-                workspace = await sandbox.exec(f"mkdir -p -- {shlex.quote(workdir)}", cwd="/", timeout_s=30)
-                if workspace.return_code != 0 or workspace.error_type:
-                    raise RuntimeError(
-                        f"Cannot create Pi sandbox workdir {workdir}: {workspace.stderr or workspace.stdout}"
-                    )
             logs = (self.config.sandbox_logs_dir,) if self.config.sandbox_logs_dir else ()
             prepared = await sandbox.exec(
                 _sandbox_prepare_command(directory, logs), timeout_s=self.config.sandbox_install_timeout_seconds

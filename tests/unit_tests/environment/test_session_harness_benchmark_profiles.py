@@ -24,6 +24,7 @@ from nemo_gym.config.config_types import ConfigMissingValuesError
 from nemo_gym.config.global_config import get_first_server_config_dict
 from nemo_gym.environment.agent_registry import discover_agents
 from tests.session_harness_profiles import (
+    ENVIRONMENT_OWNED_HARNESSES,
     HARNESSES,
     HLE_ENVIRONMENT,
     IMAGE,
@@ -53,16 +54,25 @@ def test_profile_composes_onto_hle_with_its_limits_and_a_loopback_head_server(
     assert list(config[composed].responses_api_agents) == [agent]
     settings = get_first_server_config_dict(config, composed)
     assert settings.resources_server.name == "hle_equivalence_llm_judge_resources_server"
-    assert settings.sandbox_provider == "sandbox"
-    assert settings.sandbox_config.image == IMAGE
-    assert settings.sandbox_config.ready_timeout_s == 1200
-    # Graded on what the model knows: the sandbox reaches only the model server, from a runtime in the image.
-    assert settings.get("network_access", "inherit") == ("model_only" if agent in MODEL_ONLY_PROFILES else "inherit")
+    environment = get_first_server_config_dict(config, HLE_ENVIRONMENT)
+    owner = environment if agent in ENVIRONMENT_OWNED_HARNESSES else settings
+    assert owner.sandbox_provider == "sandbox"
+    assert owner.sandbox_config.image == IMAGE
+    assert owner.sandbox_config.ready_timeout_s == 1200
+    if agent in ENVIRONMENT_OWNED_HARNESSES:
+        assert not settings.get("sandbox_provider")
+        assert owner.sandbox_config.network == "model_only"
+        assert owner.sandbox_config.model_server == "policy_model"
+        assert owner.sandbox_config.ttl_s > 21600 + 180
+    else:
+        assert settings.get("network_access", "inherit") == (
+            "model_only" if agent in MODEL_ONLY_PROFILES else "inherit"
+        )
+        assert settings.sandbox_config.get("ttl_s") == (
+            None if agent in {"hermes_agent", "terminus_2_agent"} else 14400
+        )
     for key in REQUIRED_SETTINGS[agent]:
         assert settings[key] == REQUIRED_SETTING_VALUES[key]
-    # Hermes and Terminus derive their TTL from their own timeouts; the others would get OpenSandbox's 10-minute
-    # default.
-    assert settings.sandbox_config.get("ttl_s") == (None if agent in {"hermes_agent", "terminus_2_agent"} else 14400)
     if agent == "claude_code_agent":
         assert settings.claude_code_version == "2.1.108"
         assert settings.model_server.name == "policy_model"
