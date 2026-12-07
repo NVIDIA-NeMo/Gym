@@ -101,6 +101,7 @@ def _start_mysql(data_dir: str, dsn: str) -> None:
         "--bind-address=127.0.0.1",
         "--port=3306",
         "--mysqlx=OFF",
+        "--secure-file-priv=NULL",  # no file import or export for model-written SQL
         "--socket=/tmp/bird_sql_mysql.sock",
         "--pid-file=/tmp/bird_sql_mysqld.pid",
         "--log-error=/tmp/bird_sql_mysqld.log",

@@ -75,6 +75,8 @@ def mysqld_command(data_dir: Path) -> list[str]:
         "--bind-address=127.0.0.1",
         "--port=3306",
         "--mysqlx=OFF",
+        # No file import or export: nothing here needs it, and the server-only package has no default folder for it.
+        "--secure-file-priv=NULL",
         "--socket=/tmp/bird_sql_mysql.sock",
         "--pid-file=/tmp/bird_sql_mysqld.pid",
         "--log-error=/tmp/bird_sql_mysqld.log",
