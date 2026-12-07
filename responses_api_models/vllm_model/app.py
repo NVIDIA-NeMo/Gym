@@ -37,6 +37,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from nemo_gym._moved_paths import moved_names_getattr
 from nemo_gym.client import MAX_NUM_TRIES, SESSION_ID_KEY, NeMoGymAsyncOpenAI
 from nemo_gym.client.http_client import _redacted_url
+from nemo_gym.config import model_call_sampling_config
 from nemo_gym.core import (
     MODEL_SAMPLING_HEADER,
     MODEL_SAMPLING_NULL,
@@ -54,7 +55,6 @@ from nemo_gym.core import (
     current_rollout_id,
     current_session_key,
     failure_report_for,
-    model_call_sampling_config,
 )
 from nemo_gym.models import (
     PROPAGATED_REFUSAL_CODE_ATTRIBUTE,
@@ -63,6 +63,7 @@ from nemo_gym.models import (
     ChatCompletionsConverter,
     ExternalCaptureHandler,
     SimpleResponsesAPIModel,
+    ToolParameterType,
     add_dynamo_gym_extras,
     context_overflow_error_fields,
     is_propagated_refusal,
@@ -287,6 +288,15 @@ _OUTPUT_BUDGET_KEYS = (*_CHAT_BUDGET_KEYS, "max_output_tokens")
 _OUTPUT_BUDGET_KEY_BY_API = {"completions": "max_tokens", "responses": "max_output_tokens"}
 
 
+def turn_priority(messages: list[dict[str, Any]]) -> int:
+    """vLLM's request ``priority`` for a model call: minus the assistant messages in its history.
+
+    The first model call of a rollout gets 0 and each later one 1 less. vLLM's priority scheduler runs a smaller
+    value first and preempts it last, so the calls of rollouts already in flight go before the first calls of new ones.
+    """
+    return -sum(1 for message in messages if message.get("role") == "assistant")
+
+
 def _effective_budget_key(outbound: Dict[str, Any], keys: tuple[str, ...]) -> str | None:
     """The key of the output budget the engine applies to ``outbound``, or None when it carries none."""
     return next((key for key in keys if outbound.get(key) is not None), None)
@@ -438,6 +448,9 @@ def _transport_log_context(request: Request) -> Dict[str, Any]:
                 continue
         else:
             context[field] = value
+    identity = request.scope.get("state", {}).get("nemo_gym_model_call_identity")
+    if isinstance(identity, dict):
+        context.update({key: identity[key] for key in ("rollout_id", "model_call_id")})
     return context
 
 
@@ -564,6 +577,23 @@ def _redacted_error_repr(error: ClientResponseError) -> str:
         f"{type(error).__name__}(status={error.status}, message={error.message!r}, "
         f"method={getattr(request_info, 'method', None)!r}, url={url!r})"
     )
+
+
+def fold_nonleading_system_messages(messages: list[dict]) -> list[dict]:
+    """Re-role system/developer messages that appear after the leading system block as ``user`` (in place).
+
+    The leading run of system/developer messages is left alone; every later one becomes a user message
+    with identical content. See ``VLLMModelConfig.fold_nonleading_system_messages``.
+    """
+    leading = True
+    for message in messages:
+        role = message.get("role")
+        if leading and role in ("system", "developer"):
+            continue
+        leading = False
+        if role in ("system", "developer"):
+            message["role"] = "user"
+    return messages
 
 
 ReasoningFieldMode = Literal["both", "reasoning", "reasoning_content"]
@@ -713,12 +743,34 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # (`400 duplicate field 'reasoning'`).
     # Unset falls back to the NEMO_GYM_REASONING_FIELD environment variable, then "both".
     reasoning_field: ReasoningFieldMode = Field(default_factory=_default_reasoning_field, validate_default=True)
+    match_chat_tool_reasoning: bool = Field(
+        default=False,
+        description=(
+            "For token capture, compare an inline thinking block with its exact reasoning_content echo on a "
+            "Chat Completions assistant tool turn with identical visible text. Enable for a fresh capture lineage with a model "
+            "whose renderer treats the two forms equivalently. Model requests and replies keep their wire format."
+        ),
+    )
+    match_hermes_parallel_tool_ids: bool = Field(
+        default=False,
+        description=(
+            "Match Hermes's deterministic vLLM tool ID aliases with `fingerprint` parent resolution. "
+            "Enable only on an ID-insensitive renderer after qualifying the tool-result bindings."
+        ),
+    )
     # Keep reconstructed assistant history byte-for-byte in ``content`` for
     # models whose validated direct-vLLM contract includes <think> tags.
     # Response parsing remains controlled independently by
     # ``uses_reasoning_parser``.
     preserve_reasoning_in_assistant_content: bool = False
+    # Serve reasoning_content separately on the Chat Completions route.
+    separate_reasoning_in_chat_replies: bool = False
     replace_developer_role_with_system: bool = False
+    # Turn system/developer messages that come after the leading system block into user messages.
+    # Some harnesses inject such messages mid-conversation (e.g. Claude Code appends background-task
+    # notices as role=system after tool turns), and chat templates that only admit a system message at
+    # the start reject the whole request. Only the role changes; the text stays in chronological position.
+    fold_nonleading_system_messages: bool = False
 
     drop_unrepresentable_request_fields: bool = Field(
         default=False,
@@ -731,7 +783,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "`auto` or `all_turns`: the conversion passes every reasoning item the request carries to the "
             "engine and leaves what is rendered to its chat template. An image part in a tool's output is "
             "replaced with the text placeholder `[image omitted from tool output]`, so the model does not "
-            "see that image, unless `inline_tool_output_images` is on. Every other unrepresentable field, a "
+            "see that image, unless `inline_tool_output_images` is on or the tool results include a video. "
+            "Every other unrepresentable field, a "
             "`current_turn` reasoning context included, "
             "is still refused. The setting has no effect when `is_responses_native` is on, because that path "
             "skips the conversion."
@@ -755,7 +808,24 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "the request or, with `drop_unrepresentable_request_fields`, replacing the image with a text "
             "placeholder. OpenAI's chat tool messages carry text only, but vLLM accepts image parts there and "
             "a vision model sees the image inside the tool result. Detail `original`, which chat lacks, is "
-            "sent as `high`. Requires `is_responses_native: false`."
+            "sent as `high`. Tool results that include a video keep the images in the same batch of results "
+            "regardless of this setting. Requires `is_responses_native: false`."
+        ),
+    )
+    tool_parameter_types: Dict[str, Dict[str, ToolParameterType]] = Field(
+        default_factory=dict,
+        description=(
+            "The JSON type of tool parameters, by tool name and then parameter name, for example "
+            "`{exec_command: {yield_time_ms: integer, tty: boolean}}`. The engine's tool parser types a "
+            "parameter from the schema that the request declares, so every parameter of a tool that the "
+            "request did not declare comes back as a string. A harness that runs such a call all the same "
+            "(the Codex CLI answers a direct `exec_command` or `write_stdin` in a code-mode session, which "
+            "declares only `exec` and `wait`) then refuses a string where it expects a number or a boolean. "
+            "The Chat-to-Responses conversion gives the parameters listed here their type back: a string "
+            "that spells a whole number of at most 18 digits becomes an `integer`, and `true` or `false` "
+            "in any letter case becomes a `boolean`. Whitespace and quote characters around the value are "
+            "ignored. Every other value, and every tool and parameter not listed, is returned as the engine "
+            "sent it. Empty by default, which converts nothing. Requires `is_responses_native: false`."
         ),
     )
 
@@ -772,6 +842,13 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     is_responses_native: bool = False
 
     chat_template_kwargs: Optional[Dict[str, Any]] = None
+    translate_none_reasoning_effort: bool = Field(
+        default=False,
+        description=(
+            "Translate explicit reasoning_effort='none' to chat_template_kwargs.enable_thinking=false "
+            "for model templates that use a separate thinking switch."
+        ),
+    )
     # Whether a request's own top-level ``chat_template_kwargs`` is merged over the
     # configured baseline (below per-request metadata overrides). Off by default:
     # agents such as Stirrup attach ``enable_thinking`` on every call, so
@@ -807,6 +884,20 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
 
     # Corresponds to the extra_body of OpenAI Client.
     extra_body: Optional[Dict[str, Any]] = None
+
+    priority_by_turn: bool = Field(
+        default=False,
+        description=(
+            "Send every engine call vLLM's request `priority` set to minus the number of assistant messages in its "
+            "history: 0 for a rollout's first model call, -1 for its second, and so on. An engine started with "
+            "`--scheduling-policy priority` schedules a smaller priority first and preempts it last, so the later "
+            "model calls of rollouts already in flight run before the first model calls of new ones. Without that "
+            "policy the value does not change scheduling. A `priority` set in `extra_body` or `metadata.extra_body` "
+            "is kept. Applies to the chat and Responses routes and to `use_completions_api`, and with "
+            "`dynamo_frontend`, where the priority rides in the `nemo_rl:gym:` annotation; not supported with "
+            "`is_responses_native`."
+        ),
+    )
 
     default_headers: Dict[str, str] = Field(default_factory=dict)
     session_key_headers: List[str] = Field(
@@ -869,12 +960,24 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # client uses text first, which some audio model chat templates distinguish.
     audio_content_order: Literal["before_text", "after_text"] = "before_text"
 
+    def reasoning_effort_unsupported_reason(self) -> str | None:
+        # A Messages request takes the route of a Responses request: /v1/responses with is_responses_native,
+        # and otherwise the Chat Completions conversion, whose request use_completions_api sends to /v1/completions.
+        if self.use_completions_api and not self.is_responses_native:
+            return (
+                "use_completions_api=true without is_responses_native=true sends a Messages request to "
+                "/v1/completions, which has no reasoning_effort"
+            )
+        return None
+
     @model_validator(mode="after")
     def _validate_chat_conversion_options(self) -> "VLLMModelConfig":
         if self.is_responses_native:
             # stream_keepalive_s is also refused by setup_webserver, but only after a local engine has started.
             for option in (
+                "fold_nonleading_system_messages",
                 "forward_unvalidated_reasoning_effort",
+                "translate_none_reasoning_effort",
                 "inline_tool_output_images",
                 "preserve_thinking_blocks",
                 "stream_keepalive_s",
@@ -888,6 +991,8 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "forward_unvalidated_reasoning_effort requires use_completions_api=false: /v1/completions has no "
                 "reasoning_effort, so the effort would be dropped"
             )
+        if self.translate_none_reasoning_effort and self.use_completions_api:
+            raise ValueError("translate_none_reasoning_effort requires use_completions_api=false")
         if self.inline_tool_output_images and self.use_completions_api:
             raise ValueError(
                 "inline_tool_output_images requires use_completions_api=false: /v1/completions takes text-only "
@@ -897,6 +1002,29 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "preserve_thinking_blocks requires use_completions_api=false: /v1/completions has no assistant "
                 "messages to carry the thinking blocks on"
+            )
+        if self.match_hermes_parallel_tool_ids and not self.match_chat_tool_reasoning:
+            raise ValueError("match_hermes_parallel_tool_ids requires match_chat_tool_reasoning=true")
+        if self.match_chat_tool_reasoning and (
+            self.use_completions_api
+            or self.is_responses_native
+            or not self.uses_reasoning_parser
+            or not self.uses_interleaved_reasoning
+            or self.preserve_reasoning_in_assistant_content
+            or "messages" in (self.sampling_overrides or {})
+        ):
+            raise ValueError(
+                "match_chat_tool_reasoning requires Chat Completions with interleaved reasoning parsing "
+                "and no messages override"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_priority_by_turn(self) -> "VLLMModelConfig":
+        if self.priority_by_turn and self.is_responses_native:
+            raise ValueError(
+                "priority_by_turn requires is_responses_native=false: the native Responses route forwards the "
+                "request without the chat messages the priority is counted from"
             )
         return self
 
@@ -918,6 +1046,16 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
                 "native Responses route forwards requests without the Responses-to-Chat conversion that "
                 "implements the bridge, and vLLM's native route renders function tools only, so a custom "
                 "tool would be accepted but never shown to the model."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_tool_parameter_types(self) -> "VLLMModelConfig":
+        if self.tool_parameter_types and self.is_responses_native:
+            raise ValueError(
+                "tool_parameter_types is not supported with is_responses_native=true: the native Responses "
+                "route forwards the engine's response without the Chat-to-Responses conversion that converts "
+                "the parameters, so the setting would have no effect."
             )
         return self
 
@@ -952,6 +1090,20 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             raise ValueError(
                 "dynamo_frontend needs reasoning_field: reasoning_content; with 'both' (from config or "
                 "NEMO_GYM_REASONING_FIELD), every echoed reasoning turn fails with 400 duplicate field 'reasoning'"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_separate_reasoning_in_chat_replies(self) -> "VLLMModelConfig":
+        if self.separate_reasoning_in_chat_replies and not self.uses_reasoning_parser:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies needs uses_reasoning_parser: true; without it the engine "
+                "returns no reasoning apart from `content`"
+            )
+        if self.separate_reasoning_in_chat_replies and self.use_completions_api:
+            raise ValueError(
+                "separate_reasoning_in_chat_replies requires use_completions_api=false: /v1/completions returns "
+                "one text, with no reasoning apart from it"
             )
         return self
 
@@ -1024,7 +1176,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         self, body: NeMoGymResponseCreateParamsNonStreaming | NeMoGymChatCompletionCreateParamsNonStreaming
     ) -> None:
         context = current_capture_context()
-        if context is None or context.parent_resolution_mode != "source_history":
+        if context is None:
+            return
+        context.match_chat_tool_reasoning = self.config.match_chat_tool_reasoning and isinstance(
+            body, NeMoGymChatCompletionCreateParamsNonStreaming
+        )
+        context.match_hermes_parallel_tool_ids = (
+            self.config.match_hermes_parallel_tool_ids
+            and context.match_chat_tool_reasoning
+            and context.parent_resolution_mode == "fingerprint"
+        )
+        if context.parent_resolution_mode != "source_history":
             return
         try:
             options = json.loads((body.metadata or {}).get("extra_body") or "{}")
@@ -1236,6 +1398,7 @@ class VLLMModel(SimpleResponsesAPIModel):
             preserve_thinking_blocks=self.config.preserve_thinking_blocks,
             custom_tool_strategy=self.config.custom_tool_strategy,
             inline_tool_output_images=self.config.inline_tool_output_images,
+            tool_parameter_types=self.config.tool_parameter_types,
         )
 
     def model_post_init(self, context):
@@ -1608,6 +1771,8 @@ class VLLMModel(SimpleResponsesAPIModel):
             for message_dict in body_dict["messages"]:
                 if message_dict.get("role") == "developer":
                     message_dict["role"] = "system"
+        if self.config.fold_nonleading_system_messages:
+            fold_nonleading_system_messages(body_dict["messages"])
 
         body_dict["model"] = self.config.model
 
@@ -1677,6 +1842,10 @@ class VLLMModel(SimpleResponsesAPIModel):
                     message_dict.pop("reasoning", None)
                     _set_reasoning(message_dict, reasoning, self.config.reasoning_field)
 
+                # In separate-field mode a literal <think> in the visible answer stays visible.
+                if self._separate_chat_reasoning(request):
+                    continue
+
                 if "content" not in message_dict:
                     continue
 
@@ -1711,10 +1880,21 @@ class VLLMModel(SimpleResponsesAPIModel):
 
         if extra_body:
             body_dict = merge_chat_extra_body(body_dict, extra_body=extra_body)
+        if self.config.priority_by_turn:
+            body_dict.setdefault("priority", turn_priority(body_dict["messages"]))
 
         self._splice_audio_from_metadata(body_dict, metadata)
 
         self._apply_sampling_overrides(body_dict, api="chat")
+        if self.config.translate_none_reasoning_effort:
+            template_kwargs = dict(body_dict.get("chat_template_kwargs") or {})
+            effort = body_dict.get("reasoning_effort")
+            if effort is None:
+                effort = template_kwargs.get("reasoning_effort")
+            if effort == "none":
+                body_dict.pop("reasoning_effort", None)
+                template_kwargs.pop("reasoning_effort", None)
+                body_dict["chat_template_kwargs"] = {**template_kwargs, "enable_thinking": False}
         self._validate_single_choice_token_request(body_dict)
         if self._external_capture_handler is not None:
             body_dict = self._external_capture_handler.prepare_request(body_dict)
@@ -1755,10 +1935,13 @@ class VLLMModel(SimpleResponsesAPIModel):
         Every request carries the ``nemo_rl:gym:`` annotation. Without capture, it holds the last echoed
         turn's tokens as ``required_prefix_token_ids``, which NeMo RL's native server derives from the
         messages itself. A capture call resolves its prefix from staging, and the capture handler has
-        already added its ``ng_capture``. The echoed token fields, which the frontend also rejects, are
-        then stripped from the messages.
+        already added its ``ng_capture``. A request ``priority`` (``priority_by_turn``'s, or one set in
+        ``extra_body``) moves into the annotation too, and NeMo RL's chat engine hands it to the engine.
+        The echoed token fields, which the frontend also rejects, are then stripped from the messages.
         """
         extras = {}
+        if "priority" in body_dict:
+            extras["priority"] = body_dict.pop("priority")
         if self._external_capture_handler is None:
             for message_dict in reversed(body_dict.get("messages") or []):
                 if "prompt_token_ids" in message_dict:
@@ -1836,8 +2019,13 @@ class VLLMModel(SimpleResponsesAPIModel):
             metadata.pop("audio_path", None)
         elif metadata.get("audio_paths"):
             paths = metadata["audio_paths"]
-            if not isinstance(paths, list):
-                raise ValueError(f"metadata.audio_paths must be a list, got {type(paths).__name__}.")
+            if isinstance(paths, str):
+                try:
+                    paths = json.loads(paths)
+                except json.JSONDecodeError as error:
+                    raise ValueError("metadata.audio_paths must be a list or JSON-encoded list of paths") from error
+            if not isinstance(paths, list) or not paths or any(not isinstance(p, str) or not p for p in paths):
+                raise ValueError("metadata.audio_paths must be a nonempty list of path strings")
             audio_urls.extend(self._resolve_audio_path_to_url(p) for p in paths)
             metadata.pop("audio_paths", None)
         elif "audio_ref" in metadata:
@@ -1976,6 +2164,14 @@ class VLLMModel(SimpleResponsesAPIModel):
                 100.0 * supplied / eligible,
                 total,
             )
+
+    def _separate_chat_reasoning(self, request: Request | None) -> bool:
+        # Responses uses the same engine call, but its converter expects inline reasoning.
+        return (
+            self.config.separate_reasoning_in_chat_replies
+            and request is not None
+            and getattr(request.scope.get("route"), "path", None) == "/v1/chat/completions"
+        )
 
     async def _prepare_chat_request(
         self, request: Request, body: NeMoGymChatCompletionCreateParamsNonStreaming
@@ -2184,7 +2380,18 @@ class VLLMModel(SimpleResponsesAPIModel):
                 },
             )
         self._verify_generation_prefix(body_dict, chat_completion_dict)
-        if self.config.uses_reasoning_parser:
+        if self._separate_chat_reasoning(request):
+            for choice in chat_completion_dict["choices"]:
+                message = choice["message"]
+                alias = message.pop("reasoning", None)
+                if body_dict.get("continue_final_message"):
+                    # The engine may report the continuation of an assistant prefix as reasoning.
+                    continuation = message.pop("reasoning_content", None) or alias
+                    if continuation:
+                        message["content"] = continuation + (message.get("content") or "")
+                elif alias and not message.get("reasoning_content"):
+                    message["reasoning_content"] = alias
+        elif self.config.uses_reasoning_parser:
             # See the TODO wrt reasoning_content above
             reasoning_content = choice_dict["message"].get("reasoning_content") or choice_dict["message"].get(
                 "reasoning"
@@ -2405,7 +2612,17 @@ class VLLMModel(SimpleResponsesAPIModel):
     @classmethod
     def _get_tokenize_chat_body(cls, body_dict: Dict[str, Any]) -> Dict[str, Any]:
         """Keep every known prompt-affecting field aligned with generation."""
-        return {field: body_dict[field] for field in cls._TOKENIZE_CHAT_FIELDS if field in body_dict}
+        tokenize_body = {field: body_dict[field] for field in cls._TOKENIZE_CHAT_FIELDS if field in body_dict}
+        # vLLM's /tokenize, unlike chat completions, keeps `tool_calls` of a `content: None` assistant message as a
+        # lazy iterator that tokenizers which deep-copy the messages reject (HTTP 400). An omitted field renders the same.
+        if isinstance(tokenize_body.get("messages"), list):
+            tokenize_body["messages"] = [
+                {key: value for key, value in message.items() if value is not None}
+                if isinstance(message, dict)
+                else message
+                for message in tokenize_body["messages"]
+            ]
+        return tokenize_body
 
     def _validate_single_choice_token_request(self, body_dict: Dict[str, Any]) -> None:
         context = current_capture_context()
@@ -2705,6 +2922,8 @@ class VLLMModel(SimpleResponsesAPIModel):
                 # A null request limit is unset; /v1/completions would turn it into its 16-token default.
                 out.pop("max_tokens", None)
             out = extra_body | out
+        if self.config.priority_by_turn:
+            out.setdefault("priority", turn_priority(chat_body_dict.get("messages") or []))
 
         if self.config.return_token_id_information:
             # Prefer vLLM's inline prompt and generation token IDs. Keep the

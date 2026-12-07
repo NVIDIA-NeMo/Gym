@@ -45,6 +45,7 @@ from nemo_gym.sandbox import (
     resolve_provider_config,
     resolve_provider_metadata,
 )
+from nemo_gym.sandbox.utils import rewrite_image
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseSeedSessionResponse,
@@ -250,6 +251,9 @@ EOF""",
     ],
 }
 
+# The task scripts a patch may change: shell scripts and the Python test files they run.
+_PATCHED_SCRIPT_SUFFIXES = (".sh", ".py")
+
 TEST_SH_PATCHES = {
     # Agent installs without recommends can leave curl present but its CA bundle
     # absent. Install the verifier's HTTPS dependency explicitly at grading time.
@@ -270,6 +274,12 @@ TEST_SH_PATCHES = {
     ],
     "terminal-bench/mteb-retrieve": [
         ("-w mteb==1.36.8", "-w mteb==1.36.8 --index https://download.pytorch.org/whl/cpu"),
+    ],
+    # The test moves the reference binary from /app to /tmp. os.rename fails with EXDEV where /tmp is a separate
+    # mount; shutil.move copies across mounts and renames on the same one.
+    "terminal-bench/path-tracing-reverse": [
+        ("import os\n", "import os\nimport shutil\n"),
+        ('os.rename("mystery", "/tmp/mystery")', 'shutil.move("mystery", "/tmp/mystery")'),
     ],
 }
 
@@ -363,8 +373,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
     async def _stop_session_sandbox(self, session_id: str) -> None:
         sandbox = self._session_id_to_sandbox.get(session_id)
         if sandbox is not None:
-            async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                await sandbox.stop()
+            await sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
             # Keep ownership when stop fails so close can retry.
             self._session_id_to_sandbox.pop(session_id, None)
 
@@ -420,7 +429,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         )
 
         eval_sandbox_spec = SandboxSpec(
-            image=verify_request.docker_image,
+            image=rewrite_image(verify_request.docker_image, self.config.sandbox_config.get("image_rewrites", [])),
             ttl_s=self.config.sandbox_config.get("ttl_s", None),
             ready_timeout_s=self.config.sandbox_config.get("ready_timeout_s", None),
             workdir=None,  # Default to container's WORKDIR
@@ -546,7 +555,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
         patches: Dict[str, List[Tuple[str, str]]],
         unmatched: set[str],
     ):
-        if task_name not in patches or local_fpath.suffix != ".sh":
+        if task_name not in patches or local_fpath.suffix not in _PATCHED_SCRIPT_SUFFIXES:
             yield local_fpath
             return
 
@@ -556,7 +565,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 unmatched.discard(old)
                 content = content.replace(old, new)
 
-        with NamedTemporaryFile(mode="w+", suffix=".sh", delete_on_close=False) as temp_file:
+        with NamedTemporaryFile(mode="w+", suffix=local_fpath.suffix, delete_on_close=False) as temp_file:
             temp_file.write(content)
             temp_file.flush()
 
@@ -596,7 +605,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
 
         if unmatched:
             print(
-                f"WARNING: {task_name}: patches matched no .sh file under {local_dirpath}; the task scripts may have "
+                f"WARNING: {task_name}: patches matched no script under {local_dirpath}; the task scripts may have "
                 f"changed, so these repairs were not applied. Unmatched: {sorted(unmatched)}",
                 file=stderr,
             )
@@ -673,8 +682,7 @@ class TerminalBench21ResourcesServer(SimpleResourcesServer):
                 return await self._verify_sandbox(eval_sandbox, body, golden_patch_output=golden_patch_output)
             finally:
                 try:
-                    async with asyncio.timeout(self.config.session_close_timeout_seconds):
-                        await eval_sandbox.stop()
+                    await eval_sandbox.stop(timeout_s=self.config.session_close_timeout_seconds)
                 except Exception:
                     LOG.exception("Failed to stop Terminal-Bench golden-patch sandbox")
         return await self._verify_sandbox(self._session_id_to_sandbox[request.session[SESSION_ID_KEY]], body)

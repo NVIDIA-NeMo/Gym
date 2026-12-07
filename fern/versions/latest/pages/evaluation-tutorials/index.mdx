@@ -16,12 +16,24 @@ Choose benchmark and suite repeat counts from SD inputs, inspect expected report
 Run the EvalPlus coding benchmark and inspect rollout and aggregate metric outputs.
 </Card>
 
+<Card title="Evaluate MCP-Atlas" href="/main/tutorials/evaluation-tutorials/mcp-atlas">
+Prepare the public tasks, configure service accounts and inspect claim coverage. Includes current catalog and sandbox limitations.
+</Card>
+
 <Card title="Evaluate Visual Coding with OpenCode" href="/tutorials/evaluation-tutorials/visual-coding-opencode">
 Run BabyVision with OpenCode in a sandbox session that has a Python image toolkit, graded by a GPT judge.
 </Card>
 
+<Card title="Evaluate Agentic UI Generation" href="/tutorials/evaluation-tutorials/ui-generation-agentic">
+Have a coding harness write one UI file in a sandbox, then build it in a clean template and judge it.
+</Card>
+
 <Card title="Run Multi-Turn User Simulation with NeMo User Sim" href="/tutorials/evaluation-tutorials/nemo-user-sim-rollout-collection">
 Generate one validation task per probe, then inspect a multi-turn conversation and score.
+</Card>
+
+<Card title="Evaluate Prefix pass@K (SWE and AutomationBench)" href="https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/prefix_pass_k/README.md">
+Replay a captured trajectory to its decisive turn, let a base checkpoint finish it, and read pass@1 against pass@K. Covers SWE-bench Verified, DeepSWE, SWE-bench Pro and AutomationBench, which runs on `single_agent_turn_legacy` and passes at reward 1.
 </Card>
 
 <Card title="Evaluate WebVoyager" href="https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/webvoyager/README.md">

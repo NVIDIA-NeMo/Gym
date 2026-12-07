@@ -58,6 +58,16 @@ receipts and analysis all remain private. Keep capture/output directories outsid
 Git; they contain the input traces. Leave `upload_rollouts` disabled. Published
 code or review evidence may contain synthetic cases and aggregate statistics only.
 
+The adaptive driver writes its result files (`rollouts.jsonl`, its summary, run
+record, aggregate metrics, `resolved-config.yaml` and
+`rollouts_materialized_inputs.jsonl`) readable by their owner only. When other
+accounts must read a run, for example to validate it, set the Resources Server's
+`output_permissions: umask`: the process umask then decides who else can read
+those files; only the owner can write them. A new output directory follows the
+umask as well, and an existing one keeps its permissions. Receipts and the judge cache
+stay private. Choose a umask and a parent directory that admit only people
+cleared for the input traces.
+
 ## Measurement contract
 
 The policy receives the exact frozen single-user-message wrapper containing the
@@ -72,8 +82,19 @@ synthetic prompt is separately identified and is only for plumbing checks;
 it does not replace the benchmark's prompt or establish judge quality. Original
 source hashes remain distinct from public packaging hashes.
 All checks passing yields reward 1; an established violation yields reward 0.
-Exhausted delivery attempts or unresolved delivered reviews are unscored with
-`mask_sample: true`, a failure kind and a reason. The numeric placeholder is
+In the adaptive profile, a task whose every scheduled attempt the model answered
+without completing one (a length stop, repetition, an empty or reasoning-only
+answer, or a tool call, which the request never offers) also yields reward 0:
+it is a scored failure of all its checks with
+reason `no_complete_model_delivery`, it is never judged, and the summary counts
+such tasks as `undelivered`. A task with an attempt the model did not end itself
+(a provider or transport error, a generation the provider cancelled or filtered,
+a request refused before generation, such as one beyond the context window, or,
+with `raw_receipt.yaml`, a reply that ends in a finish reason other than `stop`,
+`length`, `repetition`, `tool_calls` or `function_call`) and an unresolved
+delivered review are unscored with `mask_sample: true`, a failure kind and a
+reason. The native profile makes one attempt and leaves an incomplete answer
+unscored. The numeric placeholder is
 excluded from quality metrics. Set an approved judge model and endpoint through
 `AGENTIC_IF_JUDGE_MODEL` and `AGENTIC_IF_JUDGE_ENDPOINT`; credentials come from
 `AGENTIC_IF_JUDGE_API_KEY`. The reasoning setting is medium. A model or settings
@@ -92,9 +113,12 @@ Advance only after incomplete delivery. Keep the first complete answer regardles
 of its grade. Judge recovery never regenerates that answer. Two HTTP 2xx judge
 deliveries are allowed across resumes, with bounded transport retries and the
 existing timeouts. Malformed reviews consume that budget; failed connections and
-non-2xx judge responses do not. Those infrastructure failures stop the run so the
-operator can fix the service or credentials and explicitly resume the saved
-answer. Received non-2xx headers allow this recovery even if the error body is
+non-2xx judge responses do not. HTTP 401 or 403 stops admission until an operator fixes the judge credentials.
+Other retryable judge transport failures defer only the affected
+task: `/verify` answers 503 with the judge's HTTP status, the other tasks keep
+running, their rows are published, and the run then fails so a resume judges the
+saved answer again. An auto-resume job chain does that resume itself, one infra
+retry per follow-up job. Received non-2xx headers allow this recovery even if the error body is
 truncated. Interrupted 2xx bodies and requests without a known delivery outcome
 still require reconciliation. After two delivered reviews, unresolved scoring
 stays unscored. Judge endpoint, model and credential presence are checked before
@@ -112,8 +136,8 @@ endpoint that honors vLLM chat-template kwargs; an endpoint accepting the JSON
 alone does not establish that it applied maximum effort.
 
 Every run fingerprints model settings, source bytes and dependencies. Resume
-requires matching settings and rejects ambiguous in-flight receipts. A rejected
-resume preserves the saved output and reports. Use a new run directory for changed
+requires matching settings and rejects ambiguous in-flight receipts. A resume that
+stops before reaching every task preserves the saved output and reports. Use a new run directory for changed
 settings. Historical grades and recovery waves
 remain historical; this adaptive protocol does not reproduce them.
 The runtime identity records the running Gym revision and hashes its agent/core
@@ -138,22 +162,22 @@ It cannot generate a missing cached judgement. Both execution
 profiles reject judge receipt directories inside Git.
 
 The adaptive driver saves the actual resolved configuration beside the output
-as `resolved-config.yaml`, with secrets masked and private permissions. Resume
+as `resolved-config.yaml`, with secrets masked and the result files' permissions. Resume
 preserves that original snapshot, including when changed settings are rejected.
 Keep it with `.run.json`: Gym's generic redactor also masks token-named budget
 fields, whose fixed schedule remains in the run fingerprint and this contract.
 
 Before dispatch, the driver atomically saves the selected logical task inventory
-as `rollouts_materialized_inputs.jsonl` beside the output, with private
-permissions. Adaptive delivery attempts do not add inventory rows. Health reports
+as `rollouts_materialized_inputs.jsonl` beside the output, with the result
+files' permissions. Adaptive delivery attempts do not add inventory rows. Health reports
 use this inventory for expected and missing counts; the benchmark summary still
 uses the full declared dataset denominator. Resume requires the identical saved
 inventory and never replaces it. Older runs without one require a new run directory.
 
 `rollouts.summary.json` reports both views, subtype overlap, expected tasks,
-pass/fail/unscored counts and coverage. `rollouts_aggregate_metrics.json` exposes
+pass/fail/unscored counts, the `undelivered` count among the fails and coverage. `rollouts_aggregate_metrics.json` exposes
 `composite/complete_accuracy`, which stays null until every declared task has a
-valid grade. The driver calls the Resources Server's standard aggregation
+valid grade or is an undelivered failure. The driver calls the Resources Server's standard aggregation
 endpoint and saves Gym's task/repeat metrics, baseline statistics and environment
 identity alongside the benchmark metrics. Native collection and reverification
 use that same endpoint, including masked and unattempted tasks. Never substitute

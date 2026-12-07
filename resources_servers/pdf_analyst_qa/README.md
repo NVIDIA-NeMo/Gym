@@ -4,16 +4,9 @@ A training environment for answering questions about PDFs with OpenCode. The res
 
 ## Dataset integration
 
-The data pipeline supplies Gym JSONL rows, task records, document selections, and read-only PDFs. Requests must be ready for the OpenCode harness; conversion and generation metadata belong in the data pipeline.
+The data pipeline supplies Gym JSONL rows and PDFs. Requests must be ready for the OpenCode harness; conversion and generation metadata belong in the data pipeline.
 
-```text
-<dataset_root>/gym_input.jsonl
-<dataset_root>/tasks/<task_id>.json
-<dataset_root>/workspaces/<workspace_id>/documents.json
-<dataset_root>/document_store/<document_id>.pdf
-```
-
-Each row identifies its task and workspace and contains the agent's input in `responses_create_params.input`. [task_data.py](task_data.py) defines request identity and reference records; [documents.py](documents.py) defines document selections. The [example dataset](data/example_bundle/) shows the file formats.
+Each row identifies its task and contains the agent's input in `responses_create_params.input`, the reference record used for grading, and the PDFs the agent may read with their checksums. [task_data.py](task_data.py) defines the row format. The [example dataset](data/example/) shows the file formats.
 
 Supply a dataset YAML that includes the shared [environment config](../../environments/pdf_analyst_qa/config.yaml):
 
@@ -21,7 +14,6 @@ Supply a dataset YAML that includes the shared [environment config](../../enviro
 config_paths:
 - environments/pdf_analyst_qa/config.yaml
 
-pdf_analyst_qa_dataset_root: /path/to/dataset
 pdf_analyst_qa_document_prefix: my-dataset
 
 pdf_analyst_qa_agent:
@@ -34,19 +26,13 @@ pdf_analyst_qa_agent:
         license: <dataset-license>
 ```
 
-Keep the dataset outside the source tree. Copy its `document_store/` to the configured bucket prefix. The dataset root points to the corresponding local directory on the resources server.
+Keep the dataset outside the source tree. Copy its PDFs to the configured bucket prefix, so that the document paths in the rows resolve under it.
 
 Start Gym with `gym env start --config /path/to/dataset.yaml`. Configure the policy model through Gym's model server and keep training recipes in the training framework.
 
 ## Included example
 
-[example.yaml](../../environments/pdf_analyst_qa/example.yaml) uses the manually authored example bundled with this repository. Copy it to the runtime location specified by that YAML:
-
-```bash
-python -m environments.pdf_analyst_qa.prepare_example --output-root /tmp/pdf-analyst-qa-example
-```
-
-The helper copies the files and makes the PDFs read-only. Publish the copied `document_store/` under the example's bucket prefix, then run `gym env start --config environments/pdf_analyst_qa/example.yaml`.
+[example.yaml](../../environments/pdf_analyst_qa/example.yaml) uses the manually authored example bundled with this repository. Publish its [document_store/](data/example/document_store/) under the example's bucket prefix, then run `gym env start --config environments/pdf_analyst_qa/example.yaml`.
 
 ## Sandbox setup
 
@@ -79,6 +65,25 @@ python -m environments.pdf_analyst_qa.check_sandbox \
   --image "$PDF_ANALYST_QA_DOCUMENT_IMAGE" \
   --model-url <model-server-url>
 ```
+
+## Pi
+
+[pi.yaml](../../environments/pdf_analyst_qa/pi.yaml) runs the same resources server, sandbox and verifier with the stock Pi harness in place of OpenCode, under the same limits: 8 episodes at once, 3000 s per task, a 262144-token context, 8192 output tokens per model call, image input and no compaction. Pi has no step limit. From its 60th step, OpenCode asks the model for a text answer, though it still offers its tools. Pi never asks, so a Pi run that keeps calling tools ends only at the task timeout or when its context is full.
+
+In the dataset YAML, include `environments/pdf_analyst_qa/pi.yaml` instead of `config.yaml` and declare the dataset on `pdf_analyst_qa_pi_agent.responses_api_agents.pi_agent`. [pi_example.yaml](../../environments/pdf_analyst_qa/pi_example.yaml) does so for the included example. Prepare the rows again with this YAML: a prepared row names the agent that declared its dataset in `task_source`, so a Pi run refuses rows prepared with `config.yaml`.
+
+The sandbox reaches only the model server, so it cannot download Pi. Build the image with the Pi runtime on the OfficeQA document tools image; it keeps the root image user:
+
+```bash
+docker build -f resources_servers/officeqa/Containerfile -t officeqa-tools .
+docker build -f resources_servers/pdf_analyst_qa/Containerfile.pi \
+  --build-arg DOCUMENT_TOOLS_IMAGE=officeqa-tools \
+  -t pdf-analyst-qa-pi .
+```
+
+Set `PDF_ANALYST_QA_DOCUMENT_IMAGE` to that image. The two OpenCode checksums are not used.
+
+Pi rejects a request that carries `temperature`, `top_p` or `max_output_tokens`. The training framework must send its sampling values beside the task, under `_ng_model_sampling`, as current NeMo RL does; Gym applies them to Pi's model calls, with the smaller of the two output limits. A framework that writes them into the task's request cannot use this binding. This includes `gym eval run --temperature`, `--top-p` and `--max-output-tokens`. For an evaluation, set `temperature` and `top_p` in the policy Model Server's `sampling_overrides` instead.
 
 ## Verification
 

@@ -32,6 +32,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     rewrite_image,
 )
+from nemo_gym.utils import public_network_options
 from resources_servers.terminal_bench_4.compose_config import merge_patch, prebuilt_compose, resolve_compose
 from resources_servers.terminal_bench_4.task import Settings, Task, resolve_env
 
@@ -264,6 +265,13 @@ class Environment:
         if self.uses_compose and config.compose_image_configs is None:
             raise ValueError("Compose requires verified image startup metadata")
 
+    def _public_options(self, options: dict[str, Any]) -> dict[str, Any]:
+        """``options`` for a sandbox of this environment: one that declares public internet keeps it where the
+        provider would deny egress by default. Unchanged for ``no-network`` and on local Docker."""
+        if self.settings.network_mode == "no-network" or "docker" in self.provider_config:
+            return options
+        return public_network_options(resolve_provider_config(self.provider_config), options)
+
     def build_spec(self):
         settings, config = self.settings, self.config
         metadata = {
@@ -295,6 +303,8 @@ class Environment:
             options["run_args"] = [*([run_args] if isinstance(run_args, str) else run_args), "--network", "none"]
         elif settings.network_mode == "no-network":
             options["network_policy"] = {"defaultAction": "deny", "egress": []}
+        else:
+            options = self._public_options(options)
         resources = SandboxResources(
             cpu=settings.cpus,
             memory_mib=settings.memory_mb,
@@ -374,7 +384,9 @@ class Environment:
                         spec,
                         resources=SandboxResources(),
                         env={},
-                        provider_options=deepcopy(self.config.sandbox_provider_options),
+                        # Every service of a public task keeps its internet, not only main: services reach each
+                        # other, and the deployment's own restrictions still win.
+                        provider_options=self._public_options(deepcopy(self.config.sandbox_provider_options)),
                     )
                     for name in document["services"]
                 },
@@ -403,9 +415,7 @@ class Environment:
                 await self.main.start()
         if self.shared_logs is not None:
             await self.shared_logs.initialize_role(self)
-        result = await self.exec("mkdir -p /logs/agent /logs/verifier /logs/artifacts", timeout_sec=60)
-        if result.return_code:
-            raise RuntimeError(f"Failed to initialize task log directories: {result.stderr}")
+        await self.create_log_directories()
         # Published images with a build spec already contain these files.
         if (
             not self.uses_compose
@@ -416,6 +426,36 @@ class Environment:
 
             cwd = self.settings.workdir or (await self.exec("pwd")).stdout.strip()
             await upload_dir(self.main, self.environment_dir, cwd)
+
+    async def create_log_directories(self):
+        command = "mkdir -p /logs/agent /logs/verifier /logs/artifacts"
+        result = await self.exec(command, timeout_sec=60)
+        if result.return_code and self.shared_logs is None:
+            # Without the EFS helper nothing prepares /logs, and an image whose default user cannot write to `/`
+            # (the usual case on a provider that starts the sandbox as that user) fails here. Create the
+            # directories as root and hand them to the image's own user, as the helper does for the mount.
+            result = await self.create_log_directories_as_root(command, result)
+        if result.return_code:
+            raise RuntimeError(f"Failed to initialize task log directories: {result.stderr}")
+
+    async def create_log_directories_as_root(self, command, failed):
+        identity = await self.exec("id -u; id -g", timeout_sec=60)
+        try:
+            uid, gid = (int(value) for value in (identity.stdout or "").split())
+            if identity.return_code or min(uid, gid) < 0:
+                raise ValueError("Invalid workload identity")
+        except (TypeError, ValueError):
+            return failed
+        owned = "/logs /logs/agent /logs/verifier /logs/artifacts"
+        try:
+            root = await self.exec(
+                f"{command} && chown {uid}:{gid} {owned} && chmod 755 /logs", timeout_sec=60, user="root"
+            )
+        except ValueError:
+            # Some providers raise instead of reporting a failure when asked to switch users.
+            return failed
+        # A sandbox that cannot switch users reports a failure here: keep the original error then.
+        return root if not root.return_code else failed
 
     def sandbox(self, service=None):
         if service not in (None, "main"):

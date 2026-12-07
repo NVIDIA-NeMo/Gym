@@ -18,7 +18,9 @@
 The rollout replays the captured turns 1..T-1 into a fresh task container — the
 assistant text verbatim, each action re-executed so the repo reaches the state
 the trajectory was in — and from turn T the candidate model drives the agent to
-finish. The resources server scores whatever patch results, so K rollouts of one
+finish. With `handover: midpoint` the candidate takes over part way to T instead (halfway
+by default; see `handover_fraction`).
+The resources server scores whatever patch results, so K rollouts of one
 row give mean reward (n_pass/K) and true pass@K (n_pass >= 1) from Gym's own
 `num_repeats` aggregation.
 
@@ -29,12 +31,24 @@ observation back) or function calling (`bash` tool calls, a JSON observation
 per call), with a sentinel echo to submit. The loop is small; the part that
 must not drift is the *wire* — see `ACTION_FENCE`, `render_observation` and
 `render_tool_observation`, which mirror the captured harness exactly.
+
+With `tool_executor: resources_server` the same loop drives an environment
+whose state lives in the resources server rather than in a container
+(AutomationBench). That executor runs in an agent session, behind an
+Environment Server such as `single_agent_turn_legacy`: the Environment Server
+seeds the resources session, grants this agent its tools (`direct_http`) and
+the row's prefix (`agent_context`), and verifies and closes the session after
+the turn. Every call, replayed or generated, goes to the grant's
+`POST /<tool name>`, and its text comes back as the tool turn.
 """
 
 import asyncio
 import json
+import math
 import re
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 from shlex import quote
 from time import monotonic, time
 from traceback import format_exc
@@ -42,16 +56,25 @@ from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from aiohttp import ClientConnectionError, ClientResponseError
-from fastapi import Request
+from fastapi import HTTPException, Request
 from omegaconf import OmegaConf
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
+from nemo_gym.agents import (
+    AgentCloseSessionResponse,
+    AgentSeedRejectedError,
+    AgentSeedSessionRequest,
+    AgentSessionConflictError,
+    AgentSessionState,
+    resolve_agent_context_artifact,
+)
 from nemo_gym.base_resources_server import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse
 from nemo_gym.base_responses_api_agent import (
     BaseResponsesAPIAgentConfig,
     Body,
     SimpleResponsesAPIAgent,
 )
+from nemo_gym.client import request as http_request
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     GIT_WORKTREE_COMMIT_REJECTED,
@@ -78,6 +101,7 @@ from nemo_gym.openai_utils import (
 )
 from nemo_gym.sandbox import AsyncSandbox, create_provider, sandbox_failure
 from nemo_gym.sandbox.config import resolve_provider_config
+from nemo_gym.server_runtime import TOOL_CALL_ID_HEADER, AgentContextArtifact, DirectHTTPToolAccess
 from nemo_gym.server_utils import (
     SESSION_ID_KEY,
     get_response_json,
@@ -100,6 +124,11 @@ SUBMIT_SENTINEL = "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"
 # max_tokens alone exceeds the window is a config error and must still raise --
 # vLLM words that one without "context length".
 CONTEXT_OVERFLOW = re.compile(r"context length", re.IGNORECASE)
+
+# A chat model server folds a reasoning model's thinking into the reply as a
+# leading <think> block. The harness keeps only the reply -- mini stores
+# `content` and never `reasoning_content` -- so relay mode drops the block.
+THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 
 # `offline` points the sandbox's resolver at a port nothing listens on, so every
 # lookup fails at once, as it does in a container with no network.
@@ -213,11 +242,12 @@ def render_tool_observation(returncode: Any, output: str, exception_info: Option
 
 
 def tool_call_error_observation() -> str:
-    """The function-calling harness's reply to a captured turn with no tool call.
+    """The function-calling harness's reply to a turn with no tool call.
 
-    Only replay uses it. A LIVE generation with no usable call is never answered:
-    the reference bridge returns a 502 and mini retries the identical request, so
-    the failure costs its forward and leaves the transcript untouched.
+    Replay uses it for captured turns, and relay mode for live ones. Through the
+    base-model bridge a live generation with no usable call is never answered:
+    the bridge returns a 502 and mini retries the identical request, so the
+    failure costs its forward and leaves the transcript untouched.
     """
     return (
         "Tool call error:\n\n"
@@ -277,6 +307,55 @@ def tool_call_commands(tool_calls: Optional[List[Dict[str, Any]]]) -> List[tuple
         if isinstance(command, str) and command.strip():
             pairs.append((call.get("id") or "", command))
     return pairs
+
+
+def tool_call_requests(tool_calls: Optional[List[Dict[str, Any]]]) -> List[tuple]:
+    """(call_id, tool name, arguments) for every named call, in order, for `tool_executor: resources_server`.
+
+    Unlike `tool_call_commands`, no call is filtered by tool or argument shape: the resources server answers an
+    unknown tool or malformed arguments with error text, as the captured harness did, and that answer is part of
+    the transcript. Arguments that are a JSON string are decoded; anything else is sent as it is. Blank placeholder
+    entries some gateways leave in the array are skipped.
+    """
+    requests = []
+    for call in tool_calls or []:
+        function = call.get("function") or {}
+        name = (function.get("name") or "").strip()
+        if not name:
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                pass
+        requests.append((call.get("id") or "", name, arguments))
+    return requests
+
+
+def function_calling_spec_problem(spec: Any) -> Optional[str]:
+    """What is wrong with a function-calling `prefix_pass_k` block an agent session would replay, or None.
+
+    Each step of `prefix`, `target` and `suffix` needs a list of tool calls, each with a function name, and as many
+    captured observations, if it carries them, as it has calls.
+    """
+    if not isinstance(spec, dict):
+        return "the prefix_pass_k block is not an object"
+    prefix, suffix, target = spec.get("prefix", []), spec.get("suffix", []), spec.get("target", {})
+    if not isinstance(prefix, list) or not isinstance(suffix, list) or not isinstance(target, dict):
+        return "prefix and suffix must be lists of steps, target a step"
+    for where, step in [*(("prefix", s) for s in prefix), ("target", target), *(("suffix", s) for s in suffix)]:
+        if where == "target" and not step:
+            continue
+        calls = step.get("tool_calls") if isinstance(step, dict) else None
+        if not isinstance(calls, list) or not all(
+            isinstance(call, dict) and isinstance((call.get("function") or {}).get("name"), str) for call in calls
+        ):
+            return f"a {where} step has no list of named tool calls"
+        observations = step.get("captured_observations")
+        if observations is not None and (not isinstance(observations, list) or len(observations) != len(calls)):
+            return f"a {where} step's captured_observations do not pair with its tool calls"
+    return None
 
 
 def _default_commit_outcome_policy() -> StageOutcomePolicyConfig:
@@ -342,9 +421,25 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     # is the traces' native message shape.
     wire: Literal["backticks", "function_calling"] = "backticks"
 
+    # Where actions run. sandbox: bash in the task container the resources
+    # server creates (the SWE pools), from this agent's own `/run`.
+    # resources_server: each tool call is sent to `POST /<tool name>` of the
+    # tool grant an Environment Server seeds this agent's session with, for
+    # environments that hold their state in the resources server
+    # (AutomationBench). It runs only in agent sessions, needs the
+    # function_calling wire, and none of the sandbox or git options apply.
+    tool_executor: Literal["sandbox", "resources_server"] = "sandbox"
+
+    # The directory the `prefix_pass_k` artifact of a session's agent_context is
+    # named under: one JSON file per row, holding the row's `prefix_pass_k`
+    # block. A relative path is taken from the Gym root. Required by agent
+    # sessions; prefixes run to hundreds of KB, past agent_context's inline limit.
+    agent_context_root: Optional[str] = None
+
     # Only the provider is needed: the container is created by the resources
-    # server and this agent attaches to the handle it returns.
-    sandbox_provider: str
+    # server and this agent attaches to the handle it returns. Required with
+    # `tool_executor: sandbox`.
+    sandbox_provider: Optional[str] = None
 
     # Exported before every replayed command. SWE-bench images run Python under
     # conda, and `Path.read_text()` uses the locale's preferred encoding: with no
@@ -362,13 +457,44 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     interpreter: Optional[List[str]] = None
 
     # Turns the candidate may take after the handover. The reference arms use 3:
-    # the decisive turn plus a little room to recover from a format error.
-    max_forwards: int = 3
+    # the decisive turn plus a little room to recover from a format error. None
+    # takes each row's own `prefix_pass_k.max_forwards`, for pools whose budget
+    # depends on how much of the trajectory remains; 0 is the contamination
+    # screen (the prefix alone must not resolve the task).
+    max_forwards: Optional[int] = 3
     step_timeout: int = 60
+
+    # Where the candidate takes over. "target": at the decisive turn T, after
+    # replaying turns 1..T-1 (the base arms). "midpoint": part way from the first
+    # turn to T, after replaying only turns 1..floor(handover_fraction * (T-1)),
+    # so the candidate must find the decisive edit itself. A model that follows instructions needs
+    # no hand-off at the very turn that resolves the task. The turns the
+    # candidate now covers are added to its budget, so `max_forwards` keeps its
+    # meaning: the room left once it reaches turn T.
+    handover: Literal["target", "midpoint"] = "target"
+    # How far toward T the "midpoint" handover sits: 0.5 is halfway.
+    handover_fraction: float = Field(default=0.5, gt=0, lt=1)
+    # A fixed number of turns after the handover for every row, in place of the
+    # budget above. The post-trained arms use one per benchmark: the 90th
+    # percentile of the midpoint budget over that benchmark's rows.
+    forward_budget: Optional[int] = None
+
+    # What a forward with no usable call costs. resample: the forward is spent
+    # and the next one sees the same transcript (the SWE reference bridge).
+    # stop: the candidate's turn ends, as a verifiers-style harness ends a
+    # rollout on a turn without tool calls.
+    on_unparsed_forward: Literal["resample", "stop"] = "resample"
+
+    # Replay the captured assistant text of function-calling prefix turns next
+    # to their calls. Off keeps `content: None`, as the SWE traces were
+    # replayed; the model server decides whether the text reaches the prompt.
+    replay_assistant_text: bool = False
 
     # Gold check: replay 1..T INCLUSIVE and take no model turns, which must
     # reproduce the trajectory's resolving patch. Run this before trusting any
     # score — a pass@K of 0 is more often a broken replay than a weak model.
+    # Rows whose decisive turn is not the resolving one carry the rest of the
+    # trajectory as `prefix_pass_k.suffix`, which is replayed after it.
     replay_through_target: bool = False
 
     # Commit the working tree before verification. DeepSWE v1.1 grading reads
@@ -404,7 +530,36 @@ class PrefixPassKAgentConfig(BaseResponsesAPIAgentConfig):
     # localhost and the exec channel keep working.
     offline: bool = False
 
+    # Post-trained candidates. The reference sent base checkpoints through its
+    # base-model bridge (rendered transcript, steer, prefill), but relayed mini's
+    # own request to a post-trained model unchanged. Relay mode does the same:
+    # the tool schema rides in each function-calling request, and a reply with
+    # no usable tool call is answered with mini's tool-call error and kept in
+    # the transcript, as mini keeps it, instead of being resampled -- the
+    # bridge's 502-and-retry has no counterpart on the relay path. Pair it with
+    # a chat model server (see benchmarks/prefix_pass_k/post_trained_model.yaml).
+    relay: bool = False
+    # The tool schema relay mode sends on the function-calling wire: a JSON array
+    # of OpenAI tool definitions, as base_model's `tool_definitions_json`.
+    tool_definitions_json: Optional[str] = None
+
     debug: bool = False
+
+    @model_validator(mode="after")
+    def check_tool_executor(self) -> "PrefixPassKAgentConfig":
+        if self.tool_executor == "sandbox" and not self.sandbox_provider:
+            raise ValueError("tool_executor: sandbox needs a sandbox_provider")
+        if self.tool_executor == "resources_server":
+            if self.wire != "function_calling":
+                raise ValueError("tool_executor: resources_server needs wire: function_calling")
+            sandbox_only = [
+                name
+                for name in ("commit_worktree", "uncommit_worktree", "record_git_state", "offline")
+                if getattr(self, name)
+            ]
+            if sandbox_only:
+                raise ValueError(f"{', '.join(sandbox_only)} need tool_executor: sandbox")
+        return self
 
 
 class PrefixPassKRunRequest(BaseRunRequest):
@@ -433,13 +588,170 @@ class SandboxExecError(Exception):
         self.failure_kind = failure_kind
 
 
+# The resources server's own POST routes share the path space of its tools. A tool call must never reach them:
+# `/seed_session` with the session's cookies would replace the task's state, and `/verify` would end the session.
+RESERVED_TOOL_NAMES = frozenset({"seed_session", "verify", "close_session", "aggregate_metrics", "mcp", "run"})
+# The alphabet of function names. Anything else (a slash, a dot segment, percent-encoding, a query) could address
+# another path than `/<tool name>`.
+TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+# The Gym checkout this agent runs from; a relative `agent_context_root` is taken from here.
+GYM_ROOT = Path(__file__).resolve().parents[2]
+
+
+class ResourcesServerTools:
+    """The episode's tools on the resources server, through the session's `direct_http` grant.
+
+    `tool_executor: resources_server` passes one of these wherever the sandbox
+    executor passes its container. Every reply the server gives, whatever its
+    status, is the tool turn the model reads, as `simple_agent` hands it over:
+    an unknown tool or bad arguments are the model's mistake to see. A lost
+    session answers 404 too, and the Environment Server's `/verify` masks its
+    sample. A call the server never answers (a broken connection) raises
+    SandboxExecError: the call may already have changed the state, so it is
+    never sent twice, and the attempt fails rather than being scored.
+
+    A name that is not a tool's (one of the server's own routes, or not a
+    function name at all) is not sent: the model reads an error as the tool
+    turn, as it does for an unknown tool.
+
+    The Environment Server owns the session: it seeded it before this agent's
+    turn, and it verifies and closes it after, whatever ended the turn.
+    """
+
+    def __init__(self, access: DirectHTTPToolAccess, *, send: Any = None) -> None:
+        self.base_url = str(access.base_url).rstrip("/")
+        self.headers = dict(access.headers)
+        self.cookies = dict(access.cookies)
+        # Tests replace the HTTP client.
+        self._send = send or http_request
+
+    async def call(self, name: str, arguments: Any, call_id: str = "") -> str:
+        if name in RESERVED_TOOL_NAMES or not TOOL_NAME.fullmatch(name):
+            return f"Tool {name!r} does not exist."
+        headers = self.headers | ({TOOL_CALL_ID_HEADER: call_id} if call_id else {})
+        try:
+            # A tool call can change the session's state, so a connection dropped after the request was sent is
+            # not resent: the first copy may have run. A connection that was never made is still retried.
+            response = await self._send(
+                method="POST",
+                url=f"{self.base_url}/{name}",
+                json=arguments,
+                cookies=self.cookies,
+                headers=headers,
+                _internal=True,
+                _resend_after_disconnect=False,
+            )
+            body = (await response.content.read()).decode()
+        except Exception as exc:
+            print("prefix_pass_k: tool call failed", format_exc(), file=sys.stderr)
+            kind = (
+                TRANSPORT_PEER_DROP if isinstance(exc, (ConnectionError, ClientConnectionError)) else AGENT_RUN_ERROR
+            )
+            raise SandboxExecError(kind, f"tool call {name} failed: {type(exc).__name__}: {exc}"[:500]) from exc
+        # The session's cookies travel on, as simple_agent keeps them, and go back to the Environment Server at close.
+        self.cookies.update(
+            {str(key): str(getattr(value, "value", value)) for key, value in (response.cookies or {}).items()}
+        )
+        return body
+
+    async def stop(self) -> None:
+        """There is no container to stop, and the session is the Environment Server's to close."""
+
+
+class PrefixPassKContext(BaseModel):
+    """The agent_context a session is seeded with: the row's prefix, as a file under `agent_context_root`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Optional so that a seed without it reaches the agent's own refusals, a lent sandbox's first.
+    prefix_pass_k: Optional[AgentContextArtifact] = None
+
+
+@dataclass
+class PrefixPassKSession(AgentSessionState):
+    tools: ResourcesServerTools
+    # The row's `prefix_pass_k` block, read from the seed's artifact.
+    spec: Dict[str, Any]
+    # The budget, checked at seed so a malformed row is refused before any model call.
+    max_forwards: int
+    activated: bool = False
+
+
 class PrefixPassKAgent(SimpleResponsesAPIAgent):
     config: PrefixPassKAgentConfig
+
+    agent_context_model = PrefixPassKContext
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         self._session_id_to_sandbox: Dict[str, AsyncSandbox] = {}
         self._session_id_to_stats: Dict[str, Dict[str, Any]] = {}
+
+    def multiple_workers_unsupported_reason(self) -> Optional[str]:
+        return "the agent keeps each rollout's sandbox and stats in process"
+
+    def _max_forwards(self, spec: Dict[str, Any]) -> int:
+        """The candidate's budget: the configured one, or with `max_forwards: null` the row's own."""
+        if self.config.max_forwards is not None:
+            return self.config.max_forwards
+        if spec.get("max_forwards") is None:
+            raise ValueError("max_forwards is None, so every row needs prefix_pass_k.max_forwards")
+        try:
+            # The config field's own validation: 3 and 3.0 are budgets, 1.9 is not.
+            return TypeAdapter(int).validate_python(spec["max_forwards"])
+        except ValidationError as error:
+            raise ValueError(f"prefix_pass_k.max_forwards must be an integer, got {spec['max_forwards']!r}") from error
+
+    async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> PrefixPassKSession:
+        """Take the episode's tool grant and the row's prefix; refuse (422) a seed this agent cannot run."""
+        # Checked first, so a lent sandbox gets this refusal whatever the executor.
+        if body.sandbox_access is not None:
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent does not support sandbox access: its agent sessions run tools through the "
+                "resources server's grant"
+            )
+        if self.config.tool_executor != "resources_server":
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent serves agent sessions only with tool_executor: resources_server; "
+                "sandbox arms run through its /run"
+            )
+        accesses = self.effective_tool_accesses(body)
+        direct = [access for access in accesses if isinstance(access, DirectHTTPToolAccess)]
+        if len(direct) != 1 or any(access.required for access in accesses if access not in direct):
+            raise AgentSeedRejectedError(
+                "prefix_pass_k_agent needs exactly one direct_http tool grant and no other required grant; "
+                "set resources_tool_transports: [direct_http] on the Environment Server"
+            )
+        context = self.parse_agent_context(body)
+        if context is None or context.prefix_pass_k is None:
+            raise AgentSeedRejectedError("prefix_pass_k_agent needs the row's prefix in agent_context.prefix_pass_k")
+        if self.config.agent_context_root is None:
+            raise AgentSeedRejectedError("prefix_pass_k_agent has no agent_context_root to read prefixes under")
+        root = Path(self.config.agent_context_root)
+        path = resolve_agent_context_artifact(context.prefix_pass_k, GYM_ROOT / root, kind="file")
+        try:
+            spec = json.loads(path.read_text())
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r} is not JSON: {error}") from None
+        problem = function_calling_spec_problem(spec)
+        if problem is not None:
+            raise AgentSeedRejectedError(f"prefix file {context.prefix_pass_k.path!r}: {problem}")
+        try:
+            max_forwards = self._max_forwards(spec)
+        except ValueError as error:
+            raise AgentSeedRejectedError(str(error)) from None
+        return PrefixPassKSession(
+            request=body, tools=ResourcesServerTools(direct[0]), spec=spec, max_forwards=max_forwards
+        )
+
+    async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
+        assert isinstance(state, PrefixPassKSession)
+        # Nothing runs between activations, and the resources session is the Environment Server's to close.
+        return AgentCloseSessionResponse(
+            agent_session_id=state.request.agent_session_id,
+            cleanup_confirmed=True,
+            resources_cookies=state.tools.cookies,
+        )
 
     async def _connect_sandbox(self, seed_session_result: Dict[str, Any]) -> AsyncSandbox:
         provider = create_provider(
@@ -536,6 +848,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         two can never be replayed differently.
         """
         action = step.get("action")
+        if isinstance(sandbox, ResourcesServerTools):
+            return await self._replay_tool_step(sandbox, messages, step, stats)
         if self.config.wire == "function_calling":
             tool_calls = step.get("tool_calls") or []
             commands = tool_call_commands(tool_calls)
@@ -547,7 +861,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                 return False
             # The captured calls verbatim, ids and argument strings included:
             # they are rendered back into every later prompt.
-            messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+            content = (step.get("content") or None) if self.config.replay_assistant_text else None
+            messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
             captured = dict(zip([call.get("id") for call in tool_calls], step.get("captured_observations") or []))
             overrides = step.get("replay_commands") or {}
             for call_id, command in commands:
@@ -580,6 +895,30 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             observation = step.get("observation") or format_error_observation(0)
         messages.append({"role": "user", "content": observation})
         return submitted
+
+    async def _replay_tool_step(
+        self,
+        tools: ResourcesServerTools,
+        messages: List[Dict[str, Any]],
+        step: Dict[str, Any],
+        stats: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Replay one captured function-calling turn through the resources server's tools.
+
+        Every call runs, in order, and is answered with the server's text. There
+        is no submission: the episode ends when the calls run out.
+        """
+        tool_calls = step.get("tool_calls") or []
+        content = (step.get("content") or None) if self.config.replay_assistant_text else None
+        messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        captured = dict(zip([call.get("id") for call in tool_calls], step.get("captured_observations") or []))
+        for call_id, name, arguments in tool_call_requests(tool_calls):
+            observation = await tools.call(name, arguments, call_id)
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
+            if stats is not None and call_id in captured:
+                stats["prefix_observations_compared"] += 1
+                stats["prefix_observations_identical"] += observation == captured[call_id]
+        return False
 
     async def _replay_prefix(
         self,
@@ -751,6 +1090,8 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         """One model turn over chat completions. Returns (assistant message, finish_reason),
         or (None, "context_overflow") when the transcript no longer fits the model."""
         params: Dict[str, Any] = {"model": body.model or self.config.model_server.name, "messages": messages}
+        if self.config.relay and self.config.tool_definitions_json:
+            params["tools"] = json.loads(self.config.tool_definitions_json)
         if body.temperature is not None:
             params["temperature"] = body.temperature
         if body.top_p is not None:
@@ -779,8 +1120,9 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         request: Request,
         messages: List[Dict[str, Any]],
         body: NeMoGymResponseCreateParamsNonStreaming,
-    ) -> tuple[str, Any]:
-        """One model turn. Returns (assistant text, usage)."""
+    ) -> tuple[Optional[str], bool]:
+        """One model turn. Returns (assistant text, whether the generation was cut off at max_output_tokens),
+        or (None, False) when the transcript no longer fits the model."""
         params = body.model_copy(update={"input": messages})
         model_response = await self.server_client.post(
             server_name=self.config.model_server.name,
@@ -788,24 +1130,70 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             json=params,
             cookies=request.cookies,
         )
-        await raise_for_status(model_response)
+        try:
+            await raise_for_status(model_response)
+        except ClientResponseError as error:
+            content = getattr(error, "response_content", None) or b""
+            if CONTEXT_OVERFLOW.search(content.decode(errors="replace")):
+                return None, False
+            raise
         parsed = NeMoGymResponse.model_validate(await get_response_json(model_response))
         text = ""
         for item in parsed.output or []:
             dumped = item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            if dumped.get("type", "message") != "message":
+                # A reasoning model's thinking arrives as its own item; the
+                # harness reads only the reply.
+                continue
             for part in dumped.get("content") or []:
                 if isinstance(part, dict) and part.get("text"):
                     text += part["text"]
-        return text, parsed.usage
+        # A Responses reply carries no finish_reason; the model server reports a cut-off
+        # generation as an incomplete response instead.
+        details = parsed.incomplete_details
+        return text, details is not None and details.reason == "max_output_tokens"
 
     async def responses(
         self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming = Body()
     ) -> NeMoGymResponse:
-        session_key = request.session[SESSION_ID_KEY]
-        sandbox = self._session_id_to_sandbox[session_key]
-        row: Dict[str, Any] = getattr(request.state, "_ng_prefix_pass_k_row", {}) or {}
-        spec = row.get("prefix_pass_k") or {}
+        agent_session_id = self._agent_session_id_from_request(request)
+        if agent_session_id is None:
+            # The agent's own /run: the sandbox arms.
+            session_key = request.session[SESSION_ID_KEY]
+            row: Dict[str, Any] = getattr(request.state, "_ng_prefix_pass_k_row", {}) or {}
+            spec = row.get("prefix_pass_k") or {}
+            response, stats = await self._run_turn(
+                request, body, self._session_id_to_sandbox[session_key], spec, self._max_forwards(spec)
+            )
+            self._session_id_to_stats[session_key] = stats
+            return response
 
+        state = self._require_agent_session(agent_session_id)
+        assert isinstance(state, PrefixPassKSession)
+        if state.activated:
+            # One turn per episode: a second would replay the prefix onto a world that already holds it.
+            raise AgentSessionConflictError("prefix_pass_k_agent runs one activation per agent session")
+        state.activated = True
+        response, stats = await self._run_turn(request, body, state.tools, state.spec, state.max_forwards)
+        if stats.get("exec_errors"):
+            # A tool call the server never answered may have changed the world: the state /verify would score
+            # is not this candidate's. Fail the turn so the Environment Server dispatches the episode again.
+            raise SandboxExecError(stats["failure_kind"], stats["failure_reason"])
+        # The rollout keeps the agent's account of the turn (forwards, replay fidelity, raw candidate turns) in
+        # the response it verifies, as one JSON string: response metadata values are strings.
+        return response.model_copy(
+            update={"metadata": {**(response.metadata or {}), "prefix_pass_k": json.dumps(stats)}}
+        )
+
+    async def _run_turn(
+        self,
+        request: Request,
+        body: NeMoGymResponseCreateParamsNonStreaming,
+        sandbox: Any,
+        spec: Dict[str, Any],
+        max_forwards: int,
+    ) -> tuple[NeMoGymResponse, Dict[str, Any]]:
+        """Replay the prefix through `sandbox` (a container or the resources server's tools), then hand over."""
         messages: List[Dict[str, Any]] = [dict(item) for item in (body.input or [])]
         if self.config.wire == "function_calling":
             # Spoken over chat completions, whose schema rejects the extra
@@ -814,6 +1202,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
         stats: Dict[str, Any] = {
             "target_turn": spec.get("target_turn"),
             "n_prefix_turns": len(spec.get("prefix") or []),
+            "max_forwards": max_forwards,
             "forwards": 0,
             # Forwards whose output carried no usable action. The reference
             # measured ~20% on this wire at 1024 tokens, almost all truncations;
@@ -834,15 +1223,30 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             # Commands the sandbox failed to run at all; the first one aborts the attempt.
             "exec_errors": 0,
         }
+        prefix = spec.get("prefix") or []
+        # The gold check replays the whole prefix whatever the handover: it vouches
+        # for the row, not the arm.
+        midpoint = self.config.handover == "midpoint" and not self.config.replay_through_target
+        # The epsilon keeps float error from flooring an exact product one turn short.
+        n_replayed = math.floor(len(prefix) * self.config.handover_fraction + 1e-9) if midpoint else len(prefix)
+        budget = max_forwards + len(prefix) - n_replayed
+        if self.config.forward_budget is not None and not self.config.replay_through_target:
+            budget = self.config.forward_budget
+        stats.update({"handover": self.config.handover, "handover_turn": n_replayed + 1, "forward_budget": budget})
 
         try:
-            await self._replay_prefix(sandbox, messages, spec.get("prefix") or [], stats)
+            await self._replay_prefix(sandbox, messages, prefix[:n_replayed], stats)
 
             if self.config.replay_through_target:
-                # Gold check: play the captured decisive turn instead of generating.
+                # Gold check: play the captured decisive turn instead of generating,
+                # then the rest of the trajectory where the row carries it.
                 stats["submitted"] = await self._replay_step(sandbox, messages, spec.get("target") or {})
+                for step in spec.get("suffix") or []:
+                    if stats["submitted"]:
+                        break
+                    stats["submitted"] = await self._replay_step(sandbox, messages, step)
             elif self.config.wire == "function_calling":
-                for _ in range(self.config.max_forwards):
+                for _ in range(budget):
                     message, finish_reason = await self._generate_chat(request, messages, body)
                     stats["forwards"] += 1
                     stats["candidate_turns"].append(
@@ -863,16 +1267,32 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                         stats["context_overflow"] = True
                         break
                     tool_calls = message.get("tool_calls")
-                    commands = tool_call_commands(tool_calls)
+                    if isinstance(sandbox, ResourcesServerTools):
+                        commands = tool_call_requests(tool_calls)
+                    else:
+                        commands = tool_call_commands(tool_calls)
                     if not commands:
-                        # Resample from the SAME transcript: the reference bridge
-                        # answers an unparseable generation with a 502 and mini
-                        # retries the identical request, so the failure costs its
-                        # forward and the model never sees it.
+                        # Bridge: resample from the SAME transcript -- the reference
+                        # bridge answers an unparseable generation with a 502 and
+                        # mini retries the identical request, so the failure costs
+                        # its forward and the model never sees it. Relay: mini keeps
+                        # the reply and answers it with its tool-call error.
                         stats["unparsed_forwards"] += 1
                         stats["truncated_forwards"] += finish_reason == "length"
+                        if self.config.on_unparsed_forward == "stop":
+                            break
+                        if self.config.relay:
+                            reply = THINK_BLOCK.sub("", message.get("content") or "", count=1)
+                            messages.append({"role": "assistant", "content": reply})
+                            messages.append({"role": "user", "content": tool_call_error_observation()})
                         continue
-                    messages.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+                    content = THINK_BLOCK.sub("", message.get("content") or "", count=1) if self.config.relay else None
+                    messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+                    if isinstance(sandbox, ResourcesServerTools):
+                        for call_id, name, arguments in commands:
+                            observation = await sandbox.call(name, arguments, call_id)
+                            messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
+                        continue
                     for call_id, command in commands:
                         observation, submitted = await self._exec(sandbox, command)
                         messages.append({"role": "tool", "tool_call_id": call_id, "content": observation})
@@ -884,16 +1304,25 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
                     if stats["submitted"]:
                         break
             else:
-                for _ in range(self.config.max_forwards):
-                    text, _usage = await self._generate(request, messages, body)
+                for _ in range(budget):
+                    text, truncated = await self._generate(request, messages, body)
                     stats["forwards"] += 1
+                    if text is None:
+                        # As on the function-calling wire: the rollout ends on its current
+                        # state, which is still graded.
+                        stats["candidate_turns"].append({"context_overflow": True})
+                        stats["context_overflow"] = True
+                        break
                     stats["candidate_turns"].append({"content": text})
                     messages.append({"role": "assistant", "content": text})
                     action = parse_action(text)
                     if action is None:
                         stats["unparsed_forwards"] += 1
+                        stats["truncated_forwards"] += truncated
                         n_actions = len(ACTION_FENCE.findall(text or ""))
                         messages.append({"role": "user", "content": format_error_observation(n_actions)})
+                        if self.config.on_unparsed_forward == "stop":
+                            break
                         continue
                     observation, submitted = await self._exec(sandbox, action)
                     messages.append({"role": "user", "content": observation})
@@ -907,13 +1336,12 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             stats["failure_kind"] = exc.failure_kind
             stats["failure_reason"] = str(exc)
 
-        self._session_id_to_stats[session_key] = stats
         if self.config.debug:
             print(f"prefix_pass_k: {stats}", file=sys.stderr)
 
         # The transcript is the rollout; the patch itself is read out of the
         # container by the resources server.
-        return NeMoGymResponse(
+        response = NeMoGymResponse(
             id=f"resp_{uuid4().hex}",
             created_at=int(time()),
             model=body.model or self.config.model_server.name,
@@ -937,6 +1365,7 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             tools=body.tools,
             parallel_tool_calls=body.parallel_tool_calls,
         )
+        return response, stats
 
     async def _release(self, session_key: str, sandbox: AsyncSandbox) -> None:
         """Forget the session and stop its sandbox.
@@ -954,6 +1383,13 @@ class PrefixPassKAgent(SimpleResponsesAPIAgent):
             print("prefix_pass_k: failed to stop sandbox", format_exc(), file=sys.stderr)
 
     async def run(self, request: Request, body: PrefixPassKRunRequest) -> PrefixPassKVerifyResponse:
+        if self.config.tool_executor != "sandbox":
+            # The resources server's tools reach this agent only through an Environment Server's grant.
+            raise HTTPException(
+                422,
+                "tool_executor: resources_server runs in agent sessions: put the agent behind "
+                "single_agent_turn_legacy (benchmarks/prefix_pass_k/automationbench.yaml)",
+            )
         cookies = request.cookies
         session_key = request.session[SESSION_ID_KEY]
 

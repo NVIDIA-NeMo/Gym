@@ -44,9 +44,10 @@ class TestGitlabUtils:
         with pytest.raises(ConfigError, match=r"pip install nemo-gym\[mlflow\]"):
             create_mlflow_client()
 
-    @pytest.mark.parametrize("status_code", [200, 401, 404, 500])
+    @pytest.mark.parametrize("status_code", [200, 401, 403, 404, 500])
+    @pytest.mark.parametrize("existing_file", [False, True])
     def test_download_creates_output_or_preserves_existing_file_on_http_error(
-        self, monkeypatch: MonkeyPatch, tmp_path: Path, status_code: int
+        self, monkeypatch: MonkeyPatch, tmp_path: Path, status_code: int, existing_file: bool
     ) -> None:
         # README commands download to a relative `data/...` path, which exists only in the Gym root.
         # Fake the registry lookup and the HTTP fetch; mlflow itself is an optional extra.
@@ -83,14 +84,18 @@ class TestGitlabUtils:
             artifact_fpath="references/rows.jsonl",
             output_fpath=str(output),
         )
+        if existing_file:
+            output.parent.mkdir(parents=True)
+            output.write_text("previous valid data")
         if status_code == 200:
             download_jsonl_dataset(config)
             assert output.read_text() == '{"question": "q"}\n'
         else:
-            output.parent.mkdir(parents=True)
-            output.write_text("previous valid data")
             with pytest.raises(requests.HTTPError):
                 download_jsonl_dataset(config)
-            assert output.read_text() == "previous valid data"
+            if existing_file:
+                assert output.read_text() == "previous valid data"
+            else:
+                assert not output.exists()
 
         assert requested == [("https://gitlab.invalid/artifacts/references/rows.jsonl", (10, 120))]

@@ -38,6 +38,8 @@ from nemo_gym.rollouts.health.checks import (
     _ROLLOUT_SPECS,
     _TASK_SPECS,
     CHECK_REGISTRY,
+    REFERENCED_CONVERSATION_HEADS,
+    PayloadUnavailable,
     _bind_policy_call_views,
     _canonical_trajectory,
     _ended_on_failed_call,
@@ -144,7 +146,53 @@ def _read_record(line: _LineSlice) -> tuple[dict[str, Any], str | None]:
 
 def _worker(payload: _WorkerInput) -> RolloutDigest:
     record, parse_error = _read_record(payload.line)
-    return evaluate_record(record, payload.ignored_checks, line=payload.line, parse_error=parse_error)
+    return evaluate_record(
+        record, payload.ignored_checks, line=payload.line, parse_error=parse_error, capture_dirs=payload.capture_dirs
+    )
+
+
+def _referenced_conversation_heads(capture_dirs: Sequence[Path]) -> Any:
+    """Read the opening keys (`_conversation_head`) of the requests ``payload_ref`` entries name.
+
+    Only opening keys are read (``CaptureStore.iter_openings``): no history is rebuilt, no blob is read, and each
+    line keeps only its key. Each capture file is read once, on the first reference into it, in each capture dir
+    that holds it until the line holds the named call.
+    """
+    # Lazy: the capture store pulls in the model-server stack, which health workers do not need otherwise.
+    from nemo_gym.models.capture_format import OPENING_KEY
+    from nemo_gym.rollouts.model_calls import capture_file_stores, iter_capture_requests
+
+    stores: dict[str, list[Any]] = {}
+    # Per capture file and position in ``stores``: each line's model call id and opening key; None when unreadable.
+    heads: dict[tuple[str, int], dict[int, tuple[str | None, str | None]] | None] = {}
+
+    def heads_in(capture_file: str, position: int) -> dict[int, tuple[str | None, str | None]] | None:
+        if (capture_file, position) not in heads:
+            store, rollout_id = stores[capture_file][position]
+            try:
+                heads[capture_file, position] = {
+                    index: (model_call_id, request.get(OPENING_KEY) if isinstance(request, dict) else None)
+                    for index, model_call_id, request in iter_capture_requests(store, rollout_id, openings=True)
+                }
+            except OSError as error:
+                # As for any capture read here: an unreadable capture leaves the check unobserved, not the report.
+                logger.debug("Could not read capture %s in %s: %s", capture_file, store.root, error)
+                heads[capture_file, position] = None
+        return heads[capture_file, position]
+
+    def read(ref: dict[str, Any]) -> Any:
+        capture_file, call_index = ref.get("capture_file"), ref.get("call_index")
+        if not isinstance(capture_file, str) or type(call_index) is not int:
+            raise PayloadUnavailable("malformed payload_ref")
+        if capture_file not in stores:
+            stores[capture_file] = list(capture_file_stores(capture_dirs, capture_file))
+        for position in range(len(stores[capture_file])):
+            found = (heads_in(capture_file, position) or {}).get(call_index)
+            if found is not None and ref.get("model_call_id") in (None, found[0]):
+                return found[1]
+        raise PayloadUnavailable(f"capture line {capture_file}:{call_index} is not readable")
+
+    return read
 
 
 def evaluate_record(
@@ -153,12 +201,29 @@ def evaluate_record(
     *,
     line: _LineSlice | None = None,
     parse_error: str | None = None,
+    capture_dirs: Sequence[Path] = (),
 ) -> RolloutDigest:
     """Evaluate every rollout-level check on one rollout record.
 
     The one code path behind both the post-run report (which reads ``record`` from a JSONL ``line``)
-    and live emission (which passes the in-memory result, so ``line`` is ``None``).
+    and live emission (which passes the in-memory result, so ``line`` is ``None``). ``capture_dirs`` lets the
+    checks read requests a row only references (``model_call_payloads: reference``); without them, a check that
+    needs such a request is unobserved.
     """
+    token = REFERENCED_CONVERSATION_HEADS.set(_referenced_conversation_heads(capture_dirs) if capture_dirs else None)
+    try:
+        return _evaluate_record(record, ignored_checks, line=line, parse_error=parse_error)
+    finally:
+        REFERENCED_CONVERSATION_HEADS.reset(token)
+
+
+def _evaluate_record(
+    record: dict[str, Any],
+    ignored_checks: frozenset[str],
+    *,
+    line: _LineSlice | None,
+    parse_error: str | None,
+) -> RolloutDigest:
     unreadable_identity = (
         f"__unreadable_record__:input-{line.source_index}:line-{line.line_number}" if line is not None else None
     )
@@ -258,6 +323,11 @@ def evaluate_record(
             unobserved.append(spec.id)
         try:
             findings.extend(_ROLLOUT_CHECKS[spec.id](record, trajectory, bindings, subject))
+        except PayloadUnavailable as error:
+            # The check needs a request the row only references and no capture provides: what it concluded without
+            # it stands, and the check is not fully observed.
+            findings.extend(error.findings)
+            unobserved.append(spec.id)
         except Exception as exc:
             unobserved.append(spec.id)
             if "check_execution_error" not in ignored_checks:
@@ -281,6 +351,9 @@ def evaluate_record(
     identities = [identity for call in calls if (identity := _replay_identity(call)) is not None]
     duplicated = sum(count - 1 for count in Counter(identities).values() if count > 1)
     transcript_prompt, transcript_completion, _ = _transcript_tokens(record)
+    # Counted only where `rollout_ended_on_failed_model_call` could judge: a model whose conversations cannot be
+    # compared leaves that check unobserved, and the count leaves it out (`_ended_on_failed_call`).
+    ended_on_error = model_calls_observed and _ended_on_failed_call(calls)
 
     return RolloutDigest(
         task_index=task_index,
@@ -309,7 +382,7 @@ def evaluate_record(
             for call in failed
         ),
         errors_by_status=dict(errors_by_status),
-        ended_on_error=model_calls_observed and _ended_on_failed_call(calls),
+        ended_on_error=ended_on_error,
         context_window_exceeded=_context_window_exceeded(record),
         verification_skipped=(
             record.get("verification_skipped") if isinstance(record.get("verification_skipped"), bool) else None
@@ -977,7 +1050,7 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
         return
     # Lazy: the capture store pulls in the model-server stack, which health workers do not need.
     from nemo_gym.core.episode_context import maybe_rollout_id_from_run_body
-    from nemo_gym.models.model_call_capture import _PENDING_SUFFIX, CaptureStore
+    from nemo_gym.models.model_call_capture import CaptureStore, _pending_marker_rollout_id
     from nemo_gym.rollouts.model_calls import read_available_model_call_records
 
     listings = []
@@ -991,10 +1064,8 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
                 stacklevel=2,
             )
             continue
-        # A claimed write is named `<rollout id>.<call token>.capture.pending`; the token has no dot.
-        pending = {
-            name.removesuffix(_PENDING_SUFFIX).rsplit(".", 1)[0] for name in names if name.endswith(_PENDING_SUFFIX)
-        }
+        # Earlier Gym versions claimed each write with its own pending marker.
+        pending = {rollout_id for name in names if (rollout_id := _pending_marker_rollout_id(name)) is not None}
         listings.append((CaptureStore(directory, create=False), names, pending))
     for row in rows:
         calls = None
@@ -1002,10 +1073,14 @@ def _with_captured_calls(rows: Iterable[dict[str, Any]], capture_dirs: Sequence[
             try:
                 rollout_id = maybe_rollout_id_from_run_body(row)
                 for store, names, pending in listings:
-                    if rollout_id in pending or store.incomplete_path_for(rollout_id).name in names:
+                    if (
+                        rollout_id in pending
+                        or store.incomplete_path_for(rollout_id).name in names
+                        or (store.claims_path_for(rollout_id).name in names and store.has_pending(rollout_id))
+                    ):
                         break
                     if store.path_for(rollout_id).name in names:
-                        records, unreadable = read_available_model_call_records(store, rollout_id)
+                        records, unreadable = read_available_model_call_records(store, rollout_id, payloads=False)
                         if not unreadable:
                             calls = [
                                 record.model_dump(exclude={"request", "response", "request_raw", "response_raw"})
@@ -1081,6 +1156,7 @@ def run_health_checks(
         _WorkerInput(
             line=line,
             ignored_checks=ignored,
+            capture_dirs=tuple(model_call_capture_dirs),
         )
         for line in lines
     ]

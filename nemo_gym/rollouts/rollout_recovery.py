@@ -42,7 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nemo_gym.artifacts.rollout_rows import is_no_generation_placeholder
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.config.secret_utils import mask_url_passwords
+from nemo_gym.config.secret_utils import is_credential_name, mask_url_passwords
 from nemo_gym.core.failure_kinds import (
     AGENT_ROUTE_FAILED,
     AGENT_TIMEOUT,
@@ -195,9 +195,10 @@ _MATERIAL_CALL_FAILURE_KINDS = frozenset(
 def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
     """The row's captured model calls in capture order, each reduced to the facts a server fault is read from.
 
-    ``status_code``, ``upstream_status_code``, ``error_category``, ``failure_events`` (each failure-report event's
-    ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the collector's projection
-    when the row is one, else from ``ng_model_call_capture.calls``, else from ``ng_trajectory.model_calls``.
+    ``status_code``, ``upstream_status_code``, ``local_status_code``, ``error_category``, ``failure_events`` (each
+    failure-report event's ``failure_kind`` and ``http_status``), ``started_at`` and ``duration_ms``. Read from the
+    collector's projection when the row is one, else from ``ng_model_call_capture.calls``, else from
+    ``ng_trajectory.model_calls``.
     """
     collected = row.get(COLLECTED_MODEL_CALLS_KEY)
     if isinstance(collected, list):
@@ -220,6 +221,7 @@ def captured_model_calls(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             {
                 "status_code": meta.get("status_code"),
                 "upstream_status_code": meta.get("upstream_status_code"),
+                "local_status_code": meta.get("local_status_code"),
                 "error_category": meta.get("error_category"),
                 "failure_events": [
                     {
@@ -318,7 +320,7 @@ def is_server_fault_call(
     if any(
         classify_failure(failure_kind=None, http_status=call.get(key), config=classification)
         == FailureClass.EVALUATION
-        for key in ("status_code", "upstream_status_code")
+        for key in ("status_code", "upstream_status_code", "local_status_code")
     ):
         return True
     category = call.get("error_category")
@@ -634,6 +636,7 @@ _COLLECTION_OPTIONS = frozenset(
         "checkpoint_timeout_s",
         "dispatch_budget_s",
         "drain_margin_s",
+        "dispatch_reservation_interval_s",
         "dispatch_longest_first",
         "retry_terminal_timeouts",
         "allow_unsafe_resume",
@@ -643,6 +646,7 @@ _COLLECTION_OPTIONS = frozenset(
         "max_resident_rollout_tasks",
         "retain_results_in_memory",
         "require_complete",
+        "allow_incomplete_aggregate",
         "disable_aggregation",
         "disable_health_check",
         "health_check_workers",
@@ -656,6 +660,8 @@ _COLLECTION_OPTIONS = frozenset(
         # How long a refused /run is resent: dispatch tuning, not a task setting. It is in ``_ADDED_COLLECTION_DEFAULTS``
         # too, so a run saved with it in its digest still resumes.
         "dispatch_connect_grace_s",
+        # A run-stop threshold, not a task setting. In ``_ADDED_COLLECTION_DEFAULTS`` too, for the same reason.
+        "environment_protocol_violation_stop_after",
         # Timing/queue reports observe the run; they do not change task execution.
         "dispatch_start_report_within_s",
         "dispatch_start_report_min_fraction",
@@ -916,27 +922,12 @@ def _normalize_runtime_references(value: Any) -> Any:
     return value
 
 
-# A setting holding a credential, matched on its name lower-cased with `-`, `.`, spaces and case changes as `_`:
-# `exa_api_key`, `X-Api-Key`, `service_key`, `Authorization`, `X-Session`, `X_TOKEN`, `my_service_pw`, but not
-# `max_tokens`, `author`, `reference_key` or `record_terminal_session`. A `..._key` counts only after a word that names
-# an account or a service, since other `..._key` settings (`metric_key`, `reference_key`) select what is measured.
-_CREDENTIAL_NAME = re.compile(
-    r"api_?key|secret|passw(or)?d|credential|private_?key|access_?key|cookie"
-    r"|(^|_)(token|pw|pwd|pass|bearer|o?auth)$|(^|_)o?auth(orization|entication)?(_|$)"
-    r"|(^|_)(service|client|signing|license|master|account|subscription|encryption|session|app)_key$"
-    r"|^(x_)?session(_id)?$"
-)
 _REDACTED = "<redacted>"
 # An environment variable or config reference by name, a `NAME=value` assignment, and an HTTP credential scheme.
 _ENV_REFERENCE = re.compile(r"\$\{oc\.env:\s*([A-Za-z_][A-Za-z0-9_]*)[^{}]*\}")
 _CONFIG_REFERENCE = re.compile(r"\$\{([A-Za-z_][\w.\-]*)\}")
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$", re.DOTALL)
 _HTTP_CREDENTIAL = re.compile(r"(?i)^(bearer|basic)\s+\S+$")
-
-
-def _is_credential_name(name: object) -> bool:
-    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(name))
-    return bool(_CREDENTIAL_NAME.search(re.sub(r"[\s.\-]", "_", normalized).lower()))
 
 
 def _credential_safe(value: Any, *, secret: bool = False) -> Any:
@@ -949,9 +940,9 @@ def _credential_safe(value: Any, *, secret: bool = False) -> Any:
     """
     if isinstance(value, dict):
         named = value.get("name", value.get("key"))
-        pair = isinstance(named, str) and _is_credential_name(named)
+        pair = isinstance(named, str) and is_credential_name(named)
         return {
-            key: _credential_safe(item, secret=secret or _is_credential_name(key) or (pair and key == "value"))
+            key: _credential_safe(item, secret=secret or is_credential_name(key) or (pair and key == "value"))
             for key, item in value.items()
         }
     if isinstance(value, list):
@@ -963,13 +954,13 @@ def _credential_safe(value: Any, *, secret: bool = False) -> Any:
     if not isinstance(value, str):
         return value
     value = _ENV_REFERENCE.sub(
-        lambda m: _grammar_safe_marker(_REDACTED, m) if _is_credential_name(m[1]) else m[0], value
+        lambda m: _grammar_safe_marker(_REDACTED, m) if is_credential_name(m[1]) else m[0], value
     )
     value = _CONFIG_REFERENCE.sub(
-        lambda m: _grammar_safe_marker(_REDACTED, m) if _is_credential_name(m[1].split(".")[-1]) else m[0], value
+        lambda m: _grammar_safe_marker(_REDACTED, m) if is_credential_name(m[1].split(".")[-1]) else m[0], value
     )
     assignment = _ASSIGNMENT.match(value)
-    if assignment and _is_credential_name(assignment[1]):
+    if assignment and is_credential_name(assignment[1]):
         return f"{assignment[1]}={_REDACTED}"
     credential = _HTTP_CREDENTIAL.match(value)
     return f"{credential[1]} {_REDACTED}" if credential else mask_url_passwords(value)
@@ -1113,7 +1104,10 @@ _LEGACY_SUBSET_LIMIT = 10
 # Collection settings added after a run could have been saved, with the default each had on release. They are left out
 # of the digest (``_COLLECTION_OPTIONS``), but a Gym that had them recorded them, so a run saved by it carries them in
 # its digest. A setting with a default must not change the resume fingerprint of a run saved before it existed.
-_ADDED_COLLECTION_DEFAULTS: dict[str, float] = {"dispatch_connect_grace_s": 60.0}
+_ADDED_COLLECTION_DEFAULTS: dict[str, int | float] = {
+    "dispatch_connect_grace_s": 60.0,
+    "environment_protocol_violation_stop_after": 3,  # an int, as recorded: 3.0 would be another digest
+}
 
 
 def _earlier_collection_forms(identity: dict, config: Mapping[str, Any]) -> Iterator[dict]:
@@ -1259,8 +1253,11 @@ _SEMANTIC_ASSET_PATH = re.compile(r"(^|_)(prompt|prompts|template|templates|rubr
 
 def _is_semantic(key: str) -> bool:
     segments = key.split(".")
+    # A collection option may change on resume; an identity saved before it left the digest can still hold it.
+    if len(segments) == 2 and segments[0] == "collection" and segments[1] in _COLLECTION_OPTIONS:
+        return False
     # A credential is redacted, so only its presence can differ; the key used does not change what is measured.
-    if any(_is_credential_name(segment) for segment in segments):
+    if any(is_credential_name(segment) for segment in segments):
         return False
     # Task data (task_parameters and the like) is part of the experiment whatever its keys are called.
     if any(segment in _SEMANTIC_KEYS or segment.startswith("task") for segment in segments):
@@ -1426,7 +1423,7 @@ class RunManifest(BaseModel):
         """Whether a saved configuration digest names this configuration, in this or an earlier recorded form."""
         return saved_digest == self.config_digest or saved_digest in _LEGACY_CONFIG_DIGESTS.get(self.config_digest, {})
 
-    def write(self, path: Path) -> None:
+    def write(self, path: Path, *, write_config_identity: bool = True) -> None:
         # Publish a complete manifest, or leave the previous one intact. An empty pending_rejudge is omitted so a
         # manifest without admissions keeps the version-2 shape that readers without the field accept.
         value = self.model_dump(mode="json")
@@ -1435,7 +1432,7 @@ class RunManifest(BaseModel):
         atomic_write_json(path, value)
         # The identity behind config_digest, so a later resume can name the settings that differ. Readers trust it only
         # while its digest is the manifest's config_digest.
-        if self.config_digest in _CONFIG_IDENTITIES:
+        if write_config_identity and self.config_digest in _CONFIG_IDENTITIES:
             atomic_write_json(config_identity_path_for(path), _CONFIG_IDENTITIES[self.config_digest], mode=0o600)
 
     @classmethod

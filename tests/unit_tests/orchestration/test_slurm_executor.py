@@ -205,18 +205,42 @@ def test_run_writes_the_local_index(tmp_path, monkeypatch):
 def test_run_dir_is_readable_by_other_users_but_secrets_are_not(tmp_path, monkeypatch):
     # Staging happens in a 0700 temp dir and the copy keeps modes, so without an explicit
     # chmod every run dir lands private to the submitter. job.sh holds the resolved secrets;
-    # the resolved config holds only `host:` references, so it is written like the manifest.
+    # the resolved config follows the submitter's umask (see the private-umask test below).
     conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
     _install(monkeypatch, conn)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-
-    record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    previous = os.umask(0o022)
+    try:
+        record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    finally:
+        os.umask(previous)
 
     run_dir = Path(record.run_dir)
     assert oct(run_dir.stat().st_mode & 0o777) == oct(0o755)
     assert oct((run_dir / "bench_a" / "job.sh").stat().st_mode & 0o777) == oct(0o600)
-    manifest_mode = (run_dir / MANIFEST_NAME).stat().st_mode & 0o777
-    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(manifest_mode)
+    assert oct((run_dir / MANIFEST_NAME).stat().st_mode & 0o777) == oct(0o644)
+    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(0o644)
+
+
+def test_benchmark_folders_stay_readable_when_the_submitter_umask_is_private(tmp_path, monkeypatch):
+    # The copy keeps modes, so folders staged under umask 077 would land owner-only on the cluster.
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    previous = os.umask(0o077)
+    try:
+        record = SlurmExecutor().run(_submit_config(tmp_path, ["bench_a"]))
+    finally:
+        os.umask(previous)
+
+    run_dir = Path(record.run_dir)
+    bench_dir = run_dir / "bench_a"
+    for directory in (bench_dir, bench_dir / "logs", bench_dir / "artifacts"):
+        assert oct(directory.stat().st_mode & 0o777) == oct(0o755), directory
+    # Readers find a run by its manifest; job.sh and the resolved config keep the submitter's private mode.
+    assert oct((run_dir / MANIFEST_NAME).stat().st_mode & 0o777) == oct(0o644)
+    assert oct((bench_dir / "job.sh").stat().st_mode & 0o777) == oct(0o600)
+    assert oct((run_dir / RESOLVED_CONFIG_NAME).stat().st_mode & 0o777) == oct(0o600)
 
 
 def test_run_records_a_failed_benchmark_without_disturbing_the_others(tmp_path, monkeypatch):
@@ -526,3 +550,52 @@ def test_submission_environment_matches_actual_exports(tmp_path, monkeypatch, en
     stored = SubmissionRecord.load(json.loads(manifest.read_text()))
     assert stored.environment == observation
     assert "forwarded-test-value" not in record.dumps() and "telemetry-test-value" not in record.dumps()
+
+
+def _config_with_a_service(tmp_path, benchmarks):
+    config = _submit_config(tmp_path, benchmarks).model_dump(mode="json")
+    config["services"] = {"policy": {"type": "vllm", "container": "img", "model": "/ckpt", "port": 8000}}
+    return SubmitConfig.model_validate(config)
+
+
+def test_run_records_the_planned_log_sources_of_every_benchmark(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:0:222 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    record = SlurmExecutor().run(_config_with_a_service(tmp_path, ["bench_a", "bench_b"]))
+
+    expected = [
+        ("driver", "driver", "logs/driver-{job_id}.log"),
+        ("policy", "service", "logs/policy-{job_id}.log"),
+    ]
+    for benchmark in record.benchmarks:
+        assert [(s.name, s.kind, s.location) for s in benchmark.log_sources] == expected
+
+
+def test_a_benchmark_that_failed_to_enqueue_still_records_its_planned_log_sources(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 \n__GYM_JOB:bench_b:1:sbatch: error: bad account "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    record = SlurmExecutor().run(_config_with_a_service(tmp_path, ["bench_a", "bench_b"]))
+
+    by_name = {b.benchmark: b for b in record.benchmarks}
+    assert by_name["bench_b"].job_id is None
+    assert by_name["bench_b"].log_sources == by_name["bench_a"].log_sources
+    assert [s.name for s in by_name["bench_b"].log_sources] == ["driver", "policy"]
+
+
+def test_the_planned_log_sources_reach_the_manifest_and_the_local_index(tmp_path, monkeypatch):
+    conn = _FakeConnection(["__GYM_JOB:bench_a:0:111 "])
+    _install(monkeypatch, conn)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+    record = SlurmExecutor().run(_config_with_a_service(tmp_path, ["bench_a"]))
+
+    manifest = SubmissionRecord.load(json.loads((Path(record.run_dir) / MANIFEST_NAME).read_text()))
+    index = SubmissionRecord.load(
+        json.loads((tmp_path / "cache" / "nemo-gym" / "jobs" / f"{record.gym_job_id}.json").read_text())
+    )
+    assert [s.name for s in manifest.benchmarks[0].log_sources] == ["driver", "policy"]
+    assert [s.name for s in index.benchmarks[0].log_sources] == ["driver", "policy"]

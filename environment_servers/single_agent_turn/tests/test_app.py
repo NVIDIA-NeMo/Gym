@@ -55,6 +55,7 @@ from nemo_gym.core import (
 )
 from nemo_gym.metrics import compute_aggregate_metrics
 from nemo_gym.server_runtime import (
+    NG_SANDBOX_ACCESS_KEY,
     AgentContext,
     BaseVerifyRequest,
     ResourcesCloseSessionRequest,
@@ -177,24 +178,27 @@ async def test_the_tasks_agent_context_reaches_the_agent_seed_and_not_the_resour
     assert "agent_context" not in client.calls[1][2]["json"]
 
 
-async def test_single_agent_turn_translates_resources_mcp_metadata_to_canonical_tool_access() -> None:
+# The server's own name, and names a resources server's mcp_server_name takes.
+@pytest.mark.parametrize("listed_as", ["resources", "company", "company_x", "company-x"])
+async def test_single_agent_turn_translates_resources_mcp_metadata_to_canonical_tool_access(listed_as: str) -> None:
     environment_server, client = _environment_server(resources_tool_transports=["direct_http", "mcp"])
     client.responses[0] = _Response(
         {
             "resources_session_id": "resources-session",
             "resources_tools": {
-                "server_name": "resources",
+                "server_name": listed_as,
                 "headers": {"Authorization": "Bearer scoped"},
             },
         }
     )
 
-    await environment_server.run_request(_request())
+    result = await environment_server.run_request(_request())
 
+    assert result.failure is None, result.failure
     create_body = AgentSeedSessionRequest.model_validate(client.calls[1][2]["json"])
     direct_access, mcp_access = create_body.tool_accesses
     assert direct_access.name == "resources.direct_http"
-    assert mcp_access.name == "resources"
+    assert mcp_access.name == listed_as
     assert mcp_access.required is True
     assert mcp_access.connection.transport == "streamable_http"
     assert str(mcp_access.connection.url) == "http://resources:8000/mcp"
@@ -382,6 +386,46 @@ def test_a_server_that_grants_an_mcp_resources_servers_tools_starts(listed_by: s
     )
 
     assert environment_server.tool_server_names == ["search"]
+
+
+@pytest.mark.parametrize(
+    ("resources_listed_as", "search_listed_as", "transports", "collides"),
+    [
+        # Both endpoints are granted over MCP under one name.
+        ("company", "company", ["direct_http", "mcp"], True),
+        # The tool server takes the resources server's own name.
+        (None, "resources", ["mcp"], True),
+        # The resources server's endpoint is not granted over MCP, so only the tool server's is listed.
+        ("company", "company", ["direct_http"], False),
+        ("company", "search_tools", ["mcp"], False),
+    ],
+)
+def test_a_pairing_that_grants_two_mcp_endpoints_listed_under_one_name_does_not_start(
+    resources_listed_as: str | None, search_listed_as: str, transports: list, collides: bool
+) -> None:
+    configured, client = _environment_server()
+    resources = client.global_config_dict.resources.resources_servers.test
+    resources.update({"expose_tools_over_mcp": True, "mcp_server_name": resources_listed_as})
+    client.global_config_dict["search"] = {
+        "resources_servers": {
+            "tavily_search": {
+                "host": "search",
+                "port": 8000,
+                "entrypoint": "app.py",
+                "expose_tools_over_mcp": True,
+                "mcp_server_name": search_listed_as,
+            }
+        }
+    }
+    config = SingleAgentTurnEnvironmentServerConfig.model_validate(
+        {**configured.config.model_dump(), "tool_servers": [_SEARCH], "resources_tool_transports": transports}
+    )
+
+    if collides:
+        with pytest.raises(ValueError, match="'resources' and 'search', which both list themselves as"):
+            SingleAgentTurnEnvironmentServer(config=config, server_client=client)
+    else:
+        assert SingleAgentTurnEnvironmentServer(config=config, server_client=client).tool_server_names == ["search"]
 
 
 async def test_token_capture_keeps_prefixed_twin_route() -> None:
@@ -648,7 +692,9 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
 ) -> None:
     environment_server, client = _skipping_environment_server(environment=environment, agent=agent)
 
-    result = await environment_server.run_request(_request())
+    request = _request()
+    request.task.task_input.task_data[NG_SANDBOX_ACCESS_KEY] = "task metadata"
+    result = await environment_server.run_request(request)
 
     assert result.failure is None
     assert [path for _, path, _ in client.calls] == [
@@ -661,6 +707,7 @@ async def test_skip_verification_returns_the_fixed_reward_and_still_closes_both_
     dumped = result.result.model_dump()
     assert dumped["reward"] == reward
     assert dumped["verification_skipped"] is True
+    assert NG_SANDBOX_ACCESS_KEY not in dumped
     # The same flat shape a verified result has: the verify body plus the reward.
     assert dumped["instance_id"] == "task"
     assert dumped["response"]["id"] == "response"
@@ -1881,7 +1928,7 @@ def test_invalid_agent_policy_config_rejected(config: dict) -> None:
 
 async def _assert_classified_agent_failure_policy(
     outcome: dict, verifiable: bool, retryable: bool, *, config: dict | None = None
-) -> None:
+):
     from nemo_gym.agents import AGENT_OUTCOME_METADATA_KEY, AgentOutcome
 
     environment, client = _environment_server()
@@ -1928,6 +1975,27 @@ async def _assert_classified_agent_failure_policy(
         assert legacy["ng_agent_observations"] == result.failure.agent_observations.model_dump(mode="json")
         assert "reward" not in legacy
     assert [path for _, path, _ in client.calls][-1] == "/close_session"
+    return result
+
+
+@pytest.mark.parametrize(
+    "status_code, rejected",
+    [(401, True), (403, True), (404, False), (429, False), (500, False)],
+)
+async def test_a_model_endpoint_that_refuses_the_credentials_stops_the_evaluation(
+    status_code: int, rejected: bool
+) -> None:
+    from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
+    from nemo_gym.rollouts.rollout_collection import _credentials_rejected_stop
+
+    outcome = {"failure_kind": "model_request_error", "status_code": status_code}
+    result = await _assert_classified_agent_failure_policy(outcome, False, status_code in (429, 500))
+    assert (result.failure.failure_kind == PROVIDER_CREDENTIALS_REJECTED) is rejected
+    if rejected:
+        # The row the collector reads makes it stop with the recover hint, and no retry is left.
+        assert result.failure.terminal is True
+        stop = _credentials_rejected_stop([{"failure_kind": result.failure.failure_kind}])
+        assert stop is not None and "gym eval resubmit --recover" in str(stop)
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete", None])

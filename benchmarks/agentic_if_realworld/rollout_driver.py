@@ -14,7 +14,10 @@ from pathlib import Path
 
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ATTEMPT_INDEX_KEY_NAME, AggregateMetrics, AggregateMetricsRequest
+from nemo_gym.core import JUDGE_FAILED
+from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
 from nemo_gym.trajectory import NG_AGENT_OBSERVATIONS_KEY, NG_TRAJECTORY_KEY
+from nemo_gym.verification import judge_provider_stopped
 from resources_servers.agentic_if_realworld.benchmark.core import (
     Dataset,
     digest,
@@ -29,13 +32,24 @@ from resources_servers.agentic_if_realworld.benchmark.core import (
 from resources_servers.agentic_if_realworld.benchmark.registry import private_path
 from resources_servers.agentic_if_realworld.benchmark.runner import run_cell
 from resources_servers.agentic_if_realworld.benchmark.scoring import validate_judge_config
-from resources_servers.agentic_if_realworld.benchmark.transport import delivered, gym_response_completion
+from resources_servers.agentic_if_realworld.benchmark.transport import (
+    RetryableTransportError,
+    delivered,
+    gym_response_completion,
+)
 
 
 LOGGER = logging.getLogger(__name__)
 
 
+class DeferredJudgeError(RetryableTransportError):
+    """The selected answer is journaled and its judge request can be retried."""
+
+    failure_kind = JUDGE_FAILED
+
+
 async def run_rollout_collection(rollout_collection_config, global_config_dict) -> None:
+    from aiohttp import ClientResponseError
     from omegaconf import OmegaConf
 
     from nemo_gym.client import get_response_json, raise_for_status
@@ -85,11 +99,17 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     )
     if reasoning_effort not in (None, "max"):
         raise ValueError("Policy reasoning effort must be null or max")
+    output_permissions = resource.get("output_permissions", "private")
+    if output_permissions not in ("private", "umask"):
+        raise ValueError("output_permissions must be private or umask")
     dataset = Dataset(resource["dataset_dir"], synthetic=resource["synthetic"])
     if not dataset.synthetic:
         source_preflight(resource["split_registry_path"], resource["ground_truth_path"], directory=dataset.directory)
     directory = private_path(Path(resource["receipt_dir"]))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Result files stay private unless the operator lets the process umask decide who reads them.
+    shared = output_permissions == "umask"
+    output_mode = umask_read_mode() if shared else 0o600
     if raw_receipt:
         policy = {
             **{k: model[k] for k in ["endpoint", "model", "api_key_env"]},
@@ -142,9 +162,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
     )
     by_id = {r["task_id"]: r for r in rows}
     output = private_path(Path(config.output_jsonl_fpath))
-    if output.exists() and not config.resume_from_cache:
+    published_before = output.exists()
+    if published_before and not config.resume_from_cache:
         raise ValueError("Existing rollout output requires explicit resume or a new run directory")
-    output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output.parent.mkdir(parents=True, exist_ok=True, mode=0o755 if shared else 0o700)
     lock = (directory / ".lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -179,7 +200,11 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
         if not snapshot_path.exists():
             # JSON is valid YAML; reuse the atomic private receipt writer.
             write(snapshot_path, OmegaConf.to_container(snapshot, resolve=True))
-        results, failures, validated_results = [], [], {}
+        # A resume keeps both files' bytes; their permissions follow this run's setting like the other result files.
+        inventory.chmod(output_mode)
+        snapshot_path.chmod(output_mode)
+        # failures halt admission; deferred (receipted transport) failures wait for a resume while other tasks run.
+        results, failures, deferred, validated_results = [], [], [], {}
         writing_failed = False
         # Each task keeps its own journal and receipts, so tasks run concurrently (sequential by default).
         slots = asyncio.Semaphore(config.num_samples_in_parallel or 1)
@@ -265,6 +290,7 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     raise ValueError("Complete delivery missing trusted Gym projection; reconcile receipt")
                 return {
                     "complete": complete,
+                    "model_responded": model_responded(receipt, rollout),
                     "terminal": receipt.get("terminal", False),
                     "dispatch_status": receipt.get("dispatch_status"),
                     "reason": receipt.get("reason"),
@@ -295,7 +321,19 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                     _max_num_tries=1,
                 )
                 try:
-                    await raise_for_status(response)
+                    try:
+                        await raise_for_status(response)
+                    except ClientResponseError as error:
+                        if error.status in (401, 403):
+                            raise judge_provider_stopped(
+                                f"Judge credentials rejected (HTTP {error.status}) for {identifier}",
+                                failure_kind=PROVIDER_CREDENTIALS_REJECTED,
+                                operation="/verify",
+                            ) from error
+                        if error.status != 503 or cached_only or validate_only:
+                            raise
+                        detail = (getattr(error, "response_content", None) or b"").decode(errors="replace")[:1000]
+                        raise DeferredJudgeError(f"/verify returned 503 for {identifier}: {detail}") from error
                     result = await get_response_json(response)
                     result.pop("cached_judge_only", None)
                     result.pop("validate_judge_cache", None)
@@ -340,7 +378,10 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                         rollout_id = maybe_rollout_id_from_run_body(record)
                         if rollout_id:
                             await await_model_call_capture_quiescence(rollout_id, capture_dirs)
-                        merge_model_call_capture_into_record(record, capture_dirs, include_payloads=True)
+                        # Off the event loop: the merge waits on the claims file's lock.
+                        await asyncio.to_thread(
+                            merge_model_call_capture_into_record, record, capture_dirs, include_payloads=True
+                        )
                         _attach_trajectory_record(record, record)
                     async with writing:
                         try:
@@ -351,6 +392,9 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                         except Exception:
                             writing_failed = True
                             raise
+                except DeferredJudgeError as error:
+                    LOGGER.error("Task %s deferred to a resume: %r", identifier, error)
+                    deferred.append(error)
                 except (Exception, asyncio.CancelledError) as error:
                     LOGGER.error("Task %s failed: %r", identifier, error)
                     failures.append(error)
@@ -365,8 +409,8 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
             completed = False
             try:
                 await asyncio.gather(*(collect(row) for row in rows))
-                if failures:
-                    raise failures[0]
+                if failures or deferred:
+                    raise (failures or deferred)[0]
                 write_reports(staged_output, results, dataset)
                 write(
                     staged_output.with_suffix(".run.json"),
@@ -380,8 +424,12 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                 )
                 completed = True
             finally:
+                # A resume that did not reach every task keeps the published rows it would drop; otherwise the
+                # settled rows are published, so one deferred task never hides the rest of the run.
+                keep_published = published_before and len(results) + len(deferred) < len(rows)
+                publish = completed or not (writing_failed or keep_published)
                 try:
-                    if completed or (not config.resume_from_cache and not writing_failed):
+                    if publish:
                         write_reports(staged_output, results, dataset)
                         await write_aggregate_metrics(staged_output, results, client)
                 finally:
@@ -390,13 +438,50 @@ async def run_rollout_collection(rollout_collection_config, global_config_dict) 
                         os.fsync(stream.fileno())
                     finally:
                         stream.close()
-                # A rejected resume preserves published artifacts; fresh interruptions retain settled rows.
-                if completed or (not config.resume_from_cache and not writing_failed):
+                if publish:
+                    staged_output.chmod(output_mode)
                     staged_output.replace(output)
                     for report in Path(pending).glob("*.json"):
+                        report.chmod(output_mode)
                         report.replace(output.parent / report.name)
     finally:
         lock.close()
+
+
+def model_responded(receipt: dict, rollout: dict) -> bool:
+    """Return whether the model itself ended an attempt's generation, with a complete answer or not.
+
+    True only for an ending the model owns: it stopped by itself (with text, with nothing or with a tool call the
+    request never offered), at its output cap or for repetition. False for a provider or transport error, a request
+    refused before generation (it has no output tokens, such as one beyond the context window), a generation the
+    provider cancelled or filtered and any other ending: none is the model's failure.
+    """
+    response = rollout.get("response") or {}
+    if (
+        receipt["status"] != "generated"
+        or receipt.get("terminal", False)
+        or response.get("error")
+        or ((response.get("usage") or {}).get("output_tokens") or 0) <= 0
+    ):
+        return False
+    if receipt.get("response_format") == "gym_responses_v1":
+        status = response.get("status")
+        reason = (response.get("incomplete_details") or {}).get("reason")
+        if status == "incomplete" and reason is None:
+            # The agent marks a turn the model ended with reasoning only, or with nothing, this way.
+            ended = (response.get("metadata") or {}).get("ng_termination_reason")
+            return ended in {"incomplete_reasoning", "empty_output"}
+        # A completed response that holds a tool call is the model's ending too: the agent does not run the call.
+        return (status, reason) in {("completed", None), ("incomplete", "max_output_tokens")}
+    # A raw receipt keeps the provider's own finish reason; "abort" is a generation the provider cancelled.
+    # The tuple compares by equality, so a finish reason that is not a string is simply not the model's.
+    choices = (receipt.get("response") or {}).get("choices")
+    if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+        return False
+    finish = choices[0].get("finish_reason")
+    return finish in ("stop", "length", "repetition", "tool_calls", "function_call") and isinstance(
+        choices[0].get("message"), dict
+    )
 
 
 def write_reports(output: Path, results: list[dict], dataset: Dataset) -> None:
@@ -449,3 +534,10 @@ async def write_aggregate_metrics(output: Path, records: list[dict], client: Ser
             }
         ],
     )
+
+
+def umask_read_mode() -> int:
+    """Return the read permissions the process umask leaves a new file; only its owner may write it."""
+    umask = os.umask(0o077)  # Python reads the umask only by setting it; keep new files private meanwhile.
+    os.umask(umask)
+    return 0o644 & ~umask

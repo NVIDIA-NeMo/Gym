@@ -121,6 +121,7 @@ def download_jsonl_dataset(
         headers={"Authorization": f"Bearer {MLFLOW_TRACKING_TOKEN.get()}"},
         timeout=(10, 120),
     )
+    # Reject an HTTP error before replacing an existing dataset or creating an output.
     response.raise_for_status()
     # Relative outputs such as `data/x.jsonl` only exist in the Gym root; create the directory like the HF download.
     output_fpath = Path(config.output_fpath)

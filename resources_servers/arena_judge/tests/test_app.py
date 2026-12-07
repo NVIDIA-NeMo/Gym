@@ -123,6 +123,20 @@ def test_final_answer_only(text: str, answer: str) -> None:
     assert final_answer_only(text) == answer
 
 
+@pytest.mark.parametrize(
+    ("text", "answer"),
+    [
+        ("Use <think> to start reasoning.", ""),
+        ('Use "<think>reason</think>" literally.', '" literally.'),
+        ("Example:\n```xml\n<think>reason</think>\n```\nExplanation.", "\n```\nExplanation."),
+        ("<thinking>reason</thinking>Answer.", "<thinking>reason</thinking>Answer."),
+    ],
+)
+def test_final_answer_only_preserves_reference_literal_tag_semantics(text: str, answer: str) -> None:
+    """The reference interprets quoted/code tags too, and recognizes only think tags."""
+    assert final_answer_only(text) == answer
+
+
 class TestParseVerdict:
     """Contract tests for _parse_verdict — mirrors arena-hard-auto's
     per-judgment score extraction (regex match, set-uniqueness, valid

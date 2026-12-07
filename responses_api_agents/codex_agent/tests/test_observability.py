@@ -156,6 +156,34 @@ def test_native_usage_uses_latest_cumulative_total_without_adding_details() -> N
     assert usage.output_tokens_details.reasoning_tokens is None
 
 
+def test_native_usage_skips_the_record_that_marks_the_context_window_as_full() -> None:
+    # Codex 0.144.4's last two token_count records of a turn that ended on its own message for a model request above
+    # the context window, captured from the session file: the totals of the answered request, then the window's
+    # size. Codex 0.172.0 writes the same totals with two more fields.
+    answered = {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10, "reasoning_output_tokens": 0}
+    window_full = {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0}
+    snapshots = [
+        {
+            "total_token_usage": answered | {"total_tokens": 110},
+            "last_token_usage": answered | {"total_tokens": 110},
+            "model_context_window": 258400,
+        },
+        {
+            "total_token_usage": window_full | {"total_tokens": 258400},
+            "last_token_usage": window_full | {"total_tokens": 258290},
+            "model_context_window": 258400,
+        },
+    ]
+    records = [
+        json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": snapshot}})
+        for snapshot in snapshots
+    ]
+    usage = parse_codex_usage("\n".join(records))
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (100, 10, 110)
+    # A turn whose first model request does not fit the window has no usage snapshot.
+    assert parse_codex_usage(records[1]) is None
+
+
 @pytest.mark.parametrize("usage", [None, {}, {"input_tokens": True, "output_tokens": 8, "total_tokens": 9}])
 def test_missing_or_invalid_native_usage_is_unknown(usage: object) -> None:
     record = {"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": usage}}}
@@ -364,6 +392,108 @@ def test_compaction_requires_native_event_and_unique_session_helper(damage):
         event = next(r for r in repeated.records if isinstance(r, ContextCompactionObservation))
         assert not event.model_calls and repeated.gaps
         assert not repeated.records[0].model_calls
+
+
+def test_codex_child_contexts_and_status_are_not_flattened_into_parent():
+    def session(identity, source, items, terminal):
+        events = [{"type": "session_meta", "payload": {"id": identity, "source": source}}]
+        events += [{"type": "response_item", "timestamp": "2026-11-09T12:00:00Z", "payload": item} for item in items]
+        events.append({"type": "event_msg", "payload": {"type": terminal}})
+        return "\n".join(json.dumps(event, ensure_ascii=False) for event in events)
+
+    parent = session(
+        "parent",
+        "exec",
+        [
+            {
+                "type": "function_call",
+                "name": "spawn_agent",
+                "call_id": "spawn",
+                "arguments": '{ "message": "child task" }',
+            },
+            {"type": "function_call_output", "call_id": "spawn", "output": '{"agent_id":"child"}'},
+            {
+                "type": "message",
+                "role": "assistant",
+                "id": "final",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Parent final", "annotations": []}],
+            },
+        ],
+        "task_complete",
+    )
+    child = session(
+        "child",
+        {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}},
+        [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Child-only\n α\u2028β"}]},
+        ],
+        "task_started",
+    )
+    bundle = parse_codex_observations(child + "\n" + parent, "episode", returncode=0, timed_out=False)
+    owners = {r.invocation_id: r for r in bundle.records if isinstance(r, AgentInvocation)}
+    assert set(owners) == {"episode", "episode.child"}
+    assert owners["episode"].status == "completed"
+    assert owners["episode.child"].status == "incomplete"
+    assert owners["episode.child"].parent_invocation_id == "episode"
+    assert owners["episode.child"].spawned_by_tool_call_id == "spawn"
+    assert len(owners["episode"].conversation) == 3
+    assert owners["episode.child"].conversation[0].content[0]["text"] == "Child-only\n α\u2028β"
+    assert not any(g.code == "subagent_hierarchy_unavailable" for g in bundle.gaps)
+
+
+@pytest.mark.parametrize("parent", ["root", "missing", "child"])
+def test_child_compaction_keeps_ownership_and_invalid_parent_is_explicit(parent):
+    from nemo_gym.config import ModelServerRef
+    from nemo_gym.trajectory import ContextCompactionObservation
+    from responses_api_agents.codex_agent.observability import _COMPACTION_PREFIX, associate_codex_compaction_calls
+
+    transcript = "\n".join(
+        json.dumps(event)
+        for event in [
+            {"type": "session_meta", "payload": {"id": "root", "source": "exec"}},
+            {
+                "type": "session_meta",
+                "payload": {"id": "child", "source": {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}},
+            },
+            {
+                "type": "compacted",
+                "timestamp": "2026-11-09T12:00:00Z",
+                "payload": {"message": _COMPACTION_PREFIX + "Child summary"},
+            },
+            {"type": "event_msg", "payload": {"type": "task_complete"}},
+        ]
+    )
+    bundle = parse_codex_observations(transcript, "episode", returncode=0, timed_out=False)
+    bundle = associate_codex_compaction_calls(
+        bundle,
+        [{"status": 200, "compaction_response": {"response_id": "summary", "summary": "Child summary"}}],
+        model_ref=ModelServerRef(type="responses_api_models", name="policy"),
+    )
+    owners = {r.invocation_id: r for r in bundle.records if isinstance(r, AgentInvocation)}
+    event = next(r for r in bundle.records if isinstance(r, ContextCompactionObservation))
+    assert not owners["episode"].conversation and not owners["episode"].model_calls
+    assert event.invocation_id == "episode.child"
+    assert owners["episode.child"].model_calls == event.model_calls
+    assert event.model_calls[0].response_id == "summary"
+    assert any(g.code == "subagent_hierarchy_unavailable" for g in bundle.gaps) == (parent != "root")
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"id": ""}, {"id": 42}])
+def test_local_reader_marks_malformed_session_boundaries(tmp_path, metadata):
+    directory = tmp_path / "sessions"
+    directory.mkdir()
+    events = [
+        {"type": "session_meta", "payload": {"id": "root", "source": "exec"}},
+        {"type": "session_meta", "payload": metadata},
+        {
+            "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+        },
+    ]
+    (directory / "native.jsonl").write_text("\n".join(json.dumps(event) for event in events))
+    bundle = read_codex_observations(tmp_path, "invocation", returncode=0, timed_out=False)
+    assert any(gap.code == "subagent_hierarchy_unavailable" for gap in bundle.gaps)
 
 
 def test_native_prompt_images_are_preserved() -> None:
