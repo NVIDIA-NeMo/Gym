@@ -837,6 +837,9 @@ class TestEvalSubmitHostResolvedValues:
             pytest.param({"judge.api_key": "${oc.env:GYM_TEST_VALUE,'{}'}"}, None, id="default-with-braces"),
             pytest.param({"judge.api_key": "${_judge.key}"}, None, id="through-a-scratch-value"),
             pytest.param({"judge.api_key": "${_values[0]}"}, None, id="through-a-bracket-path"),
+            pytest.param({"judge.api_key": "${_values[-1]}"}, None, id="through-a-negative-index"),
+            pytest.param({"judge.api_key": "${ _judge.key }"}, None, id="spaces-in-a-reference"),
+            pytest.param({"judge.api_key": "${_alias.key}"}, None, id="through-an-alias"),
             pytest.param(
                 {"judge": {"api_key": "${.raw}", "raw": "${oc.env:GYM_TEST_VALUE}"}}, None, id="relative-path"
             ),
@@ -855,7 +858,7 @@ class TestEvalSubmitHostResolvedValues:
         config_path = _config_with(tmp_path, run=run, env=env)
         config_path.write_text(
             config_path.read_text()
-            + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n_values:\n- ${oc.env:GYM_TEST_VALUE}\n"
+            + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n_alias: ${_judge}\n_values:\n- ${oc.env:GYM_TEST_VALUE}\n"
         )
 
         with pytest.raises(SystemExit):
@@ -943,7 +946,7 @@ class TestEvalSubmitHostResolvedValues:
         if refused:
             with pytest.raises(SystemExit):
                 _eval_submit(_args(config_path, select=select), overrides=[])
-            assert "_b.skip.run.judge.api_key" in " ".join(capsys.readouterr().out.split())
+            assert "driver.benchmarks.skip.run.judge.api_key" in " ".join(capsys.readouterr().out.split())
         else:
             _eval_submit(_args(config_path, select=select), overrides=[])
             assert list(captured["config"].driver.benchmarks) == ["keep"]

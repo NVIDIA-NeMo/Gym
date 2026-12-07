@@ -23,10 +23,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from omegaconf._utils import split_key
-from omegaconf.errors import GrammarParseError
-from omegaconf.grammar.gen.OmegaConfGrammarParser import OmegaConfGrammarParser
-from omegaconf.grammar_parser import parse
+from omegaconf import OmegaConf
+from omegaconf.errors import OmegaConfBaseException
 from pydantic import ValidationError
 
 from nemo_gym.config.secret_utils import looks_like_credential_key
@@ -83,69 +81,36 @@ _EXECUTORS_BY_NAME = {executor.name: executor for executor in _EXECUTORS.values(
 
 # A variable named like a secret: KEY, TOKEN, SECRET or PASSWORD as a word of its name.
 _SECRET_VARIABLE = re.compile(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)(?:_|$)")
-_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# The copy of the config the check resolves reads each `${oc.env:VAR}` through this resolver instead, which returns a
+# mark naming VAR (and the variables of its nested defaults) without reading the environment.
+_TRACED_ENV = "gym_submit_traced_env"
+_ENV_MARK = re.compile("\x1fenv:([^\x1f]*)\x1f")
+_ENV_RESOLVER = re.compile(r"(?<!\\)\$\{(\s*)oc\.env(\s*):")
 
 
 class HostResolvedValue(NamedTuple):
     """A value of a submit config that `gym eval submit` reads from this machine's environment."""
 
+    # Where the value lands in the submitted config.
     path: tuple[str, ...]
     variable: str
-    # Its key, its parent's key, the key a use of it lands under, or a variable it reads is named like a credential.
+    # Its key, its parent's key, or a variable it reads is named like a credential.
     secret: bool
 
 
-def _parsed(value: str) -> OmegaConfGrammarParser.ConfigValueContext | None:
-    if "${" not in value:
-        return None
-    try:
-        return parse(value)
-    except GrammarParseError:
-        return None
+def _traced_env(key: object, default: object = None) -> str:
+    nested = _ENV_MARK.findall(default) if isinstance(default, str) else []
+    return f"\x1fenv:{','.join([str(key), *nested])}\x1f"
 
 
-def _descendants(node: object) -> Iterator[object]:
-    pending = [node]
-    while pending:
-        node = pending.pop()
-        yield node
-        if hasattr(node, "getChildren"):
-            pending.extend(node.getChildren())
-
-
-def _env_variables(value: str) -> list[str]:
-    """The variables `value` reads when it is one unescaped `${oc.env:VAR}`, the first being VAR and the rest those of
-    `oc.env` defaults nested in it. Empty for any other value. Parsed, never evaluated."""
-    tree = _parsed(value)
-    if tree is None or tree.getChild(0).getChildCount() != 1:
-        return []
-    interpolation = tree.getChild(0).getChild(0)
-    if not isinstance(interpolation, OmegaConfGrammarParser.InterpolationContext):
-        return []
-    variables = []
-    for node in _descendants(interpolation.getChild(0)):
-        if (
-            isinstance(node, OmegaConfGrammarParser.InterpolationResolverContext)
-            and node.getChild(1).getText() == "oc.env"
-            and isinstance(node.getChild(3), OmegaConfGrammarParser.SequenceContext)
-            and _ENV_NAME.fullmatch(name := node.getChild(3).getChild(0).getText().strip().strip("'\""))
-        ):
-            variables.append(name)
-    outer = interpolation.getChild(0)
-    if not (isinstance(outer, OmegaConfGrammarParser.InterpolationResolverContext) and variables):
-        return []
-    return variables if outer.getChild(1).getText() == "oc.env" else []
-
-
-def _referenced_paths(value: str, origin: tuple[str, ...]) -> Iterator[tuple[str, ...]]:
-    """The config path of each unescaped `${node.path}` in `value`, brackets and relative paths included."""
-    tree = _parsed(value)
-    for node in _descendants(tree) if tree is not None else ():
-        if isinstance(node, OmegaConfGrammarParser.InterpolationNodeContext):
-            parts = split_key(node.getText()[2:-1])
-            # Each leading dot climbs one level from the value's own container: `${.x}` is a sibling.
-            up = next((index for index, part in enumerate(parts) if part != ""), len(parts))
-            yield (*(origin[: len(origin) - up] if up else ()), *parts[up:])
+def _with_traced_env(node: object) -> object:
+    if isinstance(node, dict):
+        return {key: _with_traced_env(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_with_traced_env(item) for item in node]
+    if isinstance(node, str):
+        return _ENV_RESOLVER.sub(lambda match: f"${{{match[1]}{_TRACED_ENV}{match[2]}:", node)
+    return node
 
 
 def _string_leaves(node: object, path: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], str]]:
@@ -164,41 +129,27 @@ def _named_like_credential(path: tuple[str, ...]) -> bool:
 
 
 def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> list[HostResolvedValue]:
-    """Each whole `${oc.env:VAR}` of an unresolved submit config whose value submit would write into the run's record.
+    """Each value of the submitted config that would be one whole `${oc.env:VAR}` read on this machine, where it lands.
 
-    That is one in the submitted part of the config, or one a submitted value uses through an unescaped `${node.path}`,
-    followed to where it lands: a scratch namespace (a root key starting with `_`) or a benchmark left out by
-    `selected` counts only where a submitted value uses it.
+    OmegaConf resolves a copy of `raw` whose `${oc.env:...}` return marks, so every reference form it supports is
+    followed as it would be. Scratch namespaces (root keys starting with `_`) and benchmarks left out by `selected` are
+    not submitted. A copy that does not resolve (a cycle, say) yields nothing: submit's own resolution reports it.
     """
-    leaves = dict(_string_leaves(raw))
-
-    def submitted(path: tuple[str, ...]) -> bool:
-        if path[0].startswith("_"):
-            return False
-        return selected is None or path[:2] != ("driver", "benchmarks") or len(path) < 3 or path[2] in selected
-
-    reached: dict[tuple[str, ...], bool] = {}
-    # (where the value is written, where it lands in the submitted config, landing or use named like a credential)
-    pending = [(path, path, _named_like_credential(path)) for path in leaves if submitted(path)]
-    seen = set()
-    while pending:
-        source, landing, credential = pending.pop()
-        if (source, landing, credential) in seen:
-            continue
-        seen.add((source, landing, credential))
-        reached[source] = reached.get(source, False) or credential
-        for target in _referenced_paths(leaves[source], source):
-            for path in leaves:
-                if path[: len(target)] == target:
-                    lands = (*landing, *path[len(target) :])
-                    if submitted(lands):
-                        named = credential or _named_like_credential(path) or _named_like_credential(lands)
-                        pending.append((path, lands, named))
+    OmegaConf.register_resolver(_TRACED_ENV, _traced_env, replace=True)
+    try:
+        resolved = OmegaConf.to_container(OmegaConf.create(_with_traced_env(raw)), resolve=True)
+    except (OmegaConfBaseException, RecursionError):
+        return []
     found = []
-    for path, credential in sorted(reached.items()):
-        if variables := _env_variables(leaves[path]):
-            secret = credential or any(_SECRET_VARIABLE.search(variable) for variable in variables)
-            found.append(HostResolvedValue(path, variables[0], secret))
+    for path, value in _string_leaves(resolved):
+        left_out = (
+            selected is not None and path[:2] == ("driver", "benchmarks") and path[2:3] and path[2] not in selected
+        )
+        if path[0].startswith("_") or left_out or not (mark := _ENV_MARK.fullmatch(value)):
+            continue
+        variables = mark[1].split(",")
+        secret = _named_like_credential(path) or any(_SECRET_VARIABLE.search(variable) for variable in variables)
+        found.append(HostResolvedValue(path, variables[0], secret))
     return found
 
 

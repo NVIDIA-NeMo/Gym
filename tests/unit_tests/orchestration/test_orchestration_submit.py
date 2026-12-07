@@ -148,9 +148,10 @@ def test_a_value_counts_when_the_submitted_config_uses_it():
 
     values = submit_module.host_resolved_values(raw, selected={"kept"})
 
+    kept = ("driver", "benchmarks", "kept", "run")
     assert [(value.path, value.variable, value.secret) for value in values] == [
-        (("_judge", "key"), "JUDGE", True),
-        (("_plain", "root"), "ROOT", False),
+        ((*kept, "judge.api_key"), "JUDGE", True),
+        ((*kept, "data", "root"), "ROOT", False),
     ]
     assert {value.variable for value in submit_module.host_resolved_values(raw)} == {
         "JUDGE",
@@ -175,5 +176,29 @@ def test_a_use_is_followed_through_brackets_relative_paths_and_mappings_to_where
     def found(selected):
         return {(value.variable, value.secret) for value in submit_module.host_resolved_values(raw, selected=selected)}
 
-    assert found({"keep"}) == {("LISTED", True), ("SIBLING", True), ("NEUTRAL", True)}
+    # `driver.judge.raw` lands twice: under its own key, and under `api_key`, which uses it.
+    assert found({"keep"}) == {("LISTED", True), ("SIBLING", True), ("SIBLING", False), ("NEUTRAL", True)}
     assert ("SKIPPED", True) in found({"skip"})
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["${ _base.value }", "${_alias.value}", "${_list[-1]}", "${_list[00]}", "${ _list[0] }"],
+)
+def test_any_reference_omegaconf_resolves_is_followed(reference):
+    raw = {
+        "_base": {"value": "${oc.env:NEUTRAL}"},
+        "_alias": "${_base}",
+        "_list": ["${oc.env:NEUTRAL}"],
+        "driver": {"benchmarks": {"b": {"run": {"judge.api_key": reference}}}},
+    }
+
+    [value] = submit_module.host_resolved_values(raw)
+
+    assert (value.path[-1], value.variable, value.secret) == ("judge.api_key", "NEUTRAL", True)
+
+
+def test_a_cyclic_reference_is_left_to_the_submit_resolution():
+    raw = {"_loop": {"child": "${_loop}"}, "driver": {"benchmarks": {"b": {"run": {"x": "${_loop}"}}}}}
+
+    assert submit_module.host_resolved_values(raw) == []
