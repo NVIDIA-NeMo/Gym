@@ -23,20 +23,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from environment_servers.pinchbench.app import (
+    NG_FAILURE_CLASS_KEY,
+    NG_NO_PERSIST_KEY,
+    NG_TERMINAL_KEY,
+    PinchBenchAgentConfig,
+    PinchBenchRunRequest,
+    PinchBenchTrialServer,
+    SandboxKilledError,
+    _classify_task_failure,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.sandbox import SandboxExecResult
 from nemo_gym.trajectory import AgentInvocation, ToolCallObservation
-from responses_api_agents.pinchbench.app import (
-    NG_FAILURE_CLASS_KEY,
-    NG_NO_PERSIST_KEY,
-    NG_TERMINAL_KEY,
-    PinchBenchAgent,
-    PinchBenchAgentConfig,
-    PinchBenchRunRequest,
-    SandboxKilledError,
-    _classify_task_failure,
-)
 
 
 def make_config(**over) -> PinchBenchAgentConfig:
@@ -57,8 +57,8 @@ def make_config(**over) -> PinchBenchAgentConfig:
     return PinchBenchAgentConfig(**base)
 
 
-def make_agent(**over) -> PinchBenchAgent:
-    return PinchBenchAgent(config=make_config(**over), server_client=MagicMock(spec=ServerClient))
+def make_agent(**over) -> PinchBenchTrialServer:
+    return PinchBenchTrialServer(config=make_config(**over), server_client=MagicMock(spec=ServerClient))
 
 
 def _records(bundle, record_type):
@@ -99,7 +99,7 @@ def test_task_env_prefixes_configured_gym_model_servers():
         resolved.append((name, trained))
         return f"http://{name}/ng-rollout/{rollout_id}/v1"
 
-    with patch.object(PinchBenchAgent, "resolve_model_base_url", side_effect=resolve, autospec=True):
+    with patch.object(PinchBenchTrialServer, "resolve_model_base_url", side_effect=resolve, autospec=True):
         env = agent._task_env("task_x", "7-2")
 
     assert env["MODEL_BASE_URL"] == "http://policy/ng-rollout/7-2/v1"
@@ -269,7 +269,7 @@ def _assistant_usage_event(usage: dict) -> dict:
     ],
 )
 def test_usage_from_transcript_reports_cache_reads_only_when_every_call_measured_them(usages, expected_cached):
-    usage = PinchBenchAgent._usage_from_transcript([_assistant_usage_event(u) for u in usages])
+    usage = PinchBenchTrialServer._usage_from_transcript([_assistant_usage_event(u) for u in usages])
 
     assert usage.input_tokens_details.cached_tokens == expected_cached
 
@@ -281,7 +281,7 @@ def test_an_assistant_call_without_usage_makes_cache_reads_unknown(missing_usage
     unmeasured = {"type": "message", "message": {"role": "assistant", "content": [], **missing_usage}}
     events = [unmeasured, measured] if missing_first else [measured, unmeasured]
 
-    usage = PinchBenchAgent._usage_from_transcript(events)
+    usage = PinchBenchTrialServer._usage_from_transcript(events)
 
     assert usage.input_tokens == 10
     assert usage.input_tokens_details.cached_tokens is None
@@ -294,7 +294,7 @@ def test_a_non_assistant_message_without_usage_keeps_measured_cache_reads():
         {"type": "message", "message": {"role": "toolResult", "content": "ok"}},
     ]
 
-    assert PinchBenchAgent._usage_from_transcript(events).input_tokens_details.cached_tokens == 5
+    assert PinchBenchTrialServer._usage_from_transcript(events).input_tokens_details.cached_tokens == 5
 
 
 def test_collect_transcript_archives(tmp_path):
@@ -497,7 +497,7 @@ async def test_observation_failure_does_not_change_result(tmp_path, monkeypatch)
         },
     )
     monkeypatch.setattr(
-        "responses_api_agents.pinchbench.app.build_openclaw_observations",
+        "environment_servers.pinchbench.app.build_openclaw_observations",
         MagicMock(side_effect=RuntimeError("observer failed")),
     )
 
@@ -531,7 +531,7 @@ async def test_managed_sandbox_exec_errors_skip_download(tmp_path, monkeypatch, 
             return None
 
     sandbox = FailedSandbox()
-    monkeypatch.setattr("responses_api_agents.pinchbench.app.AsyncSandbox", lambda _: sandbox)
+    monkeypatch.setattr("environment_servers.pinchbench.app.AsyncSandbox", lambda _: sandbox)
 
     with pytest.raises(exception_type):
         await agent._run_in_sandbox("task_x", tmp_path)

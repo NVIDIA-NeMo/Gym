@@ -1,5 +1,7 @@
 # PDF Analyst QA
 
+The Environment Server creates and closes each document workspace. Give it access to the configured document image and read-only PDF mount. The public Resources Server retains its session routes and reports answer metrics.
+
 A training environment for answering questions about PDFs with OpenCode. The resources server provides the selected documents in a sandbox and grades the agent's final answer. The agent can read those PDFs and write scratch files; reference answers stay on the server.
 
 ## Dataset integration

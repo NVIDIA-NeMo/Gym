@@ -20,20 +20,20 @@ from typing import Any
 
 import pytest
 
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
+    AABriefcaseLiteWorkspaces,
     AABriefcaseReference,
 )
 
 
 @pytest.fixture(autouse=True)
 def _no_dataset_on_disk(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
 
 
-def _server(**overrides: Any) -> AABriefcaseLiteResourcesServer:
-    return AABriefcaseLiteResourcesServer.model_construct(
+def _server(**overrides: Any) -> AABriefcaseLiteWorkspaces:
+    return AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(
             dataset_dir="unused",
             pairwise_references=dict(overrides.pop("pairwise_references", {})),

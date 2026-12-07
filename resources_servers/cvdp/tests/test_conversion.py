@@ -208,12 +208,12 @@ def test_cli_rejects_missing_or_conflicting_inputs(tmp_path, monkeypatch, argume
 async def test_public_category_envelope_reaches_verification(public_task, categories, expected_difficulty):
     from unittest.mock import AsyncMock, MagicMock
 
+    from environment_servers.cvdp.app import CVDPResourcesServerConfig, CVDPVerifyRequest, CVDPWorkspaces
     from nemo_gym.client import ServerClient
-    from resources_servers.cvdp.app import CVDPResourcesServer, CVDPResourcesServerConfig, CVDPVerifyRequest
 
     public_task["categories"] = categories
     row = conversion.convert_public_task(public_task)
-    server = CVDPResourcesServer(
+    server = CVDPWorkspaces(
         config=CVDPResourcesServerConfig(host="127.0.0.1", port=0, name="cvdp", entrypoint=""),
         server_client=MagicMock(spec=ServerClient),
     )

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The per-task sandbox the GDPVal resources server owns and lends to the agent.
+"""The per-task sandbox the GDPVal Environment Server owns and lends to the agent.
 
 The server starts one sandbox per session with the task's reference files under the working
 directory, checks the files the agent submits with ``finish``, and copies them out at ``/verify``

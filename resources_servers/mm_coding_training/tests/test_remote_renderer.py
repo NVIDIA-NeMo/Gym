@@ -11,9 +11,9 @@ import anyio
 import pytest
 from PIL import Image
 
+from environment_servers.mm_coding_training.remote_renderer import RemoteRenderer, image_uri
 from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxSpec
 from nemo_gym.sandbox.testing import FakeSandboxProvider
-from resources_servers.mm_coding_training.remote_renderer import RemoteRenderer, image_uri
 from resources_servers.mm_coding_training.tests.test_app import png, request
 from resources_servers.mm_coding_training.tests.test_app import server as server
 from resources_servers.mm_coding_training.tests.test_sessions import http_request
@@ -33,7 +33,7 @@ def renderer() -> RemoteRenderer:
 async def test_candidate_exit_is_zero_and_always_stops(candidate_exit: int) -> None:
     box = AsyncMock()
     box.exec.side_effect = [SandboxExecResult("", "", 0), SandboxExecResult("", "", candidate_exit)]
-    with patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
+    with patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
         assert await renderer().render("mmsvg_text2svg", "<svg/>") is None
     box.stop.assert_awaited_once()
 
@@ -47,7 +47,7 @@ async def test_candidate_exit_is_zero_and_always_stops(candidate_exit: int) -> N
 async def test_inconclusive_exec_is_infra(failure: SandboxExecResult) -> None:
     box = AsyncMock()
     box.exec.side_effect = [SandboxExecResult("", "", 0), failure]
-    with patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
+    with patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
         with pytest.raises(RuntimeError):
             await renderer().render("chart2code", "raise SystemExit(137)")
     box.stop.assert_awaited_once()
@@ -57,7 +57,7 @@ async def test_inconclusive_exec_is_infra(failure: SandboxExecResult) -> None:
 async def test_dependencies_are_checked_before_candidate_execution() -> None:
     box = AsyncMock()
     box.exec.return_value = SandboxExecResult("", "missing latex", 1)
-    with patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
+    with patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
         with pytest.raises(RuntimeError):
             await renderer().render("image2struct_latex", "x")
     assert box.exec.await_count == 1
@@ -74,7 +74,7 @@ async def test_success_uploads_no_judge_keys_or_reference_and_downloads_bytes() 
         local_path.write_bytes(png())
 
     box.download.side_effect = download
-    with patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box) as factory:
+    with patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box) as factory:
         assert await renderer().render("mmsvg_text2svg", "<svg/>") == png()
     spec = factory.call_args.args[1]
     assert set(spec.files) == {"/workspace/renderer.py", "/workspace/answer.svg"}
@@ -86,7 +86,7 @@ async def test_success_uploads_no_judge_keys_or_reference_and_downloads_bytes() 
 async def test_start_failure_also_closes_provider() -> None:
     box = AsyncMock()
     box.start.side_effect = RuntimeError("test unavailable")
-    with patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
+    with patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box):
         with pytest.raises(RuntimeError):
             await renderer().render("chart2code", "x")
     box.stop.assert_awaited_once()
@@ -121,7 +121,7 @@ async def test_cancelled_render_still_stops_the_sandbox() -> None:
     provider.exec = hang  # type: ignore[method-assign]
     provider.on_close.side_effect = slow_close
     sandbox = lambda _config, spec: AsyncSandbox(provider, spec, owns_provider=False)  # noqa: E731
-    with patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", side_effect=sandbox):
+    with patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", side_effect=sandbox):
         # A client disconnect cancels the verify request through an anyio task group.
         async with anyio.create_task_group() as requests:
             requests.start_soon(renderer().render, "chart2code", "x")
@@ -142,7 +142,7 @@ async def test_successfully_rendered_candidate_over_pixel_limit_is_unmasked_zero
 
     box.download.side_effect = download
     with (
-        patch("resources_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box) as factory,
+        patch("environment_servers.mm_coding_training.remote_renderer.AsyncSandbox", return_value=box) as factory,
         patch.object(type(server), "_renderer", return_value=renderer()),
     ):
         result = await server.verify(http_request(), request("<html>tall page</html>", benchmark="design2code_full"))

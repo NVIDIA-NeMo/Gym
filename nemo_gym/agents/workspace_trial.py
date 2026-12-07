@@ -49,6 +49,7 @@ class WorkspaceTrialAgent(SimpleResponsesAPIAgent):
         response_model: type[T],
         *,
         capture_tokens: bool,
+        response: Response | None = None,
     ) -> T:
         rollout_id = request.path_params.get("rollout_id") or current_rollout_id()
         path = rollout_path_prefix(rollout_id) + model_sampling_path_segment(current_model_sampling_segment())
@@ -72,6 +73,10 @@ class WorkspaceTrialAgent(SimpleResponsesAPIAgent):
                 if name.lower().startswith(("x-ng-", "x-nemo-")):
                     reply.headers.append(name, value)
             raise _TrialReplyError(reply)
+        if response is not None:
+            for name, value in upstream.headers.items():
+                if name.lower() == "set-cookie" or name.lower().startswith(("x-ng-", "x-nemo-")):
+                    response.headers.append(name, value)
         return response_model.model_validate_json(payload)
 
     async def responses(self, request: Request, body: NeMoGymResponseCreateParamsNonStreaming) -> NeMoGymResponse:

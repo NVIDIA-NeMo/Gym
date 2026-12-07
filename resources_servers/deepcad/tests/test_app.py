@@ -10,16 +10,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import cadquery as cq
 import pytest
 
-from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
-from nemo_gym.sandbox.providers.base import SandboxExecResult
-from nemo_gym.server_runtime.base_server import ServerClient
-from resources_servers.deepcad.app import (
-    DeepCADResourcesServer,
+from environment_servers.deepcad.app import (
     DeepCADResourcesServerConfig,
     DeepCADVerifyRequest,
+    DeepCADWorkspaces,
     assistant_text,
     extract_code,
 )
+from nemo_gym.core import PROVIDER_UNAVAILABLE, VERIFIER_ERROR
+from nemo_gym.sandbox.providers.base import SandboxExecResult
+from nemo_gym.server_runtime.base_server import ServerClient
 from resources_servers.deepcad.geometry import load_solid, score
 
 
@@ -51,7 +51,7 @@ def request(text: str) -> DeepCADVerifyRequest:
 
 
 @pytest.fixture
-def server(tmp_path: Path) -> DeepCADResourcesServer:
+def server(tmp_path: Path) -> DeepCADWorkspaces:
     cq.exporters.export(cq.Workplane("XY").box(1, 2, 3), str(tmp_path / "box.step"))
     config = DeepCADResourcesServerConfig(
         host="0.0.0.0",
@@ -64,7 +64,7 @@ def server(tmp_path: Path) -> DeepCADResourcesServer:
     )
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
-    return DeepCADResourcesServer(config=config, server_client=client)
+    return DeepCADWorkspaces(config=config, server_client=client)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +97,7 @@ def test_last_assistant_message() -> None:
 @pytest.mark.parametrize(
     "text, kind", [("", "code"), ("if:", "syntax"), ("x" * 65537, "code")], ids=["empty", "syntax", "oversized"]
 )
-async def test_invalid_code_zero(server: DeepCADResourcesServer, text: str, kind: str) -> None:
+async def test_invalid_code_zero(server: DeepCADWorkspaces, text: str, kind: str) -> None:
     response = await server.verify(request(text))
     assert response.reward == 0 and not response.mask_sample
     assert response.failure_kind == f"deepcad:{kind}"
@@ -109,7 +109,7 @@ async def test_invalid_code_zero(server: DeepCADResourcesServer, text: str, kind
 @pytest.mark.parametrize("error", [RecursionError, MemoryError])
 async def test_compile_resource_errors_are_unmasked_zero(server, error):
     server._evaluate = AsyncMock()
-    with patch("resources_servers.deepcad.app.compile", side_effect=error("compile failed"), create=True):
+    with patch("environment_servers.deepcad.app.compile", side_effect=error("compile failed"), create=True):
         result = await server.verify(request("result = 1"))
     assert result.reward == 0 and not result.mask_sample
     assert result.failure_kind == "deepcad:syntax"
@@ -131,14 +131,14 @@ def test_geometry_requires_positive_weight_even_with_unused_mixed_config(mixed_i
 
 
 @pytest.mark.asyncio
-async def test_continuous_reward(server: DeepCADResourcesServer) -> None:
-    with patch.object(DeepCADResourcesServer, "_evaluate", AsyncMock(return_value={"reward": 0.37})):
+async def test_continuous_reward(server: DeepCADWorkspaces) -> None:
+    with patch.object(DeepCADWorkspaces, "_evaluate", AsyncMock(return_value={"reward": 0.37})):
         assert (await server.verify(request("result = 1"))).reward == 0.37
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reference", ["missing.step", "../outside.step"])
-async def test_reference_mask(server: DeepCADResourcesServer, reference: str) -> None:
+async def test_reference_mask(server: DeepCADWorkspaces, reference: str) -> None:
     result = await server._evaluate("result=1", reference)
     assert result["mask_sample"] and result["reward"] == 0
 
@@ -185,7 +185,7 @@ async def test_reference_mask(server: DeepCADResourcesServer, reference: str) ->
     ],
 )
 async def test_sandbox_outcomes(
-    server: DeepCADResourcesServer, probe, execution, check, kind, mask, bonus_enabled, monkeypatch: pytest.MonkeyPatch
+    server: DeepCADWorkspaces, probe, execution, check, kind, mask, bonus_enabled, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     server.config.inconclusive_verification_retries = 0
     server.config.operation_bonus.enabled = bonus_enabled
@@ -200,8 +200,8 @@ async def test_sandbox_outcomes(
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=sandbox)
     context.__aexit__ = AsyncMock(return_value=False)
-    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
-        with patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})):
+    with patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
+        with patch.object(DeepCADWorkspaces, "_score", AsyncMock(return_value={"reward": 0.82})):
             result = await server._evaluate("result=1", "box.step")
     assert result.get("mask_sample", False) is mask
     if kind:
@@ -252,7 +252,7 @@ def test_load_solid_rejects_shell(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_real_worker(server: DeepCADResourcesServer) -> None:
+async def test_real_worker(server: DeepCADWorkspaces) -> None:
     path = Path(server.config.reference_root) / "box.step"
     assert (await server._score(path, path))["reward"] == pytest.approx(1)
     assert (await server._score(path, path.parent / "missing.step"))["mask_sample"]
@@ -262,7 +262,7 @@ async def test_real_worker(server: DeepCADResourcesServer) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["timeout", "crash", "cancel", "bad_json"])
-async def test_worker_cleanup(server: DeepCADResourcesServer, outcome: str) -> None:
+async def test_worker_cleanup(server: DeepCADWorkspaces, outcome: str) -> None:
     process = MagicMock()
     process.returncode = 1 if outcome == "crash" else 0
     process.communicate = AsyncMock()
@@ -290,7 +290,7 @@ async def test_worker_cleanup(server: DeepCADResourcesServer, outcome: str) -> N
 async def test_operation_bonus_composition_and_failure_gates(
     server, failure, reference, expected_bonus, metric, masked
 ):
-    from resources_servers.deepcad.app import OperationBonusConfig
+    from environment_servers.deepcad.app import OperationBonusConfig
 
     server.config.verification_metric = metric
     server.config.operation_bonus = OperationBonusConfig(enabled=True)
@@ -346,7 +346,7 @@ async def test_operation_source_parse_failure_keeps_geometry_reward(server, erro
     server._evaluate = AsyncMock(return_value={"reward": 0.4})
     body = request("result = 1")
     body.verifier_metadata.reference_operations = ["box"]
-    with patch("resources_servers.deepcad.app.extract_operation_candidates", side_effect=error):
+    with patch("environment_servers.deepcad.app.extract_operation_candidates", side_effect=error):
         result = await server.verify(body)
     assert result.reward == 0.4 and not result.mask_sample
     assert result.operation_bonus == 0
@@ -354,7 +354,7 @@ async def test_operation_source_parse_failure_keeps_geometry_reward(server, erro
 
 
 def test_operation_bonus_config_rejects_removed_calibration_fields():
-    from resources_servers.deepcad.app import OperationBonusConfig
+    from environment_servers.deepcad.app import OperationBonusConfig
 
     assert OperationBonusConfig(enabled=True).max_fraction == 0.10
     for obsolete in ({"mean_reference_operations": 5}, {"target_fraction": 0.02}):
@@ -372,7 +372,7 @@ async def test_preload_cq_reaches_sandbox_runner(server, preload):
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=sandbox)
     context.__aexit__ = AsyncMock(return_value=False)
-    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
+    with patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context):
         result = await server._evaluate("result=cq.Workplane().box(1,2,3)", "box.step")
     command = sandbox.exec.call_args_list[1].args[0]
     assert ("--preload-cq" in command) is preload
@@ -414,7 +414,7 @@ def test_geometry_preflight_rejects_broken_runtime(server, tmp_path, external_li
     server.config.geometry_library_dirs = [str(tmp_path)] if external_libraries else []
     server.config.verification_metric = metric
     process = MagicMock(returncode=1, stderr="ImportError: libGL.so.1")
-    with patch("resources_servers.deepcad.app.subprocess.run", return_value=process) as probe:
+    with patch("environment_servers.deepcad.app.subprocess.run", return_value=process) as probe:
         with pytest.raises(RuntimeError, match="CAD geometry runtime preflight failed:.*libGL"):
             server.setup_webserver()
     assert probe.call_args.args[0][-1] == f"import resources_servers.deepcad.{metric}"
@@ -424,7 +424,7 @@ def test_geometry_preflight_rejects_broken_runtime(server, tmp_path, external_li
 
 def test_geometry_preflight_rejects_missing_library_directory(server, tmp_path):
     server.config.geometry_library_dirs = [str(tmp_path / "missing")]
-    with patch("resources_servers.deepcad.app.subprocess.run") as probe:
+    with patch("environment_servers.deepcad.app.subprocess.run") as probe:
         with pytest.raises(RuntimeError, match="CAD native library directory is missing"):
             server.setup_webserver()
     probe.assert_not_called()
@@ -434,8 +434,8 @@ def test_geometry_preflight_accepts_valid_runtime(server, tmp_path):
     server.config.geometry_library_dirs = [str(tmp_path)]
     sentinel = object()
     with (
-        patch("resources_servers.deepcad.app.subprocess.run", return_value=MagicMock(returncode=0)),
-        patch("resources_servers.deepcad.app.SimpleResourcesServer.setup_webserver", return_value=sentinel),
+        patch("environment_servers.deepcad.app.subprocess.run", return_value=MagicMock(returncode=0)),
+        patch("environment_servers.deepcad.app.SimpleResourcesServer.setup_webserver", return_value=sentinel),
     ):
         assert server.setup_webserver() is sentinel
 
@@ -463,9 +463,9 @@ async def test_verifier_retries_same_source_in_fresh_sandbox(server, recover):
         context.__aexit__ = AsyncMock(return_value=False)
         contexts.append(context)
     with (
-        patch("resources_servers.deepcad.app.AsyncSandbox", side_effect=contexts) as factory,
-        patch("resources_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock),
-        patch.object(DeepCADResourcesServer, "_score", AsyncMock(return_value={"reward": 0.82})),
+        patch("environment_servers.deepcad.app.AsyncSandbox", side_effect=contexts) as factory,
+        patch("environment_servers.deepcad.app.asyncio.sleep", new_callable=AsyncMock),
+        patch.object(DeepCADWorkspaces, "_score", AsyncMock(return_value={"reward": 0.82})),
     ):
         result = await server.verify(request("result=1"))
     assert factory.call_count == 2
@@ -493,8 +493,8 @@ async def test_scoring_exception_exhausts_retry_with_verifier_kind(server):
     context.__aenter__ = AsyncMock(return_value=sandbox)
     context.__aexit__ = AsyncMock(return_value=False)
     with (
-        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context),
-        patch.object(DeepCADResourcesServer, "_score", AsyncMock(side_effect=TimeoutError("scorer timeout"))),
+        patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context),
+        patch.object(DeepCADWorkspaces, "_score", AsyncMock(side_effect=TimeoutError("scorer timeout"))),
     ):
         result = await server.verify(request("result=1"))
     assert result.mask_sample and not result.evaluation_completed
@@ -508,7 +508,7 @@ async def test_model_execution_failure_does_not_retry(server):
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=sandbox)
     context.__aexit__ = AsyncMock(return_value=False)
-    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
+    with patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context) as factory:
         result = await server.verify(request("result=1"))
     factory.assert_called_once()
     assert result.reward == 0 and not result.mask_sample and result.evaluation_completed
@@ -535,7 +535,7 @@ async def test_sealing_failures_preserve_model_and_infrastructure_distinction(se
         sealed,
     ]
     context = MagicMock(__aenter__=AsyncMock(return_value=sandbox), __aexit__=AsyncMock(return_value=False))
-    with patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context):
+    with patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context):
         result = await server.verify(request("result=1"))
     assert result.reward == 0 and result.mask_sample is mask
     assert result.failure_kind == kind and result.evaluation_completed is (not mask)
@@ -552,8 +552,8 @@ async def test_fusion_cannot_extend_the_model_execution_budget(server):
     ]
     context = MagicMock(__aenter__=AsyncMock(return_value=sandbox), __aexit__=AsyncMock(return_value=False))
     with (
-        patch("resources_servers.deepcad.app.AsyncSandbox", return_value=context),
-        patch("resources_servers.deepcad.app.time") as clock,
+        patch("environment_servers.deepcad.app.AsyncSandbox", return_value=context),
+        patch("environment_servers.deepcad.app.time") as clock,
     ):
         clock.monotonic.side_effect = [0, server.config.execution_timeout_s + 1]
         result = await server.verify(request("result=1"))

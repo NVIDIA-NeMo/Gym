@@ -1,5 +1,7 @@
 # harness_agent
 
+A private Environment Server runs each harness trial. It uses a workspace granted by the task owner when the task supplies one, and otherwise creates and closes the workspace itself. A failed trial asks the owner to release a borrowed workspace by session ID.
+
 > [!WARNING]
 > **Deprecated.** `harness_agent` runs each episode through its own legacy `/run` path, behind a `legacy_agent`
 > environment server, and will be removed after the environment-server migration. Do not build new benchmarks,

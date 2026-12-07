@@ -71,10 +71,14 @@ def test_mixed_config_routes_file_input_to_stock_session_boundary(
     assert row["agent_ref"]["name"] == env.agent_server.name
     assert env.resources_server.name == "deepcad_opencode"
     assert env.resources_tool_transports == []
-    assert (
-        len([key for key, value in config.items() if isinstance(value, DictConfig) and "environment_servers" in value])
-        == 5
-    )
+    owner = config.deepcad_opencode.resources_servers.deepcad.workspace_environment.name
+    assert config[owner].environment_servers.deepcad.entrypoint == "opencode_app.py"
+    assert {
+        key for key, value in config.items() if isinstance(value, DictConfig) and "environment_servers" in value
+    } == {
+        owner,
+        *(f"deepcad_{name}_environment_server" for name in ("opencode", "pi", "codex", "claude_code", "openclaw")),
+    }
     from responses_api_models.vllm_model.app import VLLMModelConfig
 
     model = VLLMModelConfig(

@@ -65,6 +65,10 @@ WORKSPACE_TRIAL_TOKEN_ENV = "NEMO_GYM_WORKSPACE_TRIAL_TOKEN"
 WORKSPACE_TRIAL_PACKAGES = {
     "harbor_agent": "harbor_trial",
     "harbor_agent_general": "harbor_general",
+    "vcqa_agent": "vcqa",
+    "pinchbench": "pinchbench",
+    "harness_agent": "harness_trial",
+    "cvdp_agent": "cvdp_harness",
     "swe_agents": "swe_agents",
     "anyswe_agent": "anyswe",
     "anyterminal_agent": "anyterminal",

@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from environment_servers.deepcad.app import DeepCADResourcesServerConfig
 from resources_servers.deepcad import geometry
-from resources_servers.deepcad.app import DeepCADResourcesServerConfig
 
 
 def test_brep_default_and_normalization() -> None:

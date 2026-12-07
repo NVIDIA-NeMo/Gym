@@ -23,14 +23,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import resources_servers.scicode.app as app
-from nemo_gym.client import ServerClient
-from nemo_gym.core import NeMoGymResponse
-from resources_servers.scicode.app import (
-    ScicodeResourcesServer,
+import environment_servers.scicode.app as app
+from environment_servers.scicode.app import (
     ScicodeResourcesServerConfig,
     ScicodeVerifyRequest,
+    ScicodeWorkspaces,
 )
+from nemo_gym.client import ServerClient
+from nemo_gym.core import NeMoGymResponse
 from resources_servers.scicode.scicode_integration.runner import (
     DEFAULT_OUTPUT_TAIL_CHARS,
     build_test_program,
@@ -56,7 +56,7 @@ def _server(test_data_fpath=None, **config_overrides):
         patch.object(app, "preflight_grading_interpreter", return_value=None),
         patch.object(app, "ensure_grading_env", return_value=Path(sys.executable)),
     ):
-        server = ScicodeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+        server = ScicodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
         server._resolve_grading_interpreters()
     return server
 
@@ -407,7 +407,7 @@ class TestApp:
             patch.object(app, "run_substep") as generated_program,
             pytest.raises(RuntimeError, match="preflight failed for 'broken'"),
         ):
-            ScicodeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+            ScicodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
         generated_program.assert_not_called()
 
     def test_preflight_runs_once_per_resolved_interpreter(self):
@@ -416,7 +416,7 @@ class TestApp:
             patch.object(app, "preflight_grading_interpreter", return_value=None) as checked,
             patch.object(app, "ensure_grading_env", return_value=Path(sys.executable)),
         ):
-            server = ScicodeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+            server = ScicodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
             server._resolve_grading_interpreters()
             server._resolve_grading_interpreters()
         checked.assert_called_once_with(sys.executable, timeout_secs=1800.0)
@@ -908,7 +908,7 @@ class TestGradingEnvironment:
             patch.object(app, "ensure_grading_env", side_effect=AssertionError("local environment setup")),
             patch.object(app, "preflight_grading_interpreter", side_effect=AssertionError("local preflight")),
         ):
-            server = ScicodeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+            server = ScicodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
             assert server._resolve_grading_interpreters() == [("pinned", "/image-only/bin/python")]
             assert server._resolve_test_data() == "/image-only/test_data.h5"
 
@@ -921,13 +921,13 @@ class TestGradingEnvironment:
             patch.object(app, "ensure_grading_env", return_value=python) as setup,
             patch.object(app, "preflight_grading_interpreter", return_value=None),
         ):
-            server = ScicodeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+            server = ScicodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
         setup.assert_called_once_with(tmp_path)
         assert server._resolve_grading_interpreters() == [("scicode", str(python))]
 
 
 def test_a_saved_answer_can_be_graded_again():
-    from resources_servers.scicode.app import ScicodeResourcesServerConfig
+    from environment_servers.scicode.app import ScicodeResourcesServerConfig
 
     assert ScicodeResourcesServerConfig.REVERIFY_MODE.value == "stateless"
 

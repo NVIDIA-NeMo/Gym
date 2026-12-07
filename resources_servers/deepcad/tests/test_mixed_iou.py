@@ -12,8 +12,8 @@ import numpy as np
 import pytest
 from pydantic import ValidationError
 
+from environment_servers.deepcad.app import DeepCADResourcesServerConfig, DeepCADWorkspaces
 from resources_servers.deepcad import mixed_iou as scorer
-from resources_servers.deepcad.app import DeepCADResourcesServer, DeepCADResourcesServerConfig
 from resources_servers.deepcad.mixed_iou_config import MixedIoUConfig, MixedIoUWeights
 from resources_servers.deepcad.operations import operation_bonus
 
@@ -151,7 +151,7 @@ def test_masking_and_normalization_failures(tmp_path):
 
 @pytest.mark.asyncio
 async def test_worker_dispatch():
-    server = DeepCADResourcesServer.model_construct(config=config())
+    server = DeepCADWorkspaces.model_construct(config=config())
     process = AsyncMock()
     process.returncode = 0
     process.communicate.return_value = (b'{"reward":0.5}', b"")
@@ -187,7 +187,7 @@ async def test_verify_applies_bonus_once_and_stable_failure_schema():
     c = config(operation_bonus={"enabled": True, "max_fraction": 0.2})
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {}
-    server = DeepCADResourcesServer(config=c, server_client=client)
+    server = DeepCADWorkspaces(config=c, server_client=client)
     body = request("import cadquery as cq\nresult=cq.Workplane().circle(1).extrude(2)")
     body.verifier_metadata.reference_operations = ["extrude", "fillet"]
     evaluated = dict(
@@ -200,7 +200,7 @@ async def test_verify_applies_bonus_once_and_stable_failure_schema():
         voxel_iou=0.2,
         reward_components=dict(brep_iou=0.06, octree_iou=0.12, boundary_iou=0.32),
     )
-    with patch.object(DeepCADResourcesServer, "_evaluate", AsyncMock(return_value=evaluated)):
+    with patch.object(DeepCADWorkspaces, "_evaluate", AsyncMock(return_value=evaluated)):
         result = await server.verify(body)
     assert result.reward == pytest.approx(0.55)
     assert result.operation_bonus == pytest.approx(0.05)

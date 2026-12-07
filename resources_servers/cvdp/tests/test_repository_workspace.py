@@ -155,7 +155,7 @@ def test_prepares_sanitized_project_without_reference_patch(tmp_path: Path) -> N
 async def test_verifier_keeps_project_src_separate_from_hidden_harness(tmp_path: Path) -> None:
     import hashlib
 
-    from resources_servers.cvdp.app import CVDPResourcesServerConfig
+    from resources_servers.cvdp.models import CVDPResourcesServerConfig
     from resources_servers.cvdp.testbench_runner import TestbenchRunner
 
     project = tmp_path / "project"

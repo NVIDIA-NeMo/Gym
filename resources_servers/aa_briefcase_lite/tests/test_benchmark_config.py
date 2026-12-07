@@ -56,7 +56,8 @@ def resolve_config(monkeypatch, tmp_path):
 def test_benchmark_config_resolves_full_local_profile(resolve_config) -> None:
     config = resolve_config()
     agent = get_first_server_config_dict(config, AGENT_NAME)
-    resources = get_first_server_config_dict(config, RESOURCES_NAME)
+    published = get_first_server_config_dict(config, RESOURCES_NAME)
+    resources = get_first_server_config_dict(config, published.workspace_environment.name)
 
     assert resolve_dataset_agent(config, AGENT_NAME) == AGENT_NAME
     assert agent.finish_tool_names == ["finish", "abandon_task_finish"]
@@ -74,7 +75,8 @@ def test_benchmark_config_resolves_full_local_profile(resolve_config) -> None:
 @pytest.mark.parametrize("reward_mode", ["binary", "pairwise", "all"])
 def test_reward_mode_override_keeps_reference_profile(resolve_config, reward_mode) -> None:
     config = resolve_config(f"{RESOURCES_KEY}.reward_mode={reward_mode}")
-    resources = get_first_server_config_dict(config, RESOURCES_NAME)
+    published = get_first_server_config_dict(config, RESOURCES_NAME)
+    resources = get_first_server_config_dict(config, published.workspace_environment.name)
 
     assert resources.reward_mode == reward_mode
     assert resources.pairwise_reference_ids == ["gpt-5-5"]
@@ -84,4 +86,5 @@ def test_reward_mode_override_keeps_reference_profile(resolve_config, reward_mod
 def test_judging_can_be_switched_off_to_save_deliverables_only(resolve_config) -> None:
     config = resolve_config(f"{RESOURCES_KEY}.judge_deliverables=false")
 
-    assert get_first_server_config_dict(config, RESOURCES_NAME).judge_deliverables is False
+    published = get_first_server_config_dict(config, RESOURCES_NAME)
+    assert get_first_server_config_dict(config, published.workspace_environment.name).judge_deliverables is False

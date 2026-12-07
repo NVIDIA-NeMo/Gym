@@ -1,5 +1,7 @@
 # ui_generation_agentic
 
+The Environment Server owns the episode workspace and rendering or build processes. The public Resources Server forwards session and verification requests.
+
 An agentic UI-generation environment: a coding harness writes **one front-end UI file from scratch** inside a
 sandbox that holds a ready-made project for one of three stacks, and this resources server grades that file. Each
 harness has its own composition in `environments/ui_generation_agentic/` on top of the harness-neutral `base.yaml`:

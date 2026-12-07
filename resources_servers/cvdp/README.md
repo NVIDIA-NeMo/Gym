@@ -1,5 +1,7 @@
 # CVDP Benchmark
 
+The Environment Server runs the HDL testbench and manages its containers. The public Resources Server exposes verification and category metrics.
+
 For heavy repository tasks, follow the [CVDP heavy preparation and run procedure](https://docs.nvidia.com/nemo/gym/main/build-verifiers/verification-patterns/execution-and-state-match#cvdp-heavy-repository-tasks).
 
 This resources server is for model evaluation purposes. It is reproducing [CVDP](https://github.com/NVlabs/cvdp_benchmark).

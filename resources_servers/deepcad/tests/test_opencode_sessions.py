@@ -10,6 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from environment_servers.deepcad.app import DeepCADWorkspaces
+from environment_servers.deepcad.opencode_app import DeepCADOpenCodeConfig, DeepCADOpenCodeWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, TaskId
 from nemo_gym.sandbox import AsyncSandbox, DirectSandboxConnection, SandboxAccess
@@ -19,9 +21,7 @@ from nemo_gym.server_runtime import (
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
 )
-from resources_servers.deepcad.app import DeepCADResourcesServer
 from resources_servers.deepcad.mixed_iou_config import MixedIoUConfig
-from resources_servers.deepcad.opencode_app import DeepCADOpenCodeConfig, DeepCADOpenCodeResourcesServer
 
 
 CODE = "import cadquery as cq\nresult = cq.Workplane('XY').box(1,2,3)"
@@ -121,11 +121,11 @@ def runtime(monkeypatch):
     lending.get.side_effect = workspaces.get
     lending.release = AsyncMock(side_effect=release)
     lending.release_all = AsyncMock(side_effect=release_all)
-    monkeypatch.setattr("resources_servers.deepcad.opencode_app.LentSandboxes", lambda *a, **k: lending)
+    monkeypatch.setattr("environment_servers.deepcad.opencode_app.LentSandboxes", lambda *a, **k: lending)
     evaluate = AsyncMock(return_value={"reward": 0.75})
-    monkeypatch.setattr(DeepCADResourcesServer, "_evaluate", evaluate)
+    monkeypatch.setattr(DeepCADWorkspaces, "_evaluate", evaluate)
     config = DeepCADOpenCodeConfig(name="deepcad_opencode", host="127.0.0.1", port=8080, entrypoint="opencode_app.py")
-    server = DeepCADOpenCodeResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepCADOpenCodeWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     client = TestClient(server.setup_webserver())
     return SimpleNamespace(
         server=server, client=client, lending=lending, workspaces=workspaces, files=files, evaluate=evaluate

@@ -9,17 +9,17 @@ from unittest.mock import AsyncMock, MagicMock
 import fitz
 import pytest
 
-from resources_servers.aa_briefcase_lite.app import (
-    AABriefcaseLiteResourcesServer,
+from environment_servers.aa_briefcase_lite.app import (
     AABriefcaseLiteResourcesServerConfig,
+    AABriefcaseLiteWorkspaces,
 )
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 
 
 @pytest.fixture
 def server(monkeypatch):
-    monkeypatch.setattr(AABriefcaseLiteResourcesServer, "model_post_init", lambda self, context: None)
-    return AABriefcaseLiteResourcesServer.model_construct(
+    monkeypatch.setattr(AABriefcaseLiteWorkspaces, "model_post_init", lambda self, context: None)
+    return AABriefcaseLiteWorkspaces.model_construct(
         config=AABriefcaseLiteResourcesServerConfig.model_construct(dataset_dir="unused")
     )
 
@@ -42,7 +42,7 @@ async def test_binary_inserts_artifacts_inside_released_template(server, monkeyp
     )
     client = MagicMock()
     client.chat.completions.create = AsyncMock(return_value=response)
-    monkeypatch.setattr("resources_servers.aa_briefcase_lite.app.AsyncOpenAI", lambda **kwargs: client)
+    monkeypatch.setattr("environment_servers.aa_briefcase_lite.app.AsyncOpenAI", lambda **kwargs: client)
     judge = ResolvedJudge(name="judge", model="model", base_url="http://judge.invalid/v1")
 
     await server._binary_call(judge, "Task", check, [artifact])
