@@ -2726,6 +2726,76 @@ def test_a_verifier_owned_judge_call_sharing_the_agents_instructions_stays_flagg
     assert digest.ended_on_model_outcome is False
 
 
+@pytest.mark.parametrize(
+    ("judge_answered", "flagged"), [(False, True), (True, False)], ids=["first-overflow", "overflow-after-an-answer"]
+)
+def test_the_agents_answer_never_counts_for_a_verifier_owned_judge_overflow(
+    tmp_path: Path, judge_answered: bool, flagged: bool
+) -> None:
+    """A judge that shares the agent's instructions on its model server and overflows its context on its first call
+    never fit, whatever the agent answered; once the judge itself has answered, its overflow is its own end."""
+    opening = "You are a careful assistant."
+    agent = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "solve the task"}}
+    judge = {"model_ref": _POLICY_REF, "request": {"instructions": opening, "input": "grade this answer"}}
+    agent_first = _call(model_call_id="p1", started_at=1.0, **agent)
+    answered = [_call(model_call_id="j0", started_at=1.5, response_id="r2", **judge)] if judge_answered else []
+    overflow = _call(
+        model_call_id="j1", started_at=2.0, tokens_in=None, tokens_out=None, **judge, **CONTEXT_OVERFLOWS["propagated"]
+    )
+    agent_cut = _call(model_call_id="p2", started_at=3.0, tokens_in=None, tokens_out=None, **agent, **BUDGET_CUT)
+    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    record["ng_trajectory"]["verifier_invocations"] = [
+        {
+            "invocation_id": "verify-0",
+            "model_calls": [{"model_call_id": call["model_call_id"]} for call in (*answered, overflow)],
+        }
+    ]
+    calls = [agent_first, *answered, overflow, agent_cut]
+    result = run_health_checks(_write_fixture(tmp_path, [(record, calls)]), workers=1)
+    [digest] = result.rollouts
+
+    assert ("rollout_ended_on_failed_model_call" in {finding.check for finding in digest.findings}) is flagged
+    assert digest.ended_on_error is flagged
+    assert digest.ended_on_model_outcome is not flagged
+
+
+@pytest.mark.parametrize("ending", ["retried-503", "overflow-after-an-answer"])
+def test_a_judge_call_without_a_session_joins_its_retry_with_one(tmp_path: Path, ending: str) -> None:
+    """As in `_same_conversation`, only two known sessions tell calls apart: a judge call without a session and its
+    retry with one are one conversation, so a recovered 503 and an overflow after an answer are not flagged."""
+    policy = {"model_ref": _POLICY_REF}
+    judge = {"model_ref": _POLICY_REF, "request": {"input": "grade this answer"}}
+    if ending == "retried-503":
+        judge_calls = [
+            _call(model_call_id="j1", started_at=2.0, tokens_in=None, tokens_out=None, **judge, **HTTP_503),
+            _call(model_call_id="j2", started_at=2.5, response_id="r2", client_session_id="judge", **judge),
+        ]
+    else:
+        judge_calls = [
+            _call(model_call_id="j1", started_at=2.0, response_id="r2", client_session_id="judge", **judge),
+            _call(
+                model_call_id="j2",
+                started_at=2.5,
+                tokens_in=None,
+                tokens_out=None,
+                **judge,
+                **CONTEXT_OVERFLOWS["propagated"],
+            ),
+        ]
+    agent_first = _call(model_call_id="p1", started_at=1.0, **policy)
+    agent_cut = _call(model_call_id="p2", started_at=3.0, tokens_in=None, tokens_out=None, **policy, **BUDGET_CUT)
+    record = _owned_attempts(agent_first, agent_cut) | {"timeouts": [BUDGET_EVENT]}
+    record["ng_trajectory"]["verifier_invocations"] = [
+        {"invocation_id": "verify-0", "model_calls": [{"model_call_id": "j1"}, {"model_call_id": "j2"}]}
+    ]
+    result = run_health_checks(_write_fixture(tmp_path, [(record, [agent_first, *judge_calls, agent_cut])]), workers=1)
+    [digest] = result.rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert digest.ended_on_error is False
+    assert digest.ended_on_model_outcome is True
+
+
 def test_the_exemption_compares_openings_linearly_on_a_long_unbound_chain(monkeypatch) -> None:
     """A long chain with no bound calls, as a named-policy row has, is judged with a linear number of opening
     comparisons: whether the chain holds one conversation is worked out once, not once per call."""
@@ -2752,6 +2822,32 @@ def test_the_exemption_compares_openings_linearly_on_a_long_unbound_chain(monkey
 
     assert checks._unexcused_ending(chain, True, ()) is None
     assert len(comparisons) <= 4 * len(chain)
+
+
+def test_a_bound_cut_with_referenced_requests_needs_no_capture(tmp_path: Path) -> None:
+    """The agent's turns bind both calls and the row only references their requests. The excused cut needs no
+    opening, so it is not flagged when no capture can be read."""
+    answered = _call(model_call_id="p1", started_at=1.0, model_ref=_POLICY_REF)
+    cut = _call(
+        model_call_id="p2",
+        call_index=1,
+        started_at=2.0,
+        tokens_in=None,
+        tokens_out=None,
+        model_ref=_POLICY_REF,
+        **BUDGET_CUT,
+    )
+    stored = _owned_attempts(answered, cut) | {"timeouts": [BUDGET_EVENT]}
+    stored["ng_trajectory"]["model_calls"] = [_referenced_call(answered, 0), _referenced_call(cut, 1)]
+    rollout_path = tmp_path / "rollouts.jsonl"
+    rollout_path.write_bytes(orjson.dumps(stored, option=orjson.OPT_APPEND_NEWLINE))
+
+    [digest] = run_health_checks(rollout_path, workers=1).rollouts
+
+    assert "rollout_ended_on_failed_model_call" not in {finding.check for finding in digest.findings}
+    assert "rollout_ended_on_failed_model_call" not in digest.unobserved
+    assert digest.ended_on_error is False
+    assert digest.ended_on_model_outcome is True
 
 
 @pytest.mark.parametrize("judge_last", [True, False], ids=["judge-503-last", "judge-503-before-cut"])

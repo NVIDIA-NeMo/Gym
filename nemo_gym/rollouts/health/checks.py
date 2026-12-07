@@ -979,10 +979,32 @@ def _agent_call_test(
             )
         return one_conversation
 
+    known_sessions: dict[tuple[str, Any], set[Any]] | None = None
+
+    def role(call: dict[str, Any]) -> str:
+        return "agent" if is_agent(call) else "verifier" if is_verifier(call) else "other"
+
     def conversation(call: dict[str, Any]) -> Any:
-        """Calls of another conversation share its opening and session; a call without an opening stands alone."""
+        """The conversation a call continues: the agent's own calls are one; a verifier's and any other caller's are
+        told apart by role, opening and session. As in `_same_conversation`, only two known sessions tell calls apart,
+        so a call without one joins the session its opening has, when that opening has a single one. A call without
+        an opening stands alone."""
+        nonlocal known_sessions
+        if role(call) == "agent":
+            return ("agent",)
         opening = head(call)
-        return (opening, call.get("session")) if opening is not None else ("unknown", id(call))
+        if opening is None:
+            return ("unknown", id(call))
+        if known_sessions is None:
+            known_sessions = defaultdict(set)
+            for other in chain:
+                if role(other) != "agent" and other.get("session") is not None and head(other) is not None:
+                    known_sessions[(role(other), head(other))].add(other.get("session"))
+        session = call.get("session")
+        if session is None:
+            sessions = known_sessions.get((role(call), opening), set())
+            session = next(iter(sessions)) if len(sessions) == 1 else None
+        return (role(call), opening, session)
 
     return is_agent, conversation
 
@@ -1026,12 +1048,16 @@ def _unexcused_ending(
             endings = [agent_last, *others.values()] if agent_last is not None else list(others.values())
         else:
             endings = list(chain)
-        answered = {conversation(call) for call in chain if _is_successful(call)}
+        # Only an overflow needs the conversations that answered, so their openings are read only then.
+        answered: set[Any] | None = None
         for call in endings:
             if not _is_failed(call) or (_is_cancelled_cut(call) and is_agent(call)):
                 continue
-            if _is_context_overflow_rejection(call) and conversation(call) in answered:
-                continue
+            if _is_context_overflow_rejection(call):
+                if answered is None:
+                    answered = {conversation(other) for other in chain if _is_successful(other)}
+                if conversation(call) in answered:
+                    continue
             return call
     except PayloadUnavailable:
         return last
