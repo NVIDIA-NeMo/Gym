@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from environment_servers.opencode_search.app import SearchWorkspaceConfig, SearchWorkspaces
+from environment_servers.benchmark_workspaces.opencode_search import SearchWorkspaceConfig, SearchWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ROLLOUT_INDEX_KEY_NAME, TASK_INDEX_KEY_NAME, ModelServerRef
 from nemo_gym.data import materialize_task

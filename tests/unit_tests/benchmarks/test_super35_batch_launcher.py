@@ -671,7 +671,7 @@ def test_shared_container_config_with_core_suite_covers_both_batches(monkeypatch
             # Build-time interpolation must work without an endpoint or credentials.
             OmegaConf.to_container(config, resolve=True)
     assert components["core"] | components["swe"] <= components["container"]
-    assert ("environment_servers", "scicode") in components["core"]
+    assert ("environment_servers", "benchmark_workspaces") in components["core"]
     assert len(components["core"] | components["swe"]) == 19
 
 

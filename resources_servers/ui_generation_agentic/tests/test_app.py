@@ -29,8 +29,8 @@ from fastapi.testclient import TestClient
 from openai.types.responses.response import IncompleteDetails
 from pytest import approx
 
-import environment_servers.ui_generation_agentic.app as app_module
-from environment_servers.ui_generation_agentic.app import (
+import environment_servers.benchmark_workspaces.ui_generation_agentic as app_module
+from environment_servers.benchmark_workspaces.ui_generation_agentic import (
     StackConfig,
     UiGenerationAgenticConfig,
     UiGenerationWorkspaces,

@@ -24,8 +24,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from environment_servers.swebench_pro.app import SWEBenchProEnvironmentConfig
-from environment_servers.swebench_pro.v2 import (
+from environment_servers.swe_repository.swebench_pro import SWEBenchProEnvironmentConfig
+from environment_servers.swe_repository.swebench_pro_v2 import (
     SWEBenchProV2EnvironmentServer,
     SWEBenchProV2InstanceRequest,
     SWEBenchProV2SeedSessionRequest,
@@ -90,7 +90,7 @@ from fastapi import FastAPI
 from uvicorn.importer import import_from_string
 
 from nemo_gym.utils.server_process import set_is_nemo_gym_fastapi_entrypoint, set_is_nemo_gym_fastapi_worker
-from environment_servers.swebench_pro.app import SWEBenchProEnvironmentServer
+from environment_servers.swe_repository.swebench_pro import SWEBenchProEnvironmentServer
 
 application = FastAPI()
 constructed = []
@@ -101,8 +101,8 @@ def build_application(cls):
 
 SWEBenchProEnvironmentServer.run_webserver = classmethod(build_application)
 set_is_nemo_gym_fastapi_worker()
-set_is_nemo_gym_fastapi_entrypoint("environment_servers/swebench_pro/v2.py")
-assert import_from_string("environment_servers.swebench_pro.v2:app") is application
+set_is_nemo_gym_fastapi_entrypoint("environment_servers/swe_repository/swebench_pro_v2.py")
+assert import_from_string("environment_servers.swe_repository.swebench_pro_v2:app") is application
 assert constructed == ["SWEBenchProV2EnvironmentServer"]
 """
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
@@ -126,11 +126,11 @@ async def test_only_the_agent_sandbox_is_network_locked_and_both_use_the_pinned_
     monkeypatch: pytest.MonkeyPatch, task: bool
 ) -> None:
     config = {"test": {"opensandbox": {}}, "head_server": {"host": "127.0.0.1"}}
-    monkeypatch.setattr("environment_servers.swebench_pro.app.get_global_config_dict", lambda: config)
-    monkeypatch.setattr("environment_servers.swebench_pro.v2.get_global_config_dict", lambda: config)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: config)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro_v2.get_global_config_dict", lambda: config)
     monkeypatch.setattr("nemo_gym.agents.agent_tools.get_server_url", lambda name: "http://model.example:8000")
     sandbox = SimpleNamespace(start=AsyncMock())
-    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", lambda provider: sandbox)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.AsyncSandbox", lambda provider: sandbox)
     server = make_server(task_network_policy=MODEL_POLICY)
 
     await server._create_sandbox(instance_request(), task=task)
@@ -153,10 +153,11 @@ async def test_network_lock_refuses_a_head_that_the_agent_could_reach(
     monkeypatch: pytest.MonkeyPatch, host: str
 ) -> None:
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.v2.get_global_config_dict", lambda: {"head_server": {"host": host}}
+        "environment_servers.swe_repository.swebench_pro_v2.get_global_config_dict",
+        lambda: {"head_server": {"host": host}},
     )
     create = MagicMock()
-    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", create)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.AsyncSandbox", create)
 
     with pytest.raises(ValueError, match="head server on loopback"):
         await make_server(task_network_policy=MODEL_POLICY)._create_sandbox(instance_request(), task=True)
@@ -258,9 +259,11 @@ async def test_agent_handoff_snapshot_and_patch_capture_use_the_task_repository(
     provider = LocalGitProvider(tmp_path)
     server = make_server(environment_repairs=["stale_database_state"])
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
+        "environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", lambda config: AsyncSandbox(provider))
+    monkeypatch.setattr(
+        "environment_servers.swe_repository.swebench_pro.AsyncSandbox", lambda config: AsyncSandbox(provider)
+    )
     row = instance_request().model_dump()
     if typed:
         seed = ResourcesSeedSessionRequest(

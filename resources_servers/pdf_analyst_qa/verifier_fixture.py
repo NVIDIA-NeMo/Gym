@@ -16,12 +16,15 @@ from resources_servers.pdf_analyst_qa.task_data import PdfAnalystQaTask
 
 
 if TYPE_CHECKING:
-    from environment_servers.pdf_analyst_qa.app import PdfAnalystQaWorkspaces
+    from environment_servers.benchmark_workspaces.pdf_analyst_qa import PdfAnalystQaWorkspaces
     from resources_servers.pdf_analyst_qa.models import PdfAnalystQaVerifyRequest, PdfAnalystQaVerifyResponse
 
 
 def create_fixture_server() -> PdfAnalystQaWorkspaces:
-    from environment_servers.pdf_analyst_qa.app import PdfAnalystQaResourcesServerConfig, PdfAnalystQaWorkspaces
+    from environment_servers.benchmark_workspaces.pdf_analyst_qa import (
+        PdfAnalystQaResourcesServerConfig,
+        PdfAnalystQaWorkspaces,
+    )
     from resources_servers.pdf_analyst_qa.documents import MountedDocumentsConfig
 
     config = PdfAnalystQaResourcesServerConfig(
@@ -37,7 +40,7 @@ def create_fixture_server() -> PdfAnalystQaWorkspaces:
 
 
 async def invoke_fixture(server: PdfAnalystQaWorkspaces, body: Any) -> PdfAnalystQaVerifyResponse:
-    from environment_servers.pdf_analyst_qa.app import _SessionState
+    from environment_servers.benchmark_workspaces.pdf_analyst_qa import _SessionState
 
     session_id = "fixture-session"
     if not body.missing_reference:

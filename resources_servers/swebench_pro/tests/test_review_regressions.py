@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from environment_servers.swebench_pro.app import SWEBenchProInstanceRequest, SWEBenchProSeedSessionRequest
+from environment_servers.swe_repository.swebench_pro import SWEBenchProInstanceRequest, SWEBenchProSeedSessionRequest
 from nemo_gym.client import SESSION_ID_KEY
 from resources_servers.swebench_pro.tests.test_app import make_server, request_body
 from resources_servers.swebench_pro.verification import VerificationResult, inconclusive_reason

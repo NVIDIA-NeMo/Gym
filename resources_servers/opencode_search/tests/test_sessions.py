@@ -21,7 +21,7 @@ import anyio
 import pytest
 from fastapi.testclient import TestClient
 
-from environment_servers.opencode_search.app import (
+from environment_servers.benchmark_workspaces.opencode_search import (
     _JUDGE_TEMPLATE_ECHO,
     _PLUGIN_LOG_MAX_BYTES,
     _PLUGIN_LOG_ROW_CHARS,
@@ -88,7 +88,9 @@ def workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         }
     }
     monkeypatch.setattr("nemo_gym.server_runtime.sandbox_lending.get_global_config_dict", lambda: named_configs)
-    monkeypatch.setattr("environment_servers.opencode_search.app.get_global_config_dict", lambda: named_configs)
+    monkeypatch.setattr(
+        "environment_servers.benchmark_workspaces.opencode_search.get_global_config_dict", lambda: named_configs
+    )
     # Keep these seed-response assertions independent of the per-run local connection token.
     monkeypatch.setattr(AsyncSandbox, "serialize", AsyncMock(return_value={"sandbox_id": "local"}))
     return tmp_path / "workspace"
@@ -989,7 +991,7 @@ def test_a_plugin_log_over_the_byte_cap_scores_0_and_one_at_the_cap_is_graded(
     """The read reads at most one byte past _PLUGIN_LOG_MAX_BYTES, lowered here to the length of a log that passes, so
     a longer file is told apart without its size being measured, and one at the cap is read whole."""
     cap = len(SENTINEL + TURN_CAP)
-    monkeypatch.setattr("environment_servers.opencode_search.app._PLUGIN_LOG_MAX_BYTES", cap)
+    monkeypatch.setattr("environment_servers.benchmark_workspaces.opencode_search._PLUGIN_LOG_MAX_BYTES", cap)
     log = tmp_path / "plugins.log"
     server, client = _plugin_log_server(workdir, log)
     log.write_text(SENTINEL + TURN_CAP + extra)
@@ -1562,7 +1564,7 @@ def test_an_export_copy_that_fails_keeps_no_file_and_changes_no_grade(
     else:
         if failure == "download_hangs":
             # Lowered for this case alone, so the others, which list and copy on the local provider, never race it.
-            monkeypatch.setattr("environment_servers.opencode_search.app._EXPORT_COPY_TIMEOUT_S", 0.5)
+            monkeypatch.setattr("environment_servers.benchmark_workspaces.opencode_search._EXPORT_COPY_TIMEOUT_S", 0.5)
         real_download = AsyncSandbox.download
         downloads: list[str] = []
 

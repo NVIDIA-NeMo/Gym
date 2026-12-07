@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 from itsdangerous import TimestampSigner
 from pytest import MonkeyPatch
 
-from environment_servers.swebench_pro.app import (
+from environment_servers.swe_repository.swebench_pro import (
     SWEBenchProEnvironmentConfig,
     SWEBenchProEnvironmentServer,
     SWEBenchProInstanceRequest,
@@ -143,10 +143,10 @@ def stub_task_sandboxes(monkeypatch: MonkeyPatch, server: SWEBenchProEnvironment
     )
     monkeypatch.setattr(server, "_create_sandbox", create)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.resolve_provider_config",
+        "environment_servers.swe_repository.swebench_pro.resolve_provider_config",
         lambda name, config: {"opensandbox": {}},
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.get_global_config_dict", lambda: {})
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {})
     return create
 
 
@@ -165,7 +165,7 @@ def test_golden_patch_verify_and_cleanup(monkeypatch: MonkeyPatch) -> None:
         )
     )
     monkeypatch.setattr(server, "_create_sandbox", create)
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verify)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verify)
 
     response = TestClient(server.setup_webserver()).post("/verify", json=request_body())
 
@@ -203,7 +203,7 @@ def test_normal_verify_extracts_agent_patch(monkeypatch: MonkeyPatch, tests: lis
             test_output="test run output",
         )
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verify)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verify)
 
     response = client_with_task_sandbox(server).post("/verify", json=request_body())
 
@@ -266,7 +266,7 @@ def test_verify_masks_only_inconclusive_results_and_reports_error(
     monkeypatch.setattr(server, "_extract_model_patch", extract)
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             return_value=VerificationResult(
                 completed=True,
@@ -341,7 +341,7 @@ async def test_verify_masks_a_patch_capture_that_lost_the_patch(
             completed=True, resolved=False, patch_applied=True, test_results={"tests": []}, test_output="failed"
         )
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verification)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verification)
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
 
     response = await server.verify(
@@ -463,10 +463,10 @@ async def test_episode_seed_returns_direct_access_and_resources_close_owns_stop(
     )
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=sandbox))
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.resolve_provider_config",
+        "environment_servers.swe_repository.swebench_pro.resolve_provider_config",
         lambda name, config: {"opensandbox": {}},
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.get_global_config_dict", lambda: {})
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {})
     request = SimpleNamespace(session={SESSION_ID_KEY: "session"})
     task_data = request_body()
     task_data.pop("responses_create_params")
@@ -561,10 +561,10 @@ def test_episode_session_follows_the_session_contract(monkeypatch: MonkeyPatch) 
     )
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=sandbox))
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.resolve_provider_config",
+        "environment_servers.swe_repository.swebench_pro.resolve_provider_config",
         lambda name, config: {"opensandbox": {}},
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.get_global_config_dict", lambda: {})
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {})
     task_data = request_body()
     task_data.pop("responses_create_params")
     task_data.pop("response")
@@ -594,10 +594,10 @@ async def test_episode_seed_rolls_back_sandbox_when_handoff_fails(monkeypatch: M
     )
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=sandbox))
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.resolve_provider_config",
+        "environment_servers.swe_repository.swebench_pro.resolve_provider_config",
         lambda name, config: {"opensandbox": {}},
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.get_global_config_dict", lambda: {})
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {})
     request = SimpleNamespace(session={SESSION_ID_KEY: "session"})
     task_data = request_body()
     task_data.pop("responses_create_params")
@@ -710,7 +710,7 @@ def test_environment_server_episode_http_lifecycle_preserves_verdict_and_private
         )
 
     monkeypatch.setattr(server, "_create_sandbox", create_sandbox)
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verify)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verify)
     task_data = request_body()
     responses_create_params = task_data.pop("responses_create_params")
     agent_response = task_data.pop("response")
@@ -804,7 +804,7 @@ async def test_repeated_verify_of_an_episode_session_is_masked_after_task_sandbo
     server._session_id_to_sandbox["session"] = task_sandbox
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=verification_sandbox))
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             return_value=VerificationResult(
                 completed=True,
@@ -863,7 +863,7 @@ async def test_repeated_verify_of_an_agent_run_session_is_masked(monkeypatch: Mo
     create = AsyncMock(return_value=SimpleNamespace(stop=AsyncMock()))
     monkeypatch.setattr(server, "_create_sandbox", create)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             return_value=VerificationResult(
                 completed=True, resolved=True, patch_applied=True, test_results={"tests": []}
@@ -889,7 +889,7 @@ async def test_golden_patch_verify_of_a_closed_session_is_still_graded(monkeypat
     create = AsyncMock(return_value=SimpleNamespace(stop=AsyncMock()))
     monkeypatch.setattr(server, "_create_sandbox", create)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             return_value=VerificationResult(
                 completed=True, resolved=True, patch_applied=True, test_results={"tests": []}
@@ -912,7 +912,7 @@ def test_graded_verify_ignores_response_fields_the_caller_sent(monkeypatch: Monk
     monkeypatch.setattr(server, "_extract_model_patch", AsyncMock(return_value="agent patch"))
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             return_value=VerificationResult(
                 completed=True, resolved=True, patch_applied=True, test_results={"tests": []}
@@ -1275,7 +1275,7 @@ def test_verify_bounds_an_attempt_that_never_returns(monkeypatch: MonkeyPatch) -
 def test_verify_stops_retrying_once_the_rollout_budget_is_spent(monkeypatch: MonkeyPatch) -> None:
     """The retry sequence is bounded in aggregate, not just per attempt."""
     clock = {"t": 1000.0}
-    monkeypatch.setattr("environment_servers.swebench_pro.app.time", lambda: clock["t"])
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.time", lambda: clock["t"])
     server = make_server(golden=True, verification_total_timeout=1500.0)
     monkeypatch.setattr(server, "_create_sandbox", AsyncMock(return_value=SimpleNamespace(stop=AsyncMock())))
 
@@ -1284,7 +1284,7 @@ def test_verify_stops_retrying_once_the_rollout_budget_is_spent(monkeypatch: Mon
         return inconclusive_result()
 
     verify = AsyncMock(side_effect=_verify)
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verify)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verify)
 
     response = TestClient(server.setup_webserver()).post("/verify", json=request_body())
 
@@ -1304,7 +1304,7 @@ def test_verify_uses_every_attempt_when_no_budget_is_set(monkeypatch: MonkeyPatc
     verify = AsyncMock(
         return_value=VerificationResult(completed=True, resolved=False, patch_applied=True, test_results=None)
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verify)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verify)
 
     response = TestClient(server.setup_webserver()).post("/verify", json=request_body())
 
@@ -1315,7 +1315,7 @@ def test_verify_uses_every_attempt_when_no_budget_is_set(monkeypatch: MonkeyPatc
 
 
 def test_attempt_budget_takes_the_smaller_of_the_two_ceilings(monkeypatch: MonkeyPatch) -> None:
-    monkeypatch.setattr("environment_servers.swebench_pro.app.time", lambda: 100.0)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.time", lambda: 100.0)
     assert _attempt_budget(None, None) is None
     assert _attempt_budget(30.0, None) == 30.0
     assert _attempt_budget(None, 150.0) == 50.0
@@ -1476,7 +1476,7 @@ async def test_patch_capture_with_filesystem_permission_error(
     import os
     from tempfile import TemporaryDirectory
 
-    from environment_servers.swebench_pro.app import PatchCaptureLostError
+    from environment_servers.swe_repository.swebench_pro import PatchCaptureLostError
 
     server = make_server(golden=False)
     downloaded = []
@@ -1505,7 +1505,7 @@ async def test_patch_capture_with_filesystem_permission_error(
     monkeypatch.setattr(Path, "read_bytes", read_patch)
     monkeypatch.setattr(os, "unlink", unlink_patch)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.TemporaryDirectory",
+        "environment_servers.swe_repository.swebench_pro.TemporaryDirectory",
         lambda **kwargs: TemporaryDirectory(dir=tmp_path, **kwargs),
     )
     server._session_id_to_sandbox["session"] = SimpleNamespace(

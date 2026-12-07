@@ -43,7 +43,8 @@ def _verify(monkeypatch: MonkeyPatch, *, provider: StubProvider, result=None, er
 
     monkeypatch.setattr(server, "_create_sandbox", create)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification", AsyncMock(return_value=result, side_effect=error)
+        "environment_servers.swe_repository.swebench_pro.run_verification",
+        AsyncMock(return_value=result, side_effect=error),
     )
     response = TestClient(server.setup_webserver()).post("/verify", json=request_body())
     assert response.status_code == 200
@@ -115,7 +116,7 @@ def test_observation_failure_cannot_replace_an_already_calculated_grade(monkeypa
     def broken_observation(*args, **kwargs):
         raise ValueError("controlled observation failure")
 
-    monkeypatch.setattr("environment_servers.swebench_pro.app.lifecycle_observation", broken_observation)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.lifecycle_observation", broken_observation)
     body = _verify(monkeypatch, provider=StubProvider(), result=_result(True))
     assert body["reward"] == 1.0 and body["evaluation_completed"] is True and body["error"] is None
     assert body["verifier_sandbox_observation"] is None
@@ -131,7 +132,7 @@ async def test_retry_success_retains_the_earlier_cleanup_failure(monkeypatch) ->
 
     monkeypatch.setattr(server, "_create_sandbox", create)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             side_effect=[
                 VerificationResult(completed=False, resolved=False, patch_applied=True, test_results=None),

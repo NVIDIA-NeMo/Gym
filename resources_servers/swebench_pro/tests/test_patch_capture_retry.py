@@ -23,7 +23,7 @@ import httpx
 import pytest
 from pytest import MonkeyPatch
 
-from environment_servers.swebench_pro import app as swe
+from environment_servers.swe_repository import swebench_pro as swe
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import SESSION_LOST
 from nemo_gym.sandbox import SandboxExecResult

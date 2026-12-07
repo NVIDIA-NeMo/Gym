@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-from environment_servers.pdf_analyst_qa.app import (
+from environment_servers.benchmark_workspaces.pdf_analyst_qa import (
     PdfAnalystQaResourcesServerConfig,
     PdfAnalystQaVerifyRequest,
     PdfAnalystQaWorkspaces,
@@ -120,7 +120,8 @@ def server(monkeypatch):
 
     monkeypatch.setattr(PdfAnalystQaWorkspaces, "_start_sandbox", start)
     monkeypatch.setattr(
-        "environment_servers.pdf_analyst_qa.app.sandbox_server_url", lambda *_args, **_kwargs: "http://127.0.0.1:8000"
+        "environment_servers.benchmark_workspaces.pdf_analyst_qa.sandbox_server_url",
+        lambda *_args, **_kwargs: "http://127.0.0.1:8000",
     )
     return result, sandboxes
 
@@ -326,7 +327,7 @@ async def test_verifier_fixture_covers_reference_and_format_variants():
 
 @pytest.mark.asyncio
 async def test_provider_spec_stages_as_root_and_lends_selected_view(server, monkeypatch):
-    from environment_servers.pdf_analyst_qa import app
+    from environment_servers.benchmark_workspaces import pdf_analyst_qa as app
 
     resource, _ = server
     resource.config.sandbox_request_cpu = 0.75
@@ -384,7 +385,7 @@ async def test_provider_spec_stages_as_root_and_lends_selected_view(server, monk
     [("network_policy", {"defaultAction": "allow"}), ("resource_requests", {"cpu": 1})],
 )
 async def test_preconfigured_managed_sandbox_option_is_rejected(server, monkeypatch, option, value):
-    from environment_servers.pdf_analyst_qa import app
+    from environment_servers.benchmark_workspaces import pdf_analyst_qa as app
 
     resource, _ = server
     resource.config.sandbox_config = {"provider_options": {option: value}}
