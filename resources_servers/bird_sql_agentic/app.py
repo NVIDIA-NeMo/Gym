@@ -90,13 +90,13 @@ class BirdSqlAgenticResourcesServer(BirdSqlResourcesServer):
         if not _DB_ID_PATTERN.match(db_id):
             raise ResourcesSeedRejectedError(f"Invalid db_id: {db_id!r}")
         self.session_id_to_db_id[session_id] = db_id
-    
+
     def has_session_state(self, session_id: str) -> bool:
         return session_id in self.session_id_to_db_id
 
     async def initialize_session_state(self, session_id: str, body: BaseSeedSessionRequest) -> None:
         self._bind_db(session_id, body.db_id)
-   
+
     async def release_session_state(self, session_id: str) -> None:
         self.session_id_to_db_id.pop(session_id, None)
 

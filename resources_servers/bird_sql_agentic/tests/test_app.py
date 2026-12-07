@@ -245,7 +245,6 @@ class TestExecuteSqlEndpoint:
         assert response.status_code == 422
         assert "Invalid db_id" in response.text
 
-
     def test_rejects_task_data_without_db_id(self, client) -> None:
         body = {
             "resources_session_id": "session-1",
@@ -273,6 +272,7 @@ class TestExecuteSqlEndpoint:
         # A live session can't be taken over by another episode
         response = client.post("/seed_session", json=second)
         assert response.status_code == 409
+
 
 # ---------------------------------------------------------------------------
 # verify: bird_sql scoring + tool-use counts
@@ -351,4 +351,3 @@ class TestVerify:
         metrics = server.compute_metrics(tasks)
         assert metrics["mean/num_tool_calls"] == 3
         assert metrics["mean/num_sql_errors"] == 0.5
-
