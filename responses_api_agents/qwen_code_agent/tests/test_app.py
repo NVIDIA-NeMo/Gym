@@ -310,7 +310,7 @@ def test_token_id_capture_routes_root_calls_to_capture(capture):
         ),
         (seed(user="nobody"), "Qwen Code does not support a SandboxAccess user override"),
         (seed(workdir="/tmp"), "Qwen Code task workdir must be absolute and separate from its session storage"),
-        (seed(borrowed=False), "Qwen Code requires sandbox_access or a configured sandbox_provider"),
+        (seed(borrowed=False), "Qwen Code requires sandbox_access from the Environment Server"),
     ],
 )
 def test_unsupported_seeds_are_final_refusals(request_seed, reason):
@@ -319,78 +319,29 @@ def test_unsupported_seeds_are_final_refusals(request_seed, reason):
     assert not server._session_records
 
 
-@pytest.mark.parametrize(
-    ("network_access", "borrowed", "reason"),
-    [
-        ("model_only", True, "Qwen Code network_access applies only to a sandbox it creates, not a borrowed one"),
-        ("model_and_tools", False, "Qwen Code uses no tool grants; set network_access to model_only or inherit"),
-    ],
-)
-def test_network_access_refusals(network_access, borrowed, reason):
-    server = agent(network_access=network_access, sandbox_provider="sandbox", runtime_archive="runtime.tar.gz")
-    assert check_agent_seed_rejected(server.setup_webserver(), seed(borrowed=borrowed)) == reason
+def test_missing_workspace_cannot_allocate_through_a_configured_provider():
+    server = agent(sandbox_provider="sandbox")
+    assert (
+        check_agent_seed_rejected(server.setup_webserver(), seed(borrowed=False))
+        == "Qwen Code requires sandbox_access from the Environment Server"
+    )
 
 
-@pytest.fixture
-def owned_sandbox(monkeypatch):
-    import responses_api_agents.qwen_code_agent.app as module
-
-    remote = MagicMock(
-        sandbox_id="owned", start=AsyncMock(), exec=AsyncMock(return_value=SandboxExecResult("", "", 0))
+def test_agent_rejects_unplaced_egress_policy():
+    server = agent(network_access="model_only", runtime_archive="runtime.tar.gz")
+    assert (
+        check_agent_seed_rejected(server.setup_webserver(), seed(borrowed=True))
+        == "Configure workspace egress on the Environment Server"
     )
-    monkeypatch.setattr(module, "AsyncSandbox", MagicMock(return_value=remote))
-    monkeypatch.setattr(
-        module, "create_provider", lambda config: SimpleNamespace(name="opensandbox", aclose=AsyncMock())
-    )
-    monkeypatch.setattr(module, "resolve_provider_config", lambda *args: {})
-    monkeypatch.setattr(module, "resolve_provider_metadata", lambda *args: {})
-    monkeypatch.setattr(module, "get_global_config_dict", lambda: {})
-    monkeypatch.setattr(QwenSession, "install", AsyncMock())
-    hosts = {"policy_model": "model.example", "lightning": "model.example", "elsewhere": "other.example"}
-    monkeypatch.setattr(
-        QwenCodeAgent, "resolve_model_base_url", lambda self, name, **kwargs: f"http://{hosts[name]}:9000/v1"
-    )
-    return remote
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("network_access", "subagent_server", "policy"),
-    [
-        ("inherit", "elsewhere", None),
-        ("model_only", None, {"defaultAction": "deny", "egress": [{"action": "allow", "target": "model.example"}]}),
-        # A subagent server on the same host as the root's needs no extra rule.
-        (
-            "model_only",
-            "lightning",
-            {"defaultAction": "deny", "egress": [{"action": "allow", "target": "model.example"}]},
-        ),
-    ],
-)
-async def test_owned_sandbox_egress_allows_only_the_model_host(owned_sandbox, network_access, subagent_server, policy):
-    subagent = (
-        {"subagent_model_server": {"type": "responses_api_models", "name": subagent_server}} if subagent_server else {}
-    )
-    if subagent_server:
-        subagent["subagent_model"] = "child"
-    server = agent(network_access=network_access, sandbox_provider="sandbox", runtime_archive="r.tar.gz", **subagent)
-    await server._seed_agent_session_state(seed(borrowed=False))
-    assert owned_sandbox.start.await_args.args[0].provider_options.get("network_policy") == policy
-
-
-@pytest.mark.asyncio
-async def test_model_only_refuses_a_subagent_server_on_another_host(owned_sandbox):
-    subagent = {"type": "responses_api_models", "name": "elsewhere"}
-    server = agent(
-        network_access="model_only",
-        sandbox_provider="sandbox",
-        runtime_archive="r.tar.gz",
-        subagent_model="child",
-        subagent_model_server=subagent,
-    )
+async def test_model_only_refuses_a_subagent_server_on_another_host(monkeypatch):
+    subagent = {"type": "responses_api_models", "name": "child"}
+    server = agent(require_same_subagent_host=True, subagent_model="child", subagent_model_server=subagent)
+    monkeypatch.setattr(type(server), "resolve_model_base_url", lambda self, name, **kw: f"http://{name}.example/v1")
     with pytest.raises(AgentSeedRejectedError, match="subagent_model_server is on another"):
-        await server._seed_agent_session_state(seed(borrowed=False))
-    owned_sandbox.start.assert_not_awaited()
+        await server._seed_agent_session_state(seed(borrowed=True))
 
 
 def test_request_mapping_and_refusals():

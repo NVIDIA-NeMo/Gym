@@ -107,13 +107,15 @@ class MiniSWESandboxEnvironment:
         )
 
     def get_template_vars(self, **kwargs: Any) -> dict[str, Any]:
-        return {**self.config.__dict__, **kwargs}
+        # Models and trajectory files need the task settings. Only the owner needs connection details.
+        settings = {key: value for key, value in vars(self.config).items() if key not in {"provider", "spec", "env"}}
+        return {**settings, **kwargs}
 
     def serialize(self) -> dict[str, Any]:
         return {
             "info": {
                 "config": {
-                    "environment": self.config.__dict__,
+                    "environment": self.get_template_vars(),
                     "environment_type": f"{self.__class__.__module__}.{self.__class__.__name__}",
                 }
             }

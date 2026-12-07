@@ -28,7 +28,7 @@ from nemo_gym.agents.base_responses_api_agent import _AgentSessionRecord
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
-from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult, SandboxSpec
+from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess, SandboxExecResult
 from nemo_gym.server_runtime import DirectHTTPToolAccess
 from nemo_gym.trajectory import AgentInvocation, SandboxObservation, ToolCallObservation
 from responses_api_agents.terminus_2_agent import sandbox as terminus_sandbox
@@ -107,9 +107,8 @@ def providers(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(f"{APP}.get_global_config_dict", lambda: {"runtime": {}})
     monkeypatch.setattr(f"{APP}.resolve_provider_config", patched.resolve)
-    monkeypatch.setattr(f"{APP}.resolve_provider_metadata", patched.metadata)
     monkeypatch.setattr(f"{APP}.create_provider", lambda config: patched.provider)
-    monkeypatch.setattr(f"{APP}.AsyncSandbox.connect", patched.connect)
+    monkeypatch.setattr(f"{APP}.BorrowedSandbox.connect", patched.connect)
     monkeypatch.setattr(Terminus2Agent, "resolve_model_base_url", _model_url)
     monkeypatch.setattr(SandboxPythonRuntime, "is_installed", patched.is_installed)
     monkeypatch.setattr(SandboxPythonRuntime, "install", patched.install)
@@ -120,7 +119,7 @@ class TestSeed:
     @pytest.mark.parametrize(
         ("seed", "reason"),
         [
-            (_seed(borrowed=False), "Terminus 2 needs sandbox_access or a configured sandbox_provider"),
+            (_seed(borrowed=False), "Terminus 2 requires sandbox_access from the Environment Server"),
             (_seed(workdir="app"), "Terminus 2 needs an absolute sandbox workdir, got 'app'"),
             (
                 _seed(
@@ -246,99 +245,6 @@ class TestSeed:
 
         assert isinstance(error.value.state, Terminus2SandboxSession)
         assert str(error.value.error) == "install failed"
-
-    async def test_a_seed_without_sandbox_access_starts_and_later_stops_its_own(
-        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        factory = MagicMock(return_value=providers.sandbox)
-        monkeypatch.setattr(f"{APP}.AsyncSandbox", factory)
-        providers.metadata.return_value = {"sandbox-api": "opensandbox-sdk", "team": "provider-default"}
-        sandbox_config = {"image": "python:3.13-slim", "workdir": "/work", "metadata": {"team": "configured"}}
-        agent = _agent(
-            sandbox_provider="sandbox",
-            sandbox_config=sandbox_config,
-            sandbox_install_timeout_seconds=100,
-            timeout=200,
-        )
-        seed = _seed(borrowed=False)
-
-        state = await agent._seed_agent_session_state(seed)
-
-        factory.assert_called_once_with(providers.provider)
-        providers.metadata.assert_called_once_with("sandbox", {"runtime": {}})
-        providers.sandbox.start.assert_awaited_once_with(
-            SandboxSpec(
-                image="python:3.13-slim",
-                workdir="/work",
-                # Both setup steps (runtime and tmux install), the run, and ten minutes for cleanup.
-                ttl_s=1000,
-                # The provider's defaults, then the configured metadata, then this session's labels.
-                metadata={
-                    "sandbox-api": "opensandbox-sdk",
-                    "team": "configured",
-                    "gym-agent": "terminus_2",
-                    "gym-session": "session",
-                    "gym-rollout": seed.episode_id.capture_key,
-                },
-            )
-        )
-        assert agent.config.sandbox_config == sandbox_config
-        assert state.session.owns_sandbox is True and state.provider == "sandbox"
-        await asyncio.wait_for(agent._close_agent_session_state(state), 10)
-        providers.sandbox.stop.assert_awaited_once()
-        providers.sandbox.disconnect.assert_not_awaited()
-
-    @pytest.mark.parametrize("borrowed", [True, False], ids=["borrowed", "owned"])
-    async def test_setup_creates_the_workdir_only_in_its_own_sandbox(
-        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, borrowed: bool
-    ) -> None:
-        factory = MagicMock(return_value=providers.sandbox)
-        factory.connect = providers.connect
-        monkeypatch.setattr(f"{APP}.AsyncSandbox", factory)
-        agent = _agent(sandbox_provider="sandbox", sandbox_config={"image": "i", "workdir": "/work"})
-
-        state = await agent._seed_agent_session_state(_seed(borrowed=borrowed, workdir="/work"))
-
-        prepare = providers.sandbox.exec.await_args_list[0]
-        directory = state.session.session_dir
-        # A borrowed sandbox's task directory belongs to the Resources server that lent it.
-        expected = [f"{directory}/harness", f"{directory}/logs", *([] if borrowed else ["/work"])]
-        assert prepare.args[0].split() == ["mkdir", "-p", *expected]
-        assert prepare.kwargs["cwd"] == "/"
-
-    async def test_a_failed_install_stops_an_owned_sandbox(
-        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(f"{APP}.AsyncSandbox", MagicMock(return_value=providers.sandbox))
-        providers.install.side_effect = RuntimeError("no wheel")
-        agent = _agent(sandbox_provider="sandbox", sandbox_config={"image": "python:3.13-slim", "workdir": "/work"})
-
-        with pytest.raises(RuntimeError, match="no wheel"):
-            await agent._seed_agent_session_state(_seed(borrowed=False))
-
-        providers.sandbox.start.assert_awaited_once()
-        providers.sandbox.stop.assert_awaited_once()
-        providers.sandbox.disconnect.assert_not_awaited()
-
-    async def test_an_owned_sandbox_that_fails_to_start_closes_the_provider(
-        self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        providers.sandbox.start.side_effect = RuntimeError("image pull failed")
-        monkeypatch.setattr(f"{APP}.AsyncSandbox", MagicMock(return_value=providers.sandbox))
-        agent = _agent(sandbox_provider="sandbox", sandbox_config={"image": "python:3.13-slim", "workdir": "/work"})
-
-        with pytest.raises(RuntimeError, match="image pull failed"):
-            await agent._seed_agent_session_state(_seed(borrowed=False))
-
-        providers.provider.aclose.assert_awaited_once()
-
-    async def test_a_configured_ttl_is_kept(self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(f"{APP}.AsyncSandbox", MagicMock(return_value=providers.sandbox))
-        agent = _agent(sandbox_provider="sandbox", sandbox_config={"image": "i", "workdir": "/work", "ttl_s": 42})
-
-        await agent._seed_agent_session_state(_seed(borrowed=False))
-
-        assert providers.sandbox.start.await_args.args[0].ttl_s == 42
 
     async def test_a_loopback_model_url_is_refused_before_any_sandbox_work(
         self, providers: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
@@ -1036,7 +942,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(f"{APP}.get_global_config_dict", lambda: {"runtime": {}})
     monkeypatch.setattr(f"{APP}.resolve_provider_config", lambda ref, config: {"docker": {}})
     monkeypatch.setattr(f"{APP}.create_provider", lambda config: holder.provider)
-    monkeypatch.setattr(f"{APP}.AsyncSandbox.connect", connect)
+    monkeypatch.setattr(f"{APP}.BorrowedSandbox.connect", connect)
     monkeypatch.setattr(Terminus2Agent, "resolve_model_base_url", _model_url)
     monkeypatch.setattr(SandboxPythonRuntime, "is_installed", AsyncMock(return_value=True))
     monkeypatch.setattr(SandboxPythonRuntime, "install", AsyncMock())
@@ -1310,14 +1216,13 @@ class TestRuntime:
 
 
 @pytest.mark.parametrize("provider_config", [{"unknown_provider": {}}, {"local": 17}])
-@pytest.mark.parametrize("borrowed", [True, False])
-def test_invalid_provider_configuration_is_a_final_seed_refusal(providers, monkeypatch, provider_config, borrowed):
+def test_invalid_provider_configuration_is_a_final_seed_refusal(providers, monkeypatch, provider_config):
     from nemo_gym.sandbox import create_provider
 
     agent = _agent(sandbox_provider="runtime", sandbox_config={"workdir": "/app"})
     providers.resolve.return_value = provider_config
     monkeypatch.setattr(f"{APP}.create_provider", create_provider)
-    reason = check_agent_seed_rejected(agent.setup_webserver(), _seed(borrowed=borrowed))
+    reason = check_agent_seed_rejected(agent.setup_webserver(), _seed())
     assert "provider" in reason.lower()
     providers.connect.assert_not_awaited()
     providers.install.assert_not_awaited()

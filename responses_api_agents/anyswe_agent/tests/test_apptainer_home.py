@@ -8,9 +8,9 @@ import shutil
 
 import pytest
 
+from environment_servers.anyswe.app import _resolve_sandbox_provider
 from nemo_gym.sandbox import SandboxSpec
 from nemo_gym.sandbox.providers.apptainer import provider as apptainer_provider
-from responses_api_agents.anyswe_agent.app import _resolve_sandbox_provider
 
 
 APPTAINER = {

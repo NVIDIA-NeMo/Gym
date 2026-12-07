@@ -41,7 +41,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
 )
 from nemo_gym.client import SESSION_ID_KEY, NeMoGymAsyncOpenAI, get_response_json, get_server_url, raise_for_status
-from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import (
     MODEL_TRANSPORT_ERROR,
     PROVIDER_UNAVAILABLE,
@@ -68,8 +68,6 @@ from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
     SandboxAccess,
-    create_provider,
-    resolve_provider_config,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyRequest, BaseVerifyResponse, borrow
 from nemo_gym.trajectory import (
@@ -131,8 +129,6 @@ class Terminus2AgentConfig(BaseResponsesAPIAgentConfig):
 
     llm_request_timeout: int
 
-    sandbox_provider: str
-    sandbox_config: dict[str, Any] = Field(default_factory=dict)
     sandbox_timeout: float
     remote_tmux_binary_path: Optional[str]
 
@@ -670,7 +666,7 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             harbor_logger.setLevel(logging.WARNING)
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> Terminus2SessionState:
-        """Borrow the resources server's sandbox for this episode."""
+        """Borrow the Environment Server workspace for this episode."""
         required = sorted(access.name for access in self.effective_tool_accesses(body) if access.required)
         if required:
             raise AgentSeedRejectedError(
@@ -678,16 +674,11 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
                 + ", ".join(required)
             )
         if body.sandbox_access is None:
-            raise HTTPException(422, "Terminus 2 needs sandbox_access from the resources server")
+            raise HTTPException(422, "Terminus 2 needs sandbox_access from its Environment Server")
         connection = body.sandbox_access.connection
         if not isinstance(connection, DirectSandboxConnection):
             raise HTTPException(422, "Terminus 2 supports only direct sandbox connections")
-        provider = create_provider(resolve_provider_config(connection.provider_config_ref, get_global_config_dict()))
-        try:
-            sandbox = await AsyncSandbox.connect(connection.descriptor, provider=provider)
-        except BaseException:
-            await provider.aclose()
-            raise
+        sandbox = await borrow(body.sandbox_access)
         return Terminus2SessionState(request=body, sandbox=sandbox)
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
@@ -703,11 +694,6 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
             agent_observations=(state.metrics or {}).get("ng_agent_observations"),
             trajectory=(state.metrics or {}).get("ng_trajectory"),
         )
-
-    async def _connect_sandbox(self, sandbox_id: str) -> AsyncSandbox:
-        provider = create_provider(resolve_provider_config(self.config.sandbox_provider, get_global_config_dict()))
-        sandbox = await AsyncSandbox.connect({"sandbox_id": sandbox_id}, provider=provider)
-        return sandbox
 
     def _agent_timeout_sec(self, body: NeMoGymResponseCreateParamsNonStreaming) -> float:
         """The run budget: the configured ceiling, bounded by the task's own ``[agent].timeout_sec``."""
@@ -1027,27 +1013,12 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         if self.config.resources_server is None:
             raise HTTPException(422, "The legacy /run path needs a resources_server; use episode sessions instead")
         cookies = request.cookies
-        if body.ng_sandbox_access is not None:
-            sandbox = await borrow(body.ng_sandbox_access)
-        else:
-            seed_session_response = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/seed_session",
-                json=body.model_dump(),
-                cookies=cookies,
-            )
-            await raise_for_status(seed_session_response)
-            cookies = cookies | seed_session_response.cookies
-            seed_session_result = await seed_session_response.json()
-
-            sandbox_id = seed_session_result["sandbox_handle"]
-
-            sandbox = await self._connect_sandbox(sandbox_id)
+        if body.ng_sandbox_access is None:
+            raise HTTPException(422, "Terminus 2 requires a workspace grant from its Environment Server")
+        sandbox = await borrow(body.ng_sandbox_access)
         session_key = request.session[SESSION_ID_KEY]
         self._session_sandboxes[session_key] = sandbox
 
-        # Any failure before grading (for example terminal setup) must still release the sandbox, because
-        # /verify, which normally stops it, never runs. The exception still propagates to the caller.
         try:
             response, metrics = await self._execute(request, body.responses_create_params, sandbox)
 
@@ -1061,12 +1032,9 @@ class Terminus2Agent(SimpleResponsesAPIAgent):
         finally:
             self._session_sandboxes.pop(session_key, None)
             try:
-                if body.ng_sandbox_access is not None:
-                    await sandbox.disconnect()
-                else:
-                    await sandbox.stop()
+                await sandbox.disconnect()
             except Exception:
-                print("Failed to stop sandbox", format_exc(), file=sys.stderr)
+                LOGGER.exception("Failed to disconnect Terminus 2 from its workspace")
 
         result = await get_response_json(verification)
         result.update(metrics)

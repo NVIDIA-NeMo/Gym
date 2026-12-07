@@ -66,7 +66,7 @@ Both benchmarks' default `miniswe` presets run `mini_swe_agent` through the Harb
 `miniswe_sandboxed_agent` installs mini-SWE in the sandbox at setup, as the
 task user, from PyPI, so the sandbox needs PyPI access, and it reports `miniswe_termination`. This adapter installs a
 runtime built on the agent server at seed, so the sandbox needs no network; it runs mini-SWE under Gym's process
-supervisor, can start its own sandbox, serves `mcp` tool grants, and reports `mini_swe_termination`. Use this adapter
+supervisor, borrows its workspace from the Environment Server, serves `mcp` tool grants, and reports `mini_swe_termination`. Use this adapter
 for new integrations that satisfy the limits below. Existing legacy `/run` presets and tasks with `[agent].user`
 must keep the older adapter until they have a supported migration path.
 
@@ -77,8 +77,8 @@ must keep the older adapter until they have a supported migration path.
 - Terminal-Bench-Science v0.1 Harbor task folders (after `gym dataset pull terminal_bench_science`), in the sandbox
   the Harbor environment server lends. Its two tasks whose working directory is `/` are refused (see that
   benchmark's README). Its three Compose tasks this route does not support must be excluded from the run.
-- `example_single_tool_call` behind `single_agent_turn_legacy` with `resources_tool_transports: [mcp]`, in a sandbox
-  the agent starts.
+- `example_single_tool_call` behind `single_agent_turn_legacy` with `resources_tool_transports: [mcp]`, in the workspace
+  the Environment Server creates.
 
 No Resources Server lists `mini_swe_agent` in `allowed_agents`, and it has not been evaluated on Terminal Bench 2.1.
 Tasks that set a `SandboxAccess.user` (Harbor tasks with `[agent].user`) or whose workdir is `/` or `/tmp` are
@@ -89,9 +89,8 @@ refused. The sandbox needs glibc 2.28 or newer, or musl, and about 450 MB under 
 
 | Seed | Where mini-SWE runs | Cleanup |
 | --- | --- | --- |
-| With `sandbox_access` from the Resources or Environment Server | The lent task sandbox, in its `workdir`. | Close stops mini-SWE and removes the session directory; the owner destroys the sandbox. |
-| Without `sandbox_access`, with `sandbox_provider` set | A sandbox the agent starts from `sandbox_config` (default `workdir` `/app`, TTL = install + run timeouts + 600 s). `network_access` limits its egress: `model_only` to the Model Server's host, `model_and_tools` also to each MCP grant's host; `inherit` (the default) keeps the provider's network. | Close stops the sandbox. |
-| Neither | Nowhere: the seed is refused with HTTP 422. | |
+| With `sandbox_access` | In the working directory granted by the Environment Server. | The agent stops mini-SWE and releases its connection. The Environment Server closes the sandbox. |
+| Without `sandbox_access` | The session seed returns HTTP 422. | |
 
 There is no host path: `/v1/responses` without an agent session answers HTTP 422. The seed is refused with HTTP 422
 for a required `direct_http` grant, a `SandboxAccess.user` (mini-SWE runs as the sandbox's default user), a relative

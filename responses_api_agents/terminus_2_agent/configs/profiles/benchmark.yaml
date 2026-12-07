@@ -3,7 +3,7 @@
 
 # Swappable profile for benchmarks whose Resources server supplies no sandbox, such as HLE.
 # The unset resources_server name makes Gym compose this agent onto the benchmark's own agent
-# instance; each session then creates its own sandbox through the `sandbox` provider, which must
+# instance; the Environment Server then creates each workspace through the `sandbox` provider, which must
 # reach the model server by address. Supply the sandbox image.
 use_absolute_ip: true
 # The head server's config endpoint is unauthenticated, so keep it off the address sandboxes reach.
@@ -21,7 +21,7 @@ terminus_2_agent:
         type: resources_servers
         name: ???
       sandbox_provider: sandbox
-      # Terminus derives the sandbox TTL from its setup and run timeouts. Its terminal starts in the workdir, which
+      # The Environment Server derives the sandbox TTL from its setup and run timeouts. Its terminal starts in the workdir, which
       # must be absolute; setup creates it.
       sandbox_config:
         image: ???

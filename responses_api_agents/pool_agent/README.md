@@ -92,11 +92,8 @@ version is also checked. Task sandboxes require Linux on x86_64 or ARM64. Changi
 `pool_version` requires adding reviewed archive checksums. Network access to the
 download host is required.
 
-Resources can supply a direct `SandboxAccess` and an absolute task workdir. Without
-that access, configure `sandbox_provider` and `sandbox_config`, including an image,
-for an agent-owned sandbox. Owned sandboxes receive a TTL and provider metadata.
-Agent close stops an owned sandbox or disconnects a borrowed sandbox, leaving its
-task files available for verification.
+The Environment Server creates the task workspace and supplies a direct `SandboxAccess` with its workdir.
+Pool disconnects after capture. Resources can verify the files before the Environment Server closes the workspace.
 
 Pool's state and configuration live outside the task workdir. The default shell
 wrapper restores the task's HOME and XDG directories; explicit shell overrides in

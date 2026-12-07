@@ -61,8 +61,10 @@ def test_profile_composes_onto_hle_with_its_limits_and_a_loopback_head_server(
     assert owner.sandbox_config.ready_timeout_s == 1200
     if agent in ENVIRONMENT_OWNED_HARNESSES:
         assert not settings.get("sandbox_provider")
-        assert owner.sandbox_config.network == "model_only"
-        assert owner.sandbox_config.model_server == "policy_model"
+        policy = "model_only" if agent in MODEL_ONLY_PROFILES else "inherit"
+        assert owner.sandbox_config.network == policy
+        if policy == "model_only":
+            assert owner.sandbox_config.model_server == "policy_model"
         assert owner.sandbox_config.ttl_s > 21600 + 180
     else:
         assert settings.get("network_access", "inherit") == (
@@ -107,3 +109,98 @@ def test_restricted_profile_without_its_required_setting_fails_at_resolve(
     ]
     with pytest.raises(ConfigMissingValuesError, match=rf"hle_equivalence_llm_judge_{agent}\..*{key}"):
         compose_profile_on_hle(agent, monkeypatch, required=False, cli_args=tuple(supplied))
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"network": "inherit"},
+        {"network": "model_only", "model_server": "policy_model", "allowed_hosts": ["other.example"]},
+    ],
+)
+def test_restricted_agent_profile_keeps_its_network_boundary_on_preconfigured_environments(extra):
+    from nemo_gym.config.config_types import ConfigError
+    from nemo_gym.config.global_config import GlobalConfigDictParser
+
+    cfg = OmegaConf.create(
+        {
+            "harness": {
+                "responses_api_agents": {
+                    "codex_agent": {
+                        "entrypoint": "app.py",
+                        "sandbox_provider": "provider",
+                        "network_access": "model_only",
+                        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+                    }
+                }
+            },
+            "episode": {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "agent_server": {"type": "responses_api_agents", "name": "harness"},
+                        "sandbox_provider": "provider",
+                        "sandbox_config": extra,
+                    }
+                }
+            },
+        }
+    )
+    with pytest.raises(ConfigError, match="enforce the harness profile's egress"):
+        GlobalConfigDictParser().place_workspace_servers(cfg)
+
+
+@pytest.mark.parametrize(
+    "harness,network,transports,expected_tools,minimum_ttl",
+    [
+        ("pool_agent", "inherit", [], [], 2400),
+        ("openhands_agent", "model_and_tools", ["mcp"], ["grader"], 3600),
+        ("openclaw_agent", "model_and_tools", ["direct_http"], [], 181),
+        ("hermes_agent", "model_and_tools", ["mcp"], ["grader"], 23100),
+        ("browsecomp_agent", "inherit", [], [], 5100),
+        ("copilot_agent", "model_and_tools", ["mcp"], [], 2100),
+        ("cline_agent", "model_only", [], [], 2100),
+    ],
+)
+def test_workspace_profile_applies_only_the_harnesses_consumed_hosts_and_its_runtime_budget(
+    harness, network, transports, expected_tools, minimum_ttl
+):
+    from nemo_gym.config.global_config import GlobalConfigDictParser
+
+    agent = {
+        "entrypoint": "app.py",
+        "sandbox_provider": "provider",
+        "network_access": network,
+        "model_server": {"type": "responses_api_models", "name": "model"},
+        "sandbox_config": {"image": "offline-image", "workdir": "/project", "metadata": {"team": "gym"}},
+    }
+    if harness == "copilot_agent":
+        agent["copilot_binary"] = "/opt/copilot"
+    cfg = OmegaConf.create(
+        {
+            "runner": {"responses_api_agents": {harness: agent}},
+            "episode": {
+                "environment_servers": {
+                    "single_agent_turn": {
+                        "agent_server": {"type": "responses_api_agents", "name": "runner"},
+                        "resources_server": {"type": "resources_servers", "name": "grader"},
+                        "resources_tool_transports": transports,
+                        "default_episode_timeout_seconds": 1,
+                    }
+                }
+            },
+        }
+    )
+    GlobalConfigDictParser().place_workspace_servers(cfg)
+    owner = get_first_server_config_dict(cfg, "episode")
+    runner = get_first_server_config_dict(cfg, "runner")
+    assert owner.sandbox_provider == "provider" and "sandbox_provider" not in runner
+    assert (owner.sandbox_config.image, owner.sandbox_config.workdir) == ("offline-image", "/project")
+    assert owner.sandbox_config.metadata == {"team": "gym"}
+    assert owner.sandbox_config.ttl_s >= minimum_ttl
+    assert owner.sandbox_config.get("tool_servers", []) == expected_tools
+    assert owner.sandbox_config.network == (
+        network if network != "model_and_tools" or expected_tools else "model_only"
+    )
+    if network != "inherit":
+        assert owner.sandbox_config.model_server == "model"
+    assert bool(runner.get("upload_pinned_runtime")) == (harness == "cline_agent")

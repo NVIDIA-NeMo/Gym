@@ -364,7 +364,6 @@ async def test_execute_runs_terminus_in_seeded_sandbox(
         interleaved_thinking=interleaved_thinking,
         terminal_hidden_mounts=terminal_hidden_mounts,
         llm_request_timeout=60,
-        sandbox_provider="opensandbox",
         sandbox_timeout=10,
         remote_tmux_binary_path=None,
     )
@@ -491,20 +490,18 @@ def _run_fixture(monkeypatch, *, failure: str | None):
         interleaved_thinking=True,
         terminal_hidden_mounts=["/mnt/s3-data", "/mnt/.s3-gate"],
         llm_request_timeout=60,
-        sandbox_provider="opensandbox",
         sandbox_timeout=10,
         remote_tmux_binary_path=None,
     )
     monkeypatch.setattr(app_module.harbor_logger, "setLevel", MagicMock())
     server_client = MagicMock(spec=ServerClient)
-    seed_response = SimpleNamespace(cookies={}, json=AsyncMock(return_value={"sandbox_handle": "sandbox-1"}))
-    server_client.post = AsyncMock(side_effect=[seed_response, SimpleNamespace(cookies={})])
+    server_client.post = AsyncMock(return_value=SimpleNamespace(cookies={}))
     server = Terminus2Agent(config=config, server_client=server_client)
 
     async def sandbox_exec(command, **kwargs):
         return SimpleNamespace(stdout="", stderr="", return_code=0)
 
-    sandbox = SimpleNamespace(exec=sandbox_exec, stop=AsyncMock())
+    sandbox = SimpleNamespace(exec=sandbox_exec, disconnect=AsyncMock())
 
     class FakeTerminus:
         def __init__(self, **kwargs):
@@ -526,21 +523,24 @@ def _run_fixture(monkeypatch, *, failure: str | None):
 
     verify_failure = RuntimeError("verifier unavailable")
     monkeypatch.setattr(
-        app_module, "raise_for_status", AsyncMock(side_effect=[None, verify_failure] if failure == "verify" else None)
+        app_module, "raise_for_status", AsyncMock(side_effect=verify_failure if failure == "verify" else None)
     )
     monkeypatch.setattr(app_module, "NeMoGymTerminus2", FakeTerminus)
     monkeypatch.setattr(app_module, "AgentContext", FakeContext)
     monkeypatch.setattr(app_module, "get_response_json", AsyncMock(return_value={"reward": 1.0}))
     monkeypatch.setattr(app_module.Terminus2AgentVerifyResponse, "model_validate", lambda value: value)
     monkeypatch.setattr(Terminus2Agent, "base_url_for_run", lambda *_args, **_kwargs: "http://model")
-    monkeypatch.setattr(Terminus2Agent, "_connect_sandbox", AsyncMock(return_value=sandbox))
+    monkeypatch.setattr(app_module, "borrow", AsyncMock(return_value=sandbox))
     monkeypatch.setattr(app_module, "get_server_url", lambda _: "http://model")
 
     async def request_json():
         return {"task_id": "task"}
 
     request = SimpleNamespace(cookies={}, json=request_json, session={app_module.SESSION_ID_KEY: "session-1"})
-    body = Terminus2AgentRunRequest(responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="solve"))
+    body = Terminus2AgentRunRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input="solve"),
+        ng_sandbox_access=_seed_body()["sandbox_access"],
+    )
     return server, server_client, sandbox, request, body
 
 
@@ -553,19 +553,27 @@ async def test_run_releases_sandbox_and_session_reference_when_a_step_before_gra
     with pytest.raises(RuntimeError, match=expected):
         await server.run(request, body)
 
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
     assert server._session_sandboxes == {}
     called = [call.kwargs["url_path"] for call in server_client.post.await_args_list]
-    assert called == (["/seed_session"] if failure == "setup" else ["/seed_session", "/verify"])
+    assert called == ([] if failure == "setup" else ["/verify"])
 
 
 @pytest.mark.asyncio
-async def test_run_stops_sandbox_once_and_returns_merged_result_on_success(monkeypatch):
+async def test_run_without_a_workspace_never_starts_a_resources_session(monkeypatch):
+    server, client, _, request, body = _run_fixture(monkeypatch, failure=None)
+    with pytest.raises(app_module.HTTPException, match="workspace grant"):
+        await server.run(request, body.model_copy(update={"ng_sandbox_access": None}))
+    client.post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_disconnects_once_and_returns_merged_result_on_success(monkeypatch):
     server, _, sandbox, request, body = _run_fixture(monkeypatch, failure=None)
 
     result = await server.run(request, body)
 
-    sandbox.stop.assert_awaited_once()
+    sandbox.disconnect.assert_awaited_once()
     assert server._session_sandboxes == {}
     assert result["reward"] == 1.0
     assert result["terminus2_completed"] is True
@@ -600,7 +608,6 @@ async def test_execute_forwards_task_sampling_params_to_every_model_call(monkeyp
         model_output_limit=4_000,
         interleaved_thinking=False,
         llm_request_timeout=60,
-        sandbox_provider="opensandbox",
         sandbox_timeout=10,
         remote_tmux_binary_path=None,
     )
@@ -699,7 +706,6 @@ def _native_config() -> Terminus2AgentConfig:
         model_output_limit=None,
         interleaved_thinking=False,
         llm_request_timeout=60,
-        sandbox_provider="sandbox",
         sandbox_timeout=10,
         remote_tmux_binary_path=None,
     )
@@ -731,10 +737,7 @@ class TestNativeSessions:
         agent = Terminus2Agent(config=_native_config(), server_client=MagicMock(spec=ServerClient))
         sandbox = SimpleNamespace(disconnect=AsyncMock(), exec=AsyncMock())
         connect = AsyncMock(return_value=sandbox)
-        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}})
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, cfg: {"opensandbox": {}})
-        monkeypatch.setattr(app_module, "create_provider", lambda config: MagicMock())
-        monkeypatch.setattr(app_module.AsyncSandbox, "connect", connect)
+        monkeypatch.setattr(app_module, "borrow", connect)
         return agent, TestClient(agent.setup_webserver(), raise_server_exceptions=False), sandbox, connect
 
     def test_seed_connects_to_borrowed_sandbox(self, monkeypatch):
@@ -746,7 +749,7 @@ class TestNativeSessions:
         # Terminus 2 never sees a task's MCP servers or skills: the environment server refuses such tasks.
         assert response.json() == {"agent_session_id": "ag-1", "supports_task_tool_context": False}
         connect.assert_awaited_once()
-        assert connect.await_args.args[0] == {"sandbox_id": "sb-1"}
+        assert connect.await_args.args[0].connection.descriptor == {"sandbox_id": "sb-1"}
         state = agent._session_records["ag-1"].state
         assert state.sandbox is sandbox and state.task is None and state.metrics is None
         # Idempotent re-seed, and a different episode cannot take the id.
@@ -987,10 +990,7 @@ class TestSessionActivation:
             order.append("disconnect")
 
         sandbox = SimpleNamespace(disconnect=disconnect)
-        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {"sandbox": {"opensandbox": {}}})
-        monkeypatch.setattr(app_module, "resolve_provider_config", lambda ref, cfg: {"opensandbox": {}})
-        monkeypatch.setattr(app_module, "create_provider", lambda config: MagicMock())
-        monkeypatch.setattr(app_module.AsyncSandbox, "connect", AsyncMock(return_value=sandbox))
+        monkeypatch.setattr(app_module, "borrow", AsyncMock(return_value=sandbox))
         monkeypatch.setattr(agent, "_execute", execute)
         request = SimpleNamespace(session={}, path_params={"rollout_id": "r1"})
         await agent.seed_agent_session(request, AgentSeedSessionRequest.model_validate(_seed_body()))
@@ -1334,18 +1334,18 @@ class TestHarnessOutcomes:
         assert "parser blew up" in response.metadata["terminus2_error"]
 
     @pytest.mark.asyncio
-    async def test_legacy_run_stops_the_sandbox_on_infrastructure_failure(self, monkeypatch):
+    async def test_legacy_run_disconnects_on_infrastructure_failure(self, monkeypatch):
         from unittest.mock import AsyncMock
 
         from responses_api_agents.terminus_2_sandboxed_agent.app import Terminus2AgentRunRequest
 
-        # The legacy /run path is the one place that still seeds and verifies through a resources server.
+        # The legacy route asks the resources server to grade only a completed turn.
         legacy = _harness_config(
             resources_server=ResourcesServerRef(type="resources_servers", name="legacy_resources_server")
         )
         agent = Terminus2Agent(config=legacy, server_client=MagicMock(spec=ServerClient))
-        sandbox = SimpleNamespace(stop=AsyncMock())
-        monkeypatch.setattr(agent, "_connect_sandbox", AsyncMock(return_value=sandbox))
+        sandbox = SimpleNamespace(disconnect=AsyncMock())
+        monkeypatch.setattr(app_module, "borrow", AsyncMock(return_value=sandbox))
         seed = SimpleNamespace(ok=True, status=200, cookies={}, json=AsyncMock(return_value={"sandbox_handle": "sb"}))
         agent.server_client.post = AsyncMock(return_value=seed)
 
@@ -1354,13 +1354,14 @@ class TestHarnessOutcomes:
 
         monkeypatch.setattr(agent, "_execute", failing_execute)
         request = SimpleNamespace(cookies={}, session={app_module.SESSION_ID_KEY: "session-1"})
-        body = Terminus2AgentRunRequest(responses_create_params={"input": "solve this"})
+        body = Terminus2AgentRunRequest(
+            responses_create_params={"input": "solve this"}, ng_sandbox_access=_seed_body()["sandbox_access"]
+        )
         with pytest.raises(NgFailureEvent):
             await agent.run(request, body)
-        sandbox.stop.assert_awaited_once()
+        sandbox.disconnect.assert_awaited_once()
         assert "session-1" not in agent._session_sandboxes
-        # Verification never ran: only the seed call reached the resources server.
-        assert agent.server_client.post.await_count == 1
+        agent.server_client.post.assert_not_awaited()
 
 
 class TestSessionInfrastructureFailureReply:

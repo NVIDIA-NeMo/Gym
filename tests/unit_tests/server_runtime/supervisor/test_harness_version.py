@@ -247,7 +247,11 @@ def test_native_override_on_a_shipped_preset(preset, pin_path, key, override_pin
             offline=True,
         )
     )
-    pins = OmegaConf.select(config, pin_path)
+    if preset.endswith("/anyterminal_openclaw.yaml"):
+        agent = config.anyterminal_openclaw.responses_api_agents.anyterminal_agent
+        pins = config[agent.workspace_environment.name].environment_servers.anyterminal.agent_kwargs
+    else:
+        pins = OmegaConf.select(config, pin_path)
     assert pins[key] == override_pin
     assert "harness_version" not in pins
 

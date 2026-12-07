@@ -43,7 +43,7 @@ sandbox facade. The validated path in this directory is:
 - mini-swe-agent `2.1.0`
 - SWE-bench task rows, including SWE-bench Verified
 - `env: sandbox`
-- `responses_api_agents.mini_swe_agent_2.sandbox_environment.MiniSWESandboxEnvironment`
+- `environment_servers.mini_swe_2.sandbox_environment.MiniSWESandboxEnvironment`
 - OpenSandbox through `nemo_gym.sandbox.providers.opensandbox`
 
 For each `/run` request, `MiniSWEAgent.run()` loads mini-swe-agent's built-in
@@ -551,7 +551,7 @@ config before calling mini-swe-agent:
 
 ```yaml
 environment:
-  environment_class: responses_api_agents.mini_swe_agent_2.sandbox_environment.MiniSWESandboxEnvironment
+  environment_class: environment_servers.mini_swe_2.sandbox_environment.MiniSWESandboxEnvironment
   image: <swebench task image>
   provider:
     opensandbox:

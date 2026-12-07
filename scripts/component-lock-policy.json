@@ -9,6 +9,11 @@
       "pyarrow>=25.0.1,<26"
     ]
   },
+  "environment_servers/swe_agents": {
+    "override-dependencies": [
+      "gprof2dot"
+    ]
+  },
   "environment_servers/terminal_bench_4": {
     "override-dependencies": [
       "pathspec"

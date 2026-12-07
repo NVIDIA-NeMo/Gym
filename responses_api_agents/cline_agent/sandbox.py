@@ -203,14 +203,11 @@ class ClineSandboxSession(AgentSessionState):
     def executable(self) -> str:
         return f"{self.runtime}/cline"
 
-    async def prepare(
-        self, *, timeout: float, allow_package_install: bool = True, create_workdir: bool = False
-    ) -> None:
-        """Check prerequisites before creating session directories and, when owned, the task workdir."""
+    async def prepare(self, *, timeout: float, allow_package_install: bool = True) -> None:
+        """Check prerequisites and the granted workdir before creating session directories."""
         workdir, directory = quote(self.session.workdir), quote(self.session.session_dir)
         result = await self.session.sandbox.exec(
             (_BASH_BOOTSTRAP if allow_package_install else _OFFLINE_PREREQUISITES)
-            + (f"mkdir -p -- {workdir}\n" if create_workdir else "")
             + f"test -d {workdir} || {{ echo 'Cline task workdir is missing' >&2; exit 1; }}\n"
             + f"umask 077 && mkdir -p -- {directory}/config {directory}/data/settings",
             cwd="/",

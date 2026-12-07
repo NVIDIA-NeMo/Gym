@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from nemo_gym import CACHE_DIR, RESULTS_DIR, WORKING_DIR, _resolve_under_cwd_or_install, component_search_roots
 from nemo_gym.artifacts.exporters import setup_exporters
 from nemo_gym.config.config_types import (
+    WORKSPACE_TRIAL_PACKAGES,
     AgentCompositionError,
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
@@ -1555,6 +1556,64 @@ the check."""
         self._place_terminal_bench_workspaces(global_config_dict)
         self._place_swe_pro_workspaces(global_config_dict)
         self._place_benchmark_workspaces(global_config_dict)
+        self._place_sandbox_trials(global_config_dict)
+
+    def _place_sandbox_trials(self, config: DictConfig) -> None:
+        """Keep the public agent endpoints and move whole-trial execution to a separate Environment Server."""
+        for agent in self._agent_instances(config):
+            package = WORKSPACE_TRIAL_PACKAGES.get(agent.agent_type)
+            profile = agent.server_config
+            if package is None or profile.get("entrypoint") != "app.py" or profile.get("workspace_environment"):
+                continue
+            if agent.agent_type == "mini_swe_agent" and not profile.get("env"):
+                continue
+            owner_name = f"{agent.name}_workspace_environment"
+            if owner_name in config:
+                raise ConfigError(f"{agent.name}: workspace Environment Server name {owner_name!r} is already in use")
+            settings = OmegaConf.to_container(profile, resolve=False)
+            placement = {
+                key: val
+                for key, val in settings.items()
+                if key not in {"host", "port", "datasets", "allowed_agents", "verified", "description", "name"}
+            }
+            placement.update(host="127.0.0.1", agent_name=agent.name)
+            public_keys = {
+                "host",
+                "port",
+                "entrypoint",
+                "name",
+                "num_workers",
+                "uvicorn_reuse_port",
+                "domain",
+                "description",
+                "value",
+                "datasets",
+                "verified",
+                "model_server",
+                "resources_server",
+                "token_id_capture",
+                "session_close_timeout_seconds",
+            }
+            if agent.agent_type == "mini_swe_agent":
+                # The app entrypoint may also accept native agent sessions.
+                public_keys.update(
+                    {
+                        "concurrency",
+                        "model",
+                        "step_limit",
+                        "step_timeout",
+                        "tool_servers",
+                        "tool_accesses",
+                        "sandbox_install_timeout_seconds",
+                        "sandbox_runner_timeout_seconds",
+                    }
+                )
+            with open_dict(config):
+                config[owner_name] = {"environment_servers": {package: placement}}
+            with open_dict(profile):
+                for key in settings.keys() - public_keys:
+                    profile.pop(key)
+                profile.workspace_environment = {"type": "environment_servers", "name": owner_name}
 
     def _place_terminal_bench_workspaces(self, config: DictConfig) -> None:
         """Move the pinned task, verifier and log-volume lifecycle to the Environment Server that serves the trial."""
@@ -1883,9 +1942,21 @@ the check."""
             for agent in self._agent_instances(config)
             if agent.agent_type
             in {
+                "pool_agent",
+                "openclaw_agent",
+                "hermes_agent",
+                "openhands_agent",
+                "copilot_agent",
+                "cline_agent",
+                "browsecomp_agent",
+                "goose_agent",
+                "kimi_code_agent",
+                "qwen_code_agent",
                 "opencode_agent",
                 "pi_agent",
                 "codex_agent",
+                "mini_swe_agent",
+                "terminus_2_agent",
                 "claude_code_agent",
                 "pi_sandboxed_agent",
                 "opencode_sandboxed_agent",
@@ -1921,8 +1992,6 @@ the check."""
                         if profile.get("sandbox_row_option_keys"):
                             environment.sandbox_row_option_keys = profile.sandbox_row_option_keys
                 existing = environment.get("sandbox_config")
-                if existing is not None and not legacy:
-                    continue
                 network = profile.get("network_access", "inherit")
                 block = profile.get("sandbox_config")
                 spec = OmegaConf.to_container(block, resolve=False) if block is not None else {}
@@ -1940,30 +2009,107 @@ the check."""
                         spec.update(network="hosts_only", allowed_hosts=[host])
                     else:
                         raise ConfigError(f"{agent.name}: configure a model_server for {network} sandbox egress")
+                if agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
+                    if network == "model_and_tools":
+                        raise ConfigError(f"{agent.name}: this harness does not consume remote tool grants")
+                    if network == "model_only":
+                        if agent.agent_type == "qwen_code_agent" and not profile.get("runtime_archive"):
+                            raise ConfigMissingValuesError(
+                                f"{agent.name}.responses_api_agents.qwen_code_agent.runtime_archive is required "
+                                "when Qwen Code cannot reach the npm registry"
+                            )
+                        if profile.get("subagent_model_server"):
+                            with open_dict(profile):
+                                profile.require_same_subagent_host = True
+                if agent.agent_type == "copilot_agent" and network != "inherit" and not profile.get("copilot_binary"):
+                    raise ConfigError(
+                        f"{agent.name}: restricted Copilot setup requires a checksum-pinned copilot_binary"
+                    )
+                if agent.agent_type == "cline_agent" and network != "inherit":
+                    if network != "model_only":
+                        raise ConfigError(f"{agent.name}: Cline supports only model_only or inherit")
+                    with open_dict(profile):
+                        profile.upload_pinned_runtime = True
                 if network == "model_and_tools":
                     if agent.agent_type == "claude_code_agent":
                         raise ConfigError("Claude Code does not consume remote tool grants")
                     refs = environment.get("tool_servers")
                     refs = profile.get("tool_servers", []) if refs is None else refs
                     tools = [ref["name"] for ref in refs]
-                    if environment.get("resources_tool_transports"):
+                    transports = environment.get("resources_tool_transports", [])
+                    if agent.agent_type in {"openhands_agent", "hermes_agent", "openclaw_agent"}:
+                        if "mcp" in transports:
+                            tools.append(environment.resources_server.name)
+                    elif transports:
                         tools.append(environment.resources_server.name)
+                    if agent.agent_type == "copilot_agent":
+                        tools = []
                     if tools:
                         spec["tool_servers"] = list(dict.fromkeys(tools))
                     else:
                         spec["network"] = "model_only"
+                if existing is not None:
+                    if network != "inherit" and (
+                        existing.get("network") != spec["network"]
+                        or existing.get("model_server") != spec.get("model_server")
+                        or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
+                        or set(existing.get("allowed_hosts") or []) != set(spec.get("allowed_hosts", []))
+                    ):
+                        raise ConfigError(f"{agent.name}: the environment must enforce the harness profile's egress")
+                    continue
                 if legacy:
                     spec.setdefault("derive_cpu_env", True)
-                    if existing is not None:
-                        if network != "inherit" and (
-                            existing.get("network") != spec["network"]
-                            or existing.get("model_server") != spec["model_server"]
-                            or set(existing.get("tool_servers") or []) != set(spec.get("tool_servers", []))
-                        ):
-                            raise ConfigError(
-                                f"{agent.name}: the environment must enforce the harness profile's egress"
-                            )
-                        continue
+                if agent.agent_type == "mini_swe_agent":
+                    spec.setdefault(
+                        "ttl_s",
+                        profile.get("sandbox_install_timeout_seconds", 900)
+                        + profile.get("sandbox_runner_timeout_seconds", 28800)
+                        + 600,
+                    )
+                elif agent.agent_type in {
+                    "pool_agent",
+                    "cline_agent",
+                    "copilot_agent",
+                    "openhands_agent",
+                    "hermes_agent",
+                    "browsecomp_agent",
+                }:
+                    setup_key, setup_default, run_key, run_default = {
+                        "pool_agent": ("setup_timeout", 900, "timeout", 900),
+                        "cline_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
+                        "copilot_agent": ("sandbox_install_timeout_seconds", 600, "timeout", 900),
+                        "openhands_agent": ("sandbox_install_timeout_seconds", 1200, "timeout", 1800),
+                        "hermes_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            21600,
+                        ),
+                        "browsecomp_agent": (
+                            "sandbox_install_timeout_seconds",
+                            900,
+                            "sandbox_runner_timeout_seconds",
+                            3600,
+                        ),
+                    }[agent.agent_type]
+                    spec.setdefault(
+                        "ttl_s", int(profile.get(setup_key, setup_default) + profile.get(run_key, run_default) + 600)
+                    )
+                elif agent.agent_type in {"goose_agent", "kimi_code_agent", "qwen_code_agent"}:
+                    default_timeout = 7200 if agent.agent_type == "kimi_code_agent" else 3600
+                    spec.setdefault(
+                        "ttl_s",
+                        int(
+                            profile.get("sandbox_install_timeout_seconds", 900)
+                            + profile.get("timeout", default_timeout)
+                            + 600
+                        ),
+                    )
+                elif agent.agent_type == "terminus_2_agent":
+                    spec.setdefault(
+                        "ttl_s",
+                        2 * profile.get("sandbox_install_timeout_seconds", 900) + profile.get("timeout", 10800) + 600,
+                    )
                 # A former agent TTL covered its turn alone. The owner also has to cover setup, grading and cleanup.
                 deadline = environment.get("default_episode_timeout_seconds", 21600) or 0
                 cleanup = environment.get("cleanup_timeout_seconds", 180)

@@ -26,7 +26,7 @@ openhands_agent:
         reasoning_effort: null
         # Per model call, in seconds. OpenHands sends each call once; the model server retries transient failures.
         timeout: 600
-      # Only for an agent-owned sandbox, when Resources supplies no sandbox_access.
+      # Workspace profile settings are placed on the Environment Server during composition.
       sandbox_provider: null
       sandbox_config: {}
       network_access: inherit  # model_only limits an owned sandbox's egress to the model host

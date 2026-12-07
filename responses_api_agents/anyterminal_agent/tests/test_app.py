@@ -32,19 +32,13 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 from pydantic import ValidationError
 
-from nemo_gym import PARENT_DIR
-from nemo_gym.client import ServerClient
-from nemo_gym.config import OBSERVABILITY_ENABLED_KEY_NAME, TOKEN_CAPTURE_BLOCK
-from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
-from nemo_gym.sandbox import ApptainerProvider, DockerProvider
-from nemo_gym.sandbox.providers.apptainer import provider as apptainer_provider
-from responses_api_agents.anyterminal_agent import app
-from responses_api_agents.anyterminal_agent.app import (
+from environment_servers.anyterminal import app
+from environment_servers.anyterminal.app import (
     _RUNNER_TEMPLATE,
-    AnyTerminalAgent,
-    AnyTerminalAgentConfig,
     AnyTerminalInstanceConfig,
     AnyTerminalServerConfig,
+    AnyTerminalTrialConfig,
+    AnyTerminalWorkspaces,
     GymAgentHarnessProcessor,
     RunTerminalAgent,
     _build_provider,
@@ -55,9 +49,15 @@ from responses_api_agents.anyterminal_agent.app import (
     _safe_config_json,
     update_metrics,
 )
+from nemo_gym import PARENT_DIR
+from nemo_gym.client import ServerClient
+from nemo_gym.config import OBSERVABILITY_ENABLED_KEY_NAME, TOKEN_CAPTURE_BLOCK
+from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming, NgFailureEvent
+from nemo_gym.sandbox import ApptainerProvider, DockerProvider
+from nemo_gym.sandbox.providers.apptainer import provider as apptainer_provider
 
 
-def _config(**overrides) -> AnyTerminalAgentConfig:
+def _config(**overrides) -> AnyTerminalTrialConfig:
     base = dict(
         host="0.0.0.0",
         port=8080,
@@ -69,7 +69,7 @@ def _config(**overrides) -> AnyTerminalAgentConfig:
         agent_config_class="HermesAgentConfig",
     )
     base.update(overrides)
-    return AnyTerminalAgentConfig(**base)
+    return AnyTerminalTrialConfig(**base)
 
 
 class TestRunnerTemplate:
@@ -241,14 +241,14 @@ class TestReadTaskMeta:
         assert result.get("verifier_timeout_sec") is None
 
 
-# ── AnyTerminalAgent._setup_params ──────────────────────────────────────────────────
+# ── AnyTerminalWorkspaces._setup_params ──────────────────────────────────────────────────
 
 
-def _make_setup_agent(tmp_path: Path, model_server_url: str = "", **config_overrides) -> AnyTerminalAgent:
+def _make_setup_agent(tmp_path: Path, model_server_url: str = "", **config_overrides) -> AnyTerminalWorkspaces:
     # model_post_init has heavy side effects (deps install, provider resolution) that
     # _setup_params doesn't touch, so bypass it and set only what _setup_params reads.
-    with patch.object(AnyTerminalAgent, "model_post_init", lambda self, context: None):
-        agent = AnyTerminalAgent(config=_config(**config_overrides), server_client=MagicMock(spec=ServerClient))
+    with patch.object(AnyTerminalWorkspaces, "model_post_init", lambda self, context: None):
+        agent = AnyTerminalWorkspaces(config=_config(**config_overrides), server_client=MagicMock(spec=ServerClient))
     agent._server = AnyTerminalServerConfig(
         run_session_id="test_session",
         base_results_dir=tmp_path / "results",
@@ -349,7 +349,7 @@ class TestSetupParams:
         agent.server_client.global_config_dict = {TOKEN_CAPTURE_BLOCK: {"enabled": True}}
         body = _make_body(metadata={"task_name": "fix-git", "task_dir": str(tmp_path)})
 
-        params = agent._setup_params(body, rollout_id="7-2")
+        params = agent._setup_params(body, rollout_id="7-2", capture_tokens=True)
 
         assert params.model_server_url == "http://policy:8000/ng-rollout/7-2/training-token-capture"
 
@@ -545,10 +545,10 @@ class TestBuildProvider:
         provider = _build_provider(cfg)
         assert isinstance(provider, ApptainerProvider)
         binds = provider._exec_config.default_binds
-        assert any(str(cfg.persistent_dir) in b and "/trajectories_mount" in b for b in binds)
+        assert all(str(cfg.persistent_dir) not in b for b in binds)
         assert any(str(cfg.nemo_gym_root) in b and "/nemo_gym_mount" in b for b in binds)
         assert any(str(cfg.agent_deps_dir) in b and "/agent_deps_mount" in b for b in binds)
-        assert any(str(cfg.verifier_dir) in b and "/logs/verifier" in b for b in binds)
+        assert all(b.endswith(":ro") for b in binds)
 
     def test_apptainer_writable_and_no_home(self, tmp_path: Path) -> None:
         provider = _build_provider(_make_instance_config(tmp_path, sandbox_provider={"apptainer": {}}))
@@ -565,8 +565,8 @@ class TestBuildProvider:
     def test_docker_run_args_include_mounts(self, tmp_path: Path) -> None:
         cfg = _make_instance_config(tmp_path, sandbox_provider={"docker": {}})
         provider = _build_provider(cfg)
-        assert any(str(cfg.persistent_dir) in a for a in provider._create_config.extra_run_args)
-        assert any(str(cfg.verifier_dir) in a for a in provider._create_config.extra_run_args)
+        mounts = provider._create_config.extra_run_args[1::2]
+        assert mounts == [f"{cfg.nemo_gym_root}:/nemo_gym_mount:ro", f"{cfg.agent_deps_dir}:/agent_deps_mount:ro"]
 
     def test_unknown_provider_returned_as_is(self, tmp_path: Path) -> None:
         cfg = _make_instance_config(tmp_path, sandbox_provider={"opensandbox": {"foo": "bar"}})
@@ -584,30 +584,30 @@ class TestRayResourceOpts:
         )
 
     def test_defaults_to_one_cpu(self) -> None:
-        assert AnyTerminalAgent._ray_resource_opts(self._params({}))["num_cpus"] == 1
+        assert AnyTerminalWorkspaces._ray_resource_opts(self._params({}))["num_cpus"] == 1
 
     def test_custom_cpus(self) -> None:
-        assert AnyTerminalAgent._ray_resource_opts(self._params({"cpus": "2.5"}))["num_cpus"] == 2.5
+        assert AnyTerminalWorkspaces._ray_resource_opts(self._params({"cpus": "2.5"}))["num_cpus"] == 2.5
 
     def test_memory_includes_overhead(self) -> None:
-        opts = AnyTerminalAgent._ray_resource_opts(self._params({"memory_mb": "4096"}))
+        opts = AnyTerminalWorkspaces._ray_resource_opts(self._params({"memory_mb": "4096"}))
         assert opts["memory"] == (4096 + 2048) * 1024 * 1024
 
     def test_zero_memory_excluded(self) -> None:
-        assert "memory" not in AnyTerminalAgent._ray_resource_opts(self._params({"memory_mb": "0"}))
+        assert "memory" not in AnyTerminalWorkspaces._ray_resource_opts(self._params({"memory_mb": "0"}))
 
     def test_gpus_set(self) -> None:
-        assert AnyTerminalAgent._ray_resource_opts(self._params({"gpus": "1"}))["num_gpus"] == 1.0
+        assert AnyTerminalWorkspaces._ray_resource_opts(self._params({"gpus": "1"}))["num_gpus"] == 1.0
 
     def test_zero_gpus_excluded(self) -> None:
-        assert "num_gpus" not in AnyTerminalAgent._ray_resource_opts(self._params({"gpus": "0"}))
+        assert "num_gpus" not in AnyTerminalWorkspaces._ray_resource_opts(self._params({"gpus": "0"}))
 
     def test_invalid_cpus_defaults_to_one(self) -> None:
-        opts = AnyTerminalAgent._ray_resource_opts(self._params({"cpus": "not-a-number"}))
+        opts = AnyTerminalWorkspaces._ray_resource_opts(self._params({"cpus": "not-a-number"}))
         assert opts["num_cpus"] == 1
 
     def test_none_cpus_defaults_to_one(self) -> None:
-        assert AnyTerminalAgent._ray_resource_opts(self._params({"cpus": None}))["num_cpus"] == 1
+        assert AnyTerminalWorkspaces._ray_resource_opts(self._params({"cpus": None}))["num_cpus"] == 1
 
 
 # ── GymAgentHarnessProcessor.setup ───────────────────────────────────────────────
@@ -652,7 +652,7 @@ class TestHarnessProcessorSetup:
 
         with (
             patch.object(type(proc), "_parent", new_callable=PropertyMock, return_value=tmp_path),
-            patch("responses_api_agents.anyterminal_agent.app.time.sleep", side_effect=finish_other_install),
+            patch("environment_servers.anyterminal.app.time.sleep", side_effect=finish_other_install),
         ):
             assert proc.setup() == deps_dir
 
@@ -779,7 +779,12 @@ class TestProcessSingleDatapoint:
     def _no_real_provider(self):
         # AsyncSandbox is mocked below, so the provider it's built with is never used —
         # skip building a real ApptainerProvider (which hard-errors without the binary).
-        with patch("responses_api_agents.anyterminal_agent.app._build_provider", return_value=None):
+        with (
+            patch("environment_servers.anyterminal.app._build_provider", return_value=None),
+            patch.object(RunTerminalAgent, "_stage_remote_runtime", new=AsyncMock()),
+            patch.object(RunTerminalAgent, "_stage_remote_tests", new=AsyncMock()),
+            patch.object(RunTerminalAgent, "_collect_remote_outputs", new=AsyncMock()),
+        ):
             yield
 
     async def test_resolved_when_reward_positive(self, tmp_path: Path) -> None:
@@ -791,7 +796,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(return_value=_sandbox_result()),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
                 result = await RunTerminalAgent(config=cfg).process_single_datapoint()
 
@@ -806,7 +811,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(return_value=_sandbox_result()),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
                 result = await RunTerminalAgent(config=cfg).process_single_datapoint()
 
@@ -819,7 +824,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(return_value=_sandbox_result(return_code=124, error_type="timeout")),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
                 await RunTerminalAgent(config=cfg).process_single_datapoint()
 
@@ -838,7 +843,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(return_value=_sandbox_result(return_code=125, error_type="sandbox")),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
                 await RunTerminalAgent(config=cfg).process_single_datapoint()
 
@@ -855,7 +860,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             result = await RunTerminalAgent(config=cfg).process_single_datapoint()
 
         assert result is False
@@ -873,7 +878,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(return_value=_sandbox_result(return_code=124, error_type="timeout")),
             stop=AsyncMock(side_effect=RuntimeError("stop failed")),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
                 await RunTerminalAgent(config=cfg).process_single_datapoint()
 
@@ -891,7 +896,7 @@ class TestProcessSingleDatapoint:
             failure_reason="rejected",
         )
         sandbox = SimpleNamespace(start=AsyncMock(side_effect=error), exec=AsyncMock(), stop=AsyncMock())
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             await RunTerminalAgent(config=cfg).process_single_datapoint()
 
         metrics = json.loads(cfg.metrics_fpath.read_text())
@@ -906,7 +911,7 @@ class TestProcessSingleDatapoint:
             exec=AsyncMock(return_value=_sandbox_result()),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             await RunTerminalAgent(config=cfg).process_single_datapoint()
 
         metrics = json.loads(cfg.metrics_fpath.read_text())
@@ -914,6 +919,28 @@ class TestProcessSingleDatapoint:
         assert "no_such_task" in metrics["failure_reason"]
         assert metrics["mask_sample"] is True
 
+    async def test_stops_sandbox_even_on_eval_timeout(self, tmp_path: Path) -> None:
+        cfg = _make_instance_config(tmp_path)
+        # First exec (agent) succeeds, second exec (eval) times out.
+        sandbox = SimpleNamespace(
+            start=AsyncMock(),
+            exec=AsyncMock(side_effect=[_sandbox_result(), _sandbox_result(return_code=124, error_type="timeout")]),
+            stop=AsyncMock(),
+        )
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
+            with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
+                await RunTerminalAgent(config=cfg).process_single_datapoint()
+
+        metrics = json.loads(cfg.metrics_fpath.read_text())
+        assert metrics["container_timed_out"] is True
+        assert metrics["failure_kind"] == "anyterminal_agent:eval_timeout"
+        sandbox.stop.assert_awaited_once()
+
+
+# ── RunTerminalAgent._stage_tests ────────────────────────────────────────────────
+
+
+class TestTaskTransfers:
     async def test_remote_provider_stages_and_collects(self, tmp_path: Path) -> None:
         archive = tmp_path / "deps.tar.gz"
         archive.write_bytes(b"deps")
@@ -929,7 +956,7 @@ class TestProcessSingleDatapoint:
             download=AsyncMock(),
             stop=AsyncMock(),
         )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             with (
                 patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock()),
                 patch.object(RunTerminalAgent, "_stage_remote_tests", new=AsyncMock()) as stage_tests,
@@ -964,26 +991,6 @@ class TestProcessSingleDatapoint:
         assert any("curl -fsSL" in command and "relay.example/runtime.tar.gz" in command for command in commands)
         assert any("tar -xzf" in command for command in commands)
 
-    async def test_stops_sandbox_even_on_eval_timeout(self, tmp_path: Path) -> None:
-        cfg = _make_instance_config(tmp_path)
-        # First exec (agent) succeeds, second exec (eval) times out.
-        sandbox = SimpleNamespace(
-            start=AsyncMock(),
-            exec=AsyncMock(side_effect=[_sandbox_result(), _sandbox_result(return_code=124, error_type="timeout")]),
-            stop=AsyncMock(),
-        )
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
-            with patch.object(RunTerminalAgent, "_stage_tests", new=AsyncMock(return_value=None)):
-                await RunTerminalAgent(config=cfg).process_single_datapoint()
-
-        metrics = json.loads(cfg.metrics_fpath.read_text())
-        assert metrics["container_timed_out"] is True
-        assert metrics["failure_kind"] == "anyterminal_agent:eval_timeout"
-        sandbox.stop.assert_awaited_once()
-
-
-# ── RunTerminalAgent._stage_tests ────────────────────────────────────────────────
-
 
 class TestStageTests:
     async def test_copies_tests(self, tmp_path: Path) -> None:
@@ -1012,7 +1019,7 @@ class TestStageTests:
         assert (staging_tests / "fresh.sh").exists()
 
 
-# ── AnyTerminalAgent._inner_responses ───────────────────────────────────────────────
+# ── AnyTerminalWorkspaces._inner_responses ───────────────────────────────────────────────
 
 
 class TestInnerResponses:
@@ -1024,8 +1031,8 @@ class TestInnerResponses:
         remote = MagicMock()
         remote.options.return_value.remote = AsyncMock(return_value=None)
         with (
-            patch("responses_api_agents.anyterminal_agent.app._run_remote", remote),
-            patch.object(AnyTerminalAgent, "_ray_resource_opts", return_value={}),
+            patch("environment_servers.anyterminal.app._run_remote", remote),
+            patch.object(AnyTerminalWorkspaces, "_ray_resource_opts", return_value={}),
         ):
             return await agent._inner_responses(params)
 
@@ -1076,7 +1083,7 @@ class TestRuntimeSetupFailures:
     @pytest.fixture(autouse=True)
     def _remote_sandbox(self):
         with (
-            patch("responses_api_agents.anyterminal_agent.app._build_provider", return_value=None),
+            patch("environment_servers.anyterminal.app._build_provider", return_value=None),
             patch.object(RunTerminalAgent, "_uses_bind_mounts", return_value=False),
         ):
             yield
@@ -1109,7 +1116,7 @@ class TestRuntimeSetupFailures:
             return result if failing in command else _sandbox_result()
 
         sandbox = SimpleNamespace(start=AsyncMock(), exec=run, upload=AsyncMock(), stop=AsyncMock())
-        with patch("responses_api_agents.anyterminal_agent.app.AsyncSandbox", return_value=sandbox):
+        with patch("environment_servers.anyterminal.app.AsyncSandbox", return_value=sandbox):
             await RunTerminalAgent(config=cfg).process_single_datapoint()
 
         metrics = json.loads(cfg.metrics_fpath.read_text())
