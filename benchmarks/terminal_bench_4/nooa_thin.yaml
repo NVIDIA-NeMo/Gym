@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Terminal-Bench 4.1 on the thin NOOA agent, running Atom inside the task sandbox. Same task folders,
+# sandbox and separate verifier as terminal_bench_4/miniswe; only the harness differs.
+harbor_target: terminal_bench_4
+config_paths:
+- responses_api_agents/nooa_thin_agent/configs/nooa_thin_agent.yaml
+
+nooa_thin_agent:
+  responses_api_agents:
+    nooa_thin_agent:
+      agent: nooa_atom.gym:AtomHarness
+      agent_kwargs:
+        # Atom runs under its benchmark policy, which AtomHarness requires in a Gym run.
+        turn_method: handle_batch
+        benchmark_policy: no_reflection_no_titles_v1
+        experimental_done_reflection: false
+        benchmark_allow_session_titles: false
+      execution_mode: sandboxed
+      context_window: ${oc.select:tb4_context_window,262144}
+      # The run limit follows the tasks' agent budget, as terminal_bench_4/miniswe does.
+      timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
+
+harbor_environment_server:
+  environment_servers:
+    harbor:
+      default_episode_timeout_seconds: ${oc.select:tb4_episode_timeout_sec,54000}
+      harness_setup_allowance_s: 900
