@@ -158,3 +158,22 @@ def test_a_value_counts_when_the_submitted_config_uses_it():
         "LEFT_OUT_KEY",
         "UNUSED_KEY",
     }
+
+
+def test_a_use_is_followed_through_brackets_relative_paths_and_mappings_to_where_it_lands():
+    raw = {
+        "_values": ["${oc.env:LISTED}"],
+        "_b": {"keep": {"run": {"x": "1"}}, "skip": {"run": {"judge.api_key": "${oc.env:SKIPPED}"}}},
+        "driver": {
+            "benchmarks": "${_b}",
+            "env": {"API_KEY": "${_values[0]}"},
+            "judge": {"api_key": "${.raw}", "raw": "${oc.env:SIBLING}"},
+            "header_value": "${oc.env:NEUTRAL,${oc.env:HIDDEN_API_KEY}}",
+        },
+    }
+
+    def found(selected):
+        return {(value.variable, value.secret) for value in submit_module.host_resolved_values(raw, selected=selected)}
+
+    assert found({"keep"}) == {("LISTED", True), ("SIBLING", True), ("NEUTRAL", True)}
+    assert ("SKIPPED", True) in found({"skip"})

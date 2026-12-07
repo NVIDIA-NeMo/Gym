@@ -836,6 +836,15 @@ class TestEvalSubmitHostResolvedValues:
             pytest.param({"judge.api_key": "${oc.env: 'GYM_TEST_VALUE' , unset}"}, None, id="spaces-quotes-default"),
             pytest.param({"judge.api_key": "${oc.env:GYM_TEST_VALUE,'{}'}"}, None, id="default-with-braces"),
             pytest.param({"judge.api_key": "${_judge.key}"}, None, id="through-a-scratch-value"),
+            pytest.param({"judge.api_key": "${_values[0]}"}, None, id="through-a-bracket-path"),
+            pytest.param(
+                {"judge": {"api_key": "${.raw}", "raw": "${oc.env:GYM_TEST_VALUE}"}}, None, id="relative-path"
+            ),
+            pytest.param(
+                {"judge.header_value": "${oc.env:GYM_TEST_UNSET,${oc.env:GYM_TEST_API_KEY}}"},
+                None,
+                id="nested-default",
+            ),
         ],
     )
     @pytest.mark.parametrize("resolve_only", [False, True])
@@ -844,7 +853,10 @@ class TestEvalSubmitHostResolvedValues:
     ):
         captured = _capture_submit(monkeypatch)
         config_path = _config_with(tmp_path, run=run, env=env)
-        config_path.write_text(config_path.read_text() + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n")
+        config_path.write_text(
+            config_path.read_text()
+            + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n_values:\n- ${oc.env:GYM_TEST_VALUE}\n"
+        )
 
         with pytest.raises(SystemExit):
             _eval_submit(_args(config_path, resolve_only=resolve_only), overrides=[])
@@ -912,3 +924,26 @@ class TestEvalSubmitHostResolvedValues:
         _eval_submit(_args(config_path, select="gsm8k"), overrides=[])
 
         assert list(captured["config"].driver.benchmarks) == ["gsm8k"]
+
+    @pytest.mark.parametrize("select,refused", [("keep", False), ("skip", True)])
+    def test_select_applies_where_an_interpolated_benchmark_mapping_lands(
+        self, tmp_path, monkeypatch, capsys, select, refused
+    ):
+        captured = _capture_submit(monkeypatch)
+        config_path = tmp_path / "submit.yaml"
+        config = {
+            "services": {"svc": SERVICE},
+            "compute": COMPUTE,
+            "driver": {**DRIVER, "benchmarks": "${_b}"},
+            "job": JOB,
+        }
+        scratch = {"_b": {"keep": {}, "skip": {"run": {"judge.api_key": "${oc.env:GYM_TEST_SECRET}"}}}}
+        config_path.write_text(yaml.dump({**config, **scratch}))
+
+        if refused:
+            with pytest.raises(SystemExit):
+                _eval_submit(_args(config_path, select=select), overrides=[])
+            assert "_b.skip.run.judge.api_key" in " ".join(capsys.readouterr().out.split())
+        else:
+            _eval_submit(_args(config_path, select=select), overrides=[])
+            assert list(captured["config"].driver.benchmarks) == ["keep"]
