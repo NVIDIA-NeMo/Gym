@@ -185,6 +185,8 @@ async def test_a_runner_killed_mid_run_is_reported_only_from_a_saved_trajectory(
         assert (outcome.reason, outcome.exit_code) == ("killed", -9)
         assert outcome.detail.startswith("mini-SWE command exited -9")
         assert extra["mini_swe_trajectory"]["info"]["exit_status"] == ""
+        gaps = {gap["code"] for gap in extra["ng_trajectory"]["gaps"]}
+        assert {"native_trajectory_partial", "turn_model_call_scope_incomplete"} <= gaps
     else:
         assert (outcome.reason, outcome.detail) == ("infrastructure_error", "mini-SWE produced no trajectory")
         assert "mini_swe_trajectory" not in extra
