@@ -403,6 +403,16 @@ _VISUAL_SYSTEM_PROMPT = "You are an expert evaluator. You must respond with vali
 # File-reader omission notes ("[attachment omitted ...]") and the page-cut marker are lossy by
 # design and already reach the judge today; they must not make a task unjudgeable.
 _RUBRIC_IGNORED_REASONS = frozenset({"lossy_attachment_omission"})
+# A page the rasterizer dropped for its size, or for the payload budget, may render at a lower DPI tier.
+_RENDER_OMISSION_PREFIXES = ("[remaining rendered pages omitted: aggregate judge payload budget]",)
+
+
+def _is_render_omission(block: dict) -> bool:
+    text = str(block.get("text", "")) if block.get("type") == "text" else ""
+    first_line = text.splitlines()[0] if text else ""
+    return first_line.startswith(_RENDER_OMISSION_PREFIXES) or (
+        first_line.startswith("[page ") and first_line.endswith("omitted: raster dimensions too large]")
+    )
 
 
 class JudgeTransportError(ValueError):
@@ -458,7 +468,10 @@ def _fit_member_transport(
     server-level blocks are reused untouched when they already are that rendering),
     each further ``raster_dpi_tiers`` step, then the lowest tier with the pages cut
     per file (the existing ``[truncated: rendered N of M pages]`` marker tells the
-    judge). Returns ``(blocks, record)``; blocks is ``None`` when nothing fits.
+    judge). A raster rendering that dropped a page for its size or for the payload
+    budget is taken only when no attempt shows every page; the first such rendering
+    is then sent, as before the preflight. Returns ``(blocks, record)``; blocks is
+    ``None`` when nothing fits.
     """
     from resources_servers.gdpval.comparison import (
         apply_native_pdf_overflow,
@@ -472,6 +485,7 @@ def _fit_member_transport(
     raster = mode == "images_and_text"
     text_block = {"type": "text", "text": judge_text}
     attempts: list[dict[str, Any]] = []
+    lossy: Optional[tuple[list[dict], dict[str, Any]]] = None
 
     def _attempt(blocks: list[dict], *, dpi: Optional[int], max_pages: Optional[int]) -> Optional[list[dict]]:
         plan = None
@@ -488,7 +502,8 @@ def _fit_member_transport(
                 image_cap=render.max_images,
                 render_page_cap=render.max_pages,
             )
-            if plan["selected"]:
+            # An ineligible plan excludes the member below; applying it could fail before another member is tried.
+            if plan["selected"] and plan["eligible"]:
                 blocks = apply_native_pdf_overflow(
                     {"deliverables": blocks},
                     plan,
@@ -518,15 +533,23 @@ def _fit_member_transport(
             ignore_reasons=_RUBRIC_IGNORED_REASONS,
         )
         reasons = [exclusion["reason"] for exclusion in exclusions] + list(receipt["reasons"])
+        omitted = raster and any(_is_render_omission(block) for block in blocks)
         attempts.append(
             {
                 "render_dpi": dpi,
                 "max_pages_per_file": max_pages,
                 "serialized_request_bytes": receipt["serialized_request_bytes"],
-                "reasons": reasons,
+                "reasons": reasons + (["render_omission"] if omitted else []),
             }
         )
-        return None if reasons else blocks
+        if reasons:
+            return None
+        if omitted:
+            nonlocal lossy
+            if lossy is None:
+                lossy = (blocks, {"render_dpi": dpi, "max_pages": max_pages})
+            return None
+        return blocks
 
     def _record(blocks: Optional[list[dict]], **fit: Any) -> tuple[Optional[list[dict]], dict[str, Any]]:
         return blocks, {"judge": judge.name, "media_mode": mode, "attempts": attempts, **fit}
@@ -569,6 +592,15 @@ def _fit_member_transport(
         fitted = _attempt(blocks, dpi=dpi, max_pages=pages)
         if fitted is not None:
             return _record(fitted, render_dpi=dpi, pages_cut=True, dpi_stepped_down=dpi != tiers[0])
+    if lossy is not None:
+        blocks, fit = lossy
+        return _record(
+            blocks,
+            render_dpi=fit["render_dpi"],
+            pages_cut=fit["max_pages"] != render.max_pages,
+            dpi_stepped_down=fit["render_dpi"] != tiers[0],
+            render_omission=True,
+        )
     return _record(None, render_dpi=None, pages_cut=False)
 
 
@@ -646,7 +678,7 @@ async def score_with_rubric_visual(
                 )
             judge = sample_judge(remaining, rng)
         deliverable_content_blocks = fitted
-        if rejected or fit.get("pages_cut") or fit.get("dpi_stepped_down"):
+        if rejected or fit.get("pages_cut") or fit.get("dpi_stepped_down") or fit.get("render_omission"):
             transport = {**fit, "resampled_from": [item["judge"] for item in rejected], "rejected": rejected}
 
     # Build multimodal content: prompt text + file content blocks

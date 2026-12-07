@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from resources_servers.gdpval.file_reader import convert_deliverables_to_content_blocks
 from resources_servers.gdpval.judge_panel import ResolvedJudge
 from resources_servers.gdpval.scoring import JudgeTransportError, RubricRender, score_with_rubric_visual
 
@@ -200,3 +201,92 @@ async def test_payload_fitting_no_member_fails_without_calling_a_judge() -> None
     detail = str(raised.value)
     assert "provider_wire_cap" in detail and "provider_total_image_byte_cap" in detail
     json.loads(detail[detail.index("rejected: ") + len("rejected: ") : -1])
+
+
+def _pdf(path, *, pages: int, width: float = 612, height: float = 792) -> None:
+    fitz = pytest.importorskip("fitz")
+    document = fitz.open()
+    for index in range(pages):
+        document.new_page(width=width, height=height).insert_text((72, 72), f"page {index + 1}")
+    document.save(path)
+    document.close()
+
+
+def _deliverable_render(directory, *, media_mode: str, max_pages: int) -> tuple[RubricRender, list[dict]]:
+    """The server's own rendering of a deliverables directory, as GDPValResourcesServer builds it."""
+
+    def build(mode: str, dpi: int, pages: int) -> list[dict]:
+        return convert_deliverables_to_content_blocks(
+            str(directory), media_mode=mode, render_dpi=dpi, max_pages=pages, include_text=False
+        )
+
+    render = RubricRender(
+        build=build,
+        media_mode=media_mode,
+        render_dpi=SERVER_DPI,
+        max_pages=max_pages,
+        include_text=False,
+        max_images=450,
+    )
+    return render, build(media_mode, SERVER_DPI, max_pages)
+
+
+@pytest.mark.asyncio
+async def test_a_page_too_large_to_raster_steps_down_to_a_tier_that_shows_it(tmp_path) -> None:
+    # 4000 x 2600 points: 41.6 MP at 144 dpi, over the rasterizer's page limit; 10.4 MP at 72 dpi.
+    _pdf(tmp_path / "plan.pdf", pages=1, width=4000, height=2600)
+    render, base = _deliverable_render(tmp_path, media_mode="images_and_text", max_pages=TOTAL_PAGES)
+    omission = "[page 1 omitted: raster dimensions too large]"
+    assert [block.get("text") for block in base if block["type"] == "text"][-1] == omission
+    assert not [block for block in base if block["type"] == "image_url"]
+
+    _, metadata, client = await _score([_raster_member("gpt", cap=10**9, tiers=(144, 72))], render, base)
+
+    sent = _sent_blocks(client)
+    assert [block for block in sent if block["type"] == "image_url"]
+    assert omission not in [block.get("text") for block in sent]
+    transport = metadata["judge_transport"]
+    assert transport["render_dpi"] == 72
+    assert [a["reasons"] for a in transport["attempts"]] == [["render_omission"], []]
+    assert "render_omission" not in transport
+
+
+@pytest.mark.asyncio
+async def test_a_page_no_tier_can_raster_is_still_judged_from_the_first_rendering() -> None:
+    omitted = [{"type": "text", "text": "[page 1 omitted: raster dimensions too large]"}]
+    render = RubricRender(
+        build=lambda mode, dpi, max_pages: list(omitted),
+        media_mode="images_and_text",
+        render_dpi=SERVER_DPI,
+        max_pages=TOTAL_PAGES,
+        include_text=True,
+        max_images=450,
+    )
+    _, metadata, client = await _score([_raster_member("gpt", cap=10**9)], render, list(omitted))
+
+    assert _sent_blocks(client) == omitted
+    transport = metadata["judge_transport"]
+    assert (transport["render_dpi"], transport["pages_cut"], transport["render_omission"]) == (144, False, True)
+
+
+@pytest.mark.asyncio
+async def test_an_overflow_plan_the_member_cannot_render_falls_back_to_another_member(tmp_path) -> None:
+    _pdf(tmp_path / "report.pdf", pages=3)
+    render, base = _deliverable_render(tmp_path, media_mode="native_pdf", max_pages=1)
+    overflow = ResolvedJudge(
+        name="gpt",
+        base_url="http://judge/v1",
+        model="gpt",
+        weight=1000.0,
+        media_mode="native_pdf_overflow_images",
+        max_native_pdf_pages=1,
+        max_native_pdf_bytes_per_document=10**9,
+    )
+    # Two pages overflow the native cap, but the server renders at most one page per file: the plan is ineligible.
+    _, metadata, client = await _score([overflow, _native_member("claude", weight=1e-9)], render, base)
+
+    assert client.chat.completions.create.call_args.kwargs["model"] == "claude"
+    assert _sent_blocks(client) == base
+    transport = metadata["judge_transport"]
+    assert transport["resampled_from"] == ["gpt"]
+    assert transport["rejected"][0]["attempts"][0]["reasons"] == ["native_pdf_overflow_unavailable"]
