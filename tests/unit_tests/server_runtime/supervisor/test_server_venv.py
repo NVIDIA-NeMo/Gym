@@ -802,7 +802,7 @@ class TestLegacySetupContract:
                 global_config_dict=self._debug_global_config_dict(tmp_path),
                 prefix="my server name",
             )
-        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && (echo 'nemo-gym=={version}' && {{ grep -v -i -E {_OUTSIDE_FILTER} requirements.txt || [ $? -eq 1 ]; }}) | uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') -r /dev/stdin 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
+        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && (echo nemo-gym=={version} && {{ grep -v -i -E {_OUTSIDE_FILTER} requirements.txt || [ $? -eq 1 ]; }}) | uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') -r /dev/stdin 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
         assert expected_command == self._installation_command(actual_command)
 
     @pytest.mark.parametrize("version", ["0.3.0", "0.3.0rc0", "1.0.0", "2.1.3rc1"])
@@ -824,7 +824,7 @@ class TestLegacySetupContract:
                 global_config_dict=self._debug_global_config_dict(tmp_path),
                 prefix="my server name",
             )
-        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') 'nemo-gym=={version}' && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') --no-sources-package nemo-gym --overrides <(printf '%s\\n' nemo-gym=={version}) '-e .' 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
+        expected_command = f"cd {server_dir} && uv venv --seed --allow-existing --python 'test python version' {server_dir}/.venv > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2) && source {server_dir}/.venv/bin/activate && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') nemo-gym=={version} && uv pip install --overrides <(printf '%s\\n' 'ray==test ray version') -c <(printf '%s\\n' 'ray==test ray version') --no-sources-package nemo-gym --overrides <(printf '%s\\n' nemo-gym=={version}) '-e .' 'openai==test openai version' > >(sed 's/^/(my server name) /') 2> >(sed 's/^/(my server name) /' >&2)"
         assert expected_command == self._installation_command(actual_command)
 
     def test_installs_from_pypi_keeps_requested_extras(self, tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -1129,7 +1129,7 @@ class TestIsGymCheckout:
             command = self._install_command(server_dir, tmp_path)
         assert "_locked_env.py" not in command
         assert (f"{shlex.quote(f'-e {PARENT_DIR}')} && " in command) is editable
-        assert ("'nemo-gym==0.9.0' && " in command) is not editable
+        assert ("nemo-gym==0.9.0 && " in command) is not editable
         assert "--no-sources-package nemo-gym --overrides <(printf '%s\\n' nemo-gym==0.9.0) '-e .'" in command
 
     @pytest.mark.parametrize("editable", [True, False])
@@ -1153,7 +1153,7 @@ class TestIsGymCheckout:
         )
         assert "--no-sources " not in command
         assert (f"{shlex.quote(f'-e {PARENT_DIR}')} && " in command) is editable
-        assert ("'nemo-gym==0.9.0' && " in command) is not editable
+        assert ("nemo-gym==0.9.0 && " in command) is not editable
 
     @staticmethod
     def _piped_requirements(command: str, server_dir: Path) -> list[str]:
@@ -1176,6 +1176,39 @@ class TestIsGymCheckout:
         with patch("importlib.metadata.version", return_value="0.8.0"):
             command = self._install_command(server_dir, tmp_path)
         assert self._piped_requirements(command, server_dir) == ["nemo-gym==0.8.0", "-e ../..", "pytest"]
+
+    @pytest.mark.parametrize("manifest", ["requirements.txt", "pyproject.toml"])
+    def test_an_external_server_uses_the_parents_git_commit(
+        self, tmp_path: Path, monkeypatch: MonkeyPatch, manifest: str
+    ) -> None:
+        server_dir = tmp_path / "resources_servers" / "sample"
+        server_dir.mkdir(parents=True)
+        if manifest == "requirements.txt":
+            (server_dir / manifest).write_text("nemo-gym[sandbox]==0.7.0\n-e ../..\n")
+            (server_dir / "overrides.txt").write_text("pytest==9.0.0\n")
+        else:
+            (server_dir / manifest).write_text(
+                '[project]\nname = "sample"\nversion = "1"\ndependencies = ["nemo-gym[sandbox]==0.7.0"]\n'
+            )
+        monkeypatch.setattr(nemo_gym, "_is_editable_install", False)
+        url = "ssh://git@github.com/example/Gym.git"
+        commit = "1" * 40
+        source = {
+            "url": url,
+            "vcs_info": {"vcs": "git", "requested_revision": "main", "commit_id": commit},
+            "subdirectory": "gym+subdir",
+        }
+        with patch("importlib.metadata.distribution") as distribution:
+            distribution.return_value.read_text.return_value = json.dumps(source)
+            command = self._install_command(server_dir, tmp_path)
+        requirement = f"nemo-gym[sandbox] @ git+{url}@{commit}#subdirectory=gym+subdir"
+        if manifest == "requirements.txt":
+            assert self._piped_requirements(command, server_dir) == [requirement, "-e ../.."]
+            assert "--override overrides.txt" in command
+        else:
+            quoted = shlex.quote(requirement)
+            assert f"{quoted} && uv pip install" in command
+            assert f"--no-sources-package nemo-gym --overrides <(printf '%s\\n' {quoted}) '-e .'" in command
 
     def test_a_built_in_server_in_a_wheel_install_still_drops_every_parent_path(
         self, tmp_path: Path, monkeypatch: MonkeyPatch

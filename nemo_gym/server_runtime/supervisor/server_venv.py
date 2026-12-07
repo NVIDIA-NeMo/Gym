@@ -14,6 +14,7 @@
 # limitations under the License.
 import importlib.metadata
 import importlib.util
+import json
 import os
 import platform
 import re
@@ -191,6 +192,25 @@ def _get_nemo_gym_version_spec() -> str:
         return ""
 
 
+def _get_nemo_gym_install_spec() -> str:
+    """Use the parent's resolved Git commit when recorded, otherwise use its version."""
+    try:
+        direct_url = importlib.metadata.distribution("nemo-gym").read_text("direct_url.json")
+        source = json.loads(direct_url or "{}")
+    except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        return _get_nemo_gym_version_spec()
+
+    vcs = source.get("vcs_info") if isinstance(source, dict) else None
+    if isinstance(vcs, dict) and vcs.get("vcs") == "git":
+        url = source.get("url")
+        commit = vcs.get("commit_id")
+        if isinstance(url, str) and url and isinstance(commit, str) and commit:
+            subdirectory = source.get("subdirectory")
+            fragment = f"#subdirectory={subdirectory}" if isinstance(subdirectory, str) and subdirectory else ""
+            return f" @ git+{url}@{commit}{fragment}"
+    return _get_nemo_gym_version_spec()
+
+
 def get_venv_path(dir_path: Path, global_config_dict: DictConfig) -> Path:
     """Resolve the venv a server runs from: ``uv_venv_dir/<type>/<name>/.venv``, else ``<server dir>/.venv``.
 
@@ -352,16 +372,16 @@ def _legacy_setup_env_command(dir_path: Path, global_config_dict: DictConfig, pr
                 extras = _nemo_gym_extras(metadata.get("project", {}).get("dependencies", []))
                 if parent_gym_checkout:
                     gym_install = shlex.quote(f"-e {PARENT_DIR}{extras}")
+                    gym_requirement = f"nemo-gym{extras}{_get_nemo_gym_version_spec()}"
                 else:
-                    # install nemo-gym from pypi instead of relative path in pyproject.toml
-                    # with support for pre-releases, custom indexes, and version pinning
-                    gym_install = f"{_get_nemo_gym_install_flags()}'nemo-gym{extras}{_get_nemo_gym_version_spec()}'"
+                    gym_requirement = f"nemo-gym{extras}{_get_nemo_gym_install_spec()}"
+                    gym_install = f"{_get_nemo_gym_install_flags()}{shlex.quote(gym_requirement)}"
                 # Only Gym's own source is replaced; the server's other sources, such as a local helper, still apply.
                 no_sources = "--no-sources " if bundled_in_wheel else "--no-sources-package nemo-gym "
                 # Dropping Gym's source leaves a pinned `nemo-gym==...` dependency to the package index, which would
-                # replace the Gym just installed. Overriding it with the parent's version keeps that install, and the
+                # replace the Gym just installed. Overriding it with the parent's requirement keeps that install, and the
                 # server's extras stay on the override, since uv applies an override's extras instead of the pin's.
-                gym_override = shlex.quote(f"nemo-gym{extras}{_get_nemo_gym_version_spec()}")
+                gym_override = shlex.quote(gym_requirement)
                 install_cmd = (
                     f"""uv pip install {server_uv_flags}{verbose_flag}{uv_pip_python_flag}{constraint_flag}{gym_install} && """
                     f"""uv pip install {server_uv_flags}{verbose_flag}{uv_pip_python_flag}{constraint_flag}{no_sources}"""
@@ -387,9 +407,7 @@ def _legacy_setup_env_command(dir_path: Path, global_config_dict: DictConfig, pr
                     gym_requirement = shlex.quote(f"-e {PARENT_DIR}{extras}")
                     install_flags = ""
                 else:
-                    # install nemo-gym from pypi instead of relative path in requirements.txt
-                    # with support for pre-releases, custom indexes, and version pinning
-                    gym_requirement = f"'nemo-gym{extras}{_get_nemo_gym_version_spec()}'"
+                    gym_requirement = shlex.quote(f"nemo-gym{extras}{_get_nemo_gym_install_spec()}")
                     install_flags = _get_nemo_gym_install_flags()
                 install_cmd = (
                     f"""(echo {gym_requirement} && {other_requirements}) | """
@@ -432,7 +450,7 @@ def _is_external_server(dir_path: Path) -> bool:
     """A server outside Gym's own servers: in no Gym checkout, and not shipped inside the installed wheel.
 
     Its lock pins its own Gym source, so the locked installer would skip the parent's Gym; the legacy installer
-    gives it the parent's editable checkout or the parent's published version instead.
+    gives it Gym from the parent's installation instead.
     """
     resolved = dir_path.resolve()
     if _is_gym_checkout(resolved.parent.parent):
