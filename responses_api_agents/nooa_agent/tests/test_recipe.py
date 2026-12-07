@@ -90,7 +90,7 @@ def test_swe_recipe_uses_borrowed_sandbox_and_single_agent_turn_environment(
     from omegaconf import OmegaConf
 
     from environment_servers.single_agent_turn_legacy.app import SingleAgentTurnLegacyEnvironmentServerConfig
-    from environment_servers.swebench_pro.app import SWEBenchProEnvironmentConfig
+    from environment_servers.swe_repository.swebench_pro import SWEBenchProEnvironmentConfig
     from nemo_gym.cli.env import _configured_servers
     from nemo_gym.config import GlobalConfigDictParser
     from nemo_gym.rollouts import RolloutCollectionHelper

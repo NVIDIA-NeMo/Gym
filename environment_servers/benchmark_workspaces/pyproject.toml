@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [project]
-name = "gym-environment-servers-swebench-pro"
+name = "gym-environment-servers-benchmark-workspaces"
 version = "0.0.0"
 requires-python = ">=3.13.14"
 dependencies = [
@@ -51,7 +51,7 @@ exclude-dependencies = [
 required-version = ">=0.13.4"
 
 [tool.uv.sources]
-nemo-gym = { path = "../..", editable = true }
+"nemo-gym" = { path = "../..", editable = true }
 
 [tool.uv.sources.nemo-lens]
 git = "https://github.com/NVIDIA-NeMo/Lens.git"

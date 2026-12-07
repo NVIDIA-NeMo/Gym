@@ -1831,8 +1831,11 @@ the check."""
                     package, entrypoint = kind, resource.entrypoint
                 elif kind == "deepcad" and resource.get("entrypoint") in {"app.py", "opencode_app.py"}:
                     package, entrypoint = kind, resource.entrypoint
-                elif kind == "opencode_search" and resource.get("entrypoint") == "app.py":
-                    package, entrypoint = "opencode_search", "app.py"
+                elif (
+                    kind in {"litmus_agent", "opencode_search", "pdf_analyst_qa", "scicode", "ui_generation_agentic"}
+                    and resource.get("entrypoint") == "app.py"
+                ):
+                    package, entrypoint = "benchmark_workspaces", f"{kind}.py"
                 elif (
                     kind
                     in {
@@ -1841,14 +1844,10 @@ the check."""
                         "cvdp",
                         "enterpriseops_gym",
                         "gdpval",
-                        "litmus_agent",
                         "aa_briefcase_lite",
                         "job_bench",
                         "mcp_atlas",
                         "officeenv_sandbox",
-                        "pdf_analyst_qa",
-                        "scicode",
-                        "ui_generation_agentic",
                         "toolathlon_verified",
                         "workspace_bench",
                         "vision2code",
@@ -1961,13 +1960,13 @@ the check."""
                 declared = OmegaConf.to_container(resource, resolve=False)
                 owner = {key: declared[key] for key in owner_keys if key in declared}
                 owner.update(
-                    entrypoint="v2.py" if kind == "swebench_pro_v2" else "app.py",
+                    entrypoint=f"{kind}.py",
                     host="127.0.0.1",
                     resources_name=name,
                     num_workers=resource.get("num_workers"),
                 )
                 with open_dict(config):
-                    config[owner_name] = {"environment_servers": {"swebench_pro": owner}}
+                    config[owner_name] = {"environment_servers": {"swe_repository": owner}}
                 with open_dict(resource):
                     for key in owner_keys:
                         if key != "session_close_retry_window_seconds":

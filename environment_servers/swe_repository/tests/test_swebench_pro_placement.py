@@ -6,12 +6,14 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
-from environment_servers.swebench_pro.app import SWEBenchProEnvironmentConfig
+from environment_servers.swe_repository.swebench_pro import SWEBenchProEnvironmentConfig
 from nemo_gym.config import GlobalConfigDictParser
 from resources_servers.swebench_pro.app import SWEBenchProResourcesServerConfig
 
 
-@pytest.mark.parametrize("kind,entrypoint", [("swebench_pro", "app.py"), ("swebench_pro_v2", "v2.py")])
+@pytest.mark.parametrize(
+    "kind,entrypoint", [("swebench_pro", "swebench_pro.py"), ("swebench_pro_v2", "swebench_pro_v2.py")]
+)
 def test_published_recipe_moves_allocation_parameters_to_its_own_environment(kind, entrypoint):
     path = Path(__file__).parents[3] / "resources_servers" / kind / "configs" / f"{kind}.yaml"
     parser = GlobalConfigDictParser()
@@ -31,7 +33,7 @@ def test_published_recipe_moves_allocation_parameters_to_its_own_environment(kin
             "name": server.workspace_environment.name,
             "host": "localhost",
             "port": 1235,
-            **config[server.workspace_environment.name].environment_servers.swebench_pro,
+            **config[server.workspace_environment.name].environment_servers.swe_repository,
         }
     )
     assert owner.resources_name == name and owner.entrypoint == entrypoint

@@ -238,7 +238,7 @@ async def test_verify_stages_v2_files_and_masks_only_a_missing_verdict(
 ) -> None:
     from types import SimpleNamespace
 
-    from environment_servers.swebench_pro.v2 import SWEBenchProV2VerifyRequest
+    from environment_servers.swe_repository.swebench_pro_v2 import SWEBenchProV2VerifyRequest
     from nemo_gym.client import SESSION_ID_KEY
     from nemo_gym.core import VERIFIER_ERROR
     from resources_servers.swebench_pro.tests.test_app import request_body

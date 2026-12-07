@@ -23,8 +23,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import environment_servers.scicode.app as app
-from environment_servers.scicode.app import (
+import environment_servers.benchmark_workspaces.scicode as app
+from environment_servers.benchmark_workspaces.scicode import (
     ScicodeResourcesServerConfig,
     ScicodeVerifyRequest,
     ScicodeWorkspaces,
@@ -927,7 +927,7 @@ class TestGradingEnvironment:
 
 
 def test_a_saved_answer_can_be_graded_again():
-    from environment_servers.scicode.app import ScicodeResourcesServerConfig
+    from environment_servers.benchmark_workspaces.scicode import ScicodeResourcesServerConfig
 
     assert ScicodeResourcesServerConfig.REVERIFY_MODE.value == "stateless"
 

@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-import environment_servers.scicode.app as app
-import environment_servers.scicode.sandbox_runner as runner
+import environment_servers.benchmark_workspaces.scicode as app
+import environment_servers.benchmark_workspaces.scicode_sandbox_runner as runner
 from nemo_gym.core import PROVIDER_OOM_KILLED, PROVIDER_UNAVAILABLE, FailureHeader, NgFailureEvent, RequestFailureLog
 from nemo_gym.sandbox import SandboxExecResult
 from resources_servers.scicode.tests.test_app import _request, _server

@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 from pytest import MonkeyPatch
 
-from environment_servers.swebench_pro.app import (
+from environment_servers.swe_repository.swebench_pro import (
     SWEBenchProSeedSessionRequest,
     SWEBenchProTaskNetworkPolicy,
     SWEBenchProVerifyRequest,
@@ -48,18 +48,18 @@ async def test_task_only_policy_is_present_before_handoff_and_does_not_change_gr
     }
     server.config.sandbox_config["provider_options"] = deepcopy(original_options)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
+        "environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
     )
     endpoint = MagicMock(return_value="http://model.example:8000/rollouts/one/v1")
     monkeypatch.setattr("nemo_gym.agents.agent_tools.get_server_url", endpoint)
     task_sandbox, grading_sandbox = sandbox_double(), sandbox_double()
     create = MagicMock(side_effect=[task_sandbox, grading_sandbox])
-    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", create)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.AsyncSandbox", create)
     monkeypatch.setattr(server, "_extract_model_patch", AsyncMock(return_value="agent patch"))
     verify = AsyncMock(
         return_value=VerificationResult(completed=True, resolved=True, patch_applied=True, test_results={"tests": []})
     )
-    monkeypatch.setattr("environment_servers.swebench_pro.app.run_verification", verify)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.run_verification", verify)
     request = SimpleNamespace(session={SESSION_ID_KEY: "session"})
     if typed:
         body = ResourcesSeedSessionRequest(
@@ -113,16 +113,17 @@ async def test_default_task_and_grading_networking_is_unchanged(
     assert server.config.task_network_policy is None
     server.config.sandbox_config["provider_options"] = deepcopy(options)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {provider: {}}}
+        "environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {"test": {provider: {}}}
     )
     endpoint = MagicMock(side_effect=AssertionError("Unrestricted recipes must not resolve a model endpoint"))
     monkeypatch.setattr("nemo_gym.agents.agent_tools.get_server_url", endpoint)
     task_sandbox, grading_sandbox = sandbox_double(), sandbox_double()
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.AsyncSandbox", MagicMock(side_effect=[task_sandbox, grading_sandbox])
+        "environment_servers.swe_repository.swebench_pro.AsyncSandbox",
+        MagicMock(side_effect=[task_sandbox, grading_sandbox]),
     )
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.run_verification",
+        "environment_servers.swe_repository.swebench_pro.run_verification",
         AsyncMock(
             return_value=VerificationResult(
                 completed=True, resolved=True, patch_applied=True, test_results={"tests": []}
@@ -157,11 +158,11 @@ async def test_unsupported_policy_fails_before_creation_or_handoff(
 ) -> None:
     server = make_server(golden=False, task_network_policy=MODEL_POLICY)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {provider: {}}}
+        "environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {"test": {provider: {}}}
     )
     monkeypatch.setattr("nemo_gym.agents.agent_tools.get_server_url", lambda name: endpoint)
     create = MagicMock()
-    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", create)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.AsyncSandbox", create)
 
     with pytest.raises(ValueError, match=error):
         await server._seed_session("session", SWEBenchProSeedSessionRequest.model_validate(request_body()))
@@ -179,13 +180,13 @@ def test_unknown_task_policy_settings_are_rejected() -> None:
 async def test_policy_rejection_from_provider_never_retries_unrestricted(monkeypatch: MonkeyPatch) -> None:
     server = make_server(golden=False, task_network_policy=MODEL_POLICY)
     monkeypatch.setattr(
-        "environment_servers.swebench_pro.app.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
+        "environment_servers.swe_repository.swebench_pro.get_global_config_dict", lambda: {"test": {"opensandbox": {}}}
     )
     monkeypatch.setattr("nemo_gym.agents.agent_tools.get_server_url", lambda name: "http://model.example:8000")
     sandbox = sandbox_double()
     sandbox.start.side_effect = RuntimeError("OpenSandbox has no egress image configured")
     create = MagicMock(return_value=sandbox)
-    monkeypatch.setattr("environment_servers.swebench_pro.app.AsyncSandbox", create)
+    monkeypatch.setattr("environment_servers.swe_repository.swebench_pro.AsyncSandbox", create)
 
     with pytest.raises(RuntimeError, match="no egress image"):
         await server._seed_session("session", SWEBenchProSeedSessionRequest.model_validate(request_body()))

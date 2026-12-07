@@ -119,7 +119,10 @@ LEGACY_TIMEOUT_SIGNALS = (
         '"opencode_error_type": run_error_type or getattr(result, "error_type", None)',
     ),
     LegacySignal(
-        "eval_timed_out", None, "environment_servers/swebench_pro/app.py", '"eval_timed_out": result.timed_out'
+        "eval_timed_out",
+        None,
+        "environment_servers/swe_repository/swebench_pro.py",
+        '"eval_timed_out": result.timed_out',
     ),
     # BrowseComp's per-rollout `rollout_timeout_s`.
     LegacySignal("timed_out", None, "responses_api_agents/browsecomp_agent/app.py", 'update={"timed_out": int(bool('),

@@ -27,7 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from environment_servers.opencode_search.app import (
+from environment_servers.benchmark_workspaces.opencode_search import (
     _JUDGE_TEMPLATE_ECHO,
     SearchVerifyRequest,
     SearchWorkspaceConfig,
@@ -292,7 +292,9 @@ def _server(monkeypatch, reward: float) -> SearchWorkspaces:
         }
 
     monkeypatch.setattr(server, "_judge_answer", judge)
-    monkeypatch.setattr("environment_servers.opencode_search.app._last_assistant_text", lambda _: "an answer")
+    monkeypatch.setattr(
+        "environment_servers.benchmark_workspaces.opencode_search._last_assistant_text", lambda _: "an answer"
+    )
     return server
 
 

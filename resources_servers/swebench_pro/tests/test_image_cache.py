@@ -8,7 +8,7 @@ from threading import Event
 
 import pytest
 
-from environment_servers.swebench_pro.app import SWEBenchProInstanceRequest
+from environment_servers.swe_repository.swebench_pro import SWEBenchProInstanceRequest
 from resources_servers.swebench_pro.image_cache import prepare_image, verify_local_image
 from resources_servers.swebench_pro.tests.test_app import make_server, request_body
 

@@ -22,7 +22,7 @@ from typing import ClassVar
 
 from fastapi import Request
 
-from environment_servers.swebench_pro.app import (
+from environment_servers.swe_repository.swebench_pro import (
     PatchCaptureLostError,
     SWEBenchProEnvironmentServer,
     SWEBenchProInstanceRequest,

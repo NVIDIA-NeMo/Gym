@@ -34,7 +34,7 @@ from typing import ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, Field, PrivateAttr
 
-from environment_servers.scicode.sandbox_runner import ScicodeSandboxConfig, run_sandbox_substep
+from environment_servers.benchmark_workspaces.scicode_sandbox_runner import ScicodeSandboxConfig, run_sandbox_substep
 from nemo_gym import PARENT_DIR
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,

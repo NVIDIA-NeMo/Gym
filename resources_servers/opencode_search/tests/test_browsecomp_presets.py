@@ -15,7 +15,7 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel
 
-from environment_servers.opencode_search.app import (
+from environment_servers.benchmark_workspaces.opencode_search import (
     _EXPORT_COPY_TIMEOUT_S,
     SearchWorkspaceConfig,
     SearchWorkspaces,

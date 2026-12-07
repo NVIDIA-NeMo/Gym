@@ -23,7 +23,9 @@ import pytest
 
 from benchmarks.swebench.pro_v2 import prepare as v2
 from benchmarks.swebench.pro_v2_hard import prepare as v2_hard
-from environment_servers.swebench_pro.v2 import SWEBenchProV2InstanceRequest as SWEBenchProInstanceRequest
+from environment_servers.swe_repository.swebench_pro_v2 import (
+    SWEBenchProV2InstanceRequest as SWEBenchProInstanceRequest,
+)
 from resources_servers.swebench_pro_v2.task_data import TaskData
 
 

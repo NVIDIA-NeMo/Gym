@@ -25,8 +25,12 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from environment_servers.litmus_agent import app as litmus_app
-from environment_servers.litmus_agent.app import _CODE_EXEC_DRIVER_PATH, LitmusWorkspaceConfig, LitmusWorkspaces
+from environment_servers.benchmark_workspaces import litmus_agent as litmus_app
+from environment_servers.benchmark_workspaces.litmus_agent import (
+    _CODE_EXEC_DRIVER_PATH,
+    LitmusWorkspaceConfig,
+    LitmusWorkspaces,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
 from nemo_gym.sandbox import (
