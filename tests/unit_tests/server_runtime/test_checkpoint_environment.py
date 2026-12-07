@@ -809,3 +809,47 @@ def test_an_unknown_mode_in_effect_stops_the_server_at_setup() -> None:
 
     with pytest.raises(ValueError, match=re.escape("checkpoint_mode_in_effect() returned 'stateless'")):
         _configured(_UnknownMode).setup_webserver()
+
+
+async def test_a_carried_forward_checkpoint_restores_the_environment_workspace_and_next_step(tmp_path: Path):
+    from nemo_gym.sandbox.providers.base import SandboxSpec
+    from nemo_gym.server_runtime.owned_sandboxes import OwnedSandboxes
+    from tests.unit_tests.server_runtime.test_checkpoint_sandbox import FakeSnapshotProvider
+
+    provider = FakeSnapshotProvider()
+
+    def owner():
+        return OwnedSandboxes(provider, state_dir=tmp_path, server_name="env", provider_config_ref="sandbox")
+
+    original = owner()
+    sandbox = await original.create("attempt/session", SandboxSpec(image="test", workdir="/workspace", ttl_s=600))
+    await sandbox.exec("saved-file")
+    participant = EnvironmentParticipant(mode="exported", sandbox_owner=lambda: original)
+    episode = EpisodeId(rollout_id="checkpoint-workspace")
+    participant.begin(episode, TASK, None)
+    participant.track_sandbox(episode, "attempt/session")
+    await participant.boundary(episode, {"next": "invoke_agent", "activation": 3})
+    async with participant.step(episode, "replay"):
+        records = await participant.export([episode], checkpoint_id="first")
+    await sandbox.exec("post-commit-file")
+    await original.stop("attempt/session")
+
+    replacement = owner()
+    fresh = EnvironmentParticipant(mode="exported", sandbox_owner=lambda: replacement)
+    fresh.restore_records(records)
+    # The controller takes another checkpoint before a worker claims the restored episode.
+    saved_again = await fresh.export(None, checkpoint_id="second")
+    await fresh.release(frozenset({"second"}))
+    newest = EnvironmentParticipant(mode="exported", sandbox_owner=lambda: replacement)
+    newest.restore_records(saved_again)
+    await newest.open_admission()
+    resumed = EpisodeId(rollout_id=episode.rollout_id, attempt=2)
+    await newest.admit(resumed, TASK, None, restart=False, workspace_key=lambda boundary: "attempt/session")
+    boundary = newest.continuation(resumed)
+    assert (boundary["next"], boundary["activation"]) == ("invoke_agent", 3)
+    fork = replacement.get("attempt/session")
+    assert fork is not None and fork.sandbox_id != sandbox.sandbox_id
+    assert provider.files(fork.sandbox_id) == ["saved-file"]
+    await replacement.stop("attempt/session")
+    await newest.release(frozenset())
+    assert not provider.snapshots

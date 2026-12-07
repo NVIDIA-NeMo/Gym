@@ -21,12 +21,12 @@ deepsearchqa_agent:
       domain: agent
       description: Run DeepSearchQA with SimpleStrandsAgent in a sandbox
       value: Evaluate agentic web search
-      model_server:
-        type: responses_api_models
-        name: policy_model
       resources_server:
         type: resources_servers
         name: deepsearchqa
+      model_server:
+        type: responses_api_models
+        name: policy_model
       agent: simple_strands
       agent_kwargs:
         model: ${policy_model_name}
@@ -42,18 +42,12 @@ deepsearchqa_agent:
         prompt_tag: swe_generic_v2
         native_user_prompt: false
         system_prompt: You must search with Exa before answering. Use the bash tool to call the Exa search API with the EXA_API_KEY already in the environment. Never print the key. Return a complete final answer.
-      image: nikolaik/python-nodejs:python3.13-nodejs22-slim
       setup_command: >-
         python3 -m pip install -q
         https://github.com/NVIDIA-NeMo/Gym/archive/621ecac6906f332c54ba4a588e3ce7b7005bbe98.zip
         && SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0
         python3 -m pip install -q
         https://github.com/strands-labs/benchmark-harnesses/archive/fd9395b672b670ddb6b90de19723327f007b0655.zip#subdirectory=simple-strands-agent
-      sandbox_provider: sandbox
-      sandbox_spec:
-        ttl_s: 9000
-        resources:
-          memory_mib: 8192
       sandbox_model_base_url: null
       exa_api_key: ${oc.env:EXA_API_KEY,null}
       token_id_capture: false
@@ -65,8 +59,22 @@ deepsearchqa_agent:
 
 deepsearchqa_environment_server:
   environment_servers:
-    legacy_agent:
+    single_agent_turn_legacy:
       entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: deepsearchqa
+      default_episode_timeout_seconds: 9000
+      sandbox_provider: sandbox
+      sandbox_config:
+        image: nikolaik/python-nodejs:python3.13-nodejs22-slim
+        workdir: /workspace
+        network: inherit
+        ports: [18080]
+        ready_timeout_s: 1200
+        ttl_s: 9300
+        resources:
+          memory_mib: 8192
       agent_server:
         type: responses_api_agents
         name: deepsearchqa_agent

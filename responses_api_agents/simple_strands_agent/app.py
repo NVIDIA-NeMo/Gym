@@ -18,7 +18,7 @@ from typing import Any, Mapping, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import ConfigDict, Field, JsonValue
+from pydantic import ConfigDict, Field
 
 from nemo_gym.agents import (
     AgentCloseSessionResponse,
@@ -51,12 +51,9 @@ from nemo_gym.core import (
 )
 from nemo_gym.sandbox import (
     AsyncSandbox,
-    ConnectableProvider,
     DirectSandboxConnection,
-    SandboxSpec,
     create_provider,
     resolve_provider_config,
-    resolve_provider_metadata,
 )
 from nemo_gym.server_runtime import BaseRunRequest, BaseVerifyResponse
 from nemo_gym.trajectory import AgentInvocation, AgentObservationBundle, ObservationGap, SandboxObservation
@@ -201,8 +198,6 @@ class SimpleStrandsAgentConfig(BaseResponsesAPIAgentConfig):
     keep_workspaces: bool = False
     # Agent sessions: SSA's tools run in the task sandbox the Resources Server supplies (or an agent-owned one).
     session_close_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
-    sandbox_provider: Optional[str] = None
-    sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
 
 
 @dataclass
@@ -210,7 +205,6 @@ class SimpleStrandsSession(AgentSessionState):
     """An episode's task sandbox, which the SSA runner connects to for every tool call."""
 
     sandbox: AsyncSandbox
-    owns_sandbox: bool
     provider_name: str
     provider_config: dict[str, Any]
     workdir: str
@@ -405,67 +399,39 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
         return AgentOutcome(failure_kind="unknown")
 
     async def _seed_agent_session_state(self, body: AgentSeedSessionRequest) -> SimpleStrandsSession:
-        """Connect to (or start) the task sandbox where SSA's tools will run; nothing is installed in it."""
+        """Connect to the task sandbox where SSA's tools will run; nothing is installed in it."""
         if any(access.required for access in self.effective_tool_accesses(body)):
             raise AgentSeedRejectedError(
                 "Simple Strands Agent uses its own tools; required tool grants are unsupported"
             )
         access = body.sandbox_access
-        owns_sandbox = access is None
-        if owns_sandbox:
-            if not self.config.sandbox_provider:
-                raise AgentSeedRejectedError(
-                    "Simple Strands Agent requires sandbox_access or a configured sandbox_provider"
-                )
-            provider_ref = self.config.sandbox_provider
-            workdir = self.config.sandbox_config.get("workdir") or "/app"
-        else:
-            if not isinstance(access.connection, DirectSandboxConnection):
-                raise AgentSeedRejectedError("Simple Strands Agent requires direct SandboxAccess")
-            if access.user is not None:
-                raise AgentSeedRejectedError("Simple Strands Agent does not support a SandboxAccess user override")
-            provider_ref = access.connection.provider_config_ref
-            workdir = access.workdir
+        if access is None:
+            raise AgentSeedRejectedError("Simple Strands Agent requires sandbox_access from the Environment Server")
+        if not isinstance(access.connection, DirectSandboxConnection):
+            raise AgentSeedRejectedError("Simple Strands Agent requires direct SandboxAccess")
+        if access.user is not None:
+            raise AgentSeedRejectedError("Simple Strands Agent does not support a SandboxAccess user override")
+        provider_ref = access.connection.provider_config_ref
+        workdir = access.workdir
         path = PurePosixPath(workdir) if isinstance(workdir, str) else None
         if path is None or not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
             raise AgentSeedRejectedError("Simple Strands Agent task workdir must be an absolute path")
         global_config = get_global_config_dict()
         provider_config = resolve_provider_config(provider_ref, global_config)
         provider = create_provider(provider_config)
-        if owns_sandbox:
-            # The runner reconnects to the sandbox from its own process, which needs a connectable provider.
-            if not isinstance(provider, ConnectableProvider):
-                await provider.aclose()
-                raise AgentSeedRejectedError(
-                    f"Simple Strands Agent needs a connectable sandbox provider, not {provider.name}"
-                )
-            sandbox = AsyncSandbox(provider)
-        else:
-            try:
-                sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
-            except BaseException:
-                await provider.aclose()
-                raise
+        try:
+            sandbox = await AsyncSandbox.connect(access.connection.descriptor, provider=provider)
+        except BaseException:
+            await provider.aclose()
+            raise
         state = SimpleStrandsSession(
             request=body,
             sandbox=sandbox,
-            owns_sandbox=owns_sandbox,
             provider_name=provider.name,
             provider_config=provider_config,
             workdir=str(path),
         )
         try:
-            if owns_sandbox:
-                settings = dict(self.config.sandbox_config)
-                metadata = settings.pop("metadata", None) or {}
-                settings["metadata"] = {
-                    **resolve_provider_metadata(provider_ref, global_config),
-                    **metadata,
-                    "agent_session_id": body.agent_session_id[:63],
-                }
-                settings["workdir"] = str(path)
-                settings.setdefault("ttl_s", int(self.config.timeout + 600))
-                await sandbox.start(SandboxSpec(**settings))
             # Fail at seed, not on the first tool call, when the workdir is missing or bash is not in the image.
             check = await sandbox.exec(
                 f"bash -c {shlex.quote(f'test -d {shlex.quote(str(path))}')}", cwd="/", timeout_s=60
@@ -483,18 +449,14 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
         return state
 
     async def _release(self, state: SimpleStrandsSession) -> None:
-        """Stop the runner, then disconnect from a borrowed sandbox or stop an owned one."""
+        """Stop the runner and disconnect from the task sandbox."""
         if state.task is not None and not state.task.done():
             state.task.cancel()
         if state.task is not None:
             await asyncio.gather(state.task, return_exceptions=True)
         if not state.released:
             limit = self.config.session_close_timeout_seconds
-            await (
-                state.sandbox.stop(timeout_s=limit)
-                if state.owns_sandbox
-                else state.sandbox.disconnect(timeout_s=limit)
-            )
+            await state.sandbox.disconnect(timeout_s=limit)
             state.released = True
 
     async def _close_agent_session_state(self, state: AgentSessionState) -> AgentCloseSessionResponse:
@@ -509,7 +471,7 @@ class SimpleStrandsAgent(SimpleResponsesAPIAgent):
         await self._release(state)
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
-            cleanup_confirmed=state.owns_sandbox or not interrupted,
+            cleanup_confirmed=not interrupted,
             agent_observations=state.observations
             or AgentObservationBundle(
                 source="simple_strands", gaps=[ObservationGap(code="observation_capture_failed")]

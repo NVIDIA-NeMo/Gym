@@ -14,33 +14,49 @@
 # limitations under the License.
 
 import base64
+import functools
 import json
 import logging
+import posixpath
 import zlib
-from asyncio import Semaphore
+from asyncio import Lock, Semaphore
+from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from time import time
-from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple, Union
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Union
+from weakref import WeakValueDictionary
 
+from fastapi import HTTPException
 from lcb_integration.extraction_utils import LMStyle, extract_code
 from pydantic import BaseModel, Field, model_validator
-from sandbox_execution import check_assertions_in_sandbox, check_correctness_in_sandbox, task_deadline_s
+from sandbox_execution import (
+    DEFAULT_WORK_DIR,
+    SANDBOX_MEMORY_HEADROOM_MIB,
+    check_assertions_in_sandbox,
+    check_correctness_in_sandbox,
+    task_deadline_s,
+)
 from task_data import AssertionTests, ResourceLimits
 
-from nemo_gym.config import get_global_config_dict
+from nemo_gym.core import PROVIDER_UNAVAILABLE
 from nemo_gym.metrics import (
     add_avg_sample_std_dev,
     compute_pass_majority_metrics,
     compute_subset_metrics,
     highest_k_metrics,
 )
-from nemo_gym.sandbox import resolve_provider_config, resolve_provider_metadata
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
     BaseVerifyRequest,
     BaseVerifyResponse,
+    ResourcesSeedSessionRequest,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
+    VerifierMode,
+    borrow,
     observe_programmatic_grading,
 )
 from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
@@ -63,10 +79,6 @@ class CompCodingResourcesServerConfig(BaseResourcesServerConfig):
     unit_test_timeout_secs: int
     debug: bool
     reasoning_format_penalty: float = 0.0
-    # Run unit tests in a fresh provider sandbox per verification.
-    # Names a top-level sandbox block, such as `sandbox` from
-    # nemo_gym/sandbox/providers/<provider>/configs/<provider>.yaml, or is an inline provider mapping.
-    sandbox_provider: Union[str, Dict[str, Any]]
     sandbox_config: SandboxVerificationConfig = Field(default_factory=SandboxVerificationConfig)
 
     @model_validator(mode="after")
@@ -95,6 +107,10 @@ class CompCodingRunRequest(BaseRunRequest):
 
 class CompCodingVerifyRequest(CompCodingRunRequest, BaseVerifyRequest):
     verifier_metadata: Optional[Dict[str, Any]] = None
+    # The verifier's sandbox (body key NG_SANDBOX_ACCESS_KEY), lent by the Environment Server that owns it and starts
+    # it right before /verify. The tests run in it instead of in a sandbox of this server's own. Excluded from
+    # dumps, so no response or result carries it.
+    ng_sandbox_access: SandboxAccess | None = Field(default=None, exclude=True)
 
 
 class CompCodingVerifyResponse(BaseVerifyResponse):
@@ -118,23 +134,27 @@ class CompCodingResourcesServer(SimpleResourcesServer):
     checkpoint_mode = "stateless"
     checkpoint_verify = "replay"
     ray_enabled = False
+    # The verifier runs the candidate's code, so its tests always run in a sandbox: a fresh group with no network that
+    # the Environment Server starts from the declared image and lends to the grader.
+    verifier_mode: ClassVar[VerifierMode] = "separate"
     config: CompCodingResourcesServerConfig
 
     def model_post_init(self, context):
         self._semaphore: Semaphore = Semaphore(value=self.config.num_processes)
-        self._sandbox_target: Optional[Tuple[Dict[str, Any], Dict[str, str]]] = None
+        # One grade at a time per lent sandbox: a /verify the caller resent after a dropped connection waits for the
+        # first instead of sharing the sandbox's CPU with it, which would turn per-test time limits into failures.
+        self._lent_sandbox_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 
-    def _resolve_sandbox_target(self) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """Provider config and sandbox metadata, resolved once from the global config."""
-        if self._sandbox_target is None:
-            global_config_dict = get_global_config_dict()
-            provider = resolve_provider_config(self.config.sandbox_provider, global_config_dict)
-            metadata = {
-                **resolve_provider_metadata(self.config.sandbox_provider, global_config_dict),
-                "nemo_gym_server": self.config.name,
-            }
-            self._sandbox_target = (provider, metadata)
-        return self._sandbox_target
+    def sandbox_group(self, body: ResourcesSeedSessionRequest) -> SandboxGroupSpec:
+        """The verifier's group starts from this server's own image, and a grade writes under its working directory."""
+        metadata = body.task_data.get("verifier_metadata") or {}
+        limits = ResourceLimits.model_validate(metadata.get("resource_limits") or {})
+        memory = limits.memory_limit_mb
+        return SandboxGroupSpec(
+            image=self.config.sandbox_config.image,
+            workdir=posixpath.dirname(DEFAULT_WORK_DIR),
+            minimum_memory_mib=(memory + SANDBOX_MEMORY_HEADROOM_MIB) if memory else None,
+        )
 
     @staticmethod
     def _has_reasoning_format_violation(response) -> bool:
@@ -252,8 +272,9 @@ class CompCodingResourcesServer(SimpleResourcesServer):
                 )
             )
 
-        # 4) run in a fresh provider sandbox
-        async with self._semaphore:
+        # 4) run in the sandbox lent to /verify, or else in a fresh provider sandbox. num_processes caps only the
+        # sandboxes this server starts: a lent sandbox is its owner's, so its grade does not queue behind them.
+        async with nullcontext() if body.ng_sandbox_access is not None else self._semaphore:
             """
             Sample looks like this:
             ```json
@@ -277,41 +298,15 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             ```
             """
 
-            # We can directly measure here since we are inside the semaphore.
+            # Measured from here: a fresh sandbox's slot is held, and a grade in a lent sandbox includes borrowing the
+            # sandbox and waiting for an earlier grade in it.
             start_time = time()
 
-            provider, sandbox_metadata = self._resolve_sandbox_target()
+            grade = self._grader(
+                code, tests, timeout=timeout, memory_limit_mb=memory_limit_mb, task_limits=task_limits
+            )
             try:
-                if isinstance(tests, AssertionTests):
-                    result, metadata = await check_assertions_in_sandbox(
-                        code,
-                        tests.tests,
-                        time_limit_s=timeout,
-                        memory_limit_mb=memory_limit_mb,
-                        provider=provider,
-                        config=self.config.sandbox_config,
-                        metadata=sandbox_metadata,
-                    )
-                else:
-                    task_args = (
-                        {"input_output": tests.model_dump_json()},  # sample
-                        code,  # generation
-                        timeout,
-                        self.config.debug,  # debug
-                    )
-                    # A task's own time limit also bounds compilation; otherwise check_correctness keeps its deadline.
-                    deadline_s = (
-                        task_deadline_s(timeout, len(tests.inputs)) if task_limits.time_limit_s is not None else None
-                    )
-                    result, metadata = await check_correctness_in_sandbox(
-                        *task_args,
-                        num_tests=len(tests.inputs),
-                        provider=provider,
-                        config=self.config.sandbox_config,
-                        metadata=sandbox_metadata,
-                        memory_limit_mb=memory_limit_mb,
-                        deadline_s=deadline_s,
-                    )
+                result, metadata = await self._run_tests(body.ng_sandbox_access, grade)
             except SandboxVerificationError as e:
                 # The environment failed, not the policy: exclude the sample rather than score it.
                 LOG.warning("code_gen sandbox verification failed (%s): %s", e.failure_kind, e)
@@ -349,6 +344,80 @@ class CompCodingResourcesServer(SimpleResourcesServer):
             )
 
         return observe_programmatic_grading(_grade)
+
+    def _grader(
+        self,
+        code: str,
+        tests: UnitTests | AssertionTests,
+        *,
+        timeout: float,
+        memory_limit_mb: int | None,
+        task_limits: ResourceLimits,
+    ) -> Callable[..., Awaitable[tuple[list[bool | int], dict[str, Any] | None]]]:
+        """How to grade ``code`` against ``tests`` under the task's limits; call it with the sandbox to grade in
+        (``sandbox=``) or the provider of a fresh one (``provider=``, ``metadata=``)."""
+        if isinstance(tests, AssertionTests):
+            return functools.partial(
+                check_assertions_in_sandbox,
+                code,
+                tests.tests,
+                time_limit_s=timeout,
+                memory_limit_mb=memory_limit_mb,
+                config=self.config.sandbox_config,
+            )
+        # A task's own time limit also bounds compilation; otherwise check_correctness keeps its deadline.
+        deadline_s = task_deadline_s(timeout, len(tests.inputs)) if task_limits.time_limit_s is not None else None
+        return functools.partial(
+            check_correctness_in_sandbox,
+            {"input_output": tests.model_dump_json()},  # sample
+            code,  # generation
+            timeout,
+            self.config.debug,
+            num_tests=len(tests.inputs),
+            config=self.config.sandbox_config,
+            memory_limit_mb=memory_limit_mb,
+            deadline_s=deadline_s,
+        )
+
+    async def _run_tests(
+        self,
+        access: SandboxAccess | None,
+        grade: Callable[..., Awaitable[tuple[list[bool | int], dict[str, Any] | None]]],
+    ) -> tuple[list[bool | int], dict[str, Any] | None]:
+        """Serialize grading in each borrowed sandbox, including retries of a dropped reply."""
+        if access is None:
+            raise HTTPException(
+                422,
+                "code_gen requires a verifier sandbox grant. Send saved answers to the Environment Server's /reverify.",
+            )
+        key = json.dumps(access.connection.model_dump(mode="json"), sort_keys=True)
+        lock = self._lent_sandbox_locks.setdefault(key, Lock())
+        async with lock:
+            return await self._run_tests_in_lent_sandbox(access, grade)
+
+    async def _run_tests_in_lent_sandbox(
+        self,
+        access: SandboxAccess,
+        grade: Callable[..., Awaitable[tuple[list[bool | int], dict[str, Any] | None]]],
+    ) -> tuple[list[bool | int], dict[str, Any] | None]:
+        """Borrow the lent sandbox, run the tests in it, and release the client; its owner stops it."""
+        try:
+            sandbox = await borrow(access)
+        except (ImportError, ValueError):
+            # A missing provider SDK or a provider block this server cannot resolve would mask every sample, and some
+            # providers (Enroot, Apptainer, bwrap) raise ValueError for a sandbox that is gone. Neither is the
+            # policy's failure: fail the request, which the Environment Server retries as an infrastructure failure.
+            raise
+        except Exception as e:
+            raise SandboxVerificationError(PROVIDER_UNAVAILABLE, f"borrowing the lent sandbox failed: {e!r}") from e
+        try:
+            return await grade(sandbox=sandbox)
+        finally:
+            # A failed release must not replace the grade or the error above it.
+            try:
+                await sandbox.disconnect()
+            except Exception:
+                LOG.warning("code_gen could not release its client of the lent sandbox", exc_info=True)
 
 
 if __name__ == "__main__":

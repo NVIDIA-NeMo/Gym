@@ -51,7 +51,13 @@ from nemo_gym.core.typed_exceptions import NgFailureEvent, failure_report_for
 from nemo_gym.sandbox.access import SandboxAccess
 from nemo_gym.sandbox.api import AsyncSandbox
 from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
-from nemo_gym.sandbox.providers.base import SandboxProviderOptionTypeError, SandboxSpec, SupportsSandboxSidecars
+from nemo_gym.sandbox.providers.base import (
+    SandboxProviderOptionTypeError,
+    SandboxSpec,
+    SupportsSandboxSidecars,
+    SupportsSandboxSnapshot,
+)
+from nemo_gym.sandbox.providers.local.provider import LocalProvider
 from nemo_gym.server_runtime._checkpoint.control import CheckpointMode
 from nemo_gym.server_runtime._checkpoint.environment import EnvironmentParticipant
 from nemo_gym.server_runtime._checkpoint.errors import ControlError
@@ -143,9 +149,15 @@ class AttemptSandboxEnvironmentServerConfig(BaseEnvironmentServerConfig):
     sandbox_provider: str | None = None
     sandbox_config: AttemptSandboxConfig | None = None
     verifier_sandbox: VerifierSandboxConfig | None = None
+    checkpoint_workspace: bool = Field(
+        default=False,
+        description="Snapshot the attempt workspace and rebind the restored agent to its fork on continuation.",
+    )
 
     @model_validator(mode="after")
     def _sandbox_provider_and_config_together(self) -> Self:
+        if self.checkpoint_workspace and self.sandbox_config is None:
+            raise ValueError("checkpoint_workspace requires an agent sandbox_config")
         if (self.sandbox_provider is None) != (self.sandbox_config is None):
             raise ValueError("set sandbox_provider and sandbox_config together, or neither")
         if self.verifier_sandbox is not None and self.sandbox_config is not None:
@@ -498,12 +510,12 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     deadline = asyncio.timeout(await self.episode_timeout_seconds(request))
                     async with deadline:
                         if self._checkpoint is not None:
-                            await self._checkpoint.claim(request.episode_id)
-                            self._checkpoint.begin(
+                            await self._checkpoint.admit(
                                 request.episode_id,
                                 request.task.model_dump(mode="json"),
                                 deadline,
                                 restart=self.checkpoint_mode_in_effect() == "restart_only",
+                                workspace_key=self.restored_workspace_key,
                             )
                             begun = True
                         response = await self.run(request, cleanup)
@@ -587,7 +599,9 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         mode = self.checkpoint_mode_in_effect()
         if mode not in _ENVIRONMENT_CHECKPOINT_MODES:
             raise ValueError(f"{type(self).__name__}.checkpoint_mode_in_effect() returned {mode!r}")
-        self._checkpoint = EnvironmentParticipant(mode=mode)
+        self._checkpoint = EnvironmentParticipant(
+            mode=mode, sandbox_owner=(lambda: self.sandboxes) if self.checkpoints_attempt_workspace else None
+        )
         install_server_participant(
             app,
             self._checkpoint,
@@ -662,6 +676,10 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
     def _recorded_episode_failure(self, request: EpisodeRequestT) -> NgFailureEvent | None:
         """A handled failure that this episode met outside ``run``; the episode fails with it when ``run`` returns."""
         return None
+
+    def restored_workspace_key(self, boundary: object) -> str:
+        """Identify the sandbox the saved protocol boundary assigns to this attempt."""
+        raise ControlError(f"{type(self).__name__} cannot recover a workspace from an episode boundary")
 
     def checkpoint_continuation(self, request: EpisodeRequestT) -> dict[str, JsonValue] | None:
         """Return the protocol state this attempt continues from a checkpoint, once, or ``None``."""
@@ -753,6 +771,12 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         return self.config if isinstance(self.config, AttemptSandboxEnvironmentServerConfig) else None
 
     @property
+    def checkpoints_attempt_workspace(self) -> bool:
+        """Whether the deployment checkpoints its Environment Server's attempt workspace."""
+        settings = self._attempt_sandbox_settings()
+        return settings is not None and settings.checkpoint_workspace
+
+    @property
     def starts_attempt_sandboxes(self) -> bool:
         """Whether this server owns an agent or verifier sandbox group for the attempt."""
         settings = self._attempt_sandbox_settings()
@@ -793,6 +817,9 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         super().check_sandbox_provider()
         if starts:
             self.sandboxes  # noqa: B018 - building the provider raises for a bad provider block
+
+        if self.checkpoints_attempt_workspace and not isinstance(self.sandboxes.provider, SupportsSandboxSnapshot):
+            raise ValueError("checkpoint_workspace requires a provider that can snapshot and restore a workspace")
 
     def plan_attempt_sandbox(
         self,
@@ -860,7 +887,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             return None
         declared = (verifier_group if settings.verifier_sandbox is not None else None) or group or SandboxGroupSpec()
         image, workdir = declared.image or config.image, declared.workdir or config.workdir
-        if image is None or workdir is None:
+        if (image is None or workdir is None) and not isinstance(self.sandboxes.provider, LocalProvider):
             missing = " or ".join(name for name, value in (("image", image), ("workdir", workdir)) if value is None)
             raise self._attempt_sandbox_refusal(
                 f"the attempt's sandbox group has no {missing}: set it in sandbox_config or declare it in the seed's "
@@ -874,6 +901,8 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     f"{resources_server} declares verifier_mode 'separate', whose group starts with no_network, but "
                     f"{error}"
                 ) from error
+        if self.checkpoints_attempt_workspace and declared.sidecars:
+            raise self._attempt_sandbox_refusal("checkpoint_workspace cannot restore mutable sidecar state")
         if declared.sidecars and not isinstance(self.sandboxes.provider, SupportsSandboxSidecars):
             raise self._attempt_sandbox_refusal(
                 "the seed's sandbox_group declares sidecars, which provider "
@@ -917,15 +946,9 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         """Plan the attempt's sandbox groups at seed (``plan_attempt_sandbox``) and start the agent's.
 
         Returns the plan, which the episode keeps for ``verifier_sandbox_access``, and the access this server lends.
-        Without a plan both are ``None``. The caller can still forward a Resources-owned sandbox.
-        This server deliberately marks episodes with a plan for restart before it starts the group. After a crash
-        they replay from input with a fresh group. Register ``stop_attempt_sandbox`` with the plan's key
-        in episode cleanup first.
-
-        SWE Resources Servers using ``CheckpointedSandboxSessionResourcesServer`` can export their task sandbox
-        through ``OwnedSandboxes`` and fork it on restore. Moving such a task to an Environment Server group gives
-        up that continuation until this lifecycle exports and restores its groups. A fork restores the main sandbox
-        with the saved spec's environment and starts each sidecar afresh from its image.
+        A deployment with checkpoint_workspace snapshots the workspace at the episode boundary and reconnects
+        the restored agent to its fork. Other attempts with a group replay from their original input.
+        Register stop_attempt_sandbox with the key before seeding so an interrupted start is cleaned up.
         """
         attempt = self.plan_attempt_sandbox(
             key=key,
@@ -941,7 +964,11 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         verifier_only = settings is not None and settings.verifier_sandbox is not None
         if verifier_only:
             self.check_verifier_only_agent(request)
-        await self.checkpoint_restart(request)
+        if self.checkpoints_attempt_workspace:
+            if self._checkpoint is not None:
+                self._checkpoint.track_sandbox(request.episode_id, key)
+        else:
+            await self.checkpoint_restart(request)
         if verifier_only:
             return attempt, None
         return attempt, await self.start_attempt_sandbox(request, attempt, stage="seed", prepare=prepare)
@@ -1014,7 +1041,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             if settings.sandbox_config is not None:
                 # A separately declared grader receives only its own environment and files. Agent provider options
                 # can include mounts or runtime settings specific to the harness.
-                config = config.model_copy(update={"env": {}, "provider_options": {}})
+                config = config.model_copy(update={"env": {}, "provider_options": {}, "entrypoint": None})
         key = attempt.verifier_key if for_verifier else attempt.key
         if for_verifier:
             # A separate verifier's group runs only the verifier, which needs no egress and no tool sidecars.
@@ -1038,17 +1065,29 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 },
                 files=group.files,
             )
-            spec = dataclasses.replace(spec, env=spec.env | group.env, sidecars=sidecars)
+            if group.minimum_memory_mib is not None and (spec.resources.memory_mib or 0) < group.minimum_memory_mib:
+                spec = dataclasses.replace(
+                    spec, resources=dataclasses.replace(spec.resources, memory_mib=group.minimum_memory_mib)
+                )
+            spec = dataclasses.replace(
+                spec,
+                env=spec.env | group.env,
+                entrypoint=config.entrypoint,
+                ports=() if for_verifier else tuple(config.ports),
+                sidecars=sidecars,
+            )
             sandbox = await self.sandboxes.create(key, spec)
             # Every borrower runs its commands in the working directory, and a provider need not create the one it
             # starts a sandbox with; where it does, this is a no-op.
-            made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
-            if made.error_type is not None or made.return_code != 0:
-                output = (made.stderr or made.stdout or "").strip()[:500]
-                raise RuntimeError(
-                    f"the working directory {workdir!r} could not be created "
-                    f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
-                )
+            if not isinstance(provider, LocalProvider):
+                assert workdir is not None
+                made = await sandbox.exec(f"mkdir -p {shlex.quote(workdir)}", cwd="/")
+                if made.error_type is not None or made.return_code != 0:
+                    output = (made.stderr or made.stdout or "").strip()[:500]
+                    raise RuntimeError(
+                        f"the working directory {workdir!r} could not be created "
+                        f"(return code {made.return_code}, {made.error_type or 'no error type'}): {output}"
+                    )
             access = await self.sandboxes.access(key, workdir=workdir)
         except Exception as error:
             raise dependency_failure(

@@ -225,7 +225,7 @@ def body(**fields) -> NeMoGymResponseCreateParamsNonStreaming:
         ({"extra_args": ["--x"]}, seed(), "Prime Agent sessions do not support command, extra_args, or env overrides"),
         ({}, seed(user="nobody"), "Prime Agent does not support a SandboxAccess user override"),
         ({}, seed(workdir="/tmp"), "Prime Agent task workdir must be absolute and separate from its session storage"),
-        ({}, seed(borrowed=False), "Prime Agent requires sandbox_access or a configured sandbox_provider"),
+        ({}, seed(borrowed=False), "Prime Agent requires sandbox_access from the Environment Server"),
     ],
 )
 def test_unsupported_seeds_are_final_refusals(server, request_seed, reason):

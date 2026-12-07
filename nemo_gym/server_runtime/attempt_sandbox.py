@@ -8,7 +8,7 @@ declares the group's contents (``SandboxGroupSpec``) and where verification runs
 """
 
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -38,6 +38,8 @@ class AttemptSandboxConfig(SandboxConfig):
 
     image: str | None = None
     workdir: str | None = None
+    entrypoint: list[str] | None = None
+    ports: list[Annotated[int, Field(ge=1, le=65535)]] = Field(default_factory=list)
     ttl_s: int | float = Field(gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
@@ -130,6 +132,7 @@ class SandboxGroupSpec(BaseModel):
     image: str | None = None
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
+    minimum_memory_mib: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
     files: dict[str, str] = Field(default_factory=dict)
     sidecars: list[SandboxGroupSidecar] = Field(default_factory=list)
     prepare: bool = False
@@ -146,8 +149,7 @@ class SandboxGroupSpec(BaseModel):
 class AttemptSandbox(BaseModel):
     """One attempt's sandbox groups as their Environment Server tracks them.
 
-    An episode that holds one is a restart (see ``BaseEnvironmentServer.seed_attempt_sandbox``), so no checkpoint
-    exports it, nor the declared files and environment variables in ``group``.
+    The local provider can allocate a host directory for the attempt without an image or an explicit workdir.
 
     Attributes:
         key: The agent's group's key in the server's ``OwnedSandboxes``, unique to the attempt; a separate verifier's
@@ -164,8 +166,8 @@ class AttemptSandbox(BaseModel):
     verifier_mode: VerifierMode = "none"
     group: SandboxGroupSpec | None = None
     verifier_group: SandboxGroupSpec | None = None
-    image: str
-    workdir: str
+    image: str | None
+    workdir: str | None
 
     @property
     def verifier_key(self) -> str:

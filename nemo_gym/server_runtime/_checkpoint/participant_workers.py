@@ -433,6 +433,7 @@ class CoordinatedServerParticipant(CoordinatedParticipant[PrepareReport]):
             for record in self.restored.values()
             if scope is None or next_attempt(record.episode_id) in scope
         ]
+        await self._participant.retain_unclaimed(unclaimed, checkpoint_id=checkpoint_id)
         return records + unclaimed
 
     async def _one_copy_per_session(

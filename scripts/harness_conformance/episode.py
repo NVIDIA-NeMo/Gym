@@ -141,6 +141,14 @@ def _config(
         }
     if use_agent_sessions and mode["sandbox_backend"]:
         config["probe_sandbox"] = {mode["sandbox_backend"]: {"concurrency": 1}}
+        if mode["sandbox_backend"] == "local" and not settings["requires_sandbox"]:
+            # Dedicated task fixtures lend a preconfigured workspace. Other session probes use the real owner.
+            environment["sandbox_provider"] = "probe_sandbox"
+            environment["sandbox_config"] = {
+                "network": "inherit",
+                "workdir": str(directory / "workspace"),
+                "ttl_s": timeout + environment["cleanup_timeout_seconds"] + 1,
+            }
     return OmegaConf.to_container(OmegaConf.create(config), resolve=True, throw_on_missing=True)
 
 

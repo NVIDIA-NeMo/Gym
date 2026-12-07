@@ -3,29 +3,15 @@
 
 """OfficeQA document sandbox and trusted official verification using Gym contracts."""
 
-import asyncio
-from contextlib import asynccontextmanager
-from copy import deepcopy
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal
 
-from fastapi import FastAPI, Request
+from fastapi import Request
 from pydantic import ConfigDict, Field, JsonValue, ValidationError
 
-from nemo_gym.agents import restricted_network_policy, sandbox_server_url
 from nemo_gym.client import SESSION_ID_KEY
-from nemo_gym.config import ModelServerRef
 from nemo_gym.metrics import compute_pass_majority_metrics, highest_k_metrics
 from nemo_gym.models import ChatCompletionsConverter
-from nemo_gym.sandbox import (
-    AsyncSandbox,
-    DirectSandboxConnection,
-    SandboxAccess,
-    SandboxResources,
-    SandboxSpec,
-    create_provider,
-)
-from nemo_gym.sandbox.config import resolve_provider_config, resolve_provider_metadata
 from nemo_gym.server_runtime import (
     BaseResourcesServerConfig,
     BaseRunRequest,
@@ -40,6 +26,7 @@ from nemo_gym.server_runtime import (
     ResourcesSessionFences,
     ResourcesSessionLocks,
     ReverifyMode,
+    SandboxGroupSpec,
     SimpleResourcesServer,
 )
 from nemo_gym.verification import VerifierFixture
@@ -66,11 +53,7 @@ class OfficeQAResourcesServerConfig(BaseResourcesServerConfig):
 
     workspace_root: str
     numeric_tolerance: float = Field(default=0.0, ge=0, le=1)
-    sandbox_provider: str = "sandbox"
-    sandbox_config: dict[str, JsonValue] = Field(default_factory=dict)
-    model_server: ModelServerRef | None = None
     network_access: Literal["model_only", "inherit"] = "model_only"
-    sandbox_stop_timeout: float = Field(default=60, gt=0, allow_inf_nan=False)
     REVERIFY_MODE = ReverifyMode.STATELESS
 
 
@@ -102,39 +85,18 @@ class OfficeQAFixtureRequest(OfficeQAVerifyRequest):
     missing_reference: bool = Field(default=False, exclude=True)
 
 
-class _DocumentSession(NamedTuple):
-    request: ResourcesSeedSessionRequest
-    sandbox: AsyncSandbox
-    ready: bool = False
-
-
 class OfficeQAResourcesServer(SimpleResourcesServer):
-    """Own PDF-only sandboxes; existing Gym agents borrow them and return answers."""
+    """Validate the task identity and grade answers against the trusted document bundle."""
 
     config: OfficeQAResourcesServerConfig
 
     def model_post_init(self, context: object, /) -> None:
         super().model_post_init(context)
         if self.config.num_workers not in (None, 1):
-            raise ValueError("OfficeQA process-local sandboxes require num_workers=1")
-        self._sessions: dict[str, _DocumentSession] = {}
+            raise ValueError("OfficeQA process-local sessions require num_workers=1")
+        self._sessions: dict[str, ResourcesSeedSessionRequest] = {}
         self._locks = ResourcesSessionLocks()
         self._fences = ResourcesSessionFences(self.config.session_close_retry_window_seconds)
-
-    def setup_webserver(self) -> FastAPI:
-        app = super().setup_webserver()
-        parent_lifespan = app.router.lifespan_context
-
-        @asynccontextmanager
-        async def lifespan(app: FastAPI):
-            try:
-                async with parent_lifespan(app) as state:
-                    yield state
-            finally:
-                await self.shutdown()
-
-        app.router.lifespan_context = lifespan
-        return app
 
     def _task(self, body: TaskData) -> OfficeQAProTask:
         root = Path(self.config.workspace_root).expanduser().resolve()
@@ -143,29 +105,8 @@ class OfficeQAResourcesServer(SimpleResourcesServer):
             raise ResourcesSeedRejectedError("Task identity differs from the trusted OfficeQA bundle")
         return task
 
-    async def _create_sandbox(self) -> tuple[AsyncSandbox, SandboxSpec]:
-        global_config = self.server_client.global_config_dict
-        provider_config = resolve_provider_config(self.config.sandbox_provider, global_config)
-        values = deepcopy(self.config.sandbox_config)
-        values["resources"] = SandboxResources.from_mapping(values.get("resources", {}))
-        values["metadata"] = resolve_provider_metadata(self.config.sandbox_provider, global_config) | values.get(
-            "metadata", {}
-        )
-        if self.config.network_access == "model_only":
-            if self.config.model_server is None:
-                raise ValueError("OfficeQA model_only networking requires model_server")
-            options = values.setdefault("provider_options", {})
-            options["network_policy"] = restricted_network_policy(
-                next(iter(provider_config)),
-                [sandbox_server_url(self.config.model_server.name, require_reachable=True)],
-            )
-        spec = SandboxSpec(**values)
-        if spec.image is None or not spec.ttl_s or spec.workdir != "/workspace/task":
-            raise ValueError("OfficeQA needs a document image, a finite sandbox TTL and /workspace/task workdir")
-        return AsyncSandbox(create_provider(provider_config)), spec
-
     async def seed_session(self, request: Request, body: ResourcesSeedSessionRequest) -> ResourcesSeedSessionResponse:
-        """Seed the existing resource-session contract, returning borrower access."""
+        """Validate the task before the Environment Server allocates its document sandbox."""
         try:
             task = TaskData.model_validate(body.task_data)
         except ValidationError as error:
@@ -178,39 +119,12 @@ class OfficeQAResourcesServer(SimpleResourcesServer):
         async with self._locks.locked(session_id):
             self._fences.raise_if_fenced(session_id)
             existing = self._sessions.get(session_id)
-            if existing is not None:
-                if existing.request != body:
-                    raise ResourcesSessionConflictError(
-                        "OfficeQA resources session is bound to another episode or task"
-                    )
-                if not existing.ready:
-                    raise RuntimeError("OfficeQA resources session is not ready; close it before retrying setup")
-                sandbox = existing.sandbox
-            else:
-                sandbox, spec = await self._create_sandbox()
-                # Retain ownership before start: a failed release remains retryable by /close_session.
-                self._sessions[session_id] = _DocumentSession(body.model_copy(deep=True), sandbox)
-                try:
-                    await sandbox.start(spec)
-                except BaseException:
-                    await self._stop_session(session_id)
-                    raise
-                self._sessions[session_id] = self._sessions[session_id]._replace(ready=True)
+            if existing is not None and existing != body:
+                raise ResourcesSessionConflictError("OfficeQA resources session is bound to another episode or task")
+            self._sessions[session_id] = body.model_copy(deep=True)
             return ResourcesSeedSessionResponse(
-                resources_session_id=session_id,
-                sandbox_access=SandboxAccess(
-                    connection=DirectSandboxConnection(
-                        provider_config_ref=self.config.sandbox_provider, descriptor=await sandbox.serialize()
-                    ),
-                    workdir="/workspace/task",
-                ),
+                resources_session_id=session_id, sandbox_group=SandboxGroupSpec(workdir="/workspace/task")
             )
-
-    async def _stop_session(self, session_id: str) -> None:
-        session = self._sessions.get(session_id)
-        if session is not None:
-            await session.sandbox.stop(timeout_s=self.config.sandbox_stop_timeout)
-            self._sessions.pop(session_id)
 
     async def close_resources_session(
         self, request: Request, body: ResourcesCloseSessionRequest
@@ -221,22 +135,13 @@ class OfficeQAResourcesServer(SimpleResourcesServer):
             closed = self._fences.get(session_id)
             session = self._sessions.get(session_id)
             if (closed is not None and closed != body.episode_id) or (
-                session is not None and session.request.episode_id != body.episode_id
+                session is not None and session.episode_id != body.episode_id
             ):
                 raise ResourcesSessionConflictError("EpisodeId differs from the OfficeQA resources session")
-            await self._stop_session(session_id)
+            self._sessions.pop(session_id, None)
             self._fences.fence(session_id, body.episode_id)
             request.session.pop(SESSION_ID_KEY, None)
             return ResourcesCloseSessionResponse(resources_session_id=session_id)
-
-    async def shutdown(self) -> None:
-        """Stop every remaining sandbox when the server exits."""
-        results = await asyncio.gather(
-            *(self._stop_session(session_id) for session_id in list(self._sessions)), return_exceptions=True
-        )
-        failures = [result for result in results if isinstance(result, BaseException)]
-        if failures:
-            raise BaseExceptionGroup("OfficeQA sandbox shutdown failed", failures)
 
     async def verify(self, request: Request, body: OfficeQAVerifyRequest) -> OfficeQAVerifyResponse:
         """Grade the final assistant message using only the host-side expected answer."""

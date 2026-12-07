@@ -1,8 +1,7 @@
 # CrewAI Agent
 
 This adapter runs a [CrewAI](https://github.com/crewAIInc/crewAI) crew as a Gym harness, one crew turn per agent
-session, inside the episode's task sandbox. The sandbox is the one the Resources Server lends the session, which the
-adapter never stops, or, when it lends none and `sandbox_provider` is set, one the adapter starts and stops itself. At
+session, inside the workspace the Environment Server lends to the episode. At
 seed the Agent Server installs a private Python runtime with CrewAI in the sandbox; the activation runs
 [`sandbox_runner.py`](sandbox_runner.py) there under Gym's process supervisor. The crew's tools are a shell in the
 task's working directory and the tools of the episode's MCP grants, and its model is the Gym Model Server.
@@ -81,7 +80,7 @@ gym eval run --no-serve --config run.yaml --allow-unsupported-pairing \
 
 Swapping the benchmark changes configuration only. This composition runs
 [`example_single_tool_call`](../../resources_servers/example_single_tool_call/README.md) with its tools exposed over
-MCP. That benchmark lends no sandbox, so the agent starts its own from `sandbox_provider`, here a Docker container:
+MCP. The Environment Server creates a Docker container for the agent and closes it after the episode.
 
 ```yaml
 config_paths:
@@ -111,14 +110,12 @@ example_single_tool_call_single_agent_turn:
         type: responses_api_agents
         name: crewai_agent
       resources_tool_transports: [mcp]
-
-crewai_agent:
-  responses_api_agents:
-    crewai_agent:
       sandbox_provider: sandbox
       sandbox_config:
         image: python:3.13-slim
         workdir: /workspace
+        network: inherit
+        ttl_s: 25200
 ```
 
 ```bash
@@ -130,9 +127,9 @@ gym eval run --no-serve --config run.yaml --agent crewai_agent \
 
 | Call | What the adapter does |
 | --- | --- |
-| Seed (`/v1/agent_sessions`) | Connects to the lent sandbox, or starts its own from `sandbox_config`, then installs the CrewAI runtime unless one with the same key is already there, and stages the runner's files. A failed install releases a lent sandbox and stops the agent's own. |
+| Seed (`/v1/agent_sessions`) | Connects to the lent sandbox, then installs the CrewAI runtime unless one with the same key is already there, and stages the runner's files. A failed install disconnects the session. |
 | Activation (`/ng-rollout/<capture key>/v1/responses`) | Uploads the activation's input to `/tmp/nemo-gym-crewai-sessions/<id>`, outside the task directory, and runs the runner under Gym's process supervisor with the run's deadline. The runner builds one CrewAI agent and one task and runs `Crew.akickoff()` once. Identical retries join the same run; a different request answers 409. |
-| Close (`/v1/agent_sessions/close`) | Stops the runner through the supervisor, which reports when the runner's process group is gone, reads the runner's report, removes the session directory, then disconnects from a lent sandbox or stops its own. Returns the observations. |
+| Close (`/v1/agent_sessions/close`) | Stops the runner through the supervisor, which reports when the runner's process group is gone, reads the runner's report, removes the session directory, then disconnects from the workspace. Returns the observations. |
 
 The supervisor sends the runner `SIGTERM` at the deadline, on close and on a rollout stop. The runner then cancels the
 crew's calls in flight, kills a running shell command, and writes its report before it exits.
@@ -181,8 +178,8 @@ Tool results reach the model whole, the shell's within `shell_max_output_bytes`:
 `use_better_compaction`, which would move a large result to a temporary file and give the model an extra tool to read
 it.
 
-Seeds the adapter cannot serve answer 422: a required grant other than `mcp`, no lent sandbox and no
-`sandbox_provider`, a sandbox connection other than `direct`, a relative `workdir` (lent or in `sandbox_config`), a
+Seeds the adapter cannot serve answer 422: a required grant other than `mcp`, a missing sandbox grant,
+a sandbox connection other than `direct`, a relative work directory, a
 `SandboxAccess.user` override, and a loopback model URL for a remote sandbox provider.
 Activations that ask for tools the grants cannot provide answer 422: tool names that collide (with `shell` or with each
 other) after CrewAI sanitizes them, and request tools that no grant serves. A required MCP grant that does not list its
@@ -256,11 +253,9 @@ every call that carried the session header to the invocation, including failed a
 | `shell_timeout_seconds` | 600 | Deadline for one command. |
 | `shell_max_output_bytes` | 30000 | Command output shown to the model. |
 | `mcp_timeout_seconds` | 300 | Deadline for one MCP listing or call. |
-| `concurrency` | 16 | Crews running at once. Keep it at least the Environment Server's `max_concurrent_episodes`: a seeded session that waits for a slot holds its sandbox outside `timeout`, and the `ttl_s` of an agent-owned sandbox does not cover the wait. |
-| `sandbox_provider` | `null` | Provider block for the agent's own sandbox, used only when the Environment Server lends none. |
-| `sandbox_config` | `{}` | `SandboxSpec` fields for that sandbox; `workdir` defaults to `/app`, `ttl_s` to `sandbox_install_timeout_seconds` plus `timeout` plus 600. |
+| `concurrency` | 16 | Crews running at once. Keep it at least the Environment Server's `max_concurrent_episodes`: a seeded session that waits for a slot holds its sandbox outside `timeout`, and the Environment Server must allow for that wait in its workspace lifetime. |
 | `sandbox_install_timeout_seconds` | 900 | Time limit for installing the runtime at seed. |
-| `network_access` | `inherit` | Egress of the agent's own sandbox: `inherit` (the provider's network), `model_only` (the model server's host) or `model_and_tools` (also each MCP grant's host), applied through `restrict_sandbox_network`. A seed that lends a sandbox refuses any other value than `inherit`, and so does a provider without network policies. The runtime is uploaded from the Agent Server, so a restricted sandbox still gets it. |
+| `network_access` | `inherit` | The Environment Server configures egress using `sandbox_config.network`. |
 | `session_close_timeout_seconds` | 60 | Budget for each close step. |
 
 ## Limitations
@@ -286,7 +281,7 @@ stub Model Server, real `bash` through the local sandbox provider, and a real st
 tests run on Linux only, because Gym's process supervisor needs it; so do the kill tests, because macOS's bash 3.2
 sometimes leaves a subshell of a killed process group running.
 
-The harness conformance probes give the agent its own local sandbox through `sandbox_provider` and run on Linux:
+The harness conformance probes run the agent in a local workspace lent by the Environment Server and run on Linux:
 
 ```bash
 python scripts/run_harness_conformance.py --harness crewai --output <new directory>

@@ -58,6 +58,7 @@ class SingleAgentTurnLegacyEnvironmentServer(SingleAgentTurnEnvironmentServer):
         # cleanups finish at shutdown.
         self.setup_environment_checkpoint(app)
         self.setup_shutdown_sweep(app)
+        self.register_reverification(app)
         app.post("/run")(self.run_legacy)
         app.post("/aggregate_metrics")(self.aggregate_metrics)
         return app

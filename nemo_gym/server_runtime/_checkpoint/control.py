@@ -500,6 +500,9 @@ class CheckpointParticipant(ABC):
         """
         return self.export_records(episode_ids)
 
+    async def retain_unclaimed(self, records: list[CheckpointRecord], *, checkpoint_id: str) -> None:
+        """Keep external state referenced by restored records carried into another checkpoint."""
+
     async def install(self, records: list[CheckpointRecord], scope: list[EpisodeId]) -> None:
         """Install for a restore.
         ``scope`` is every episode the restore continues, including ones this participant has no record of,

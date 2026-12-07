@@ -123,6 +123,7 @@ from nemo_gym.sandbox.providers.base import (
     SupportsSandboxSnapshot,
     provider_capabilities,
 )
+from nemo_gym.sandbox.providers.local.provider import LocalProvider
 from nemo_gym.sandbox.providers.registry import create_provider
 from nemo_gym.server_runtime._checkpoint.settings import checkpoint_settings
 from nemo_gym.utils.network_policy import reachable_host
@@ -1034,7 +1035,7 @@ class OwnedSandboxes:
         if not self._pending:
             self._none_pending.set()
 
-    async def access(self, key: str, *, workdir: str, provider_config_ref: str | None = None) -> SandboxAccess:
+    async def access(self, key: str, *, workdir: str | None, provider_config_ref: str | None = None) -> SandboxAccess:
         """Access to ``key``'s current sandbox for a borrower, such as an agent that runs a harness in it.
 
         A restore rebuilds the sandbox from its snapshot under a new id, so a borrower that kept an older access must
@@ -1056,6 +1057,12 @@ class OwnedSandboxes:
         provider_config_ref = provider_config_ref or self._provider_config_ref
         if provider_config_ref is None:
             raise ValueError("lending needs provider_config_ref: the borrower resolves the provider by that name")
+        if isinstance(self._provider, LocalProvider) and workdir == entry.spec.workdir:
+            sandbox_id = entry.sandbox.sandbox_id
+            assert sandbox_id is not None
+            workdir = str(self._provider.workspace_path(sandbox_id, workdir=workdir))
+        if workdir is None:
+            raise ValueError("lending needs the sandbox working directory")
         descriptor = await entry.sandbox.serialize(scope="operate")
         connection = DirectSandboxConnection(provider_config_ref=provider_config_ref, descriptor=descriptor)
         return SandboxAccess(connection=connection, workdir=workdir)
@@ -1417,6 +1424,18 @@ class OwnedSandboxes:
 
     # -- release ------------------------------------------------------------------------------------------------
 
+    async def retain_snapshots(self, checkpoint_id: str, snapshot_ids: Iterable[str]) -> None:
+        """Keep snapshots carried forward by a checkpoint taken before a restored episode resumed."""
+        ids = set(snapshot_ids)
+        if not ids:
+            return
+        if self._index is None:
+            raise RuntimeError("Retaining snapshots requires checkpoint.state_dir")
+        async with self._index.locked():
+            references = _SnapshotIndex(self._index.root.with_name(self._index.root.name + ".references"))
+            for snapshot_id in ids:
+                await asyncio.to_thread(references.mark, checkpoint_id, snapshot_id)
+
     async def delete_snapshots(self, kept: frozenset[str]) -> None:
         """Delete the snapshots of every checkpoint outside ``kept``; returns once every delete was tried.
 
@@ -1449,19 +1468,27 @@ class OwnedSandboxes:
         provider = self._provider
         if not isinstance(provider, SupportsSandboxSnapshot):
             return 0
+        references = _SnapshotIndex(index.root.with_name(index.root.name + ".references"))
+        referenced = await asyncio.to_thread(references.snapshot_ids)
+        pinned = {snapshot for owner, snapshots in referenced.items() if owner in kept for snapshot in snapshots}
         deleted = await asyncio.gather(
             *(
                 self._delete_snapshot(index, checkpoint_id, snapshot_id)
                 for checkpoint_id, snapshot_ids in dropped.items()
                 for snapshot_id in snapshot_ids
+                if snapshot_id not in pinned
             )
         )
         for checkpoint_id in dropped:
             await asyncio.to_thread(index.remove_if_empty, checkpoint_id)
         # Every dropped checkpoint's id, deleted or not: a delete that failed above is not tried again here.
         swept = await self._sweep_unindexed(
-            index, kept, {snapshot_id for ids in dropped.values() for snapshot_id in ids}
+            index, kept, pinned | {snapshot_id for ids in dropped.values() for snapshot_id in ids}
         )
+        for owner, snapshots in referenced.items():
+            if owner not in kept:
+                for snapshot_id in snapshots:
+                    await asyncio.to_thread(references.unmark, owner, snapshot_id)
         return deleted.count(False) + swept.count(False)
 
     async def _sweep_unindexed(self, index: _SnapshotIndex, kept: frozenset[str], indexed: set[str]) -> list[bool]:

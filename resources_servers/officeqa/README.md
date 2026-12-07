@@ -14,14 +14,13 @@ workspace IDs, UID, question, source revision and `expected_answer`.
 Keep this bundle on the driver, outside the document mount.
 
 `/seed_session` accepts Gym's resources-session request with these task fields
-and returns borrowed `SandboxAccess`. Agents work in `/workspace/task` and read
-PDFs from `/workspace/docs`. Configure the latter as a read-only mount containing
-only the prepared document store.
+and declares the working directory `/workspace/task`. The Environment Server
+creates the sandbox and lends it to the agent. Configure `/workspace/docs` as a
+read-only mount containing only the prepared PDF store.
 
-Session state is process-local: use one worker. Repeated seeding with the same
-request reuses the sandbox. `/close_session` is idempotent for the same episode;
-failed cleanup retains ownership so close can retry. Shutdown stops remaining
-sandboxes, and a finite provider TTL bounds leaks.
+Session state is process-local. Repeated seeds with the same identity return
+the same declaration, and close fences late seeds. The Environment Server
+releases the sandbox after the attempt.
 
 `network_access=model_only` (default) restricts egress to the model server.
 `network_access=inherit` uses the provider's network policy. The benchmark's

@@ -32,7 +32,7 @@ from sandbox_execution import (
 )
 
 from nemo_gym.core import VERIFIER_ERROR
-from nemo_gym.sandbox import SandboxExecResult, SandboxHandle
+from nemo_gym.sandbox import AsyncSandbox, SandboxExecResult, SandboxHandle, SandboxSpec
 from nemo_gym.verification import SandboxVerificationConfig, SandboxVerificationError
 
 
@@ -50,7 +50,9 @@ class _FakeProvider:
         self._result_json = result_json
         self.specs = []
         self.uploads = []
+        self.files = {}
         self.execs = []
+        self.envs = []
         self.closed = 0
 
     async def create(self, spec):
@@ -59,9 +61,11 @@ class _FakeProvider:
 
     async def upload_file(self, handle, source_path, target_path):
         self.uploads.append(target_path)
+        self.files[target_path] = Path(source_path).read_text()
 
     async def exec(self, handle, command, *, cwd=None, env=None, timeout_s=None, user=None):
         self.execs.append((command, timeout_s))
+        self.envs.append(env)
         return SandboxExecResult(stdout="", stderr="", return_code=0)
 
     async def download_file(self, handle, source_path, target_path):
@@ -74,8 +78,24 @@ class _FakeProvider:
         pass
 
 
+async def _in_test_workspace(grade, *args, provider, config, metadata=None, **kwargs):
+    # These unit tests own their fixture workspace. Production code receives the Environment Server's grant.
+    spec = SandboxSpec(
+        image=config.image,
+        resources=config.resources,
+        env=config.env,
+        metadata=metadata or {},
+        provider_options=config.provider_options,
+        ttl_s=600,
+    )
+    async with AsyncSandbox(provider, spec) as sandbox:
+        await sandbox.start()
+        return await grade(*args, config=config, sandbox=sandbox, **kwargs)
+
+
 async def _grade(provider, config=None, generation=_SQUARE, **kwargs):
-    return await check_correctness_in_sandbox(
+    return await _in_test_workspace(
+        check_correctness_in_sandbox,
         _SAMPLE,
         generation,
         3,
@@ -97,7 +117,7 @@ class TestSandboxLifecycle:
         (spec,) = provider.specs
         assert spec.image == "code-gen-verifier:test"
         assert spec.resources.cpu == 1
-        assert spec.env["OMP_NUM_THREADS"] == "1"
+        assert any(env and env.get("OMP_NUM_THREADS") == "1" for env in provider.envs)
         assert spec.metadata == {"benchmark": "code-gen"}
         # Each verification gets its own directory under the default work dir.
         call_dir = provider.uploads[0].removeprefix("/tmp/code_gen_verify/").split("/")[0]
@@ -112,10 +132,9 @@ class TestSandboxLifecycle:
             f"/tmp/code_gen_verify/{call_dir}/request.json",
         }
         # check_correctness allows (timeout + 1) * num_tests + 5 seconds; the runner gets that plus overhead.
-        (command, timeout_s), *_ = provider.execs
+        command, timeout_s = next((cmd, t) for cmd, t in provider.execs if "sandbox_runner.py" in cmd)
         assert "sandbox_runner.py request.json result.json" in command
         assert timeout_s == exec_timeout_s(3, 2) == (3 + 1) * 2 + 5 + 60
-        assert spec.ttl_s > spec.ready_timeout_s + timeout_s
         assert provider.closed == 1
 
     async def test_task_limits_reach_the_runner(self) -> None:
@@ -124,17 +143,17 @@ class TestSandboxLifecycle:
         await _grade(provider, config=config, memory_limit_mb=512, deadline_s=task_deadline_s(3, 2))
 
         (spec,) = provider.specs
-        request = json.loads(next(text for path, text in spec.files.items() if path.endswith("/request.json")))
+        request = json.loads(next(text for path, text in provider.files.items() if path.endswith("/request.json")))
         assert (request["memory_limit_mb"], request["deadline_s"]) == (512, 3 + (3 + 1) * 2 + 5)
         # The sandbox grows to hold the task's limit plus the runner and harness.
-        assert spec.resources.memory_mib == 512 + 2048
-        (_, timeout_s), *_ = provider.execs
+        _, timeout_s = next((cmd, t) for cmd, t in provider.execs if "sandbox_runner.py" in cmd)
         assert timeout_s == request["deadline_s"] + 60
 
     async def test_assertion_tests_reach_the_runner(self) -> None:
         provider = _FakeProvider(result_json='{"result": [true], "metadata": null}')
         config = SandboxVerificationConfig(image="code-gen-verifier:test", resources={"cpu": 1})
-        result, _ = await check_assertions_in_sandbox(
+        result, _ = await _in_test_workspace(
+            check_assertions_in_sandbox,
             "def f(x):\n    return x",
             ["assert f(1) == 1"],
             time_limit_s=2,
@@ -146,7 +165,7 @@ class TestSandboxLifecycle:
 
         assert result == [True]
         (spec,) = provider.specs
-        request = json.loads(next(text for path, text in spec.files.items() if path.endswith("/request.json")))
+        request = json.loads(next(text for path, text in provider.files.items() if path.endswith("/request.json")))
         assert request == {
             "format": "assertions",
             "generation": "def f(x):\n    return x",
@@ -155,8 +174,7 @@ class TestSandboxLifecycle:
             "memory_limit_mb": 256,
             "deadline_s": 2 + 5,
         }
-        assert spec.resources.memory_mib == 256 + 2048
-        (_, timeout_s), *_ = provider.execs
+        _, timeout_s = next((cmd, t) for cmd, t in provider.execs if "sandbox_runner.py" in cmd)
         assert timeout_s == request["deadline_s"] + 60
 
     async def test_malformed_result_is_verifier_error(self) -> None:
@@ -165,6 +183,77 @@ class TestSandboxLifecycle:
             await _grade(provider)
         assert info.value.failure_kind == VERIFIER_ERROR
         assert provider.closed == 1
+
+
+class TestHeldSandbox:
+    """Grading in a sandbox the caller holds, such as the one lent to /verify."""
+
+    async def _grade_in(self, provider, config: SandboxVerificationConfig | None = None, **kwargs):
+        sandbox = AsyncSandbox(provider)
+        await sandbox.start(SandboxSpec(image="code-gen-verifier:test"))
+        result = await check_correctness_in_sandbox(
+            _SAMPLE,
+            _SQUARE,
+            3,
+            False,
+            num_tests=2,
+            sandbox=sandbox,
+            config=config or SandboxVerificationConfig(resources={"cpu": 2}),
+            **kwargs,
+        )
+        return sandbox, result
+
+    async def test_runs_in_the_held_sandbox_and_leaves_it_running(self) -> None:
+        provider = _FakeProvider()
+        sandbox, (result, _) = await self._grade_in(provider)
+
+        assert result == [True, True]
+        # Only the sandbox the caller started; the grade starts none and stops none.
+        assert len(provider.specs) == 1 and provider.closed == 0
+        call_dir = provider.uploads[0].removeprefix("/tmp/code_gen_verify/").split("/")[0]
+        assert f"/tmp/code_gen_verify/{call_dir}/request.json" in provider.uploads
+        runner = next(i for i, (command, _) in enumerate(provider.execs) if "sandbox_runner.py" in command)
+        assert provider.execs[runner][1] == exec_timeout_s(3, 2)
+        # The thread caps a fresh sandbox of the same resources would get.
+        assert provider.envs[runner]["OMP_NUM_THREADS"] == "2"
+        await sandbox.stop()
+
+    async def test_the_configured_env_and_python_reach_the_runner_in_a_held_sandbox(self) -> None:
+        provider = _FakeProvider()
+        config = SandboxVerificationConfig(
+            resources={"cpu": 2}, env={"CODE_GEN_FLAG": "1", "OMP_NUM_THREADS": "4"}, python="/opt/venv/bin/python"
+        )
+        sandbox, (result, _) = await self._grade_in(provider, config)
+
+        assert result == [True, True]
+        runner = next(i for i, (command, _) in enumerate(provider.execs) if "sandbox_runner.py" in command)
+        assert "/opt/venv/bin/python sandbox_runner.py" in provider.execs[runner][0]
+        # config.env reaches the runner as it would a fresh sandbox's, and wins over the thread caps.
+        assert provider.envs[runner]["CODE_GEN_FLAG"] == "1"
+        assert provider.envs[runner]["OMP_NUM_THREADS"] == "4"
+        assert provider.envs[runner]["OPENBLAS_NUM_THREADS"] == "2"
+        await sandbox.stop()
+
+    async def test_real_runner_in_a_held_local_sandbox(self, tmp_path: Path) -> None:
+        sandbox = AsyncSandbox({"local": {}})
+        await sandbox.start(SandboxSpec())
+        try:
+            result, metadata = await check_correctness_in_sandbox(
+                _SAMPLE,
+                _SQUARE,
+                3,
+                False,
+                num_tests=2,
+                sandbox=sandbox,
+                config=SandboxVerificationConfig(python=sys.executable),
+                work_dir=str(tmp_path / "work"),
+            )
+            assert result == [True, True] and "execution time" in metadata
+            # The sandbox still runs commands after the grade: its owner stops it.
+            still_running = await sandbox.exec("true", timeout_s=30)
+            assert still_running.return_code == 0
+        finally:
+            await sandbox.stop()
 
 
 class TestLocalProvider:
@@ -194,7 +283,8 @@ class TestLocalProvider:
     async def test_fractional_time_limits(self, tmp_path: Path) -> None:
         slow = "import time\ntime.sleep(0.7)\nn=int(input())\nprint(n*n)"
         for timeout, expected in [(0.5, [-3]), (1.5, [True, True])]:
-            result, _ = await check_correctness_in_sandbox(
+            result, _ = await _in_test_workspace(
+                check_correctness_in_sandbox,
                 _SAMPLE,
                 slow,
                 timeout,
@@ -219,7 +309,8 @@ class TestLocalProvider:
         # Module-level code runs during compilation; it and the one call each take half the 2 s limit.
         sample = {"input_output": json.dumps({"inputs": ["3"], "outputs": ["9"], "fn_name": "square"})}
         generation = "import time\ntime.sleep(1)\n\n\ndef square(n):\n    time.sleep(1)\n    return n * n"
-        result, _ = await check_correctness_in_sandbox(
+        result, _ = await _in_test_workspace(
+            check_correctness_in_sandbox,
             sample,
             generation,
             2,
@@ -241,7 +332,8 @@ class TestLocalProvider:
             "io_ = json.loads(json.load(open('request.json'))['sample']['input_output'])\n"
             "print(dict(zip(io_['inputs'], io_['outputs']))[input() + '\\n'])"
         )
-        result, metadata = await check_correctness_in_sandbox(
+        result, metadata = await _in_test_workspace(
+            check_correctness_in_sandbox,
             sample,
             generation,
             3,
@@ -386,7 +478,8 @@ _STATEFUL_SOLUTION = (
     ],
 )
 async def test_assertions_run_as_written(tmp_path, provider, config, generation, tests, expected) -> None:
-    result, metadata = await check_assertions_in_sandbox(
+    result, metadata = await _in_test_workspace(
+        check_assertions_in_sandbox,
         generation,
         tests,
         time_limit_s=1,
@@ -405,7 +498,8 @@ async def test_assertion_fixture_compilation_is_outside_candidate_memory_budget(
     tmp_path, provider, config, memory_limit_mb
 ) -> None:
     table = ",".join(map(str, range(30_000)))
-    result, metadata = await check_assertions_in_sandbox(
+    result, metadata = await _in_test_workspace(
+        check_assertions_in_sandbox,
         "answer = 42",
         [f"table = [{table}]", "assert len(table) == 30000", "assert answer == 42"],
         time_limit_s=1,
@@ -449,7 +543,8 @@ def test_only_well_formed_assertion_results_are_accepted(results, metadata, ok) 
 @pytest.mark.parametrize("optimization", ["1", "2"])
 async def test_assertions_remain_active_in_optimized_sandbox(tmp_path, provider, config, optimization) -> None:
     config = config.model_copy(update={"env": {**config.env, "PYTHONOPTIMIZE": optimization}})
-    result, metadata = await check_assertions_in_sandbox(
+    result, metadata = await _in_test_workspace(
+        check_assertions_in_sandbox,
         "answer = 0",
         ["assert answer == 42"],
         time_limit_s=1,
@@ -467,7 +562,8 @@ async def test_assertions_remain_active_in_optimized_sandbox(tmp_path, provider,
 async def test_invalid_assertion_syntax_is_verifier_error(tmp_path, tests) -> None:
     # Syntax validation runs before Linux memory measurement, so this also works on macOS.
     with pytest.raises(SandboxVerificationError, match="Invalid assertion test at index") as info:
-        await check_assertions_in_sandbox(
+        await _in_test_workspace(
+            check_assertions_in_sandbox,
             "answer = 42",
             tests,
             time_limit_s=1,

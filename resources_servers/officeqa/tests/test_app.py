@@ -3,10 +3,8 @@
 
 """Trusted scoring and ownership through Gym's existing resource-session contract."""
 
-import asyncio
 import json
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 from omegaconf import OmegaConf
@@ -20,10 +18,8 @@ from nemo_gym.config import (
     TASK_INDEX_KEY_NAME,
     AggregateMetricsRequest,
     BaseServerConfig,
-    ModelServerRef,
 )
 from nemo_gym.core import EpisodeId, TaskId
-from nemo_gym.sandbox import SandboxSpec
 from nemo_gym.server_runtime import (
     ResourcesCloseSessionRequest,
     ResourcesSeedRejectedError,
@@ -147,26 +143,14 @@ async def test_result_is_mean_accuracy(
     assert sorted(task["mean/reward"] for task in result.group_level_metrics) == pytest.approx(sorted(task_means))
 
 
-@pytest.fixture
-def sandbox(server, monkeypatch):
-    sandbox = AsyncMock()
-    sandbox.serialize.return_value = {"sandbox_id": "synthetic-sandbox"}
-    monkeypatch.setattr(
-        server,
-        "_create_sandbox",
-        AsyncMock(return_value=(sandbox, SandboxSpec(image="synthetic", workdir="/workspace/task", ttl_s=180))),
-    )
-    return sandbox
-
-
 @pytest.mark.asyncio
-async def test_seed_validates_identity_and_reuses_the_existing_sandbox(server, sandbox):
+async def test_seed_validates_identity_and_declares_the_document_workspace(server):
     body = seed_body()
     first = await server.seed_session(http_request(), body)
     again = await server.seed_session(http_request(), body)
     assert first == again
-    assert first.sandbox_access.connection.descriptor == {"sandbox_id": "synthetic-sandbox"}
-    sandbox.start.assert_awaited_once()
+    assert first.sandbox_access is None
+    assert first.sandbox_group.workdir == "/workspace/task"
     changed = body.model_copy(update={"task_data": body.task_data | {"workspace_id": "workspace_" + "1" * 24}})
     with pytest.raises(ValueError, match="identity"):
         await server.seed_session(http_request(), changed)
@@ -175,84 +159,10 @@ async def test_seed_validates_identity_and_reuses_the_existing_sandbox(server, s
         await server.seed_session(http_request(), changed)
 
 
-@pytest.mark.asyncio
-async def test_close_failure_retains_ownership_for_a_retry(server, sandbox):
-    body = seed_body()
-    await server.seed_session(http_request(), body)
-    close = ResourcesCloseSessionRequest(resources_session_id=body.resources_session_id, episode_id=body.episode_id)
-    sandbox.stop.side_effect = [RuntimeError("synthetic stop failure"), None]
-    with pytest.raises(RuntimeError, match="stop failure"):
-        await server.close_resources_session(http_request(), close)
-    assert body.resources_session_id in server._sessions
-    await server.close_resources_session(http_request(), close)
-    await server.close_resources_session(http_request(), close)
-    assert not server._sessions and sandbox.stop.await_count == 2
-    with pytest.raises(ValueError, match="already closed"):
-        await server.seed_session(http_request(), body)
-
-
-@pytest.mark.asyncio
-async def test_failed_start_is_stopped_and_shutdown_releases_remaining_sandboxes(server, sandbox):
-    sandbox.start.side_effect = RuntimeError("synthetic startup failure")
-    with pytest.raises(RuntimeError, match="startup failure"):
-        await server.seed_session(http_request(), seed_body())
-    assert not server._sessions
-    sandbox.stop.assert_awaited_once()
-    sandbox.start.side_effect = None
-    await server.seed_session(http_request(), seed_body())
-    await server.shutdown()
-    assert not server._sessions and sandbox.stop.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_failed_start_and_release_cannot_return_access_on_reseed(server, sandbox):
-    body = seed_body()
-    sandbox.start.side_effect = RuntimeError("synthetic startup failure")
-    sandbox.stop.side_effect = [RuntimeError("synthetic release failure"), None]
-    with pytest.raises(RuntimeError, match="release failure"):
-        await server.seed_session(http_request(), body)
-    assert body.resources_session_id in server._sessions
-    with pytest.raises(RuntimeError, match="not ready"):
-        await server.seed_session(http_request(), body)
-    sandbox.serialize.assert_not_awaited()
-    sandbox.start.assert_awaited_once()
-    server._create_sandbox.assert_awaited_once()
-    close = ResourcesCloseSessionRequest(resources_session_id=body.resources_session_id, episode_id=body.episode_id)
-    await server.close_resources_session(http_request(), close)
-    assert not server._sessions and sandbox.stop.await_count == 2
-    with pytest.raises(ValueError, match="already closed"):
-        await server.seed_session(http_request(), body)
-
-
-def test_normal_http_resource_session_contract(server, sandbox):
+def test_normal_http_resource_session_contract(server):
     check_resources_session_contract(
         server.setup_webserver(), seed_body(), keeps_state=True, holds_state=server._sessions.__contains__
     )
-    assert sandbox.start.await_count == 2
-    assert sandbox.stop.await_count == 2
-
-
-@pytest.mark.asyncio
-async def test_concurrent_seed_and_close_cannot_leave_a_sandbox(server, sandbox):
-    body = seed_body()
-    close = ResourcesCloseSessionRequest(resources_session_id=body.resources_session_id, episode_id=body.episode_id)
-    started, release = asyncio.Event(), asyncio.Event()
-
-    async def start(spec):
-        started.set()
-        await release.wait()
-
-    sandbox.start.side_effect = start
-    seeding = asyncio.create_task(server.seed_session(http_request(), body))
-    await started.wait()
-    closing = asyncio.create_task(server.close_resources_session(http_request(), close))
-    await asyncio.sleep(0)
-    assert not closing.done()
-    release.set()
-    await asyncio.gather(seeding, closing)
-    assert not server._sessions
-    assert not server._locks._locks
-    sandbox.stop.assert_awaited_once_with(timeout_s=server.config.sandbox_stop_timeout)
 
 
 @pytest.mark.asyncio
@@ -392,41 +302,16 @@ def test_catalog_and_verification_require_the_same_fields(field: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["uid", "question", "source_revision"])
-async def test_seed_requires_provenance_before_starting_a_sandbox(server, sandbox, field: str) -> None:
+async def test_seed_requires_provenance_before_starting_a_sandbox(server, field: str) -> None:
     body = seed_body()
     body.task_data.pop(field)
     with pytest.raises(ResourcesSeedRejectedError, match=field):
         await server.seed_session(http_request(), body)
-    sandbox.start.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("network_access", [None, "inherit"])
-async def test_network_access_controls_the_sandbox_policy(server, monkeypatch, network_access: str | None) -> None:
-    server.server_client.global_config_dict = OmegaConf.create({"sandbox": {"opensandbox": {}}})
-    server.config.sandbox_config = {"image": "synthetic", "workdir": "/workspace/task", "ttl_s": 180}
-    server.config.model_server = ModelServerRef(type="responses_api_models", name="policy_model")
-    if network_access is not None:
-        server.config.network_access = network_access
-    endpoint = Mock(return_value="https://model.example.test:8000/v1")
-    monkeypatch.setattr(officeqa_app, "sandbox_server_url", endpoint)
-    monkeypatch.setattr(officeqa_app, "create_provider", Mock(return_value=Mock()))
-
-    _, spec = await server._create_sandbox()
-
-    if network_access == "inherit":
-        assert "network_policy" not in spec.provider_options
-        endpoint.assert_not_called()
-    else:
-        assert spec.provider_options["network_policy"] == {
-            "defaultAction": "deny",
-            "egress": [{"action": "allow", "target": "model.example.test"}],
-        }
-        endpoint.assert_called_once_with("policy_model", require_reachable=True)
+    assert not server._sessions
 
 
 @pytest.mark.parametrize("invalid", ["provenance", "task_id", "workspace_id"])
-def test_invalid_seed_returns_422_without_creating_a_sandbox(server, sandbox, invalid: str) -> None:
+def test_invalid_seed_returns_422_without_creating_a_sandbox(server, invalid: str) -> None:
     body = seed_body()
     if invalid == "provenance":
         body.task_data.pop("source_revision")
@@ -437,32 +322,25 @@ def test_invalid_seed_returns_422_without_creating_a_sandbox(server, sandbox, in
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         response = client.post("/seed_session", json=body.model_dump(mode="json"))
     assert response.status_code == 422
-    server._create_sandbox.assert_not_awaited()
     assert not server._sessions
 
 
-@pytest.mark.parametrize("failure", ["missing_reference", "corrupt_reference", "provider"])
-def test_seed_infrastructure_failures_remain_retryable(server, sandbox, failure: str) -> None:
+@pytest.mark.parametrize("failure", ["missing_reference", "corrupt_reference"])
+def test_seed_infrastructure_failures_remain_retryable(server, failure: str) -> None:
     body = seed_body()
     record = Path(server.config.workspace_root) / "tasks" / (body.task_data["task_id"] + ".json")
     if failure == "missing_reference":
         record.unlink()
-    elif failure == "corrupt_reference":
-        record.write_text("{}")
     else:
-        sandbox.start.side_effect = RuntimeError("provider unavailable")
+        record.write_text("{}")
     with TestClient(server.setup_webserver(), raise_server_exceptions=False) as client:
         response = client.post("/seed_session", json=body.model_dump(mode="json"))
     assert response.status_code == 500
     assert not server._sessions
-    if failure == "provider":
-        sandbox.stop.assert_awaited_once()
-    else:
-        server._create_sandbox.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_successful_session_cycles_release_inactive_locks(server, sandbox) -> None:
+async def test_successful_session_cycles_release_inactive_locks(server) -> None:
     for index in range(30):
         body = seed_body().model_copy(update={"resources_session_id": f"session-{index}"})
         await server.seed_session(http_request(), body)
@@ -472,4 +350,3 @@ async def test_successful_session_cycles_release_inactive_locks(server, sandbox)
         )
         assert not server._sessions
         assert not server._locks._locks
-    assert sandbox.start.await_count == sandbox.stop.await_count == 30

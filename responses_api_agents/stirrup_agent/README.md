@@ -8,8 +8,8 @@ It is benchmark-agnostic: the task prompt, the task tools and the sandbox come f
 
 Stirrup runs only in agent sessions, seeded by an environment server with these grants:
 
-- `sandbox_access`: the task sandbox, owned by the resources server. Without it, the agent starts its own sandbox from
-  `sandbox_provider` and `sandbox_config`. At seed, the agent uploads a Python runtime with the server's Stirrup
+- `sandbox_access` gives the session its workspace. Configure `sandbox_provider` and `sandbox_config` on the
+  Environment Server to have it create and release the workspace. At seed, the agent uploads a Python runtime with the server's Stirrup
   version, built on the agent's host, to a directory outside the working directory, and stages `sandbox_runner.py`
   with the modules it imports. The sandbox needs no network access or Python of its own.
 - At most one `direct_http` tool access: the resources server's routes and the session cookies. A request with `tools`

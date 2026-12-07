@@ -28,7 +28,7 @@ def runtime(tmp_path, monkeypatch) -> Path:
 
 @pytest.fixture
 async def lent_sandbox(tmp_path, monkeypatch):
-    """A running task sandbox owned by the test (the Resources Server's role), with a task file in its workdir."""
+    """The Environment Server's workspace grant, with a task file already in its workdir."""
     register_provider("lendable_local", LendableLocalProvider, override=True)
     monkeypatch.setattr(app, "get_global_config_dict", lambda: {"lender": {"lendable_local": {}}})
     # The lendable provider shares the host's network as the local one does.
@@ -40,7 +40,9 @@ async def lent_sandbox(tmp_path, monkeypatch):
     owner = AsyncSandbox(LendableLocalProvider())
     await owner.start(SandboxSpec(workdir=str(workdir)))
     access = SandboxAccess(
-        connection=DirectSandboxConnection(provider_config_ref="lender", descriptor=await owner.serialize()),
+        connection=DirectSandboxConnection(
+            provider_config_ref="lender", descriptor=await owner.serialize(scope="operate")
+        ),
         workdir=str(workdir),
         env={"TASK_VAR": "from-the-owner"},
     )
