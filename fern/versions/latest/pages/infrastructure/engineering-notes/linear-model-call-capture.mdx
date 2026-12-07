@@ -168,7 +168,7 @@ or refuse:
 |---|---|
 | ATIF export (`gym eval export atif`) | Restores each row from the run's blob directories: `+model_call_capture_dir`, or the saved config next to the rollouts file (the run's, for its failures sidecar). `gym_rollout_to_atif` on a referenced row raises and says how to restore it. |
 | Harness conformance bundle check | Restores each row (`--capture-dir`, or the saved config). `inspect_record` on a referenced row raises. |
-| Exporters (W&B, MLflow) | Their projection drops conversations; the listing keeps only the entries the projection still holds. |
+| Exporters (W&B, MLflow) | Their projection drops conversations but keeps `ng_agent_observations`, with its referenced images as `null`. The listing keeps only the entries the projection still holds and names each image's SHA-256, but the blobs are not uploaded, so `restore_row_media` on an exported row raises `RowMediaUnavailable` unless it is given the run's blob directories. With `inline`, those images are exported. |
 | Rollout health checks | Read no image data: they compare a referenced image by its SHA-256, as an inline one by its URL, so two conversations that open with different images stay apart. On the rows below, every health digest is equal before and after. |
 
 `delete_model_call_capture` needs `inline`, because the capture's blob directory holds the row's images.

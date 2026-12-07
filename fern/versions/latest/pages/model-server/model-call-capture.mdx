@@ -505,7 +505,9 @@ A run without a capture directory keeps them in `<rollouts stem>_blobs/` next to
 (`response`) and the task input stay inline. Restore a row with
 `nemo_gym.trajectory.restore_row_media(row, capture_dirs=[capture_dir], rollouts_dir=rollouts_file.parent)`;
 `nemo_gym.trajectory.row_media_dirs(rollouts_file)` finds both directories from the run's saved config. ATIF export
-and the harness conformance bundle check restore rows themselves. `delete_model_call_capture` needs `inline`.
+and the harness conformance bundle check restore rows themselves. Exporters (W&B, MLflow) send the observation
+records with those images as `null` and do not upload the blobs; use `inline` if the exported rows must carry the
+images. `delete_model_call_capture` needs `inline`.
 
 ## Keep token metadata once in a rollout
 
