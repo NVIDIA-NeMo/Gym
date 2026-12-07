@@ -17,6 +17,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from nemo_gym.core.evaluation_score import EvaluationScore
+
 
 _CaseKind = Literal["full_reward", "zero_reward", "malformed", "determinism"]
 _FixtureInvocation = Callable[[object, BaseModel], object | Awaitable[object]]
@@ -59,7 +61,7 @@ class VerifierFixtureCase(BaseModel):
 class VerifierFixtureResult:
     name: str
     kind: _CaseKind
-    observed_rewards: tuple[float, ...] = ()
+    observed_rewards: tuple[float | EvaluationScore, ...] = ()
 
 
 def load_verifier_fixture(path: str | Path) -> list[VerifierFixtureCase]:
@@ -105,7 +107,8 @@ async def _observe(
     *,
     expect_error: bool = False,
     reseed: bool = False,
-) -> float:
+    evaluation_only: bool = False,
+) -> float | EvaluationScore:
     if reseed and fixture.reseed is None:
         raise VerifierFixtureError("a seeded determinism case requires a reseed adapter")
     try:
@@ -131,6 +134,12 @@ async def _observe(
         if expect_error:
             raise
         raise VerifierFixtureError(f"Case '{case.name}' failed: {error}") from error
+    if evaluation_only:
+        reward = result.get("reward") if isinstance(result, Mapping) else getattr(result, "reward", result)
+        try:
+            return EvaluationScore.model_validate(reward)
+        except ValidationError as error:
+            raise VerifierFixtureError("Evaluation-only verifiers must return an explicit EvaluationScore") from error
     return _reward_from(result, case)
 
 

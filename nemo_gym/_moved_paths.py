@@ -205,6 +205,18 @@ def _names(new: str, since: str, names: str) -> dict[str, MovedPath]:
 
 # Old module path -> {old name -> new location}, for names split out of a module that still exists.
 MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
+    "nemo_gym.environment.manifest": {
+        **_names("nemo_gym.config.config_types", "0.8.0", "ConfigError Domain"),
+        **_names(
+            "nemo_gym.core.environment_manifest",
+            "0.8.0",
+            """
+            FiniteFloat GitRef License NonEmptyString PythonCallable Source
+            _BENCHMARK_REQUIRED_FIELDS _ManifestModel _PRIVATE_LICENSE_VALUES
+            _PROFILE_REQUIRED_FIELDS _profile_schema_conditions _validation_error
+            """,
+        ),
+    },
     "nemo_gym.server_runtime.owned_sandboxes": {
         "SandboxSessionCheckpointer": MovedPath(
             new="nemo_gym.server_runtime.owned_sandboxes:OwnedSandboxes", since="0.8.0"

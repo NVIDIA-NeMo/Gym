@@ -191,6 +191,7 @@ FORWARD_CONFIGURATION_REFUSALS_KEY_NAME = "forward_configuration_refusals"
 # name, Debian and Ubuntu's 127.0.1.1). Only a task-folder run sets it; every other config names its address itself.
 ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME = "absolute_ip_route_fallback"
 NEMO_GYM_RESERVED_TOP_LEVEL_KEYS = [
+    "evaluation_manifest_path",
     CONFIG_PATHS_KEY_NAME,
     FORWARD_CONFIGURATION_REFUSALS_KEY_NAME,
     ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME,

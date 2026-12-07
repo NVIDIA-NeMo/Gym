@@ -13,9 +13,11 @@ from typing import Any
 
 from nemo_gym import PARENT_DIR, component_search_roots
 from nemo_gym.config.config_types import ConfigError
-from nemo_gym.environment.manifest import load_manifest
+from nemo_gym.core.evaluation_score import EvaluationScore, is_evaluation_score
+from nemo_gym.environment.manifest import Reward, load_manifest
 from nemo_gym.environment.registry import EnvironmentCatalogEntry
 from nemo_gym.environment.validation import EnvironmentValidationReport, ResolvedComponent, validate_environment
+from nemo_gym.verification.evaluation_fixture import exercise_evaluation_fixture
 from nemo_gym.verification.verifier_fixture import (
     VerifierFixture,
     VerifierFixtureError,
@@ -38,8 +40,8 @@ class VerifierRunSpec:
     component_root: str
     server_dir: str
     bundled_component: bool
-    reward_range: tuple[float, float]
-    higher_is_better: bool
+    reward_range: tuple[float, float] | None
+    higher_is_better: bool | None
     determinism: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -58,7 +60,13 @@ class VerifierReport:
     cases: tuple[VerifierFixtureResult, ...]
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        for case in result["cases"]:
+            case["observed_rewards"] = tuple(
+                value.model_dump(mode="json") if isinstance(value, EvaluationScore) else value
+                for value in case["observed_rewards"]
+            )
+        return result
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "VerifierReport":
@@ -66,7 +74,10 @@ class VerifierReport:
             VerifierFixtureResult(
                 name=case["name"],
                 kind=case["kind"],
-                observed_rewards=tuple(case.get("observed_rewards", ())),
+                observed_rewards=tuple(
+                    EvaluationScore.model_validate(value) if is_evaluation_score(value) else value
+                    for value in case.get("observed_rewards", ())
+                ),
             )
             for case in value["cases"]
         )
@@ -205,8 +216,8 @@ def prepare_verifier_run(
         component_root=str(component_root),
         server_dir=str(server_dir),
         bundled_component=bundled_component,
-        reward_range=tuple(manifest.reward.range),
-        higher_is_better=manifest.reward.higher_is_better,
+        reward_range=tuple(manifest.reward.range) if isinstance(manifest.reward, Reward) else None,
+        higher_is_better=manifest.reward.higher_is_better if isinstance(manifest.reward, Reward) else None,
         determinism=manifest.determinism.value,
     )
 
@@ -225,13 +236,26 @@ async def exercise_verifier_run(spec: VerifierRunSpec, *, update_expected: bool 
         )
 
     try:
-        cases = await exercise_verifier_fixture(
-            fixture,
-            reward_range=spec.reward_range,
-            higher_is_better=spec.higher_is_better,
-            determinism=spec.determinism,
-            update_expected=update_expected,
-        )
+        if spec.reward_range is None:
+            from nemo_gym.environment.evaluation_contract import load_evaluation_contract
+            from nemo_gym.server_runtime.evaluation_contract import worker_score_contract
+
+            contract = load_evaluation_contract(spec.manifest_path)
+            token = worker_score_contract.set(contract)
+            try:
+                cases = await exercise_evaluation_fixture(
+                    fixture, determinism=spec.determinism, update_expected=update_expected
+                )
+            finally:
+                worker_score_contract.reset(token)
+        else:
+            cases = await exercise_verifier_fixture(
+                fixture,
+                reward_range=spec.reward_range,
+                higher_is_better=spec.higher_is_better,
+                determinism=spec.determinism,
+                update_expected=update_expected,
+            )
     except VerifierFixtureError as error:
         raise EnvironmentOnboardingError(f"Verifier fixture for {spec.kind} {spec.name!r} failed: {error}") from error
 
