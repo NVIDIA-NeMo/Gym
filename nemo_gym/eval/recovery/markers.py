@@ -80,6 +80,11 @@ GUARDED_DRIVER_FAILURE_KINDS = (
 )
 
 
+# Rollout-collection drivers that save each finished row and their own resume journal as they go, and check that
+# journal on ``resume_from_cache``. A requeue cuts them without a driver error, so they opt in by name.
+REQUEUE_RESUMABLE_DRIVERS = ("resources_servers.gdpval.multistage_orchestrator:run_rollout_collection",)
+
+
 def record_failure_kind(error: BaseException) -> None:
     """Leave the registered kind ``error`` carries in the failure file the driver step names, for the next guard.
 
