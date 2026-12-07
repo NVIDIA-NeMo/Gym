@@ -478,7 +478,7 @@ class SimpleAgent(SimpleResponsesAPIAgent):
             )
         except ValueError as error:
             raise AgentSeedRejectedError(f"A sandboxed Simple Agent cannot reach its model server: {error}") from error
-        if state.tool_access is not None:
+        if state.tool_access is not None and state.tool_access.sandbox_sidecar is None:
             try:
                 # Tool calls leave from the sandbox too, so the grant must name an address the sandbox reaches.
                 reachable_host(str(state.tool_access.base_url))
@@ -493,6 +493,17 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         state.sandbox_loop = SandboxLoop.borrowed(sandbox, workdir=access.workdir)
         state.model_server_endpoint = (model_host, model_port)
         try:
+            if state.tool_access is not None and state.tool_access.sandbox_sidecar is not None:
+                from nemo_gym.server_runtime.tool_sidecar import checked_tool_sidecar_host
+
+                try:
+                    await checked_tool_sidecar_host(
+                        sandbox, state.tool_access.sandbox_sidecar, str(state.tool_access.base_url)
+                    )
+                except (ValueError, NotImplementedError) as error:
+                    raise AgentSeedRejectedError(
+                        f"The sandboxed Simple Agent cannot use the tool sidecar: {error}"
+                    ) from error
             await state.sandbox_loop.install(timeout=self.config.sandbox_install_timeout_seconds)
         except BaseException as error:
             try:
@@ -520,6 +531,8 @@ class SimpleAgent(SimpleResponsesAPIAgent):
         if len(direct_accesses) > 1:
             raise AgentSeedRejectedError("Simple Agent supports at most one direct HTTP tool access per session")
         direct_access = direct_accesses[0] if direct_accesses else None
+        if direct_access is not None and direct_access.sandbox_sidecar is not None and body.sandbox_access is None:
+            raise AgentSeedRejectedError("A tool sidecar grant requires its lent sandbox")
         return SimpleAgentSessionState(
             request=body,
             tool_access=direct_access,
