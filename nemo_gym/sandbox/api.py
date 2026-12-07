@@ -1214,6 +1214,10 @@ class AsyncSandboxSidecar:
         """Download one file from the sidecar's filesystem."""
         await self._provider.download_sidecar_file(self._handle, self.name, remote_path, Path(local_path))
 
+    async def upload(self, local_path: Path | str, remote_path: str) -> None:
+        """Upload one local file into the sidecar's filesystem, so text reaches it as a file, not in a command."""
+        await self._provider.upload_sidecar_file(self._handle, self.name, Path(local_path), remote_path)
+
 
 class _AsyncLoopRunner:
     """Run async sandbox operations for sync callers."""

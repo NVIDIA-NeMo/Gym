@@ -59,6 +59,8 @@ class FakeSandbox:
     renewed: list[tuple[str, float]] = []
     ran: list[tuple[str, Any]] = []
     interrupted: list[str] = []
+    # Each file write: the sandbox's id, the path and the bytes.
+    written: list[tuple[str, str, bytes]] = []
     read_cap: int | None = None
     fail_image: str | None = None
     exits_image: str | None = None
@@ -77,7 +79,7 @@ class FakeSandbox:
             get_background_command_logs=self._logs,
             interrupt=self._interrupt,
         )
-        self.files = SimpleNamespace(read_bytes_stream=self._read)
+        self.files = SimpleNamespace(read_bytes_stream=self._read, write_file=self._write)
 
     @classmethod
     async def create(cls, **kwargs: Any) -> "FakeSandbox":
@@ -140,6 +142,9 @@ class FakeSandbox:
         chunk = output[start : len(output) if type(self).read_cap is None else start + type(self).read_cap]
         return SimpleNamespace(content=chunk.decode(errors="replace"), cursor=start + len(chunk))
 
+    async def _write(self, path: str, stream: Any) -> None:
+        FakeSandbox.written.append((self.id, path, stream.read()))
+
     async def _read(self, path: str) -> Any:
         async def chunks() -> Any:
             yield f"{self.id}:{path}".encode()
@@ -171,6 +176,7 @@ class FakeConnectionConfig:
 def provider(monkeypatch: pytest.MonkeyPatch) -> opensandbox_provider.OpenSandboxProvider:
     FakeSandbox.created, FakeSandbox.killed, FakeSandbox.closed = [], [], []
     FakeSandbox.renewed, FakeSandbox.ran, FakeSandbox.interrupted = [], [], []
+    FakeSandbox.written = []
     FakeSandbox.fail_image = FakeSandbox.fail_kill = FakeSandbox.fail_connect = FakeSandbox.gone = None
     FakeSandbox.exits_image, FakeSandbox.exited = None, 0
     FakeSandbox.log_prefix, FakeSandbox.read_cap = b"line", None
@@ -291,6 +297,17 @@ async def test_sidecar_commands_and_downloads_go_to_the_sidecars_sandbox(provide
     assert result.stdout == "sandbox-1: ['serve', '--dir', '/my data']"
     assert streamed == ["PORT 8080\n", "ready\n"]
     assert (tmp_path / "log.txt").read_text() == "sandbox-1:/out/log.txt"
+
+
+async def test_a_sidecar_upload_goes_to_the_sidecars_sandbox(provider, tmp_path: Path) -> None:
+    sandbox = await AsyncSandbox(provider, _SPEC).start()
+    source = tmp_path / "request.json"
+    source.write_text('{"sql": "SELECT 1"}')
+
+    await sandbox.sidecar("tools").upload(source, "/in/request.json")
+
+    # The sandbox the sidecar's commands and downloads reach (sandbox-1), not the task's.
+    assert FakeSandbox.written == [("sandbox-1", "/in/request.json", b'{"sql": "SELECT 1"}')]
 
 
 async def test_a_sidecar_command_needs_an_sdk_that_sends_argv(provider, monkeypatch: pytest.MonkeyPatch) -> None:
