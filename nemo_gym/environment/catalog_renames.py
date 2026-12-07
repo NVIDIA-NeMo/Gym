@@ -34,6 +34,7 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "deepsearchqa/configs/deepsearchqa_prime_agent": "deepsearchqa/long_run",
     "deepsearchqa/configs/deepsearchqa_simple_strands": "deepsearchqa/long_run",
     "deepswe/opencode": "deepswe",
+    "nl2repobench/opencode": "nl2repobench",
     "skill_trigger/configs/codex": "skill_trigger",
     "skill_trigger/configs/codex_guidance": "skill_trigger/guidance",
     "skill_trigger/configs/hermes": "skill_trigger",
@@ -44,6 +45,7 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "swebench/multilingual/opencode_legacy_agent": "swebench/multilingual",
     "swebench/multimodal/opencode": "swebench/multimodal",
     "swebench/multimodal/opencode_legacy_agent": "swebench/multimodal",
+    "swebench/multimodal_test/opencode": "swebench/multimodal_test",
     "swebench/pro/opencode": "swebench/pro",
     "swebench/pro/opencode_legacy_agent": "swebench/pro",
     "swebench/pro_v2/opencode": "swebench/pro_v2",
@@ -57,6 +59,7 @@ RENAMED_CATALOG_NAMES: dict[str, str] = {
     "terminal_bench_2_1/terminus_2_legacy_agent": "terminal_bench_2_1",
     "terminal_bench_4/miniswe": "terminal_bench_4",
     "terminal_bench_4/miniswe_legacy_agent": "terminal_bench_4",
+    "terminal_bench_4/openclaw": "terminal_bench_4",
     # Terminal-Bench-Science's resources-server route covers more tasks and scores a verifier timeout differently from
     # its Harbor route, so each route has its own catalog name.
     "terminal_bench_science/codex": "terminal_bench_science/resources_server",

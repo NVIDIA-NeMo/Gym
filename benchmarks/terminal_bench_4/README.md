@@ -18,7 +18,7 @@ verifiers use harbor-rewardkit criteria, which changes the meaning of test count
   through the Harbor environment server (`harbor_target` in `miniswe.yaml`).
 - `terminal_bench_4/openclaw`: OpenClaw in
   [`openclaw_agent`](../../responses_api_agents/openclaw_agent/README.md) agent sessions, on the same task folders
-  and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4/miniswe` and
+  and Harbor environment server, with the episode bound and setup allowance of `terminal_bench_4` and
   OpenClaw's run limit raised to the tasks' 8-hour agent budget. The Agent Server uploads OpenClaw's runtime to
   each task sandbox (`sandbox_runtime_upload`). A task's own MCP servers and skills directory reach OpenClaw
   through its configuration.
