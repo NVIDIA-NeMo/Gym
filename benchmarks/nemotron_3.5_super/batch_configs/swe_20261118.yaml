@@ -19,6 +19,7 @@ input_jsonl_fpath: data/swe_20261118.jsonl
 num_repeats: 8
 retain_results_in_memory: false
 disable_aggregation: true
+route_failures_to_sidecar: true
 
 # Sandbox startup at this batch size needs multiple resources-server event loops.
 swe_rebench_resources_server:
