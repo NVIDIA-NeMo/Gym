@@ -187,7 +187,7 @@ class PythonVerifier:
             try:
                 outcome = await run_verification_in_sandbox(
                     sandbox,
-                    files={RUNNER_FILE: _WORKER.read_text(), "grader.py": self.grader.read_text()},
+                    files={RUNNER_FILE: _WORKER.read_text(), "grading.py": self.grader.read_text()},
                     request={
                         "request": dict(request),
                         "timeout_s": timeout_s,

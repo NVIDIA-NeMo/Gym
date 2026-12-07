@@ -72,7 +72,7 @@ from nemo_gym.server_runtime.attempt_sandbox import VerifierSandboxConfig
 from nemo_gym.verification import JudgeError, is_judge_failure, judge_failsafe, python_verifier
 from nemo_gym.verification.python_verifier_worker import cap_address_space as _cap_address_space
 from resources_servers.math_with_judge import app as math_with_judge_app
-from resources_servers.math_with_judge import grader as math_library
+from resources_servers.math_with_judge import grading as math_library
 from resources_servers.math_with_judge.app import (
     JudgeEvaluation,
     LibraryJudgeMathResourcesServer,
@@ -84,7 +84,7 @@ from resources_servers.math_with_judge.app import (
     _extract_unboxed_answer_candidate,
     _prepare_format_tolerant_response,
 )
-from resources_servers.math_with_judge.grader import run_math_verify as _run_math_verify
+from resources_servers.math_with_judge.grading import run_math_verify as _run_math_verify
 from resources_servers.math_with_judge.tests.sandbox_fixtures import TEST_VERIFIER_ACCESS
 from resources_servers.math_with_judge.tests.sandbox_fixtures import math_verifier_session as math_verifier_session
 

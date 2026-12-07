@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Standard-library runner for a trusted grader.py exporting grade(request) in a verifier sandbox."""
+"""Standard-library runner for a trusted grading.py exporting grade(request) in a verifier sandbox."""
 
 import json
 import multiprocessing as mp
@@ -80,7 +80,7 @@ def main(request_path: str, result_path: str) -> None:
     job = json.loads(Path(request_path).read_text())
     for module in job["preload"]:
         import_module(module)
-    grade = runpy.run_path(str(Path(__file__).with_name("grader.py")))["grade"]
+    grade = runpy.run_path(str(Path(__file__).with_name("grading.py")))["grade"]
     result = run_bounded_grade(
         grade, job["request"], timeout_s=job["timeout_s"], memory_limit_mb=job["memory_limit_mb"]
     )

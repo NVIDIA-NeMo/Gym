@@ -25,7 +25,7 @@ def math_verifier_session(monkeypatch: MonkeyPatch) -> Iterator[None]:
     from nemo_gym.verification.python_verifier import PythonVerifier, _grade_value
     from nemo_gym.verification.python_verifier_worker import run_bounded_grade
     from resources_servers.math_with_judge.app import checks_in_lent_sandbox
-    from resources_servers.math_with_judge.grader import grade
+    from resources_servers.math_with_judge.grading import grade
 
     actual = PythonVerifier.run
 

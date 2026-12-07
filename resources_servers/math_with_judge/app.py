@@ -61,7 +61,7 @@ from nemo_gym.verification import (
     call_judge,
     normalize_math_judge_verdict,
 )
-from resources_servers.math_with_judge.grader import (
+from resources_servers.math_with_judge.grading import (
     LibraryVerifierError,
     LibraryVerifierTimeout,
     boxed_reference,
@@ -71,7 +71,7 @@ from resources_servers.math_with_judge.grader import (
 LOG = logging.getLogger(__name__)
 
 # Trusted grader staged by PythonVerifier alongside its shared runner.
-_GRADER = Path(__file__).with_name("grader.py")
+_GRADER = Path(__file__).with_name("grading.py")
 # The check's private Python in the verifier's sandbox, built on this host. It pins Math-Verify and everything it
 # installs to the versions this server's lock installs (TestCheckRuntime keeps them equal), not to the whole server
 # environment, so an unrelated version bump keeps the runtime's directory and a runtime baked into the image matches.
