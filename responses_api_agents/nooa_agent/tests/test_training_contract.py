@@ -92,9 +92,16 @@ async def test_verifier_and_saved_result_keep_the_captured_response():
         server_client=SimpleNamespace(post=AsyncMock(side_effect=verify)),
         config=SimpleNamespace(resources_server=SimpleNamespace(name="resources"), forward_agent_evidence=False),
         _verify_body=SingleAgentTurnEnvironmentServer._verify_body,
+        verifier_sandbox_access=AsyncMock(return_value=None),
     )
     result = await SingleAgentTurnEnvironmentServer._verify(
-        environment, _request(), SimpleNamespace(resources_cookies={}, attempt_sandbox=False), response, None
+        environment,
+        _request(),
+        SimpleNamespace(
+            resources_cookies={}, attempt_sandbox=None, tool_sidecar_url=None, collect_tool_sidecar_state=False
+        ),
+        response,
+        None,
     )
     assert received == [response.model_dump(mode="json")]
     assert result.reward == 1.0 and result.response == response
