@@ -601,6 +601,9 @@ printf '%s\0' "${VLLM_DECODE_ARGS[@]}" ''
         recipes = sorted((SCRIPT.parent / "vllm_configs").glob("*.sh"))
         self.assertTrue(recipes)
         for config_path in recipes:
+            # Combined BF16 serving has no PD connector; its launch is tested separately.
+            if config_path.name == "nemotron_4_super_bf16-efb.sh":
+                continue
             # The TP1 Nano recipe refuses to serve unless the job runs four engines per node.
             engines_per_node = 4 if config_path.name == "nemotron_3.5_lightning.sh" else 1
             for rank in (0, 4):
@@ -881,8 +884,8 @@ run_service() {
     while true; do "$TEST_SLEEP" 0.01; done
 }
 vllm() {
-    printf '%s\0' "$CUDA_VISIBLE_DEVICES" "$VLLM_NIXL_SIDE_CHANNEL_HOST" \
-        "$VLLM_NIXL_SIDE_CHANNEL_PORT" "$@" > "$TEST_STATE_DIR/engine-$CUDA_VISIBLE_DEVICES.args"
+    printf '%s\0' "$CUDA_VISIBLE_DEVICES" "${VLLM_NIXL_SIDE_CHANNEL_HOST:-}" \
+        "${VLLM_NIXL_SIDE_CHANNEL_PORT:-}" "$@" > "$TEST_STATE_DIR/engine-$CUDA_VISIBLE_DEVICES.args"
     if [[ -n "${VLLM_RPC_BASE_PATH:-}" ]]; then
         # A child must inherit a writable directory, with no other engine's lookup endpoint.
         bash -c '
@@ -980,6 +983,117 @@ sleep() { "$TEST_SLEEP" 0.01; }
                             self.assertIn("router-stopped", stdout)
                         else:
                             self.assertNotIn("router", recorded)
+
+    def test_nt4_bf16_efb_aggregated_dp_groups(self) -> None:
+        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb.sh"
+        env = {
+            "VLLM_MODE": "aggregated",
+            "VLLM_CONFIG": str(config),
+            "NUM_NODES": "4",
+            "ALL_NODES": "node0 node1 node2 node3",
+            "ENABLE_MOONCAKE": "0",
+            "ENABLE_MOONCAKE_DISK_OFFLOAD": "0",
+        }
+        urls = [f"http://node{i}:8001" for i in range(4)]
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="aggregated", rank=rank, engines_per_node=1, config_path=config, env_overrides=env
+                )
+                self.assertEqual(status, 7, stderr)
+                engines = [args for key, args in recorded.items() if key.startswith("engine-")]
+                self.assertEqual(len(engines), 1)
+                [args] = engines
+                self.assertEqual(args[0], "GPU-d,GPU-b,GPU-a,GPU-c")
+                for flag, value in {
+                    "--tensor-parallel-size": "4",
+                    "--data-parallel-size": "2",
+                    "--data-parallel-size-local": "1",
+                    "--data-parallel-start-rank": str(rank % 2),
+                    "--data-parallel-address": f"node{rank // 2 * 2}",
+                    "--data-parallel-rpc-port": "13345",
+                    "--host": f"node{rank}",
+                    "--port": "8001",
+                    "--max-model-len": "1048576",
+                    "--max-num-batched-tokens": "16384",
+                    "--linear-backend": "flashinfer_cutedsl",
+                    "--prefix-cache-retention-interval": "None",
+                }.items():
+                    self.assertEqual(args[args.index(flag) + 1], value)
+                self.assertIn("--enable-expert-parallel", args)
+                for flag in ("--headless", "--nnodes", "--kv-transfer-config", "--quantization", "--use-replayssm"):
+                    self.assertNotIn(flag, args)
+                spec = json.loads(args[args.index("--speculative-config") + 1])
+                self.assertEqual(
+                    spec, {"method": "mtp", "num_speculative_tokens": 7, "rejection_sample_method": "standard"}
+                )
+                if rank == 0:
+                    router = recorded["router"]
+                    self.assertNotIn("--vllm-pd-disaggregation", router)
+                    self.assertEqual(router[router.index("--worker-urls") + 1 :], urls)
+
+        # Every rank has an API: readiness and metrics must cover both groups.
+        command, _, batch, _ = self.capture_submission(env=env)
+        start = 'read -r -a nodes <<< "$ALL_NODES"'
+        setup = start + command.split(start, 1)[1].split("gym_config_args+=(--config", 1)[0]
+        path = Path(self.workdir) / "metrics.yaml"
+        status, _, stderr = self.run_shell(setup, env=env | {"inference_metrics_config": str(path)})
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(
+            yaml.safe_load(path.read_text())["inference_metrics"]["endpoints"],
+            {f"node{i}": f"{url}/metrics" for i, url in enumerate(urls)},
+        )
+        setup = "cache_urls=()" + batch.split("cache_urls=()", 1)[1].split("    python3 -c", 1)[0]
+        status, stdout, stderr = self.run_shell(
+            "nodes=(node0 node1 node2 node3)\n" + setup + '\nprintf "%s\\n" "${cache_urls[@]}"', env=env
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(stdout.splitlines(), urls)
+
+    def test_aggregated_dp_group_argument_forms_and_local_ranks(self) -> None:
+        config = Path(self.workdir) / "aggregated-dp.sh"
+        for args in (
+            "--data-parallel-size 8 --data-parallel-size-local 4",
+            "--data-parallel-size=8 --data-parallel-size-local=4",
+            "-dp 8 -dpl 4",
+        ):
+            with self.subTest(args=args):
+                config.write_text(
+                    "VLLM_COMMON_ARGS=(--data-parallel-size 1)\n"
+                    "VLLM_PREFILL_ARGS=(--data-parallel-size 99)\n"
+                    f"VLLM_AGGREGATED_ARGS=({args})\n"
+                )
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="aggregated",
+                    rank=3,
+                    engines_per_node=1,
+                    config_path=config,
+                    env_overrides={"NUM_NODES": "4", "ALL_NODES": "node0 node1 node2 node3"},
+                )
+                self.assertEqual(status, 7, stderr)
+                [argv] = recorded.values()
+                self.assertEqual(argv[argv.index("--data-parallel-start-rank") + 1], "4")
+                self.assertEqual(argv[argv.index("--data-parallel-address") + 1], "node2")
+
+    def test_aggregated_dp_groups_reject_invalid_layouts(self) -> None:
+        config = Path(self.workdir) / "invalid-aggregated-dp.sh"
+        for args, overrides, error in (
+            ("-dp 2 -dpl 1", {"NUM_NODES": "3"}, "NUM_NODES must be a multiple"),
+            ("-dp 2 -dpl 1", {"VLLM_AGGREGATED_MULTINODE": "1"}, "cannot be combined"),
+            ("-dp 2 -dpl 1", {"ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "2"}, "vLLM balances local ranks"),
+            ("-dp 3 -dpl 2", {}, "must be a multiple of data-parallel-size-local"),
+            ("-dp 1 -dpl 2", {}, "must be a multiple of data-parallel-size-local"),
+            ("-dp 2 -dpl 0", {}, "must be positive integers"),
+            ("-dp 2 -dpl", {}, "must be positive integers"),
+        ):
+            with self.subTest(args=args, overrides=overrides):
+                # Exercise the prefill fallback as well as VLLM_AGGREGATED_ARGS above.
+                config.write_text(f"VLLM_COMMON_ARGS=()\nVLLM_PREFILL_ARGS=({args})\n")
+                env = {"VLLM_MODE": "aggregated", "NUM_NODES": "4", "VLLM_CONFIG": str(config)} | overrides
+                _, command = self.generate_commands(env=env)
+                status, _, stderr = self.run_shell(command, env=env)
+                self.assertEqual(status, 1, stderr)
+                self.assertIn(error, stderr)
 
     def test_independent_prefill_with_multinode_dp_decode(self) -> None:
         config = Path(self.workdir) / "multinode-decode.sh"

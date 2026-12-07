@@ -37,6 +37,10 @@ set -euo pipefail
 # Aggregated: VLLM_MODE=aggregated NUM_NODES=<replicas> (defaults to one)
 # Two TP2 replicas per node: VLLM_MODE=aggregated VLLM_ENGINES_PER_NODE=2 NUM_NODES=1
 # Four TP1 replicas per node: VLLM_MODE=aggregated VLLM_ENGINES_PER_NODE=4 NUM_NODES=1
+# Aggregated DP groups: with one engine per node, --data-parallel-size 2 and
+# --data-parallel-size-local 1 form independent two-node groups. NUM_NODES=4
+# launches two groups, with one API on every node. Leave VLLM_AGGREGATED_MULTINODE=0
+# (that option instead shards a single TP engine across all nodes).
 # Disaggregated pools also support two TP2 replicas per node with VLLM_ENGINES_PER_NODE=2.
 # Disaggregated TP1 pools: VLLM_ENGINES_PER_NODE=4 NUM_PREFILL_NODES=1 NUM_DECODE_NODES=1
 # Multi-node decode with independent prefill: VLLM_DECODE_ENGINES_PER_NODE=1,
@@ -543,6 +547,64 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == independent ]] && \
                 --data-parallel-rpc-port $DECODE_DP_RPC_PORT
             )
         fi
+    fi
+fi
+
+# Form independent aggregated DP groups from consecutive nodes. Each node serves
+# its local ranks; the router, health checks, and metrics use every node's API.
+aggregated_distributed_args=()
+if [[ "$VLLM_MODE" == aggregated ]] && (( $VLLM_ENGINES_PER_NODE == 1 )); then
+    aggregated_dp_size=1
+    aggregated_dp_local=""
+    aggregated_dp_option=""
+    if declare -p VLLM_AGGREGATED_ARGS &>/dev/null; then
+        dp_args=(\${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${VLLM_AGGREGATED_ARGS[@]+"\${VLLM_AGGREGATED_ARGS[@]}"})
+    else
+        dp_args=(\${VLLM_COMMON_ARGS[@]+"\${VLLM_COMMON_ARGS[@]}"} \${VLLM_PREFILL_ARGS[@]+"\${VLLM_PREFILL_ARGS[@]}"})
+    fi
+    for arg in \${dp_args[@]+"\${dp_args[@]}"}; do
+        if [[ -n "\$aggregated_dp_option" ]]; then
+            printf -v "\$aggregated_dp_option" '%s' "\$arg"
+            aggregated_dp_option=""
+            continue
+        fi
+        case "\$arg" in
+            (--data-parallel-size|-dp) aggregated_dp_option=aggregated_dp_size ;;
+            (--data-parallel-size=*|-dp=*) aggregated_dp_size=\${arg#*=} ;;
+            (--data-parallel-size-local|-dpl) aggregated_dp_option=aggregated_dp_local ;;
+            (--data-parallel-size-local=*|-dpl=*) aggregated_dp_local=\${arg#*=} ;;
+        esac
+    done
+    aggregated_dp_local=\${aggregated_dp_local:-\$aggregated_dp_size}
+    if [[ -n "\$aggregated_dp_option" || ! "\$aggregated_dp_size" =~ ^[1-9][0-9]*$ || ! "\$aggregated_dp_local" =~ ^[1-9][0-9]*$ ]]; then
+        echo 'ERROR: Aggregated DP sizes must be positive integers.' >&2
+        exit 1
+    fi
+    if (( aggregated_dp_size < aggregated_dp_local || aggregated_dp_size % aggregated_dp_local != 0 )); then
+        echo 'ERROR: Aggregated data-parallel-size must be a multiple of data-parallel-size-local.' >&2
+        exit 1
+    fi
+    if (( aggregated_dp_size > aggregated_dp_local )); then
+        if [[ "$VLLM_AGGREGATED_MULTINODE" != 0 ]]; then
+            echo 'ERROR: Aggregated DP groups cannot be combined with VLLM_AGGREGATED_MULTINODE.' >&2
+            exit 1
+        fi
+        dp_nodes_per_group=\$(( aggregated_dp_size / aggregated_dp_local ))
+        if (( $NUM_NODES % dp_nodes_per_group != 0 )); then
+            echo 'ERROR: NUM_NODES must be a multiple of the aggregated DP group node count.' >&2
+            exit 1
+        fi
+        if [[ "$ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE" != 1 ]]; then
+            echo 'ERROR: Aggregated DP groups require ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE=1; vLLM balances local ranks.' >&2
+            exit 1
+        fi
+        dp_group_head=\$(( SLURM_PROCID / dp_nodes_per_group * dp_nodes_per_group ))
+        aggregated_distributed_args=(
+            --data-parallel-start-rank "\$(( SLURM_PROCID % dp_nodes_per_group * aggregated_dp_local ))"
+            --data-parallel-address "\${nodes[dp_group_head]}"
+            --data-parallel-rpc-port $PREFILL_DP_RPC_PORT
+        )
+        echo "Aggregated DP group head=\${nodes[dp_group_head]} start_rank=\$(( SLURM_PROCID % dp_nodes_per_group * aggregated_dp_local )) size=\$aggregated_dp_size local_size=\$aggregated_dp_local"
     fi
 fi
 
@@ -1220,9 +1282,10 @@ print(json.dumps(config))
                 fi
             fi
             vllm serve "$MODEL" --served-model-name "$MODEL_NAME" "\${aggregated_args[@]}" \
+                \${aggregated_distributed_args[@]+"\${aggregated_distributed_args[@]}"} \
                 --host \$this_node_hostname \
                 --port $WORKER_SERVER_PORT \
-                "\${multinode_args[@]}"
+                \${multinode_args[@]+"\${multinode_args[@]}"}
         fi
     elif (( \$engines_per_node > 1 )); then
         if (( SLURM_PROCID < $NUM_PREFILL_NODES )); then
