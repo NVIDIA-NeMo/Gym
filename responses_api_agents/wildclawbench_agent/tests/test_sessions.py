@@ -12,11 +12,12 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from environment_servers.wildclawbench.process import NativeProcess
 from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentCloseSessionRequest, AgentSeedSessionRequest
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
 from nemo_gym.sandbox import DirectSandboxConnection, SandboxAccess
 from responses_api_agents.wildclawbench_agent.app import WildClawAgent
-from responses_api_agents.wildclawbench_agent.execution import ExecutionConfig, NativeProcess, publish_episode
+from responses_api_agents.wildclawbench_agent.execution import ExecutionConfig, publish_episode
 from responses_api_agents.wildclawbench_agent.tests.helpers import make_agent
 
 
@@ -32,8 +33,12 @@ def request(rollout="3-2", session=None):
 
 
 @pytest.fixture
-async def seeded(tmp_path):
+async def seeded(tmp_path, monkeypatch):
+    from responses_api_agents.wildclawbench_agent.tests.helpers import make_owner
+
     agent = make_agent(tmp_path, sys.executable)
+    _, dispatch = make_owner(agent, monkeypatch)
+    agent.server_client.post.side_effect = dispatch
     execution = ExecutionConfig.model_validate(agent.config.model_dump())
     output = tmp_path / "episodes" / ("a" * 64)
     output.mkdir(parents=True)
@@ -180,7 +185,7 @@ def test_borrowed_sandbox_is_refused_through_real_route_without_image_setup(tmp_
     def unexpected(*args):
         raise AssertionError("A rejected sandbox must not initialize native assets")
 
-    monkeypatch.setattr("responses_api_agents.wildclawbench_agent.app.image_identity", unexpected)
+    monkeypatch.setattr("responses_api_agents.wildclawbench_agent.workspace.NativeWorkspace.request", unexpected)
     assert "does not support sandbox access" in check_agent_seed_rejected(agent.setup_webserver(), seed)
 
 
@@ -189,7 +194,7 @@ async def test_cancel_during_spawn_acquires_and_reaps_the_real_child(tmp_path, m
     import contextlib
     import os
 
-    from responses_api_agents.wildclawbench_agent.execution import NativeProcess
+    from environment_servers.wildclawbench.process import NativeProcess
 
     script = tmp_path / "worker-python"
     script.write_text(f"#!{sys.executable}\nimport time;time.sleep(120)\n")
@@ -271,3 +276,48 @@ async def test_closed_resources_pointer_cannot_seed_another_agent(seeded):
     (output / "resources_closed.json").write_text('{"cleanup_confirmed":true}')
     with pytest.raises(AgentSeedRejectedError, match="missing or incompatible"):
         await agent.seed_agent_session(request(), seed.model_copy(update={"agent_session_id": "new-agent"}))
+
+
+def test_paired_services_authenticate_to_one_owner_and_late_activation_is_fenced(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from omegaconf import OmegaConf
+
+    from nemo_gym.config import GlobalConfigDictParser, get_first_server_config_dict
+    from responses_api_agents.wildclawbench_agent.tests.helpers import make_owner
+
+    agent = make_agent(tmp_path, sys.executable)
+    execution = ExecutionConfig.model_validate(agent.config.model_dump()).model_dump(mode="json")
+    config = OmegaConf.create(
+        {
+            "native_agent": {"responses_api_agents": {"wildclawbench_agent": {"entrypoint": "app.py", **execution}}},
+            "native_resources": {
+                "resources_servers": {"wildclawbench": {"entrypoint": "app.py", "execution": execution}}
+            },
+            "rollouts": {
+                "environment_servers": {
+                    "single_agent_turn_legacy": {
+                        "entrypoint": "app.py",
+                        "agent_server": {"type": "responses_api_agents", "name": "native_agent"},
+                        "resources_server": {"type": "resources_servers", "name": "native_resources"},
+                    }
+                }
+            },
+        }
+    )
+    GlobalConfigDictParser().place_workspace_servers(config)
+    binding = get_first_server_config_dict(config, "native_resources").workspace_environment
+    assert get_first_server_config_dict(config, "native_agent").workspace_environment == binding
+    assert get_first_server_config_dict(config, binding.name).execution == execution
+    owner, _ = make_owner(agent, monkeypatch)
+    key = "a" * 64
+    with TestClient(owner.setup_webserver()) as service:
+        path = f"/native/{key}"
+        assert service.post(path + "/cleanup").status_code == 403
+        denied = service.post(path + "/agent", headers={"Authorization": "Bearer wrong"})
+        assert denied.status_code == 403 and not owner._sessions
+        headers = {"Authorization": "Bearer fixture-owner"}
+        assert service.post(path + "/image", headers=headers).json() == {"image": "sha256:" + "a" * 64}
+        assert service.post(path + "/cleanup", headers=headers).is_success
+        assert service.post(path + "/agent", headers=headers).status_code == 409
+        assert service.post(path + "/cleanup", headers=headers).is_success
+        assert not owner._sessions

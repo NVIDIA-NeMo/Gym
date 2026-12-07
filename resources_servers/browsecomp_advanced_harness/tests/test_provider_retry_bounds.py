@@ -15,14 +15,14 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientTimeout
 
-import resources_servers.browsecomp_advanced_harness.app as app_module
-from nemo_gym.client import ServerClient
-from resources_servers.browsecomp_advanced_harness.app import (
+import environment_servers.browsecomp_advanced_harness.app as app_module
+from environment_servers.browsecomp_advanced_harness.app import (
     ExaAIOHTTPClient,
     TavilySearchAIOHTTPClient,
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import ServerClient
 
 
 class ProviderGaveUp(Exception):

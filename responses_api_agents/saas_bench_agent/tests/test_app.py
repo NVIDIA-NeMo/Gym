@@ -15,10 +15,10 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from environment_servers.saas_bench.app import SaasBenchConfig, SaasBenchWorkspaces
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
-from responses_api_agents.saas_bench_agent.app import SaasBenchAgent, SaasBenchConfig
-from responses_api_agents.saas_bench_agent.schemas import SaasBenchRunRequest
+from responses_api_agents.saas_bench_agent.schemas import SaasBenchMetrics, SaasBenchRunRequest
 
 
 @pytest.fixture
@@ -26,7 +26,7 @@ def agent(tmp_path, monkeypatch):
     from responses_api_agents.saas_bench_agent.runtime import BENCHMARK_ROOT
 
     monkeypatch.setenv("LLM_BASE_URL", "http://127.0.0.1:9/v1")
-    monkeypatch.setattr("responses_api_agents.saas_bench_agent.app.check_bundle_code", lambda source: None)
+    monkeypatch.setattr("environment_servers.saas_bench.app.check_bundle_code", lambda source: None)
 
     monkeypatch.syspath_prepend(str(BENCHMARK_ROOT))
     source = tmp_path / "source"
@@ -60,7 +60,7 @@ def agent(tmp_path, monkeypatch):
         model_name="policy",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
     )
-    instance = SaasBenchAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    instance = SaasBenchWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     instance._prepare_runtime()
     return instance
 
@@ -119,12 +119,14 @@ def test_infrastructure_failure_is_masked_and_keeps_native_diagnostics(grader):
 
 
 @pytest.mark.asyncio
-async def test_metrics_exclude_masked_but_include_legitimate_zero(grader):
+async def test_metrics_exclude_masked_but_include_legitimate_zero():
     rows = [
         {"reward": reward, "mask_sample": masked, "category_id": "Fixture", "verify_status": "FAIL"}
         for reward, masked in [(0.0, False), (0.5, False), (0.0, True)]
     ]
-    metrics = (await grader.aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))).agent_metrics
+    metrics = (
+        await SaasBenchMetrics().aggregate_metrics(AggregateMetricsRequest(verify_responses=rows))
+    ).agent_metrics
     assert metrics["saas_bench/mean_score"] == 0.25
     assert metrics["saas_bench/num_scored"] == 2 and metrics["saas_bench/num_masked"] == 1
 
@@ -153,7 +155,11 @@ async def test_persisted_result_is_reused_and_binding_changes_are_refused(agent,
     output.mkdir(parents=True)
     fingerprint = hashlib.sha256(
         json.dumps(
-            {"request": body.model_dump(), "config": agent.config.model_dump(), "harness_version": "2.1.1"},
+            {
+                "request": body.model_dump(),
+                "config": agent.config.model_dump(exclude={"agent_name"}),
+                "harness_version": "2.1.1",
+            },
             sort_keys=True,
         ).encode()
     ).hexdigest()
@@ -310,7 +316,7 @@ def test_missing_judge_endpoint_fails_before_episodes(agent, monkeypatch):
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
     monkeypatch.delenv("MINDRA_BASE_URL", raising=False)
     with pytest.raises(ValueError, match="LLM_BASE_URL"):
-        fresh = SaasBenchAgent(config=agent.config, server_client=MagicMock(spec=ServerClient))
+        fresh = SaasBenchWorkspaces(config=agent.config, server_client=MagicMock(spec=ServerClient))
         fresh._prepare_runtime()
 
 
@@ -361,7 +367,17 @@ async def test_cancellation_stops_detached_apps(agent, monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("harness", ["opencode", "browser_use"])
 @pytest.mark.parametrize("score,masked", [(0.0, False), (0.25, False), (0.0, True)])
-def test_run_http_reuses_persisted_grade_and_aggregates_without_agent_session(agent, harness, score, masked):
+def test_run_http_reuses_persisted_grade_and_aggregates_without_agent_session(
+    agent, harness, score, masked, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from omegaconf import OmegaConf
+
+    from nemo_gym.agents.workspace_trial import WorkspaceTrialAgentConfig
+    from nemo_gym.config import GlobalConfigDictParser, get_first_server_config_dict
+    from nemo_gym.config.config_types import WORKSPACE_TRIAL_TOKEN_ENV
+    from responses_api_agents.saas_bench_agent.app import SaasBenchAgent
     from responses_api_agents.saas_bench_agent.runtime import HARNESS_VERSIONS
 
     agent.config.harness = harness
@@ -374,7 +390,7 @@ def test_run_http_reuses_persisted_grade_and_aggregates_without_agent_session(ag
         json.dumps(
             {
                 "request": body.model_dump(),
-                "config": agent.config.model_dump(),
+                "config": agent.config.model_dump(exclude={"agent_name"}),
                 "harness_version": HARNESS_VERSIONS[harness],
             },
             sort_keys=True,
@@ -385,7 +401,32 @@ def test_run_http_reuses_persisted_grade_and_aggregates_without_agent_session(ag
     if masked:
         native["failure_kind"] = "saas_bench:verifier"
     (output / "result.json").write_text(json.dumps(native))
-    client = TestClient(agent.setup_webserver())
+    # Write the legacy binding above first, then resolve the two services as a redeployment would.
+    name = agent.config.name
+    source = agent.config.model_dump(exclude_unset=True, exclude={"name", "agent_name"})
+    deployed = OmegaConf.create({name: {"responses_api_agents": {"saas_bench_agent": source}}})
+    GlobalConfigDictParser().place_workspace_servers(deployed)
+    interface = get_first_server_config_dict(deployed, name)
+    owner_name = interface.workspace_environment.name
+    private = get_first_server_config_dict(deployed, owner_name)
+    private.port = 8189
+    agent.config = SaasBenchConfig(name=owner_name, **private)
+    agent.server_client.global_config_dict = deployed
+    owner = TestClient(agent.setup_webserver())
+    monkeypatch.setenv(WORKSPACE_TRIAL_TOKEN_ENV, "fixture-owner")
+    assert owner.post("/run", json=body.model_dump(mode="json")).status_code == 403
+
+    async def post(*, server_name, url_path, params, cookies, data, headers, **options):
+        assert server_name == owner_name and options["_resend_after_disconnect"] is False
+        reply = owner.post(url_path, params=params, cookies=cookies, content=data, headers=headers)
+        return types.SimpleNamespace(
+            status=reply.status_code, headers=reply.headers, read=AsyncMock(return_value=reply.content)
+        )
+
+    transport = MagicMock(spec=ServerClient)
+    transport.post = post
+    public = SaasBenchAgent(config=WorkspaceTrialAgentConfig(name=name, **interface), server_client=transport)
+    client = TestClient(public.setup_webserver())
     first = client.post("/run", json={**body.model_dump(mode="json", by_alias=True), "_ng_rollout_id": "repeat-0"})
     assert first.status_code == 200, first.text
     row = first.json()

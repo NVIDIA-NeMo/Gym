@@ -200,7 +200,7 @@ async def test_close_before_seed_and_wrong_episode_are_fenced(make_sessions):
 
 
 def test_execution_sessions_follow_the_resources_session_contract(make_sessions):
-    from resources_servers.critpt_custom_grader import app as adapter
+    from environment_servers.critpt_custom_grader import app as adapter
 
     sessions, provider = make_sessions()
     config = adapter.CritPtCustomGraderConfig(
@@ -213,7 +213,7 @@ def test_execution_sessions_follow_the_resources_session_contract(make_sessions)
         answer_source="finish_tool",
         agentic_execution={"sandbox_provider": "execution", "sandbox_spec": {"image": "synthetic:fixture"}},
     )
-    server = adapter.CritPtCustomGraderServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = adapter.CritPtWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
     # Startup builds the sessions inside the lifespan, which the contract check does not run.
     server._agentic_sessions = sessions
     task = {

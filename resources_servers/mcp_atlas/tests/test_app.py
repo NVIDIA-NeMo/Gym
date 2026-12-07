@@ -11,6 +11,14 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from environment_servers.mcp_atlas.app import (
+    SERVICE_ENV_NAMES,
+    MCPAtlasResourcesServer,
+    MCPAtlasResourcesServerConfig,
+    MCPAtlasSeedSessionRequest,
+    MCPAtlasVerifyRequest,
+    tool_output_text,
+)
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.config import ModelServerRef
 from nemo_gym.core import EpisodeId, NeMoGymResponseCreateParamsNonStreaming, TaskId
@@ -22,14 +30,6 @@ from nemo_gym.server_runtime import (
     ResourcesSessionConflictError,
 )
 from nemo_gym.verification import JudgeError, judge_failsafe
-from resources_servers.mcp_atlas.app import (
-    SERVICE_ENV_NAMES,
-    MCPAtlasResourcesServer,
-    MCPAtlasResourcesServerConfig,
-    MCPAtlasSeedSessionRequest,
-    MCPAtlasVerifyRequest,
-    tool_output_text,
-)
 from resources_servers.mcp_atlas.sandbox import HTTP_HELPER_PATH, AtlasSandbox, SandboxError
 from resources_servers.mcp_atlas.tests.fake_agent_environment import FakeAgentEnvironment
 from resources_servers.mcp_atlas.tests.test_sandbox import ExecSandbox, FakeSandbox, pool
@@ -89,16 +89,28 @@ def judge_client(*outcomes: str) -> MagicMock:
 
 def make_server(base_url: str, client: MagicMock, **overrides) -> MCPAtlasResourcesServer:
     overrides.setdefault("sandbox_development_mode", True)
+    simulated_pool = bool(base_url) and overrides.get("backend", "scale_live") == "scale_live"
+    if simulated_pool:
+        overrides.setdefault("sandbox_image", "fixture/tool-server:test")
+        overrides.setdefault("sandbox_provider", ENFORCING_OPENSANDBOX)
+        overrides.setdefault("sandbox_options", {"network_policy": {"defaultAction": "deny", "egress": []}})
     config = MCPAtlasResourcesServerConfig(
         host="0.0.0.0",
         port=0,
         entrypoint="app.py",
         name="mcp_atlas",
-        sandbox_base_url=base_url,
         judge_model_server=ModelServerRef(type="responses_api_models", name="judge"),
         **overrides,
     )
-    return MCPAtlasResourcesServer(config=config, server_client=client)
+    server = MCPAtlasResourcesServer(config=config, server_client=client)
+    if simulated_pool:
+
+        async def start(session_id, *, servers, tools):
+            return AtlasSandbox(base_url=base_url, tool_names={name: name for name in tools}, missing_tools=[])
+
+        server._backend.pool = AsyncMock()
+        server._backend.pool.start.side_effect = start
+    return server
 
 
 def http_request(session_id: str = "s1") -> SimpleNamespace:
@@ -135,14 +147,9 @@ async def seed(server: MCPAtlasResourcesServer, session_id: str = "s1", *, metad
     await server.seed_session(http_request(session_id), body)
 
 
-def test_exactly_one_sandbox_source_is_required() -> None:
-    with pytest.raises(ValueError, match="exactly one"):
+def test_an_image_is_required_even_on_the_local_development_path() -> None:
+    with pytest.raises(ValueError, match="requires sandbox_image"):
         make_server("", judge_client())
-
-
-def test_shared_environment_requires_explicit_development_mode() -> None:
-    with pytest.raises(ValueError, match="sandbox_base_url requires sandbox_development_mode=true"):
-        make_server("http://unused", judge_client(), sandbox_development_mode=False)
 
 
 def test_apptainer_requires_explicit_development_mode(tmp_path) -> None:
@@ -1444,13 +1451,13 @@ async def test_shutdown_warns_about_manual_cleanup_and_preserves_retryable_owner
     await seed(server)
     box = server._rollouts["s1"].handle
     try:
-        with caplog.at_level("ERROR", logger="resources_servers.mcp_atlas.app"):
+        with caplog.at_level("ERROR", logger="environment_servers.mcp_atlas.app"):
             with pytest.raises(SandboxError, match="1 sandboxes did not stop"):
                 await server._shutdown()
         assert server._backend.pool.get("s1") is box
         assert not box.stopped
         messages = [
-            record.getMessage() for record in caplog.records if record.name == "resources_servers.mcp_atlas.app"
+            record.getMessage() for record in caplog.records if record.name == "environment_servers.mcp_atlas.app"
         ]
         assert any(
             "manual cleanup may be required" in text and "Apptainer does not enforce ttl_s" in text

@@ -301,7 +301,7 @@ def test_renderer_and_request_changes_have_distinct_wire_contracts() -> None:
 def test_gym_transport_preserves_native_calls_and_forwards_tools(
     monkeypatch, tmp_path, log_model_io, reasoning_field
 ) -> None:
-    from responses_api_agents.osworld_agent import app
+    from environment_servers.osworld_trial import app
 
     client = MagicMock()
     message = SimpleNamespace(
@@ -349,7 +349,7 @@ def test_gym_transport_preserves_native_calls_and_forwards_tools(
 
 
 def test_transport_does_not_repair_truncated_native_arguments_or_content() -> None:
-    from responses_api_agents.osworld_agent.app import _normalize_chat_message
+    from environment_servers.osworld_trial.app import _normalize_chat_message
 
     arguments = '{"code_block":"pass"'
     message = SimpleNamespace(
@@ -372,7 +372,7 @@ def test_transport_does_not_repair_truncated_native_arguments_or_content() -> No
 
 @pytest.mark.parametrize("log_model_io", [False, True])
 def test_transport_keeps_raw_xml_and_special_tokens(monkeypatch, tmp_path, log_model_io) -> None:
-    from responses_api_agents.osworld_agent import app
+    from environment_servers.osworld_trial import app
 
     raw = "\n<function=exec_py><parameter=code_block>pass</parameter></function></tool_call>\n"
     message = SimpleNamespace(content=raw, tool_calls=[], reasoning="\nOriginal reasoning.\n", model_extra={})

@@ -16,8 +16,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import resources_servers.browsecomp_advanced_harness.app as app_module
-from resources_servers.browsecomp_advanced_harness.app import (
+import environment_servers.browsecomp_advanced_harness.app as app_module
+from environment_servers.browsecomp_advanced_harness.app import (
     _PROVIDER_RETRY_COUNTS,
     ExaAIOHTTPClient,
     TavilySearchAIOHTTPClient,

@@ -2,14 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """The sandboxes a server owns: their start, lending, stop and partial-rollout checkpoints.
 
-Every sandbox has one owner, the server that starts it. The sandbox an attempt runs in belongs to its Environment
-Server, which lends it to the agent and to the Resources Server: they only borrow it, through the operate-scope access
-``access`` gives, and never start, lend or stop it. A Resources Server owns a sandbox of its own only for a grader that
-runs code in an attempt that runs without one. Every server holds an :class:`OwnedSandboxes` as
-``SimpleServer.sandboxes`` to start, lend and stop the sandboxes it owns. Servers move onto it one family at a time,
-and onto borrowing the Environment Server's sandbox: until then, a Resources Server that lends a sandbox from its seed,
-or an agent that starts its own because nothing was lent, owns that sandbox. It knows sandboxes by an opaque key, the
-owner's session ID or a name within it such as ``session/grader``, and nothing about the owner's protocol.
+The Environment Server creates and closes a task sandbox and any private grader it needs. Agents and Resources
+Servers connect through operate-scope access. The owner tracks each sandbox by its session ID or by a key such
+as ``session/grader``. Checkpoint participants use the same instance to snapshot and restore their workspaces.
 
 A sandbox is also session state outside Gym's process. An owner that checkpoints implements its participant's
 checkpoint hooks (``export_session_states`` and friends from ``nemo_gym.server_runtime._checkpoint``) by delegating

@@ -28,9 +28,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pytest import fixture
 
-import resources_servers.browsecomp_advanced_harness.app as app_module
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from resources_servers.browsecomp_advanced_harness.app import (
+import environment_servers.browsecomp_advanced_harness.app as app_module
+from environment_servers.browsecomp_advanced_harness.app import (
     BrowseRequest,
     ExaAIOHTTPClient,
     TavilySearchAIOHTTPClient,
@@ -38,6 +37,7 @@ from resources_servers.browsecomp_advanced_harness.app import (
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
 
 
 _TEST_DIR = os.path.dirname(os.path.abspath(__file__))

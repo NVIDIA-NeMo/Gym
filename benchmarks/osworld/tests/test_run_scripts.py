@@ -17,8 +17,8 @@ RUN_EVAL_SCRIPT = REPO_ROOT / "benchmarks/osworld/tools/run_eval.sh"
 CLEANUP_RUN_SCRIPT = REPO_ROOT / "benchmarks/osworld/tools/cleanup_run.sh"
 OPENSANDBOX_CLEANUP_SCRIPT = REPO_ROOT / "benchmarks/osworld/tools/cleanup_opensandbox_run.py"
 OSWORLD_AGENT_CONFIG = REPO_ROOT / "responses_api_agents/osworld_agent/configs/osworld_agent.yaml"
-OSWORLD_AGENT_REQUIREMENTS = REPO_ROOT / "responses_api_agents/osworld_agent/pyproject.toml"
-OSWORLD_AGENT_APP = REPO_ROOT / "responses_api_agents/osworld_agent/app.py"
+OSWORLD_AGENT_REQUIREMENTS = REPO_ROOT / "environment_servers/osworld_trial/pyproject.toml"
+OSWORLD_AGENT_APP = REPO_ROOT / "environment_servers/osworld_trial/app.py"
 OSWORLD_AGENT_OVERRIDES = REPO_ROOT / "responses_api_agents/osworld_agent/pyproject.toml"
 OSWORLD_RUNTIME_DEPS_SCRIPT = REPO_ROOT / "responses_api_agents/osworld_agent/install_optional_runtime_deps.sh"
 OSWORLD_RUNTIME_DEPS_CHECKER = REPO_ROOT / "responses_api_agents/osworld_agent/runtime_dependencies.py"
@@ -128,7 +128,7 @@ def test_managed_osworld_agent_installs_opensandbox_sdk() -> None:
     overrides = project["tool"]["uv"]["override-dependencies"]
     runtime_script = OSWORLD_RUNTIME_DEPS_SCRIPT.read_text(encoding="utf-8")
 
-    assert "nemo-gym[dev]" in requirements
+    assert "nemo-gym[dev,ray]" in requirements
     assert project["tool"]["uv"]["sources"]["nemo-gym"] == {"path": "../..", "editable": True}
     assert "opensandbox>=0.1.15" in requirements
     assert "tenacity>=9.1.4" in requirements
@@ -137,12 +137,15 @@ def test_managed_osworld_agent_installs_opensandbox_sdk() -> None:
     assert not any(line.startswith("opencv-") for line in requirements)
     assert "torch==2.11.0" in overrides
     assert "matplotlib==3.10.6" in overrides
-    assert "agp-client; sys_platform == 'never'" in overrides
-    assert "--no-config" in runtime_script
-    assert '"numpy>=2.1,<2.5"' in runtime_script
-    assert "cryptography~=46.0" in runtime_script
-    assert "opencv-python-headless~=4.10.0.84" in runtime_script
-    assert "torchvision==0.26.0" in runtime_script
+    assert "agp-client" in project["tool"]["uv"]["exclude-dependencies"]
+    assert "uv sync --locked --inexact" in runtime_script
+    runtime_project = tomllib.loads((OSWORLD_RUNTIME_DEPS_SCRIPT.parent / "runtime/pyproject.toml").read_text())
+    assert {
+        "numpy>=2.1,<2.5",
+        "cryptography~=46.0",
+        "opencv-python-headless~=4.10.0.84",
+        "torchvision==0.26.0",
+    } <= set(runtime_project["project"]["dependencies"])
 
 
 def test_remote_docker_requires_a_reachable_publish_host() -> None:

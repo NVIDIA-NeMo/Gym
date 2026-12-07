@@ -132,11 +132,8 @@ gym eval run --benchmark mcp_atlas \
 ```
 
 Set `MCP_ATLAS_JUDGE_API_KEY` through approved secret configuration before starting the command. Use
-`--limit 3` for a small smoke; a limited run is not the 500-task benchmark. The development-only
-`mcp_atlas_sandbox_url` connects every task to one shared environment. This and the explicit
-Apptainer development config require `mcp_atlas_development_mode: true` (or the equivalent resources-server
-field) and must not be used for scores. The resources-server README documents the local SIF development
-path. Custom Apptainer providers must specify `--cleanenv`/`-e` or `--containall`/`-C` for both instance-start
+`--limit 3` for a small smoke; a limited run is not the 500-task benchmark. For local development, set `mcp_atlas_development_mode: true` and configure an Apptainer SIF. The Environment Server starts and closes each rollout's workspace. Use the OpenSandbox configuration above for reported scores.
+Custom Apptainer providers must specify `--cleanenv`/`-e` or `--containall`/`-C` for both instance-start
 and exec. Externally inherited `APPTAINERENV_`/`SINGULARITYENV_` variables are rejected; unset them.
 Raw `--env`/`--env-file` extra arguments are also rejected on both paths. Set workload values through
 `sandbox_env` so task credential scoping applies; the provider's internal environment file generated from

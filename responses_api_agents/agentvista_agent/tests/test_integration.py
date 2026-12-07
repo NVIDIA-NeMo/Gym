@@ -10,14 +10,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from environment_servers.agentvista.app import (
+    AgentVistaRunRequest,
+    AgentVistaWorkspaceConfig,
+    AgentVistaWorkspaces,
+)
 from nemo_gym.client import ServerClient
 from nemo_gym.config import AggregateMetricsRequest, ModelServerRef
 from resources_servers.agentvista.app import AgentVistaResources, AgentVistaResourcesConfig
-from responses_api_agents.agentvista_agent.app import (
-    AgentVistaAgent,
-    AgentVistaConfig,
-    AgentVistaRunRequest,
-)
 from responses_api_agents.agentvista_agent.runtime import HARNESS_VERSION
 from responses_api_agents.agentvista_agent.runtime.results import (
     AgentVistaResults,
@@ -50,7 +50,7 @@ def metrics_owner(agent):
 @pytest.fixture
 def agent(tmp_path):
     (tmp_path / "infer.py").write_text("")
-    config = AgentVistaConfig(
+    config = AgentVistaWorkspaceConfig(
         host="127.0.0.1",
         port=1234,
         entrypoint="app.py",
@@ -62,7 +62,7 @@ def agent(tmp_path):
         model_name="fixture",
         model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
     )
-    return AgentVistaAgent(config=config, server_client=MagicMock(spec=ServerClient))
+    return AgentVistaWorkspaces(config=config, server_client=MagicMock(spec=ServerClient))
 
 
 def request(identity="repeat-0", task="fixture"):
@@ -169,7 +169,7 @@ async def test_cached_rollout_retry_does_not_rerun_actor(agent):
         json.dumps(
             {
                 "request": body.model_dump(),
-                "config": agent.config.model_dump(),
+                "config": agent.config.model_dump(exclude={"agent_name"}),
                 "harness_version": HARNESS_VERSION,
             },
             sort_keys=True,
@@ -177,16 +177,19 @@ async def test_cached_rollout_retry_does_not_rerun_actor(agent):
     ).hexdigest()
     (output / "binding.json").write_text(json.dumps({"fingerprint": fingerprint}))
     (output / "result.json").write_text(json.dumps(result()))
-    first, second = await asyncio.gather(agent._execute(body), agent._execute(body))
+    first, second = await asyncio.gather(
+        agent._execute(body, model_url="http://gym/rollout/test/v1"),
+        agent._execute(body, model_url="http://gym/rollout/test/v1"),
+    )
     assert first["verify"]["reward"] == second["verify"]["reward"] == 0 and first["mask_sample"] is False
     with pytest.raises(Exception, match="different request"):
-        await agent._execute(request(task="other"))
+        await agent._execute(request(task="other"), model_url="http://gym/v1")
 
 
 @pytest.mark.asyncio
 async def test_missing_rollout_identity_rejected(agent):
     with pytest.raises(Exception, match="_ng_rollout_id"):
-        await agent._execute(request().model_copy(update={"capture_rollout_id": None}))
+        await agent._execute(request().model_copy(update={"capture_rollout_id": None}), model_url="http://gym/v1")
 
 
 @pytest.mark.asyncio
@@ -198,12 +201,12 @@ async def test_episode_output_stays_in_mounted_path(agent, monkeypatch, tmp_path
     agent.config.output_root = str(mounted / "episodes")
     observed = []
 
-    async def episode(self, body, output, fingerprint, rollout_id):
+    async def episode(self, body, output, fingerprint, rollout_id, *, model_url):
         observed.append(output)
         return result()
 
-    monkeypatch.setattr(AgentVistaAgent, "_episode", episode)
-    await agent._execute(request())
+    monkeypatch.setattr(AgentVistaWorkspaces, "_episode", episode)
+    await agent._execute(request(), model_url="http://gym/v1")
     assert observed == [mounted / "episodes" / hashlib.sha256(b"repeat-0").hexdigest()]
 
 
@@ -329,3 +332,42 @@ def test_default_tool_history_replays_through_gym_without_changing_capture(strea
     }
     assert normalized[0]["content"] == "Original explanation"
     assert normalized[1] == original[1]
+
+
+@pytest.mark.asyncio
+async def test_overlapping_closes_wait_for_the_worker_before_acknowledging(agent, monkeypatch):
+    from fastapi import HTTPException
+
+    from responses_api_agents.agentvista_agent.models import WorkspaceActivation, WorkspaceClose
+
+    started, cleaning, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def execute(self, body, *, model_url):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await released.wait()
+
+    monkeypatch.setattr(AgentVistaWorkspaces, "_execute", execute)
+    activation = WorkspaceActivation(
+        agent_session_id="s", episode=request(), rollout_id="r", model_url="http://fixture/v1"
+    )
+    close = WorkspaceClose(agent_session_id="s")
+    async with asyncio.timeout(5):
+        run = asyncio.create_task(agent.activate(activation))
+        await started.wait()
+        first = asyncio.create_task(agent.close(close))
+        await cleaning.wait()
+        duplicate = asyncio.create_task(agent.close(close))
+        await asyncio.sleep(0)
+        assert not first.done() and not duplicate.done()
+        with pytest.raises(HTTPException) as refused:
+            await agent.activate(activation)
+        assert refused.value.status_code == 409
+        released.set()
+        assert await first == await duplicate == {"cleanup_confirmed": True}
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        assert not agent._activations

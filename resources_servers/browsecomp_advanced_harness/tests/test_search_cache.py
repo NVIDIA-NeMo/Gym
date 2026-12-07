@@ -33,13 +33,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 from pytest import fixture
 
-from nemo_gym.client import SESSION_ID_KEY, ServerClient
-from resources_servers.browsecomp_advanced_harness.app import (
+from environment_servers.browsecomp_advanced_harness.app import (
     BrowseRequest,
     TavilySearchRequest,
     TavilySearchResourcesServer,
     TavilySearchResourcesServerConfig,
 )
+from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from resources_servers.browsecomp_advanced_harness.search_cache import (
     SearchCache,
     normalize_query,
@@ -245,11 +245,9 @@ class TestSearchCacheWiring:
         assert not server._search_cache.enabled
 
     def test_relative_cache_dir_resolves_against_harness_dir(self, tmp_path, monkeypatch) -> None:
-        import resources_servers.browsecomp_advanced_harness.app as app_module
-
         monkeypatch.chdir(tmp_path)  # cwd must not matter
         server = self._server(cache_dir="search_cache_test_relative")
-        expected = Path(app_module.__file__).parent / "search_cache_test_relative"
+        expected = Path(__file__).resolve().parents[1] / "search_cache_test_relative"
         try:
             assert Path(server._search_cache.root) == expected
         finally:

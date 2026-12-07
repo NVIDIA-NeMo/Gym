@@ -13,7 +13,6 @@ mcp_atlas:
       # Select an OCI image and include the approved OpenSandbox provider config. A local SIF or shared
       # agent-environment URL requires explicit development mode and must not produce benchmark scores.
       sandbox_image: ${oc.select:mcp_atlas_sandbox_image,''}
-      sandbox_base_url: ${oc.select:mcp_atlas_sandbox_url,''}
       sandbox_provider: ${oc.select:mcp_atlas_sandbox_provider,sandbox}
       sandbox_development_mode: ${oc.select:mcp_atlas_development_mode,false}
       sandbox_options: ${oc.select:mcp_atlas_sandbox_options,{}}

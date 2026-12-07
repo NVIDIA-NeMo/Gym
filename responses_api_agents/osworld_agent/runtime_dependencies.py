@@ -19,7 +19,7 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 
-OSWORLD_AGENT_RELATIVE_DIR = Path("responses_api_agents/osworld_agent")
+OSWORLD_AGENT_RELATIVE_DIR = Path("environment_servers/osworld_trial")
 
 
 @dataclass(frozen=True)
