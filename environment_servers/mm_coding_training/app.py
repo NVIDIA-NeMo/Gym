@@ -84,7 +84,6 @@ class CodingConfig(BaseResourcesServerConfig):
 
 
 class CodingWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "CodingTrainingServer"
     """Stateless verification; every candidate executes in its own disposable sandbox."""
 
     checkpoint_mode = "stateless"

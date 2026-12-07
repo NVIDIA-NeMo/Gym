@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Own the isolated backend of each sandboxed Partner IF mock-tool session."""
 
-from typing import ClassVar
-
 from fastapi import FastAPI, HTTPException
 from pydantic import JsonValue, PrivateAttr
 
@@ -18,7 +16,6 @@ class MockToolWorkspaceConfig(MockToolsServerConfig):
 
 
 class MockToolWorkspaces(WorkspaceCheckpointIdentity, MockToolsResourcesServer):
-    legacy_session_class: ClassVar[str] = "MockToolsResourcesServer"
     config: MockToolWorkspaceConfig
     _sandboxes: ToolSandboxes = PrivateAttr()
 

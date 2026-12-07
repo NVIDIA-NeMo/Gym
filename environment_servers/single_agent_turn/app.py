@@ -15,7 +15,7 @@ from uuid import uuid4
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body, FastAPI, HTTPException
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, TypeAdapter, ValidationError
 
 from nemo_gym import PARENT_DIR
 from nemo_gym.agents import (
@@ -238,14 +238,8 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
     model_config = ConfigDict(extra="forbid")
 
     sandbox_checkpoint: SandboxCheckpointConfig = Field(default_factory=SandboxCheckpointConfig)
-    import_resources_workspace_checkpoints: bool = Field(
-        default=False,
-        description="Restore workspaces previously checkpointed by the bound Resources Server and continue using its snapshot index.",
-    )
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
-    # Compatibility check for deployments that previously required an isolated agent behind an offline grader.
-    require_agent_owned_sandbox: bool = False
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
     # Resources servers, such as a search server, whose MCP tools every episode grants the agent besides its own
@@ -282,14 +276,6 @@ class SingleAgentTurnEnvironmentServerConfig(AttemptSandboxEnvironmentServerConf
             "through one tool's call"
         ),
     )
-
-    @model_validator(mode="after")
-    def _agent_owns_its_group(self) -> "SingleAgentTurnEnvironmentServerConfig":
-        if self.import_resources_workspace_checkpoints and not self.checkpoint_workspace:
-            raise ValueError("Importing Resources workspace checkpoints requires checkpoint_workspace")
-        if self.require_agent_owned_sandbox and (self.verifier_sandbox is None or self.sandbox_config is None):
-            raise ValueError("require_agent_owned_sandbox needs environment-owned agent and verifier groups")
-        return self
 
 
 class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequest, SingleAgentTurnResponse]):
@@ -446,11 +432,6 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                 f"has ended (end_on_task_state without max_episode_steps), but its type {agent_type!r} cannot stop a "
                 f"run in flight (ROLLOUT_STOP_AGENT_TYPES: {', '.join(sorted(ROLLOUT_STOP_AGENT_TYPES))})"
             )
-
-    def _sandbox_checkpoint_name(self, provider_field: str) -> str | None:
-        if provider_field == "sandbox_provider" and self.config.import_resources_workspace_checkpoints:
-            return self.config.resources_server.name
-        return super()._sandbox_checkpoint_name(provider_field)
 
     def _bound_agent_type(self) -> str | None:
         """The type of the agent server this server binds, as its config names it (None if it names no one type)."""

@@ -164,8 +164,6 @@ class ScaleSWEWorkspaces(RepositoryWorkspaces):
     (``new_task_sandbox``), so a checkpointing server says its episode restarts.
     """
 
-    legacy_session_class = "ScaleSWEResourcesServer"
-
     config: ScaleSWEWorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = ScaleSWEInstanceRequest
 

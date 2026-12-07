@@ -196,7 +196,6 @@ def _task_prompt(body: ToolathlonVerifyRequest) -> str:
 
 
 class ToolathlonWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "ToolathlonVerifiedResourcesServer"
     config: ToolathlonVerifiedResourcesServerConfig
     seed_request_model: ClassVar[type[BaseSeedSessionRequest]] = ToolathlonSeedRequest
     _sessions: dict[str, _Session] = PrivateAttr(default_factory=dict)

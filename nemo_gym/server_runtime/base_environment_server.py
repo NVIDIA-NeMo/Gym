@@ -611,9 +611,6 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
         self._checkpoint = EnvironmentParticipant(
             mode=mode,
             sandbox_owner=(lambda: self.sandboxes) if self.checkpoints_attempt_workspace else None,
-            legacy_workspace_owner=self._sandbox_checkpoint_name(self._primary_sandbox_provider_field)
-            if self.checkpoints_attempt_workspace
-            else None,
         )
         install_server_participant(
             app,

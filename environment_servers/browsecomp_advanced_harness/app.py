@@ -945,7 +945,6 @@ def _last_assistant_text(response) -> str:
 
 
 class TavilySearchResourcesServer(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "TavilySearchResourcesServer"
     config: TavilySearchResourcesServerConfig
 
     _async_tavily_clients: Optional[List[AsyncTavilyClient]] = PrivateAttr(default=None)

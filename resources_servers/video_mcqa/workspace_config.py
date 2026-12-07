@@ -37,7 +37,6 @@ class VideoSandboxServerConfig(BaseResourcesServerConfig):
 
     workspace_environment: EnvironmentServerRef | None = None
     resources_name: str | None = None
-    legacy_resources_class: str | None = None
     sandbox_provider: Optional[str] = None
     sandbox_config: VideoSandboxImageConfig = Field(default_factory=VideoSandboxImageConfig)
     # OpenCode's working directory (WORKDIR of the image), inside sandbox_media_root so that the tools can read the

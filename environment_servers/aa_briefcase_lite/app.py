@@ -373,7 +373,6 @@ def _pairwise_task_prompt(task_markdown: str, check: dict[str, Any]) -> str:
 
 
 class AABriefcaseLiteWorkspaces(GDPValWorkspaces):
-    legacy_session_class: ClassVar[str] = "AABriefcaseLiteResourcesServer"
     """Grade public Lite artifacts with official binary and local pairwise checks."""
 
     config: AABriefcaseLiteResourcesServerConfig

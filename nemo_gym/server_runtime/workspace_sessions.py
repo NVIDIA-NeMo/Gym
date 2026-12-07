@@ -112,7 +112,6 @@ class CheckpointedWorkspaceResourcesServer(WorkspaceSessionResourcesServer):
     routes_sessions_to_owner: ClassVar[bool] = False
 
     def get_session_middleware_key(self) -> str:
-        # The owner still reads the cookie signed under the old Resources Server class and instance name.
         return f"WorkspaceInterface___{self.config.name}"
 
     def setup_resources_checkpoint(self, app: FastAPI) -> None:
@@ -165,17 +164,11 @@ class _WorkspaceCheckpointRoutes:
 
 
 class WorkspaceCheckpointIdentity:
-    """Keep the deployed checkpoint participant and its session cookie addressable by the original Resources name."""
-
-    legacy_session_class: ClassVar[str]
+    """Route public checkpoint requests to the workspace owner."""
 
     @property
     def checkpoint_owner_name(self) -> str:
         return self.config.resources_name or self.config.name
-
-    def get_session_middleware_key(self) -> str:
-        # A checkpointed agent may resume with its pre-migration signed Resources cookie.
-        return f"{self.legacy_session_class}___{self.checkpoint_owner_name}"
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()

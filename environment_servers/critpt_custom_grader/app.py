@@ -362,7 +362,6 @@ async def _close_provider(provider: Any) -> None:
 
 
 class CritPtWorkspaces(WorkspaceCheckpointIdentity, CritPtMetrics, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "CritPtCustomGraderServer"
     ray_enabled = False  # grading runs in sandboxes through Gym's sandbox API; no Ray in the verify path
 
     config: CritPtCustomGraderConfig

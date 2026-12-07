@@ -113,7 +113,6 @@ class SweInternalV1WorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerCon
 
 
 class SweInternalV1Workspaces(RepositoryWorkspaces):
-    legacy_session_class = "SweInternalV1ResourcesServer"
     config: SweInternalV1WorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = SweInternalV1InstanceRequest
 

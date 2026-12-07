@@ -218,9 +218,8 @@ async def test_a_commit_during_grading_exports_the_patch_alone_and_a_restore_gra
     assert len(run_ids) == 2 and len(set(run_ids)) == 2
 
 
-@pytest.mark.parametrize("old_storage", [False, True], ids=["environment-checkpoint", "resources-checkpoint"])
 async def test_a_restored_session_captures_its_patch_against_the_commit_it_was_seeded_at(
-    tmp_path: Path, provider: FakeSnapshotProvider, old_storage: bool
+    tmp_path: Path, provider: FakeSnapshotProvider
 ) -> None:
     config = checkpointing_config(tmp_path / "state")
     original = make_server(config)
@@ -231,19 +230,6 @@ async def test_a_restored_session_captures_its_patch_against_the_commit_it_was_s
         await prepare(client, episode_seed(), task)
         state = (await original.export_session_states(["rs-1"], checkpoint_id="c1"))["rs-1"]
     snapshot = await provider.snapshot(task, name="checkpoint1")
-    if old_storage:
-        # V1 SWE saved the provider receipt alongside the logical session. Only the
-        # Environment consumes it on upgrade; the Resources participant opens no box.
-        state["sandboxes"] = {
-            "task": {
-                "version": 1,
-                "provider_name": provider.name,
-                "descriptor": {"sandbox_id": task.sandbox_id},
-                "snapshot_id": snapshot,
-                "snapshot_ready_ts": time.time(),
-                "spec": {"image": "task"},
-            }
-        }
     write_participant_state(
         tmp_path / "ckpt",
         kind="resources",

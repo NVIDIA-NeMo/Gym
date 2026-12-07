@@ -119,7 +119,6 @@ class SWEGymWorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerConfig, Ag
 
 
 class SWEGymWorkspaces(RepositoryWorkspaces):
-    legacy_session_class = "SWEGymResourcesServer"
     config: SWEGymWorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = SWEGymInstanceRequest
 

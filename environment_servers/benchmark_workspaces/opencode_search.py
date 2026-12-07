@@ -657,7 +657,6 @@ def _training_mask(body: SearchVerifyRequest, unmeasured: bool) -> Dict[str, Any
 
 
 class SearchWorkspaces(WorkspaceCheckpointIdentity, SimpleResourcesServer):
-    legacy_session_class: ClassVar[str] = "SearchResourcesServer"
     config: SearchWorkspaceConfig
 
     JUDGE_PROMPT_TEMPLATE: ClassVar[str] = JUDGE_PROMPT_TEMPLATE

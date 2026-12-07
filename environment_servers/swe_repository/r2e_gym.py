@@ -111,7 +111,6 @@ class R2EGymWorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerConfig, Ag
 
 
 class R2EGymWorkspaces(RepositoryWorkspaces):
-    legacy_session_class = "R2EGymResourcesServer"
     config: R2EGymWorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = R2EGymInstanceRequest
 

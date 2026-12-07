@@ -1549,7 +1549,7 @@ the check."""
         raise AgentCompositionError(message)
 
     def place_workspace_servers(self, global_config_dict: DictConfig) -> None:
-        """Place composed workspace settings on their owners, including when comparing a saved run configuration."""
+        """Place composed workspace settings on their owners."""
         self._place_swe_patch_graders(global_config_dict)
         self._place_task_sandboxes(global_config_dict)
         self._place_session_harness_sandboxes(global_config_dict)
@@ -1769,13 +1769,7 @@ the check."""
             "mcp_server_name",
             "mcp_bearer_token",
         }
-        video_resources = {
-            "video_mcqa": "VideoMCQAResourcesServer",
-            "videomme_v1": "VideoMMEV1ResourcesServer",
-            "videomme_v2": "VideoMMEV2ResourcesServer",
-            "lvbench": "LVBenchResourcesServer",
-            "video_qa_rubric": "VideoQARubricResourcesServer",
-        }
+        video_resources = {"video_mcqa", "videomme_v1", "videomme_v2", "lvbench", "video_qa_rubric"}
         video_settings = {
             "sandbox_provider",
             "sandbox_config",
@@ -1876,7 +1870,6 @@ the check."""
                         for key in settings.keys()
                         & (video_settings | {"num_workers", "session_close_retry_window_seconds"})
                     }
-                    owner["legacy_resources_class"] = video_resources[kind]
                 if kind == "wildclawbench":
                     owner = {"execution": settings["execution"]}
                     public_keys = settings.keys()
@@ -2099,7 +2092,6 @@ the check."""
                     environment.resources_server = reference
                 elif name in workspace_checkpoints:
                     environment.checkpoint_workspace = "when_supported"
-                    environment.import_resources_workspace_checkpoints = True
                     if resource.get("sandbox_checkpoint"):
                         environment.sandbox_checkpoint = deepcopy(resource.sandbox_checkpoint)
                 if name in visual_profiles:

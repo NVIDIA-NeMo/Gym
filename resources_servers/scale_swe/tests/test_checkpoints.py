@@ -172,13 +172,13 @@ async def seed(client: httpx.AsyncClient, body: ResourcesSeedSessionRequest) -> 
     return reply
 
 
-async def checkpoint(client: httpx.AsyncClient, checkpoint_id: str, checkpoint_dir: Path) -> None:
+async def checkpoint(client: httpx.AsyncClient, checkpoint_id: str, checkpoint_dir: Path, *, prefix: str = "") -> None:
     for operation, body in (
         ("prepare", control(checkpoint_id)),
         ("commit", control(checkpoint_id, checkpoint_dir=str(checkpoint_dir))),
         ("resume", control(checkpoint_id)),
     ):
-        reply = await client.post(f"/ng-control/v1/checkpoint/{operation}", json=body, headers=AUTH)
+        reply = await client.post(f"{prefix}/ng-control/v1/checkpoint/{operation}", json=body, headers=AUTH)
         assert reply.status_code == 200, reply.text
 
 
@@ -420,23 +420,24 @@ async def test_a_commit_during_the_stop_after_capture_waits_and_snapshots_nothin
     await server.shutdown()
 
 
-async def test_a_saved_resources_checkpoint_resumes_through_the_public_interface(
+async def test_an_environment_checkpoint_resumes_through_the_public_interface(
     tmp_path: Path, graders: FakeSandboxProvider, grading: AsyncMock
 ) -> None:
     state = checkpointing_config(tmp_path / "state")
     tasks = FakeSnapshotProvider(git_results)
-    previous = make_server(tasks, state)
+    owner_name = "scale_swe_workspace_environment"
+    previous = make_server(tasks, state, resources_name="scale_swe")
+    previous.config.name = owner_name
     async with http(previous) as old:
         await seed(old, episode_seed())
         [original] = tasks.live()
         marker = "touch work-in-progress"
         await tasks.exec(await tasks.connect({"sandbox_id": original}), marker)
-        await checkpoint(old, "before", tmp_path / "checkpoint")
+        await checkpoint(old, "before", tmp_path / "checkpoint", prefix="/task_workspaces")
         cookies = dict(old.cookies)
     await previous.shutdown()
     assert tasks.live() == []
 
-    owner_name = "scale_swe_workspace_environment"
     owner = make_server(tasks, state, resources_name="scale_swe")
     owner.config.name = owner_name
     worker = uvicorn.Server(uvicorn.Config(owner.setup_webserver(), host="127.0.0.1", port=0, log_level="warning"))

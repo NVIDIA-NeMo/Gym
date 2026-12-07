@@ -176,8 +176,8 @@ def test_a_run_saved_by_an_earlier_gym_is_compared_on_its_credential_safe_form(t
         validate_resume(path, current(tmp_path, credentialed_config(CANARY, model="other-model")), materialized)
 
 
-@pytest.mark.parametrize("implementation", ["scale_swe", "deepswe_external1", "swebench_pro"])
-def test_workspace_relocation_accepts_the_old_manifest_and_still_detects_a_changed_grader(tmp_path, implementation):
+def test_resume_rejects_the_old_workspace_owner(tmp_path: Path) -> None:
+    implementation = "swebench_pro"
     authored = {
         "tasks": {
             "resources_servers": {
@@ -195,9 +195,5 @@ def test_workspace_relocation_accepts_the_old_manifest_and_still_detects_a_chang
     GlobalConfigDictParser().place_workspace_servers(new)
     owner = new.tasks.resources_servers[implementation].workspace_environment.name
     assert new[owner].environment_servers
-    assert validate_resume(path, current(tmp_path, new), materialized) is not None
-
-    group = next(iter(new[owner].environment_servers.values()))
-    group.is_verifying_golden_patch = True
     with pytest.raises(ConfigError, match="semantic settings differ"):
         validate_resume(path, current(tmp_path, new), materialized)

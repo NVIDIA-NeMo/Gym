@@ -146,11 +146,6 @@ class VideoWorkspaces(SimpleResourcesServer):
 
     config: VideoSandboxServerConfig
 
-    def get_session_middleware_key(self) -> str:
-        if self.config.resources_name and self.config.legacy_resources_class:
-            return f"{self.config.legacy_resources_class}___{self.config.resources_name}"
-        return super().get_session_middleware_key()
-
     async def verify(self, body: BaseVerifyRequest) -> BaseVerifyResponse:
         raise HTTPException(status_code=405, detail="Video grading is served by the configured Resources Server")
 

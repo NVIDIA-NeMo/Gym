@@ -119,7 +119,6 @@ async def _run(sandbox: AsyncSandbox, command: str, step: str) -> str:
 
 class SWEIFWorkspaces(PartnerIFGradingMixin, PartnerIFMetricsMixin, ScaleSWEWorkspaces):
     # Actor sandboxes live in worker memory, so the server runs one worker (see model_post_init) and no Ray.
-    legacy_session_class = "SWEIFResourcesServer"
     ray_enabled = False
     # Its sessions are its own, not Scale-SWE's checkpointed ones, so its episodes start over after a crash. Its verify
     # grades with a judge and is not safe to run again, so it does not inherit Scale-SWE's `replay`.

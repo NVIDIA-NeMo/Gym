@@ -133,7 +133,6 @@ class SWENextWorkspaceConfig(RepoTaskSessionFields, BaseResourcesServerConfig, A
 
 
 class SWENextWorkspaces(RepositoryWorkspaces):
-    legacy_session_class = "SWENextResourcesServer"
     config: SWENextWorkspaceConfig
     task_model: ClassVar[type[BaseModel]] = SWENextInstanceRequest
 

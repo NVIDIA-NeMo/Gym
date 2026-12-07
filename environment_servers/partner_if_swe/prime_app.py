@@ -219,7 +219,6 @@ class _PrimeVerificationEvidence:
 class PrimeIFWorkspaces(WorkspaceCheckpointIdentity, PartnerIFResourcesServer):
     """Own the task sandbox, then grade only delivered report contents through the shared registry and judge."""
 
-    legacy_session_class: ClassVar[str] = "PrimeIFResourcesServer"
     config: PrimeIFConfig
     checkpoint_mode = "restart_only"
     checkpoint_verify = "wait"

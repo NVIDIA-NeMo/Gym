@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
@@ -85,7 +85,6 @@ class WorkspaceBenchWorkspaces(WorkspaceCheckpointIdentity, SandboxSessionResour
     frozen on this server at seed, so the judge compares the output against the files the agent started from.
     """
 
-    legacy_session_class: ClassVar[str] = "WorkspaceBenchResourcesServer"
     config: WorkspaceBenchConfig
 
     def model_post_init(self, context: Any, /) -> None:
