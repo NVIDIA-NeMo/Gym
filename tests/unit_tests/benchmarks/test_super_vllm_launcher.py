@@ -1158,11 +1158,116 @@ sleep() { "$TEST_SLEEP" 0.01; }
             "VLLM_DECODE_ARGS=(--data-parallel-size 8 --data-parallel-size-local 4)\n"
         )
         for overrides, error in (
-            ({"NUM_DECODE_NODES": "3"}, "must equal NUM_DECODE_NODES"),
+            ({"NUM_DECODE_NODES": "3"}, "NUM_DECODE_NODES must be a multiple"),
             ({"ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE": "4"}, "vLLM balances local ranks"),
         ):
             with self.subTest(overrides=overrides):
                 env = {"VLLM_CONFIG": str(config), "NUM_DECODE_NODES": "2"} | overrides
+                _, command = self.generate_commands(env=env)
+                status, _, stderr = self.run_shell(command, env=env)
+                self.assertEqual(status, 1, stderr)
+                self.assertIn(error, stderr)
+
+    def test_nt4_bf16_three_decode_dp_groups(self) -> None:
+        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16.sh"
+        env = {
+            "NUM_NODES": "8",
+            "NUM_PREFILL_NODES": "2",
+            "NUM_DECODE_NODES": "6",
+            "ALL_NODES": " ".join(f"node{i}" for i in range(8)),
+            "VLLM_PREFILL_ENGINES_PER_NODE": "1",
+            "VLLM_DECODE_ENGINES_PER_NODE": "1",
+            "VLLM_CONFIG": str(config),
+            "SEGMENT": "4",
+        }
+        for rank in range(8):
+            with self.subTest(rank=rank):
+                status, stdout, stderr, recorded = self.run_independent_services(
+                    mode="pd", rank=rank, engines_per_node=1, config_path=config, env_overrides=env
+                )
+                self.assertEqual(status, 7, stderr)
+                engines = [args for key, args in recorded.items() if key.startswith("engine-")]
+                self.assertEqual(len(engines), 1)
+                [args] = engines
+                self.assertEqual(args[args.index("--tensor-parallel-size") + 1], "4")
+                self.assertEqual(args[args.index("--data-parallel-size") + 1], "1" if rank < 2 else "2")
+                self.assertEqual(args[args.index("--data-parallel-size-local") + 1], "1")
+                self.assertIn("--enable-expert-parallel", args)
+                self.assertNotIn("--headless", args)
+                if rank < 2:
+                    self.assertNotIn("--data-parallel-start-rank", args)
+                else:
+                    head = f"node{2 + (rank - 2) // 2 * 2}"
+                    self.assertEqual(args[args.index("--data-parallel-start-rank") + 1], str((rank - 2) % 2))
+                    self.assertEqual(args[args.index("--data-parallel-address") + 1], head)
+                    self.assertEqual(args[args.index("--data-parallel-rpc-port") + 1], "13346")
+                    self.assertIn(f"Decode DP group head={head}", stdout)
+                if rank == 0:
+                    self.assert_router_arguments(
+                        recorded["router"],
+                        [f"http://node{i}:8001" for i in range(2)],
+                        [f"http://node{i}:8001" for i in range(2, 8)],
+                    )
+
+        command, _, batch, calls = self.capture_submission(env=env)
+        self.assertIn("--nodes=8", calls[0])
+        self.assertIn("--segment=4", calls[0])
+        start = 'read -r -a nodes <<< "$ALL_NODES"'
+        setup = start + command.split(start, 1)[1].split("gym_config_args+=(--config", 1)[0]
+        path = Path(self.workdir) / "metrics.yaml"
+        status, _, stderr = self.run_shell(setup, env=env | {"inference_metrics_config": str(path)})
+        self.assertEqual(status, 0, stderr)
+        urls = [f"http://node{i}:8001" for i in range(8)]
+        self.assertEqual(
+            yaml.safe_load(path.read_text())["inference_metrics"]["endpoints"],
+            {f"node{i}": f"{url}/metrics" for i, url in enumerate(urls)},
+        )
+        setup = "cache_urls=()" + batch.split("cache_urls=()", 1)[1].split("    python3 -c", 1)[0]
+        status, stdout, stderr = self.run_shell(
+            'read -r -a nodes <<< "$ALL_NODES"\n' + setup + '\nprintf "%s\\n" "${cache_urls[@]}"', env=env
+        )
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(stdout.splitlines(), urls)
+
+    def test_decode_dp_group_argument_forms_and_local_ranks(self) -> None:
+        config = Path(self.workdir) / "decode-dp.sh"
+        for args in (
+            "--data-parallel-size 8 --data-parallel-size-local 4",
+            "--data-parallel-size=8 --data-parallel-size-local=4",
+            "-dp 8 -dpl 4",
+        ):
+            with self.subTest(args=args):
+                config.write_text(
+                    f"VLLM_COMMON_ARGS=(--data-parallel-size 1)\nVLLM_PREFILL_ARGS=()\nVLLM_DECODE_ARGS=({args})\n"
+                )
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="pd",
+                    rank=7,
+                    engines_per_node=1,
+                    config_path=config,
+                    env_overrides={
+                        "NUM_NODES": "8",
+                        "NUM_PREFILL_NODES": "2",
+                        "NUM_DECODE_NODES": "6",
+                        "ALL_NODES": " ".join(f"node{i}" for i in range(8)),
+                    },
+                )
+                self.assertEqual(status, 7, stderr)
+                [argv] = recorded.values()
+                self.assertEqual(argv[argv.index("--data-parallel-start-rank") + 1], "4")
+                self.assertEqual(argv[argv.index("--data-parallel-address") + 1], "node6")
+
+    def test_decode_dp_groups_reject_invalid_sizes(self) -> None:
+        config = Path(self.workdir) / "invalid-decode-dp.sh"
+        for args, error in (
+            ("-dp 3 -dpl 2", "must be a multiple of data-parallel-size-local"),
+            ("-dp 1 -dpl 2", "must be a multiple of data-parallel-size-local"),
+            ("-dp 2 -dpl 0", "must be positive integers"),
+            ("-dp 2 -dpl", "must be positive integers"),
+        ):
+            with self.subTest(args=args):
+                config.write_text(f"VLLM_COMMON_ARGS=()\nVLLM_PREFILL_ARGS=()\nVLLM_DECODE_ARGS=({args})\n")
+                env = {"VLLM_CONFIG": str(config), "NUM_DECODE_NODES": "6"}
                 _, command = self.generate_commands(env=env)
                 status, _, stderr = self.run_shell(command, env=env)
                 self.assertEqual(status, 1, stderr)

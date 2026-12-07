@@ -47,6 +47,8 @@ set -euo pipefail
 # NUM_DECODE_NODES=2 and VLLM_DECODE_ARGS+=(--data-parallel-size 8 --data-parallel-size-local 4).
 # Each decode node serves its four local ranks; the launcher assigns the shared
 # DP address/port and starting ranks automatically. Keep router intra-node DP at 1.
+# Decode nodes form consecutive groups of DP size / local DP size nodes. For example,
+# NUM_DECODE_NODES=6 with DP2/local DP1 launches three independent two-node groups.
 # SAVE_WARMED_CONTAINER=/shared/images/warmed.sqsh runs startup only (omit eval args),
 # collects all nodes' FlashInfer autotuning caches, compiled JIT modules, CuTe-DSL
 # file caches, and vLLM startup plans inside one image, exports it, and exits.
@@ -504,7 +506,8 @@ fi
 this_node_hostname=\$(hostname)
 read -r -a nodes <<< "\$ALL_NODES"
 
-# One API endpoint per decode node can front a shared multi-node DP group.
+# Form independent decode DP groups from consecutive nodes after the prefill pool.
+# Each node serves its local ranks; router endpoints, readiness, and metrics cover every node.
 # Multiple independent engines deliberately replace the model's DP arguments,
 # and coupled mode manages both tiers' ranks separately below.
 decode_distributed_args=()
@@ -531,9 +534,14 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == independent ]] && \
         echo 'ERROR: Decode DP sizes must be positive integers.' >&2
         exit 1
     fi
+    if (( decode_dp_size < decode_dp_local || decode_dp_size % decode_dp_local != 0 )); then
+        echo 'ERROR: Decode data-parallel-size must be a multiple of data-parallel-size-local.' >&2
+        exit 1
+    fi
     if (( decode_dp_size > decode_dp_local )); then
-        if (( decode_dp_size != $NUM_DECODE_NODES * decode_dp_local )); then
-            echo 'ERROR: Decode data-parallel-size must equal NUM_DECODE_NODES * data-parallel-size-local.' >&2
+        decode_nodes_per_group=\$(( decode_dp_size / decode_dp_local ))
+        if (( $NUM_DECODE_NODES % decode_nodes_per_group != 0 )); then
+            echo 'ERROR: NUM_DECODE_NODES must be a multiple of the decode DP group node count.' >&2
             exit 1
         fi
         if [[ "$ROUTER_INTRA_NODE_DATA_PARALLEL_SIZE" != 1 ]]; then
@@ -541,11 +549,15 @@ if [[ "$VLLM_MODE" == pd && "$VLLM_PD_DEPLOYMENT_MODE" == independent ]] && \
             exit 1
         fi
         if (( SLURM_PROCID >= $NUM_PREFILL_NODES )); then
+            decode_node_index=\$(( SLURM_PROCID - $NUM_PREFILL_NODES ))
+            decode_group_head=\$(( $NUM_PREFILL_NODES + decode_node_index / decode_nodes_per_group * decode_nodes_per_group ))
+            decode_start_rank=\$(( decode_node_index % decode_nodes_per_group * decode_dp_local ))
             decode_distributed_args=(
-                --data-parallel-start-rank "\$(( (SLURM_PROCID - $NUM_PREFILL_NODES) * decode_dp_local ))"
-                --data-parallel-address "\${nodes[$NUM_PREFILL_NODES]}"
+                --data-parallel-start-rank "\$decode_start_rank"
+                --data-parallel-address "\${nodes[decode_group_head]}"
                 --data-parallel-rpc-port $DECODE_DP_RPC_PORT
             )
+            echo "Decode DP group head=\${nodes[decode_group_head]} start_rank=\$decode_start_rank size=\$decode_dp_size local_size=\$decode_dp_local"
         fi
     fi
 fi
