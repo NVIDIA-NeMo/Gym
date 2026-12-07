@@ -909,6 +909,8 @@ layers = [
     "nemo_gym.rollouts",
     # data/
     "nemo_gym.data",
+    # Python verification coordinates the server-owned pool, sandbox borrowing and portable Python installation.
+    "nemo_gym.verification.python_verifier",
     # agents/
     "nemo_gym.agents",
     # models/
@@ -922,8 +924,8 @@ layers = [
     "nemo_gym.artifacts",
     # metrics/
     "nemo_gym.metrics",
-    # verification/
-    "nemo_gym.verification",
+    # Verification primitives shared by the server runtime and the Python verifier.
+    "nemo_gym.verification.judge : nemo_gym.verification.python_verifier_worker : nemo_gym.verification.sandbox_verification : nemo_gym.verification.verifier_fixture : nemo_gym.verification.verifier_sandbox_pool",
     # trajectory/
     "nemo_gym.trajectory",
     # sandbox/
