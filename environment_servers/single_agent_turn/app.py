@@ -7,13 +7,14 @@ import asyncio
 import logging
 import math
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from typing import Any, Literal
 from uuid import uuid4
 
 from aiohttp import ClientConnectorError, ConnectionTimeoutError
 from fastapi import Body
 from omegaconf import DictConfig, OmegaConf
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, PrivateAttr, TypeAdapter, ValidationError
 
 from nemo_gym.agents import (
     AGENT_ACTIVATION_HEADER,
@@ -134,6 +135,14 @@ class SingleAgentTurnEnvironmentServerConfig(BaseEnvironmentServerConfig):
 
     resources_server: ResourcesServerRef
     agent_server: AgentServerRef
+    max_concurrent_resources_seeds: PositiveInt | None = Field(
+        default=None,
+        description="Concurrent resources and tool server seed phases per environment-server worker; None is unlimited.",
+    )
+    max_concurrent_agent_seeds: PositiveInt | None = Field(
+        default=None,
+        description="Concurrent agent session seeds per environment-server worker; None is unlimited.",
+    )
     agent_outcome_policy: AgentOutcomePolicyConfig = Field(default_factory=AgentOutcomePolicyConfig)
     resources_tool_transports: list[Literal["direct_http", "mcp"]] = Field(default_factory=list)
     # Resources servers, such as a search server, whose MCP tools every episode grants the agent besides its own
@@ -155,9 +164,15 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
     checkpoint_mode = "exported"
     applies_model_sampling = True
     response_model = SingleAgentTurnResponse
+    _resources_seed_semaphore: asyncio.Semaphore | None = PrivateAttr(default=None)
+    _agent_seed_semaphore: asyncio.Semaphore | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
+        if self.config.max_concurrent_resources_seeds is not None:
+            self._resources_seed_semaphore = asyncio.Semaphore(self.config.max_concurrent_resources_seeds)
+        if self.config.max_concurrent_agent_seeds is not None:
+            self._agent_seed_semaphore = asyncio.Semaphore(self.config.max_concurrent_agent_seeds)
         # Fail at startup, not on the first episode, when a tool server cannot serve its tools.
         for name in self.tool_server_names:
             self._check_tool_server(name, self.config.resources_server.name)
@@ -496,10 +511,14 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         unless the agent borrows a sandbox the resources seed lent and re-binds them;
         one that grants a tool server's MCP tools always does.
         """
-        seed = await self._seed_resources(request, handles)
-        tool_accesses = await self._seed_tool_servers(request, handles)
-        registered = register_agent_cleanup() if register_agent_cleanup is not None else None
-        await self._seed_agent(request, handles, seed, tool_accesses)
+        # Release each seed slot before the next phase, so slow agent setup cannot hold resources seed slots
+        # and active agent turns consume neither limit. Waiting remains inside the episode's deadline.
+        async with self._resources_seed_semaphore or nullcontext():
+            seed = await self._seed_resources(request, handles)
+            tool_accesses = await self._seed_tool_servers(request, handles)
+        async with self._agent_seed_semaphore or nullcontext():
+            registered = register_agent_cleanup() if register_agent_cleanup is not None else None
+            await self._seed_agent(request, handles, seed, tool_accesses)
         return registered
 
     async def reseed_after_restore(self, request: SingleAgentTurnRequest, handles: "SessionHandles") -> None:

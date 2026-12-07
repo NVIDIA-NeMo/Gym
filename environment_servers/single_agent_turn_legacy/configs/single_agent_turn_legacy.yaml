@@ -9,4 +9,6 @@ single_agent_turn_legacy:
         type: responses_api_agents
         name: ???
       max_concurrent_episodes: null
+      max_concurrent_resources_seeds: null
+      max_concurrent_agent_seeds: null
       queue_timeout_seconds: null

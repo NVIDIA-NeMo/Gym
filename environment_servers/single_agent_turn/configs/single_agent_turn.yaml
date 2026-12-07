@@ -11,6 +11,8 @@ single_agent_turn:
         type: responses_api_agents
         name: ???
       max_concurrent_episodes: null
+      max_concurrent_resources_seeds: null
+      max_concurrent_agent_seeds: null
       queue_timeout_seconds: null
       default_episode_timeout_seconds: 21600
       cleanup_timeout_seconds: 180

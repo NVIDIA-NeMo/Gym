@@ -59,6 +59,35 @@ limits too. Set it to `null` for an agent whose own budget is longer, so only th
 ends as a retryable `environment_server_failed` failure (`Episode timed out`), and rollout collection does not replay it automatically.
 It takes the other keys but applies none of them.
 
+### Seed concurrency limits
+
+`single_agent_turn` and `single_agent_turn_legacy` also accept two independent seed concurrency limits:
+
+| Key | What it does |
+| --- | --- |
+| `max_concurrent_resources_seeds` | Caps episodes seeding their resources server and tool server sessions at once, including sandbox startup and setup performed by those seeds. |
+| `max_concurrent_agent_seeds` | Caps agent session seeds at once, including harness installation and uploads performed by those seeds. |
+
+Both default to `null` (unlimited); otherwise set a positive integer. Set them in the environment server's config
+block, for example:
+
+```yaml
+swe_rebench_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      max_concurrent_resources_seeds: 1024
+      max_concurrent_agent_seeds: 1024
+```
+
+Each limit applies independently in each environment-server worker. Multiple workers or environment servers calling
+the same resources server do not share a limit. The resources seed slot is released before waiting for an agent
+seed slot; both are released before the agent turn. Running agent turns, verification and cleanup consume neither
+slot. These limits therefore throttle setup without capping the number of running episodes.
+
+Waiting for a seed slot counts toward `default_episode_timeout_seconds`, not `queue_timeout_seconds`. Seeds after
+a checkpoint restore use the same limits. Cancellation or a failed seed releases its slot; existing episode cleanup
+still closes the sessions the episode owns.
+
 ## Choose an Environment Server
 
 Start from how your tasks are defined (see [Two kinds of task formats](/main/data#two-kinds-of-task-formats)), then

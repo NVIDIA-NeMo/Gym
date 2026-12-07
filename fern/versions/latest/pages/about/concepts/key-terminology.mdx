@@ -78,6 +78,7 @@ Resources servers and agent servers keep per-episode state in sessions. Use thes
 | --- | --- | --- |
 | **Resources session** / **agent session** | The per-episode state a resources server or an agent server holds, named by `resources_session_id` or `agent_session_id`. | Resources Server session |
 | **Episode session** / **episode seed** | A session an environment server seeds through `/seed_session` or `/v1/agent_sessions`, and that seed. | typed session, typed seed, Environment Server session |
+| **Seed concurrency limit** | A per-environment-server-worker cap on episodes seeding resources sessions or agent sessions at once, released before the agent turn runs. | episode concurrency limit (for a seed-only limit) |
 | **Agent-run seed** | The seed an agent's own `/run` sends to a resources server. | untyped seed |
 | **Lock** | Makes a session's seed and close run one at a time: `ResourcesSessionLocks.locked()`. | fence (for the lock) |
 | **Fence** | The record a close leaves, which refuses a seed that arrives after the close: `ResourcesSessionFences` with `fence()`, `get()` and `raise_if_fenced()`. | closed record, close receipt, tombstone, "remembers the close" |
