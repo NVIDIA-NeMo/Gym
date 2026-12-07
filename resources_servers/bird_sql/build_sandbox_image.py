@@ -27,7 +27,10 @@ only the model's query (``gold_results.py``). Only the two fields are read; prom
 The context is one ordinary folder, so the legacy docker builder works as well as BuildKit. ``--dry-run`` stages
 the context and prints the manifest summary and the docker commands without running them.
 
-TODO: MySQL, once bird_sql has that dialect.
+``--postgres-dumps-dir`` and ``--mysql-dumps-dir`` are for a dataset written per dialect (``postgres_gold`` /
+``mysql_gold``): a folder with one plain dump per database, ``<db_id>.sql``. The image's PostgreSQL and MySQL servers
+are loaded from them while it builds (``sandbox/load_database_dumps.py``). Nothing is converted from SQLite then,
+since the same ``db_id`` cannot be both a converted copy and a dump in one server.
 """
 
 import argparse
@@ -52,10 +55,18 @@ _SANDBOX_DIR = _BIRD_SQL_DIR / "sandbox"
 DATABASES_DIR_NAME = "databases"
 # What the image's Python needs: the runner's engines (pyspark, sqlglot, psycopg and its pool) and the loaders'
 # libraries (pandas, pyarrow). Each is installed at the version this server's uv.lock holds.
-_IMAGE_PACKAGES = ("pyspark", "sqlglot", "psycopg", "psycopg-binary", "psycopg-pool", "pandas", "pyarrow")
+_IMAGE_PACKAGES = ("pyspark", "sqlglot", "psycopg", "psycopg-binary", "psycopg-pool", "pymysql", "pandas", "pyarrow")
 # The server's modules that run inside the image while it builds (the scripts in sandbox/ import them).
-_BUILD_MODULES = ("setup_bird_spark.py", "setup_bird_postgres.py", "eval_utils.py", "gold_results.py")
-_BUILD_SCRIPTS = ("load_database_copies.py", "precompute_gold_results.py")
+_BUILD_MODULES = (
+    "setup_bird_spark.py",
+    "setup_bird_postgres.py",
+    "setup_bird_mysql.py",
+    "eval_utils.py",
+    "gold_results.py",
+)
+_BUILD_SCRIPTS = ("load_database_copies.py", "load_database_dumps.py", "precompute_gold_results.py")
+# Oracle's signing key for its MySQL apt repository, kept next to the Dockerfile.
+_MYSQL_KEY = "mysql.asc"
 GOLD_QUERIES_NAME = "gold_queries.jsonl"
 
 
@@ -81,13 +92,40 @@ def gold_queries(task_files: list[Path]) -> list[dict[str, str]]:
     return [{"db_id": db_id, "gt_sql": gt_sql} for db_id, gt_sql in sorted(pairs)]
 
 
-def write_build_context(context: Path, task_files: Optional[list[Path]] = None) -> int:
-    """Everything the Dockerfile copies except the databases. Returns the number of gold queries written.
+def _link_or_copy(source: Path, target: Path) -> None:
+    try:
+        os.link(source.resolve(), target)
+    except OSError:
+        # Another filesystem (or one without hard links): copy instead.
+        shutil.copyfile(source, target)
 
-    That is the Dockerfile itself, the pinned requirements, the build scripts with the server modules they import,
-    and the gold queries to precompute (an empty file without ``task_files``).
+
+def stage_dumps(context: Path, dumps_dirs: dict[str, Optional[Path]]) -> dict[str, int]:
+    """Link each engine's ``<db_id>.sql`` dumps into ``dumps/<engine>/``. Returns how many per engine.
+
+    Every engine's folder is created, empty without dumps, so the Dockerfile's COPY works either way.
+    """
+    counts = {}
+    for engine, dumps_dir in dumps_dirs.items():
+        target = context / "dumps" / engine
+        target.mkdir(parents=True)
+        dumps = sorted(dumps_dir.glob("*.sql")) if dumps_dir else []
+        if dumps_dir and not dumps:
+            raise ValueError(f"No <db_id>.sql dump under {dumps_dir}")
+        for dump in dumps:
+            _link_or_copy(dump, target / dump.name)
+        counts[engine] = len(dumps)
+    return counts
+
+
+def write_build_context(context: Path, task_files: Optional[list[Path]] = None) -> int:
+    """Everything the Dockerfile copies except the databases and dumps. Returns the number of gold queries written.
+
+    That is the Dockerfile itself, the MySQL repository key, the pinned requirements, the build scripts with the
+    server modules they import, and the gold queries to precompute (an empty file without ``task_files``).
     """
     shutil.copyfile(_SANDBOX_DIR / "Dockerfile", context / "Dockerfile")
+    shutil.copyfile(_SANDBOX_DIR / _MYSQL_KEY, context / _MYSQL_KEY)
     (context / "requirements.txt").write_text(locked_requirements())
     package_dir = context / "build" / "resources_servers" / "bird_sql"
     package_dir.mkdir(parents=True)
@@ -128,13 +166,9 @@ def stage_databases(sources: list[Path], staging: Path) -> dict[str, dict[str, o
                 raise ValueError(f"db_id {db_id!r} is in more than one source; the image holds one database per db_id")
             target = staging / db_id / sqlite_path.name
             target.parent.mkdir(parents=True)
-            try:
-                os.link(sqlite_path.resolve(), target)
-            except OSError:
-                # Another filesystem (or one without hard links): copy instead.
-                shutil.copyfile(sqlite_path, target)
+            _link_or_copy(sqlite_path, target)
             manifest[db_id] = {"bytes": target.stat().st_size, "sha256": _sha256(target)}
-    if not manifest:
+    if sources and not manifest:
         raise ValueError(f"No <db_id>/<db_id>.sqlite found under: {', '.join(map(str, sources))}")
     (staging / MANIFEST_NAME).write_text(json.dumps({"databases": manifest}, indent=1, sort_keys=True) + "\n")
     return manifest
@@ -168,6 +202,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--bird-sql-dir", type=Path, default=_BIRD_SQL_DIR / ".bird_sql", help="BIRD download folder")
     parser.add_argument("--platform", default="linux/amd64")
     parser.add_argument("--sqlite-only", action="store_true", help="skip the Spark and PostgreSQL copies")
+    parser.add_argument("--postgres-dumps-dir", type=Path, default=None, help="<db_id>.sql plain pg_dump files")
+    parser.add_argument("--mysql-dumps-dir", type=Path, default=None, help="<db_id>.sql mysqldump files")
     parser.add_argument("--gold-queries", action="append", type=Path, default=[], help="task JSONL to precompute")
     parser.add_argument(
         "--docker-build-option",
@@ -185,14 +221,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             sources.append(ensure_bird_sql(args.bird_sql_dir))
         else:
             sources.append(ensure_bird_train(args.bird_sql_dir) / "train_databases")
-    if not sources:
-        parser.error("give at least one --split or --databases-dir")
-    for source in sources:
+    dumps_dirs = {"postgres": args.postgres_dumps_dir, "mysql": args.mysql_dumps_dir}
+    given_dumps = [d for d in dumps_dirs.values() if d is not None]
+    if not sources and not given_dumps:
+        parser.error("give at least one --split, --databases-dir, --postgres-dumps-dir or --mysql-dumps-dir")
+    for source in [*sources, *given_dumps]:
         if not source.is_dir():
             parser.error(f"not a folder: {source}")
+    # A dataset with its own dumps is not also converted from SQLite: one db_id cannot be both in one server.
+    sqlite_only = args.sqlite_only or bool(given_dumps) or not sources
 
     # Next to the first source, so the hard links stay on one filesystem.
-    context = Path(tempfile.mkdtemp(prefix=".sandbox_image_context_", dir=sources[0].resolve().parent))
+    anchor = (sources or given_dumps)[0].resolve().parent
+    context = Path(tempfile.mkdtemp(prefix=".sandbox_image_context_", dir=anchor))
     try:
         gold_count = write_build_context(context, args.gold_queries)
         staging = context / DATABASES_DIR_NAME
@@ -201,12 +242,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         total_gb = sum(int(entry["bytes"]) for entry in manifest.values()) / 1e9
         print(f"Staged {len(manifest)} databases, {total_gb:.2f} GB, from {len(sources)} source(s)")
         print(f"Gold queries to precompute: {gold_count}")
+        dump_counts = stage_dumps(context, dumps_dirs)
+        print(f"Dumps to load: {dump_counts['postgres']} PostgreSQL, {dump_counts['mysql']} MySQL")
         commands = docker_commands(
             args.image,
             context,
             platform=args.platform,
             push=args.push,
-            sqlite_only=args.sqlite_only,
+            sqlite_only=sqlite_only,
             build_options=tuple(args.docker_build_option),
         )
         for command in commands:

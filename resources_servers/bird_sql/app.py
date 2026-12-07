@@ -201,6 +201,10 @@ class BirdSqlResourcesServerConfig(BaseResourcesServerConfig):
     # the read-only login the model's query runs as (the server listens on its local socket only).
     sandbox_postgres_data_dir: str = "/data/bird_sql/pgdata"
     sandbox_postgres_dsn: str = "postgresql://bird_reader@/bird?host=/var/run/postgresql"
+    # ``dialect: mysql``: the image's loaded MySQL data directory, which the runner starts a server on (loopback
+    # only), and the SELECT-only login the queries run as.
+    sandbox_mysql_data_dir: str = "/data/bird_sql/mysql"
+    sandbox_mysql_dsn: str = "mysql://bird_reader@127.0.0.1:3306"
     # Where the image holds gold results stored ahead of time (``build_sandbox_image.py --gold-queries``). A row
     # whose gold query has one runs only the model's query; any other row runs both, as without this setting.
     sandbox_gold_results_dir: str = "/data/bird_sql/gold_results"
@@ -268,9 +272,6 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
         if self.config.mysql_gold and self.config.dialect != "mysql":
             raise ValueError("mysql_gold needs dialect: mysql")
         gold_on_server = self.config.postgres_gold or self.config.mysql_gold
-        if self.config.sandbox_provider is not None and gold_on_server:
-            # TODO: the image needs a MySQL server, and data loaded from each dialect's own dumps.
-            raise ValueError("sandbox_provider does not support postgres_gold or mysql_gold yet")
         self._semaphore = asyncio.Semaphore(self.config.max_concurrency)
         self._spark_sessions: Dict[str, Any] = {}
         self._verified_count = 0
@@ -369,6 +370,9 @@ class BirdSqlResourcesServer(SimpleResourcesServer):
                         postgres_data_dir=self.config.sandbox_postgres_data_dir,
                         postgres_dsn=self.config.sandbox_postgres_dsn,
                         gold_result_path=gold_path,
+                        mysql_data_dir=self.config.sandbox_mysql_data_dir,
+                        mysql_dsn=self.config.sandbox_mysql_dsn,
+                        gold_on_server=self.config.postgres_gold or self.config.mysql_gold,
                     )
             except SandboxVerificationError as e:
                 if attempt == attempts:

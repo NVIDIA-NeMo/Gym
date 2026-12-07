@@ -14,6 +14,10 @@ engines and the databases.
   this runner starts on its local socket. The server holds one schema per ``db_id``.
 - ``spark``: the gold query runs on the SQLite file and the model's query on a local Spark session over the
   image's Parquet copy of the database.
+- ``mysql``: both queries run on the image's MySQL server, which this runner starts on loopback.
+
+With ``gold_on_server`` (a dataset whose gold queries are written per dialect) the gold query runs on the same
+PostgreSQL or MySQL server as the model's query, and no SQLite file is needed.
 
 When the image holds the gold query's result (``gold_results.py``), the gold query is not run: its stored rows are
 read, the file is removed before the model's query runs, and only the model's query is executed.
@@ -37,6 +41,7 @@ from gold_results import decode_rows
 _MISSING = {"match": False, "error": "database_missing"}
 _POSTGRES_LOG = "/tmp/bird_sql_postgres.log"
 _POSTGRES_START_TIMEOUT_S = 120
+_MYSQL_START_TIMEOUT_S = 120
 
 
 def _start_postgres(data_dir: str) -> None:
@@ -84,11 +89,46 @@ def _stored_gold_rows(path: str | None) -> list | None:
     return rows
 
 
+def _start_mysql(data_dir: str, dsn: str) -> None:
+    """Start the image's MySQL server on loopback and wait until the reader login connects."""
+    import time
+
+    from resources_servers.bird_sql.setup_bird_mysql import connect
+
+    command = [
+        "mysqld",
+        f"--datadir={data_dir}",
+        "--bind-address=127.0.0.1",
+        "--port=3306",
+        "--mysqlx=OFF",
+        "--socket=/tmp/bird_sql_mysql.sock",
+        "--pid-file=/tmp/bird_sql_mysqld.pid",
+        "--log-error=/tmp/bird_sql_mysqld.log",
+        "--daemonize",
+    ]
+    if os.geteuid() == 0:
+        command.append("--user=mysql")  # the server refuses to run as root
+    started = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    deadline = time.monotonic() + _MYSQL_START_TIMEOUT_S
+    while started.returncode == 0:
+        try:
+            connect(dsn).close()
+            return
+        except Exception:  # noqa: BLE001 - not accepting connections yet
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.25)
+    log = Path("/tmp/bird_sql_mysqld.log")
+    tail = log.read_text(errors="replace")[-2000:] if log.exists() else ""
+    raise RuntimeError(f"MySQL did not start (exit {started.returncode}): {started.stdout[-1000:]}\n{tail}")
+
+
 async def _grade(request: dict) -> dict:
     dialect = request["dialect"]
-    # The gold query is SQLite in every dialect, so the SQLite file is always needed.
+    gold_on_server = bool(request.get("gold_on_server"))
+    # Unless the gold runs on the server, it is SQLite, so the SQLite file is needed in every dialect.
     db_path = Path(request["db_path"])
-    if not db_path.is_file():
+    if not gold_on_server and not db_path.is_file():
         # Checked before connecting: sqlite3.connect would create an empty database here and then report the gold
         # query as broken, hiding that the image has no such database.
         return _MISSING
@@ -112,10 +152,22 @@ async def _grade(request: dict) -> dict:
         pool = PostgresPool(request["postgres_dsn"], 1)
         try:
             match, _gold, _pred, error = await execute_and_compare_postgres(
-                db_path=db_path, pool=pool, db_id=request["db_id"], **queries
+                db_path=db_path, pool=pool, db_id=request["db_id"], gold_on_postgres=gold_on_server, **queries
             )
         finally:
             await pool.close()
+    elif dialect == "mysql":
+        from eval_utils import execute_and_compare_mysql
+
+        from resources_servers.bird_sql.setup_bird_mysql import check_mysql_loaded
+
+        _start_mysql(request["mysql_data_dir"], request["mysql_dsn"])
+        if request["db_id"] not in check_mysql_loaded(request["mysql_dsn"]):
+            return _MISSING
+        queries.pop("gold_rows")  # a stored gold result is a SQLite result; this gold is MySQL
+        match, _gold, _pred, error = await execute_and_compare_mysql(
+            db_path=db_path, dsn=request["mysql_dsn"], db_id=request["db_id"], gold_on_mysql=gold_on_server, **queries
+        )
     elif dialect == "spark":
         from setup_bird_spark import is_loaded, open_bird_spark_database
 

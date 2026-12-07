@@ -37,14 +37,17 @@ _HARNESS_FILES = {
     "sqlite": ("eval_utils.py", "gold_results.py"),
     "postgres": ("eval_utils.py", "gold_results.py"),
     "spark": ("eval_utils.py", "gold_results.py", "setup_bird_spark.py"),
+    "mysql": ("eval_utils.py", "gold_results.py", "setup_bird_mysql.py"),
 }
+# eval_utils imports the MySQL connection helper by its package path, so that file is uploaded under it.
+_PACKAGE_PATH = {"setup_bird_mysql.py": "resources_servers/bird_sql/setup_bird_mysql.py"}
 DEFAULT_WORK_DIR = "/tmp/bird_sql_verify"
 # Interpreter start-up, opening the database and writing the result, on top of the two queries' own deadlines.
 _EXEC_OVERHEAD_S = 60
 # Starting the engine before the queries run: the PostgreSQL server, or a JVM and the database's Spark tables.
-_ENGINE_START_S = {"sqlite": 0, "postgres": 120, "spark": 240}
+_ENGINE_START_S = {"sqlite": 0, "postgres": 120, "spark": 240, "mysql": 180}
 
-Dialect = Literal["sqlite", "postgres", "spark"]
+Dialect = Literal["sqlite", "postgres", "spark", "mysql"]
 
 ErrorTag = Literal["gold_sql_error", "gold_sql_timeout", "pred_sql_error", "pred_sql_timeout", "database_missing"]
 
@@ -63,7 +66,10 @@ def exec_timeout_s(timeout_s: float, dialect: Dialect = "sqlite") -> float:
 def _runner_files(dialect: Dialect) -> dict[str, str]:
     return {
         RUNNER_FILE: _RUNNER.read_text(encoding="utf-8"),
-        **{name: (_BIRD_SQL_DIR / name).read_text(encoding="utf-8") for name in _HARNESS_FILES[dialect]},
+        **{
+            _PACKAGE_PATH.get(name, name): (_BIRD_SQL_DIR / name).read_text(encoding="utf-8")
+            for name in _HARNESS_FILES[dialect]
+        },
     }
 
 
@@ -90,12 +96,17 @@ async def execute_and_compare_in_sandbox(
     postgres_data_dir: Optional[str] = None,
     postgres_dsn: Optional[str] = None,
     gold_result_path: Optional[str] = None,
+    mysql_data_dir: Optional[str] = None,
+    mysql_dsn: Optional[str] = None,
+    gold_on_server: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """Sandboxed equivalent of ``execute_and_compare`` and its Spark and PostgreSQL variants.
 
     Returns ``(match, error_tag)``. ``db_path`` is the database's SQLite file inside the sandbox, which the gold
     query runs on in every dialect. ``postgres`` also needs ``db_id``, ``postgres_data_dir`` and ``postgres_dsn``;
-    ``spark`` needs ``db_id`` and ``spark_warehouse_dir``. ``error_tag`` is one of ``execute_and_compare``'s tags or
+    ``spark`` needs ``db_id`` and ``spark_warehouse_dir``; ``mysql`` needs ``db_id``, ``mysql_data_dir`` and
+    ``mysql_dsn``. With ``gold_on_server`` (``postgres`` and ``mysql`` only) the gold query is written in that
+    dialect and runs on the same server as the model's query, so ``db_path`` is not read. ``error_tag`` is one of ``execute_and_compare``'s tags or
     ``database_missing``. Raises ``SandboxVerificationError`` when the sandbox or the runner fails.
 
     ``gold_result_path`` is where the sandbox would hold the gold query's stored result
@@ -112,10 +123,17 @@ async def execute_and_compare_in_sandbox(
         request |= {"db_id": db_id, "postgres_data_dir": postgres_data_dir, "postgres_dsn": postgres_dsn}
     elif dialect == "spark":
         request |= {"db_id": db_id, "spark_warehouse_dir": spark_warehouse_dir}
+    elif dialect == "mysql":
+        request |= {"db_id": db_id, "mysql_data_dir": mysql_data_dir, "mysql_dsn": mysql_dsn}
+    if gold_on_server:
+        if dialect not in ("postgres", "mysql"):
+            raise ValueError(f"gold_on_server needs dialect postgres or mysql, got {dialect!r}")
+        request["gold_on_server"] = True
     missing = sorted(name for name, value in request.items() if value is None)
     if missing:
         raise ValueError(f"dialect {dialect!r} needs: {', '.join(missing)}")
-    if gold_result_path is not None:
+    if gold_result_path is not None and not gold_on_server:
+        # A stored gold result is the gold query's rows on SQLite; a gold that runs on the server has none.
         request["gold_result_path"] = gold_result_path
     parsed = await run_verification_sandbox(
         provider=provider,

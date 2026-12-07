@@ -36,6 +36,7 @@ _SOCKET = "host=/var/run/postgresql"
 ADMIN_USER = "bird"
 DATABASE = "bird"
 READER_DSN = f"postgresql://bird_reader@/{DATABASE}?{_SOCKET}"
+ADMIN_DSN = f"postgresql://{ADMIN_USER}@/{DATABASE}?{_SOCKET}"
 
 
 def _as_postgres(*command: str) -> None:
@@ -60,25 +61,38 @@ def load_spark(databases_dir: Path, warehouse_dir: Path) -> int:
     return count
 
 
-def load_postgres(databases_dir: Path, data_dir: Path) -> int:
-    data_dir.mkdir(parents=True)
-    if os.geteuid() == 0:
-        subprocess.run(["chown", "postgres:postgres", str(data_dir)], check=True)
-    _as_postgres("initdb", "--pgdata", str(data_dir), "--username", ADMIN_USER, "--auth-local", "trust")
+def start_postgres(data_dir: Path) -> None:
+    """Start the image's server on its local socket only, first creating the data directory and database if new."""
+    new = not (data_dir / "PG_VERSION").exists()
+    if new:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0:
+            subprocess.run(["chown", "postgres:postgres", str(data_dir)], check=True)
+        _as_postgres("initdb", "--pgdata", str(data_dir), "--username", ADMIN_USER, "--auth-local", "trust")
     log = str(data_dir / "build.log")
     _as_postgres(
         "pg_ctl", "--pgdata", str(data_dir), "--wait", "--log", log, "--options", "-c listen_addresses=''", "start"
     )
-    try:
+    if new:
         with psycopg.connect(f"postgresql://{ADMIN_USER}@/postgres?{_SOCKET}", autocommit=True) as conn:
             conn.execute(f'CREATE DATABASE "{DATABASE}"')
-        db_ids = ensure_bird_postgres(databases_dir, f"postgresql://{ADMIN_USER}@/{DATABASE}?{_SOCKET}", READER_DSN)
+
+
+def stop_postgres(data_dir: Path) -> None:
+    """Stop the server cleanly, so the runner's start needs no recovery."""
+    _as_postgres("pg_ctl", "--pgdata", str(data_dir), "--wait", "--mode", "fast", "stop")
+
+
+def load_postgres(databases_dir: Path, data_dir: Path) -> int:
+    start_postgres(data_dir)
+    try:
+        db_ids = ensure_bird_postgres(databases_dir, ADMIN_DSN, READER_DSN)
         with psycopg.connect(READER_DSN) as conn:
             loaded = conn.execute('SELECT count(*) FROM "_bird_meta".loaded').fetchone()[0]
         if loaded != len(db_ids):
             raise RuntimeError(f"PostgreSQL holds {loaded} db_ids, expected {len(db_ids)}")
     finally:
-        _as_postgres("pg_ctl", "--pgdata", str(data_dir), "--wait", "--mode", "fast", "stop")
+        stop_postgres(data_dir)
     return len(db_ids)
 
 

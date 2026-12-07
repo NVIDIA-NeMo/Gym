@@ -30,6 +30,10 @@ and does not fail the check.
 ``--dialect spark`` or ``postgres`` runs the prediction on that engine in the sandbox; the gold query is SQLite in
 every dialect. ``gold`` and ``mixed`` then feed SQLite queries to the other engine, so use ``stored``.
 
+``--gold-on-server`` is for a dataset whose gold queries are written in the dialect (``--dialect postgres`` or
+``mysql``): the gold runs on the same server as the prediction, so ``gold`` and ``mixed`` are meaningful again, and
+``gold`` checks that every gold query runs and matches itself on the image's data.
+
 Prints one JSON summary (counts, the sandbox failures, the disagreements, seconds per verification) and exits
 nonzero when a sandbox failed, an outcome differs from the host's, or a ``gold`` row does not match. It prints
 row ids and database names, never SQL or query results.
@@ -222,7 +226,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--provider", required=True, help="a provider config file with a `sandbox` block, or `local`")
     parser.add_argument("--image", default=None, help="the sandbox image (not used by the local provider)")
     parser.add_argument("--python", default="python3", help="the interpreter inside the sandbox")
-    parser.add_argument("--dialect", choices=("sqlite", "spark", "postgres"), default="sqlite")
+    parser.add_argument("--dialect", choices=("sqlite", "spark", "postgres", "mysql"), default="sqlite")
+    parser.add_argument(
+        "--gold-on-server",
+        action="store_true",
+        help="the gold queries are written in the dialect and run on the same server (postgres_gold / mysql_gold)",
+    )
+    parser.add_argument("--sandbox-mysql-data-dir", default="/data/bird_sql/mysql")
+    parser.add_argument("--sandbox-mysql-dsn", default="mysql://bird_reader@127.0.0.1:3306")
     parser.add_argument("--sandbox-databases-dir", default="/data/bird_sql/databases")
     parser.add_argument("--sandbox-spark-warehouse-dir", default="/data/bird_sql/spark_warehouse")
     parser.add_argument("--sandbox-gold-results-dir", default="/data/bird_sql/gold_results")
@@ -243,8 +254,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.host_databases_dir is not None:
-        if args.dialect == "spark":
-            parser.error("Spark has no host comparison here; use --predictions stored")
+        if args.dialect in ("spark", "mysql") or args.gold_on_server:
+            parser.error("the host comparison covers SQLite, and PostgreSQL with a SQLite gold; use --predictions")
         if args.dialect == "postgres" and not args.host_postgres_dsn:
             parser.error("--dialect postgres with --host-databases-dir also needs --host-postgres-dsn")
 
@@ -282,6 +293,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "spark_warehouse_dir": args.sandbox_spark_warehouse_dir,
                 "postgres_data_dir": args.sandbox_postgres_data_dir,
                 "postgres_dsn": args.sandbox_postgres_dsn,
+                "mysql_data_dir": args.sandbox_mysql_data_dir,
+                "mysql_dsn": args.sandbox_mysql_dsn,
+                "gold_on_server": args.gold_on_server,
             },
         )
     )

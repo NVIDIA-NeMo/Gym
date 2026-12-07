@@ -97,27 +97,34 @@ def test_the_build_context_holds_the_dockerfile_and_the_databases_it_copies(tmp_
         seen["files"] = sorted(p.relative_to(context).as_posix() for p in context.rglob("*") if p.is_file())
         seen["dockerfile"] = (context / "Dockerfile").read_text()
         seen["gold_queries"] = (context / "gold_queries.jsonl").read_text()
+        seen["dump_dirs"] = sorted(p.name for p in (context / "dumps").iterdir())
+        seen["paths"] = {p.relative_to(context).as_posix() for p in context.rglob("*")}
 
     monkeypatch.setattr(build_sandbox_image.subprocess, "run", fake_run)
     assert main(["--image", "registry/bird-sql-verifier:v1", "--databases-dir", str(source)]) == 0
     assert seen["files"] == [
         "Dockerfile",
         "build/load_database_copies.py",
+        "build/load_database_dumps.py",
         "build/precompute_gold_results.py",
         "build/resources_servers/bird_sql/eval_utils.py",
         "build/resources_servers/bird_sql/gold_results.py",
+        "build/resources_servers/bird_sql/setup_bird_mysql.py",
         "build/resources_servers/bird_sql/setup_bird_postgres.py",
         "build/resources_servers/bird_sql/setup_bird_spark.py",
         f"databases/{MANIFEST_NAME}",
         "databases/movies/movies.sqlite",
         "gold_queries.jsonl",
+        "mysql.asc",
         "requirements.txt",
     ]
+    # No dumps were given: the folders are there, empty, so the Dockerfile's COPY and load steps still work.
+    assert seen["dump_dirs"] == ["mysql", "postgres"]
     assert seen["gold_queries"] == ""  # no --gold-queries: an empty file, so the Dockerfile's COPY still works
     # Every path the Dockerfile copies from the context is in it, and nothing needs a BuildKit-only named context.
     for line in seen["dockerfile"].splitlines():
         if line.startswith("COPY ") and "--from=" not in line:
-            assert any(f.startswith(line.split()[1].rstrip("/")) for f in seen["files"]), line
+            assert line.split()[1].rstrip("/") in seen["paths"], line
     assert "--from=databases" not in seen["dockerfile"]
 
 
@@ -129,6 +136,7 @@ def test_requirements_pin_the_servers_locked_versions(tmp_path) -> None:
         "psycopg",
         "psycopg-binary",
         "psycopg-pool",
+        "pymysql",
         "pandas",
         "pyarrow",
     ]
@@ -177,7 +185,7 @@ def test_dry_run_prints_the_commands_runs_nothing_and_leaves_no_staging_folder(t
 def test_a_source_is_required(capsys) -> None:
     with pytest.raises(SystemExit):
         main(["--image", "registry/bird-sql-verifier:v1"])
-    assert "give at least one --split or --databases-dir" in capsys.readouterr().err
+    assert "give at least one --split, --databases-dir" in capsys.readouterr().err
 
 
 def test_gold_queries_keep_only_the_database_and_the_query(tmp_path, monkeypatch) -> None:
@@ -206,3 +214,39 @@ def test_gold_queries_keep_only_the_database_and_the_query(tmp_path, monkeypatch
 def test_extra_docker_build_options_are_passed_through(tmp_path) -> None:
     (build,) = docker_commands("img:v1", tmp_path, platform="linux/amd64", push=False, build_options=("--memory=48g",))
     assert build == ["docker", "build", "--platform", "linux/amd64", "--memory=48g", "-t", "img:v1", str(tmp_path)]
+
+
+def test_a_dataset_with_its_own_dumps_is_not_converted_from_sqlite(tmp_path, monkeypatch) -> None:
+    source = _databases(tmp_path / "databases", movies=b"movies-db")
+    pg = tmp_path / "pg_dumps"
+    pg.mkdir()
+    (pg / "movies.sql").write_text("CREATE TABLE film (x int);")
+    (pg / "notes.txt").write_text("not a dump")
+    my = tmp_path / "mysql_dumps"
+    my.mkdir()
+    (my / "movies.sql").write_text("CREATE TABLE film (x int);")
+    (my / "shops.sql").write_text("CREATE TABLE sale (x int);")
+    seen = {}
+
+    def fake_run(command, check):
+        context = Path(command[-1])
+        seen["command"] = command
+        seen["dumps"] = sorted(p.relative_to(context / "dumps").as_posix() for p in (context / "dumps").rglob("*.sql"))
+
+    monkeypatch.setattr(build_sandbox_image.subprocess, "run", fake_run)
+    args = ["--image", "img:v1", "--databases-dir", str(source)]
+    assert main([*args, "--postgres-dumps-dir", str(pg), "--mysql-dumps-dir", str(my)]) == 0
+    assert seen["dumps"] == ["mysql/movies.sql", "mysql/shops.sql", "postgres/movies.sql"]
+    # One db_id cannot be both a converted copy and a dump in one server, so the SQLite conversion is skipped.
+    assert "LOAD_COPIES=0" in seen["command"]
+
+    # Dumps alone are enough: an image for PostgreSQL and MySQL needs no SQLite files.
+    assert main(["--image", "img:v1", "--mysql-dumps-dir", str(my)]) == 0
+    assert seen["dumps"] == ["mysql/movies.sql", "mysql/shops.sql"]
+
+
+def test_an_empty_dumps_folder_is_an_error(tmp_path) -> None:
+    empty = tmp_path / "dumps"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="No <db_id>.sql dump"):
+        main(["--image", "img:v1", "--postgres-dumps-dir", str(empty), "--dry-run"])

@@ -421,6 +421,22 @@ class TestSandboxedServer:
         # Where the image would hold this gold query's stored result; the runner uses it only if it is there.
         assert call["gold_result_path"] == gold_result_path("/data/bird_sql/gold_results", "TestDB", _GOLD)
 
+    @pytest.mark.parametrize(
+        "config", [{"dialect": "postgres", "postgres_gold": True}, {"dialect": "mysql", "mysql_gold": True}]
+    )
+    async def test_a_gold_written_in_the_dialect_runs_on_the_sandbox_server(
+        self, tmp_path, monkeypatch, databases_dir, config
+    ) -> None:
+        # No server is reachable from this test: on the host path startup would try to check one and fail.
+        server = _sandbox_server(tmp_path, monkeypatch, databases_dir, **config)
+        calls = _failing_sandbox(monkeypatch, failures=0)
+        resp = await server.verify(_make_verify_request(_sql_block(_GOLD), gt_sql=_GOLD))
+        assert (resp.reward, resp.mask_sample) == (1.0, False)
+        (call,) = calls
+        assert (call["dialect"], call["gold_on_server"]) == (config["dialect"], True)
+        assert call["mysql_data_dir"] == "/data/bird_sql/mysql"
+        assert call["mysql_dsn"] == "mysql://bird_reader@127.0.0.1:3306"
+
 
 class TestOtherDialectRequests:
     async def test_postgres(self) -> None:
@@ -472,6 +488,58 @@ class TestOtherDialectRequests:
         )
         assert "postgres_dsn" not in request
         assert provider.execs[0][1] == exec_timeout_s(30.0, "spark") == 380.0
+
+    async def test_mysql(self) -> None:
+        provider = _FakeProvider()
+        await _grade(
+            provider,
+            dialect="mysql",
+            db_id="TestDB",
+            mysql_data_dir="/data/mysql",
+            mysql_dsn="mysql://reader@127.0.0.1:3306",
+            gold_on_server=True,
+            gold_result_path="/data/gold/TestDB/abc.json",
+        )
+        prefix = next(iter(provider.uploads)).split("/sandbox_runner.py")[0].rsplit("/", 1)[0]
+        prefix = next(p for p in provider.uploads if p.endswith(f"/{RUNNER_FILE}")).rsplit("/", 1)[0]
+        # eval_utils imports the MySQL connection helper by its package path, so it is uploaded under that path.
+        assert set(provider.uploads) == {
+            f"{prefix}/{RUNNER_FILE}",
+            f"{prefix}/eval_utils.py",
+            f"{prefix}/gold_results.py",
+            f"{prefix}/resources_servers/bird_sql/setup_bird_mysql.py",
+            f"{prefix}/request.json",
+        }
+        request = json.loads(provider.uploads[f"{prefix}/request.json"])
+        assert request == {
+            "dialect": "mysql",
+            "db_path": "/data/db/TestDB/TestDB.sqlite",
+            "gold_sql": _GOLD,
+            "pred_sql": _GOLD,
+            "timeout_s": 30.0,
+            "db_id": "TestDB",
+            "mysql_data_dir": "/data/mysql",
+            "mysql_dsn": "mysql://reader@127.0.0.1:3306",
+            "gold_on_server": True,
+        }
+        # A stored gold result is a SQLite result, so it is not offered for a gold that runs on the server.
+        assert "gold_result_path" not in request
+        assert provider.execs[0][1] == exec_timeout_s(30.0, "mysql") == 320.0
+
+    async def test_gold_on_server_is_for_postgres_and_mysql(self) -> None:
+        provider = _FakeProvider()
+        await _grade(
+            provider,
+            dialect="postgres",
+            db_id="TestDB",
+            postgres_data_dir="/data/pgdata",
+            postgres_dsn="postgresql://reader@/bird",
+            gold_on_server=True,
+        )
+        prefix = next(p for p in provider.uploads if p.endswith(f"/{RUNNER_FILE}")).rsplit("/", 1)[0]
+        assert json.loads(provider.uploads[f"{prefix}/request.json"])["gold_on_server"] is True
+        with pytest.raises(ValueError, match="gold_on_server needs dialect postgres or mysql"):
+            await _grade(_FakeProvider(), dialect="sqlite", gold_on_server=True)
 
     @pytest.mark.parametrize(
         "dialect, settings, missing",
