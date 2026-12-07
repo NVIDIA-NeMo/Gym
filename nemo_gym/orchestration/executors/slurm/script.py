@@ -115,11 +115,17 @@ _SCRIPT_TEMPLATE = """\
 
 
 def _render_directives(compute: SlurmComputeConfig, remote_bench_dir: Path, benchmark_name: str) -> str:
+    if compute.no_requeue:
+        for args in (compute.extra_args, *(pool.extra_args for pool in compute.node_pools.values())):
+            if "no-requeue" in args or "requeue" in args:
+                raise ValueError("Use no_requeue: true without conflicting extra_args requeue directives")
     lines = []
     lines.append(f"#SBATCH --job-name=gym-{benchmark_name}")
     lines.append(f"#SBATCH --account={compute.account}")
     if compute.walltime:
         lines.append(f"#SBATCH --time={compute.walltime}")
+    if compute.no_requeue:
+        lines.append("#SBATCH --no-requeue")
     # --chdir sets the batch script's cwd on the HOST, so srun --output=logs/... resolves there.
     # Container-side cwd is set separately per step (see driver_workdir_flag).
     lines.append(f"#SBATCH --chdir={remote_bench_dir}")
@@ -1579,6 +1585,14 @@ def build_sbatch_script(
             f"--container-image={shlex.quote(config.driver.container)} {admission_entrypoint}"
         )
         resume_prologue = render_resume_prologue(resume, admission_command=admission_command)
+
+    if compute.no_requeue:
+        resume_prologue = (
+            'if [ "${SLURM_RESTART_COUNT-0}" != "0" ]; then\n'
+            '  echo "Refusing restarted Slurm job" >&2\n'
+            "  exit 1\n"
+            "fi\n" + resume_prologue
+        )
 
     # Every service step but the collector, whose loss costs telemetry, not the run.
     watched = [

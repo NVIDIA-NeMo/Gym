@@ -404,6 +404,7 @@ class SlurmComputeConfig(BaseComputeConfig):
     walltime: str | None = None
     node_pools: dict[str, NodePool] = {}
     extra_args: dict[str, str] = {}  # Job-level #SBATCH directives (e.g. --comment, --mail-user).
+    no_requeue: bool = False
     # Snapshot every node's Lustre metadata request counters at each phase of a benchmark's job into
     # `<benchmark dir>/logs/lustre-md-stats-<slurm job id>.tsv`; `gym eval lustre-stats` reads it.
     lustre_md_stats: bool = False
@@ -414,6 +415,8 @@ class SlurmComputeConfig(BaseComputeConfig):
         data = handler(self)
         if not self.lustre_md_stats:
             data.pop("lustre_md_stats", None)
+        if not self.no_requeue:
+            data.pop("no_requeue", None)
         return data
 
 

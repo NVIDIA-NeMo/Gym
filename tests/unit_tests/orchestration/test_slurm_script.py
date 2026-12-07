@@ -1230,6 +1230,94 @@ def test_build_sbatch_script_not_resumable_omits_prologue(submit_config, bench_d
     assert "\n    +resume_from_cache=True" not in script
 
 
+def test_slurm_no_requeue_is_optional_and_preserves_default_serialization(submit_config, bench_dir):
+    compute = next(iter(submit_config.compute.values()))
+    benchmark = submit_config.driver.benchmarks["gsm8k"]
+    original = build_sbatch_script(submit_config, "gsm8k", benchmark, compute, bench_dir)
+    assert "no_requeue" not in compute.model_dump(mode="json")
+    assert "--no-requeue" not in original
+    parsed = type(compute).model_validate({**compute.model_dump(mode="json"), "no_requeue": True})
+    assert parsed.no_requeue is True
+    compute.no_requeue = False
+    assert build_sbatch_script(submit_config, "gsm8k", benchmark, compute, bench_dir) == original
+
+
+@pytest.mark.parametrize(
+    ("source", "key"), [("job", "no-requeue"), ("job", "requeue"), ("pool", "no-requeue"), ("pool", "requeue")]
+)
+def test_slurm_no_requeue_rejects_conflicting_extra_args(compute, bench_dir, source, key):
+    compute.no_requeue = True
+    if source == "job":
+        compute.extra_args = {key: ""}
+    else:
+        compute.node_pools = {"main": NodePool(partition="batch", extra_args={key: ""})}
+    with pytest.raises(ValueError, match="conflicting extra_args"):
+        _render_directives(compute, bench_dir, "gsm8k")
+
+
+@pytest.mark.parametrize(("restart_count", "allowed"), [(None, True), ("0", True), ("1", False), ("bad", False)])
+def test_slurm_no_requeue_blocks_restarted_main_job_before_any_work(submit_config, bench_dir, restart_count, allowed):
+    compute = next(iter(submit_config.compute.values()))
+    compute.no_requeue = True
+    compute.walltime = "00:20:00"
+    compute.node_pools = {"main": NodePool(partition="batch", ntasks_per_node=2)}
+    benchmark = submit_config.driver.benchmarks["gsm8k"]
+    script = build_sbatch_script(submit_config, "gsm8k", benchmark, compute, bench_dir)
+    assert compute.model_dump(mode="json")["no_requeue"] is True
+    directives = [line[len("#SBATCH ") :] for line in script.splitlines() if line.startswith("#SBATCH ")]
+    assert directives.count("--no-requeue") == 1
+    assert "--time=00:20:00" in directives
+    assert "--ntasks-per-node=2" in directives
+    assert "--gpus-per-node" not in script
+    guard_start = script.index('if [ "${SLURM_RESTART_COUNT-0}"')
+    assert guard_start < script.index("# service:")
+    assert guard_start < script.index("_gym_run_driver")
+    guard = script[guard_start : script.index("\nfi", guard_start) + len("\nfi")]
+    env = os.environ.copy()
+    env.pop("SLURM_RESTART_COUNT", None)
+    if restart_count is not None:
+        env["SLURM_RESTART_COUNT"] = restart_count
+    result = subprocess.run(
+        ["bash", "-c", guard + '\nprintf "marker\\n"'],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert (result.returncode == 0) is allowed
+    assert ("marker" in result.stdout) is allowed
+
+
+def test_slurm_no_requeue_guard_survives_resume_prologue(bench_dir):
+    config = SubmitConfig.model_validate(
+        {
+            "services": {},
+            "compute": {"cluster": {"type": "slurm", "account": "my-account", "no_requeue": True}},
+            "driver": {
+                "container": "python:3.12",
+                "benchmarks": {"gsm8k": {"resumable": {"max_retries": 1, "max_walltime": "01:00:00"}}},
+            },
+            "job": {"output_path": "/remote/jobs"},
+        }
+    )
+    benchmark = config.driver.benchmarks["gsm8k"]
+    compute = next(iter(config.compute.values()))
+    script = build_sbatch_script(config, "gsm8k", benchmark, compute, bench_dir)
+    guard_start = script.index('if [ "${SLURM_RESTART_COUNT-0}"')
+    assert guard_start < script.index("# --- Auto-resume chain ---")
+    assert script.count("#SBATCH --no-requeue") == 1
+    guard = script[guard_start : script.index("\nfi", guard_start) + len("\nfi")]
+    result = subprocess.run(
+        ["bash", "-c", guard + '\nprintf "marker\\n"'],
+        env={**os.environ, "SLURM_RESTART_COUNT": "1"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode != 0
+    assert "marker" not in result.stdout
+
+
 def test_build_sbatch_script_nested_list_of_mappings_reaches_hydra_intact(bench_dir):
     stages = [{"num_tasks": 4}, {"num_tasks": 24}]
     config = SubmitConfig.model_validate(
