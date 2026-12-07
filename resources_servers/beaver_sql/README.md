@@ -140,7 +140,7 @@ first as soon as that result is sent, so a short one finishes; one still running
 pending is stopped by killing the connection (`KILL CONNECTION`). On 13 such probes (`SELECT 1; SELECT 2`, a trailing
 comment, `SET @x = 3; SELECT @x`, a trailing `DO SLEEP(30)`, ...) the official `ex_acc.py` and this verifier returned
 the same result. PyMySQL reads rows at about half the official driver's rate (about 350,000 against 735,000 a second
-for one wide result on a laptop), which is why the size limit counts distinct rows and is 1,000,000. Parity with the
+for one wide result on a laptop), which is why the row limit is low: 1,000,000 rows read, duplicates included. Parity with the
 official driver
 on 1,200 saved answers (three 400-question `dw` runs): `benchmarks/beaver/official_check.py` gives the same verdict on
 all 1,200, and replays through `gym eval run` give the same reward on every task as before the switch.
