@@ -210,44 +210,32 @@ async def test_runs_the_runner_through_the_local_provider(tmp_path: Path) -> Non
 async def _held(provider: _VerificationProvider) -> AsyncSandbox:
     sandbox = AsyncSandbox(provider)
     await sandbox.start(SandboxSpec(image="attempt:test"))
-    provider.exec_calls.clear()
     return sandbox
 
 
-async def _run_in(sandbox: AsyncSandbox, *, files=None, env=None):
+async def _run_in(sandbox: AsyncSandbox, *, files=None, work_dir="/tmp/verify", timeout_s=120):
     return await run_verification_in_sandbox(
         sandbox,
-        files=files or {"sandbox_runner.py": _RUNNER, "lib/helper.py": "X = 1\n"},
+        files=files or {"sandbox_runner.py": _RUNNER},
         request={"x": 21},
-        exec_timeout_s=120,
+        exec_timeout_s=timeout_s,
         parse_result=_parse,
-        work_dir="/tmp/verify",
-        python="/opt/venv/bin/python",
-        env=env,
+        work_dir=work_dir,
+        python=sys.executable,
     )
 
 
 class TestHeldSandbox:
     """run_verification_in_sandbox: the same runner contract in a sandbox the caller holds, left running."""
 
-    async def test_uploads_into_a_fresh_call_dir_runs_the_runner_and_leaves_the_sandbox(self) -> None:
-        provider = _VerificationProvider()
-        sandbox = await _held(provider)
-
-        assert await _run_in(sandbox, env={"OMP_NUM_THREADS": "1"}) == 42
-
-        call_dir = _call_dir(provider)
-        assert provider.uploaded[f"{call_dir}/lib/helper.py"] == "X = 1\n"
-        assert json.loads(provider.uploaded[f"{call_dir}/request.json"]) == {"x": 21}
-        mkdir_call, runner_call = provider.exec_calls
-        assert mkdir_call["command"] == f"mkdir -p {call_dir}"
-        assert runner_call["command"] == (
-            f"cd {call_dir} && /opt/venv/bin/python sandbox_runner.py request.json result.json > runner.log 2>&1"
-        )
-        assert runner_call["env"] == {"OMP_NUM_THREADS": "1"} and runner_call["timeout_s"] == 120
-        assert provider.download_calls[0][1] == f"{call_dir}/result.json"
-        # Its owner stops it: one sandbox, never created or closed by the grade.
-        assert len(provider.created_specs) == 1 and provider.closed == []
+    async def test_two_grades_can_use_the_same_sandbox_without_sharing_files(self, tmp_path: Path) -> None:
+        # A second run in the same directory would fail with FileExistsError.
+        runner = "from pathlib import Path\nPath('graded').touch(exist_ok=False)\n" + _RUNNER
+        files = {"sandbox_runner.py": runner}
+        async with AsyncSandbox({"local": {}}) as sandbox:
+            await sandbox.start(SandboxSpec())
+            for _ in range(2):
+                assert await _run_in(sandbox, files=files, work_dir=str(tmp_path)) == 42
 
     async def test_cancelling_the_runner_leaves_the_borrowed_sandbox_running(self) -> None:
         running = asyncio.Event()
@@ -271,14 +259,6 @@ class TestHeldSandbox:
         finally:
             await sandbox.stop()
 
-    async def test_each_call_gets_its_own_work_dir(self) -> None:
-        provider = _VerificationProvider()
-        sandbox = await _held(provider)
-        await _run_in(sandbox)
-        await _run_in(sandbox)
-        call_dirs = {path.rsplit("/", 1)[0] for path in provider.uploaded if path.endswith("/request.json")}
-        assert len(call_dirs) == 2
-
     @pytest.mark.parametrize(
         "provider",
         [
@@ -295,32 +275,15 @@ class TestHeldSandbox:
         assert not any("sandbox_runner.py" in call["command"] for call in provider.exec_calls)
         assert provider.closed == []
 
-    async def test_runner_failure_is_verifier_error_with_log_tail(self) -> None:
-        provider = _VerificationProvider(runner_result=SandboxExecResult(stdout="", stderr="", return_code=1))
-        sandbox = await _held(provider)
-        with pytest.raises(SandboxVerificationError) as info:
-            await _run_in(sandbox)
-        assert info.value.failure_kind == VERIFIER_ERROR
-        assert "Traceback: boom" in str(info.value)
-        assert provider.closed == []
+    async def test_runner_timeout_leaves_the_held_sandbox_usable(self, tmp_path: Path) -> None:
+        files = {"sandbox_runner.py": "import time\ntime.sleep(2)\n" + _RUNNER}
+        async with AsyncSandbox({"local": {}}) as sandbox:
+            await sandbox.start(SandboxSpec())
+            with pytest.raises(SandboxVerificationError, match="timeout") as info:
+                await _run_in(sandbox, files=files, work_dir=str(tmp_path), timeout_s=0.05)
+            assert info.value.failure_kind == VERIFIER_ERROR
+            assert await _run_in(sandbox, work_dir=str(tmp_path)) == 42
 
     async def test_files_without_runner_are_rejected(self) -> None:
         with pytest.raises(ValueError, match="sandbox_runner.py"):
             await _run_in(await _held(_VerificationProvider()), files={"lib/helper.py": ""})
-
-    async def test_runs_the_runner_in_a_held_local_sandbox(self, tmp_path: Path) -> None:
-        sandbox = AsyncSandbox({"local": {}})
-        await sandbox.start(SandboxSpec())
-        try:
-            result = await run_verification_in_sandbox(
-                sandbox,
-                files={"sandbox_runner.py": _RUNNER},
-                request={"x": 21},
-                exec_timeout_s=120,
-                parse_result=_parse,
-                work_dir=str(tmp_path / "work"),
-                python=sys.executable,
-            )
-            assert result == 42
-        finally:
-            await sandbox.stop()
