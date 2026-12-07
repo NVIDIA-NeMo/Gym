@@ -243,8 +243,14 @@ class SandboxNOOARunner:
             LOGGER.warning("NOOA rollout %s trace capture failed", self.rollout_id, exc_info=True)
             return ObservationGap(code="trace_unavailable", detail=f"trace capture failed ({type(error).__name__})")
         target = self.artifacts_dir / self.rollout_id / "traces.jsonl"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        except OSError as error:
+            LOGGER.warning("NOOA rollout %s trace persistence failed", self.rollout_id, exc_info=True)
+            return ObservationGap(
+                code="trace_unavailable", detail=f"trace persistence failed ({type(error).__name__})"
+            )
         self.trace_file = target
         return None
 

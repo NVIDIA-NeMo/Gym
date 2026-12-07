@@ -225,7 +225,10 @@ async def execute(
     error = None
     try:
         if payload.trace_dir is not None:
-            enable_trace_export(payload.trace_dir)
+            try:
+                enable_trace_export(payload.trace_dir)
+            except Exception:
+                logger.warning("NOOA trace export could not be enabled in %s", payload.trace_dir, exc_info=True)
         runner = InProcessNOOARunner(
             invocation=payload.invocation,
             server_client=_ModelClient(str(payload.model_base_url)),

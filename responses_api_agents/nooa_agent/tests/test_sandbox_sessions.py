@@ -93,10 +93,14 @@ async def test_owned_sandbox_uses_configured_spec_and_is_stopped_on_close(setup,
 
 
 @pytest.mark.parametrize("policy", ["model_only", "model_and_tools"])
-async def test_owned_network_policy_is_enforced_before_creation(setup, monkeypatch, policy):
+@pytest.mark.parametrize("runtime_bundle", ["gnu", "musl"])
+async def test_owned_network_policy_is_enforced_before_creation(setup, monkeypatch, policy, runtime_bundle):
     instance, sandbox, _, connect = setup
     instance.config.sandbox_provider = "provider"
-    instance.config.runtime_wheelhouse = Path("/prepared/nooa")
+    if runtime_bundle == "gnu":
+        instance.config.runtime_wheelhouse = Path("/prepared/nooa")
+    else:
+        instance.config.runtime_wheelhouse_musl = Path("/prepared/nooa-musl")
     instance.config.network_access = policy
     monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *args: {})
     app_module.create_provider.return_value.name = "opensandbox"

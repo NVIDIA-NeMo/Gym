@@ -1109,3 +1109,21 @@ async def test_missing_trace_file_is_a_gap_not_a_failed_rollout(tmp_path: Path) 
     gaps = [gap for gap in r.observations.gaps if gap.code == "trace_unavailable"]
     assert len(gaps) == 1
     assert "no traces.jsonl" in gaps[0].detail
+
+
+@pytest.mark.asyncio
+async def test_unwritable_trace_destination_is_a_gap_not_a_failed_rollout(tmp_path: Path) -> None:
+    r, s = runner()
+    r.artifacts_dir = tmp_path / "not-a-directory"
+    r.artifacts_dir.write_text("occupied")
+    complete_files(r, s)
+    s.files[r.directory + "/traces.jsonl"] = '{"resourceSpans":[]}\n'
+
+    result = await r.run(payload().request)
+
+    assert result.episode.response is not None
+    assert r.trace_file is None
+    gaps = [gap for gap in r.observations.gaps if gap.code == "trace_unavailable"]
+    assert len(gaps) == 1
+    assert "trace persistence failed (NotADirectoryError)" in gaps[0].detail
+    await r.close()

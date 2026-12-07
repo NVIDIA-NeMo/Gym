@@ -216,6 +216,21 @@ async def test_child_setup_failure_is_not_empty_success(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_trace_setup_failure_does_not_discard_the_worker_result(monkeypatch) -> None:
+    p = payload()
+    p.trace_dir = "/unwritable/traces"
+    monkeypatch.setattr(entrypoint, "enable_trace_export", MagicMock(side_effect=OSError("read-only trace directory")))
+    monkeypatch.setattr(
+        entrypoint, "InProcessNOOARunner", MagicMock(return_value=MagicMock(run=AsyncMock(return_value=run_result())))
+    )
+
+    artifact = await entrypoint.execute(p)
+
+    assert artifact.error is None
+    assert artifact.response is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fails", [False, True])
 async def test_main_initializes_shared_transport_and_always_closes_it(monkeypatch, tmp_path, fails: bool) -> None:
     events = []

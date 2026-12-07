@@ -126,8 +126,14 @@ class NOOAAgent(SimpleResponsesAPIAgent):
             if owns_sandbox:
                 if self.config.sandbox_provider is None:
                     raise AgentSeedRejectedError("NOOA requires sandbox_access or a configured sandbox_provider")
-                if self.config.network_access != "inherit" and self.config.runtime_wheelhouse is None:
-                    raise AgentSeedRejectedError("Restricted NOOA sandboxes require an offline runtime_wheelhouse")
+                if (
+                    self.config.network_access != "inherit"
+                    and self.config.runtime_wheelhouse is None
+                    and self.config.runtime_wheelhouse_musl is None
+                ):
+                    raise AgentSeedRejectedError(
+                        "Restricted NOOA sandboxes require an offline runtime_wheelhouse or runtime_wheelhouse_musl"
+                    )
                 provider_ref = self.config.sandbox_provider
                 sandbox_config = {"workdir": "/app", **self.config.sandbox_config}
                 sandbox_config.setdefault("ttl_s", self.config.sandbox_runner_timeout_seconds + 2400)

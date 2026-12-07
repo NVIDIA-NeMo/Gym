@@ -304,5 +304,11 @@ def test_runtime_wheelhouse_expands_user_and_resolves_absolute_path(
     for relative in ["bundle", "../bundle", Path(".")]:
         with pytest.raises(ValidationError, match="must be an absolute path"):
             agent_config(runtime_wheelhouse=relative)
-    with pytest.raises(ValidationError, match="Set NOOA_SWE_RUNTIME_WHEELHOUSE"):
+    with pytest.raises(ValidationError, match="Set runtime_wheelhouse or runtime_wheelhouse_musl"):
         agent_config(runtime_wheelhouse_required=True)
+    assert (
+        agent_config(
+            runtime_wheelhouse_required=True, runtime_wheelhouse_musl=tmp_path / "musl-runtime"
+        ).runtime_wheelhouse_musl
+        == tmp_path / "musl-runtime"
+    )

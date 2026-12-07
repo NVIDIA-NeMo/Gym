@@ -150,10 +150,13 @@ class NOOAAgentConfig(BaseResponsesAPIAgentConfig):
 
     @model_validator(mode="after")
     def require_prepared_runtime(self) -> NOOAAgentConfig:
-        if self.runtime_wheelhouse_required and self.runtime_wheelhouse is None:
+        if (
+            self.runtime_wheelhouse_required
+            and self.runtime_wheelhouse is None
+            and self.runtime_wheelhouse_musl is None
+        ):
             raise ValueError(
-                "This recipe requires an offline NOOA runtime. Set NOOA_SWE_RUNTIME_WHEELHOUSE to an absolute "
-                "bundle path and prepare it with python -m responses_api_agents.nooa_agent.offline_runtime "
-                "--output PATH --target x86_64/gnu before starting servers."
+                "This recipe requires an offline NOOA runtime. Set runtime_wheelhouse or runtime_wheelhouse_musl "
+                "to an absolute prepared bundle path before starting servers."
             )
         return self
