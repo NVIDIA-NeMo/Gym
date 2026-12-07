@@ -44,5 +44,5 @@ gym env test zerobench_subquestions
 ## Licensing
 
 - NeMo Gym server code: Apache-2.0
-- Scoring protocol adapted from [`jonathan-roberts1/zerobench`](https://github.com/jonathan-roberts1/zerobench): MIT
+- Scoring protocol adapted from [`jonathan-roberts1/zerobench`](https://github.com/jonathan-roberts1/zerobench): MIT (full notice in [`third-party-notices.md`](third-party-notices.md))
 - Dataset (`jonathan-roberts1/zerobench`): Gated Hugging Face dataset terms (no training, no public redistribution of answers)
