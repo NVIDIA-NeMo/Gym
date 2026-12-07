@@ -915,6 +915,8 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     # captured call with no message ID, every call is reported as an unmatched assistant message, and the summary call
     # of a compaction is counted as a step too.
     return_session_trajectory: bool = True
+    # Mark model-call payloads for omission from the collected rollout when session evidence is returned.
+    redact_multimodal_history: bool = False
     # Sandbox sessions only. Leave OpenCode's compaction summaries out of the response output. A summary is an
     # assistant message like any other, so a run that ends on a compaction otherwise hands a verifier that grades the
     # last assistant text the summary instead of an answer. Off by default, so the output keeps every assistant
@@ -2495,36 +2497,37 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 "Closing OpenCode session %s, which was restored and never re-bound; returning its saved evidence",
                 state.request.agent_session_id,
             )
-            return AgentCloseSessionResponse(
-                agent_session_id=state.request.agent_session_id,
-                agent_observations=state.observations
-                or AgentObservationBundle(
-                    schema_version="2.0", source="opencode", gaps=[ObservationGap(code="agent_activation_interrupted")]
-                ),
-                trajectory=state.trajectory
-                if state.is_continuation or self.config.return_session_trajectory
-                else None,
-            )
-        if state.adoption is not None:
-            # Never taken over: end it, so nothing of it runs on in the sandbox handed back to its owner. A close
-            # cancelled here keeps it, and its retry ends it. One that cannot end it goes on, the failure logged:
-            # nothing is relaunched beside it, and the sandbox's owner stops the sandbox.
-            try:
-                await self._abandon_restored_launch(state, state.adoption.identity, reason="closed")
-            except Exception:
-                pass
-        state.adoption, state.adoption_ended = None, False
-        await state.close(self.config.session_close_timeout_seconds)
+        else:
+            if state.adoption is not None:
+                # Never taken over: end it, so nothing of it runs on in the sandbox handed back to its owner. A close
+                # cancelled here keeps it, and its retry ends it. One that cannot end it goes on, the failure logged:
+                # nothing is relaunched beside it, and the sandbox's owner stops the sandbox.
+                try:
+                    await self._abandon_restored_launch(state, state.adoption.identity, reason="closed")
+                except Exception:
+                    pass
+            state.adoption, state.adoption_ended = None, False
+            await state.close(self.config.session_close_timeout_seconds)
         observations = state.observations or AgentObservationBundle(
             schema_version="2.0", source="opencode", gaps=[ObservationGap(code="agent_activation_interrupted")]
         )
-        # A capture that close finished after the activation returned reports its export failure here.
-        observations.gaps.extend(state.take_export_gaps())
+        if state.session is not None:
+            # A capture that close finished after the activation returned reports its export failure here.
+            observations.gaps.extend(state.take_export_gaps())
+        trajectory = state.trajectory if state.is_continuation or self.config.return_session_trajectory else None
+        if self.config.redact_multimodal_history:
+            gap = ObservationGap(code="multimodal_history_redacted")
+            if not any(item.code == gap.code for item in observations.gaps):
+                observations = observations.model_copy(update={"gaps": [*observations.gaps, gap]})
+            if trajectory is not None and not any(item.code == gap.code for item in trajectory.gaps):
+                trajectory = trajectory.model_copy(update={"gaps": [*trajectory.gaps, gap]})
         return AgentCloseSessionResponse(
             agent_session_id=state.request.agent_session_id,
             agent_observations=observations,
-            trajectory=state.trajectory if state.is_continuation or self.config.return_session_trajectory else None,
-            cleanup_confirmed=state.session.cleanup_confirmed if state.is_continuation else None,
+            trajectory=trajectory,
+            cleanup_confirmed=state.session.cleanup_confirmed
+            if state.session is not None and state.is_continuation
+            else None,
         )
 
     def _session_input(self, body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, str, list[MediaFile]]:

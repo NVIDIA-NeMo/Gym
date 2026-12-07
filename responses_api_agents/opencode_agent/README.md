@@ -460,6 +460,10 @@ match each model call to its step, and the summary call stays on the compaction 
 `false`, collection builds one turn per captured call with no message ID, so every call is reported
 as an unmatched assistant message and the summary call of a compaction is counted as a step too.
 
+Set `redact_multimodal_history: true` to omit model-call request and response payloads from the collected rollout.
+The session still returns its observations and any requested trajectory. Raw model-call capture files retain their
+own contents. The default is `false`.
+
 ### Offline sandbox runtimes and native model identity
 
 For a sandbox without runtime-download egress, set `sandbox_executable_path` to
