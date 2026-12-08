@@ -6,9 +6,10 @@ from copy import deepcopy
 import pytest
 
 from environment_servers.swe_together.judge_evidence import aggregate_judge_evidence, collect_judge_evidence
-from nemo_gym.base_responses_api_agent import AgentCloseSessionResponse
-from nemo_gym.harness_capabilities.checker import inspect_record
-from nemo_gym.rollout_collection import _build_trajectory_record
+from nemo_gym.agents import AgentCloseSessionResponse
+from nemo_gym.models import CAPTURE_FORMAT_KEY, CaptureStore
+from nemo_gym.rollouts.harness_capabilities import inspect_record
+from nemo_gym.rollouts.trajectory_builder import _build_trajectory_record
 from nemo_gym.trajectory import AgentObservationBundle, ModelCallRef, TrajectoryRecord
 
 
@@ -187,6 +188,30 @@ async def test_collection_retains_raw_housekeeping_and_records_exact_source(tmp_
     assert verification["judge_evidence_provenance"]["excluded"][0]["model_call_id"] == "title"
 
 
+async def test_a_delta_capture_is_saved_as_a_self_contained_full_format_artifact(tmp_path):
+    captures = tmp_path / "captures"
+    store = CaptureStore(captures, capture_format="delta")
+    image = {"type": "image", "source": {"type": "url", "url": "data:image/png;base64," + "QUFB" * 1000}}
+    first, second = exchange("first", "first"), exchange("second", "second")
+    first["request"]["messages"] = [{"role": "user", "content": [image]}]
+    second["request"]["messages"] = first["request"]["messages"] + [{"role": "user", "content": "again " * 100}]
+    for call in (first, second):
+        store.record("child", call)
+    assert any(store.blob_dir_for("child").iterdir())
+    verification = {
+        "judge_capture_episode": "child",
+        "judge_close": receipt("first", "second").model_dump(mode="json"),
+    }
+
+    await collect_judge_evidence(
+        parent(), verification, {"observability_enabled": True, "model_call_capture_dir": str(captures)}, tmp_path
+    )
+
+    lines = (tmp_path / "judge-model-calls.capture.jsonl").read_text().splitlines()
+    assert [json.loads(line) for line in lines] == [json.loads(json.dumps(call)) for call in (first, second)]
+    assert all(CAPTURE_FORMAT_KEY not in json.loads(line) for line in lines)
+
+
 async def test_missing_capture_keeps_candidate_and_exposes_gap(tmp_path):
     verification = {"judge_capture_episode": "missing", "judge_close": receipt("response").model_dump(mode="json")}
     result = await collect_judge_evidence(
@@ -266,6 +291,66 @@ async def test_missing_close_retains_captured_calls_and_original_failure(tmp_pat
     assert all(verification[key] == value for key, value in original.items())
     provenance = verification["judge_evidence_provenance"]
     assert provenance["judge_session_id"] is None and provenance["receipt_artifact"] is None
+
+
+async def test_drained_judge_capture_drops_its_claims_file(tmp_path):
+    store = CaptureStore(tmp_path)
+    store.mark_pending("child", "first")
+    store.record("child", exchange("first", "first"))
+    store.clear_pending("child", "first")
+    verification = {"judge_capture_episode": "child", "judge_close": receipt("first").model_dump(mode="json")}
+
+    result = await collect_judge_evidence(
+        parent(), verification, {"observability_enabled": True, "model_call_capture_dir": str(tmp_path)}, tmp_path
+    )
+
+    assert [call.model_call_id for call in result.model_calls] == ["first"]
+    assert "judge_capture_incomplete" not in {gap.code for gap in result.gaps}
+    assert not store.claims_path_for("child").exists()
+    assert store.path_for("child").exists()
+
+
+async def test_a_judge_call_admitted_during_the_read_keeps_its_claim(tmp_path, monkeypatch):
+    store = CaptureStore(tmp_path)
+    store.mark_pending("child", "first")
+    store.record("child", exchange("first", "first"))
+    store.clear_pending("child", "first")
+    read_available = CaptureStore.read_available
+
+    def admit_then_read(self, rollout_id):
+        # The drain already returned; a later call must still not be deleted with the settled ones.
+        self.mark_pending(rollout_id, "second")
+        return read_available(self, rollout_id)
+
+    monkeypatch.setattr(CaptureStore, "read_available", admit_then_read)
+    verification = {"judge_capture_episode": "child", "judge_close": receipt("first").model_dump(mode="json")}
+
+    result = await collect_judge_evidence(
+        parent(), verification, {"observability_enabled": True, "model_call_capture_dir": str(tmp_path)}, tmp_path
+    )
+
+    assert store.has_pending("child") is True
+    assert "judge_capture_incomplete" in {gap.code for gap in result.gaps}
+
+
+async def test_judge_claims_that_cannot_be_checked_count_as_incomplete(tmp_path, monkeypatch):
+    store = CaptureStore(tmp_path)
+    store.mark_pending("child", "first")
+    store.record("child", exchange("first", "first"))
+    store.clear_pending("child", "first")
+
+    def read_only(*_args):
+        raise PermissionError("read-only claims file")
+
+    monkeypatch.setattr(CaptureStore, "delete_claims_if_settled", read_only)
+    verification = {"judge_capture_episode": "child", "judge_close": receipt("first").model_dump(mode="json")}
+
+    result = await collect_judge_evidence(
+        parent(), verification, {"observability_enabled": True, "model_call_capture_dir": str(tmp_path)}, tmp_path
+    )
+
+    assert [call.model_call_id for call in result.model_calls] == ["first"]
+    assert "judge_capture_incomplete" in {gap.code for gap in result.gaps}
 
 
 @pytest.mark.parametrize("placement", ["middle", "last", "only"])

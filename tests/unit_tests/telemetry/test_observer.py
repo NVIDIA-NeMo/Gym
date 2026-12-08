@@ -32,6 +32,11 @@ from nemo_gym.telemetry import observer  # noqa: E402
 from nemo_gym.telemetry import setup as telemetry_setup  # noqa: E402
 
 
+# How long a test waits for an in-process request to send its response or to end after its client disconnects.
+# It only catches a hang: on a loaded CI runner, either step can take longer than a second.
+REQUEST_STEP_TIMEOUT_SECONDS = 30
+
+
 @pytest.fixture
 def collected(monkeypatch):
     """A live meter installed as the process handle, with metrics exporting."""
@@ -309,7 +314,7 @@ class TestRequestCounters:
 def test_cancellation_metrics_use_bounded_routes_and_response_start_phases(collected, monkeypatch, prefix_middleware):
     from fastapi import FastAPI, Response
 
-    from nemo_gym.base_responses_api_model import _CaptureMiddleware
+    from nemo_gym.models.model_call_capture import _CaptureMiddleware
     from nemo_gym.server_runtime import base_server
     from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 
@@ -366,9 +371,9 @@ def test_cancellation_metrics_use_bounded_routes_and_response_start_phases(colle
                         "http_version": "1.1",
                     }
                     task = asyncio.create_task(app(scope, incoming.get, send))
-                    await asyncio.wait_for(ready.wait(), timeout=1)
+                    await asyncio.wait_for(ready.wait(), timeout=REQUEST_STEP_TIMEOUT_SECONDS)
                     await incoming.put({"type": "http.disconnect"})
-                    await asyncio.wait_for(task, timeout=1)
+                    await asyncio.wait_for(task, timeout=REQUEST_STEP_TIMEOUT_SECONDS)
 
             counts = observer.request_counts()
             assert counts.cancelled == 6
@@ -394,6 +399,8 @@ def test_cancellation_metrics_use_bounded_routes_and_response_start_phases(colle
         ("none", "/ng-rollout/task-{index}/training-token-capture/work/item-{index}", 404, "<unmatched>"),
         ("resources", "/ng-rollout/invalid!{index}/work/item-{index}", 404, "<unmatched>"),
         ("resources", "/ng-rollout//work/item-{index}", 404, "<unmatched>"),
+        # A stack without TraceContextPathMiddleware: the capture middleware's own check answers 404. In production
+        # the outer trace middleware answers it first, before ClientDisconnectCancellationMiddleware runs.
         ("model", "/ng-rollout//work/item-{index}", 404, "<unmatched>"),
         (
             "resources",
@@ -408,7 +415,7 @@ def test_cancellation_route_labels_follow_server_prefix_rules(
 ):
     from fastapi import FastAPI, Response
 
-    from nemo_gym.base_responses_api_model import _CaptureMiddleware
+    from nemo_gym.models.model_call_capture import _CaptureMiddleware
     from nemo_gym.server_runtime import base_server
     from nemo_gym.server_runtime.request_handling.rollout_context import RolloutContextMiddleware
 
@@ -457,9 +464,9 @@ def test_cancellation_route_labels_follow_server_prefix_rules(
                 incoming = asyncio.Queue()
                 await incoming.put({"type": "http.request", "body": b"", "more_body": False})
                 task = asyncio.create_task(app(scope, incoming.get, send))
-                await asyncio.wait_for(ready.wait(), timeout=1)
+                await asyncio.wait_for(ready.wait(), timeout=REQUEST_STEP_TIMEOUT_SECONDS)
                 await incoming.put({"type": "http.disconnect"})
-                await asyncio.wait_for(task, timeout=1)
+                await asyncio.wait_for(task, timeout=REQUEST_STEP_TIMEOUT_SECONDS)
                 assert scope["path"] == path
                 assert scope["raw_path"] == path.encode()
                 assert scope["state"]["existing"] == "preserved"
@@ -499,9 +506,9 @@ def test_cancellation_before_routing_uses_one_unmatched_bucket(collected, monkey
                 task = asyncio.create_task(
                     middleware({"type": "http", "method": "POST", "path": f"/unknown/{index}"}, incoming.get, send)
                 )
-                await asyncio.wait_for(ready.wait(), timeout=1)
+                await asyncio.wait_for(ready.wait(), timeout=REQUEST_STEP_TIMEOUT_SECONDS)
                 await incoming.put({"type": "http.disconnect"})
-                await asyncio.wait_for(task, timeout=1)
+                await asyncio.wait_for(task, timeout=REQUEST_STEP_TIMEOUT_SECONDS)
             (point,) = collected()[observer.REQUESTS_CANCELLED_INSTRUMENT]
             assert point.value == 3
             assert point.attributes == {
@@ -657,7 +664,7 @@ class TestDriverMetrics:
     def test_output_writes_record_their_duration_and_size(self, collected):
         import time
 
-        from nemo_gym.rollout_store import _record_output_write
+        from nemo_gym.rollouts.rollout_store import _record_output_write
 
         async def run():
             async with observer.observe_event_loop("driver"):
@@ -672,7 +679,7 @@ class TestDriverMetrics:
     def test_nothing_is_recorded_without_an_observer(self):
         import time
 
-        from nemo_gym.rollout_store import _record_output_write
+        from nemo_gym.rollouts.rollout_store import _record_output_write
 
         assert observer.driver_metrics() is None
         _record_output_write(time.perf_counter(), b"row")
@@ -680,7 +687,7 @@ class TestDriverMetrics:
 
 class TestRolloutShape:
     def _record(self, collected, row, result):
-        from nemo_gym.rollout_collection import _record_rollout_shape
+        from nemo_gym.rollouts.rollout_collection import _record_rollout_shape
 
         async def run():
             async with observer.observe_event_loop("driver"):

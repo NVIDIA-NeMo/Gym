@@ -65,7 +65,7 @@ original request and response payloads.
 ### Buffered SSE with external token staging
 
 With `token_id_capture.external_staging: true` and `parent_resolution: fingerprint`, captured requests can use `stream: true`
-on Chat Completions, Responses (including the compaction adapter), and Anthropic Messages.
+on Chat Completions, Responses, and Anthropic Messages.
 Gym requests a complete, non-streaming answer from the inference worker. The worker stages
 training tokens before returning commit coordinates. Gym removes internal token fields,
 converts the answer to the client-visible API format, and serializes the SSE events before
@@ -78,7 +78,7 @@ No content is delivered during generation, so buffered SSE does not reduce time 
 Worker streaming with external capture remains unsupported. Training reconstruction reads
 the external staged tokens, not the SSE text.
 
-The staging ledger's wire models (`nemo_gym/token_id_capture/staging/records.py`) forbid unknown
+The staging ledger's wire models (`nemo_gym/models/token_capture/staging/records.py`) forbid unknown
 fields, so the model server that stages a call and the framework that rebuilds the rollout from
 the staged rows must run the same Gym version. A framework whose Gym predates a column the model
 server writes, such as `source_capture_key` or `finish_reason`, rejects every manifest row as
@@ -97,6 +97,15 @@ message history, including any compaction. It does not send tokens, segment IDs,
 Source-history candidates carry an explicit source-match proof. Deploy compatible Gym and RL worker
 revisions together: a missing proof is an error, not permission to assume an exact match.
 Direct roots retain replay evidence and framework safety checks so later calls can continue them.
+
+`token_id_capture.allow_system_suffix` defaults to `false` and requires `source_history` with
+`external_staging_backend: vllm_worker`. Dynamo staging supports source-history capture with this
+setting off; system-suffix admission is not enabled for that backend. Enable it only with a worker that
+checks that the full tokenized prompt starts with the separately rendered historical prefix
+before installing captured tokens. This permits appended system messages such as CLI budget
+updates. If the template moves the update ahead of the historical prefix, the worker must
+capture a new root (`worker_rooted`). Workers that only check message boundaries must leave
+this setting disabled.
 
 Staging admissions, snapshots, commit coordinates, manifests and receipts identify the current capture
 attempt with `capture_key`. A carried-over `CallRecord.source_capture_key` identifies the earlier
@@ -118,9 +127,12 @@ means `unknown`. NeMo RL masks a rollout containing a selected failed or unknown
 Source-history roots record `root_reason`: `first_call` (no committed history), `no_prefix_match`,
 `non_user_suffix` (an otherwise matching prefix followed by a non-observation item),
 `render_options_changed`, `worker_rooted` (the worker declined a source-compatible candidate),
-or `ambiguous_candidate` (several equally long prefixes match without unique identity).
-These are diagnostic observations, not proof that the harness performed compaction. Ordinary roots
-and continuations leave the field unset. An ambiguous source match starts a new root with no parent
+`ambiguous_candidate` (several equally long prefixes match without unique identity),
+or `model_server_changed` (a continuation whose only match was served by another model server for the
+same agent instance).
+These are diagnostic observations, not proof that the harness performed compaction. With fingerprint
+parent resolution, a root records `model_server_changed` when that is why it is a root; other ordinary
+roots and continuations leave the field unset. An ambiguous source match starts a new root with no parent
 or staging chain; it does not choose which earlier generation the harness accepted. The trainer must
 still validate training selection independently and reject ambiguous returned-history attribution.
 
@@ -137,16 +149,19 @@ token_id_capture:
 ```
 
 This requires a framework worker implementing Gym's capture protocol; stock vLLM alone is insufficient.
+For NeMo RL's engines behind a Dynamo frontend, set `external_staging_backend: dynamo_worker` instead; see
+[Token capture through Dynamo](/main/model-server/vllm#token-capture-through-dynamo).
 Keep the usual per-agent capture opt-in or `all_agents: true`. `rebuild_response: false` preserves
 ordinary rollout output for framework reconstruction instead of Gym's single-chain rebuilding.
 
 | Request | Source-history behavior |
 |---|---|
 | Responses with explicit history | Supported, including buffered SSE. |
-| Responses history item kinds | `message`, `reasoning`, `function_call`, and `function_call_output`. |
-| Other Responses history items, including `web_search_call`, `custom_tool_call`, `custom_tool_call_output`, and opaque `compaction` | Refused with HTTP 422 before capture intent. |
+| Responses history item kinds | `message`, `reasoning`, `function_call`, `function_call_output`, `custom_tool_call`, and `custom_tool_call_output`. The vLLM Chat Completions backend requires `custom_tool_strategy: function_bridge` for custom tool history. |
+| Other Responses history items, including `web_search_call` and opaque `compaction` | Refused with HTTP 422 before capture intent. |
 | Chat Completions with explicit history | Supported, including buffered SSE; one choice. Omitted or null `n` means one. |
-| `/v1/messages` | Refused with HTTP 422. |
+| Messages with explicit history | Supported, including buffered SSE. Responses are served as generated; capture reads a served turn without its blank text blocks, as Messages clients echo it. |
+| Messages content block kinds | `text`, `image`, `tool_use`, `tool_result`, `thinking`, and `redacted_thinking`, converted to Responses history items. Other block kinds, such as `server_tool_use`, are unsupported. |
 | Responses `previous_response_id` or `conversation` | Refused with HTTP 422; full input must be visible. |
 | Chat `n` other than null or 1 | Refused with HTTP 422. |
 
@@ -178,6 +193,8 @@ staging using the internal `x-ng-capture-refused` response header. A ledger impl
 `refuse_call` settles that intent and retains its audit row, excluding it from the training
 manifest. This header is between the worker and Gym; harnesses neither send nor receive it.
 An error without a matching acknowledgement still leaves capture incomplete.
+A Dynamo frontend forwards only an error's status and message, so there the worker's acknowledgement ends the
+error message, and the model server moves it to this header.
 
 The model server also exposes `POST /ng-rollout/{rollout_id}/training-token-capture/context/measure`.
 This is a rollout-scoped model route, not a bearer-protected control endpoint.
@@ -245,14 +262,45 @@ includes a gap to show the complete shape. The `gaps` field is omitted when ther
 reported by the provider; a `null` value means unknown, not zero. For example, Anthropic does not
 report reasoning-token usage, so `tokens_reasoning` is `null` for that dialect.
 
+Each call's `tokens_in` is the whole prompt size. When the provider reports prompt caching, the call
+also carries `cached_tokens` (tokens read from the cache) and `cache_creation_tokens` (tokens written
+to the cache); both are part of `tokens_in`. Gym reads cache writes from Anthropic's top-level
+`cache_creation_input_tokens`, then OpenAI's `input_tokens_details.cache_write_tokens` (Responses)
+or `prompt_tokens_details.cache_write_tokens` (Chat Completions), then LiteLLM's
+`prompt_tokens_details.cache_creation_tokens`. The first valid count wins: a nonnegative integer,
+an explicit `0` included. A negative number or a value that is not an integer (a boolean, a string
+or a float) counts as unreported, so the next spelling is read; when no spelling has a valid count,
+`cache_creation_tokens` is `null`.
+
+The Chat Completions converter and the LiteLLM model server read cache writes the same way, so a
+call's captured count and the cache-write count of its Responses usage agree. Chat Completions
+responses a model server validates keep a malformed `cache_write_tokens` unreported rather than
+coercing `true` to 1 or `"60"` to 60.
+
 After successful [`ng_trajectory`](/main/observability/rollout-evidence#which-artifact-to-read) projection, attached calls
-omit request and response payloads; those remain in `CaptureStore`. If projection fails, payloads
+omit request and response payloads; those remain in `CaptureStore`. With `model_call_payloads: reference`, the
+trajectory's calls and turns name each request's capture line in `payload_ref` instead of copying it (see
+[Store long sessions](#store-long-sessions)). If projection fails, payloads
 remain attached and `gaps` includes `trajectory_projection_failed`. LabBench rows with the
 `multimodal_history_redacted` gap omit payload copies from `ng_trajectory`.
 
 A capture write started by a cancelled call runs detached, so a rollout's outstanding writes are
 waited for before its record is snapshotted. If one has not landed by the drain timeout, `gaps`
-includes `model_call_capture_pending`.
+includes `model_call_capture_pending`. The model server claims each call in
+`<rollout_id>.capture.claims` before forwarding it and releases the claim once its record is
+written. The snapshot reads the capture while holding the claims file's lock, so no call claims or
+releases during the read, and deletes the claims file only when no claim in it is outstanding. If a
+call was still in flight at the snapshot or arrived after it, the claims file stays next to its
+capture file until the same rollout ID is dispatched again. A run that deletes merged captures
+deletes each one only after its record is written or returned, and keeps a capture file that gained
+a row after the snapshot. A claims file whose lock stays held past a short wait counts as having a
+claim outstanding.
+
+Claims rely on one file lock that every writer of the claims file shares. With node-local locks,
+such as a Lustre mount with `localflock`, a model server on another host that shares the capture
+directory can lose claims. Gym's own model server runs on the collector's node, so the default
+layout is safe. When the model server and the collector share a node, a node-local
+`model_call_capture_dir` avoids the shared filesystem altogether.
 
 The attachment is additive: it does not replace or rewrite the existing response, reward,
 `NeMoGymResponse`, token-id, or log-prob fields. Aggregate-metrics requests exclude it, and W&B
@@ -261,7 +309,9 @@ rollout tables omit `ng_trajectory` and model-call request and response payloads
 ### Raw `CaptureStore` record
 
 Each rollout has an append-only file named `<rollout_id>.capture.jsonl`. Each line contains one raw
-model-server exchange, including its request and response.
+model-server exchange, including its request and response. With `model_call_capture_format: delta`, a line stores
+only the part of its request that earlier calls did not hold; readers rebuild the record below
+(see [Store long sessions](#store-long-sessions)).
 The following synthetic record shows the exact persisted field shape. It is formatted across lines
 for readability but stored as one JSONL line.
 
@@ -295,6 +345,24 @@ for readability but stored as one JSONL line.
 }
 ```
 
+A call whose URL names an agent instance also carries `agent_instance` and `agent_kind`. The raw record and
+the training-token records (ledger rows, manifest records and failures, receipts) leave both fields out for
+an unnamed agent, so a single-agent record keeps its earlier shape. `ModelCallRecord` always has both and
+sets them to `null`. Read an absent field and `null` as the same thing: the agent is unnamed.
+
+A call that a Gym server made while handling a rollout, such as a judge call from a resources server's
+`/verify`, also carries `caller_server`: the top-level config name of the server that made it, read from its
+`NEMO_GYM_CONFIG_PATH`. The field is
+absent when the caller is not a Gym server. It is in the raw record only, not in `ModelCallRecord`.
+
+`latency_ttft_ms` is the time from the start of the call to its first answer chunk, in milliseconds. Every
+non-empty chunk of a response body is an answer chunk, except a chunk that consists of one keepalive event: the
+`: keep-alive` comment of a Chat Completions stream, a `response.created` or `response.in_progress` event of a
+Responses stream, or the `ping` event of a Messages stream. The comment and the `ping` event are compared byte for
+byte with what a Gym model server writes, so a `ping` with the compact data `{"type":"ping"}` counts as an answer
+chunk. The policy checkpoint gate finds the first answer chunk of an event stream with the same function,
+`is_keepalive_chunk` of `nemo_gym.models`.
+
 Writes are flushed and fsynced. Capture failures are logged without failing model requests. Resume
 attempts use an `-a<n>` suffix so their data does not mix with an earlier attempt. Before dispatch,
 the collector clears any existing capture for the exact rollout-attempt id.
@@ -302,11 +370,8 @@ the collector clears any existing capture for the exact rollout-attempt id.
 Read raw records programmatically when you need more than the rollout attachment:
 
 ```python
-from nemo_gym.base_responses_api_model import CaptureStore
-from nemo_gym.observability.model_calls import (
-    aggregate_model_call_metrics,
-    read_model_call_records,
-)
+from nemo_gym.models import CaptureStore
+from nemo_gym.rollouts import aggregate_model_call_metrics, read_model_call_records
 
 store = CaptureStore("/absolute/path/to/results/model-calls")
 calls = read_model_call_records(store, rollout_id)
@@ -314,7 +379,7 @@ totals = aggregate_model_call_metrics(store, rollout_id)
 ```
 
 `ModelCallRecord` includes the server-generated `model_call_id`, protocol `response_id`, typed
-`model_ref`, UTC `started_at` and `completed_at` timestamps, durable `call_index`, API dialect, token
+`model_ref`, `agent_instance` and `agent_kind`, UTC `started_at` and `completed_at` timestamps, durable `call_index`, API dialect, token
 and cache usage, status, finish reason, latency, error details, tool calls, reasoning, and captured
 payloads. `call_index` and timestamps do not establish causal ordering between concurrent calls.
 
@@ -322,6 +387,25 @@ Streaming Responses, Chat Completions, and Anthropic Messages are reassembled fo
 best-effort basis. If reassembly fails, request, status, correlation, and latency data remain
 available. A successful-status stream that closes without its dialect's terminal event retains any
 partial reconstruction and is marked `stream_truncated`.
+
+A stream that reports a failure in its terminal event has the HTTP status 200, and its call is saved as
+`upstream_error`. The exception is a stream that opened to keep the connection alive before its backend call
+failed. A `/v1/responses` stream opens with keepalive events, and a `/v1/messages` stream with `ping` events,
+when the backend call outlasts `stream_keepalive_s`. A `/v1/chat/completions` stream opens with a keepalive
+comment when its backend call takes longer than 15 seconds. The call of such a stream keeps the
+`error_category` that the same failure has before the stream opens: a late 422 stays a `client_error`, a late
+429 a `rate_limit`, and a late timeout on `/v1/messages` or `/v1/chat/completions` a `timeout`. Its
+`status_code` is 200, the status that the client received, and `upstream_status_code` holds the HTTP status of
+the backend when the failure carries one. The call's `failure_report` selects the failure's Gym failure event,
+when it has one, with its causes. On `/v1/responses` this applies to an HTTP error of the backend and to an
+`HTTPException`. That route reports every other failure as `response.failed` with the status 200 before its
+stream opens too, so such a call is saved as `upstream_error` at any time.
+
+`local_status_code` holds the status of an `HTTPException` that the model server raised itself and reported in
+such a stream. The raw record holds the key only for such a call. `ModelCallRecord` and the response metadata
+of a trajectory's model call always have the field and set it to `null` otherwise. The agent-timeout retry
+decision on resume reads `status_code`, `upstream_status_code` and `local_status_code` alike, so it decides for
+a failure after keepalive events as for the same failure before them.
 
 ## Configure capture
 
@@ -331,6 +415,10 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 |---|---|---|---|
 | `observability_enabled` | `bool` | `false` | Enables model-call capture for the run. |
 | `model_call_capture_dir` | `str` | — | Absolute shared capture directory used by model servers and rollout collection. Required when `observability_enabled` is true. |
+| `token_ids_in_all_trajectory_fields` | `bool` | `false` | Also keeps each call's token IDs, log-probs, and routed experts in model-call capture, trajectory, and agent-observation copies. See [Keep token metadata once in a rollout](#keep-token-metadata-once-in-a-rollout). |
+| `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
+| `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` copies neither and keeps call metadata and each model call's `payload_ref`. |
+| `row_media` | `str` | `inline` | Where rollout rows keep large image `data:` URLs, such as screenshots. `inline` keeps them in place. `reference` stores each one once per rollout and lists where it was under `ng_row_media`. See [Store long sessions](#store-long-sessions). |
 
 You can put the same settings in a YAML config instead:
 
@@ -344,6 +432,49 @@ policy_model:
       entrypoint: app.py
 ```
 
+### Record only some calls
+
+A long run that records every call can fill its capture directory. Three more top-level fields choose
+which calls the capture store records. Their defaults record every call.
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `model_call_capture_servers` | `list[str]` | `null` | Names of the model servers that record, for example the judge and not the policy. `null` records every model server. An unlisted server still serves rollout-prefixed calls and keeps training token capture. |
+| `model_call_capture_sample_every` | `int` | `1` | Select about one rollout in every N by hashing its rollout ID. Gym retries share the same decision because the hash excludes the Gym attempt suffix (such as `-a1`). Each NeMo RL generation has its own rollout ID and is sampled independently. |
+| `model_call_capture_min_free_gib` | `float` | `0` | Stop recording new calls while the capture directory's filesystem has less free space than this, and resume when space returns. Each model server process checks at most every 30 seconds and logs a warning when it pauses or resumes. `0` turns the check off. |
+
+```yaml
+observability_enabled: true
+model_call_capture_dir: /absolute/path/to/model-calls
+model_call_capture_servers: [judge_model]
+model_call_capture_sample_every: 8
+model_call_capture_min_free_gib: 50
+```
+
+Use these settings for training runs that need a subset of calls, such as judge calls. Server selection and
+sampling omit calls without marking a rollout incomplete. When the free-space floor skips a selected call,
+Gym attempts to mark that rollout's capture incomplete.
+
+Keep full capture for evaluation runs. Rollout-record attachment, rollout health checks, and the agent-timeout
+retry decision on resume rely on the recorded calls. If a skipped call failed on the model server, resume can
+keep the timed-out result instead of retrying the rollout.
+
+### Trajectory schema selection
+
+The default trajectory schema is `"1.0"`. To retain qualified v2 tool timing, add:
+
+```yaml
+model_call_capture:
+  trajectory_schema_version: "2.0"
+```
+
+`observability_enabled` and `model_call_capture_dir` remain top-level settings as shown above.
+Direct callers can use `run_examples(..., trajectory_schema_version="2.0")`; an explicit argument
+wins over the configured version. Schema selection also applies with `enrich_results=False`:
+the default projects raw results to v1, while selecting v2 preserves producer evidence without
+upgrading legacy evidence or reading captures. Direct HTTP `/run` replies remain raw producer
+evidence; schema negotiation happens at collection or export.
+
 Model servers and `rollout_collection` must resolve `model_call_capture_dir` to the same location.
 For separate pods or nodes, mount that absolute path in every producer and the collector. Multiple
 model servers can append to one rollout file when the shared filesystem supports POSIX advisory file
@@ -352,6 +483,81 @@ locking.
 Rollout ids contain task, rollout, and retry-attempt indices, but not an evaluation-run id. Use a
 separate capture directory for concurrent collection jobs whose indices can overlap.
 
+### Store long sessions
+
+An agent re-sends its whole conversation on every call, so a capture in the `full` format grows with the square of
+the session. A Codex session that re-sends its screenshots can write tens of gigabytes per hour, and rows that copy
+every request grow the same way. For long agentic runs, set the opt-in fields:
+
+```yaml
+observability_enabled: true
+model_call_capture_dir: /absolute/path/to/model-calls
+model_call_capture_format: delta
+model_call_payloads: reference
+row_media: reference
+```
+
+With `delta`, each line keeps a `capture_format` key that names an earlier line of the same file
+(`base_model_call_id`) and how many of its history items come first (`shared_prefix`); request fields equal to
+that line's are listed in `inherited_keys`; large `data:` URLs live in `blobs/<rollout_id>/<sha256>` and the line
+lists their JSON paths. Every Gym reader that reads through `CaptureStore`, including `CaptureStore.read()`,
+rebuilds full exchanges from both formats; the misalignment monitor reads lines as written and refuses `delta`. A
+tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
+`CaptureStore`; `CaptureStore.copy_full()` writes a self-contained `full` copy. Check the format on your own
+captures with `scripts/replay_capture_delta.py convert`.
+
+With `reference`, `ng_trajectory.model_calls[].request` and the `turns[].question` of turns Gym builds from
+captured calls are replaced by `payload_ref` (capture file, call index and model call id). A turn an agent
+publishes in its own trajectory keeps the question it sent. Restore them with
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dir)`; a reference whose line is unreadable, or
+now holds another call, in every directory given stays a reference. The rows depend on the capture:
+
+- Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
+  Rows written before a change name lines in the earlier directory; pass every directory to restore them.
+- Give each run its own capture directory. A later run that reuses it for the same rollouts starts their capture
+  files again, and earlier rows' references then stay unresolved. Blobs are kept, so row media
+  (`row_media: reference`) still restores.
+- `delete_model_call_capture` needs `inline`.
+- Resolve the rows before reading their requests elsewhere: ATIF export refuses referenced turns, and harness
+  conformance checks and recovery trial evidence read `request` and find none.
+
+The design and measurements are in
+[Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
+
+A Codex row can still hold every screenshot three times: in the agent's observation records, in the trajectory's
+invocation conversation, and in its tool call outputs. With `row_media: reference`, those places hold `null` instead,
+and the row lists each one under `ng_row_media` with the image's SHA-256. The image is stored once in the capture
+directory's `blobs/<rollout_id>/`. With the `delta` format, that directory already holds every image the model was
+sent, so the row adds no image bytes.
+A run without a capture directory keeps them in `<rollouts stem>_blobs/` next to the rollouts file. The harness output
+(`response`) and the task input stay inline. Restore a row with
+`nemo_gym.trajectory.restore_row_media(row, capture_dirs=[capture_dir], rollouts_dir=rollouts_file.parent)`;
+`nemo_gym.trajectory.row_media_dirs(rollouts_file)` finds both directories from the run's saved config. ATIF export
+and the harness conformance bundle check restore rows themselves. Exporters (W&B, MLflow) send the observation
+records with those images as `null` and do not upload the blobs; use `inline` if the exported rows must carry the
+images. `delete_model_call_capture` needs `inline`.
+
+## Keep token metadata once in a rollout
+
+With `return_token_id_information` on, the items in `response.output` carry `prompt_token_ids`,
+`generation_token_ids`, and `generation_log_probs`, and `routed_experts` for MoE backends. The same
+items can also be copied into `ng_model_call_capture`, `ng_trajectory` (conversations, turns, and
+captured requests and responses of later calls), and `ng_agent_observations`.
+
+By default, stored rollouts keep matching token metadata only on `response.output`. Set
+`token_ids_in_all_trajectory_fields: true` for compatibility with consumers that read it from the
+other fields. A copy is stripped only when `response.output` holds an item with the same `id` that
+carries the three required token fields and the same values for every token-metadata field the copy
+has. If any value differs, the copy keeps its entire group; matching item IDs alone are not enough.
+A copy loses its whole group, including a null `routed_experts` placeholder, or none of it. Item ids
+stay, so a copy still joins to its canonical item.
+A raw response string that could not be parsed keeps whatever it contains.
+
+<Warning>
+Consumers that previously read token metadata from model-call capture, trajectory, or agent
+observation fields should read it from `response.output` or enable
+`token_ids_in_all_trajectory_fields`.
+</Warning>
 ## If you build a custom agent
 
 Capture requires a caller-supplied rollout correlation id. Gym's built-in compatible agents handle
@@ -374,6 +580,60 @@ Agents based on `SimpleResponsesAPIAgent` can add the prefix with these helpers:
 The prefixed self-call route (`/ng-rollout/{rollout_id}/v1/responses`) is registered on every agent by
 default.
 
+### Clients with a fixed base URL
+
+A long-lived client, such as one a resources server calls during verification, may not be able to change its
+base URL for each rollout. `nemo_gym.server_runtime.with_rollout_prefix` rewrites each request URL instead: it
+inserts `/ng-rollout/<rollout>` after the matching base URL, using the current rollout, so the call reaches the
+model server exactly like a prefixed one, and every Gym server layer that reads the prefix (capture, policy
+checkpointing, session affinity) sees it.
+
+- Only URLs under one of the base URLs you list are changed. They are compared by scheme, host
+  (case-insensitive), effective port and whole path segments, the way HTTP clients normalize them.
+- A URL that already carries a rollout prefix below the base is left as it is.
+- With no current rollout the URL is unchanged, a debug message is logged, and the model server forwards the
+  call without capture.
+- The current rollout is a `ContextVar`. A synchronous client run through `asyncio.to_thread` or
+  `contextvars.copy_context().run` sees it; one run through `loop.run_in_executor` or a thread pool does not.
+
+`rollout_prefix_hook` and `async_rollout_prefix_hook` wrap it as httpx request event hooks. The OpenAI SDK
+accepts such a client through `http_client`.
+
+```python
+import httpx
+import requests
+from openai import OpenAI
+from requests.adapters import HTTPAdapter
+
+from nemo_gym.server_runtime import async_rollout_prefix_hook, rollout_prefix_hook, with_rollout_prefix
+
+model_base_urls = ["http://model-server:8000"]
+
+# httpx, synchronous and asynchronous clients
+client = httpx.Client(event_hooks={"request": [rollout_prefix_hook(model_base_urls)]})
+async_client = httpx.AsyncClient(event_hooks={"request": [async_rollout_prefix_hook(model_base_urls)]})
+
+# the OpenAI SDK, through its httpx client
+openai_client = OpenAI(base_url="http://model-server:8000/v1", api_key="unused", http_client=client)
+
+
+# requests
+class RolloutPrefixAdapter(HTTPAdapter):
+    def send(self, request, **kwargs):
+        request.url = with_rollout_prefix(request.url, model_base_urls)
+        return super().send(request, **kwargs)
+
+
+session = requests.Session()
+session.mount("http://", RolloutPrefixAdapter())
+session.mount("https://", RolloutPrefixAdapter())
+```
+
+With observability or checkpointing on, Gym sets the current rollout for every request it sends to a
+resources server for that rollout, including `/verify`. Clients created once and shared across concurrent
+rollouts therefore name each request's own rollout. The rollout is the capture key, including an `-a<N>`
+attempt suffix when the run retries.
+
 ## Add agent-side evidence
 
 Model-call capture is one input to Gym's broader rollout-evidence pipeline. Supported harnesses can
@@ -387,7 +647,7 @@ varies by producer and execution path; the
 
 ## Framework-owned media staging
 
-Training frameworks using `nemo_gym.token_id_capture.staging` can hand a framework's
+Training frameworks using `nemo_gym.models.token_capture.staging` can hand a framework's
 processed media (for example an inference worker's pixel tensors) to
 `RolloutTokenCapture.complete_call` or `complete_call_from_response` through the
 keyword-only `attachments` mapping. Gym forwards the mapping unchanged to
@@ -453,10 +713,11 @@ POST /training-token-capture/control/rollouts/retire
 POST /training-token-capture/control/rollouts/delete
 Authorization: Bearer <control auth token>
 
-{"rollout_ids": ["<rollout_id>", ...]}
+{"capture_keys": ["<capture_key>", ...]}
 ```
 
-Each request takes at most 4096 rollout IDs, and `RolloutControlClient.retire` and `RolloutControlClient.delete` split longer lists into batches for you.
+The body field was earlier named `rollout_ids`, which the routes still accept for one release.
+Each request takes at most 4096 capture keys, and `RolloutControlClient.retire` and `RolloutControlClient.delete` split longer lists into batches for you.
 The reply lists the rollouts whose ledger was removed under `removed` and the rest under `absent`.
 Because repeating either operation changes nothing, a failed batch can simply be sent again.
 

@@ -14,6 +14,7 @@
 # limitations under the License.
 import asyncio
 import json
+import logging
 import re
 import sys
 from asyncio import Semaphore
@@ -26,7 +27,7 @@ import ray
 from fastapi import Body, FastAPI
 from pydantic import BaseModel, ConfigDict
 
-from nemo_gym.base_responses_api_agent import (
+from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     SimpleResponsesAPIAgent,
 )
@@ -36,14 +37,21 @@ from nemo_gym.config import (
     get_global_config_dict,
 )
 from nemo_gym.core import (
+    AGENT_RUN_ERROR,
+    FailureBoundary,
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
+    observe_scored_despite_failure,
 )
 from nemo_gym.server_runtime import (
     BaseRunRequest,
     BaseVerifyResponse,
 )
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
 from responses_api_agents.harbor_agent.utils import HarborAgentUtils
+
+
+LOGGER = logging.getLogger(__name__)
 
 
 class HarborDatasetSourceConfig(BaseModel):
@@ -230,6 +238,11 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
     def model_post_init(self, __context: Any) -> None:
         self.sem = Semaphore(self.config.concurrency)
+        LOGGER.warning(
+            "responses_api_agents/harbor_agent is deprecated. The built-in benchmarks that use it will be migrated to "
+            "the harbor environment server (environment_servers/harbor, see its README.md); no action is needed "
+            "from you yet. New work should use the harbor environment server."
+        )
 
     def setup_webserver(self) -> FastAPI:
         app = FastAPI()
@@ -251,7 +264,7 @@ class HarborAgent(SimpleResponsesAPIAgent):
             global_config_dict = get_global_config_dict()
 
             policy_model_name = global_config_dict["policy_model_name"]
-            base_url = self._resolve_model_base_url(global_config_dict)
+            base_url = self._resolve_model_base_url(global_config_dict, body)
             run_timestamp = datetime.now(timezone.utc)
             run_id = self._build_run_id(run_timestamp)
 
@@ -303,6 +316,17 @@ class HarborAgent(SimpleResponsesAPIAgent):
                 # Trajectories can be many MB; parse off the event loop.
                 trial_result, trajectory, agent_error_flags = await asyncio.to_thread(_read_trial_files)
 
+                # A harness that catches its own crash lets the trial go on to the verifier. The reward is the
+                # verifier's, as before; the crash is recorded so the rollout is not mistaken for a clean run.
+                agent_run_error = agent_error_flags.get("agent_run_error")
+                if agent_run_error and not agent_error_flags.get("context_length_exceeded"):
+                    observe_scored_despite_failure(
+                        boundary=FailureBoundary.AGENT,
+                        failure_kind=AGENT_RUN_ERROR,
+                        failure_reason=f"The agent harness crashed and the rollout was scored: {agent_run_error}",
+                        stage="agent",
+                    )
+
                 # Extract reward from verifier result
                 verifier_result = trial_result.get("verifier_result")
                 reward = HarborAgentUtils.extract_reward(verifier_result)
@@ -319,6 +343,13 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
             except Exception as e:
                 print(f"Error running Harbor job: {e}")
+                # The reward stays 0; the rollout is recorded as scored despite the failed Harbor job.
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=f"The Harbor job failed and the rollout was scored 0: {type(e).__name__}: {e}",
+                    stage="agent",
+                )
                 trial_result = None
                 trajectory = None
                 agent_error_flags = {}
@@ -417,14 +448,15 @@ class HarborAgent(SimpleResponsesAPIAgent):
         sanitized = sanitized.strip("._")
         return sanitized or "unknown"
 
-    def _resolve_model_base_url(self, global_config_dict: Any) -> str:
-        """Resolve model base URL from required model_server reference."""
+    def _resolve_model_base_url(self, global_config_dict: Any, body: HarborRunRequest) -> str:
+        """Resolve the model base URL from the required model_server reference, with this run's URL segments."""
         server_name = self.config.model_server.name
         model_server_config = get_first_server_config_dict(
             global_config_dict,
             server_name,
         )
-        return f"http://{model_server_config['host']}:{model_server_config['port']}/v1"
+        base_url = f"http://{model_server_config['host']}:{model_server_config['port']}"
+        return f"{self.base_url_for_run(base_url, body)}/v1"
 
     def _build_job_config(
         self,
@@ -554,3 +586,6 @@ class HarborAgent(SimpleResponsesAPIAgent):
 
 if __name__ == "__main__":
     HarborAgent.run_webserver()
+elif is_nemo_gym_fastapi_entrypoint(__file__):
+    # With num_workers > 1, uvicorn imports this module in each worker and serves its module-level `app`.
+    app = HarborAgent.run_webserver()  # noqa: F401

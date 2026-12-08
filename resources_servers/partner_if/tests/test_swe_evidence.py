@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The SWE adapter: it seeds an Environment Server session with the row's Scale-SWE sandbox for opencode_agent,
+"""The SWE adapter: it seeds an episode session with the row's Scale-SWE sandbox for opencode_agent,
 and grades the actor's visible trajectory against the system prompt the row's contract records."""
 
 import json
@@ -13,8 +13,7 @@ from fastapi.testclient import TestClient
 
 from nemo_gym.client import SESSION_ID_KEY, ServerClient
 from nemo_gym.sandbox import SandboxExecResult
-from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode
-from nemo_gym.testing.session_conformance import check_resources_session_contract
+from nemo_gym.server_runtime import ResourcesSeedSessionRequest, ReverifyMode, check_resources_session_contract
 from resources_servers.partner_if.swe_app import SWEIFResourcesServer
 
 
@@ -281,6 +280,13 @@ def test_the_server_requires_one_worker():
         swe_server(num_workers=2)
 
 
+def test_its_episodes_restart_after_a_crash_although_scale_swe_s_sessions_are_checkpointed():
+    """Its sessions are its own, which a checkpoint of Scale-SWE's sessions would not export."""
+    server = swe_server()
+    assert server.checkpoint_mode_in_effect() == "restart_only"
+    assert server.checkpoint_verify == "wait"
+
+
 class FakeSandbox:
     """Answers every command; a command containing `failing` exits 1, and the first `failing_stops` stops fail."""
 
@@ -357,6 +363,24 @@ def test_a_seed_whose_setup_fails_stops_its_sandbox_and_fails(failing, step):
     sandbox = FakeSandbox(failing=failing)
     with started(sandbox), patch(ANTI_CHEAT, AsyncMock()), pytest.raises(RuntimeError, match=step):
         TestClient(swe_server().setup_webserver()).post("/seed_session", json=seed_body())
+    assert sandbox.stops == 1
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_a_seed_honors_anti_cheat_required(required):
+    sandbox = FakeSandbox()
+    with started(sandbox), patch(ANTI_CHEAT, AsyncMock()) as anti_cheat:
+        TestClient(swe_server(anti_cheat_required=required).setup_webserver()).post("/seed_session", json=seed_body())
+    assert anti_cheat.await_args.kwargs["required"] is required
+
+
+def test_a_seed_whose_required_scrub_fails_stops_its_sandbox_and_fails():
+    from resources_servers.swebench.anti_cheat import AntiCheatSetupError
+
+    sandbox = FakeSandbox()
+    scrub = AsyncMock(side_effect=AntiCheatSetupError("scrub did not complete"))
+    with started(sandbox), patch(ANTI_CHEAT, scrub), pytest.raises(AntiCheatSetupError):
+        TestClient(swe_server(anti_cheat_required=True).setup_webserver()).post("/seed_session", json=seed_body())
     assert sandbox.stops == 1
 
 

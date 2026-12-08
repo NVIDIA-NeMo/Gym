@@ -29,18 +29,19 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from uuid import uuid4
 
 from fastapi import FastAPI
 
-from nemo_gym.base_responses_api_model import Body
 from nemo_gym.client import request
 from nemo_gym.core import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
 )
-from nemo_gym.responses_converter import VLLMConverter, _usage_detail
+from nemo_gym.models import Body, ChatCompletionsConverter
+from nemo_gym.models.chat_completions_converter import _usage_detail
+from nemo_gym.trajectory import extract_cache_write_tokens
 from responses_api_models.openai_model.app import SimpleModelServer, SimpleModelServerConfig
 
 
@@ -49,7 +50,7 @@ logger = logging.getLogger(__name__)
 _SENSITIVE_HEADER_RE = re.compile(r"('(?:Authorization|x-litellm-key)': ')[^']*(')", re.IGNORECASE)
 _SENSITIVE_COOKIE_RE = re.compile(r"('(?:Set-)?Cookie': ')[^']*(')", re.IGNORECASE)
 _PROXY_CHECK_TIMEOUT_SECONDS = 5.0
-_CHAT_COMPLETION_CONVERTER = VLLMConverter(
+_CHAT_COMPLETION_CONVERTER = ChatCompletionsConverter(
     return_token_id_information=False,
     uses_reasoning_parser=False,
 )
@@ -61,6 +62,14 @@ def _sanitize_error(e: Exception) -> str:
     msg = _SENSITIVE_HEADER_RE.sub(r"\1[REDACTED]\2", msg)
     msg = _SENSITIVE_COOKIE_RE.sub(r"\1[REDACTED]\2", msg)
     return msg
+
+
+def _input_tokens_details(cached_tokens: Optional[int], cache_write_tokens: Optional[int]) -> Dict[str, Any]:
+    # A cache-write count is added only when reported, so other providers' usage stays as it was.
+    details: Dict[str, Any] = {"cached_tokens": cached_tokens}
+    if cache_write_tokens is not None:
+        details["cache_write_tokens"] = cache_write_tokens
+    return details
 
 
 def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -88,6 +97,7 @@ def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
         if "total_tokens" not in usage and ("input_tokens" in usage or "output_tokens" in usage):
             usage["total_tokens"] = (usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)
 
+        cache_write_tokens = extract_cache_write_tokens(usage)
         if not isinstance(usage.get("input_tokens_details"), dict):
             cached_tokens = _usage_detail(
                 usage,
@@ -96,9 +106,13 @@ def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
                 "cached_input_tokens",
                 "cache_read_input_tokens",
             )
-            usage["input_tokens_details"] = {"cached_tokens": cached_tokens}
-        elif "cached_tokens" not in usage["input_tokens_details"]:
-            usage["input_tokens_details"]["cached_tokens"] = None
+            usage["input_tokens_details"] = _input_tokens_details(cached_tokens, cache_write_tokens)
+        else:
+            details = usage["input_tokens_details"]
+            details.setdefault("cached_tokens", None)
+            # The model-call record reads this payload with the same lookup; serve the count it records.
+            if cache_write_tokens is not None or "cache_write_tokens" in details:
+                details["cache_write_tokens"] = cache_write_tokens
 
         if not isinstance(usage.get("output_tokens_details"), dict):
             reasoning_tokens = _usage_detail(
@@ -139,6 +153,8 @@ def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
         "cached_input_tokens",
         "cache_read_input_tokens",
     )
+    if cached_tokens is None:
+        cached_tokens = _usage_detail(usage, "input_tokens_details", "cached_tokens")
     reasoning_tokens = _usage_detail(
         usage,
         "completion_tokens_details",
@@ -184,7 +200,7 @@ def _normalize_to_response(data: Dict[str, Any]) -> Dict[str, Any]:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "total_tokens": total_tokens,
-            "input_tokens_details": {"cached_tokens": cached_tokens},
+            "input_tokens_details": _input_tokens_details(cached_tokens, extract_cache_write_tokens(usage)),
             "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
         },
     }
@@ -280,7 +296,7 @@ class LiteLLMModelServer(SimpleModelServer):
         """Verify the LiteLLM proxy is running a known-safe version."""
         base_url = re.sub(r"/v1/?$", "", self.config.openai_base_url.rstrip("/"))
         health_url = f"{base_url}/health/readiness/details"
-        auth_header = self.config.openai_api_key
+        auth_header = self._client.current_api_key
         if not auth_header.lower().startswith("bearer "):
             auth_header = f"Bearer {auth_header}"
         raw_api_key = auth_header.removeprefix("Bearer ").strip()
@@ -348,8 +364,7 @@ class LiteLLMModelServer(SimpleModelServer):
         return app
 
     async def responses(self, body: NeMoGymResponseCreateParamsNonStreaming = Body()) -> NeMoGymResponse:
-        body_dict = self.config.extra_body | body.model_dump(exclude_unset=True)
-        body_dict["model"] = self.config.openai_model
+        body_dict = self._upstream_body(body)
 
         async def create_and_validate() -> NeMoGymResponse:
             try:

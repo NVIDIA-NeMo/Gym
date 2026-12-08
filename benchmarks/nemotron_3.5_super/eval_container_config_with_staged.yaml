@@ -22,12 +22,13 @@ swebench_multilingual_opencode_sandboxed_agent:
           prepare_script: benchmarks/swebench/multilingual/prepare.py
           num_repeats: 3
 
-deepswe_opencode_sandboxed_agent:
-  responses_api_agents:
-    opencode_sandboxed_agent:
+deepswe_opencode_resources_server:
+  resources_servers:
+    deepswe:
       datasets:
         - name: deepswe_v1_1
           type: benchmark
+          taskset: deepswe
           jsonl_fpath: benchmarks/deepswe/data/deepswe_benchmark.jsonl
           prepare_script: benchmarks/deepswe/prepare.py
           num_repeats: 5

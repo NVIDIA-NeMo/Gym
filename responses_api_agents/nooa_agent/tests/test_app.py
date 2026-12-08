@@ -7,13 +7,10 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from nemo_gym.base_responses_api_agent import (
-    AGENT_SESSION_COOKIE_KEY,
-    AgentCloseSessionRequest,
-    AgentSeedSessionRequest,
-)
+from nemo_gym.agents import AGENT_SESSION_COOKIE_KEY, AgentCloseSessionRequest, AgentSeedSessionRequest
 from nemo_gym.client import ServerClient
 from nemo_gym.core import (
     NeMoGymResponse,
@@ -156,7 +153,8 @@ async def test_agent_session_activation_and_close_preserve_identity_cookies_and_
     assert run_request.model_cookies == {}
     assert run_request.resource_cookies == {"session": "seed-cookie"}
     assert str(run_request.tool_access.base_url) == "http://resources:8000/"
-    assert response.output[-1].content[0].text == "answer"
+    assert response.output == runner_run.return_value.episode.response.output
+    assert response.id == runner_run.return_value.episode.response.id
     receipt = await close(instance)
     assert receipt.agent_observations.source == "nooa"
     assert receipt.resources_cookies == {"session": "resource-cookie"}
@@ -249,6 +247,7 @@ async def test_failed_activation_replays_error_and_returns_evidence_on_close(
         NOOATerminationReason.POLICY_BUDGET_EXCEEDED,
         NOOATerminationReason.MAX_ITERATIONS_EXCEEDED,
         NOOATerminationReason.MAX_OUTPUT_TOKENS_EXCEEDED,
+        NOOATerminationReason.LOOP_DETECTED,
         NOOATerminationReason.INVALID_POLICY_OUTPUT,
     ],
 )
@@ -267,12 +266,8 @@ async def test_policy_termination_remains_a_gradable_response(
     runner_run.return_value = partial
     req = await open_session(instance)
     response = await instance.responses(req, NeMoGymResponseCreateParamsNonStreaming(input="task"))
-    if reason is NOOATerminationReason.INVALID_POLICY_OUTPUT:
-        assert response.status == "failed"
-        assert reason in response.error.message
-    else:
-        assert response.status == "incomplete"
-        assert response.error is None
+    assert response.status == "incomplete"
+    assert response.error is None
     assert response.output == partial.episode.response.output
     assert "_ng_failure_class" not in response.model_dump(mode="json")
     assert reason in {gap.code for gap in (await close(instance)).agent_observations.gaps}
@@ -285,31 +280,22 @@ async def test_sessions_and_required_grants_are_validated_before_execution(monke
     body = NeMoGymResponseCreateParamsNonStreaming(input="task")
     with pytest.raises(HTTPException, match="requires an agent session"):
         await instance.responses(request(), body)
-    with pytest.raises(HTTPException, match="direct HTTP"):
-        await open_session(
-            instance,
-            tool_accesses=[
-                {
-                    "kind": "mcp",
-                    "name": "tools",
-                    "required": True,
-                    "connection": {"transport": "streamable_http", "url": "http://resources/mcp"},
-                }
-            ],
-        )
     req = await open_session(instance)
     with pytest.raises(HTTPException, match="rollout route"):
         await instance.responses(request(session_id="session", rollout_id="other"), body)
-    with pytest.raises(HTTPException, match="direct HTTP grant"):
+    with pytest.raises(HTTPException, match="Resource tools require a direct HTTP grant"):
         await instance.responses(req, body.model_copy(update={"tools": [{"type": "function", "name": "tool"}]}))
     runner_run.assert_not_called()
     await close(instance)
 
 
-def test_legacy_run_route_is_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_run_route_is_not_supported(monkeypatch: pytest.MonkeyPatch) -> None:
     instance, _ = agent(monkeypatch)
-    paths = instance.setup_webserver().openapi()["paths"]
-    assert "/run" not in paths
+    app = instance.setup_webserver()
+    response = TestClient(app).post("/run", json={"responses_create_params": {"input": []}})
+    assert response.status_code == 422
+    assert f"{type(instance).__name__} does not implement /run" in response.json()["detail"]
+    paths = app.openapi()["paths"]
     assert "/v1/agent_sessions" in paths
     assert "/v1/agent_sessions/close" in paths
     assert "/v1/agent_sessions/finish" not in paths
@@ -322,3 +308,40 @@ async def test_no_tool_grant_preserves_resources_cookie_jar(monkeypatch: pytest.
     receipt = await close(instance)
     # SWE-bench Pro has no resource tools; only Resources knows its session cookie.
     assert receipt.resources_cookies is None
+
+
+@pytest.mark.parametrize("required", [True, False])
+async def test_mcp_grants_do_not_enable_mcp_execution(monkeypatch, required):
+    instance, run = agent(monkeypatch)
+    grants = [
+        {
+            "kind": "mcp",
+            "name": "tools",
+            "required": required,
+            "connection": {"transport": "streamable_http", "url": "http://resources/mcp"},
+        },
+        {"kind": "direct_http", "name": "tools.direct_http", "required": False, "base_url": "http://resources/"},
+    ]
+    if required:
+        with pytest.raises(HTTPException, match="direct HTTP tool grants only"):
+            await open_session(instance, tool_accesses=grants)
+        run.assert_not_awaited()
+    else:
+        await open_session(instance, tool_accesses=grants)
+        state = instance._require_agent_session("session")
+        assert state.tool_access.name == "tools.direct_http"
+        assert not hasattr(state, "mcp_servers")
+        await instance.responses(request(session_id="session"), NeMoGymResponseCreateParamsNonStreaming(input="task"))
+        assert run.await_args.args[0].tool_access == state.tool_access
+        await close(instance)
+
+
+def test_configured_mcp_servers_are_not_an_alternative_to_grants():
+    from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig
+
+    with pytest.raises(ValueError, match="MCP servers are not supported"):
+        NOOAInvocationConfig(
+            agent_class="nooa_atom.gym:AtomHarness",
+            invocation_adapter="responses_api_agents.nooa_agent.atom_adapter:invoke_atom",
+            init_kwargs={"mcp_servers": {"tools": {"url": "http://resources/mcp"}}},
+        )
