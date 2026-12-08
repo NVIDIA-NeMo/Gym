@@ -185,7 +185,7 @@ Each key under `driver.benchmarks` is a benchmark name. It must match `^[A-Za-z0
 
 `prepare` and `run` are nested mappings that are flattened to Hydra overrides: `{split: benchmark, config_paths: [a.yaml, b.yaml]}` becomes `+split=benchmark` and `+config_paths=[a.yaml,b.yaml]`, and nested keys become dotted paths.
 
-NeMo Gym quotes string values that Hydra cannot parse or would interpret as a sweep. Hydra interprets other strings as override syntax. To pass a string that looks like valid override syntax literally, include Hydra quotes inside the YAML string. For example, `response_extract_regex: "'[a-z]'"` passes `[a-z]` to the driver as a string.
+NeMo Gym quotes scalar strings that Hydra cannot parse or would interpret as a sweep. Hydra applies its override syntax, including backslash escapes, to other scalar strings. To pass one of those strings literally, include Hydra quotes inside the YAML string. For example, `response_extract_regex: "'[a-z]'"` passes `[a-z]` to the driver as a string.
 
 Submit sets a few defaults on `run` that you can override:
 
