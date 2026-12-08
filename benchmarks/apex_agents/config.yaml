@@ -9,7 +9,7 @@ apex_judge_model:
       entrypoint: app.py
       openai_base_url: ${oc.select:judge_base_url,${policy_base_url}}
       openai_api_key: ${oc.select:judge_api_key,${policy_api_key}}
-      openai_model: ${oc.select:judge_model_name,${policy_model_name}}
+      openai_model: ${oc.select:judge_model_name,gemini-3-flash}
 
 apex_agents_benchmark_resources_server:
   _inherit_from: apex_agents

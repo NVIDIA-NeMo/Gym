@@ -3,9 +3,11 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import benchmarks.apex_agents.prepare as prepare_module
 from benchmarks.apex_agents.prepare import (
     DATASET_REVISION,
     EXCLUDED_WORLD_IDS,
@@ -330,3 +332,171 @@ def test_failed_prefetch_does_not_publish_current_rows_and_retry_prepares_world(
     assert is_prepared_data_current(output)
     rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
     assert [row["task_id"] for row in rows] == ["task_a"]
+
+
+def test_prepare_falls_back_to_gym_hf_token_for_all_downloads(monkeypatch, tmp_path: Path) -> None:
+    tasks = [
+        {
+            "task_id": "task_a",
+            "world_id": "world-kept",
+            "task_input_files": "snap_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "prompt": "Do it",
+            "rubric": [],
+        }
+    ]
+    source = tmp_path / "hub"
+    source.mkdir()
+    (source / "tasks_and_rubrics.json").write_text(json.dumps(tasks), encoding="utf-8")
+    (source / "world_descriptions.json").write_text(json.dumps([{"world_id": "world-kept"}]), encoding="utf-8")
+    (source / "task_files" / "task_a").mkdir(parents=True)
+    calls: list[dict] = []
+
+    def fake_hf_hub_download(**kwargs):
+        calls.append(kwargs)
+        return str(source / kwargs["filename"])
+
+    def fake_snapshot_download(**kwargs):
+        calls.append(kwargs)
+        return str(source)
+
+    monkeypatch.setattr(prepare_module, "maybe_get_global_config_dict", lambda: {"hf_token": "hf_gym_token"})
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_hf_hub_download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", fake_snapshot_download)
+
+    prepare(
+        output=tmp_path / "data" / "rows.jsonl",
+        world_cache_dir=tmp_path / "worlds",
+        task_files_cache_dir=tmp_path / "task_files",
+    )
+
+    assert len(calls) == 4
+    assert {call.get("token") for call in calls} == {"hf_gym_token"}
+
+
+def test_limited_prepare_writes_subset_path_and_preserves_full_split_cache_reuse(monkeypatch, tmp_path: Path) -> None:
+    tasks = [
+        {"task_id": "task_1", "world_id": "world-a", "prompt": "One", "rubric": []},
+        {"task_id": "task_2", "world_id": "world-b", "prompt": "Two", "rubric": []},
+    ]
+    source = tmp_path / "hub"
+    source.mkdir()
+    (source / "tasks_and_rubrics.json").write_text(json.dumps(tasks), encoding="utf-8")
+    (source / "world_descriptions.json").write_text(
+        json.dumps([{"world_id": "world-a"}, {"world_id": "world-b"}]), encoding="utf-8"
+    )
+
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download",
+        lambda **kwargs: str(source / kwargs["filename"]),
+    )
+    canonical = tmp_path / "data" / "apex_agents_benchmark.jsonl"
+    monkeypatch.setattr(prepare_module, "OUTPUT_FPATH", canonical)
+
+    # Explicitly aiming a limited prepare at the canonical split path is refused.
+    with pytest.raises(ValueError, match="canonical benchmark path"):
+        prepare(
+            output=canonical,
+            limit=1,
+            world_cache_dir=tmp_path / "worlds",
+            task_files_cache_dir=tmp_path / "task_files",
+        )
+    assert not canonical.exists()
+
+    # Omitting output redirects a limited prepare to a subset-specific file, leaving canonical uncached.
+    subset_path = prepare(
+        limit=1,
+        world_cache_dir=tmp_path / "worlds",
+        task_files_cache_dir=tmp_path / "task_files",
+    )
+    assert subset_path == canonical.with_stem("apex_agents_benchmark_limit1")
+    assert [json.loads(line)["task_id"] for line in subset_path.read_text(encoding="utf-8").splitlines()] == ["task_1"]
+    assert not canonical.exists()
+    assert not is_prepared_data_current(canonical)
+
+    # A subsequent full-split prepare sees canonical as uncached and publishes all tasks there.
+    full_path = prepare(
+        world_cache_dir=tmp_path / "worlds",
+        task_files_cache_dir=tmp_path / "task_files",
+    )
+    assert full_path == canonical
+    assert is_prepared_data_current(canonical)
+    assert [json.loads(line)["task_id"] for line in canonical.read_text(encoding="utf-8").splitlines()] == [
+        "task_1",
+        "task_2",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_benchmark_preset_uses_consistent_judge_model_default_on_provider_request(monkeypatch) -> None:
+    from omegaconf import OmegaConf
+
+    from nemo_gym.client import ServerClient
+    from nemo_gym.core import NeMoGymChatCompletionCreateParamsNonStreaming
+    from responses_api_models.openai_model.app import SimpleModelServer, SimpleModelServerConfig
+
+    resources_cfg = OmegaConf.load("resources_servers/apex_agents/configs/apex_agents.yaml")
+    benchmark_cfg = OmegaConf.load("benchmarks/apex_agents/config.yaml")
+    merged = OmegaConf.merge(
+        OmegaConf.create(
+            {
+                "policy_base_url": "http://policy.test/v1",
+                "policy_api_key": "policy-key",
+                "policy_model_name": "different-policy-model",
+                "judge_base_url": "http://judge.test/v1",
+                "judge_api_key": "judge-key",
+            }
+        ),
+        resources_cfg,
+        benchmark_cfg,
+    )
+    resolved = OmegaConf.to_container(merged, resolve=True)
+    verifier_judge = resolved["apex_agents"]["resources_servers"]["apex_agents"]["judge_model"]
+    adapter_cfg = resolved["apex_judge_model"]["responses_api_models"]["openai_model"]
+
+    assert verifier_judge == "gemini-3-flash"
+    assert adapter_cfg["openai_model"] == verifier_judge
+
+    from unittest.mock import AsyncMock, MagicMock
+
+    captured: dict[str, Any] = {}
+
+    async def fake_create_chat_completion(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 0,
+            "model": kwargs["model"],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+
+    server = SimpleModelServer(
+        config=SimpleModelServerConfig(
+            host="127.0.0.1",
+            port=0,
+            entrypoint="app.py",
+            name="apex_judge_model",
+            openai_base_url=adapter_cfg["openai_base_url"],
+            openai_api_key=adapter_cfg["openai_api_key"],
+            openai_model=adapter_cfg["openai_model"],
+        ),
+        server_client=MagicMock(spec=ServerClient),
+    )
+    fake_client = MagicMock()
+    fake_client.create_chat_completion = AsyncMock(side_effect=fake_create_chat_completion)
+    server._client = fake_client
+    await server.chat_completions(
+        NeMoGymChatCompletionCreateParamsNonStreaming(
+            model=verifier_judge,
+            messages=[{"role": "user", "content": "grade"}],
+        )
+    )
+
+    assert captured["model"] == "gemini-3-flash"

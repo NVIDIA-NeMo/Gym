@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from nemo_gym.config import get_hf_token
+from nemo_gym.config import HF_TOKEN_KEY_NAME, get_hf_token, maybe_get_global_config_dict
 
 
 OUTPUT_FPATH = Path("benchmarks/apex_agents/data/apex_agents_benchmark.jsonl")
@@ -213,10 +213,21 @@ def prefetch_task_files(
     return len(task_ids)
 
 
+def _resolve_hf_token() -> str | None:
+    """Read ``hf_token`` from Gym's config without letting Hydra parse unrelated CLI flags."""
+    global_config = maybe_get_global_config_dict()
+    if global_config is not None:
+        return global_config.get(HF_TOKEN_KEY_NAME)
+    try:
+        return get_hf_token()
+    except (Exception, SystemExit):
+        return None
+
+
 def prepare(
     tasks_path: Path | None = None,
     worlds_path: Path | None = None,
-    output: Path = OUTPUT_FPATH,
+    output: Path | None = None,
     *,
     limit: int | None = None,
     world_cache_dir: Path = WORLD_CACHE_DIR,
@@ -225,6 +236,24 @@ def prepare(
     revision: str = DATASET_REVISION,
 ) -> Path:
     """Prepare Gym rows and the offline world cache required for rollouts, all from one dataset revision."""
+    canonical_output = OUTPUT_FPATH
+    if output is None:
+        output = (
+            canonical_output.with_stem(f"{canonical_output.stem}_limit{limit}")
+            if limit is not None
+            else canonical_output
+        )
+    else:
+        output = Path(output)
+        if limit is not None and output.resolve() == canonical_output.resolve():
+            raise ValueError(
+                f"Refusing to write a limited subset (limit={limit}) to the canonical benchmark path "
+                f"{canonical_output}; pass a separate output path or omit output to write a subset file"
+            )
+
+    if hf_token is None:
+        hf_token = _resolve_hf_token()
+
     if tasks_path is None or worlds_path is None:
         from huggingface_hub import hf_hub_download
 
@@ -278,7 +307,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tasks", type=Path)
     parser.add_argument("--worlds", type=Path)
-    parser.add_argument("--output", type=Path, default=OUTPUT_FPATH)
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--world-cache-dir", type=Path, default=WORLD_CACHE_DIR)
     parser.add_argument("--task-files-cache-dir", type=Path, default=TASK_FILES_CACHE_DIR)
@@ -297,7 +326,7 @@ def main() -> None:
         limit=args.limit,
         world_cache_dir=args.world_cache_dir,
         task_files_cache_dir=args.task_files_cache_dir,
-        hf_token=get_hf_token(),
+        hf_token=_resolve_hf_token(),
         revision=args.revision,
     )
 
