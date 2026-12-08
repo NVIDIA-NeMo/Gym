@@ -50,8 +50,8 @@ with the recomputed values. For task-folder runs, see [task-folder metrics troub
 
 - For a direct run, append the top-level override `++overwrite_metrics_conflicts=true` to `gym eval run`.
 - For a Slurm submission, add the setting under the benchmark's `run` block. The `prepare` block supplies
-  arguments to `gym eval prepare` only. If a submission already failed, use the corrected config for a
-  [fresh submission](#8-fresh-run-and-stopping-a-chain). Recovery reuses the saved config.
+  arguments to `gym eval prepare` only. If a submission already failed, use `gym eval submit` with the
+  corrected config and a new output location. Recovery and its `fresh-restart` action reuse the saved config.
 
   ```yaml
   driver:
