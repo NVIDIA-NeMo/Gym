@@ -105,7 +105,7 @@ def _activate(client: TestClient, body: dict[str, Any] = ACTIVATION):
 def _executing(agent: ApexAgent, outcome: Any) -> list[tuple[ApexAgentRunRequest, Path | None]]:
     calls: list[tuple[ApexAgentRunRequest, Path | None]] = []
 
-    async def execute(body, resume_dir, link):
+    async def execute(body, resume_dir, link, *, rollout_id=None):
         calls.append((body, resume_dir))
         return outcome(body) if callable(outcome) else outcome
 
@@ -288,7 +288,7 @@ async def test_close_stops_a_running_rollout() -> None:
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def execute(body, resume_dir, link):
+    async def execute(body, resume_dir, link, *, rollout_id=None):
         started.set()
         try:
             await asyncio.sleep(3600)
@@ -374,3 +374,78 @@ async def test_the_session_path_runs_the_real_rollout_without_seeding(resources,
     assert isinstance(outcome, _CompletedRun)
     assert outcome.grading_inputs["artifact_snapshot_b64"] == "c25hcHNob3Q="
     assert [call["url"].rsplit("/", 1)[-1] for call in resources.calls] == ["world"]
+
+
+def test_session_activation_preserves_rollout_prefix_in_model_base_url(resources, monkeypatch, tmp_path: Path) -> None:
+    """Activating an agent session via its rollout-prefixed URL preserves that rollout prefix on policy calls."""
+    from omegaconf import OmegaConf
+
+    from nemo_gym.client import ServerClient
+
+    episode = EpisodeId(rollout_id="7-2", attempt=0)
+    template = _agent()
+    global_config = OmegaConf.create(
+        {
+            "policy_model_name": "example-org/example-model",
+            "policy": {
+                "responses_api_models": {
+                    "openai_model": {
+                        "host": "127.0.0.1",
+                        "port": 9100,
+                        "entrypoint": "app.py",
+                    }
+                }
+            },
+        }
+    )
+    server_client = ServerClient(
+        head_server_config={"host": "127.0.0.1", "port": 11000},
+        global_config_dict=global_config,
+    )
+    agent = ApexAgent(config=template.config, server_client=server_client)
+    agent._ensure_runtime_setup = AsyncMock(return_value=tmp_path / "stirrup-runtime.tar.gz")
+
+    captured_specs: list[Any] = []
+
+    class CapturingSandbox:
+        def __init__(self, _provider: Any, spec: Any) -> None:
+            captured_specs.append(spec)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def start(self) -> None:
+            return None
+
+        async def upload(self, *_args) -> None:
+            return None
+
+        async def exec(self, *_args, **_kwargs):
+            return MagicMock(return_code=0)
+
+        async def download(self, source: str, destination: Path) -> None:
+            if source.endswith("result.json"):
+                destination.write_text(json.dumps({"completed": True, "final_answer": "ok", "trajectory": []}))
+            else:
+                destination.write_bytes(b"snapshot")
+
+    monkeypatch.setattr(app_module, "AsyncSandbox", CapturingSandbox)
+    client = _client(agent)
+
+    seeded = client.post(
+        "/v1/agent_sessions",
+        json=_seed(
+            episode_id=episode.model_dump(mode="json"),
+            agent_context={"values": CONTEXT | {"task_input_files": None}},
+        ),
+    )
+    assert seeded.status_code == 200
+    response = client.post(f"/ng-rollout/{episode.capture_key}/v1/responses", json=ACTIVATION)
+
+    assert response.status_code == 200
+    assert len(captured_specs) == 1
+    runner_cfg = json.loads(captured_specs[0].files["/app/apex-gym/runner_config.json"])
+    assert runner_cfg["model_base_url"] == f"http://127.0.0.1:9100/ng-rollout/{episode.capture_key}/v1"

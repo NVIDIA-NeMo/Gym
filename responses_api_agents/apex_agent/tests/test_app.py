@@ -102,7 +102,7 @@ def _agent(
     client = MagicMock(spec=ServerClient)
     client.global_config_dict = {"policy_model_name": "example-org/example-model"}
     agent = ApexAgent(config=config, server_client=client)
-    agent._model_base_url = lambda _body: "http://model/v1"
+    agent._model_base_url = lambda _body, **_kwargs: "http://model/v1"
     return agent
 
 
@@ -1256,8 +1256,11 @@ async def test_a_snapshot_over_its_limit_is_the_policys_zero_only_when_the_polic
     assert payload["failure_kind"] == expected_kind
     assert payload.get(NG_FAILURE_CLASS_KEY) == expected_class
     assert payload["apex_trajectory"] == result["trajectory"]
-    # Neither outcome is graded: the only request to the resources server is the session seed.
-    assert [call.kwargs["url_path"] for call in agent.server_client.post.await_args_list] == ["/seed_session"]
+    # Neither outcome is graded: the /run path seeds and then closes the Resources session on early return.
+    assert [call.kwargs["url_path"] for call in agent.server_client.post.await_args_list] == [
+        "/seed_session",
+        "/close_session",
+    ]
     if expected_class is None:
         # A result row that stays in the mean, with the policy's answer kept.
         assert payload["mask_sample"] is False
@@ -1287,6 +1290,7 @@ async def test_two_evaluations_sharing_a_checkpoint_root_never_restore_each_othe
 
     # The second evaluation dispatches the same task and indices: it starts fresh.
     assert await agent._prepare_resume(second_dir, agent._run_id(second)) is None
+
     # A redispatch by the first evaluation restores its own checkpoint.
     restored = await agent._prepare_resume(agent._resume_checkpoint_dir(first), agent._run_id(first))
     assert restored is not None and restored.turn == 3 and restored.run_id == "run-a"
@@ -1297,6 +1301,73 @@ async def test_two_evaluations_sharing_a_checkpoint_root_never_restore_each_othe
     assert (first_dir / "manifest.json").is_file()
     await agent._discard_resume_checkpoint(first_dir)
     assert not first_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_run_closes_opened_resources_session_on_max_turns_early_return(monkeypatch, tmp_path: Path) -> None:
+    """Compatibility /run path must close every Resources session it opens when returning early (e.g. max_turns)."""
+    agent = _agent()
+    agent._ensure_runtime_setup = AsyncMock(return_value=tmp_path / "stirrup-runtime.tar.gz")
+    monkeypatch.setattr(agent, "_policy_model", lambda: "policy")
+
+    active_sessions: set[str] = set()
+    world_response = MagicMock()
+    world_response.read = AsyncMock(return_value=b"world")
+    agent.server_client.get = AsyncMock(return_value=world_response)
+
+    async def fake_post(*, server_name: str, url_path: str, json=None, cookies=None, **_kwargs):
+        if url_path == "/seed_session":
+            active_sessions.add("sess-1")
+            return MagicMock(cookies={"session": "sess-1"})
+        if url_path == "/close_session":
+            sid = (cookies or {}).get("session")
+            active_sessions.discard(sid)
+            return MagicMock(cookies={})
+        raise AssertionError(f"unexpected post to {url_path}")
+
+    agent.server_client.post = AsyncMock(side_effect=fake_post)
+    monkeypatch.setattr("responses_api_agents.apex_agent.app.raise_for_status", AsyncMock())
+
+    result = {
+        "completed": False,
+        "completion_status": "max_turns",
+        "final_answer": "",
+        "trajectory": [{"role": "assistant", "content": "still working"}],
+    }
+
+    class FakeSandbox:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def start(self) -> None:
+            return None
+
+        async def upload(self, *_args) -> None:
+            return None
+
+        async def exec(self, *_args, **_kwargs):
+            return MagicMock(return_code=0)
+
+        async def download(self, source: str, destination: Path) -> None:
+            if source.endswith("result.json"):
+                destination.write_text(json.dumps(result), encoding="utf-8")
+            else:
+                destination.write_bytes(b"snapshot")
+
+    monkeypatch.setattr("responses_api_agents.apex_agent.app.AsyncSandbox", MagicMock(return_value=FakeSandbox()))
+
+    payload = (await agent.run(MagicMock(cookies={}), _body())).model_dump()
+
+    assert payload["reward"] == 0.0
+    assert payload["failure_kind"] == "apex_agents:agent_incomplete"
+    assert [call.kwargs["url_path"] for call in agent.server_client.post.await_args_list] == [
+        "/seed_session",
+        "/close_session",
+    ]
+    assert active_sessions == set()
 
 
 async def test_a_checkpoint_written_by_another_run_is_not_restored_even_from_this_runs_directory(

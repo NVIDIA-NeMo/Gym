@@ -337,6 +337,7 @@ class _AgentRunResourcesLink:
     def __init__(self, agent: ApexAgent, cookies: Any) -> None:
         self._agent = agent
         self.cookies = cookies
+        self._opened = False
 
     async def open(self, body: ApexAgentRunRequest) -> None:
         seed = await self._agent.server_client.post(
@@ -347,6 +348,22 @@ class _AgentRunResourcesLink:
         )
         await raise_for_status(seed)
         self.cookies = seed.cookies
+        self._opened = True
+
+    async def close(self) -> None:
+        if not self._opened:
+            return
+        self._opened = False
+        try:
+            response = await self._agent.server_client.post(
+                server_name=self._agent.config.resources_server.name,
+                url_path="/close_session",
+                json={},
+                cookies=self.cookies,
+            )
+            await raise_for_status(response)
+        except Exception as exc:
+            LOG.warning("Could not close Apex resources session after /run: %s", exc)
 
     async def download_world(self, target: Path) -> None:
         await self._agent._download_world(self.cookies, target)
@@ -537,7 +554,7 @@ class ApexAgent(SimpleResponsesAPIAgent):
         link = _SessionResourcesLink(self, state.resources)
         # Mid-rollout resume keys on the collector's rollout coordinates, which an episode does not forward, so a
         # session's rollout starts from its input when Gym runs the episode again.
-        outcome = await self._execute(run_body, None, link)
+        outcome = await self._execute(run_body, None, link, rollout_id=state.request.episode_id.capture_key)
         if isinstance(outcome, _CompletedRun):
             submission: dict[str, Any] = outcome.grading_inputs
             reply = NeMoGymResponse.model_validate(outcome.response.model_dump() | {"status": "completed"})
@@ -593,7 +610,9 @@ class ApexAgent(SimpleResponsesAPIAgent):
             await asyncio.gather(state.activation, return_exceptions=True)
         return AgentCloseSessionResponse(agent_session_id=state.request.agent_session_id)
 
-    def _model_base_url(self, body: ApexAgentRunRequest) -> str:
+    def _model_base_url(self, body: ApexAgentRunRequest, *, rollout_id: str | None = None) -> str:
+        if rollout_id is not None:
+            return self.resolve_model_base_url(self.config.model_server.name, rollout_id)
         cfg = get_first_server_config_dict(self.server_client.global_config_dict, self.config.model_server.name)
         root = self.server_client._build_server_base_url(cfg)
         return self.base_url_for_run(root, body).rstrip("/") + "/v1"
@@ -621,11 +640,16 @@ class ApexAgent(SimpleResponsesAPIAgent):
         return self.config.policy_egress_relay == "always"
 
     @asynccontextmanager
-    async def _policy_egress(self, body: ApexAgentRunRequest) -> AsyncIterator[PolicyEgressRelay | None]:
+    async def _policy_egress(
+        self, body: ApexAgentRunRequest, *, rollout_id: str | None = None
+    ) -> AsyncIterator[PolicyEgressRelay | None]:
         if not self._policy_egress_relay_enabled():
             yield None
             return
-        relay = await PolicyEgressRelay.start(self._model_base_url(body))
+        model_url = (
+            self._model_base_url(body, rollout_id=rollout_id) if rollout_id is not None else self._model_base_url(body)
+        )
+        relay = await PolicyEgressRelay.start(model_url)
         try:
             yield relay
         finally:
@@ -771,6 +795,7 @@ class ApexAgent(SimpleResponsesAPIAgent):
         host_stirrup_runtime: Path | None = None,
         resume_dir: Path | None = None,
         resume_checkpoint: ResumeCheckpoint | None = None,
+        rollout_id: str | None = None,
     ) -> SandboxSpec:
         extra, provider_options, metadata, resources = self._sandbox_parts()
         binds = provider_options.get("binds")
@@ -793,7 +818,11 @@ class ApexAgent(SimpleResponsesAPIAgent):
             "task_id": body.task_id,
             "world_id": body.world_id,
             "instruction": instruction,
-            "model_base_url": self._model_base_url(body),
+            "model_base_url": (
+                self._model_base_url(body, rollout_id=rollout_id)
+                if rollout_id is not None
+                else self._model_base_url(body)
+            ),
             "policy_model": policy_model,
             "max_turns": self.config.max_turns,
             "supports_vision": self.config.supports_vision,
@@ -1156,29 +1185,40 @@ class ApexAgent(SimpleResponsesAPIAgent):
     ) -> ApexAgentVerifyResponse:
         """An agent's own ``/run``: seed the Resources session itself, run the rollout, then call ``/verify``."""
         link = _AgentRunResourcesLink(self, request.cookies)
-        outcome = await self._execute(body, resume_dir, link)
-        if not isinstance(outcome, _CompletedRun):
-            return outcome
-        payload = body.model_dump() | {"response": outcome.response.model_dump(), **outcome.grading_inputs}
+        verified = False
         try:
-            verify = await self.server_client.post(
-                server_name=self.config.resources_server.name,
-                url_path="/verify",
-                json=payload,
-                cookies=link.cookies,
-            )
-            await raise_for_status(verify)
-            return ApexAgentVerifyResponse.model_validate(await get_response_json(verify))
-        except Exception as exc:
-            return self._failure(
-                body,
-                f"Apex verification failed: {exc}",
-                failure_class="verification_error",
-                partial_result=outcome.result,
-            )
+            outcome = await self._execute(body, resume_dir, link)
+            if not isinstance(outcome, _CompletedRun):
+                return outcome
+            payload = body.model_dump() | {"response": outcome.response.model_dump(), **outcome.grading_inputs}
+            try:
+                verify = await self.server_client.post(
+                    server_name=self.config.resources_server.name,
+                    url_path="/verify",
+                    json=payload,
+                    cookies=link.cookies,
+                )
+                await raise_for_status(verify)
+                verified = True
+                return ApexAgentVerifyResponse.model_validate(await get_response_json(verify))
+            except Exception as exc:
+                return self._failure(
+                    body,
+                    f"Apex verification failed: {exc}",
+                    failure_class="verification_error",
+                    partial_result=outcome.result,
+                )
+        finally:
+            if not verified:
+                await link.close()
 
     async def _execute(
-        self, body: ApexAgentRunRequest, resume_dir: Path | None, link: _ResourcesLink
+        self,
+        body: ApexAgentRunRequest,
+        resume_dir: Path | None,
+        link: _ResourcesLink,
+        *,
+        rollout_id: str | None = None,
     ) -> ApexAgentVerifyResponse | _CompletedRun:
         """Run one rollout up to grading: a completed run for the grader, or the row it ends as without grading.
 
@@ -1245,7 +1285,7 @@ class ApexAgent(SimpleResponsesAPIAgent):
                             await link.download_world(world_zip)
                             if body.task_input_files:
                                 await link.download_task_files(task_files_zip)
-                    async with self._policy_egress(body) as relay:
+                    async with self._policy_egress(body, rollout_id=rollout_id) as relay:
                         spec = self._sandbox_spec(
                             body,
                             instruction,
@@ -1255,6 +1295,7 @@ class ApexAgent(SimpleResponsesAPIAgent):
                             host_stirrup_runtime=host_stirrup_runtime,
                             resume_dir=None if prebuilt_world else resume_dir,
                             resume_checkpoint=resume_checkpoint,
+                            rollout_id=rollout_id,
                         )
                         async with AsyncSandbox(self._sandbox_provider, spec) as sandbox:
                             await sandbox.start()
