@@ -203,7 +203,7 @@ class MiniSWEHarness:
             remote = f"/tmp/{self.context.session_id}-mcp"
             command = (
                 f"{self.remote_directory}/uv --no-config venv {remote} --python {self.remote_directory}/python/bin/python3 && "
-                f"{self.remote_directory}/uv --no-config pip install --python {remote}/bin/python mcp==1.29.0 httpx-aiohttp==0.2.0"
+                f"{self.remote_directory}/uv --no-config pip install --python {remote}/bin/python mcp==1.30.0 httpx-aiohttp==0.2.0"
             )
             result = await self.sandbox.exec(
                 command, user=self.context.user, cwd=self.context.workdir, timeout_s=self.context.setup_timeout_sec

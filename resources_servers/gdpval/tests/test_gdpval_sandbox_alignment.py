@@ -67,9 +67,13 @@ def test_dockerfile_installs_the_pinned_manifest_rather_than_loose_names():
     assert re.search(r"^FROM debian:trixie\b", text, re.MULTILINE), "base image must match the trixie-pinned closure"
     # Debian's interpreter, not the docker python image's later patch release.
     assert re.search(r"^\s+python3\.13 \\$", text, re.MULTILINE), "the Debian interpreter must be installed explicitly"
-    assert re.search(r'^\$PIP -r "\$EFFECTIVE"$', text, re.MULTILINE), (
-        "pins must be installed from a requirements file"
+    assert re.search(r"^\$PIP uv==0\.11\.29$", text, re.MULTILINE)
+    install = (
+        "uv --no-config pip install --system --break-system-packages --reinstall \\\n"
+        '    --overrides /opt/gdpval/python_overrides.txt -r "$EFFECTIVE"'
     )
+    assert install in text, "pins must be installed from the manifest with the Pillow override"
+    assert re.search(r"^COPY gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt$", text, re.MULTILINE)
     for manifest in (_PY_MANIFEST, _APT_MANIFEST):
         assert re.search(rf"^COPY {re.escape(manifest.name)} ", text, re.MULTILINE), f"{manifest.name} is not staged"
     # A loose `pip install pkg1 pkg2 ...` block would let versions drift away
