@@ -186,6 +186,7 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
         count = getattr(agent, counter, None)
         if field not in result and type(count) is int and count >= 0:
             result[field] = count
+    result = observer.add_delegated_usage(result)
     return {
         "observations": observer.finish(result, error),
         "result": observer.restore_messages(result),
