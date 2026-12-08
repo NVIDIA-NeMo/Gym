@@ -43,6 +43,7 @@ from responses_api_agents.pi_agent.app import (
     _build_pi_observations,
     _extract_instruction,
     _read_pi_stdout,
+    _served_terminal_response_id,
     parse_pi_events,
 )
 
@@ -918,3 +919,61 @@ async def test_task_timeout_reaches_local_subprocess_wait(tmp_path: Path, budget
     assert wait.await_args.kwargs["timeout"] == expected
     assert episode.response.metadata == {"agent_timeout_sec": str(float(expected))}
     assert agent.config.timeout == 1800
+
+
+def _assistant_end(response_id, stop_reason="stop"):
+    message = {"role": "assistant", "stopReason": stop_reason, "content": [{"type": "text", "text": "done"}]}
+    if response_id is not None:
+        message["responseId"] = response_id
+    return (1.0, {"type": "message_end", "message": message})
+
+
+_TOOL_RESULT = (1.0, {"type": "message_end", "message": {"role": "toolResult", "toolCallId": "t1", "content": []}})
+
+
+class TestServedTerminalResponseId:
+    @pytest.mark.parametrize(
+        ("events", "expected"),
+        [
+            ([_assistant_end("resp-1", "toolUse"), _TOOL_RESULT, _assistant_end("resp-2")], "resp-2"),
+            # Pi's compaction summary call emits no assistant message: the call after the summary is the last one.
+            (
+                [
+                    _assistant_end("resp-1", "toolUse"),
+                    _TOOL_RESULT,
+                    (2.0, {"type": "compaction_start", "reason": "threshold"}),
+                    (3.0, {"type": "compaction_end", "reason": "threshold", "result": {"summary": "s"}}),
+                    _assistant_end("resp-2"),
+                ],
+                "resp-2",
+            ),
+            ([_assistant_end("resp-1", "toolUse"), _TOOL_RESULT], "resp-1"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end(None, "error")], "resp-1"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "aborted")], "resp-1"),
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end("resp-2", "length")], "resp-2"),
+            # The last answered call names no response: an earlier call is not the scored one.
+            ([_assistant_end("resp-1", "toolUse"), _assistant_end(None)], None),
+            ([_assistant_end("")], None),
+            ([], None),
+        ],
+    )
+    def test_names_the_last_answered_call(self, events, expected) -> None:
+        assert _served_terminal_response_id(events) == expected
+
+    @pytest.mark.parametrize(("capture", "rollout_id"), [(True, "1-2"), (False, "1-2"), (True, None)])
+    def test_local_episode_names_its_response_only_under_capture(self, capture, rollout_id) -> None:
+        events = [_assistant_end("resp-upstream-1", "toolUse"), _TOOL_RESULT, _assistant_end("resp-upstream-2")]
+        items, usage = parse_pi_events("\n".join(json.dumps(event) for _, event in events))
+        agent = _make_agent(model_server=ModelServerRef(type="responses_api_models", name="policy"))
+        agent._run_pi = AsyncMock(return_value=(items, usage, "model", events))
+
+        with patch.object(PiAgent, "_token_id_capture_enabled", return_value=capture):
+            episode = asyncio.run(
+                agent._create_episode(NeMoGymResponseCreateParamsNonStreaming(input="solve"), rollout_id=rollout_id)
+            )
+
+        if capture and rollout_id is not None:
+            assert episode.response.id == "resp-upstream-2"
+        else:
+            assert episode.response.id.startswith("resp_")
+            assert episode.response.id not in {"resp-upstream-1", "resp-upstream-2"}
