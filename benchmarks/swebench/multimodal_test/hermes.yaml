@@ -11,7 +11,7 @@ config_paths:
 
 environment_routing_mode: taskset
 environment_server_routes:
-  "swebench:multimodal_test": swebench_multimodal_test_hermes
+  "swebench/multimodal_test": swebench_multimodal_test_hermes
 
 swebench_multimodal_test_hermes_resources_server:
   _inherit_from: swebench_resources_server
@@ -27,7 +27,7 @@ swebench_multimodal_test_hermes_resources_server:
       datasets:
         - name: swebench_multimodal_test
           type: benchmark
-          taskset: "swebench:multimodal_test"
+          taskset: "swebench/multimodal_test"
           jsonl_fpath: benchmarks/swebench/data/swebench_multimodal_test_benchmark.jsonl
           prepare_script: benchmarks/swebench/multimodal_test/prepare.py
           num_repeats: 3

@@ -77,7 +77,7 @@ gym env test +entrypoint=responses_api_agents/<adapter_name>
 
 Wire the adapter to the benchmark you named in Step 0 so that the benchmark's tasks run through the harness. Follow [Configure an experiment](../../../fern/versions/latest/pages/agent-server/integrate-existing-agents.mdx#configure-an-experiment) (separate model, benchmark, agent, and run configs) and the paired benchmark's README.
 
-- New pairings use typed tasksets: the benchmark's dataset declares `taskset`, `environment_server_routes` maps it to a `single_agent_turn` instance, and that instance's `agent_server` selects the harness.
+- New pairings use typed tasksets: the benchmark's dataset declares `taskset`, `environment_server_routes` maps it to a `single_agent_turn` instance, and that instance's `agent_server` selects the harness. Name the taskset after the benchmark's catalog name, `<catalog name>` or `<catalog name>:<label>`, such as `swebench/verified`, never after the harness.
 - Existing flat-row configs migrate to `single_agent_turn_legacy`. Name both `resources_server` and `agent_server` in its block.
 - Set `resources_tool_transports` to the grants the adapter consumes, or `[]` when it uses only its own tools.
 - Swapping in another compatible harness must change only agent configuration and wiring. A pairing that needs pair-specific adapter code is a design problem; stop and report it.
