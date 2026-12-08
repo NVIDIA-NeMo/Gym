@@ -195,8 +195,26 @@ _gym_stop_incomplete() {{
     else
         echo "Run incomplete: the open rollout count is unknown (no readable coverage report at $_report)."
     fi
+    _gym_cancel_idle_sentinel "$1"
     _gym_record_own_allocation
     exit 1
+}}
+# A follow-up that recorded itself in the chain and then its stop gives the sentinel its predecessor queued for it
+# nothing to do (see the sentinel guard below), so that sentinel is cancelled instead of waiting for an allocation.
+_gym_cancel_idle_sentinel() {{
+    local _id _queued
+    [[ -z "${{GYM_FOLLOWUP_SENTINEL:-}}${{_gym_sentinel_for:-}}" && "$_prev_slurm_job_id" =~ ^[0-9]+$ ]] || return 0
+    _queued=$(head -n 1 "$OUTPUT_DIR/.gym_followup_queued.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ -n "$_queued" && "$_queued" == "${{SLURM_JOB_ID:-}}" ]] || return 0
+    grep -qxF -- "$SLURM_JOB_ID" "$OUTPUT_DIR/{job_chain_name}" 2>/dev/null || return 0
+    grep -qxF -- "$1" "$_incomplete_file" 2>/dev/null || return 0
+    _id=$(head -n 1 "$OUTPUT_DIR/.gym_followup_sentinel.$_prev_slurm_job_id" 2>/dev/null) || return 0
+    [[ "$_id" =~ ^[0-9]{{1,15}}$ && "$_id" != "$SLURM_JOB_ID" ]] || return 0
+    if scancel "$_id"; then
+        echo "Cancelled sentinel $_id of job $_prev_slurm_job_id: job $SLURM_JOB_ID recorded its stop, so it has nothing to do."
+    else
+        echo "WARNING: could not cancel sentinel $_id; if it starts, it finds the recorded stop and exits."
+    fi
 }}
 
 # The marker keeps the reason alone (readers match it); the log line also names the operator's next step.
