@@ -161,8 +161,13 @@ def test_dumps_rollout_keeps_orjson_bytes_and_other_errors():
         dumps_rollout({"x": 1e-7, "ids": [2**64 - 1, -(2**63)]})
         == b'{"x":1e-7,"ids":[18446744073709551615,-9223372036854775808]}'
     )
-    assert dumps_rollout({"x": 1e-7, "n": 2**64, "nan": float("nan"), "s": "\u00e9"}) == (
-        '{"x":1e-7,"n":1.8446744073709552e+19,"nan":null,"s":"\u00e9"}'.encode()
+    # Integers at the 64-bit bounds stay integers when another value needs the fallback.
+    assert (
+        dumps_rollout({"x": 1e-7, "n": 2**64, "nan": float("nan"), "s": "\u00e9", "max": 2**64 - 1, "min": -(2**63)})
+        == (
+            '{"x":1e-7,"n":1.8446744073709552e+19,"nan":null,"s":"\u00e9",'
+            '"max":18446744073709551615,"min":-9223372036854775808}'
+        ).encode()
     )
     with pytest.raises(TypeError, match="Dict key must be str"):
         dumps_rollout({"n": 2**64, 1: "a"})
@@ -2159,5 +2164,8 @@ def test_dumps_rollout_keeps_keys_that_differ_only_in_lone_surrogates():
 
 
 def test_dumps_rollout_refuses_keys_that_would_be_saved_alike():
-    with pytest.raises(ValueError, match="would both be saved as"):
-        dumps_rollout({"args": {"a\udc80": 1, "a\\udc80": 2}})
+    surrogate, escape_text = "a\udc80", "a\\udc80"
+    for first, second in ((surrogate, escape_text), (escape_text, surrogate)):
+        with pytest.raises(ValueError) as error:
+            dumps_rollout({"args": {first: 1, second: 2}})
+        assert f"object keys {first!r} and {second!r} would both be saved as {escape_text!r}" in str(error.value)

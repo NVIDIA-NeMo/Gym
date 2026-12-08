@@ -99,7 +99,8 @@ def _is_surrogate(char: str) -> bool:
 
 
 def _readable_key(key: str) -> str:
-    """``key`` with each lone surrogate written as its escape text (``\\udc80``), so distinct keys stay distinct."""
+    """``key`` with each lone surrogate written as its escape text (``\\udc80``), so it cannot become another key's
+    U+FFFD; ``_readable`` refuses the one remaining clash, a key that already holds that escape text."""
     if key.isascii():
         return key
     return "".join(f"\\u{ord(char):04x}" if _is_surrogate(char) else char for char in key)
@@ -112,13 +113,15 @@ def _readable(value: object) -> object:
     key, rather than save one of them."""
     if isinstance(value, dict):
         readable = {}
+        original_keys = {}
         for key, item in value.items():
             saved_key = _readable_key(key) if isinstance(key, str) else key
             if saved_key in readable:
                 raise ValueError(
-                    f"Cannot save the rollout: object keys {key!r} and {saved_key!r} would both be saved as "
-                    f"{saved_key!r}."
+                    f"Cannot save the rollout: object keys {original_keys[saved_key]!r} and {key!r} would both be "
+                    f"saved as {saved_key!r}."
                 )
+            original_keys[saved_key] = key
             readable[saved_key] = _readable(item)
         return readable
     if isinstance(value, (list, tuple)):
@@ -718,6 +721,7 @@ class RolloutStore:
         """Append the outcome once; a complete JSONL row is the recovery record.
 
         A failure row is saved without its inline media (``_without_inline_media``), and the state indexes it as saved.
+        A row orjson cannot encode is saved as ``dumps_rollout`` writes it, so a row read back differs from it there.
         """
         self._require_open()
         if result.get("_ng_failure_class") is not None:
