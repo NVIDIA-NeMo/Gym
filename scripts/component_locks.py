@@ -144,6 +144,9 @@ def main() -> None:
         parser.error("--jobs must be positive")
     update = args.update or args.upgrade
     projects = managed_projects()
+    if update:
+        # Components sharing a lock must not refresh the same files concurrently.
+        projects = sorted({(project / "uv.lock").resolve().parent for project in projects})
     failures = []
     with ThreadPoolExecutor(max_workers=args.jobs) as executor:
         results = executor.map(lambda project: check_project(project, update=update, upgrade=args.upgrade), projects)
