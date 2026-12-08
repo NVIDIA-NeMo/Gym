@@ -142,8 +142,9 @@ What [model-call capture](/main/model-server/model-call-capture) writes for each
 | Term | Definition | Not |
 | --- | --- | --- |
 | **Capture format** | How a capture file stores each exchange, set by `model_call_capture_format`: `full` writes every line whole, `delta` writes only what earlier calls of the rollout did not hold. | capture version, v2 capture, compressed capture |
-| **Blob** | A large base64 `data:` URL stored once per rollout, in a file named by its SHA-256 under `blobs/<rollout_id>/` beside the captures. | attachment, asset |
+| **Blob** | A large base64 `data:` URL stored once per rollout, in a file named by its SHA-256: under `blobs/<rollout_id>/` beside the captures, or for row media without a capture dir, under `<rollouts stem>_blobs/<rollout_id>/` beside the rollouts file. | attachment, asset |
 | **Payload reference** | The `payload_ref` a rollout row keeps in place of a request it does not copy (`model_call_payloads: reference`, or `none` on model calls): the capture file, call index and model call ID of the line that holds it. | pointer, link, request ID |
+| **Row media** | The large `data:` URLs, such as screenshots, in the image fields of a finished rollout row's evidence keys (`ng_agent_observations`, `ng_trajectory`, `ng_model_call_capture`, `ng_verifier_invocations`). With `row_media: reference` each is stored once as a blob, and `ng_row_media` lists every place it was. | attachments, row images, row assets |
 | **Metadata view** | A capture read without request histories (`CaptureStore.iter_available(payloads=False)`): each request keeps only its small fields and `request_raw` is dropped, so memory does not grow with the conversation. | summary view, light read, header-only read |
 | **Opening key** | The hash of how a request's conversation opens (`opening_key`): its instructions, else its system prompt, else its first message, with each image counted by its SHA-256. Calls of one conversation share it; the rollout health checks compare it instead of the request. | conversation ID, prompt hash |
 

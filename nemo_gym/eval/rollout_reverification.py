@@ -102,6 +102,13 @@ from nemo_gym.trajectory.atif_reverification import (
     load_atif_manifest,
     project_atif_manifest_entries,
 )
+from nemo_gym.trajectory.row_media import (
+    NG_ROW_MEDIA_KEY,
+    link_row_media,
+    referenced_paths,
+    restore_row_media,
+    row_media_dirs,
+)
 from nemo_gym.utils.path_utils import (
     aggregate_metrics_path_for,
     aggregation_sources_path_for,
@@ -661,6 +668,10 @@ def _seed_output_with_successes(
             if seeded == 0:
                 # Seeded rows are not the merged ones an aggregation's shard list names.
                 aggregation_sources_path_for(output_fpath).unlink(missing_ok=True)
+            if NG_ROW_MEDIA_KEY.encode() in line:
+                # A row that keeps its media beside the source (row_media: reference) names it relative to the
+                # source's directory, so its blobs are linked beside the output first.
+                link_row_media(orjson.loads(line), successes_fpath.parent, output_fpath.parent)
             dst.write(line if line.endswith(b"\n") else line + b"\n")
             seeded += 1
     print(f"Recovery mode: seeded {seeded} successful rollout(s) into {output_fpath}")
@@ -753,7 +764,34 @@ def check_saved_patch_replay(
 _IDENTITY_KEYS = (ENVIRONMENT_SERVER_STAMP_KEY_NAME, NG_RESULT_TYPE_KEY, RUN_ID_KEY, ATTEMPT_INDEX_KEY_NAME)
 
 
-def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: bool = False) -> Dict:
+# The saved agent evidence ``forward_agent_evidence`` sends to /verify.
+_FORWARDED_EVIDENCE_KEYS = ("ng_trajectory", "ng_agent_observations")
+
+
+def _forwarded_evidence(row: dict[str, Any], media_dirs: tuple[list[Path], Path] | None) -> dict[str, Any]:
+    """The row's agent evidence for /verify, with the images a ``row_media: reference`` row keeps as blobs put back.
+
+    The verifier grades what the agent saw, not the row's null placeholders. ``media_dirs`` are the row's
+    ``(capture_dirs, rollouts_dir)`` (``row_media_dirs``). Only the containers on a restored path are copied, so the
+    saved row, which a settlement is bound to, is unchanged. Raises ``RowMediaUnavailable`` when a blob is missing.
+    """
+    evidence = {key: row[key] for key in _FORWARDED_EVIDENCE_KEYS if key in row}
+    if not referenced_paths(row, evidence):
+        return evidence
+    capture_dirs, rollouts_dir = media_dirs or ([], None)
+    listing = row[NG_ROW_MEDIA_KEY]
+    blobs = [entry for entry in listing["blobs"] if entry[0][0] in evidence]
+    return restore_row_media(
+        evidence | {NG_ROW_MEDIA_KEY: listing | {"blobs": blobs}}, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir
+    )
+
+
+def _build_verify_payload(
+    pair: InputRolloutPair,
+    *,
+    forward_agent_evidence: bool = False,
+    media_dirs: tuple[list[Path], Path] | None = None,
+) -> dict[str, Any]:
     saved_patch_failure = _is_judge_failure(pair.rollout) or (
         pair.rollout.get("failure_kind") == VERIFIER_ERROR and pair.rollout.get("evaluation_completed") is False
     )
@@ -809,9 +847,7 @@ def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: boo
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
     if forward_agent_evidence:
-        for key in ("ng_trajectory", "ng_agent_observations"):
-            if key in pair.rollout:
-                payload[key] = pair.rollout[key]
+        payload.update(_forwarded_evidence(pair.rollout, media_dirs))
     if replay_patch:
         payload["saved_model_patch"] = saved_patch
         payload["saved_model_patch_sha256"] = pair.rollout["model_patch_sha256"]
@@ -899,8 +935,10 @@ def _prepare_payloads(
     selected_rollouts: Optional[Iterable[Dict]] = None,
     forward_agent_evidence: bool = False,
 ) -> List[Dict]:
+    # Forwarded evidence of a row_media: reference row reads its images from the directories its run wrote them to.
+    media_dirs = row_media_dirs(rollouts_jsonl_fpath) if forward_agent_evidence else None
     all_payloads = [
-        _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence)
+        _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
         for pair in _yield_inputs_and_rollouts_paired(
             materialized_inputs_jsonl_fpath,
             rollouts_jsonl_fpath,

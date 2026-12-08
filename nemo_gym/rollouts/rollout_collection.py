@@ -152,6 +152,7 @@ from nemo_gym.rollouts.model_calls import (
     model_call_capture_dirs_from_config,
     model_call_payloads_from_config,
     observability_enabled_from_config,
+    reference_rollout_row_media,
     snapshot_model_call_capture,
 )
 from nemo_gym.rollouts.omitted_rollouts import omitted_rollout_record
@@ -277,6 +278,7 @@ from nemo_gym.models.token_capture.delivery import (
 from nemo_gym.models.token_capture.protocols import installed_token_source
 from nemo_gym.models.token_capture.store import TokenCaptureStore
 from nemo_gym.rollouts.health.timeouts import ELAPSED_S_KEY, classify_timeout, export_run_health_timeouts
+from nemo_gym.trajectory.row_media import NG_ROW_MEDIA_KEY, link_row_media, row_media_from_config
 
 
 logger = logging.getLogger(__name__)
@@ -1185,6 +1187,24 @@ def _returned_observation_envelopes(result: Any) -> list[tuple[dict[str, Any], s
     return envelopes
 
 
+async def _reference_rollout_row_media(
+    record: dict[str, Any], capture_dirs: Sequence[Path], rollouts_fpath: Path | None
+) -> None:
+    """Store a finished record's large data URLs once and reference them (``row_media: reference``), in place.
+
+    Runs off the event loop: it hashes every image and writes the new ones durably. A failure is logged and leaves
+    the record's media inline, so the row is still written whole.
+    """
+    try:
+        await asyncio.to_thread(reference_rollout_row_media, record, capture_dirs, rollouts_fpath)
+    except Exception:
+        logger.warning(
+            "Could not reference the media of rollout %s; its row keeps them inline.",
+            record.get(ROLLOUT_ID_KEY_NAME),
+            exc_info=True,
+        )
+
+
 async def _enrich_returned_result(
     row: dict[str, Any], result: dict[str, Any], rollout_latency_ms: Optional[float], **options: Any
 ) -> dict[str, Any]:
@@ -1406,7 +1426,9 @@ class _RunRecordWriter:
     nothing: it gets the shard's records when they are published, so a writer another writer replaced delivers none.
     A record that arrives after publishing (a row the caller awaits after an early close) is written in place, as
     without staging. Until publishing, each record costs no operation on the run folder's file system, which matters
-    on a shared one (Lustre) with many writers.
+    on a shared one (Lustre) with many writers. The one exception is ``row_media: reference`` without a capture dir:
+    a row's new images are written beside the final rollouts file as it is staged, so its published rows name blobs
+    that are already there, and the writes are spread over the run rather than all made at publishing.
     """
 
     def __init__(
@@ -4795,6 +4817,7 @@ executions → not run again (left to recovery)
         self._health_capture_dirs = capture_dirs
         observability_enabled = observability_enabled_from_config(global_config)
         model_call_payloads = model_call_payloads_from_config(global_config)
+        row_media = row_media_from_config(global_config)
         strip_token_metadata = not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False))
         # Live health metrics follow the metrics exporter alone: `disable_health_check` only gates the post-run
         # report. A traced dispatch also gets a `gym.rollout.health` span, whatever the metrics exporter does.
@@ -5161,6 +5184,10 @@ executions → not run again (left to recovery)
                         global_config.get("model_call_capture") or {}
                     ).trajectory_schema_version,
                 )
+                if row_media == "reference":
+                    # Before anything reads or keeps the record, so the row, the retained result and the upload
+                    # spool all hold the same references.
+                    await _reference_rollout_row_media(result, capture_dirs, output_fpath)
 
                 # Freeze and rebuild tokens only for participating agents.
                 # This step does not retire the frozen snapshot.
@@ -5721,6 +5748,8 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                         NG_AGENT_OBSERVATIONS_KEY,
                         "ng_model_call_capture",
                         NG_TRAJECTORY_KEY,
+                        # Lists places inside the evidence keys above.
+                        NG_ROW_MEDIA_KEY,
                     )
                 }
                 response = r.get("response") or {}
@@ -6845,6 +6874,11 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
             model_call_payloads = model_call_payloads_from_config(global_config)
             if delete_model_call_capture and model_call_payloads != "inline":
                 raise ValueError("delete_model_call_capture needs model_call_payloads: inline")
+            row_media = row_media_from_config(global_config)
+            # Only a recorded shard's rows reference media, possibly in the capture's blob directory; the results
+            # returned to the caller keep theirs inline.
+            if delete_model_call_capture and row_media != "inline" and record_output_dir is not None:
+                raise ValueError("delete_model_call_capture with record_output_dir needs row_media: inline")
 
             async def enrich(completed: _CompletedRollout) -> None:
                 options = dict(
@@ -6877,6 +6911,12 @@ Aggregate metrics: {aggregate_metrics_fpath}{coverage}""")
                 if not bool(global_config.get(TOKEN_IDS_IN_ALL_TRAJECTORY_FIELDS_KEY_NAME, False)):
                     strip_duplicate_token_metadata(record)
                 _reflect_enrichment(completed.result, record)
+                if row_media == "reference":
+                    # Only the shard's row references its media; the returned result keeps it inline. A staged
+                    # shard's blobs still go to their final place (the capture dir, or beside the run folder's
+                    # rollouts file) as each row is written, so its published rows name blobs that are there.
+                    record = dict(record)
+                    await _reference_rollout_row_media(record, capture_dirs, writer.rollouts_fpath)
                 # Deleted only once the row is saved: never for a row the shard does not keep, and for a staged row
                 # only when its shard is published.
                 if writer.write(record) is not None and snapshot is not None:
@@ -7258,6 +7298,8 @@ class RolloutAggregationHelper(BaseModel):
         run_ids: set[str] = set()
         # Each shard's size and SHA-256 as read, for the merged file's shard list to name.
         shard_digests: Dict[str, Tuple[int, str]] = {}
+        # Rows that reference row media, with the directory of the file they were read from.
+        media_rows: list[tuple[dict[str, Any], Path]] = []
         for shard_path in input_paths:
             shard = Path(shard_path)
             history = RolloutStore.read(
@@ -7275,6 +7317,7 @@ class RolloutAggregationHelper(BaseModel):
                     row | {RUN_ID_KEY: history.manifest.run_id} for row in history.selected("success")
                 ]
                 results.extend(selected)
+                media_rows.extend((row, history.output.parent) for row in selected if NG_ROW_MEDIA_KEY in row)
                 with open(shard_path, "rb") as f:
                     sha256 = hashlib.file_digest(f, "sha256").hexdigest()
                     shard_digests[shard_path] = (f.tell(), sha256)
@@ -7292,6 +7335,8 @@ class RolloutAggregationHelper(BaseModel):
                     keys.add((result.get(TASK_INDEX_KEY_NAME), result.get(ROLLOUT_INDEX_KEY_NAME)))
                     results.append(result)
                     legacy_results.append(result)
+                    if NG_ROW_MEDIA_KEY in result:
+                        media_rows.append((result, shard.parent))
                 shard_digests[shard_path] = (f.tell(), digest.hexdigest())
         print(f"Loaded {len(results)} rollout record(s) from {len(input_paths)} shard(s)")
 
@@ -7335,6 +7380,10 @@ class RolloutAggregationHelper(BaseModel):
             # the shards. Their list names what was read from them and the merged contents, and is written before
             # those take their place. A symlinked output keeps its link, and the merged rows replace its target.
             merged_fpath = output_fpath.resolve()
+            # A row that keeps its media beside its shard (row_media: reference without a capture dir) names it
+            # relative to the shard's directory, so its blobs are linked beside the merged file before it names them.
+            for row, shard_dir in media_rows:
+                link_row_media(row, shard_dir, merged_fpath.parent)
             # Replacing a merged file keeps its mode, as writing through it did.
             prior_mode = merged_fpath.stat().st_mode & 0o7777 if merged_fpath.exists() else None
             # Created anew under a name no one can guess, and owner-only while it takes an existing output's rows,
