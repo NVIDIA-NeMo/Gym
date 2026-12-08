@@ -45,9 +45,18 @@ its image's environment, but a Debian image's ``/etc/profile`` then resets
 ``PATH``. Each new sandbox therefore gets a ``profile.d`` hook
 (``create.restore_login_env``) that gives a login shell back the environment it
 started with.
+
+**Idle sandboxes.** An agent's sandbox sits idle while the agent waits on its
+model. With ``create.idle_policy`` the provider parks a sandbox that no request
+has touched for ``create.idle_timeout_s`` and brings it back before the next
+request, so an idle sandbox holds no CPU or memory on the backend. ``pause``
+keeps the sandbox on its node. ``suspend`` snapshots it to the backend's durable
+storage and kills it; the next request creates a sandbox from the snapshot
+wherever the backend places it.
 """
 
 import asyncio
+import contextlib
 import ipaddress
 import json
 import logging
@@ -56,7 +65,7 @@ import os
 import re
 import shlex
 import uuid
-from collections.abc import Coroutine, Mapping, Sequence
+from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from time import monotonic
@@ -97,6 +106,11 @@ _DIRECT_TEMPLATE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # How a deployment publishes sandbox ports. See ``E2BProvider.endpoint``.
 _PORT_ROUTING_MODES = ("auto", "hostname", "gateway")
+
+# What happens to an idle sandbox. See ``E2BCreateConfig.idle_policy``.
+_IDLE_POLICIES = ("never", "pause", "suspend")
+# How long an explicit pause() waits for in-flight requests before giving up.
+_PAUSE_DRAIN_TIMEOUT_S = 120.0
 
 # Passed straight through to the SDK (``ApiParams``) on every call.
 _API_PARAM_KEYS = (
@@ -199,6 +213,10 @@ REACHABLE_RETRY_MAX_DELAY_S = 8.0
 
 class E2BCreateError(SandboxCreateError):
     """Raised when a sandbox cannot be created."""
+
+
+class E2BResumeError(RuntimeError):
+    """Raised when a parked sandbox cannot be brought back for a request."""
 
 
 class E2BSandboxUnreachableError(RuntimeError):
@@ -449,6 +467,18 @@ class E2BCreateConfig:
     # Raise instead of warning when a spec requests resources E2B cannot apply
     # per sandbox (they are fixed when the template is built).
     strict_resources: bool = False
+    # What happens to a sandbox that no request has touched for
+    # ``idle_timeout_s`` since its create or its last request. ``pause`` pauses
+    # it and resumes it before the next request: it holds no CPU or memory while
+    # its agent waits on a model, each idle period costs one pause and one
+    # resume, and it resumes on the node that paused it. ``suspend`` instead
+    # snapshots the sandbox to the backend's durable storage and kills it; the
+    # next request creates a sandbox from the snapshot (``create_from_snapshot``),
+    # on whichever node the backend picks, and deletes the snapshot. The Gym
+    # handle keeps its ID while the sandbox behind it changes on every restore.
+    # ``never`` leaves sandboxes running until they are closed.
+    idle_policy: str = field(default="never", kw_only=True)
+    idle_timeout_s: float = field(default=1.0, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.template is not None and (not isinstance(self.template, str) or not self.template.strip()):
@@ -484,6 +514,9 @@ class E2BCreateConfig:
             raise ValueError("create.restore_login_env must be a boolean")
         if self.allow_internet_access is not None and not isinstance(self.allow_internet_access, bool):
             raise ValueError("create.allow_internet_access must be a boolean or None")
+        if self.idle_policy not in _IDLE_POLICIES:
+            raise ValueError(f"create.idle_policy must be one of {', '.join(_IDLE_POLICIES)}")
+        _validate_nonnegative_number("create.idle_timeout_s", self.idle_timeout_s)
         object.__setattr__(
             self, "allowed_hosts", check_default_network("create", self.network_rule, self.allowed_hosts)
         )
@@ -580,6 +613,70 @@ class _Lease:
     not_found_rounds: int = 0
 
 
+@dataclass(eq=False)
+class _E2BSandboxState:
+    """Idle-policy bookkeeping for a sandbox this provider created.
+
+    Kept by sandbox ID because :meth:`E2BProvider.resume` replaces
+    ``handle.raw``. Every field is touched only on the sandbox's own event loop.
+    """
+
+    # The sandbox's lifetime (``SandboxSpec.ttl_s`` or ``create.timeout_s``);
+    # reapplied on every resume, because E2B's connect otherwise resets it to
+    # the SDK default. With ``create.renew_ttl_s`` a resume applies one lease
+    # instead, as :meth:`E2BProvider.resume` does.
+    ttl_s: float | None
+    # The handle create() returned. aclose() reaches the sandbox through it,
+    # because a restore changes the E2B sandbox behind it.
+    handle: SandboxHandle
+    # Held across a pause, a resume or a kill, never across a command, so a
+    # request waits out a transition already sent instead of hitting a sandbox
+    # that the backend reports as mid-transition.
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Requests currently running; the sandbox is never parked while nonzero.
+    inflight: int = 0
+    # True after a park was attempted and nothing has brought the sandbox back:
+    # the next request does that first. A pause whose outcome is unknown sets
+    # it too; connecting to a sandbox that is still running only extends its
+    # lifetime.
+    parked: bool = False
+    # Bumped by every request and explicit pause/resume. An idle park applies
+    # only to the idle period it was scheduled for.
+    epoch: int = 0
+    park_task: asyncio.Task | None = None
+    # Idle parks past their idle wait; those are no longer cancelled.
+    parking: int = 0
+    closed: bool = False
+    # Set once traffic that bypasses this provider may reach the sandbox (an
+    # endpoint, or a handle serialized to another process). The provider can
+    # then no longer tell when the sandbox is idle, so it stops parking it.
+    pinned: bool = False
+    # When the last park was confirmed; None while running or after a park
+    # whose outcome is unknown.
+    parked_at: float | None = None
+    pauses: int = 0
+    pause_s: float = 0.0
+    resumes: int = 0
+    resume_s: float = 0.0
+    # Under suspend: the spec create() was given, which every restore creates
+    # the sandbox from again.
+    spec: SandboxSpec | None = None
+    # Set while suspended: the snapshot is the sandbox, which no longer runs.
+    # Implies ``parked``.
+    snapshot_id: str | None = None
+    # Snapshotted sandboxes whose kill failed; killed again after the next
+    # restore and at close. One that stays alive still counts down its TTL.
+    orphans: list[Any] = field(default_factory=list)
+    # Snapshots no sandbox needs any more (restored from, or of a closed
+    # sandbox) whose delete has not succeeded yet. Snapshots never expire, so
+    # these are retried after every restore, at close and at aclose.
+    stale_snapshots: list[str] = field(default_factory=list)
+    suspends: int = 0
+    suspend_s: float = 0.0
+    restores: int = 0
+    restore_s: float = 0.0
+
+
 class E2BProvider:
     """Provider backed by the E2B Python SDK."""
 
@@ -624,6 +721,9 @@ class E2BProvider:
         self._warned_network_replaced = False
         # Monotonic end of each new sandbox's grace period (``operations.new_sandbox_grace_s``), by sandbox id.
         self._new_until: dict[str, float] = {}
+        # Sandboxes this provider created under an idle policy other than never.
+        self._states: dict[str, _E2BSandboxState] = {}
+        self._park_tasks: set[asyncio.Task] = set()
 
     # ---------------------------------------------------------------- helpers
 
@@ -790,6 +890,16 @@ class E2BProvider:
             raise RuntimeError(f"Sandbox handle {handle.sandbox_id} carries no e2b sandbox object")
         return sandbox
 
+    def _live_id(self, handle: SandboxHandle) -> str:
+        """The ID of the sandbox behind ``handle``.
+
+        Under ``idle_policy: suspend`` a restore replaces the sandbox and the handle keeps its own ID, so leases,
+        the new-sandbox grace period and the service are addressed by this one.
+        """
+        if handle.raw is not None and handle.sandbox_id in self._states:
+            return str(handle.raw.sandbox_id)
+        return handle.sandbox_id
+
     # ------------------------------------------------------------- lifecycle
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
@@ -800,7 +910,15 @@ class E2BProvider:
             )
         template = self._resolve_template(spec)
         self._check_resources(spec, template)
-        return await self._create_sandbox(spec, template, self._create.custom_extension_params)
+        handle = await self._create_sandbox(spec, template, self._create.custom_extension_params)
+        if self._create.idle_policy != "never":
+            self._states[handle.sandbox_id] = _E2BSandboxState(
+                ttl_s=spec.ttl_s if spec.ttl_s is not None else self._create.timeout_s, handle=handle, spec=spec
+            )
+            # The first command comes after the agent's first model call; until
+            # then the sandbox would hold its resources for nothing.
+            await self._after_request(handle, wait=True)
+        return handle
 
     async def create_from_snapshot(self, snapshot_id: str, spec: SandboxSpec) -> SandboxHandle:
         """Create a sandbox from a snapshot: E2B starts it from the snapshot's template id.
@@ -1140,8 +1258,16 @@ class E2BProvider:
             lease.not_found_rounds = 0
 
     async def serialize_handle(self, handle: SandboxHandle, *, scope: str | None = None) -> dict[str, Any]:
-        """Return a descriptor for attaching to this sandbox from another process."""
-        return {"sandbox_id": handle.sandbox_id}
+        """Return a descriptor for attaching to this sandbox from another process.
+
+        Under an idle policy the sandbox stays running from then on: this
+        provider cannot see the other process's requests.
+        """
+        if handle.sandbox_id not in self._states:
+            return {"sandbox_id": handle.sandbox_id}
+        await self._keep_running(handle)
+        # The sandbox behind the handle, which a restore may have replaced.
+        return {"sandbox_id": self._live_id(handle)}
 
     async def connect(self, descriptor: Mapping[str, Any]) -> SandboxHandle:
         """Attach to the sandbox described by ``descriptor``.
@@ -1180,12 +1306,16 @@ class E2BProvider:
 
         The returned headers are the caller's to send verbatim. ``X-Access-Token``
         is minted per sandbox and is not the deployment's API key.
+
+        Under an idle policy the sandbox stays running from then on: traffic to
+        the endpoint bypasses this provider.
         """
         if isinstance(port, bool) or not isinstance(port, int):
             raise ValueError(f"Invalid sandbox TCP port: {port!r}")
         if port < 1 or port > 65535:
             raise ValueError(f"Sandbox TCP port must be between 1 and 65535, got {port}")
 
+        await self._keep_running(handle)
         sandbox = self._sandbox(handle)
         connection_config = getattr(sandbox, "connection_config", None)
         if connection_config is None:
@@ -1215,25 +1345,64 @@ class E2BProvider:
         return SandboxEndpoint(endpoint=base_url, headers=headers)
 
     async def pause(self, handle: SandboxHandle) -> None:
-        """Pause the sandbox through the E2B SDK without replaying failed requests."""
-        if await self._sandbox(handle).pause(**self._request_params()) is False:
-            # The SDK maps every 409 to False. AgentENV sends 409 during a snapshot or fork, which status
-            # reports as paused although the VM then runs again, so no 409 counts as paused.
-            raise RuntimeError(
-                f"e2b sandbox {handle.sandbox_id!r} refused pause with 409 Conflict (already paused or busy); "
-                "check status()"
-            )
+        """Pause the sandbox through the E2B SDK without replaying failed requests.
+
+        Under an idle policy, requests in flight finish first (pausing would
+        cut them off), and the next request resumes the sandbox.
+        """
+        state = self._states.get(handle.sandbox_id)
+        if state is None:
+            if await self._sandbox(handle).pause(**self._request_params()) is False:
+                # The SDK maps every 409 to False. AgentENV sends 409 during a snapshot or fork, which status
+                # reports as paused although the VM then runs again, so no 409 counts as paused.
+                raise RuntimeError(
+                    f"e2b sandbox {handle.sandbox_id!r} refused pause with 409 Conflict (already paused or busy); "
+                    "check status()"
+                )
+            return
+        self._sandbox(handle)
+        self._cancel_pending_park(state)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PAUSE_DRAIN_TIMEOUT_S
+        while True:
+            async with state.lock:
+                self._sandbox(handle)
+                if not state.inflight:
+                    state.epoch += 1
+                    if not await self._park_locked(handle, state, reason="pause()"):
+                        raise RuntimeError(
+                            f"e2b sandbox {handle.sandbox_id!r} refused pause with 409 Conflict (already paused or "
+                            "busy); check status()"
+                        )
+                    return
+            if loop.time() >= deadline:
+                raise RuntimeError(f"e2b sandbox {handle.sandbox_id!r} still has requests in flight; not pausing")
+            await asyncio.sleep(0.1)
 
     async def resume(self, handle: SandboxHandle) -> None:
         """Resume the sandbox and replace its SDK handle only after success."""
+        state = self._states.get(handle.sandbox_id)
+        if state is None:
+            await self._reconnect(handle, lifetime_s=self._create.timeout_s)
+            return
+        self._cancel_pending_park(state)
+        async with state.lock:
+            self._sandbox(handle)
+            state.epoch += 1
+            await self._unpark_locked(handle, state, reason="resume()")
+
+    async def _reconnect(self, handle: SandboxHandle, *, lifetime_s: float | None) -> None:
+        """Connect to a paused sandbox, giving it ``lifetime_s`` again (one lease, when leased)."""
         sandbox = self._sandbox(handle)
         e2b = _require_e2b_sdk()
         params = self._api_params()
         # Keep the request timeout the SDK retained from create (ready_timeout_s).
         params.setdefault("request_timeout", sandbox.connection_config.request_timeout)
         # Resume restarts the sandbox lifetime, which is the SDK's 300 s default without a timeout.
-        timeout_s = self._create.timeout_s
-        lease = self._leases.get(handle.sandbox_id)
+        timeout_s = lifetime_s
+        # The sandbox behind the handle, which a restore may have replaced.
+        live_id = self._live_id(handle)
+        lease = self._leases.get(live_id)
         if self._create.renew_ttl_s is not None:
             # A leased sandbox resumes with one lease, as it was created, and never past its own lifetime: a
             # process that dies after the resume must not leave it running for the full lifetime.
@@ -1241,17 +1410,25 @@ class E2BProvider:
             if lease is not None and lease.lifetime_end is not None:
                 timeout_s = min(timeout_s, lease.lifetime_end - monotonic())
         handle.raw = await e2b.AsyncSandbox.connect(
-            handle.sandbox_id,
+            live_id,
             timeout=max(1, math.ceil(timeout_s)) if timeout_s is not None else None,
             **params,
         )
-        if lease is not None and self._leases.get(handle.sandbox_id) is lease:
+        if lease is not None and self._leases.get(live_id) is lease:
             # Renewals go through the SDK object this resume returned.
             lease.sandbox = handle.raw
 
     async def status(self, handle: SandboxHandle) -> SandboxStatus:
-        e2b = _require_e2b_sdk()
         sandbox = self._sandbox(handle)
+        state = self._states.get(handle.sandbox_id)
+        if state is not None and state.snapshot_id is not None:
+            # Suspended: the sandbox lives on as a snapshot; the last one is gone.
+            return SandboxStatus.PAUSED
+        return await self._sandbox_status(sandbox, self._live_id(handle))
+
+    async def _sandbox_status(self, sandbox: Any, sandbox_id: str) -> SandboxStatus:
+        """The service's state of one SDK sandbox."""
+        e2b = _require_e2b_sdk()
         not_found = tuple(
             exc
             for exc in (getattr(e2b, "SandboxNotFoundException", None), getattr(e2b, "NotFoundException", None))
@@ -1262,7 +1439,7 @@ class E2BProvider:
             info = await sandbox.get_info(**self._request_params())
         except not_found:
             # A new sandbox the gateway cannot route yet is not known to be stopped.
-            return SandboxStatus.UNKNOWN if self._in_grace(handle.sandbox_id) else SandboxStatus.STOPPED
+            return SandboxStatus.UNKNOWN if self._in_grace(sandbox_id) else SandboxStatus.STOPPED
         except Exception:  # noqa: BLE001 - status must not raise for transient issues
             return SandboxStatus.UNKNOWN
         return {"running": SandboxStatus.RUNNING, "paused": SandboxStatus.PAUSED}.get(
@@ -1270,11 +1447,56 @@ class E2BProvider:
         )
 
     async def close(self, handle: SandboxHandle) -> None:
+        state = self._states.get(handle.sandbox_id)
+        if state is None:
+            # A no-op for a handle already closed.
+            await self._close_sandbox(handle)
+            return
+        state.closed = True
+        self._cancel_pending_park(state)
+        try:
+            # A pause or resume already sent finishes first; killing under it
+            # would only collide with the transition.
+            async with state.lock:
+                if state.snapshot_id is None:
+                    await self._close_sandbox(handle)
+                else:
+                    # Suspended: nothing runs; the snapshot is all that is left.
+                    state.stale_snapshots.append(state.snapshot_id)
+                    state.snapshot_id = None
+                    handle.raw = None
+                await self._kill_orphans(state)
+                if not await self._delete_stale_snapshots(state):
+                    # Snapshots never expire: keep the state, so close() or aclose() tries again.
+                    raise RuntimeError(
+                        f"e2b: could not delete snapshots {', '.join(state.stale_snapshots)} of sandbox "
+                        f"{handle.sandbox_id}; close() can be retried"
+                    )
+        except BaseException:
+            state.closed = False
+            raise
+        self._states.pop(handle.sandbox_id, None)
+        LOGGER.debug(
+            "e2b: closed %s after %d pauses (%.1fs), %d resumes (%.1fs), %d suspends (%.1fs) and %d restores (%.1fs)",
+            handle.sandbox_id,
+            state.pauses,
+            state.pause_s,
+            state.resumes,
+            state.resume_s,
+            state.suspends,
+            state.suspend_s,
+            state.restores,
+            state.restore_s,
+        )
+
+    async def _close_sandbox(self, handle: SandboxHandle) -> None:
+        """Kill the sandbox in any state; clear the handle only after confirmed cleanup."""
         sandbox = handle.raw
         if sandbox is None:
             return
-        self._leases.pop(handle.sandbox_id, None)
-        await self._stop(sandbox, handle.sandbox_id)
+        live_id = self._live_id(handle)
+        self._leases.pop(live_id, None)
+        await self._stop(sandbox, live_id)
         handle.raw = None
 
     async def _stop(self, sandbox: Any, sandbox_id: str) -> None:
@@ -1300,9 +1522,7 @@ class E2BProvider:
             return
         # The kill found nothing after the grace period: look once more.
         await asyncio.sleep(KILL_RECHECK_DELAY_S)
-        if await self.status(SandboxHandle(sandbox_id=sandbox_id, provider_name=self.name, raw=sandbox)) is (
-            SandboxStatus.RUNNING
-        ):
+        if await self._sandbox_status(sandbox, sandbox_id) is SandboxStatus.RUNNING:
             LOGGER.warning("e2b sandbox %s still runs after a kill that did not find it; killing again", sandbox_id)
             await self._kill(sandbox, not_found)
         else:
@@ -1372,7 +1592,45 @@ class E2BProvider:
         return response.status_code == 404
 
     async def aclose(self) -> None:
-        """Stop renewing leases; sandboxes own their connections."""
+        """Wait out idle parks already sent, clean up after sandboxes nobody closed, and stop renewing leases.
+
+        Sandboxes own their connections. Running sandboxes are left to their
+        TTL, as without an idle policy.
+        """
+        for state in self._states.values():
+            self._cancel_pending_park(state)
+        loop = asyncio.get_running_loop()
+        parks = [task for task in self._park_tasks if task.get_loop() is loop]
+        if parks:
+            await asyncio.gather(*parks, return_exceptions=True)
+        suspended = [state for state in self._states.values() if state.snapshot_id is not None]
+        # Whether a paused sandbox counts down its TTL depends on the backend, so nothing else may reclaim it.
+        paused = [
+            state
+            for state in self._states.values()
+            if state.parked and state.snapshot_id is None and not state.closed and state.handle.raw is not None
+        ]
+        if paused:
+            LOGGER.warning("e2b: provider closed with %d sandboxes paused; killing them", len(paused))
+            for state in paused:
+                async with state.lock:
+                    try:
+                        await self._close_sandbox(state.handle)
+                    except Exception as exc:  # noqa: BLE001 - shutdown goes on to the other sandboxes
+                        LOGGER.warning("e2b: could not kill paused sandbox %s: %s", state.handle.sandbox_id, exc)
+        # Only this provider knows which snapshot holds which suspended
+        # sandbox, and snapshots do not expire, so delete those nobody closed.
+        if suspended:
+            LOGGER.warning(
+                "e2b: provider closed with %d sandboxes suspended; deleting their snapshots", len(suspended)
+            )
+            for state in suspended:
+                if await self._delete_snapshot(state.snapshot_id):
+                    state.snapshot_id = None
+        for state in self._states.values():
+            await self._delete_stale_snapshots(state)
+            if state.orphans:
+                await self._kill_orphans(state)
         self._leases.clear()
         if self._lease_task is not None:
             self._lease_task.cancel()
@@ -1393,6 +1651,287 @@ class E2BProvider:
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
+    # ------------------------------------------------------------ idle policy
+
+    @contextlib.asynccontextmanager
+    async def _in_flight(self, handle: SandboxHandle) -> AsyncIterator[Any]:
+        """Hold a request on the sandbox, bringing it back first if it was parked.
+
+        Yields the SDK sandbox to use. An idle park still waiting out its delay
+        is dropped; one already sent is waited out on the lock. While a request
+        is held the sandbox is never parked.
+        """
+        state = self._states.get(handle.sandbox_id)
+        if state is None:
+            yield self._sandbox(handle)
+            return
+        self._cancel_pending_park(state)
+        async with state.lock:
+            self._sandbox(handle)
+            state.epoch += 1
+            if state.parked:
+                action = "restored" if state.snapshot_id is not None else "resumed"
+                try:
+                    await self._unpark_locked(handle, state, reason="request")
+                except Exception as exc:
+                    raise E2BResumeError(f"e2b sandbox {handle.sandbox_id} could not be {action}: {exc}") from exc
+            state.inflight += 1
+        try:
+            yield self._sandbox(handle)
+        finally:
+            state.inflight -= 1
+
+    async def _keep_running(self, handle: SandboxHandle) -> None:
+        """Bring a parked sandbox back and stop parking it for good."""
+        state = self._states.get(handle.sandbox_id)
+        if state is None:
+            return
+        state.pinned = True
+        async with self._in_flight(handle):
+            pass
+
+    def _cancel_pending_park(self, state: _E2BSandboxState) -> None:
+        """Cancel an idle park that is still waiting out its delay."""
+        task = state.park_task
+        if task is not None and not task.done() and state.parking == 0:
+            task.cancel()
+            state.park_task = None
+
+    async def _after_request(self, handle: SandboxHandle, *, wait: bool) -> None:
+        """Schedule the idle park that follows create or a request.
+
+        The park always runs in its own task, shielded from the caller: a pause
+        cancelled client-side can leave the sandbox mid-transition with nothing
+        to finish it. With no idle delay and ``wait`` set, the caller waits for
+        it.
+        """
+        state = self._states.get(handle.sandbox_id)
+        if state is None or state.closed or state.pinned:
+            return
+        self._cancel_pending_park(state)
+        task = asyncio.get_running_loop().create_task(self._park_after(handle, state, state.epoch))
+        state.park_task = task
+        self._park_tasks.add(task)
+        task.add_done_callback(self._park_tasks.discard)
+        if wait and self._create.idle_timeout_s <= 0:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if not task.cancelled():
+                    raise
+                # A newer request superseded the park.
+
+    async def _park_after(self, handle: SandboxHandle, state: _E2BSandboxState, epoch: int) -> None:
+        delay = self._create.idle_timeout_s
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+        state.parking += 1
+        try:
+            async with state.lock:
+                if (
+                    state.closed
+                    or state.pinned
+                    or state.inflight
+                    or state.parked
+                    or state.epoch != epoch
+                    or handle.raw is None
+                ):
+                    return
+                await self._park_locked(handle, state, reason="idle")
+        except Exception as exc:  # noqa: BLE001 - a background task must not die silently
+            # A failed park costs capacity, not correctness.
+            LOGGER.warning("e2b: idle park of %s failed: %s", handle.sandbox_id, exc)
+        finally:
+            state.parking -= 1
+
+    async def _park_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> bool:
+        """Pause or suspend the sandbox; the caller holds ``state.lock`` with nothing in flight.
+
+        Returns whether the sandbox is now parked. An exception leaves the
+        outcome unknown, so the next request reconnects first.
+        """
+        if self._create.idle_policy == "suspend":
+            return await self._suspend_locked(handle, state, reason=reason)
+        if state.parked and state.parked_at is not None:
+            # Already paused by an idle park; a second pause would only get a 409. A pause whose outcome is
+            # unknown sets no ``parked_at``, so it is sent again.
+            return True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        sandbox = self._sandbox(handle)
+        try:
+            if await sandbox.pause(**self._request_params()) is False:
+                # A 409, which pause() also never counts as paused: the sandbox keeps running.
+                LOGGER.warning("e2b: pause of %s (%s) was refused; it keeps running", handle.sandbox_id, reason)
+                return False
+        except BaseException:
+            state.parked = True
+            raise
+        elapsed = loop.time() - started
+        state.parked = True
+        state.parked_at = loop.time()
+        state.pauses += 1
+        state.pause_s += elapsed
+        LOGGER.debug("e2b: paused %s (%s) in %.2fs", handle.sandbox_id, reason, elapsed)
+        return True
+
+    async def _unpark_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> None:
+        """Reconnect to a paused sandbox with its own lifetime; the caller holds ``state.lock``.
+
+        A suspended sandbox is restored from its snapshot instead.
+        """
+        if state.snapshot_id is not None:
+            await self._restore_locked(handle, state, reason=reason)
+            return
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await self._reconnect(handle, lifetime_s=state.ttl_s)
+        elapsed = loop.time() - started
+        parked_for = loop.time() - state.parked_at if state.parked_at is not None else 0.0
+        state.parked = False
+        state.parked_at = None
+        state.resumes += 1
+        state.resume_s += elapsed
+        LOGGER.debug(
+            "e2b: resumed %s (%s) in %.2fs after %.1fs paused", handle.sandbox_id, reason, elapsed, parked_for
+        )
+
+    async def _suspend_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> bool:
+        """Snapshot the sandbox to durable storage, then kill it.
+
+        The caller holds ``state.lock`` with nothing in flight. Once the
+        snapshot exists it is the sandbox: a kill that fails leaves the source
+        as an orphan, killed later, rather than discarding the only copy.
+        """
+        if state.snapshot_id is not None:
+            return True
+        loop = asyncio.get_running_loop()
+        sandbox = self._sandbox(handle)
+        live_id = self._live_id(handle)
+        started = loop.time()
+        try:
+            snapshot_id = await self._snapshot_sandbox(handle, sandbox, None)
+        except BaseException:
+            # The capture may have left the sandbox paused: the next request reconnects.
+            state.parked = True
+            raise
+        snapped = loop.time()
+        state.snapshot_id = snapshot_id
+        state.parked = True
+        state.parked_at = snapped
+        state.suspends += 1
+        # The snapshot holds the sandbox now; its lease would only renew a sandbox being killed.
+        self._leases.pop(live_id, None)
+        try:
+            await self._stop(sandbox, live_id)
+        except BaseException as exc:
+            state.orphans.append(sandbox)
+            LOGGER.warning(
+                "e2b: suspended %s to snapshot %s but could not kill %s: %s",
+                handle.sandbox_id,
+                snapshot_id,
+                live_id,
+                exc,
+            )
+            if isinstance(exc, Exception):
+                return True
+            raise
+        done = loop.time()
+        state.suspend_s += done - started
+        LOGGER.debug(
+            "e2b: suspended %s (%s) to snapshot %s in %.2fs (snapshot %.2fs, kill %.2fs)",
+            handle.sandbox_id,
+            reason,
+            snapshot_id,
+            done - started,
+            snapped - started,
+            done - snapped,
+        )
+        return True
+
+    async def _restore_locked(self, handle: SandboxHandle, state: _E2BSandboxState, *, reason: str) -> None:
+        """Create a sandbox from the snapshot, take it over, then delete the snapshot.
+
+        The sandbox is created by :meth:`create_from_snapshot` from the spec
+        create() was given, so it gets its lifetime, lease, network rules and
+        metadata again. The caller holds ``state.lock``. A failed restore keeps
+        the snapshot, so the next request tries again.
+        """
+        loop = asyncio.get_running_loop()
+        snapshot_id = state.snapshot_id
+        assert snapshot_id is not None and state.spec is not None
+        started = loop.time()
+        # Not retried: creating a sandbox is not idempotent.
+        restored = await self._create_detached(handle, snapshot_id, state.spec)
+        elapsed = loop.time() - started
+        parked_for = loop.time() - state.parked_at if state.parked_at is not None else 0.0
+        handle.raw = restored.raw
+        state.snapshot_id = None
+        state.parked = False
+        state.parked_at = None
+        state.restores += 1
+        state.restore_s += elapsed
+        LOGGER.debug(
+            "e2b: restored %s (%s) as %s from snapshot %s in %.2fs after %.1fs suspended",
+            handle.sandbox_id,
+            reason,
+            restored.sandbox_id,
+            snapshot_id,
+            elapsed,
+            parked_for,
+        )
+        # Only now: until the new sandbox existed the snapshot was the only copy.
+        # A delete that fails is retried after the next restore and at close.
+        state.stale_snapshots.append(snapshot_id)
+        await self._delete_stale_snapshots(state)
+        await self._kill_orphans(state)
+
+    async def _create_detached(self, handle: SandboxHandle, snapshot_id: str, spec: SandboxSpec) -> SandboxHandle:
+        """Restore in a task of its own, so a cancelled caller leaves the new sandbox to be killed, not leaked."""
+        task = asyncio.get_running_loop().create_task(self.create_from_snapshot(snapshot_id, spec))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._run_cleanup(
+                self._reap(task), f"e2b-abandoned-restore-cleanup:{handle.sandbox_id}", self._abandoned_creates
+            )
+            raise
+
+    async def _reap(self, task: asyncio.Task[SandboxHandle]) -> None:
+        try:
+            restored = await task
+        except Exception:  # noqa: BLE001 - nothing was created
+            return
+        await self._cleanup_failed_create(restored.raw, "restore cancelled")
+
+    async def _delete_snapshot(self, snapshot_id: str) -> bool:
+        """Delete a snapshot, best effort; a failure is logged with its ID."""
+        try:
+            await self.delete_snapshot(snapshot_id)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not fail the request
+            LOGGER.warning("e2b: could not delete snapshot %s: %s", snapshot_id, exc)
+            return False
+        return True
+
+    async def _delete_stale_snapshots(self, state: _E2BSandboxState) -> bool:
+        """Delete the snapshots no sandbox needs any more; returns whether none is left."""
+        for snapshot_id in list(state.stale_snapshots):
+            if await self._delete_snapshot(snapshot_id):
+                state.stale_snapshots.remove(snapshot_id)
+        return not state.stale_snapshots
+
+    async def _kill_orphans(self, state: _E2BSandboxState) -> None:
+        for sandbox in list(state.orphans):
+            try:
+                await self._stop(sandbox, str(sandbox.sandbox_id))
+            except Exception as exc:  # noqa: BLE001 - retried at the next restore or close
+                LOGGER.warning("e2b: %s still not killed: %s", sandbox.sandbox_id, exc)
+                continue
+            state.orphans.remove(sandbox)
+
     # ------------------------------------------------------------- snapshots
 
     async def snapshot(self, handle: SandboxHandle, *, name: str | None = None) -> str:
@@ -1404,8 +1943,21 @@ class E2BProvider:
         path: the service may have taken the snapshot all the same. So a name is used for one request only. A
         request the service refused (``_is_refused``) took no snapshot, so its name is left alone: a name that is
         already taken is refused, and deleting it would delete the snapshot that holds it.
+
+        Under an idle policy this is a request like a command: a parked sandbox is brought back first.
         """
-        sandbox = self._sandbox(handle)
+        self._sandbox(handle)
+        completed = False
+        try:
+            async with self._in_flight(handle) as sandbox:
+                snapshot_id = await self._snapshot_sandbox(handle, sandbox, name)
+            completed = True
+        finally:
+            await self._after_request(handle, wait=completed)
+        return snapshot_id
+
+    async def _snapshot_sandbox(self, handle: SandboxHandle, sandbox: Any, name: str | None) -> str:
+        """Snapshot ``sandbox``, the SDK object of ``handle``; see :meth:`snapshot`."""
         create_snapshot = getattr(sandbox, "create_snapshot", None)
         if create_snapshot is None:
             raise E2BSnapshotError(
@@ -1420,9 +1972,8 @@ class E2BProvider:
             snapshot_id = getattr(info, "snapshot_id", None)
         except Exception as error:
             refused = _is_refused(error)
-            if not self._in_grace(handle.sandbox_id) and await self._gone_behind_unparsed_reply(
-                error, handle.sandbox_id
-            ):
+            live_id = self._live_id(handle)
+            if not self._in_grace(live_id) and await self._gone_behind_unparsed_reply(error, live_id):
                 raise E2BSnapshotError(
                     f"e2b sandbox {handle.sandbox_id!r} is gone and cannot be snapshotted (HTTP 404)"
                 ) from error
@@ -1608,8 +2159,7 @@ class E2BProvider:
         user: str | int | None = None,
     ) -> SandboxExecResult:
         command = require_shell_text(command, provider=self.name)
-        e2b = _require_e2b_sdk()
-        sandbox = self._sandbox(handle)
+        self._sandbox(handle)
 
         effective_timeout = timeout_s if timeout_s is not None else self._exec.default_timeout_s
         if effective_timeout is not None and (not _is_finite_number(effective_timeout) or effective_timeout < 0):
@@ -1626,58 +2176,76 @@ class E2BProvider:
         kwargs["timeout"] = float(effective_timeout) if effective_timeout is not None else None
         kwargs["request_timeout"] = self._exec_request_timeout()
 
+        completed = False
+        try:
+            result = await self._run_command(handle, kwargs, effective_timeout, exec_id)
+            completed = True
+        except E2BResumeError as exc:
+            return SandboxExecResult(
+                stdout=None, stderr=str(exc), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="sandbox"
+            )
+        finally:
+            await self._after_request(handle, wait=completed)
+        return result
+
+    async def _run_command(
+        self, handle: SandboxHandle, kwargs: dict[str, Any], effective_timeout: float | None, exec_id: str
+    ) -> SandboxExecResult:
+        e2b = _require_e2b_sdk()
         timeout_exc = getattr(e2b, "TimeoutException", None)
         # E2B 2.62+; a TimeoutException subclass, so check it first.
         not_running_exc = getattr(e2b, "SandboxNotRunningException", None)
         exit_exc = getattr(e2b, "CommandExitException", None)
-        started = monotonic()
-        try:
-            if self._exec.background:
-                result = await self._run_background(sandbox, kwargs)
-            else:
-                result = await sandbox.commands.run(**kwargs)
-        except Exception as exc:
-            # A non-zero exit is a normal outcome, not a provider failure.
-            if isinstance(exit_exc, type) and isinstance(exc, exit_exc):
-                return SandboxExecResult(
-                    stdout=getattr(exc, "stdout", None),
-                    stderr=getattr(exc, "stderr", None),
-                    return_code=int(getattr(exc, "exit_code", 1) or 1),
+        async with self._in_flight(handle) as sandbox:
+            started = monotonic()
+            try:
+                if self._exec.background:
+                    result = await self._run_background(sandbox, kwargs)
+                else:
+                    result = await sandbox.commands.run(**kwargs)
+            except Exception as exc:
+                # A non-zero exit is a normal outcome, not a provider failure.
+                if isinstance(exit_exc, type) and isinstance(exc, exit_exc):
+                    return SandboxExecResult(
+                        stdout=getattr(exc, "stdout", None),
+                        stderr=getattr(exc, "stderr", None),
+                        return_code=int(getattr(exc, "exit_code", 1) or 1),
+                    )
+                # The sandbox was killed, paused or reached its lifetime (ttl_s): the
+                # command has no exit code and retrying on this sandbox cannot help.
+                if isinstance(not_running_exc, type) and isinstance(exc, not_running_exc):
+                    return SandboxExecResult(
+                        stdout=None,
+                        stderr=f"e2b sandbox is not running: {exc}",
+                        return_code=SANDBOX_RUNTIME_RETURN_CODE,
+                        error_type="sandbox",
+                    )
+                if _is_unreachable(exc, e2b):
+                    raise E2BSandboxUnreachableError(
+                        f"the e2b gateway could not reach sandbox {handle.sandbox_id}: {exc}"
+                    ) from exc
+                # E2B uses one TimeoutException for stream-open timeouts, the
+                # running stream deadline, sandbox expiry and server cancellation.
+                # A timeout at the configured deadline is the command's own, and is
+                # reported like every provider's: exit 124, error_type "timeout".
+                # Any earlier one keeps the SDK detail.
+                timed_out = isinstance(exc, TimeoutError) or (
+                    isinstance(timeout_exc, type) and isinstance(exc, timeout_exc)
                 )
-            # The sandbox was killed, paused or reached its lifetime (ttl_s): the
-            # command has no exit code and retrying on this sandbox cannot help.
-            if isinstance(not_running_exc, type) and isinstance(exc, not_running_exc):
-                return SandboxExecResult(
-                    stdout=None,
-                    stderr=f"e2b sandbox is not running: {exc}",
-                    return_code=SANDBOX_RUNTIME_RETURN_CODE,
-                    error_type="sandbox",
-                )
-            if _is_unreachable(exc, e2b):
-                raise E2BSandboxUnreachableError(
-                    f"the e2b gateway could not reach sandbox {handle.sandbox_id}: {exc}"
-                ) from exc
-            # E2B uses one TimeoutException for stream-open timeouts, the
-            # running stream deadline, sandbox expiry and server cancellation.
-            # A timeout at the configured deadline is the command's own, and is
-            # reported like every provider's: exit 124, error_type "timeout".
-            # Any earlier one keeps the SDK detail.
-            timed_out = isinstance(exc, TimeoutError) or (
-                isinstance(timeout_exc, type) and isinstance(exc, timeout_exc)
-            )
-            if timed_out and effective_timeout and monotonic() - started >= _DEADLINE_FRACTION * effective_timeout:
-                await self._kill_marked(sandbox, f"{_EXEC_MARKER_ENV}={exec_id}")
-                return SandboxExecResult(
-                    stdout=None,
-                    stderr=f"Command timed out after {effective_timeout:g}s",
-                    return_code=_TIMEOUT_RETURN_CODE,
-                    error_type="timeout",
-                )
-            if timed_out:
-                raise TimeoutError(
-                    f"e2b command did not complete: {exc} (configured wait/stream budget={effective_timeout}s)"
-                ) from exc
-            raise
+                if timed_out and effective_timeout and monotonic() - started >= _DEADLINE_FRACTION * effective_timeout:
+                    # Still inside the request, so an idle park cannot cut the kill off.
+                    await self._kill_marked(sandbox, f"{_EXEC_MARKER_ENV}={exec_id}")
+                    return SandboxExecResult(
+                        stdout=None,
+                        stderr=f"Command timed out after {effective_timeout:g}s",
+                        return_code=_TIMEOUT_RETURN_CODE,
+                        error_type="timeout",
+                    )
+                if timed_out:
+                    raise TimeoutError(
+                        f"e2b command did not complete: {exc} (configured wait/stream budget={effective_timeout}s)"
+                    ) from exc
+                raise
 
         return SandboxExecResult(
             stdout=getattr(result, "stdout", None),
@@ -1701,18 +2269,30 @@ class E2BProvider:
     # ----------------------------------------------------------------- files
 
     async def write_file(self, handle: SandboxHandle, target_path: str, data: str | bytes) -> None:
-        sandbox = self._sandbox(handle)
-        await self._with_retries(
-            lambda: sandbox.files.write(target_path, data, **self._request_params()),
-            operation="write_file",
-        )
+        self._sandbox(handle)
+        completed = False
+        try:
+            async with self._in_flight(handle) as sandbox:
+                await self._with_retries(
+                    lambda: sandbox.files.write(target_path, data, **self._request_params()),
+                    operation="write_file",
+                )
+            completed = True
+        finally:
+            await self._after_request(handle, wait=completed)
 
     async def read_file(self, handle: SandboxHandle, source_path: str) -> bytes:
-        sandbox = self._sandbox(handle)
-        data = await self._with_retries(
-            lambda: sandbox.files.read(source_path, format="bytes", **self._request_params()),
-            operation="read_file",
-        )
+        self._sandbox(handle)
+        completed = False
+        try:
+            async with self._in_flight(handle) as sandbox:
+                data = await self._with_retries(
+                    lambda: sandbox.files.read(source_path, format="bytes", **self._request_params()),
+                    operation="read_file",
+                )
+            completed = True
+        finally:
+            await self._after_request(handle, wait=completed)
         return data if isinstance(data, bytes) else bytes(data)
 
     async def upload_file(self, handle: SandboxHandle, source_path: Path, target_path: str) -> None:
