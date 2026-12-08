@@ -1166,6 +1166,27 @@ def _null_default_digests(identity: dict) -> dict[str, tuple[str, ...]]:
     return digests
 
 
+def _without_images_digests(value: Any) -> Any:
+    """``value`` without the ``images_digest`` of any taskset."""
+    if isinstance(value, dict):
+        return {
+            key: (
+                {
+                    name: {k: v for k, v in taskset.items() if k != "images_digest"}
+                    if isinstance(taskset, dict)
+                    else taskset
+                    for name, taskset in item.items()
+                }
+                if key == "tasksets" and isinstance(item, dict)
+                else _without_images_digests(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_without_images_digests(item) for item in value]
+    return value
+
+
 # The normalized identity behind each configuration digest this process recorded (deterministic: digest of identity).
 _CONFIG_IDENTITIES: dict[str, dict] = {}
 
@@ -1452,6 +1473,13 @@ class RunManifest(BaseModel):
             earlier = None
         if earlier is not None:
             legacy = {_digest(_without_null_defaults(earlier)): ()} | _legacy_config_digests(earlier, config) | legacy
+        for form in (identity, earlier):
+            # A run saved before tasksets recorded their images digest resumes as before when nothing else changed.
+            stripped = _without_images_digests(form)
+            if stripped != form:
+                legacy = (
+                    {_digest(_without_null_defaults(stripped)): ()} | _legacy_config_digests(stripped, config) | legacy
+                )
         _LEGACY_CONFIG_DIGESTS[config_digest] = _LEGACY_CONFIG_DIGESTS.get(config_digest, {}) | legacy
         manifest = cls(
             max_rollout_attempts=_get_max_rollout_attempts(),

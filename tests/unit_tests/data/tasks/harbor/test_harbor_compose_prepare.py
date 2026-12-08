@@ -678,6 +678,18 @@ class TestPreparedImages:
         assert run_images([task], records) == (pinned, "ubuntu:24.04")
         assert run_images([task], {}) == ("redis:7-alpine", "ubuntu:24.04")
 
+    def test_a_nested_task_pins_its_sidecar_as_the_dataset_records_it(self, tmp_path):
+        folder = tmp_path / "ds"
+        write_task(folder / "group", "svc", compose=SIDECAR_CACHE)
+        pinned = "docker.io/library/redis@sha256:" + "e" * 64
+        record = {"os": "linux", "architecture": "amd64", "config": {}, "record_version": RECORD_VERSION}
+        (folder / IMAGE_CONFIGS_FILE).write_text(json.dumps({"redis:7-alpine": {**record, "image": pinned}}))
+
+        prepared = prepare_target(str(folder), output_root=tmp_path / "out", build=BuildOptions(enabled=False))
+
+        assert pinned in prepared.images and "redis:7-alpine" not in prepared.images
+        assert prepared.image_pins["svc"]["services.cache"] == pinned
+
 
 class TestPrepareReportsRefusedFieldsPerTask:
     def test_the_hub_shapes_prepare_or_are_skipped_naming_the_field(self, tmp_path, caplog):

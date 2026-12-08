@@ -451,3 +451,23 @@ def test_changed_images_of_an_unmoved_folder_still_resume_as_before(tmp_path: Pa
     with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")
         assert validate_resume(path, current, materialized) is not None
+
+
+def test_a_run_saved_before_tasksets_pinned_images_resumes_its_unmoved_folder(tmp_path: Path) -> None:
+    tasks = {"task-a": "sha-a"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/data/demo", tasks, None))
+    config_identity_path_for(path).unlink()  # as a manifest that saved only its configuration digest
+
+    current = current_manifest(tmp_path, harbor_taskset("/data/demo", tasks))
+
+    assert validate_resume(path, current, materialized) is not None
+
+
+def test_a_run_saved_before_tasksets_pinned_images_refuses_a_moved_folder(tmp_path: Path) -> None:
+    tasks = {"task-a": "sha-a"}
+    path, materialized = saved_run(tmp_path, harbor_taskset("/tmp/gym-install-aaa/environments/demo", tasks, None))
+    config_identity_path_for(path).unlink()
+    current = current_manifest(tmp_path, harbor_taskset("/tmp/gym-install-bbb/environments/demo", tasks))
+
+    with pytest.raises(ConfigError, match="saved only a digest of its configuration"):
+        validate_resume(path, current, materialized)

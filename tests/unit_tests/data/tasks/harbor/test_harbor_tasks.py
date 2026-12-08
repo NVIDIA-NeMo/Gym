@@ -4182,7 +4182,7 @@ def test_run_config_pins_the_images_the_run_starts(tmp_path):
     write_task(folder / "a")
     tasks = discover_tasks(folder)
 
-    def mapping(images):
+    def digest(image_pins):
         config = run_config(
             taskset="ds",
             folder=folder,
@@ -4190,16 +4190,17 @@ def test_run_config_pins_the_images_the_run_starts(tmp_path):
             rows_path=tmp_path / "out" / "tasks.jsonl",
             agent_instance_name="hermes_agent",
             agent_impl="hermes_agent",
-            images=images,
+            image_pins=image_pins,
         )
-        return config["harbor_ds_environment"]["environment_servers"]["harbor"]["tasksets"]["ds"]
+        return config["harbor_ds_environment"]["environment_servers"]["harbor"]["tasksets"]["ds"].get("images_digest")
 
-    assert "images_digest" not in mapping(None)
-    assert (
-        mapping(["b@sha256:1", "a@sha256:1"])["images_digest"]
-        == mapping(["a@sha256:1", "b@sha256:1"])["images_digest"]
-    )
-    assert mapping(["a@sha256:1"])["images_digest"] != mapping(["a@sha256:2"])["images_digest"]
+    pins = {"a": {"task": "t@sha256:1", "services.db": "x@sha256:1", "services.cache": "y@sha256:1"}}
+    assert digest(None) is None
+    assert digest(pins) == digest({"a": dict(reversed(pins["a"].items()))})
+    assert digest(pins) != digest({"a": {**pins["a"], "services.db": "x@sha256:2"}})
+    # The same set of images, with two services swapped, is a different sandbox.
+    swapped = {"a": {**pins["a"], "services.db": "y@sha256:1", "services.cache": "x@sha256:1"}}
+    assert digest(pins) != digest(swapped)
 
 
 def test_validation_summary_reports_verify_time_and_network_per_task(tmp_path):
