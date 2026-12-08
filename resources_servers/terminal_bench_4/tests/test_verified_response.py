@@ -149,7 +149,8 @@ def test_a_timeout_outside_verifier_execution_is_not_a_completed_zero(tmp_path, 
 
 def test_a_native_verifier_timeout_keeps_diagnostics_without_selecting_a_failure(tmp_path):
     diagnostics = [_diagnostic("verifier_execution", "VerifierTimeoutError")]
-    metadata = {FailureReportRow.FAILURE_ID: "observed-timeout", FailureReportRow.EVENTS: []}
+    metadata = _cleanup_failure_metadata("cleanup observation after a task timeout")
+    metadata.pop(FailureReportRow.FAILURE_ID)
     verified = _verified(
         tmp_path, {}, AgentTermination(reason="completed"), diagnostics, legacy=False, harness_metadata=metadata
     )
@@ -158,8 +159,29 @@ def test_a_native_verifier_timeout_keeps_diagnostics_without_selecting_a_failure
     assert verified["failure_kind"] is None
     assert verified["failure_reason"] is None
     assert FailureReportRow.FAILURE_ID not in verified
-    assert verified[FailureReportRow.EVENTS] == []
+    assert verified[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
     assert verified["verifier_diagnostics"] == diagnostics
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_selected_harness_failure_survives_an_overwritten_agent_timeout(tmp_path, legacy):
+    metadata = _cleanup_failure_metadata("process cleanup failed")
+    verified = _verified(
+        tmp_path,
+        {"exception_info": {"exception_type": "AgentTimeoutError"}},
+        AgentTermination(reason="timeout", detail="process cleanup failed"),
+        [_diagnostic("verifier_execution", "VerifierTimeoutError")],
+        legacy=legacy,
+        harness_metadata=metadata,
+    )
+    assert verified["evaluation_completed"] is False
+    assert verified["failure_kind"] == HARNESS_TERMINATION_UNCONFIRMED
+    assert verified["failure_reason"] == "process cleanup failed"
+    assert verified[FailureReportRow.FAILURE_ID] == metadata[FailureReportRow.FAILURE_ID]
+    assert verified[FailureReportRow.EVENTS] == metadata[FailureReportRow.EVENTS]
+    assert verified["mask_sample"] is not legacy
+    if legacy:
+        assert verified["_ng_failure_class"] == "infrastructure_error"
 
 
 def test_a_sidecar_setup_failure_has_a_kind_recovery_can_retry(tmp_path):

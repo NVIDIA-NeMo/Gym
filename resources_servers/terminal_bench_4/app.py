@@ -695,9 +695,13 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         result = session.result or {}
         verifier_result = result.get("verifier_result") or {}
         rewards = verifier_result.get("rewards") or {}
+        # The harness selects infrastructure failures before a caller may overwrite its reason at the deadline.
+        agent_infrastructure_failed = (
+            session.termination.reason == "infrastructure_error" or _selected_failure_kind(extra) is not None
+        )
         verifier_timed_out = (
             "reward" not in rewards
-            and session.termination.reason != "infrastructure_error"
+            and not agent_infrastructure_failed
             and _scored_verifier_failure(session.diagnostics) == "VerifierTimeoutError"
         )
         # Exhausting the verifier's own allowance is a definitive benchmark zero, even without a reward file.
@@ -718,24 +722,24 @@ class TerminalBench4ResourcesServer(SimpleResourcesServer):
         if not completed:
             # An agent infrastructure failure stays retryable whatever its verifier did next: Harbor decides a retry
             # from the trial's first exception, which is the agent's.
-            if session.termination.reason != "infrastructure_error":
+            if not agent_infrastructure_failed:
                 verifier_failure = _scored_verifier_failure(session.diagnostics)
             if verifier_failure is None:
                 failure = (result.get("exception_info") or {}).get("exception_type", "MissingOfficialReward")
                 failure_type = failure
-        elif session.termination.reason == "infrastructure_error" and not result.get("sandbox_resource_limit"):
+        elif agent_infrastructure_failed and not result.get("sandbox_resource_limit"):
             failure = session.termination.detail or "Agent infrastructure failure"
         if result.get("sandbox_resource_limit") or verifier_timed_out:
             # These protocol zeros are graded results. Failure events remain as observations, with none selected
             # as the row's failure; the native verifier deadline and sandbox limit evidence remain in diagnostics.
             extra = {key: value for key, value in extra.items() if key != FailureReportRow.FAILURE_ID}
         failure_reason = failure or verifier_failure
-        if failure and session.termination.reason == "infrastructure_error" and session.termination.detail:
+        if failure and agent_infrastructure_failed and session.termination.detail:
             # The exception type classifies the failure; the reason says what happened, and is all an in-process
             # caller sees of it.
             failure_reason = session.termination.detail[:_MAX_FAILURE_REASON]
         legacy = getattr(session, "resources_request", None) is None
-        ungraded_verifier = bool(failure) and not completed and session.termination.reason != "infrastructure_error"
+        ungraded_verifier = bool(failure) and not completed and not agent_infrastructure_failed
         legacy_failure = {}
         if legacy and failure and not ungraded_verifier:
             legacy_failure["_ng_failure_class"] = "infrastructure_error"
