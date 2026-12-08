@@ -5071,6 +5071,65 @@ class TestChatCompletionsConverter:
         assert captured_kwargs["reasoning_effort"] == "medium"
         assert captured_kwargs["chat_template_kwargs"] == {"reasoning_effort": "none", "enable_thinking": True}
 
+    @mark.parametrize(
+        ("enabled", "request_fields", "expected_kwargs"),
+        [
+            # The request's effort joins the configured template arguments, over a configured effort.
+            (True, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "max"}),
+            # A row's metadata.chat_template_kwargs still wins over the request's effort.
+            (
+                True,
+                {
+                    "reasoning_effort": "max",
+                    "metadata": {"chat_template_kwargs": json.dumps({"reasoning_effort": "medium"})},
+                },
+                {"enable_thinking": True, "reasoning_effort": "medium"},
+            ),
+            (True, {}, {"enable_thinking": True, "reasoning_effort": "high"}),
+            (False, {"reasoning_effort": "max"}, {"enable_thinking": True, "reasoning_effort": "high"}),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs(
+        self, enabled: bool, request_fields: dict, expected_kwargs: dict
+    ) -> None:
+        client, captured_kwargs = self._chat_client_capturing_upstream(
+            chat_template_kwargs={"enable_thinking": True, "reasoning_effort": "high"},
+            reasoning_effort_to_chat_template_kwargs=enabled,
+        )
+
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], **request_fields},
+        )
+
+        assert response.status_code == 200, response.text
+        assert captured_kwargs["chat_template_kwargs"] == expected_kwargs
+        # The top-level field is kept for engines that read it.
+        assert captured_kwargs.get("reasoning_effort") == request_fields.get("reasoning_effort")
+
+    @mark.parametrize(
+        ("fields", "message"),
+        [
+            ({"is_responses_native": True}, "requires is_responses_native=false"),
+            ({"use_completions_api": True}, "requires use_completions_api=false"),
+        ],
+    )
+    def test_reasoning_effort_to_chat_template_kwargs_needs_the_chat_conversion(self, fields, message) -> None:
+        with raises(ValueError, match=message):
+            VLLMModelConfig(
+                host="0.0.0.0",
+                port=8081,
+                base_url="http://localhost:8000/v1",
+                api_key="dummy_key",  # pragma: allowlist secret
+                model="dummy_model",
+                entrypoint="",
+                name="",
+                return_token_id_information=False,
+                uses_reasoning_parser=False,
+                reasoning_effort_to_chat_template_kwargs=True,
+                **fields,
+            )
+
     def test_provider_reasoning_extensions_forwarded_unchanged(self):
         """``thinking`` / ``output_config`` pass ingress and reach vLLM as sent on the chat path."""
         client, captured_kwargs = self._chat_client_capturing_upstream()
