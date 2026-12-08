@@ -61,6 +61,11 @@ sandbox:
       retries: 10
       retry_delay_s: 5.0
       retry_max_delay_s: 90.0
+      # The egress rule of a sandbox whose provider_options names no network_policy. model_only denies all
+      # outbound traffic but the hosts of the run's model servers and allowed_hosts; no_network and hosts_only
+      # allow only allowed_hosts; inherit sends no policy, for a deployment without an egress sidecar.
+      network_rule: model_only
+      allowed_hosts: []
       # Optional lease, off by default: each sandbox is created with renew_ttl_s (capped by the spec's ttl_s)
       # and the creating process renews it every renew_interval_s, never past the spec's ttl_s.
       # With a lease, a sandbox whose creating process crashed is deleted within one renew_ttl_s instead of at
@@ -72,6 +77,10 @@ sandbox:
       #   renew_ttl_s: 1200
       #   renew_interval_s: 300
       #   renew_timeout_s: 30
+    networking:
+      # The deployment enforces egress policies at the packet level (for example dns+nft), so servers may use the
+      # typed network rules that allow hosts. Set false where it does not: Gym then refuses those rules.
+      enforces_network_policy: true
     probe:
       timeout_s: 60
       deadline_s: 180

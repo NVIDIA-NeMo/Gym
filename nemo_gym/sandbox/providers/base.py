@@ -673,6 +673,18 @@ class SupportsSandboxIndependentUploads(Protocol):
 
 
 @runtime_checkable
+class SupportsSandboxToolSidecarAttestation(Protocol):
+    """Resolve a Resources tool host from the live backend's group membership and service binding.
+
+    Implementations must check the named sidecar and its tool port independently of the borrower's serialized
+    descriptor. Return the HTTP origin reserved for that sidecar in the main container's network namespace,
+    or None if the binding cannot be established.
+    """
+
+    async def attested_tool_sidecar_url(self, handle: SandboxHandle, sidecar: str) -> str | None: ...
+
+
+@runtime_checkable
 class SupportsSandboxEndpoint(Protocol):
     """Optional provider capability for resolving declared service ports."""
 
@@ -710,6 +722,17 @@ class SupportsSandboxSidecars(Protocol):
 
     def sidecar_host(self, handle: SandboxHandle, sidecar: str) -> str:
         """The host name or address at which the sandbox reaches ``sidecar``'s ports; it need not resolve elsewhere."""
+        ...
+
+
+@runtime_checkable
+class SupportsSandboxSidecarUpload(Protocol):
+    """Optional upload into a provider's sidecars, for a caller that stages files there."""
+
+    async def upload_sidecar_file(
+        self, handle: SandboxHandle, sidecar: str, source_path: Path, target_path: str
+    ) -> None:
+        """Upload one local file into ``sidecar``, for example a service's runtime or its configuration."""
         ...
 
 

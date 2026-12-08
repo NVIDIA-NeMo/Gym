@@ -802,11 +802,12 @@ def test_no_call_can_claim_or_release_while_the_merge_reads_the_capture(tmp_path
     store.mark_pending("25-0", "call-1")
     store.record("25-0", {**_capture_exchange("responses", "A", {}, {"id": "resp-A"}), "model_call_id": "call-1"})
     store.clear_pending("25-0", "call-1")
-    read_available = CaptureStore.read_available
-    late = []
+    iter_available = CaptureStore.iter_available
+    reads, late = [], []
 
-    def read_then_a_late_call(self, rollout_id):
-        read = read_available(self, rollout_id)
+    def read_then_a_late_call(self, rollout_id, **kwargs):
+        yield from iter_available(self, rollout_id, **kwargs)
+        reads.append(rollout_id)
         # A call that claims, writes and releases right after the read; a claims lock held by the merge stops it.
         if not store.has_pending(rollout_id, lock_wait_s=0):
             store.mark_pending(rollout_id, "call-2")
@@ -815,12 +816,11 @@ def test_no_call_can_claim_or_release_while_the_merge_reads_the_capture(tmp_path
             )
             store.clear_pending(rollout_id, "call-2")
             late.append("call-2")
-        return read
 
-    monkeypatch.setattr(CaptureStore, "read_available", read_then_a_late_call)
+    monkeypatch.setattr(CaptureStore, "iter_available", read_then_a_late_call)
     record = merge_model_call_capture_into_record({"_ng_task_index": 25, "_ng_rollout_index": 0}, [tmp_path])
 
-    assert late == []
+    assert reads == ["25-0"] and late == []
     assert [call["model_call_id"] for call in record["ng_model_call_capture"]["calls"]] == ["call-1"]
     assert "gaps" not in record["ng_model_call_capture"]
     assert not store.claims_path_for("25-0").exists()

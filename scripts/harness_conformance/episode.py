@@ -125,6 +125,9 @@ def _config(
         "head_server": {"host": "127.0.0.1", "port": ports["policy_model"]},
         "observability_enabled": True,
         "model_call_capture_dir": str(directory / "capture"),
+        # The summary-reuse and model-exchange checks read requests from the row, so they stay inline whatever the
+        # default of `model_call_payloads` becomes.
+        "model_call_payloads": "inline",
         "policy_model": {"responses_api_models": {"probe": {**server(ports["policy_model"]), "name": "policy_model"}}},
         "probe_resources": {
             "resources_servers": {"probe": {**server(ports["probe_resources"]), "name": "probe_resources"}}

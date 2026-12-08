@@ -264,12 +264,23 @@ report reasoning-token usage, so `tokens_reasoning` is `null` for that dialect.
 
 Each call's `tokens_in` is the whole prompt size. When the provider reports prompt caching, the call
 also carries `cached_tokens` (tokens read from the cache) and `cache_creation_tokens` (tokens written
-to the cache); both are part of `tokens_in`. Gym reads cache writes from OpenAI's
-`input_tokens_details.cache_write_tokens` (Responses) or `prompt_tokens_details.cache_write_tokens`
-(Chat Completions), and from Anthropic's `cache_creation_input_tokens`.
+to the cache); both are part of `tokens_in`. Gym reads cache writes from Anthropic's top-level
+`cache_creation_input_tokens`, then OpenAI's `input_tokens_details.cache_write_tokens` (Responses)
+or `prompt_tokens_details.cache_write_tokens` (Chat Completions), then LiteLLM's
+`prompt_tokens_details.cache_creation_tokens`. The first valid count wins: a nonnegative integer,
+an explicit `0` included. A negative number or a value that is not an integer (a boolean, a string
+or a float) counts as unreported, so the next spelling is read; when no spelling has a valid count,
+`cache_creation_tokens` is `null`.
+
+The Chat Completions converter and the LiteLLM model server read cache writes the same way, so a
+call's captured count and the cache-write count of its Responses usage agree. Chat Completions
+responses a model server validates keep a malformed `cache_write_tokens` unreported rather than
+coercing `true` to 1 or `"60"` to 60.
 
 After successful [`ng_trajectory`](/main/observability/rollout-evidence#which-artifact-to-read) projection, attached calls
-omit request and response payloads; those remain in `CaptureStore`. If projection fails, payloads
+omit request and response payloads; those remain in `CaptureStore`. With `model_call_payloads: reference`, the
+trajectory's calls and turns name each request's capture line in `payload_ref` instead of copying it (see
+[Store long sessions](#store-long-sessions)). If projection fails, payloads
 remain attached and `gaps` includes `trajectory_projection_failed`. LabBench rows with the
 `multimodal_history_redacted` gap omit payload copies from `ng_trajectory`.
 
@@ -370,12 +381,23 @@ available. A successful-status stream that closes without its dialect's terminal
 partial reconstruction and is marked `stream_truncated`.
 
 A stream that reports a failure in its terminal event has the HTTP status 200, and its call is saved as
-`upstream_error`. The exception is a `/v1/messages` stream with `stream_keepalive_s` whose backend call
-fails after a `ping` event. That call keeps the `error_category` that the same failure has before the
-stream opens, so a late 422 stays a `client_error` and a late 429 a `rate_limit`, and its `failure_report`
-selects the failure's Gym failure event, when it has one, with its causes. Its `status_code` is 200, and
-`upstream_status_code` holds the HTTP status of the backend when the failure carries one. `local_status_code`
-holds the status of an `HTTPException` that the model server raised itself.
+`upstream_error`. The exception is a stream that opened to keep the connection alive before its backend call
+failed. A `/v1/responses` stream opens with keepalive events, and a `/v1/messages` stream with `ping` events,
+when the backend call outlasts `stream_keepalive_s`. A `/v1/chat/completions` stream opens with a keepalive
+comment when its backend call takes longer than 15 seconds. The call of such a stream keeps the
+`error_category` that the same failure has before the stream opens: a late 422 stays a `client_error`, a late
+429 a `rate_limit`, and a late timeout on `/v1/messages` or `/v1/chat/completions` a `timeout`. Its
+`status_code` is 200, the status that the client received, and `upstream_status_code` holds the HTTP status of
+the backend when the failure carries one. The call's `failure_report` selects the failure's Gym failure event,
+when it has one, with its causes. On `/v1/responses` this applies to an HTTP error of the backend and to an
+`HTTPException`. That route reports every other failure as `response.failed` with the status 200 before its
+stream opens too, so such a call is saved as `upstream_error` at any time.
+
+`local_status_code` holds the status of an `HTTPException` that the model server raised itself and reported in
+such a stream. The raw record holds the key only for such a call. `ModelCallRecord` and the response metadata
+of a trajectory's model call always have the field and set it to `null` otherwise. The agent-timeout retry
+decision on resume reads `status_code`, `upstream_status_code` and `local_status_code` alike, so it decides for
+a failure after keepalive events as for the same failure before them.
 
 ## Configure capture
 
@@ -387,6 +409,7 @@ The CLI workflow above sets these top-level fields in Gym's [global config](/mai
 | `model_call_capture_dir` | `str` | — | Absolute shared capture directory used by model servers and rollout collection. Required when `observability_enabled` is true. |
 | `token_ids_in_all_trajectory_fields` | `bool` | `false` | Also keeps each call's token IDs, log-probs, and routed experts in model-call capture, trajectory, and agent-observation copies. See [Keep token metadata once in a rollout](#keep-token-metadata-once-in-a-rollout). |
 | `model_call_capture_format` | `str` | `full` | `full` stores each exchange whole. `delta` stores each request's history as the items earlier calls of the rollout did not hold, and large `data:` URLs once per rollout under `blobs/`. See [Store long sessions](#store-long-sessions). |
+| `model_call_payloads` | `str` | `inline` | What rollout rows copy from the capture. `inline` copies requests and responses, `reference` copies responses and names each request's capture line in `payload_ref`, `none` copies neither and keeps call metadata and each model call's `payload_ref`. |
 
 You can put the same settings in a YAML config instead:
 
@@ -454,13 +477,14 @@ separate capture directory for concurrent collection jobs whose indices can over
 ### Store long sessions
 
 An agent re-sends its whole conversation on every call, so a capture in the `full` format grows with the square of
-the session. A Codex session that re-sends its screenshots can write tens of gigabytes per hour. For long agentic
-runs, set the delta format:
+the session. A Codex session that re-sends its screenshots can write tens of gigabytes per hour, and rows that copy
+every request grow the same way. For long agentic runs, set both opt-in fields:
 
 ```yaml
 observability_enabled: true
 model_call_capture_dir: /absolute/path/to/model-calls
 model_call_capture_format: delta
+model_call_payloads: reference
 ```
 
 With `delta`, each line keeps a `capture_format` key that names an earlier line of the same file
@@ -470,7 +494,21 @@ lists their JSON paths. Every Gym reader that reads through `CaptureStore`, incl
 rebuilds full exchanges from both formats; the misalignment monitor reads lines as written and refuses `delta`. A
 tool that reads `*.capture.jsonl` lines directly must handle `capture_format` lines, or read through
 `CaptureStore`; `CaptureStore.copy_full()` writes a self-contained `full` copy. Check the format on your own
-captures with `scripts/replay_capture_delta.py convert`. The design and measurements are in
+captures with `scripts/replay_capture_delta.py convert`.
+
+With `reference`, `ng_trajectory.model_calls[].request` and the `turns[].question` of turns Gym builds from
+captured calls are replaced by `payload_ref` (capture file, call index and model call id). A turn an agent
+publishes in its own trajectory keeps the question it sent. Restore them with
+`nemo_gym.rollouts.resolve_model_call_payloads(trajectory, capture_dir)`; a reference whose line is unreadable, or
+now holds another call, in every directory given stays a reference. The rows depend on the capture:
+
+- Keep the capture directory with the rows, and keep `model_call_capture_dir` the same when a run is resubmitted.
+  Rows written before a change name lines in the earlier directory; pass every directory to restore them.
+- `delete_model_call_capture` needs `inline`.
+- Resolve the rows before reading their requests elsewhere: ATIF export refuses referenced turns, and harness
+  conformance checks and recovery trial evidence read `request` and find none.
+
+The design and measurements are in
 [Linear Model-Call Capture](/main/infrastructure/engineering-notes/linear-model-call-capture).
 
 ## Keep token metadata once in a rollout

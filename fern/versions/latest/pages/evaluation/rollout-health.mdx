@@ -93,9 +93,16 @@ the capture file of a rollout that failed without a row when collection supplies
 `--model-call-capture-dir`. A custom rollout driver receives the same behavior as a built-in driver: checks run when it writes a
 valid `ng_trajectory`, and checks that need missing evidence are unobserved.
 
+One exception reads the capture: a row written with `model_call_payloads: reference` or `none` keeps no request, only
+each model call's `payload_ref`. For the one check input that is a request, the opening of a conversation (which
+decides whether a context-length overflow came after an answer in the same conversation), health reads only that
+opening's key from the capture dirs it is given. Without them, or when the line cannot be read, that comparison is
+unobserved and nothing is flagged for it.
+
 <Note>
 This single-source rule makes the integrity verdicts reproducible after capture files move and prevents two observability
-representations from disagreeing. Moving or omitting the capture files can change only `run.stats.timeouts.time_split`. Rollouts collected before `ng_trajectory` was introduced can still be parsed, but trajectory-dependent checks
+representations from disagreeing. Moving or omitting the capture files can change only `run.stats.timeouts.time_split` and,
+for rows that reference their requests, whether the conversation comparison above is observed. Rollouts collected before `ng_trajectory` was introduced can still be parsed, but trajectory-dependent checks
 are unobserved instead of being evaluated from inferred historical formats.
 </Note>
 
@@ -327,8 +334,9 @@ whose they are when several runs write to one folder; the Harbor run summary lin
 reopen raw capture files. Raw statistics under `run.stats` describe all model calls stored in `ng_trajectory`, including
 unreferenced auxiliary calls, except `run.stats.timeouts`, whose time split reads the captured calls themselves. Checks with a policy-model subject evaluate only exactly bound calls.
 `model_call_errors.ended_on_error` counts rollouts that `rollout_ended_on_failed_model_call` would flag. It leaves out a
-rollout whose model-call capture gaps leave that check unobserved, and one that ended on a context-length overflow after
-the model answered in the same conversation.
+rollout whose model-call capture gaps leave that check unobserved, one whose overflow cannot be compared because its
+referenced request cannot be read, and one that ended on a context-length overflow after the model answered in the same
+conversation.
 `model_call_errors.usage_unknown` counts failed calls that returned no finished response and carry no token counts. The
 token checks skip these calls, so any tokens the server spent on them before a cancellation or timeout are counted only here,
 as a number of calls.

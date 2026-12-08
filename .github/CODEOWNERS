@@ -11,7 +11,7 @@
 #     Same path-pattern syntax, prefixed with a literal `# suggest:` comment
 #     tag. ADVISORY ONLY: GitHub's CODEOWNERS parser ignores every line
 #     starting with `#`, so these can never become required reviewers no
-#     matter what branch protection does. .github/workflows/suggest-reviewers.yml
+#     matter what branch protection does. The organization's CI automation
 #     reads only these tagged lines and requests those users/teams as PR
 #     reviewers (visible in the Reviewers sidebar) without blocking merge.
 #

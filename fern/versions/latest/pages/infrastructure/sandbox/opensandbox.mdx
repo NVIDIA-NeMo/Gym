@@ -135,6 +135,8 @@ sandbox:
       retries: 10
       retry_delay_s: 5.0
       retry_max_delay_s: 90.0
+      network_rule: model_only
+      allowed_hosts: []
     probe:
       timeout_s: 60
       deadline_s: 180
@@ -250,7 +252,7 @@ The provider constructor accepts these optional config sections:
 | Section | Purpose |
 | --- | --- |
 | `connection` | OpenSandbox SDK connection settings: domain, API key, protocol, request timeout, server proxy mode, and `tls_verify`. |
-| `create` | Sandbox create timeout, retry, image pull policy, health-check behavior, and the lease (`renew_ttl_s`, `renew_interval_s`, `renew_timeout_s`). |
+| `create` | Sandbox create timeout, retry, image pull policy, health-check behavior, the default egress rule (`network_rule`, `model_only` by default, and `allowed_hosts`), and the lease (`renew_ttl_s`, `renew_interval_s`, `renew_timeout_s`). |
 | `probe` | Post-create command probe used to verify command execution before the sandbox is returned. |
 | `operations` | Runtime `outcome_policy`, retry bounds, command headroom, status-recovery window, close timeout and background polling. `status_poll_timeout_s` bounds each status read. `checkpoint_background_poll_interval_s` caps the command-poll interval while a harness is being stopped for a checkpoint. `snapshot_timeout_s` and `snapshot_lookup_grace_s` bound the snapshots of partial-rollout checkpoints, `snapshot_request_timeout_s` bounds each management API request for one, and `snapshot_list_timeout_s` and `snapshot_delete_timeout_s` bound one whole listing and one whole delete, retries included. |
 | `diagnostics` | `timeout_s` bounds active diagnostic I/O during one uninterrupted status-read recovery. Status requests and polling sleeps do not spend it; each lookup also respects the recovery and client-wait deadlines. A successful status read resets the diagnostic budget. `request_timeout_s` bounds each diagnostic request; `poll_interval_s` controls diagnostic polling. Recognized control-plane lifecycle reports can confirm OOM; `inspect_oom` enables a deployment-specific fallback and defaults to `false`. See [OOM evidence](./opensandbox-debugging#the-whole-sandbox-died). |
@@ -397,16 +399,18 @@ Unknown provider option keys raise `ValueError`; values with the wrong type rais
 
 ## Network Policy
 
-OpenSandbox supports the typed `inherit` rule on every deployment. To enable `no_network`, `model_only`, `model_and_tools`, or `hosts_only`, the deployment operator must confirm that the control plane enforces default-deny policies at the packet level, including for direct IP connections, and that deployment-wide exceptions preserve the requested allowlist. For example, check the control plane's `dns+nft` mode and its egress configuration. After confirming enforcement, set the declaration in the shared provider configuration.
+A sandbox with no `provider_options.network_policy` of its own gets the egress rule `create.network_rule` names, one of the typed rules a server's sandbox block also uses. `model_only`, the default, denies all egress but the hosts of the model servers in the run's config and the hosts in `create.allowed_hosts`, so a harness inside the sandbox reaches the model; a model server on a loopback host is left out, so set `use_absolute_ip=true` for one a sandbox must reach. `no_network` and `hosts_only` allow only `create.allowed_hosts`. `inherit` sends no policy, for deployments that do not configure an egress sidecar or for workloads that require unrestricted egress. A per-sandbox `provider_options.network_policy` (or a typed `network` rule) is used as given. Under the default `model_only`, a server gives a task that declares public internet access an allow-by-default policy, so the task keeps that access; any other `create.network_rule` is the deployment's own choice and applies to such tasks too.
+
+OpenSandbox supports the typed `inherit` rule on every deployment. The restricted rules (`no_network`, `model_only`, `model_and_tools` and `hosts_only`) rely on the control plane enforcing default-deny policies at the packet level, including for direct IP connections, with deployment-wide exceptions that preserve the requested allowlist; check, for example, that the control plane runs in `dns+nft` mode. `networking.enforces_network_policy` records that in Gym and defaults to `true`. On a deployment that does not enforce them, set it to `false`:
 
 ```yaml
 sandbox:
   opensandbox:
     networking:
-      enforces_network_policy: true
+      enforces_network_policy: false
 ```
 
-This setting records the operator's declaration in Gym. The OpenSandbox control plane controls enforcement. With the declaration absent or false, Gym rejects a restricted typed rule during startup (including a dry run) and when its owner builds a sandbox spec. Existing raw `provider_options.network_policy` blocks retain their deployment-specific behavior.
+The OpenSandbox control plane controls enforcement; this setting only records what the operator says of it. With it `false`, Gym rejects a restricted typed rule during startup (including a dry run) and when its owner builds a sandbox spec. The provider's own default rule (`create.network_rule`) and raw `provider_options.network_policy` blocks are sent either way.
 
 A server that owns its sandboxes through `self.sandboxes` sets the typed `network` rule in its sandbox block instead, which becomes this policy (see [Network Rule](/infrastructure/sandbox#network-rule)). `provider_options.network_policy` is the sandbox's egress policy: a `defaultAction` (`allow` or `deny`) and ordered `egress` rules of `{action, target}`, where a target is a host name, a `*.domain` wildcard or an IP literal. `restricted_network_policy` in `nemo_gym.utils.network_policy` (also importable from `nemo_gym.agents`) builds one from endpoint URLs. A harness that creates its own sandbox applies its `network_access` setting with `restrict_sandbox_network` in `nemo_gym.agents.utils.sandbox_network`, which builds that policy for the model and tool endpoints (see [Restrict the egress of an owned sandbox](/main/agent-server/add-or-update-a-harness#restrict-the-egress-of-an-owned-sandbox)). A resources server that lends a sandbox with `LentSandboxes` passes `network_access="model_only"` and `model_server`, and each lent sandbox then reaches only that model server's host. With `network_access="model_and_tools"` and `tool_servers` (the servers whose tools the harness calls over MCP, such as the resources server itself), it also reaches their hosts; the Harbor environment server's `phase_network_policy` (`environment_servers/harbor/network_policy.py`) builds one from a Harbor phase's `network_mode` and `allowed_hosts`.
 
@@ -493,7 +497,7 @@ SandboxSpec(
   `http://tools:8080`. Pass the port when the sidecar declares several. Take the URL from this call instead of
   writing a host name into a task: a provider whose sidecars share the sandbox's loopback answers with a loopback
   address. The URL is for code inside the main sandbox and does not resolve on the Gym host.
-- Each sandbox reaches only what it was granted. When the main sandbox has an [egress policy](#network-policy):
+- Each sandbox reaches only what it was granted. Because `create.network_rule` defaults to `model_only` (unless set to `inherit`), the main sandbox has an [egress policy](#network-policy) by default:
   - A sidecar whose `provider_options` name no `network_policy` gets a deny-by-default policy with no rules. It does
     not inherit the main sandbox's grants, so a tool sidecar does not reach the Model Server. Give a sidecar its own
     policy to let it reach its own hosts:
@@ -541,6 +545,8 @@ SandboxSpec(
   finds new, stdout and stderr together, and the rest once the command has ended, also past the amount execd returns
   in one read. An exception that `on_stdout` raises ends the forwarding and is raised to the caller unchanged once the
   command has ended; with `operations.background_exec` the command is interrupted first.
+- `sandbox.sidecar(name).upload(local, remote)` and `.download(remote, local)` move one file through the sidecar's
+  own file API, as they do for the main sandbox.
 - A snapshot covers the main sandbox only. A sandbox created from a snapshot gets new sidecars from their images.
   A checkpoint therefore keeps each sidecar's spec, its `image_auth` included, in plain text in its state; give a
   sidecar's registry credentials through [`images.auth`](#image-policy-and-setup-commands) to keep them out of it.
