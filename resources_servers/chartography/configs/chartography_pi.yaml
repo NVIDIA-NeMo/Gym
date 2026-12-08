@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Chartography under Pi: the resources server, lent sandbox and judge of the OpenCode setting
+# (chartography_opencode.yaml), with Pi as the harness behind its own Environment Server. The rows are the same:
+# the Pi agent writes the chart, a prompt image, into the sandbox and attaches it, as the OpenCode agent does.
+#
+# Needs what chartography_opencode.yaml needs, and a sandbox image that also holds the Pi runtime (README.md, "Pi"):
+# the lent sandbox reaches only the policy model, so it cannot download Pi.
+config_paths:
+  - resources_servers/chartography/configs/chartography_opencode.yaml
+  - responses_api_agents/pi_agent/configs/pi_agent.yaml
+
+chartography_pi_agent:
+  _inherit_from: pi_agent
+  responses_api_agents:
+    pi_agent:
+      host: 127.0.0.1
+      resources_server: null
+      # The limits of the OpenCode setting: as many runs at once as the Environment Server admits, 1800 s per task,
+      # the same context window and output cap, and no compaction.
+      concurrency: 64
+      timeout: 1800
+      max_output_tokens: 32768
+      context_window: 131072
+      auto_compaction: false
+      image_input: true
+      # The sandbox image's Pi runtime. Required: without it Pi would try to download one, which the sandbox cannot.
+      sandbox_runtime_dir: ???
+
+chartography_pi_environment_server:
+  _copy: chartography_opencode_environment_server
+  environment_servers:
+    single_agent_turn_legacy:
+      agent_server: {type: responses_api_agents, name: chartography_pi_agent}
+
+# Collation stamps each row with the instance that declares its dataset, and an Environment Server takes only rows of
+# its own resources server, agent or itself. So here the example rows are declared on the resources server both
+# pairings share instead of on the OpenCode agent: one copy of each task, runnable under either agent. Without
+# --agent they still go to OpenCode, the only agent whose own resources_server names this server.
+chartography_opencode_agent:
+  responses_api_agents:
+    opencode_agent:
+      datasets: []
+
+chartography_opencode:
+  resources_servers:
+    chartography:
+      # As in chartography_opencode.yaml: the config hook wants the key in every resources server block.
+      verified: false
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/chartography/data/example.jsonl
+        num_repeats: 1
+        license: Apache 2.0

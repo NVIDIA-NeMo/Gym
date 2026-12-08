@@ -60,6 +60,7 @@ if __package__:
         BackendTransportError,
         EnvironmentDestroyedError,
         MCPAtlasBackend,
+        ProgramDeadlineExceededError,
         ToolOutcome,
         backend_task,
     )
@@ -76,6 +77,7 @@ else:
         BackendTransportError,
         EnvironmentDestroyedError,
         MCPAtlasBackend,
+        ProgramDeadlineExceededError,
         ToolOutcome,
         backend_task,
     )
@@ -92,7 +94,7 @@ EMPTY_RESULT = "success"
 # service_errors but scored: the model's own program or command ended the environment.
 HARD_FAILURES = ("session_lost", "sandbox_start_failed", "sandbox_unreachable", "tools_missing")
 SOFT_FAILURES = ("service_error", "tool_timeout")
-SCORED_FAILURES = ("environment_destroyed",)
+SCORED_FAILURES = ("environment_destroyed", "program_deadline_exceeded")
 
 
 class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
@@ -119,9 +121,9 @@ class MCPAtlasResourcesServerConfig(BaseResourcesServerConfig):
     sandbox_startup_timeout_s: PositiveFloat = 600
     sandbox_ttl_s: PositiveFloat = 3600
     sandbox_scratch_root: str | None = None
-    # Give a tool response the upstream driver's 1800 s task budget plus transport headroom.
-    # This is a bridge deadline, not a claim about every installed tool's execution limit.
-    tool_call_timeout_s: PositiveFloat = 1860
+    # The upstream harness's per-call deadline (toolCallTimeoutMs, 60 s). The tools set none of their own:
+    # a program that never ends, for example one that waits on its standard input, holds the call until this.
+    tool_call_timeout_s: PositiveFloat = 60
     max_tool_calls: PositiveInt = 100
     judge_model_server: ModelServerRef
     judge_max_tokens: PositiveInt | None = None
@@ -415,6 +417,11 @@ class MCPAtlasResourcesServer(SimpleResourcesServer):
                     return "Error: the session was closed during this tool call"
                 call.cancel()
                 raise
+            except ProgramDeadlineExceededError as exc:
+                # The model's own program outran the deadline in a working environment; the rollout is scored.
+                rollout.failures.append(("program_deadline_exceeded", f"{tool_name}: {exc}"))
+                # The text upstream's harness feeds back, so the model can go on.
+                return f"Tool call timed out after {self.config.tool_call_timeout_s:g}s"
             except asyncio.TimeoutError:
                 # This is an HTTP/provider deadline, not evidence that model-written code timed out.
                 rollout.failures.append(("sandbox_unreachable", f"{tool_name}: transport timeout"))

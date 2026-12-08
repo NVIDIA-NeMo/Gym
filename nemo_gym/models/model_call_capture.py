@@ -555,20 +555,21 @@ class CaptureStore:
         for marker in stale:
             Path(marker).unlink(missing_ok=True)
 
-    def delete(self, rollout_id: str) -> None:
+    def delete(self, rollout_id: str, *, blobs: bool = True) -> None:
         """Remove a rollout's capture file, its incomplete marker, its claims file and its blobs, whatever they hold.
 
         The blobs stay while a reader still reads any capture of the rollout, this one or one it replaced: an open
         file keeps its lines, but a delta line read later needs its blobs. Nothing waits for that reader; blobs are
         written once under their digest, so a capture written again for the rollout reuses them, and a later deletion
-        removes them once no reader holds them. Earlier Gym versions' per-call pending markers stay:
+        removes them once no reader holds them. ``blobs=False`` keeps the blob directory in any case, so rows that
+        reference their media there still restore. Earlier Gym versions' per-call pending markers stay:
         ``remove_pending_markers`` removes them in one listing.
         """
         with self._blobs_removable(rollout_id, 0) as removable:
             self.path_for(rollout_id).unlink(missing_ok=True)
             self.incomplete_path_for(rollout_id).unlink(missing_ok=True)
             self.delete_claims(rollout_id)
-            if removable:
+            if blobs and removable:
                 shutil.rmtree(self.blob_dir_for(rollout_id), ignore_errors=True)
 
     @contextmanager

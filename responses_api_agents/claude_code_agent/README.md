@@ -459,7 +459,8 @@ container runs it, for benchmarks that grade such a harness.
   claude-code agent pipes it, instead of as an argument. It then never appears on a command line that an
   agent's `pkill -f <word from its task>` could match.
 - `reasoning_effort`: passed to `--effort` (`low`, `medium`, `high`, `xhigh` or `max`), as Harbor passes
-  its reasoning effort.
+  its reasoning effort. Claude Code states the effort in each model request. A Gym model server passes it on
+  to its backend only with `forward_anthropic_reasoning_effort: true`, and drops it otherwise.
 - `max_output_tokens`: the per-call output cap, as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (null keeps the CLI's
   default).
 - `extra_env`: further client environment, e.g. `{API_TIMEOUT_MS: "3600000", CLAUDE_CODE_AUTO_COMPACT_WINDOW:
@@ -469,9 +470,9 @@ container runs it, for benchmarks that grade such a harness.
   (`CLAUDE_CONFIG_DIR/projects`: one JSONL file for each session and for each subagent, with per-call token
   counts and timestamps, also for a run stopped at its time limit) to `<sandbox_logs_dir>/sessions/projects`
   before the session directory is removed, as Harbor does with `/logs/agent`. The copy runs under `timeout`,
-  which the sandbox image must provide and which ends the copy in the sandbox at its limit. The limit counts
-  from when the sandbox starts the copy, so a copy that starts late and runs to its limit can end after the
-  session closes. Only the agent server logs a copy that fails. Default `null` (not copied).
+  which the sandbox image must provide. For the copy's time limit and for where a failed copy is recorded, see
+  [Keep harness records in a sandbox log directory](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#keep-harness-records-in-a-sandbox-log-directory).
+  Default `null` (not copied).
 - `allow_root_workdir` (sandbox sessions): accept a task working directory of `/` (images without a
   `WORKDIR`); the runtime and session files stay under `/tmp`, as a harness's own files do there.
 - `harbor_system_dependencies` (sandbox sessions): before installing Claude Code, run Harbor 0.24's
