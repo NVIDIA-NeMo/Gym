@@ -20,7 +20,7 @@ import pytest
 
 from nemo_gym.agents import REQUEST_GZIP_SCRIPT
 from responses_api_agents.codex_agent.sandbox import LAUNCHER_FILE
-from responses_api_agents.codex_agent.tests.served_response_cases import CASES, COMPLETED, CREATED, chunkings
+from tests.helpers.codex_served_responses import CASES, COMPLETED, CREATED, chunkings
 
 
 LAUNCHER = Path(__file__).parents[1] / LAUNCHER_FILE

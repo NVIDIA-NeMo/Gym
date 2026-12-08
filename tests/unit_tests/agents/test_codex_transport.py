@@ -1,19 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+"""The Codex agent's local request forwarder. Core tests import it (the failure-report relay test), so its tests
+run in the core suite, where its coverage is counted."""
 
+import asyncio
 import json
 import socket
 
 import pytest
 from aiohttp import web
 
-from nemo_gym.client import get_global_aiohttp_client, request
-from responses_api_agents.codex_agent.tests.served_response_cases import CASES, COMPLETED, CREATED, chunkings
+from nemo_gym.client.http_client import get_global_aiohttp_client, request
 from responses_api_agents.codex_agent.transport import (
     ServedResponseReader,
     rate_limit_proxy,
     served_terminal_response_id,
 )
+from tests.helpers.codex_served_responses import CASES, COMPLETED, CREATED, chunkings
 
 
 @pytest.mark.parametrize("statuses", [(429, 429, 200), (429, 429, 429), (400,), (500,)])
@@ -144,3 +147,62 @@ async def test_proxy_records_each_relayed_response_when_asked(record, monkeypatc
         assert served_terminal_response_id(attempts, "owner") == "resp_1"
     else:
         assert attempts is None
+
+
+async def _relay_once(monkeypatch, upstream, payload: bytes, **proxy_kwargs) -> int:
+    """POST `payload` through the forwarder to an aiohttp `upstream` handler; return the relayed status."""
+    monkeypatch.setattr("nemo_gym.client.http_client.get_global_config_dict", lambda **kwargs: {})
+    monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT", None)
+    app = web.Application()
+    app.router.add_post("/responses", upstream)
+    runner = web.AppRunner(app)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        await runner.setup()
+        try:
+            await web.SockSite(runner, sock).start()
+            async with rate_limit_proxy(f"http://127.0.0.1:{sock.getsockname()[1]}", "owner", **proxy_kwargs) as url:
+                response = await request("POST", f"{url}/responses", data=payload)
+                try:
+                    await response.read()
+                    return response.status
+                finally:
+                    response.release()
+        finally:
+            await runner.cleanup()
+            await get_global_aiohttp_client().close()
+
+
+@pytest.mark.parametrize(
+    ("metadata", "scope"),
+    [
+        ({"session_id": "root", "thread_id": "root"}, "owner"),
+        ({"session_id": "root", "thread_id": "child"}, "owner.child"),
+        ({"session_id": "root"}, "owner.unattributed"),
+        ({"session_id": "root", "thread_id": ""}, "owner.unattributed"),
+    ],
+)
+async def test_capture_scope_follows_the_codex_thread(metadata, scope, monkeypatch) -> None:
+    seen = []
+
+    async def upstream(incoming):
+        seen.append(incoming.headers["x-session-id"])
+        return web.Response(status=200, body=b"")
+
+    payload = json.dumps({"client_metadata": metadata}).encode()
+    assert await _relay_once(monkeypatch, upstream, payload) == 200
+    assert seen == [scope]
+
+
+async def test_an_unreadable_retry_after_backs_off_exponentially(monkeypatch) -> None:
+    statuses = [429, 200]
+
+    async def upstream(incoming):
+        status = statuses.pop(0)
+        return web.Response(status=status, body=b"", headers={"Retry-After": "soon"} if status == 429 else {})
+
+    started = asyncio.get_running_loop().time()
+    assert await _relay_once(monkeypatch, upstream, b"{}", max_retries=1) == 200
+    # The first retry waits 2**0 seconds when Retry-After is not a number.
+    assert asyncio.get_running_loop().time() - started >= 0.9
+    assert statuses == []
