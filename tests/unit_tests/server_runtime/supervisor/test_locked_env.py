@@ -449,7 +449,8 @@ def test_environment_servers_retain_locked_local_gym_dependencies() -> None:
         assert not (project / "requirements.txt").exists()
         packages = {package["name"]: package for package in lock["package"]}
         component = packages[manifest["project"]["name"]]
-        assert component["source"] == {"virtual": "."}
+        packaged = manifest["tool"]["uv"].get("package", "build-system" in manifest)
+        assert component["source"] == {("editable" if packaged else "virtual"): "."}
         gym = next(dependency for dependency in component["dependencies"] if dependency["name"] == "nemo-gym")
         assert "dev" in gym["extra"]
         if project.name in ("harbor", "swe_together"):
