@@ -93,11 +93,11 @@ gym env start \
 ```
 
 A deployment without such a mount can have the resources server copy the binary into each agent sandbox instead,
-with `agent_runtime_paths` (see [Run other harnesses](#run-other-harnesses)); the agent then pins the copy:
+with `agent_runtime_path` (see [Run other harnesses](#run-other-harnesses)); the agent then pins the copy:
 
 ```bash
-  ++deepswe_opencode_resources_server.resources_servers.deepswe.agent_runtime_paths.opencode=/path/to/opencode-linux-x64 \
-  ++deepswe_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_path=/tmp/nemo-gym-deepswe/opencode \
+  ++deepswe_opencode_resources_server.resources_servers.deepswe.agent_runtime_path=/path/to/opencode-linux-x64 \
+  ++deepswe_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_path=/tmp/nemo-gym-deepswe/runtime \
   ++deepswe_opencode_agent.responses_api_agents.opencode_agent.sandbox_executable_sha256=<sha256>
 ```
 
@@ -186,35 +186,45 @@ preset binds its own resources server, agent and `single_agent_turn_legacy` Envi
 (`deepswe_<harness>_*`), narrows that resources server's `allowed_agents` to its harness, and lets the agent sandbox
 reach the policy model server's host (`sandbox_model_server`) and nothing else. Each harness keeps the three-hour agent
 budget and the 18,000-second episode bound of the OpenCode benchmark. Every harness calls the model server from inside
-the agent sandbox, so launch Gym with `++use_absolute_ip=true`; the presets leave it out because a top-level key
-applies to every server of the run, including other benchmarks composed with them.
+the agent sandbox, so launch Gym with `++use_absolute_ip=true '++absolute_ip_server_types=[responses_api_models]'`:
+the model servers take the host's reachable address, and every other server, the head server included, stays on
+loopback. The presets leave both out because a top-level key applies to every server of the run, including other
+benchmarks composed with them.
 
 Select a harness with its preset (`--benchmark deepswe/<harness>`), not with `--agent-type` on the OpenCode benchmark.
 These harnesses are session agents, which run only where a config binds them, and the preset also sets the harness's
 runtime, budget and concurrency for DeepSWE.
 
+To run `deepswe/opencode` in the same batch as another preset, add `++environment_routing_mode=agent`, or run the
+presets separately. `deepswe/opencode` sets `environment_routing_mode: taskset`, which refuses the other presets'
+rows: they carry no taskset and reach their Environment Server through their agent. With `agent`, the OpenCode rows
+still follow their taskset route and the other rows follow their agents.
+
 The agent sandbox cannot download a harness runtime, so each config gets one in without network:
 
 | Config (`--benchmark`) | Runtime in the agent sandbox | What to provide |
 | --- | --- | --- |
-| `deepswe/opencode` | The OpenCode binary (`sandbox_executable_path`) | A mounted copy, or `agent_runtime_paths.opencode` (above) |
+| `deepswe/opencode` | The OpenCode binary (`sandbox_executable_path`) | A mounted copy, or `agent_runtime_path` (above) |
 | `deepswe/openclaw` | Node and OpenClaw, uploaded by the Agent Server host (`sandbox_runtime_upload`) | Nothing; the host needs HTTPS access until its cache is warm (above) |
 | `deepswe/pi`, `deepswe/codex` | Node and the harness package (`sandbox_runtime_dir`) | `DEEPSWE_PI_RUNTIME`, `DEEPSWE_CODEX_RUNTIME` |
 
-`agent_runtime_paths` maps a name to a file or directory on the resources server's host. The resources server copies
-each into every agent sandbox, after ripgrep and before the agent session starts: a file to
-`/tmp/nemo-gym-deepswe/<name>` as an executable, a directory's contents into `/tmp/nemo-gym-deepswe/<name>/`. It packs
-a directory once at startup and sends it as one gzip tar, which the sandbox's `tar` unpacks. A name left unset or
-blank (the environment variable is missing or empty), a path that does not exist, a directory that holds the Gym
-checkout or the DeepSWE tasks, or a file or directory inside the tasks stops the server at startup. The harness then checks what it finds there against its
+`agent_runtime_path` is a file or directory on the resources server's host. The resources server copies it into
+every agent sandbox at `/tmp/nemo-gym-deepswe/runtime`, after ripgrep and before the agent session starts: a file as
+an executable, a directory's contents into that directory. It packs a directory once at startup and sends it as one
+gzip tar, which the sandbox's `tar` unpacks. A blank path (the Pi or Codex preset with its environment variable unset
+or empty), a path that does not exist, a directory that holds the Gym checkout or the DeepSWE tasks, or a file or
+directory inside the tasks stops the server at startup. The harness then checks what it finds there against its
 pinned version and refuses the seed otherwise.
 
 Build a Node runtime with the harness's own installer on an x86_64 Linux host with network, at the version the
-benchmark pins and at the path it will have in the sandbox:
+benchmark pins and at the path it will have in the sandbox. Both runtimes have that path, so move each away once it is
+built:
 
 ```bash
-bash responses_api_agents/pi_agent/install_pi_runtime.sh /tmp/nemo-gym-deepswe/pi 1.5.2
-bash responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/nemo-gym-deepswe/codex 0.144.4
+bash responses_api_agents/pi_agent/install_pi_runtime.sh /tmp/nemo-gym-deepswe/runtime 1.5.2
+mv /tmp/nemo-gym-deepswe/runtime /path/to/pi-runtime
+bash responses_api_agents/codex_agent/install_codex_runtime.sh /tmp/nemo-gym-deepswe/runtime 0.144.4
+mv /tmp/nemo-gym-deepswe/runtime /path/to/codex-runtime
 ```
 
 The task images are Debian with glibc, so a runtime built on a glibc host runs there. One way to get such a host is
@@ -229,7 +239,7 @@ export DEEPSWE_PI_RUNTIME=/path/to/pi-runtime
 gym eval run --benchmark deepswe/pi --split benchmark \
   --config nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml \
   --config responses_api_models/vllm_model/configs/vllm_model.yaml \
-  -o results/deepswe-pi/rollouts.jsonl ++use_absolute_ip=true \
+  -o results/deepswe-pi/rollouts.jsonl ++use_absolute_ip=true '++absolute_ip_server_types=[responses_api_models]' \
   ++policy_model.responses_api_models.vllm_model.propagate_context_overflow_errors=true
 ```
 

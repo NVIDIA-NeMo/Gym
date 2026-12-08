@@ -77,10 +77,10 @@ def _config(
     agent_policy: dict | None = None,
     verification_policy: dict | None = None,
     classification: dict | None = None,
-    agent_runtime_paths: dict | None = None,
+    agent_runtime_path: Path | str | None = None,
 ) -> DeepSWEResourcesServerConfig:
     return DeepSWEResourcesServerConfig(
-        **({"agent_runtime_paths": agent_runtime_paths} if agent_runtime_paths is not None else {}),
+        **({"agent_runtime_path": agent_runtime_path} if agent_runtime_path is not None else {}),
         host="0.0.0.0",
         port=8080,
         entrypoint="",
@@ -1899,9 +1899,9 @@ async def _run_agent_setup(server: DeepSWEResourcesServer, sandbox: AsyncMock, m
 async def test_a_runtime_directory_is_packed_once_and_unpacked_into_the_agent_sandbox(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
-    runtime = _node_runtime(tmp_path / "openclaw-runtime")
+    runtime = _node_runtime(tmp_path / "pi-runtime")
     server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False, agent_runtime_paths={"openclaw": runtime}),
+        config=_config(task_assets, golden=False, agent_runtime_path=runtime),
         server_client=MagicMock(spec=ServerClient),
     )
     sandbox = AsyncMock()
@@ -1910,8 +1910,8 @@ async def test_a_runtime_directory_is_packed_once_and_unpacked_into_the_agent_sa
     await _run_agent_setup(server, sandbox, monkeypatch)
 
     archive, remote = sandbox.upload.await_args.args
-    assert archive.name == "openclaw.tar.gz" and not archive.is_relative_to(runtime)
-    assert re.fullmatch(r"/tmp/nemo-gym-deepswe/\.openclaw-[0-9a-f]{32}", remote)
+    assert archive.name == "runtime.tar.gz" and not archive.is_relative_to(runtime)
+    assert re.fullmatch(r"/tmp/nemo-gym-deepswe/\.runtime-[0-9a-f]{32}", remote)
     with tarfile.open(archive) as tar:
         members = {member.name: member for member in tar.getmembers()}
     assert members["./node/bin/node"].mode & 0o777 == 0o755
@@ -1920,7 +1920,7 @@ async def test_a_runtime_directory_is_packed_once_and_unpacked_into_the_agent_sa
     unpacked = f"{remote}.d"
     assert sandbox.exec.await_args == call(
         f"(mkdir -- {unpacked} && tar -xzf {remote} -C {unpacked} && chmod 0755 /tmp/nemo-gym-deepswe {unpacked}"
-        f" && mv -f -- {unpacked} /tmp/nemo-gym-deepswe/openclaw); status=$?; rm -rf -- {remote} {unpacked};"
+        f" && mv -f -- {unpacked} /tmp/nemo-gym-deepswe/runtime); status=$?; rm -rf -- {remote} {unpacked};"
         " exit $status",
         timeout_s=300,
     )
@@ -1939,7 +1939,7 @@ async def test_a_runtime_file_is_published_as_an_executable_after_ripgrep(
     ripgrep.write_bytes(b"rg")
     opencode = tmp_path / "opencode-linux-x64"
     opencode.write_bytes(b"opencode")
-    config = _config(task_assets, golden=False, agent_runtime_paths={"opencode": opencode})
+    config = _config(task_assets, golden=False, agent_runtime_path=opencode)
     config.agent_ripgrep_path = ripgrep
     server = DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
     sandbox = AsyncMock()
@@ -1949,9 +1949,9 @@ async def test_a_runtime_file_is_published_as_an_executable_after_ripgrep(
 
     (rg_source, rg_remote), (source, remote) = [upload.args for upload in sandbox.upload.await_args_list]
     assert (rg_source, source) == (ripgrep, opencode)
-    assert re.fullmatch(r"/tmp/nemo-gym-deepswe/\.opencode-[0-9a-f]{32}", remote)
+    assert re.fullmatch(r"/tmp/nemo-gym-deepswe/\.runtime-[0-9a-f]{32}", remote)
     assert sandbox.exec.await_args == call(
-        f"chmod 0755 /tmp/nemo-gym-deepswe {remote} && mv -f -- {remote} /tmp/nemo-gym-deepswe/opencode",
+        f"chmod 0755 /tmp/nemo-gym-deepswe {remote} && mv -f -- {remote} /tmp/nemo-gym-deepswe/runtime",
         timeout_s=60,
     )
 
@@ -1978,20 +1978,20 @@ async def test_the_unpacked_runtime_keeps_its_tree_and_the_archive_is_removed(
     runtime_dir = tmp_path / "sandbox-runtimes"
     monkeypatch.setattr(app_module, "AGENT_RUNTIME_DIR", str(runtime_dir))
     server = DeepSWEResourcesServer(
-        config=_config(task_assets, golden=False, agent_runtime_paths={"openclaw": runtime}),
+        config=_config(task_assets, golden=False, agent_runtime_path=runtime),
         server_client=MagicMock(spec=ServerClient),
     )
     sandbox = _LocalShellSandbox()
-    archive, unpack = server._agent_runtimes["openclaw"]
+    archive, unpack = server._agent_runtime
 
-    await server._stage_agent_file(sandbox, archive, name="openclaw", label="agent runtime openclaw", unpack=unpack)
+    await server._stage_agent_file(sandbox, archive, name="runtime", label="agent runtime", unpack=unpack)
 
-    staged = runtime_dir / "openclaw"
+    staged = runtime_dir / "runtime"
     assert (staged / "node" / "bin" / "node").read_bytes() == b"#!/bin/sh\necho node\n"
     assert (staged / "node" / "bin" / "node").stat().st_mode & 0o777 == 0o755
     assert (staged / "openclaw" / "node").is_symlink()
     assert subprocess.run([staged / "openclaw" / "node"], capture_output=True, text=True).stdout == "node\n"
-    assert sorted(path.name for path in runtime_dir.iterdir()) == ["openclaw"]
+    assert sorted(path.name for path in runtime_dir.iterdir()) == ["runtime"]
 
 
 async def test_a_runtime_that_does_not_unpack_fails_setup_and_leaves_nothing(
@@ -2005,8 +2005,10 @@ async def test_a_runtime_that_does_not_unpack_fails_setup_and_leaves_nothing(
     corrupt = tmp_path / "pi.tar.gz"
     corrupt.write_bytes(b"not a gzip tar")
 
-    with pytest.raises(RuntimeError, match="DeepSWE could not stage agent runtime pi: return_code="):
-        await server._stage_agent_file(_LocalShellSandbox(), corrupt, name="pi", label="agent runtime pi", unpack=True)
+    with pytest.raises(RuntimeError, match="DeepSWE could not stage agent runtime: return_code="):
+        await server._stage_agent_file(
+            _LocalShellSandbox(), corrupt, name="runtime", label="agent runtime", unpack=True
+        )
 
     # Neither the uploaded archive nor the partial unpacking is left, and nothing is published.
     assert list(runtime_dir.iterdir()) == []
@@ -2016,9 +2018,7 @@ async def test_the_verifier_sandbox_gets_no_agent_runtime(
     task_assets: Path, tmp_path: Path, monkeypatch: MonkeyPatch
 ) -> None:
     server = DeepSWEResourcesServer(
-        config=_config(
-            task_assets, golden=False, agent_runtime_paths={"codex": _node_runtime(tmp_path / "codex-runtime")}
-        ),
+        config=_config(task_assets, golden=False, agent_runtime_path=_node_runtime(tmp_path / "codex-runtime")),
         server_client=MagicMock(spec=ServerClient),
     )
     sandbox = AsyncMock()
@@ -2031,45 +2031,47 @@ async def test_the_verifier_sandbox_gets_no_agent_runtime(
     sandbox.upload.assert_not_awaited()
 
 
-def test_an_unset_or_missing_agent_runtime_refuses_to_start_the_server(task_assets: Path, tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match=re.escape("agent_runtime_paths.pi is not set")):
+def test_a_missing_agent_runtime_refuses_to_start_the_server(task_assets: Path, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"agent_runtime_path is missing: {tmp_path / 'absent'}")):
         DeepSWEResourcesServer(
-            config=_config(task_assets, agent_runtime_paths={"pi": None}), server_client=MagicMock(spec=ServerClient)
-        )
-    with pytest.raises(ValueError, match=re.escape(f"agent_runtime_paths.pi is missing: {tmp_path / 'absent'}")):
-        DeepSWEResourcesServer(
-            config=_config(task_assets, agent_runtime_paths={"pi": tmp_path / "absent"}),
+            config=_config(task_assets, agent_runtime_path=tmp_path / "absent"),
             server_client=MagicMock(spec=ServerClient),
         )
 
 
-@pytest.mark.parametrize("blank", ["", "  "])
-def test_a_blank_agent_runtime_path_is_unset_and_nothing_is_packed(
-    task_assets: Path, monkeypatch: MonkeyPatch, blank: str
-) -> None:
-    # An exported but empty DEEPSWE_PI_RUNTIME composes to "", which as a Path is "." and resolves to the Gym checkout.
+def test_without_an_agent_runtime_nothing_is_packed(task_assets: Path, monkeypatch: MonkeyPatch) -> None:
     pack = MagicMock()
     monkeypatch.setattr(app_module, "_pack_runtime_directory", pack)
-    config = _config(task_assets, agent_runtime_paths={"pi": blank})
-    assert config.agent_runtime_paths == {"pi": None}
-    with pytest.raises(ValueError, match=re.escape("agent_runtime_paths.pi is not set")):
-        DeepSWEResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+    server = DeepSWEResourcesServer(config=_config(task_assets), server_client=MagicMock(spec=ServerClient))
+    assert server._agent_runtime is None
     pack.assert_not_called()
 
 
-def test_an_empty_runtime_variable_leaves_the_preset_runtime_unset(
-    task_assets: Path, monkeypatch: MonkeyPatch
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_a_blank_agent_runtime_path_refuses_to_start(task_assets: Path, blank: str) -> None:
+    # As a Path, "" is "." and resolves to the Gym checkout.
+    with pytest.raises(ValueError, match=re.escape("agent_runtime_path is blank")):
+        _config(task_assets, agent_runtime_path=blank)
+
+
+@pytest.mark.parametrize("variable", [None, ""])
+def test_an_unset_or_empty_runtime_variable_stops_the_preset_server(
+    task_assets: Path, monkeypatch: MonkeyPatch, variable: str | None
 ) -> None:
-    monkeypatch.setenv("DEEPSWE_PI_RUNTIME", "")
+    if variable is None:
+        monkeypatch.delenv("DEEPSWE_PI_RUNTIME", raising=False)
+    else:
+        monkeypatch.setenv("DEEPSWE_PI_RUNTIME", variable)
     recipe = OmegaConf.load(_DEEPSWE_BENCHMARKS / "pi.yaml")
     initial = OmegaConf.merge(recipe, GlobalConfigDictParserConfig.NO_MODEL_GLOBAL_CONFIG_DICT)
     composed = OmegaConf.to_container(
         GlobalConfigDictParser().parse_no_environment(initial_global_config_dict=initial), resolve=True
     )
-    paths = composed["deepswe_pi_resources_server"]["resources_servers"]["deepswe"]["agent_runtime_paths"]
+    path = composed["deepswe_pi_resources_server"]["resources_servers"]["deepswe"]["agent_runtime_path"]
 
-    assert paths == {"pi": ""}
-    assert _config(task_assets, agent_runtime_paths=paths).agent_runtime_paths == {"pi": None}
+    assert path == ""
+    with pytest.raises(ValueError, match=re.escape("agent_runtime_path is blank")):
+        _config(task_assets, agent_runtime_path=path)
 
 
 @pytest.mark.parametrize("held", ["gym checkout", "filesystem root", "tasks", "tasks parent"])
@@ -2086,10 +2088,10 @@ def test_an_agent_runtime_holding_the_checkout_or_the_tasks_refuses_to_start(
         "tasks": task_assets,
         "tasks parent": task_assets.parent,
     }[held]
-    refused = r"agent_runtime_paths\.pi is .*, which holds the (Gym repository|DeepSWE tasks)"
+    refused = r"agent_runtime_path is .*, which holds the (Gym repository|DeepSWE tasks)"
     with pytest.raises(ValueError, match=refused):
         DeepSWEResourcesServer(
-            config=_config(task_assets, agent_runtime_paths={"pi": runtime}),
+            config=_config(task_assets, agent_runtime_path=runtime),
             server_client=MagicMock(spec=ServerClient),
         )
     pack.assert_not_called()
@@ -2106,18 +2108,12 @@ def test_an_agent_runtime_inside_the_tasks_refuses_to_start(
     link = tmp_path / "runtime-link"
     link.symlink_to(task / "solution", target_is_directory=True)
     runtime = {"task file": task / "task.toml", "task directory": task / "tests", "link into the tasks": link}[inside]
-    with pytest.raises(ValueError, match=r"agent_runtime_paths\.pi is .*, which is inside the DeepSWE tasks"):
+    with pytest.raises(ValueError, match=r"agent_runtime_path is .*, which is inside the DeepSWE tasks"):
         DeepSWEResourcesServer(
-            config=_config(task_assets, agent_runtime_paths={"pi": runtime}),
+            config=_config(task_assets, agent_runtime_path=runtime),
             server_client=MagicMock(spec=ServerClient),
         )
     pack.assert_not_called()
-
-
-@pytest.mark.parametrize("name", ["rg", "", ".hidden", "-flag", "a/b", "..", "pi runtime"])
-def test_an_agent_runtime_name_is_one_plain_path_component(task_assets: Path, tmp_path: Path, name: str) -> None:
-    with pytest.raises(ValueError, match="must be one path component"):
-        _config(task_assets, agent_runtime_paths={name: tmp_path})
 
 
 _DEEPSWE_BENCHMARKS = Path(__file__).resolve().parents[3] / "benchmarks" / "deepswe"
@@ -2146,8 +2142,9 @@ def test_each_harness_recipe_binds_its_own_deepswe_instances(harness: str, agent
     assert agent["datasets"] == [
         {key: value for key, value in dataset.items() if key != "taskset"} for dataset in opencode_datasets
     ]
-    assert list(resources["agent_runtime_paths"]) == [harness]
-    assert agent["sandbox_runtime_dir"] == f"{app_module.AGENT_RUNTIME_DIR}/{harness}"
+    # One runtime, staged at the fixed path the harness runs it from.
+    assert resources["agent_runtime_path"] == f'${{oc.env:DEEPSWE_{harness.upper()}_RUNTIME,""}}'
+    assert agent["sandbox_runtime_dir"] == app_module.AGENT_RUNTIME
 
 
 def test_every_harness_preset_is_allowed_and_shares_the_one_deepswe_manifest() -> None:

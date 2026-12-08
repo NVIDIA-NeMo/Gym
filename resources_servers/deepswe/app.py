@@ -15,13 +15,11 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 import shlex
 import sys
 import tarfile
 import tempfile
 import uuid
-from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from math import ceil
@@ -99,12 +97,11 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 NEMO_GYM_ROOT = PACKAGE_DIR.parents[1]
 # The task repository in every DeepSWE image; the agent works and commits here.
 AGENT_WORKDIR = "/app"
-# Where agent_ripgrep_path and agent_runtime_paths land in the agent sandbox, readable and executable by every user.
+# Where agent_ripgrep_path and agent_runtime_path land in the agent sandbox, readable and executable by every user.
 AGENT_RUNTIME_DIR = "/tmp/nemo-gym-deepswe"
 AGENT_RIPGREP = f"{AGENT_RUNTIME_DIR}/rg"
+AGENT_RUNTIME = f"{AGENT_RUNTIME_DIR}/runtime"
 _AGENT_UPLOAD_MAX_ATTEMPTS = 2
-# An agent_runtime_paths name: one path component under AGENT_RUNTIME_DIR. `rg` belongs to agent_ripgrep_path.
-_AGENT_RUNTIME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 LOGGER = logging.getLogger(__name__)
 
 
@@ -205,12 +202,12 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     # benchmarks/deepswe/opencode.yaml stages OpenCode's ripgrep this way, since the agent sandbox has no network, and
     # opencode_agent checks the copy against its pinned digest.
     agent_ripgrep_path: Path | None = None
-    # Harness runtimes copied into every agent sandbox, by name: a host file lands at AGENT_RUNTIME_DIR/<name> as an
-    # executable, a host directory's contents land in AGENT_RUNTIME_DIR/<name>/ (sent as one gzip tar, packed once at
-    # startup). The agent sandbox has no network, so a harness that downloads its runtime (OpenCode, OpenClaw, Pi,
-    # Codex) cannot install there; point its own setting at the copy instead (`sandbox_executable_path`,
-    # `sandbox_runtime_dir`), and it checks the version it finds. A relative path is under the Gym root.
-    agent_runtime_paths: dict[str, Path | None] = Field(default_factory=dict)
+    # A harness runtime copied into every agent sandbox at AGENT_RUNTIME: a host file as an executable, a host
+    # directory's contents into that directory (sent as one gzip tar, packed once at startup). The agent sandbox has no
+    # network, so a harness that downloads its runtime (OpenCode, Pi, Codex) cannot install there; point its own
+    # setting at the copy instead (`sandbox_executable_path`, `sandbox_runtime_dir`), and it checks the version it
+    # finds. A relative path is under the Gym root.
+    agent_runtime_path: Path | None = None
 
     logs_dir: Path = Path("resources_servers/deepswe/logs")
     clear_verifier_logs: bool = False
@@ -221,25 +218,16 @@ class DeepSWEResourcesServerConfig(BaseResourcesServerConfig):
     # test script leaves no verdict every time, so after the bound the outcome stays masked as before.
     inconclusive_verification_retries: int = Field(default=2, ge=0)
 
-    @field_validator("agent_runtime_paths", mode="before")
+    @field_validator("agent_runtime_path", mode="before")
     @classmethod
-    def treat_blank_runtime_paths_as_unset(cls, paths: object) -> object:
-        """A blank path (an exported but empty DEEPSWE_PI_RUNTIME) is unset; as a Path it would be the Gym root."""
-        if isinstance(paths, Mapping):
-            return {name: None if isinstance(path, str) and not path.strip() else path for name, path in paths.items()}
-        return paths
-
-    @field_validator("agent_runtime_paths")
-    @classmethod
-    def require_plain_runtime_names(cls, paths: dict[str, Path | None]) -> dict[str, Path | None]:
-        """Each name is one path component of the agent sandbox's runtime directory, other than ripgrep's."""
-        for name in paths:
-            if name == "rg" or not _AGENT_RUNTIME_NAME.fullmatch(name):
-                raise ValueError(
-                    f"agent_runtime_paths name {name!r} must be one path component of letters, digits, '.', '_' "
-                    "and '-' that starts with a letter or digit, other than 'rg' (agent_ripgrep_path)"
-                )
-        return paths
+    def refuse_a_blank_runtime_path(cls, path: object) -> object:
+        """A blank path (the Pi or Codex preset with its variable unset or empty) would be the Gym root as a Path."""
+        if isinstance(path, str) and not path.strip():
+            raise ValueError(
+                "agent_runtime_path is blank: build the harness runtime and give its path (the Pi and Codex presets "
+                "read DEEPSWE_PI_RUNTIME and DEEPSWE_CODEX_RUNTIME; see the benchmark config's header)"
+            )
+        return path
 
     @field_validator("outcome_policy", mode="before")
     @classmethod
@@ -457,7 +445,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         )
         self._agent_sessions: dict[str, AgentSandboxSession] = {}
         self._episode_agent_sandboxes: dict[str, AgentSandboxSession] = {}
-        # At most two uploads into agent sandboxes at once per server (ripgrep and agent_runtime_paths).
+        # At most two uploads into agent sandboxes at once per server (ripgrep and agent_runtime_path).
         self._agent_upload_sem = asyncio.Semaphore(2)
         self._agent_ripgrep = (
             _resolve_repo_path(self.config.agent_ripgrep_path) if self.config.agent_ripgrep_path else None
@@ -467,49 +455,41 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 f"agent_ripgrep_path is missing: {self._agent_ripgrep}; for the benchmark, run "
                 "`gym eval prepare --benchmark deepswe/opencode`"
             )
-        # name -> (host file to upload, whether it is a directory's archive to unpack)
-        self._agent_runtimes: dict[str, tuple[Path, bool]] = {}
+        # (host file to upload, whether it is a directory's archive to unpack), or None without a runtime
+        self._agent_runtime: tuple[Path, bool] | None = None
         self._agent_runtime_archive_dir: tempfile.TemporaryDirectory | None = None
-        # A runtime is copied whole into every agent sandbox, so it must not hold the Gym checkout or the tasks, nor
-        # lie inside the tasks: their verifier tests and reference patches the agent must never see.
-        tasks_dir = _resolve_repo_path(self.config.tasks_dir)
-        held_paths = {"the Gym repository": NEMO_GYM_ROOT.resolve(), "the DeepSWE tasks": tasks_dir}
-        for name, configured in self.config.agent_runtime_paths.items():
-            if configured is None:
-                raise ValueError(
-                    f"agent_runtime_paths.{name} is not set: build the harness runtime it names and give its path "
-                    "(see the benchmark config's header)"
-                )
-            source = _resolve_repo_path(configured)
-            for held, path in held_paths.items():
+        if self.config.agent_runtime_path is not None:
+            source = _resolve_repo_path(self.config.agent_runtime_path)
+            # The runtime is copied whole into every agent sandbox, so it must not hold the Gym checkout or the tasks,
+            # nor lie inside the tasks: their verifier tests and reference patches the agent must never see.
+            tasks_dir = _resolve_repo_path(self.config.tasks_dir)
+            for held, path in {"the Gym repository": NEMO_GYM_ROOT.resolve(), "the DeepSWE tasks": tasks_dir}.items():
                 if source == path or source in path.parents:
                     raise ValueError(
-                        f"agent_runtime_paths.{name} is {source}, which holds {held}; give the harness runtime's own "
-                        "file or directory"
+                        f"agent_runtime_path is {source}, which holds {held}; give the harness runtime's own file or "
+                        "directory"
                     )
             if tasks_dir in source.parents:
                 raise ValueError(
-                    f"agent_runtime_paths.{name} is {source}, which is inside the DeepSWE tasks; give the harness "
-                    "runtime's own file or directory"
+                    f"agent_runtime_path is {source}, which is inside the DeepSWE tasks; give the harness runtime's "
+                    "own file or directory"
                 )
             if source.is_file():
-                self._agent_runtimes[name] = (source, False)
+                self._agent_runtime = (source, False)
             elif source.is_dir():
-                if self._agent_runtime_archive_dir is None:
-                    self._agent_runtime_archive_dir = tempfile.TemporaryDirectory(prefix="deepswe-agent-runtimes-")
-                archive = Path(self._agent_runtime_archive_dir.name) / f"{name}.tar.gz"
+                self._agent_runtime_archive_dir = tempfile.TemporaryDirectory(prefix="deepswe-agent-runtime-")
+                archive = Path(self._agent_runtime_archive_dir.name) / "runtime.tar.gz"
                 started = monotonic()
                 _pack_runtime_directory(source, archive)
                 LOGGER.info(
-                    "DeepSWE packed agent runtime %s from %s: %d bytes in %.1f s",
-                    name,
+                    "DeepSWE packed the agent runtime from %s: %d bytes in %.1f s",
                     source,
                     archive.stat().st_size,
                     monotonic() - started,
                 )
-                self._agent_runtimes[name] = (archive, True)
+                self._agent_runtime = (archive, True)
             else:
-                raise ValueError(f"agent_runtime_paths.{name} is missing: {source}")
+                raise ValueError(f"agent_runtime_path is missing: {source}")
 
     def _provider_options(self, *, phase: str) -> dict[str, Any]:
         options = deepcopy(self.config.sandbox_config.get("provider_options", {}))
@@ -609,8 +589,9 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
                 )
             if self._agent_ripgrep is not None:
                 await self._stage_agent_ripgrep(started, self._agent_ripgrep)
-            for name, (source, unpack) in self._agent_runtimes.items():
-                await self._stage_agent_file(started, source, name=name, label=f"agent runtime {name}", unpack=unpack)
+            if self._agent_runtime is not None:
+                source, unpack = self._agent_runtime
+                await self._stage_agent_file(started, source, name="runtime", label="agent runtime", unpack=unpack)
 
         await sandbox.start_with_setup(spec, _run_setup)
         return sandbox
