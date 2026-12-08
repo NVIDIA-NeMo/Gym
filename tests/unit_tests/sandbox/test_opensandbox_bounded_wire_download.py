@@ -38,6 +38,7 @@ async def test_sdk_download_rejects_encoded_or_oversized_wire_data_before_decodi
 
     class Network(httpx.AsyncBaseTransport):
         async def handle_async_request(self, request):
+            assert request.headers["Accept-Encoding"] == "identity"
             headers = {} if encoding is None else {"Content-Encoding": encoding}
             return httpx.Response(200, headers=headers, stream=WireStream(), request=request)
 

@@ -1509,7 +1509,7 @@ def _bounded_download_sandbox(monkeypatch: MonkeyPatch, failure: Exception) -> A
     """Run the real bounded OpenSandbox provider path with only its SDK network operation replaced."""
     from types import SimpleNamespace
 
-    from nemo_gym.sandbox.providers.opensandbox.provider import OpenSandboxProvider
+    from nemo_gym.sandbox import OpenSandboxProvider
 
     provider = OpenSandboxProvider(
         connection={"transport_backend": "httpx", "disable_connection_pooling": True}, operations={"retries": 0}
@@ -1522,8 +1522,14 @@ def _bounded_download_sandbox(monkeypatch: MonkeyPatch, failure: Exception) -> A
     sandbox = AsyncMock()
     sandbox.exec.return_value = _collected(10)
 
+    sandbox.download_failure = None
+
     async def download(remote: str, local: Path, *, max_bytes: int) -> int:
-        return await provider.download_file_bounded(handle, remote, local, max_bytes=max_bytes)
+        try:
+            return await provider.download_file_bounded(handle, remote, local, max_bytes=max_bytes)
+        except NgFailureEvent as error:
+            sandbox.download_failure = error
+            raise
 
     sandbox.download_bounded.side_effect = download
     return sandbox
@@ -1563,7 +1569,12 @@ async def test_a_download_that_fails_after_the_archive_was_confirmed_is_masked(
     # The collect command already confirmed a regular archive in the sandbox (a missing one fails there and is scored),
     # so a transfer that then fails is this server's: masked, never a scored 0.
     assert response.mask_sample is True and response.failure_kind == "provider_request_failed"
-    assert "archive disappeared after stat" in (response.verifier_error or "")
+    # The provider deliberately normalizes SDK messages; the original diagnostic remains on its cause.
+    assert response.verifier_error == "NgFailureEvent: Sandbox download_file failed; remote outcome is unknown"
+    assert isinstance(agent_sandbox.download_failure, NgFailureEvent)
+    assert isinstance(agent_sandbox.download_failure.__cause__, FileNotFoundError)
+    assert str(agent_sandbox.download_failure.__cause__) == "archive disappeared after stat"
+    assert agent_sandbox.download_bounded.await_count == 1
     assert create_sandbox.await_count == 1
 
 

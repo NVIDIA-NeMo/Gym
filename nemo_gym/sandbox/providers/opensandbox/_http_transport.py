@@ -53,6 +53,9 @@ class OpenSandboxHttpTransport(httpx.AsyncBaseTransport):
         previous = request.extensions.get(marker, missing)
         if download:
             request.extensions[marker] = True
+        if download and _FILE_DOWNLOAD_LIMIT.get() is not None:
+            # Bounded transfers require an identity body; do not invite server compression.
+            request.headers["Accept-Encoding"] = "identity"
         try:
             response = await self._transport.handle_async_request(request)
         finally:
