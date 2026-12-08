@@ -39,6 +39,20 @@ def retained_terminal_response_id(agent: Any, result: dict[str, Any]) -> str | N
     return response_id if declared in (None, response_id) else None
 
 
+def _tool_turn_keeps_text(sampled_content: str | None, saved: dict[str, Any]) -> bool:
+    from agent.conversation_loop import _STALE_MARKER_RE
+
+    visible = saved.get("content") or ""
+    # The pinned tool-round handler removes bare markers after building the message.
+    if _STALE_MARKER_RE.fullmatch(visible.strip()):
+        return False
+    if (sampled_content or "") == visible:
+        return True
+    # Hermes can split an inline reasoning block from the visible text at storage time.
+    reasoning = saved.get("reasoning")
+    return reasoning is not None and sampled_content == f"<think>{reasoning}</think>{visible}"
+
+
 class _SummaryCompatChildren(list):
     """Install Gym's summary adapter before a delegated child starts running."""
 
@@ -172,6 +186,7 @@ def configure_model_calls(
             normalized.provider_data = {
                 **(normalized.provider_data or {}),
                 "gym_training": bundle,
+                "gym_sampled_content": raw.content,
                 "gym_sampled_tool_ids": [call.id for call in getattr(raw, "tool_calls", None) or []],
                 "gym_sampled_functions": [
                     {"name": call.function.name, "arguments": call.function.arguments}
@@ -212,17 +227,12 @@ def configure_model_calls(
         calls = message.get("tool_calls") or []
         functions = [call.get("function") for call in calls]
         ids_match = [call.get("id") for call in calls] == provider_data.get("gym_sampled_tool_ids", [])
-        if (ids_match or retain_inline_tokens_on_tool_id_change) and functions == provider_data.get(
-            "gym_sampled_functions", []
+        if (
+            (ids_match or retain_inline_tokens_on_tool_id_change)
+            and functions == provider_data.get("gym_sampled_functions", [])
+            and (not calls or _tool_turn_keeps_text(provider_data.get("gym_sampled_content"), message))
         ):
-            bundle = provider_data.get("gym_training", {})
-            if calls and bundle and assistant_message.content:
-                # The pinned tool-round handler drops these markers after _build_assistant_message returns.
-                from agent.conversation_loop import _STALE_MARKER_RE
-
-                if _STALE_MARKER_RE.fullmatch(assistant_message.content.strip()):
-                    bundle = {}
-            message.update(bundle)
+            message.update(provider_data.get("gym_training", {}))
         remember_message(message, provider_data.get("gym_response_id"))
         return message
 

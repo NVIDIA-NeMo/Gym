@@ -151,6 +151,8 @@ def test_repaired_tool_matches_pinned_history_without_misattributed_tokens(tmp_p
         (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", False, None),
         (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True, None),
         (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True, "[memory]"),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True, "  Calling tools.  "),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True, "Calling tools."),
         (("chatcmpl-tool-a", "chatcmpl-tool-b"), "termnal", True, None),
         (("same", "same"), "termnal", True, None),
     ],
@@ -179,7 +181,7 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
         assert output["result"]["completed"]
         assert len(model.requests) == 2
         histories.append([request["messages"] for request in model.requests])
-    expect_tokens = first_name == "terminal" and retain_tokens and content is None
+    expect_tokens = first_name == "terminal" and retain_tokens and content in (None, "Calling tools.")
     if expect_tokens:
         # Gym echoes the original model tokens alongside the retained tool calls for inline training.
         expected = next(message for message in histories[0][1] if message.get("tool_calls"))
