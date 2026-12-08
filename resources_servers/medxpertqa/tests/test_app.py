@@ -26,11 +26,12 @@ import pytest
 from fastapi import FastAPI
 from pydantic import ValidationError
 
-from benchmarks.medxpertqa_text.prepare import FIELDS, convert
+from benchmarks.medxpertqa_text.prepare import FIELDS, HF_FILENAME, convert
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse
 from nemo_gym.data import load_prompt_config
+from nemo_gym.environment import load_manifest
 from resources_servers.medxpertqa.app import (
     MedXpertQAResourcesServer,
     MedXpertQAResourcesServerConfig,
@@ -49,6 +50,7 @@ from responses_api_agents.gymnasium_agent.app import (
 LETTERS = list("ABCDEFGHIJ")
 EXAMPLE_FPATH = Path(__file__).parents[1] / "data" / "example.jsonl"
 PROMPT_FPATHS = sorted((Path(__file__).parents[3] / "benchmarks" / "prompts" / "eval" / "medxpertqa").glob("*.yaml"))
+MANIFEST_FPATH = Path(__file__).parents[3] / "benchmarks" / "medxpertqa_text" / "manifest.yaml"
 
 # Replies and the letter TsinghuaC3I/MedXpertQA@5f1db162 eval/utils.py answer_cleansing
 # ("zero_shot", the CoT trigger, options A-J) returns for them, recorded by running it.
@@ -426,6 +428,9 @@ class TestPrepare:
         row = {field: _row()[field] for field in FIELDS}
         (written,) = _convert_one(row, monkeypatch)
         assert TaskData.model_validate(written).model_dump() == written == row
+
+    def test_manifest_names_the_split_prepare_downloads(self) -> None:
+        assert load_manifest(MANIFEST_FPATH).canonical_split == Path(HF_FILENAME).stem == "test"
 
 
 class TestTaskData:
