@@ -661,6 +661,11 @@ MOVED_NAMES: dict[str, dict[str, MovedPath]] = {
         # Split out of chat_streaming.
         **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
     },
+    "nemo_gym._checkpoint.model": {
+        # _checkpoint.model imported these for code that moved out of it.
+        **_names("nemo_gym.core.responses_api_types", "0.8.0", "SSE_KEEPALIVE"),
+        **_names("nemo_gym.models.responses_streaming", "0.8.0", "is_responses_lifecycle_chunk"),
+    },
     "nemo_gym.tasks.harbor.cli": {
         # Split out of cli.
         **_names(
