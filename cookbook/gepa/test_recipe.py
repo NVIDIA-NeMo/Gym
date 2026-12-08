@@ -105,6 +105,7 @@ def test_real_gepa_selects_and_exports_the_prompt(
     )
     monkeypatch.setattr(optimizer_module, "_RECIPE", recipe)
     proposed = 'Interpret dates as day-first. Keep {expected_answer} and {"format":"date"} literal.'
+    registry = BaseServerConfig(host="127.0.0.1", port=20007)
     calls, sessions, reflections = [], [], []
 
     def reflect(prompt: str) -> str:
@@ -113,6 +114,7 @@ def test_real_gepa_selects_and_exports_the_prompt(
         return f"```\n{proposed}\n```"
 
     def runner(rows: list[dict[str, object]], *, registry_server: BaseServerConfig) -> SimpleNamespace:
+        assert registry_server == registry
         (row,) = rows
         (task_id,) = TaskRunner(rows, registry_server=registry_server).task_ids()
 
@@ -137,7 +139,7 @@ def test_real_gepa_selects_and_exports_the_prompt(
         return SimpleNamespace(task_ids=lambda: [task_id], run_task=run_task)
 
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
-    best = optimizer_module.optimize(reflection_lm=reflect, output_dir=tmp_path / "search")
+    best = optimizer_module.optimize(reflection_lm=reflect, output_dir=tmp_path / "search", registry_server=registry)
     assert len(reflections) == 1 and len(calls) == 102
     assert {split for split, _ in calls} == {"train", "validation"}
     assert len({id(session) for session in sessions}) == 1 and sessions[0].closed
@@ -153,23 +155,30 @@ def test_real_gepa_selects_and_exports_the_prompt(
 
 
 @pytest.mark.parametrize(
-    "outcome",
+    "outcome,diagnostic",
     [
-        RolloutOutcome(reward=None),
-        RolloutOutcome(reward=float("nan")),
-        RolloutOutcome(reward=float("inf")),
-        RolloutOutcome(reward=float("-inf")),
-        RolloutOutcome(reward=0.0, masked=True),
-        RolloutOutcome(
-            reward=1.0,
-            failure=TaskFailure(
-                kind="environment_server_failed", source="environment", delivery="delivered", reason="lost session"
+        (RolloutOutcome(reward=None), "score=None"),
+        (RolloutOutcome(reward=float("nan")), "score=nan"),
+        (RolloutOutcome(reward=float("inf")), "score=inf"),
+        (RolloutOutcome(reward=float("-inf")), "score=-inf"),
+        (RolloutOutcome(reward=0.0, masked=True), "masked=True"),
+        (
+            RolloutOutcome(
+                reward=1.0,
+                failure=TaskFailure(
+                    kind="environment_server_failed", source="environment", delivery="delivered", reason="lost session"
+                ),
             ),
+            "lost session",
         ),
     ],
 )
 def test_ungraded_scores_abort_and_close_the_client(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, optimizer_module: ModuleType, outcome: RolloutOutcome
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    optimizer_module: ModuleType,
+    outcome: RolloutOutcome,
+    diagnostic: str,
 ) -> None:
     sessions = []
 
@@ -185,7 +194,12 @@ def test_ungraded_scores_abort_and_close_the_client(
 
     monkeypatch.setattr(optimizer_module, "TaskRunner", runner)
     output = tmp_path / "search"
-    with pytest.raises(RuntimeError, match="no valid score"):
-        optimizer_module.optimize(reflection_lm=reflect, output_dir=output)
+    with pytest.raises(RuntimeError, match="no valid score") as raised:
+        optimizer_module.optimize(
+            reflection_lm=reflect,
+            output_dir=output,
+            registry_server=BaseServerConfig(host="127.0.0.1", port=11000),
+        )
+    assert diagnostic in str(raised.value)
     assert sessions and all(session.closed for session in sessions)
     assert not (output / "best_prompt.yaml").exists()
