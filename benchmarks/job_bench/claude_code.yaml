@@ -15,7 +15,6 @@ job_bench_claude_code_agent:
       agent: claude_code
       agent_kwargs:
         model: ${policy_model_name}
-        anthropic_api_key: ${policy_api_key}
         max_turns: 100
         timeout: 7200
         bare: false
