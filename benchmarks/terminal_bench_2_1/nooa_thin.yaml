@@ -52,10 +52,6 @@ terminal_bench_2_1_nooa_thin_agent:
         experimental_done_reflection: false
         benchmark_allow_session_titles: false
       execution_mode: sandboxed
-      # Same as the thick nooa_agent runs, so both arms budget and compact identically.
-      context_window: 1048576
-      # Atom's show() images reach the policy as user-turn input_image parts (text-only when empty).
-      media_inputs: [image]
       # Ceiling for the per-task agent_timeout_sec metadata; equals the largest canonical budget.
       timeout: 12000
       close_timeout: 30

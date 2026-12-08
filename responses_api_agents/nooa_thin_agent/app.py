@@ -90,15 +90,23 @@ class NOOAThinAgentConfig(BaseResponsesAPIAgentConfig):
     agent: str = "nooa_bench.gym:ShellAgent"
     # Extra constructor arguments for the agent class (for AtomHarness: turn_method).
     agent_kwargs: dict[str, Any] = Field(default_factory=dict)
-    # Policy context window, handed to NOOA for its context budgeting; None leaves NOOA's default.
-    context_window: int | None = Field(default=None, gt=0)
+    # The policy model as NOOA must know it. All six are required and have no default: a run evaluates a
+    # model it has described, never one this agent guesses at. Same names and meanings as nooa_agent's.
+    # The served context window in tokens; NOOA's context planner budget.
+    context_window: int = Field(gt=0)
+    # Sent on every model call the request does not set itself.
+    max_output_tokens: int = Field(gt=0)
+    temperature: float = Field(ge=0)
+    top_p: float = Field(gt=0, le=1)
+    # Sent as reasoning.effort; `none` sends no reasoning setting, for a model or route that has none.
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "max"]
     # Replay prior reasoning items (summary text) to the policy. Off matches the thick nooa_agent,
     # which never replays them; on, Gym's chat-backed servers render them as <think> text.
     replay_reasoning: bool = False
     # Media the policy accepts, as NOOA's media_inputs. Empty is text-only: NOOA replaces captured
     # images (Atom's show()) with a short note. Atom puts them in a user turn, which Gym's
     # chat-backed servers downconvert to image_url parts; tool outputs stay text.
-    media_inputs: tuple[Literal["image", "audio", "video", "pdf"], ...] = ()
+    media_inputs: tuple[Literal["image", "audio", "video", "pdf"], ...]
     execution_mode: Literal["embedded", "sandboxed"] = "sandboxed"
     # Interpreter inside the sandbox that already has NOOA installed. None builds NOOA's private
     # runtime for the sandbox's platform on this host and installs it at seed (see stage_runtime).
@@ -137,6 +145,9 @@ class NOOAThinSession(AgentSessionState):
     failure: str | None = None
     artifact_failure: str | None = None
 
+
+# Request fields a benchmark's own `responses_create_params` may set; they win over the declared settings.
+_REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens", "reasoning")
 
 _MCP_ATTRIBUTE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
@@ -423,6 +434,18 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 handle_sigterm=False,
             )
 
+    def _sampling(self, body: NeMoGymResponseCreateParamsNonStreaming) -> dict[str, Any]:
+        """The sampling fields for every model call: the declared settings, unless the request sets its own."""
+        declared: dict[str, Any] = {
+            "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "max_output_tokens": self.config.max_output_tokens,
+        }
+        if self.config.reasoning_effort != "none":
+            declared["reasoning"] = {"effort": self.config.reasoning_effort}
+        requested = body.model_dump(include=set(_REQUEST_SAMPLING_FIELDS), exclude_none=True, mode="json")
+        return {**declared, **requested}
+
     def _payload(
         self, state: NOOAThinSession, task: str, model_url: str, body: NeMoGymResponseCreateParamsNonStreaming
     ) -> dict[str, Any]:
@@ -436,6 +459,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             "context_window": self.config.context_window,
             "replay_reasoning": self.config.replay_reasoning,
             "media_inputs": list(self.config.media_inputs),
+            "sampling": self._sampling(body),
             "model_url": model_url,
             "max_policy_calls": self.config.max_policy_calls,
             "shell_timeout_seconds": self.config.shell_timeout_seconds,

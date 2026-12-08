@@ -138,7 +138,17 @@ def _nooa_thin_settings(timeout: float) -> dict:
     )
     # NOOA_THIN_CONFORMANCE_MODE=sandboxed runs NOOA's worker in the task sandbox, under Gym's supervisor.
     mode = os.environ.get("NOOA_THIN_CONFORMANCE_MODE", "embedded")
-    overrides = {"timeout": timeout, "execution_mode": mode}
+    # The agent requires the policy model to be declared; the scripted model server accepts any values.
+    overrides = {
+        "context_window": 131072,
+        "max_output_tokens": 8192,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "reasoning_effort": "none",
+        "media_inputs": [],
+        "timeout": timeout,
+        "execution_mode": mode,
+    }
     # The suite's sandbox is this host, so the worker can use this interpreter. With
     # NOOA_THIN_CONFORMANCE_RUNTIME=staged the agent builds and installs NOOA's private runtime instead.
     if os.environ.get("NOOA_THIN_CONFORMANCE_RUNTIME") != "staged":

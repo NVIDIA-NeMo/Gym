@@ -11,8 +11,14 @@ nooa_thin_agent:
       # NOOA agent to run: module:Class with (llm, run_command) constructor args.
       agent: nooa_bench.gym:ShellAgent
       agent_kwargs: {}            # e.g. {turn_method: handle_orchestrate} for nooa_atom.gym:AtomHarness
-      context_window: null        # policy context window for NOOA's budgeting
-      media_inputs: []            # what the policy accepts: image, audio, video, pdf; empty = text-only
+      # The policy model, required for every run: set them in the run's config or as
+      # ++<instance>.responses_api_agents.nooa_thin_agent.<key>=<value> overrides.
+      context_window: ???         # served context window in tokens; NOOA's context planner budget
+      max_output_tokens: ???      # reply cap, sent on every model call
+      temperature: ???            # sent on every model call
+      top_p: ???                  # sent on every model call
+      reasoning_effort: ???       # none, minimal, low, medium, high or max; none sends no reasoning setting
+      media_inputs: ???           # what the policy accepts: image, audio, video, pdf; [] is text only
       # embedded: NOOA runs in this server and shells into the sandbox.
       # sandboxed: NOOA runs inside the sandbox as `python -m nooa_bench.gym_worker`.
       execution_mode: sandboxed

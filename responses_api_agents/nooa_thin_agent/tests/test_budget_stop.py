@@ -30,7 +30,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from nooa_bench import gym_worker
 from nooa_bench.gym import GymEpisode
-from test_app import _Sandbox, _seed_request
+from test_app import POLICY_MODEL, _Sandbox, _seed_request
 
 from environment_servers.single_agent_turn.app import OutcomeAction, agent_outcome_policy
 from nemo_gym.agents.utils.supervisor_client import (
@@ -112,6 +112,7 @@ async def _serve(app: FastAPI):
 
 def _agent() -> NOOAThinAgent:
     config = NOOAThinAgentConfig(
+        **POLICY_MODEL,
         host="127.0.0.1",
         port=1,
         entrypoint="app.py",

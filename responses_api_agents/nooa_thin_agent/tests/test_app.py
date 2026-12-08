@@ -24,6 +24,17 @@ from responses_api_agents.nooa_thin_agent.app import (
 )
 
 
+# The policy model every run has to declare; the agent has no defaults for these.
+POLICY_MODEL = {
+    "context_window": 262144,
+    "max_output_tokens": 8192,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "reasoning_effort": "none",
+    "media_inputs": (),
+}
+
+
 TRAIN = {"prompt_token_ids": [1], "generation_token_ids": [2], "generation_log_probs": [-0.1]}
 MESSAGE = {
     "type": "message",
@@ -53,6 +64,7 @@ USAGE = {
 
 def _agent() -> NOOAThinAgent:
     config = NOOAThinAgentConfig(
+        **POLICY_MODEL,
         host="127.0.0.1",
         port=1,
         entrypoint="app.py",
@@ -267,6 +279,7 @@ def _seed_request(borrowed: bool = True) -> AgentSeedSessionRequest:
 def seeding(monkeypatch, tmp_path):
     """A sandboxed-mode agent whose provider, sandbox and model URL are fakes."""
     config = NOOAThinAgentConfig(
+        **POLICY_MODEL,
         host="127.0.0.1",
         port=1,
         entrypoint="app.py",
@@ -568,12 +581,45 @@ def test_media_inputs_config_is_validated():
         "name": "nooa_thin_agent",
         "model_server": {"type": "responses_api_models", "name": "policy_model"},
     }
+    base = {**base, **POLICY_MODEL}
     assert app_module.NOOAThinAgentConfig.model_validate(base).media_inputs == ()
     assert app_module.NOOAThinAgentConfig.model_validate({**base, "media_inputs": ["image"]}).media_inputs == (
         "image",
     )
     with pytest.raises(Exception, match="gif"):
         app_module.NOOAThinAgentConfig.model_validate({**base, "media_inputs": ["gif"]})
+
+
+@pytest.mark.parametrize("missing", sorted(POLICY_MODEL))
+def test_every_policy_model_setting_is_required(missing):
+    """A run describes its model in full: there is no default to fall back on, for any of the six."""
+    base = {
+        "host": "127.0.0.1",
+        "port": 1,
+        "entrypoint": "app.py",
+        "name": "nooa_thin_agent",
+        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+        **{key: value for key, value in POLICY_MODEL.items() if key != missing},
+    }
+    with pytest.raises(Exception, match=missing):
+        app_module.NOOAThinAgentConfig.model_validate(base)
+
+
+def test_declared_sampling_is_sent_unless_the_request_sets_its_own():
+    agent = _agent()
+    plain = NeMoGymResponseCreateParamsNonStreaming.model_validate({"input": "task"})
+    assert agent._sampling(plain) == {"temperature": 1.0, "top_p": 1.0, "max_output_tokens": 8192}
+    own = NeMoGymResponseCreateParamsNonStreaming.model_validate(
+        {"input": "task", "temperature": 0.2, "max_output_tokens": 512, "reasoning": {"effort": "low"}}
+    )
+    assert agent._sampling(own) == {
+        "temperature": 0.2,
+        "top_p": 1.0,
+        "max_output_tokens": 512,
+        "reasoning": {"effort": "low"},
+    }
+    agent.config.reasoning_effort = "high"
+    assert agent._sampling(plain)["reasoning"] == {"effort": "high"}
 
 
 def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeypatch):
@@ -604,6 +650,7 @@ def test_a_timeout_result_the_supervisor_does_not_vouch_for_is_a_failure(monkeyp
 
 def _artifact_agent(tmp_path) -> NOOAThinAgent:
     config = NOOAThinAgentConfig(
+        **POLICY_MODEL,
         host="127.0.0.1",
         port=1,
         entrypoint="app.py",

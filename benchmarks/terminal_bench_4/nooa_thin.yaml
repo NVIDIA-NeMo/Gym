@@ -18,7 +18,6 @@ nooa_thin_agent:
         experimental_done_reflection: false
         benchmark_allow_session_titles: false
       execution_mode: sandboxed
-      context_window: ${oc.select:tb4_context_window,262144}
       # The run limit follows the tasks' agent budget, as terminal_bench_4/miniswe does.
       timeout: ${oc.select:tb4_agent_max_timeout_sec,28800}
 

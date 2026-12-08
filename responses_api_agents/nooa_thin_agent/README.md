@@ -36,6 +36,26 @@ receives `run_command` (a shell into the task workspace) and `workdir` when it n
   - The response metadata reports `harness_phases_run` and `harness_between_phases_calls`, so the harness's
     own actions can be checked from Gym's records.
 
+## Policy model settings
+
+The agent refuses to start unless the run declares the policy model: a run evaluates a model it has described, never
+one the agent guesses at. The shipped config leaves all six keys mandatory (`???`), with the same names and meanings as
+`nooa_agent`. Set them in the run's config or as
+`++<instance>.responses_api_agents.nooa_thin_agent.<key>=<value>` overrides; every command that resolves the config
+needs them, `gym eval prepare` included.
+
+| Key | Meaning | On every model call |
+| --- | --- | --- |
+| `context_window` | served context window in tokens | NOOA's context planner budget; not sent |
+| `max_output_tokens` | reply cap | sent, unless the benchmark request caps the reply itself |
+| `temperature`, `top_p` | sampling | sent, unless the benchmark request sets them |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high` or `max` | sent as `reasoning.effort`, unless the request sets `reasoning`; `none` sends nothing |
+| `media_inputs` | media the model accepts: `image`, `audio`, `video`, `pdf`; `[]` is text only | NOOA replaces other media with a short note |
+
+An image the agent looks at itself (Atom's `show()`) reaches the model as an `input_image` part when `media_inputs`
+lists `image`. A task whose own message carries an image is refused with a 422: NOOA's entry point takes the task
+as text.
+
 ## Execution modes
 
 | Mode | Where NOOA runs | Shell commands |
@@ -135,20 +155,17 @@ task with a stdio or SSE server is refused by the environment server.
   fastapi 0.165.0 with OpenTelemetry 1.45.2; fastapi 0.165.1 with OpenTelemetry 1.46 fails at request time.
 - A resources server that lives in another uv workspace needs its own `uv.toml`, because that workspace's
   `exclude-newer` setting breaks Gym's install.
-- **Spike only:** the worker changes this agent needs are on the local NOOA branch `spike/gym-worker-compaction`,
-  not on NOOA main. Install them over the pinned packages:
+- The worker this agent starts is NOOA's own (`nooa_bench.gym_worker`). The pin in `pyproject.toml` names the NOOA
+  commit that carries it; today that is the head of NVIDIA-NeMo/labs-OO-Agents#742, which is not merged.
+- To develop against a local NOOA checkout, install all four NOOA packages from that one checkout over the pinned
+  ones, in `.venv-host` and in the environment Gym builds for the server (`.venv`): a runtime cannot mix a `nooa`
+  pinned to a commit with a local `nooa-bench`.
 
   ```bash
-  uv pip install --python .venv-host/bin/python --no-deps \
-      -e <labs-OO-Agents>/packages/nooa-bench -e <labs-OO-Agents>/packages/nooa-atom
+  uv pip install --python .venv-host/bin/python --no-deps -e <labs-OO-Agents> \
+      -e <labs-OO-Agents>/packages/nooa-cli -e <labs-OO-Agents>/packages/nooa-bench \
+      -e <labs-OO-Agents>/packages/nooa-atom
   ```
-
-  Gym builds each server's own environment from the pins when it starts the servers (`gym env start`,
-  `gym eval run`), so install the two packages into that environment as well, not only into `.venv-host`.
-
-  Those two are enough for embedded mode when the checkout is on the pinned NOOA commit. For sandboxed mode with the
-  built runtime, install all four NOOA packages from the one checkout (add the repository root and
-  `packages/nooa-cli`): a runtime cannot mix a `nooa` pinned to a commit with a local `nooa-bench`.
 
 ## Checks
 

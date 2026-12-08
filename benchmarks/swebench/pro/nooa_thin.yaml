@@ -59,12 +59,6 @@ swebench_pro_nooa_thin_agent:
         experimental_done_reflection: false
         benchmark_allow_session_titles: false
       execution_mode: sandboxed
-      # Same as the PR480 nooa_agent runs (their frozen Gym threads config.context_window into
-      # GymResponsesLLM), so both arms budget and compact identically.
-      context_window: 1048576
-      # Kimi K3 reads images on our endpoint; Atom's show() images reach it as user-turn
-      # input_image parts (text-only when this is empty).
-      media_inputs: [image]
       # Worker ceiling, the same as the PR480 nooa_agent runs. The episode deadline below is sized around it.
       timeout: 21420
       close_timeout: 30
