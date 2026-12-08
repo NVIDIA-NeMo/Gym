@@ -167,14 +167,23 @@ With `sandbox_provider` set:
   image's locations are `sandbox_spark_warehouse_dir`, `sandbox_postgres_data_dir` and `sandbox_postgres_dsn`.
 - The reward is unchanged: the sandbox runs the same `eval_utils.execute_and_compare` with the same
   `sql_execution_timeout_s`, and a response without a SQL block still scores 0 without starting a sandbox.
+  One difference: the runner opens SQLite files read-only, so a model statement that writes (`DROP TABLE`,
+  `DELETE`, ...) fails as a query error. On the host it runs, returns no rows, and so matches a gold query that
+  returns no rows. Opened for writing, a database file of the image is first copied whole into the sandbox's
+  writable layer (several GB for the largest BIRD train databases), and many sandboxes doing that at once time out.
 - A failure of the sandbox itself, not of a query, is retried in a new sandbox `sandbox_retries` times (default 2).
   If the last attempt fails too, the row gets `mask_sample: true`, `failure_reason: sandbox_error` and `failure_kind`
   `provider_unavailable` (the sandbox could not start) or `verifier_error` (the runner failed or returned no valid
   result). It is never scored 0. Whether training skips masked rows is up to the trainer.
+- Before it times a query, the runner reads the row's database files once (the SQLite file, the PostgreSQL
+  relations of the row's schema, or its Parquet tables). Where an image's files are fetched or cached per node, a
+  node that has not served a file before reads it at tens of MB a second, and a query on a multi-GB database would
+  miss its deadline for that reason alone. The read has its own budget (240 s, part of the runner's deadline); if it
+  runs out, the attempt fails and is retried or masked like any other sandbox failure.
 - For MySQL, the runner starts the server on a copy of its own files and the row's database, made inside the sandbox
   (`/tmp/bird_sql_mysql_data`), not on the image's data directory. MySQL reads its data files with direct I/O, which
-  an image layer that the runtime loads lazily (nydus, on OpenSandbox) rejects. The other databases are not copied,
-  so the copy stays small and their tables cannot be read from that sandbox.
+  the image layers of some runtimes reject (the nydus snapshotter, on OpenSandbox). The other databases are not
+  copied, so the copy stays small and their tables cannot be read from that sandbox.
 - The default `sandbox_config.provider_options.network_policy` is an OpenSandbox option that denies all egress. Other
   providers need their own setting (Docker's `network: none`), and Daytona, E2B and OpenShell reject the key, so
   remove it for them.

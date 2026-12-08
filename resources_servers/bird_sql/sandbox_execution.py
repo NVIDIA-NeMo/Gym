@@ -44,6 +44,9 @@ _PACKAGE_PATH = {"setup_bird_mysql.py": "resources_servers/bird_sql/setup_bird_m
 DEFAULT_WORK_DIR = "/tmp/bird_sql_verify"
 # Interpreter start-up, opening the database and writing the result, on top of the two queries' own deadlines.
 _EXEC_OVERHEAD_S = 60
+# The runner reads a database's SQLite file once before it times a query on it (its ``_read_once``). The largest
+# BIRD train database is about 5 GB, and a node that has not served the file before reads it at tens of MB a second.
+DATABASE_READ_S = 240
 # Starting the engine before the queries run: the PostgreSQL server, or a JVM and the database's Spark tables.
 _ENGINE_START_S = {"sqlite": 0, "postgres": 120, "spark": 240, "mysql": 180}
 
@@ -58,8 +61,9 @@ class _RunnerResult(BaseModel):
 
 
 def exec_timeout_s(timeout_s: float, dialect: Dialect = "sqlite") -> float:
-    """The runner's deadline: the engine's start, each query run to its backstop, plus runner overhead."""
-    return _ENGINE_START_S[dialect] + 2 * (timeout_s + _OUTER_TIMEOUT_BUFFER_S) + _EXEC_OVERHEAD_S
+    """The runner's deadline: reading the database file, the engine's start, each query run to its backstop, plus
+    runner overhead."""
+    return DATABASE_READ_S + _ENGINE_START_S[dialect] + 2 * (timeout_s + _OUTER_TIMEOUT_BUFFER_S) + _EXEC_OVERHEAD_S
 
 
 @functools.cache
@@ -118,6 +122,7 @@ async def execute_and_compare_in_sandbox(
         "gold_sql": gold_sql,
         "pred_sql": pred_sql,
         "timeout_s": timeout_s,
+        "database_read_timeout_s": DATABASE_READ_S,
     }
     if dialect == "postgres":
         request |= {"db_id": db_id, "postgres_data_dir": postgres_data_dir, "postgres_dsn": postgres_dsn}

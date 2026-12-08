@@ -4,6 +4,7 @@
 
 import asyncio
 import functools
+import importlib.util
 import json
 import sqlite3
 import subprocess
@@ -27,6 +28,9 @@ from resources_servers.bird_sql.sandbox_execution import (
     sandbox_db_path,
 )
 from resources_servers.bird_sql.tests.test_app import _make_verify_request
+
+
+_SERVER_DIR = Path(__file__).parent.parent
 
 
 _RUNAWAY = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c) SELECT count(*) FROM c"
@@ -115,11 +119,13 @@ class TestRequest:
             "gold_sql": _GOLD,
             "pred_sql": "SELECT x FROM t ORDER BY x",
             "timeout_s": 30.0,
+            "database_read_timeout_s": 240,
         }
         (command, timeout_s), *_ = provider.execs
         assert f"{RUNNER_FILE} request.json result.json" in command
-        # Both queries may run to their backstop (30 s + 10 s each), plus the runner's own overhead.
-        assert timeout_s == exec_timeout_s(30.0) == 140.0
+        # Reading the database file (240 s), both queries run to their backstop (30 s + 10 s each), plus the
+        # runner's own overhead.
+        assert timeout_s == exec_timeout_s(30.0) == 380.0
         assert provider.closed == 1
 
     async def test_error_tag_is_returned(self) -> None:
@@ -196,7 +202,6 @@ class TestLocalProvider:
             ("SELECT x FROM t", "SELECT x FROM t UNION ALL SELECT x FROM t", 10.0),
             ("SELECT NULL", "SELECT NULL", 10.0),
             ("SELECT 'a'", "SELECT x'61'", 10.0),
-            ("SELECT x FROM t", "DROP TABLE t", 10.0),
             ("SELECT x FROM t", "SELECT x FROM t; SELECT 1", 10.0),
             ("SELECT x FROM t", "", 10.0),
             ("SELECT x FROM t", "SELECT nope FROM t", 10.0),
@@ -214,6 +219,17 @@ class TestLocalProvider:
         assert await self._grade_locally(
             tmp_path, databases_dir, pred_sql, gold_sql=gold_sql, timeout_s=timeout_s
         ) == (match, error)
+
+    @pytest.mark.parametrize("pred_sql", ["DROP TABLE t", "DELETE FROM t", "CREATE TABLE u AS SELECT x FROM t"])
+    async def test_a_statement_that_writes_fails_and_leaves_the_database_as_it_was(
+        self, tmp_path, databases_dir, pred_sql
+    ) -> None:
+        # The runner opens the database read-only. On the host such a statement runs and returns no rows.
+        db_path = Path(sandbox_db_path(str(databases_dir), "TestDB"))
+        untouched = db_path.read_bytes()
+        assert await self._grade_locally(tmp_path, databases_dir, pred_sql) == (False, "pred_sql_error")
+        assert db_path.read_bytes() == untouched
+        assert sorted(p.name for p in db_path.parent.iterdir()) == [db_path.name]  # no journal left behind
 
     @pytest.mark.parametrize(
         "pred_sql, expected",
@@ -250,6 +266,30 @@ class TestLocalProvider:
         assert await self._grade_locally(
             tmp_path, databases_dir, _GOLD, gold_sql="SELECT nope FROM t", gold_result_path=missing
         ) == (False, "gold_sql_error")
+
+    def test_runner_reads_the_database_file_before_timing_a_query(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.syspath_prepend(str(_SERVER_DIR))
+        spec = importlib.util.spec_from_file_location("sandbox_runner", _SERVER_DIR / "sandbox" / RUNNER_FILE)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        database = tmp_path / "big.sqlite"
+        database.write_bytes(b"x" * (20 << 20))
+        (tmp_path / "empty.sqlite").write_bytes(b"")
+        now = runner.time.monotonic()
+        runner._read_once([database, tmp_path / "empty.sqlite"], now + 60)
+        runner._read_once([tmp_path / "empty.sqlite"], now - 1)  # nothing to read, so nothing is late
+        # A pass that runs over its budget fails the runner: the row is then retried or masked, not scored.
+        with pytest.raises(RuntimeError, match="took too long"):
+            runner._read_once([database], now - 1)
+
+    async def test_runner_fails_when_the_database_file_cannot_be_read_in_time(
+        self, tmp_path, databases_dir, monkeypatch
+    ) -> None:
+        monkeypatch.setattr(sandbox_execution, "DATABASE_READ_S", -1)
+        with pytest.raises(SandboxVerificationError) as raised:
+            await self._grade_locally(tmp_path, databases_dir, _GOLD)
+        assert raised.value.failure_kind == "verifier_error"
+        assert "took too long" in str(raised.value)
 
     async def test_runner_removes_the_request_before_running_sql(self, tmp_path, databases_dir) -> None:
         request = tmp_path / "request.json"
@@ -462,12 +502,13 @@ class TestOtherDialectRequests:
             "gold_sql": _GOLD,
             "pred_sql": _GOLD,
             "timeout_s": 30.0,
+            "database_read_timeout_s": 240,
             "db_id": "TestDB",
             "postgres_data_dir": "/data/pgdata",
             "postgres_dsn": "postgresql://reader@/bird",
         }
         # The server's start (120 s) on top of the SQLite deadline.
-        assert provider.execs[0][1] == exec_timeout_s(30.0, "postgres") == 260.0
+        assert provider.execs[0][1] == exec_timeout_s(30.0, "postgres") == 500.0
 
     async def test_spark(self) -> None:
         provider = _FakeProvider()
@@ -487,7 +528,7 @@ class TestOtherDialectRequests:
             "/data/warehouse",
         )
         assert "postgres_dsn" not in request
-        assert provider.execs[0][1] == exec_timeout_s(30.0, "spark") == 380.0
+        assert provider.execs[0][1] == exec_timeout_s(30.0, "spark") == 620.0
 
     async def test_mysql(self) -> None:
         provider = _FakeProvider()
@@ -517,6 +558,7 @@ class TestOtherDialectRequests:
             "gold_sql": _GOLD,
             "pred_sql": _GOLD,
             "timeout_s": 30.0,
+            "database_read_timeout_s": 240,
             "db_id": "TestDB",
             "mysql_data_dir": "/data/mysql",
             "mysql_dsn": "mysql://reader@127.0.0.1:3306",
@@ -524,7 +566,7 @@ class TestOtherDialectRequests:
         }
         # A stored gold result is a SQLite result, so it is not offered for a gold that runs on the server.
         assert "gold_result_path" not in request
-        assert provider.execs[0][1] == exec_timeout_s(30.0, "mysql") == 320.0
+        assert provider.execs[0][1] == exec_timeout_s(30.0, "mysql") == 560.0
 
     async def test_gold_on_server_is_for_postgres_and_mysql(self) -> None:
         provider = _FakeProvider()

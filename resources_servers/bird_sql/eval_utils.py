@@ -37,7 +37,9 @@ _OUTER_TIMEOUT_BUFFER_S = 10.0
 _PROGRESS_HANDLER_INTERVAL = 1000
 
 
-def execute_sqlite(db_path: Path, sql: str, timeout_s: Optional[float] = None) -> Optional[ResultSet]:
+def execute_sqlite(
+    db_path: Path, sql: str, timeout_s: Optional[float] = None, read_only: bool = False
+) -> Optional[ResultSet]:
     """Execute SQL against a SQLite database file and return all rows.
 
     Returns ``None`` if execution raises (syntax error, missing table, etc.).
@@ -47,12 +49,19 @@ def execute_sqlite(db_path: Path, sql: str, timeout_s: Optional[float] = None) -
     The clock starts when this function starts executing in its thread, so time spent queued for a worker does
     not count. An outer ``asyncio.wait_for`` alone only stops *waiting*: the blocking call keeps running and
     keeps occupying a thread-pool worker, so later queries queue behind it and spuriously time out.
+
+    ``read_only`` opens the file read-only, so a statement that writes fails like any other failing query. The
+    default opens it for writing, which on an overlay filesystem (a container image) copies the whole file into the
+    container's writable layer before the first read. The sandbox runner sets it for that reason.
     """
     # `with sqlite3.connect(...)` only commits/rolls back; it does not close the connection, so close explicitly.
     conn = None
     timed_out = False
     try:
-        conn = sqlite3.connect(str(db_path))
+        if read_only:
+            conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True)
+        else:
+            conn = sqlite3.connect(str(db_path))
         conn.text_factory = lambda b: b.decode(errors="ignore")
         if timeout_s is not None:
             start = time.monotonic()
@@ -81,6 +90,7 @@ async def execute_sqlite_async(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     raise_on_timeout: bool = False,
+    read_only: bool = False,
 ) -> Optional[ResultSet]:
     """Execute SQL asynchronously in a worker thread, bounded by semaphore.
 
@@ -94,7 +104,7 @@ async def execute_sqlite_async(
     async with semaphore:
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(execute_sqlite, db_path, sql, timeout_s),
+                asyncio.to_thread(execute_sqlite, db_path, sql, timeout_s, read_only),
                 timeout=timeout_s + _OUTER_TIMEOUT_BUFFER_S,
             )
         except asyncio.TimeoutError:
@@ -461,15 +471,19 @@ async def execute_and_compare(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
+    sqlite_read_only: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Execute both queries on SQLite and compare. Returns (match, gold, pred, error_tag).
 
     ``gold_rows`` is the gold query's result on SQLite when it is already known (the rows ``execute_sqlite``
     returned for it): only the model's query runs then. The Spark and PostgreSQL variants take it the same way.
+    ``sqlite_read_only`` opens the SQLite file read-only (see ``execute_sqlite``); every variant takes it.
     """
 
     async def run(sql: str) -> Optional[ResultSet]:
-        return await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        return await execute_sqlite_async(
+            db_path, sql, semaphore, timeout_s, raise_on_timeout=True, read_only=sqlite_read_only
+        )
 
     return await _compare(run if gold_rows is None else _known_rows(gold_rows), run, gold_sql, pred_sql)
 
@@ -482,6 +496,7 @@ async def execute_and_compare_spark(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
+    sqlite_read_only: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's Spark SQL on Spark, then compare. Same return as above.
 
@@ -489,7 +504,9 @@ async def execute_and_compare_spark(
     """
 
     async def run_gold(sql: str) -> Optional[ResultSet]:
-        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(
+            db_path, sql, semaphore, timeout_s, raise_on_timeout=True, read_only=sqlite_read_only
+        )
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
@@ -510,6 +527,7 @@ async def execute_and_compare_postgres(
     timeout_s: float = 30.0,
     gold_rows: Optional[ResultSet] = None,
     gold_on_postgres: bool = False,
+    sqlite_read_only: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the BIRD gold SQL on SQLite and the model's PostgreSQL on PostgreSQL, then compare. Same return as above.
 
@@ -521,7 +539,9 @@ async def execute_and_compare_postgres(
     async def run_gold(sql: str) -> Optional[ResultSet]:
         if gold_on_postgres:
             return await execute_postgres_async(pool, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
-        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(
+            db_path, sql, semaphore, timeout_s, raise_on_timeout=True, read_only=sqlite_read_only
+        )
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:
@@ -541,6 +561,7 @@ async def execute_and_compare_mysql(
     semaphore: asyncio.Semaphore,
     timeout_s: float = 30.0,
     gold_on_mysql: bool = False,
+    sqlite_read_only: bool = False,
 ) -> tuple[bool, Optional[ResultSet], Optional[ResultSet], Optional[str]]:
     """Run the gold SQL and the model's MySQL, then compare. Same return as above.
 
@@ -551,7 +572,9 @@ async def execute_and_compare_mysql(
     async def run_gold(sql: str) -> Optional[ResultSet]:
         if gold_on_mysql:
             return await execute_mysql_async(dsn, db_id, sql, semaphore, timeout_s, raise_on_timeout=True)
-        rows = await execute_sqlite_async(db_path, sql, semaphore, timeout_s, raise_on_timeout=True)
+        rows = await execute_sqlite_async(
+            db_path, sql, semaphore, timeout_s, raise_on_timeout=True, read_only=sqlite_read_only
+        )
         return None if rows is None else normalize_rows(rows)
 
     async def run_pred(sql: str) -> Optional[ResultSet]:

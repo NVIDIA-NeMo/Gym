@@ -279,6 +279,22 @@ class TestExecuteSqlite:
 
     def test_timeout_does_not_affect_fast_or_failing_queries(self, tiny_db):
         assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x", timeout_s=30) == [(1,), (2,), (3,)]
+
+    def test_read_only_reads_but_does_not_write(self, tiny_db, tmp_path):
+        untouched = tiny_db.read_bytes()
+        assert execute_sqlite(tiny_db, "SELECT x FROM t ORDER BY x", read_only=True) == [(1,), (2,), (3,)]
+        assert execute_sqlite(tiny_db, "DELETE FROM t", read_only=True) is None
+        assert execute_sqlite(tiny_db, "CREATE TABLE u (y INTEGER)", read_only=True) is None
+        assert tiny_db.read_bytes() == untouched
+        # A file that does not exist is an error, not a new empty database.
+        assert execute_sqlite(tmp_path / "missing.sqlite", "SELECT 1", read_only=True) is None
+        assert not (tmp_path / "missing.sqlite").exists()
+
+    def test_read_only_takes_a_path_with_characters_special_in_a_uri(self, tiny_db, tmp_path):
+        odd = tmp_path / "a b?c#d%20" / "db.sqlite"
+        odd.parent.mkdir()
+        odd.write_bytes(tiny_db.read_bytes())
+        assert execute_sqlite(odd, "SELECT count(*) FROM t", read_only=True) == [(3,)]
         assert execute_sqlite(tiny_db, "SELEC BROKEN", timeout_s=30) is None
 
 
@@ -291,7 +307,7 @@ def _mock_execute_sqlite(monkeypatch, gold_result, pred_result):
     """Patch eval_utils.execute_sqlite to return canned results based on SQL string."""
     calls = []
 
-    def fake_execute(db_path, sql, timeout_s=None):
+    def fake_execute(db_path, sql, timeout_s=None, read_only=False):
         calls.append(sql)
         return gold_result if "GOLD_SQL" in sql else pred_result
 
@@ -311,7 +327,7 @@ async def test_execute_sqlite_async_success(monkeypatch):
 async def test_execute_sqlite_async_timeout_backstop(monkeypatch):
     """execute_sqlite is mocked, so the in-SQLite timeout is bypassed and the outer wait_for backstop trips."""
 
-    def slow_execute(db_path, sql, timeout_s=None):
+    def slow_execute(db_path, sql, timeout_s=None, read_only=False):
         time.sleep(10)
         return [(1,)]
 
@@ -378,7 +394,7 @@ async def test_execute_and_compare_gold_error(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_and_compare_pred_timeout(monkeypatch):
-    def slow_execute(db_path, sql, timeout_s=None):
+    def slow_execute(db_path, sql, timeout_s=None, read_only=False):
         if "SLOW" in sql:
             time.sleep(10)
         return [(1,)]
@@ -394,7 +410,7 @@ async def test_execute_and_compare_pred_timeout(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_and_compare_gold_timeout(monkeypatch):
-    def slow_execute(db_path, sql, timeout_s=None):
+    def slow_execute(db_path, sql, timeout_s=None, read_only=False):
         if "SLOW" in sql:
             time.sleep(10)
         return [(1,)]

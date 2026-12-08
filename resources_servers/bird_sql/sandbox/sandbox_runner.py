@@ -35,6 +35,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from eval_utils import execute_and_compare, execute_and_compare_postgres, execute_and_compare_spark
@@ -45,9 +46,65 @@ _MISSING = {"match": False, "error": "database_missing"}
 _POSTGRES_LOG = "/tmp/bird_sql_postgres.log"
 _POSTGRES_START_TIMEOUT_S = 120
 _MYSQL_START_TIMEOUT_S = 120
+_DATABASE_READ_TIMEOUT_S = 240  # when the request names none; the server sends its own
 _MYSQL_PRIVATE_DATA = "/tmp/bird_sql_mysql_data"
 # Directories of the server itself, and the record of what the image holds; every other directory is a database.
 _MYSQL_SERVER_DIRECTORIES = ("mysql", "sys", "performance_schema", "_bird_meta")
+
+
+def _read_once(paths: list[Path], deadline: float) -> None:
+    """Read each of ``paths`` from start to end, so that they are in memory before a query on them is timed.
+
+    A query's deadline is for the query. Where an image's files are fetched or cached per node, a node that has not
+    served a file before reads it slowly (25 to 55 MB a second measured on OpenSandbox, against GB a second once
+    cached). A query that needs much of a multi-GB database then misses a 30 s deadline it would meet in a second or
+    two, and the row would be scored as a wrong answer. One pass over a file already in memory takes about a second
+    per 4 GB.
+
+    Raises once ``deadline`` (a ``time.monotonic`` value) has passed: the runner then fails, and the server retries
+    the row in a new sandbox or masks it. A file this process may not read is skipped.
+    """
+    buffer = bytearray(8 << 20)
+    for path in paths:
+        try:
+            with open(path, "rb", buffering=0) as f:
+                while f.readinto(buffer):
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"Reading the database's files took too long (stopped in {path})")
+        except PermissionError:
+            continue
+
+
+_POSTGRES_FILES_SQL = """
+WITH own AS (
+    SELECT c.oid, c.reltoastrelid FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = %s
+), stored AS (
+    SELECT oid FROM own
+    UNION SELECT reltoastrelid FROM own WHERE reltoastrelid <> 0
+    UNION SELECT i.indexrelid FROM pg_index i JOIN own ON i.indrelid = own.reltoastrelid
+)
+SELECT pg_relation_filepath(oid) FROM stored WHERE pg_relation_filepath(oid) IS NOT NULL
+"""
+
+
+async def _postgres_files(dsn: str, db_id: str, data_dir: str) -> list[Path]:
+    """The files that hold ``db_id``'s tables, their indexes and their TOAST data, largest relations included in
+    full (a relation over 1 GB continues in ``<file>.1``, ``<file>.2``, ...)."""
+    import psycopg
+
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        cur = await conn.execute(_POSTGRES_FILES_SQL, (db_id,))
+        relative = [row[0] for row in await cur.fetchall()]
+    files = []
+    for name in relative:
+        first = Path(data_dir) / name
+        files.append(first)
+        segment = 1
+        while (more := first.with_name(f"{first.name}.{segment}")).exists():
+            files.append(more)
+            segment += 1
+    return files
 
 
 def _start_postgres(data_dir: str) -> None:
@@ -105,8 +162,8 @@ def _private_mysql_data(data_dir: str, db_id: str) -> str:
     """Copy the server's own files and ``db_id``'s database out of the image, and return the copy's directory.
 
     The server cannot run on the image's files where they are. It reads every data file it opens with direct I/O, and
-    an image layer that the container runtime loads lazily (nydus, on OpenSandbox) answers such a read with EINVAL,
-    so the server stops during startup. Files written inside the sandbox do not have that limit. The other databases
+    the image layers of some runtimes (the nydus snapshotter, on OpenSandbox) answer such a read with EINVAL, so the
+    server stops during startup. Files written inside the sandbox do not have that limit. The other databases
     are left out: the copy stays small however many databases the image holds, and their tables cannot be read from
     this sandbox. If ``db_id``'s directory is not found under its expected name, everything is copied.
     """
@@ -135,8 +192,6 @@ def _private_mysql_data(data_dir: str, db_id: str) -> str:
 def _start_mysql(data_dir: str, dsn: str, db_id: str) -> None:
     """Start a MySQL server on loopback over a private copy of ``db_id``'s data and wait until the reader login
     connects."""
-    import time
-
     from resources_servers.bird_sql.setup_bird_mysql import connect
 
     data_dir = _private_mysql_data(data_dir, db_id)
@@ -193,7 +248,16 @@ async def _grade(request: dict) -> dict:
         "semaphore": asyncio.Semaphore(1),
         "timeout_s": request["timeout_s"],
         "gold_rows": _stored_gold_rows(request.get("gold_result_path")),
+        # The databases are files of the image. Opened for writing, each would first be copied whole into the
+        # sandbox's writable layer (several GB for the largest), and many sandboxes doing that at once stall.
+        "sqlite_read_only": True,
     }
+
+    # One budget for reading this row's database files before its queries are timed (see `_read_once`).
+    read_deadline = time.monotonic() + request.get("database_read_timeout_s", _DATABASE_READ_TIMEOUT_S)
+    if dialect == "sqlite" or (not gold_on_server and queries["gold_rows"] is None):
+        # A query is about to run on the SQLite file.
+        _read_once([db_path], read_deadline)
 
     if dialect == "sqlite":
         match, _gold, _pred, error = await execute_and_compare(db_path=db_path, **queries)
@@ -203,6 +267,10 @@ async def _grade(request: dict) -> dict:
         _start_postgres(request["postgres_data_dir"])
         if not await _postgres_has(request["postgres_dsn"], request["db_id"]):
             return _MISSING
+        _read_once(
+            await _postgres_files(request["postgres_dsn"], request["db_id"], request["postgres_data_dir"]),
+            read_deadline,
+        )
         pool = PostgresPool(request["postgres_dsn"], 1)
         try:
             match, _gold, _pred, error = await execute_and_compare_postgres(
@@ -228,6 +296,7 @@ async def _grade(request: dict) -> dict:
         warehouse_dir = Path(request["spark_warehouse_dir"])
         if not is_loaded(warehouse_dir, request["db_id"]):
             return _MISSING
+        _read_once(sorted(p for p in (warehouse_dir / request["db_id"]).rglob("*") if p.is_file()), read_deadline)
         session = open_bird_spark_database(warehouse_dir, request["db_id"])
         try:
             # A dead Spark session raises SparkUnavailableError: the runner then exits nonzero and the row is masked.
