@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Resources-backed single-agent environment server."""
+"""Run one episode against a Resources Server and an Agent Server.
+
+The environment seeds sessions, invokes the agent, closes it to collect evidence, and scores the response.
+Each checkpoint records the next stage so a replacement attempt can resume there.
+"""
 
 import asyncio
 import functools
@@ -598,9 +602,7 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
         request: SingleAgentTurnRequest,
         cleanup: CleanupContext,
     ) -> SingleAgentTurnResponse:
-        # Steps: seed → invoke the agent → close the agent → verify → return.
-        # A boundary before each step names the next step, the sessions to reuse, and what that step needs,
-        # so a replacement attempt that continues a checkpoint resumes at that step.
+        """Resume at the saved stage, or start a new episode by seeding its sessions."""
         continuation = self.checkpoint_continuation(request) or {}
         stage = continuation.get("next", "seed")
         handles = (
@@ -623,9 +625,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             SingleAgentTurnResult.model_validate(continuation["result"]) if continuation.get("result") else None
         )
 
-        # A verify boundary is written after the unclassified-failure event below is observed, so a continuation
-        # that saved a report already holds it.
-        saved_before_verify = stage == "verify" and SAVED_FAILURE_REPORT_KEY in continuation
+        # The verify checkpoint already includes any unclassified agent failure observed before scoring.
+        failure_already_observed = stage == "verify" and SAVED_FAILURE_REPORT_KEY in continuation
         if stage in ("close_agent", "verify", "return"):
             # The diagnostics observed before this boundary (the agent's own, carried by its reply) were not
             # observed by this replacement request. Their events keep their ids, so a replay adds each once, and
@@ -729,106 +730,16 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             trajectory = close.trajectory
             stage = "verify"
 
-        def dumped_observations() -> dict | None:
-            return observations.model_dump(mode="json") if observations else None
-
-        def dumped_trajectory() -> dict | None:
-            return trajectory.model_dump(mode="json") if trajectory else None
-
         if stage == "verify":
-            action = agent_outcome_policy(agent_response, config=self.config.agent_outcome_policy)
-            cause = self._agent_failure(agent_response)
-            if (
-                agent_response.status == "failed"
-                and AGENT_OUTCOME_METADATA_KEY not in (agent_response.metadata or {})
-                and not saved_before_verify
-            ):
-                # An agent that reports failure without a classified outcome is verified like any other reply. The
-                # rollout is recorded as scored despite that failure, so it is not mistaken for a normal run.
-                observe_scored_despite_failure(
-                    boundary=FailureBoundary.AGENT,
-                    failure_kind=AGENT_RUN_ERROR,
-                    failure_reason=(agent_response.error.message if agent_response.error else None)
-                    or "The agent reported failure without a classified outcome",
-                    stage="agent",
-                )
-            if agent_response.status == "failed" and AGENT_OUTCOME_METADATA_KEY in (agent_response.metadata or {}):
-                extra = agent_response.model_extra or {}
-                report = extra.get("failure_report")
-                # A report that selects nothing (e.g. a provider 400 without a Gym failure) keeps the policy action.
-                unselected = (
-                    isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
-                )
-                if cause is None and "failure_report" in extra and not unselected:
-                    action = OutcomeAction.FAIL
-                elif cause is not None and cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
-                    action = self._timeout_action(action)
-                elif cause is not None and cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
-                    # An enclosing HTTP 500 is not a provider verdict or evidence of an unexecuted request.
-                    action = action if self._model_request_not_sent(agent_response) else OutcomeAction.FAIL
-            if action == OutcomeAction.COUNT_AS_ZERO:
-                # Explicit policy completion is not a verifier execution.
-                report = FailureReport.model_validate(agent_response.model_extra["failure_report"])
-                verification = SingleAgentTurnResult.model_validate(
-                    self._verify_body(request, agent_response)
-                    | {
-                        "reward": 0.0,
-                        "_ng_failure_class": cause.failure_kind,
-                        "failure_kind": cause.failure_kind,
-                        "_ng_failure_terminal": True,
-                        "_ng_failure_counts_as_zero": True,
-                        **FailureReportRow.fields(report),
-                    }
-                )
-                stage = "return"
-            elif action != OutcomeAction.VERIFY:
-                raise self._failure(
-                    stage="agent",
-                    failure_reason=agent_response.error.message if agent_response.error else "Agent reported failure",
-                    terminal=action == OutcomeAction.FAIL,
-                    failure_kind=(
-                        PROVIDER_CREDENTIALS_REJECTED
-                        if agent_outcome_credentials_rejected(agent_response)
-                        else cause.failure_kind
-                        if cause
-                        else None
-                    ),
-                    partial_response=agent_response,
-                    agent_observations=observations,
-                    trajectory=trajectory,
-                ) from cause
-        if stage == "verify":
-            await self.checkpoint_boundary(
+            verification = await self._score_after_agent_close(
                 request,
-                lambda: (
-                    {
-                        "next": "verify",
-                        "handles": handles.model_dump(),
-                        "response": agent_response.model_dump(mode="json"),
-                        "observations": dumped_observations(),
-                        "trajectory": dumped_trajectory(),
-                    }
-                    | with_saved_failure_report({})
-                ),
+                handles,
+                agent_response,
+                observations,
+                trajectory,
+                failure_already_observed=failure_already_observed,
             )
-            skipped_reward = self._skipped_verification_reward()
-            if skipped_reward is None:
-                async with self.checkpoint_step(request, handles.resources_verify_step_type):
-                    try:
-                        verification = await self._verify(request, handles, agent_response, observations, trajectory)
-                    finally:
-                        # Nothing borrows the attempt's sandbox group once /verify has replied; cleanup stops it too.
-                        if handles.attempt_sandbox is not None:
-                            await self.release_attempt_sandbox(handles.attempt_sandbox.key)
-            else:
-                # The flag marks the fixed reward, so anything reading the result can tell it from a measured one.
-                verification = SingleAgentTurnResult.model_validate(
-                    self._verify_body(request, agent_response)
-                    | {"reward": skipped_reward, "verification_skipped": True}
-                )
-            stage = "return"
 
-        # Every path ends here, at the return stage.
         # Record the result so a restore never runs a state-changing verification twice,
         # and park before the final cleanup, so a replacement restored here does not end before resume.
         await self.checkpoint_boundary(
@@ -838,8 +749,8 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
                     "next": "return",
                     "handles": handles.model_dump(),
                     "result": verification.model_dump(mode="json"),
-                    "observations": dumped_observations(),
-                    "trajectory": dumped_trajectory(),
+                    "observations": observations.model_dump(mode="json") if observations else None,
+                    "trajectory": trajectory.model_dump(mode="json") if trajectory else None,
                 }
                 # Kept outside the result, which collection rejects reserved diagnostic keys in.
                 | with_saved_failure_report({})
@@ -1519,6 +1430,112 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
             cookies=cookies,
         )
         await raise_boundary_failure(close_response)
+
+    async def _score_after_agent_close(
+        self,
+        request: SingleAgentTurnRequest,
+        handles: SessionHandles,
+        response: NeMoGymResponse,
+        observations: AgentObservationBundle | None,
+        trajectory: TrajectoryRecord | None,
+        *,
+        failure_already_observed: bool,
+    ) -> SingleAgentTurnResult:
+        """Apply the agent outcome first. Only a verifiable response reaches the verifier checkpoint."""
+        action, cause = self._resolve_agent_outcome(response, failure_already_observed=failure_already_observed)
+        if action == OutcomeAction.COUNT_AS_ZERO:
+            # Explicit policy completion is not a verifier execution.
+            report = FailureReport.model_validate(response.model_extra["failure_report"])
+            return SingleAgentTurnResult.model_validate(
+                self._verify_body(request, response)
+                | {
+                    "reward": 0.0,
+                    "_ng_failure_class": cause.failure_kind,
+                    "failure_kind": cause.failure_kind,
+                    "_ng_failure_terminal": True,
+                    "_ng_failure_counts_as_zero": True,
+                    **FailureReportRow.fields(report),
+                }
+            )
+        if action != OutcomeAction.VERIFY:
+            raise self._failure(
+                stage="agent",
+                failure_reason=response.error.message if response.error else "Agent reported failure",
+                terminal=action == OutcomeAction.FAIL,
+                failure_kind=(
+                    PROVIDER_CREDENTIALS_REJECTED
+                    if agent_outcome_credentials_rejected(response)
+                    else cause.failure_kind
+                    if cause
+                    else None
+                ),
+                partial_response=response,
+                agent_observations=observations,
+                trajectory=trajectory,
+            ) from cause
+
+        await self.checkpoint_boundary(
+            request,
+            lambda: (
+                {
+                    "next": "verify",
+                    "handles": handles.model_dump(),
+                    "response": response.model_dump(mode="json"),
+                    "observations": observations.model_dump(mode="json") if observations else None,
+                    "trajectory": trajectory.model_dump(mode="json") if trajectory else None,
+                }
+                | with_saved_failure_report({})
+            ),
+        )
+        skipped_reward = self._skipped_verification_reward()
+        if skipped_reward is not None:
+            return SingleAgentTurnResult.model_validate(
+                self._verify_body(request, response) | {"reward": skipped_reward, "verification_skipped": True}
+            )
+        async with self.checkpoint_step(request, handles.resources_verify_step_type):
+            try:
+                return await self._verify(request, handles, response, observations, trajectory)
+            finally:
+                # The verifier is the last borrower. Final cleanup also releases the group on cancellation.
+                if handles.attempt_sandbox is not None:
+                    await self.release_attempt_sandbox(handles.attempt_sandbox.key)
+
+    def _resolve_agent_outcome(
+        self, response: NeMoGymResponse, *, failure_already_observed: bool
+    ) -> tuple[OutcomeAction, NgFailureEvent | None]:
+        """Choose the scoring action using the configured policy and the evidence in the agent's reply."""
+        action = agent_outcome_policy(response, config=self.config.agent_outcome_policy)
+        if response.status != "failed":
+            return action, None
+        if AGENT_OUTCOME_METADATA_KEY not in (response.metadata or {}):
+            # These replies still get graded. A restored verification checkpoint already carries the observation.
+            if not failure_already_observed:
+                observe_scored_despite_failure(
+                    boundary=FailureBoundary.AGENT,
+                    failure_kind=AGENT_RUN_ERROR,
+                    failure_reason=(response.error.message if response.error else None)
+                    or "The agent reported failure without a classified outcome",
+                    stage="agent",
+                )
+            return action, None
+
+        cause = self._agent_failure(response)
+        if cause is None:
+            extra = response.model_extra or {}
+            if "failure_report" not in extra:
+                return action, None
+            report = extra["failure_report"]
+            # A report can explicitly select no Gym failure, e.g. for a provider 400.
+            unselected = isinstance(report, dict) and report.get("failure_id") is None and not report.get("omitted")
+            return (action if unselected else OutcomeAction.FAIL), None
+
+        if cause.failure_kind == MODEL_POLICY_RESPONSE_TIMEOUT:
+            return self._timeout_action(action), cause
+        if cause.failure_kind == MODEL_REQUEST_ERROR and cause.http_status is None:
+            # An enclosing HTTP 500 alone cannot establish whether the provider received the request.
+            if not self._model_request_not_sent(response):
+                return OutcomeAction.FAIL, cause
+        return action, cause
 
     async def _verify(
         self,
