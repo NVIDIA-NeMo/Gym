@@ -4,11 +4,13 @@
 import asyncio
 import hashlib
 import io
+import json
 import os
 import shlex
 import shutil
 import subprocess
 import tarfile
+import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -33,15 +35,37 @@ def source_tree(tmp_path: Path) -> Path:
     agent.mkdir(parents=True)
     (agent / "runner.py").write_text("current = True")
     (agent / "install_nooa_runtime.sh").write_text("#!/bin/bash\necho packaged-installer\n")
-    (agent / "runtime").mkdir()
-    (agent / "runtime/pyproject.toml").write_text(
-        "[project]\ndependencies = []\n[tool.nemo-gym-runtime]\n"
-        'core-dependencies = ["openai"]\nadditional-dependencies = ["requests"]\n'
-    )
     (agent / "results.json").write_text("secret")
     pin = "a" * 40
-    (agent / "requirements.txt").write_text(
-        f"-e nemo-gym[dev] @ ../../\njsonschema>=4\nnooa @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@{pin}\n"
+    import json
+
+    (agent / "pyproject.toml").write_text(
+        "[project]\ndependencies = "
+        + json.dumps(
+            [
+                "nemo-gym[dev]",
+                "jsonschema>=4",
+                f"nooa @ git+https://github.com/NVIDIA-NeMo/labs-OO-Agents.git@{pin}",
+            ]
+        )
+        + "\n"
+    )
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tmp_path),
+            "add",
+            "README.md",
+            "LICENSE",
+            "pyproject.toml",
+            "nemo_gym/module.py",
+            "responses_api_agents/nooa_agent/runner.py",
+            "responses_api_agents/nooa_agent/install_nooa_runtime.sh",
+            "responses_api_agents/nooa_agent/pyproject.toml",
+        ],
+        check=True,
     )
     return tmp_path
 
@@ -51,6 +75,8 @@ def test_archive_uses_current_source_without_private_files(source_tree: Path) ->
     with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
         assert set(archive.getnames()) == {
             "pyproject.toml",
+            "MANIFEST.in",
+            "responses_api_agents/nooa_agent/pyproject.toml",
             "README.md",
             "LICENSE",
             "nemo_gym/module.py",
@@ -74,6 +100,18 @@ def test_archive_uses_current_source_without_private_files(source_tree: Path) ->
     assert updated_fingerprint != fingerprint
 
 
+def test_archive_includes_tracked_package_assets(source_tree: Path) -> None:
+    asset = source_tree / "nemo_gym/config.yaml"
+    asset.write_text("current: true\n")
+    subprocess.run(["git", "-C", str(source_tree), "add", "nemo_gym/config.yaml"], check=True)
+    blob, fingerprint = sandbox_runtime._runtime_archive(source_tree)
+    with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
+        assert archive.extractfile("nemo_gym/config.yaml").read() == asset.read_bytes()
+        assert b"include nemo_gym/config.yaml" in archive.extractfile("MANIFEST.in").read()
+    asset.write_text("current: false\n")
+    assert sandbox_runtime._runtime_archive(source_tree)[1] != fingerprint
+
+
 def test_installer_changes_invalidate_runtime_fingerprint(source_tree: Path) -> None:
     before, fingerprint = sandbox_runtime._runtime_archive(source_tree)
     installer = source_tree / sandbox_runtime._INSTALLER_PATH
@@ -93,6 +131,16 @@ def test_expected_python_checksum_invalidates_runtime_fingerprint(
     after, updated_fingerprint = sandbox_runtime._runtime_archive(source_tree)
     assert after == before
     assert updated_fingerprint != fingerprint
+
+
+def test_archive_preserves_launching_gym_metadata(source_tree: Path) -> None:
+    blob, before = sandbox_runtime._runtime_archive(source_tree)
+    with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
+        assert archive.extractfile("pyproject.toml").read() == (source_tree / "pyproject.toml").read_bytes()
+        manifest = tomllib.loads(archive.extractfile("pyproject.toml").read().decode())
+    assert manifest["project"]["dependencies"] == ["openai==2.44.0", "ray[default]>=2.58.0"]
+    (source_tree / "pyproject.toml").write_text('[project]\ndependencies = ["openai==2.45.0"]')
+    assert sandbox_runtime._runtime_archive(source_tree)[1] != before
 
 
 @pytest.fixture
@@ -168,7 +216,7 @@ def test_installer_probe_accepts_glibc(tmp_path: Path, arch: str) -> None:
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Runtime probe requires bash")
 @pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
-async def test_musl_probe_stops_preparation_before_archive_downloads_or_uploads(
+async def test_musl_probe_without_a_musl_bundle_fails_closed_before_downloads_or_uploads(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     sandbox: AsyncMock,
@@ -176,6 +224,7 @@ async def test_musl_probe_stops_preparation_before_archive_downloads_or_uploads(
     portable_download: AsyncMock,
     arch: str,
 ) -> None:
+    """The probe reports a musl image; a glibc-only bundle configuration must not fall back to the network."""
     installer = Path(sandbox_runtime.__file__).with_name("install_nooa_runtime.sh")
     (source_tree / sandbox_runtime._INSTALLER_PATH).write_bytes(installer.read_bytes())
     package = sandbox_runtime._runtime_archive(source_tree)
@@ -192,11 +241,12 @@ async def test_musl_probe_stops_preparation_before_archive_downloads_or_uploads(
         result = subprocess.run(
             [bash, str(uploaded_probe), "probe"], env=env, capture_output=True, text=True, timeout=5
         )
+        assert result.stdout.strip() == f"{arch}/musl"
         return SandboxExecResult(result.stdout, result.stderr, result.returncode)
 
     sandbox.exec.side_effect = execute
-    with pytest.raises(RuntimeError, match="current NOOA runtime requires glibc; musl task images are unsupported"):
-        await sandbox_runtime.prepare_nooa_runtime(sandbox)
+    with pytest.raises(RuntimeError, match="runtime_wheelhouse_musl"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=tmp_path / "glibc-bundle")
     portable_download.assert_not_awaited()
     sandbox.upload.assert_awaited_once()
     assert sandbox.upload.await_args.args[1].endswith(".sh")
@@ -273,8 +323,8 @@ async def test_unhealthy_runtime_stages_verified_archives_and_installs(
         ("x86_64/gnu; rm -rf /", 0),
         ("", 0),
         ("x86_64/gnu", 7),
-        ("x86_64/musl", 0),
-        ("aarch64/musl", 0),
+        ("riscv64/gnu", 0),
+        ("x86_64/uclibc", 0),
     ],
 )
 async def test_probe_rejects_invalid_target_before_downloading(
@@ -296,7 +346,7 @@ async def test_changed_cached_archive_is_rejected_before_payload_uploads(
 ) -> None:
     portable_download.return_value.write_bytes(b"cache replaced after initial verification")
     sandbox.exec.side_effect = [SandboxExecResult("x86_64/gnu", "", 0), SandboxExecResult("", "", 1)]
-    with pytest.raises(RuntimeError, match="NOOA Python artifact checksum mismatch for x86_64/gnu"):
+    with pytest.raises(RuntimeError, match="NOOA Python artifact checksum mismatch before sandbox upload"):
         await sandbox_runtime.prepare_nooa_runtime(sandbox)
     sandbox.upload.assert_awaited_once()
     assert sandbox.exec.await_count == 2
@@ -400,10 +450,238 @@ async def test_cleanup_failure_does_not_discard_healthy_runtime(
     portable_download.assert_not_awaited()
 
 
-def test_archive_preserves_full_project_metadata(source_tree: Path) -> None:
-    blob, _ = sandbox_runtime._runtime_archive(source_tree)
-    with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
-        assert archive.extractfile("pyproject.toml").read() == (source_tree / "pyproject.toml").read_bytes()
+def test_runtime_entrypoint_import_does_not_load_controller_dependencies() -> None:
+    import subprocess
+    import sys
+
+    # A fresh interpreter catches imports hidden by a test process's module cache.
+    script = """
+import importlib.abc
+import sys
+class RejectControllerDependencies(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'ray', 'datasets', 'pyarrow', 'pandas', 'mlflow'}:
+            raise RuntimeError('task runtime imported controller dependency: ' + fullname)
+sys.meta_path.insert(0, RejectControllerDependencies())
+from responses_api_agents.nooa_agent.sandbox_entrypoint import SandboxInput
+from responses_api_agents.nooa_agent.invocation import NOOAInvocationConfig, validate_invocation
+from responses_api_agents.nooa_agent.task_agent import TaskAgent
+config = NOOAInvocationConfig(agent_class='responses_api_agents.nooa_agent.task_agent:TaskAgent',
+    invocation_adapter='responses_api_agents.nooa_agent.task_agent:invoke_solve_task')
+assert validate_invocation(config)[0] is TaskAgent
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=Path(sandbox_runtime.__file__).resolve().parents[2], check=True)
+
+
+@pytest.fixture
+def wheelhouse(tmp_path: Path, runtime_package: tuple[bytes, str], portable_download: AsyncMock) -> Path:
+    path = tmp_path / "wheelhouse"
+    path.mkdir()
+    (path / "python.tar.gz").write_bytes(portable_download.return_value.read_bytes())
+    with tarfile.open(path / "wheels.tar.gz", "w:gz") as archive:
+        data = b"fixture wheel bytes"
+        member = tarfile.TarInfo("fixture-1-py3-none-any.whl")
+        member.size = len(data)
+        archive.addfile(member, io.BytesIO(data))
+    manifest = {
+        "version": 1,
+        "target": "x86_64/gnu",
+        "source_fingerprint": runtime_package[1],
+        "python_version": sandbox_runtime._PYTHON_VERSION,
+        "python_sha256": sandbox_runtime._PYTHON_SHA256["x86_64/gnu"],
+        "wheels_sha256": hashlib.sha256((path / "wheels.tar.gz").read_bytes()).hexdigest(),
+        "glibc": "2.28",
+    }
+    (path / "manifest.json").write_text(json.dumps(manifest))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_offline_runtime_stages_only_verified_local_artifacts(
+    sandbox: AsyncMock, wheelhouse: Path, runtime_package: tuple[bytes, str], portable_download: AsyncMock
+) -> None:
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("glibc 2.31", "", 0),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("ready", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)
+    portable_download.assert_not_awaited()
+    script = sandbox.upload.await_args_list[0].args[1]
+    scratch = script.removesuffix(".sh")
+    assert sandbox.uploaded[f"{scratch}/wheels.tar.gz"] == (wheelhouse / "wheels.tar.gz").read_bytes()
+    assert sandbox.uploaded[f"{scratch}/python.tar.gz"] == (wheelhouse / "python.tar.gz").read_bytes()
+    command = shlex.split(sandbox.exec.await_args_list[3].args[0])
+    wheels_sha = json.loads((wheelhouse / "manifest.json").read_text())["wheels_sha256"]
+    expected_fingerprint = hashlib.sha256(f"{runtime_package[1]}:{wheels_sha}".encode()).hexdigest()
+    assert command[2] == "install"
+    assert command[4] == expected_fingerprint
+    assert command[-1] == wheels_sha
+    assert python == f"/opt/nemo-gym-nooa/{expected_fingerprint}-x86_64-gnu/python/bin/python3"
+
+
+@pytest.mark.parametrize("libc", ["gnu", "musl"])
+async def test_prepared_bundle_needs_no_checkout_and_keeps_its_runtime_identity(
+    monkeypatch, tmp_path, sandbox, wheelhouse, portable_download, libc
+):
+    if libc == "musl":
+        wheelhouse = musl_wheelhouse(tmp_path / "musl-wheelhouse", wheelhouse)
+
+    def no_checkout(*args):
+        raise AssertionError("A supplied bundle must not inspect Git or rebuild controller source")
+
+    monkeypatch.setattr(sandbox_runtime, "_runtime_archive", no_checkout)
+    monkeypatch.chdir(tmp_path)
+    manifest = json.loads((wheelhouse / "manifest.json").read_text())
+    manifest["source_fingerprint"] = "b" * 64
+    (wheelhouse / "manifest.json").write_text(json.dumps(manifest))
+    sandbox.exec.side_effect = [
+        SandboxExecResult(f"x86_64/{libc}", "", 0),
+        SandboxExecResult("glibc 2.31" if libc == "gnu" else "musl libc\nVersion 1.2.5", "", 0),
+        SandboxExecResult("ready", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    bundles = {"wheelhouse_path" if libc == "gnu" else "musl_wheelhouse_path": wheelhouse}
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox, **bundles)
+    expected = hashlib.sha256(f"{manifest['source_fingerprint']}:{manifest['wheels_sha256']}".encode()).hexdigest()
+    assert python == f"/opt/nemo-gym-nooa/{expected}-x86_64-{libc}/python/bin/python3"
+    portable_download.assert_not_awaited()
+
+
+def musl_wheelhouse(path: Path, gnu_wheelhouse: Path) -> Path:
+    """A musl bundle shaped like the glibc fixture's, with the musl Python digest and a musl manifest."""
+    path.mkdir()
+    (path / "python.tar.gz").write_bytes((gnu_wheelhouse / "python.tar.gz").read_bytes())
+    (path / "wheels.tar.gz").write_bytes((gnu_wheelhouse / "wheels.tar.gz").read_bytes())
+    manifest = json.loads((gnu_wheelhouse / "manifest.json").read_text())
+    manifest.pop("glibc")
+    manifest.update(
+        target="x86_64/musl",
+        libc="musl",
+        libc_version="1.2.3",
+        python_sha256=sandbox_runtime._PYTHON_SHA256["x86_64/musl"],
+    )
+    (path / "manifest.json").write_text(json.dumps(manifest))
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["1.2.5", "1.2.3", "1.2.4_git20230717"])
+async def test_offline_runtime_selects_the_musl_bundle_for_a_musl_image(
+    version: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sandbox: AsyncMock,
+    wheelhouse: Path,
+    runtime_package: tuple[bytes, str],
+    portable_download: AsyncMock,
+) -> None:
+    monkeypatch.setitem(
+        sandbox_runtime._PYTHON_SHA256,
+        "x86_64/musl",
+        hashlib.sha256((wheelhouse / "python.tar.gz").read_bytes()).hexdigest(),
+    )
+    musl = musl_wheelhouse(tmp_path / "musl-wheelhouse", wheelhouse)
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/musl", "", 0),
+        SandboxExecResult("", f"musl libc (x86_64)\nVersion {version}\nDynamic Program Loader\n", 1),
+        SandboxExecResult("", "", 1),
+        SandboxExecResult("ready", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    python = await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse, musl_wheelhouse_path=musl)
+    portable_download.assert_not_awaited()
+    assert sandbox.exec.await_args_list[1].args[0] == "ldd --version"
+    wheels_sha = json.loads((musl / "manifest.json").read_text())["wheels_sha256"]
+    expected_fingerprint = hashlib.sha256(f"{runtime_package[1]}:{wheels_sha}".encode()).hexdigest()
+    assert python == f"/opt/nemo-gym-nooa/{expected_fingerprint}-x86_64-musl/python/bin/python3"
+    script = sandbox.upload.await_args_list[0].args[1]
+    scratch = script.removesuffix(".sh")
+    assert sandbox.uploaded[f"{scratch}/wheels.tar.gz"] == (musl / "wheels.tar.gz").read_bytes()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ldd", ["musl libc (x86_64)\nVersion 1.1.24", "musl libc (x86_64)\nVersion 1.2.2_git20220101", "GNU libc 2.31", ""]
+)
+async def test_offline_runtime_rejects_an_old_or_unknown_musl_without_online_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sandbox: AsyncMock,
+    wheelhouse: Path,
+    portable_download: AsyncMock,
+    ldd: str,
+) -> None:
+    monkeypatch.setitem(
+        sandbox_runtime._PYTHON_SHA256,
+        "x86_64/musl",
+        hashlib.sha256((wheelhouse / "python.tar.gz").read_bytes()).hexdigest(),
+    )
+    musl = musl_wheelhouse(tmp_path / "musl-wheelhouse", wheelhouse)
+    sandbox.exec.side_effect = [SandboxExecResult("x86_64/musl", "", 0), SandboxExecResult("", ldd, 1)]
+    with pytest.raises(RuntimeError, match="requires musl >= 1.2.3"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse, musl_wheelhouse_path=musl)
+    portable_download.assert_not_awaited()
+    sandbox.upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("libc", ["glibc 2.17", "unknown", "glibc 2.31 extra"])
+async def test_offline_runtime_rejects_incompatible_libc_without_online_fallback(
+    sandbox: AsyncMock, wheelhouse: Path, portable_download: AsyncMock, libc: str
+) -> None:
+    sandbox.exec.side_effect = [SandboxExecResult("x86_64/gnu", "", 0), SandboxExecResult(libc, "", 0)]
+    with pytest.raises(RuntimeError, match="requires glibc >= 2.28"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)
+    portable_download.assert_not_awaited()
+    sandbox.upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["source", "target", "python", "wheels", "missing"])
+async def test_offline_runtime_rejects_incompatible_or_damaged_bundle_without_online_fallback(
+    sandbox: AsyncMock, wheelhouse: Path, portable_download: AsyncMock, changed: str
+) -> None:
+    if changed in {"source", "target"}:
+        manifest = json.loads((wheelhouse / "manifest.json").read_text())
+        manifest["source_fingerprint" if changed == "source" else "target"] = "" if changed == "source" else "changed"
+        (wheelhouse / "manifest.json").write_text(json.dumps(manifest))
+    elif changed == "missing":
+        (wheelhouse / "wheels.tar.gz").unlink()
+    else:
+        (wheelhouse / f"{changed}.tar.gz").write_bytes(b"replaced")
+    sandbox.exec.return_value = SandboxExecResult("x86_64/gnu", "", 0)
+    with pytest.raises(ValueError, match="NOOA wheelhouse"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)
+    portable_download.assert_not_awaited()
+    sandbox.upload.assert_awaited_once()
+    sandbox.exec.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_offline_runtime_revalidates_private_wheel_snapshot(
+    monkeypatch: pytest.MonkeyPatch, sandbox: AsyncMock, wheelhouse: Path, portable_download: AsyncMock
+) -> None:
+    copyfile = sandbox_runtime.shutil.copyfile
+
+    def replace_during_copy(source: Path, target: Path) -> Path:
+        result = copyfile(source, target)
+        if source.name == "wheels.tar.gz":
+            target.write_bytes(b"replaced while copying")
+        return result
+
+    monkeypatch.setattr(sandbox_runtime.shutil, "copyfile", replace_during_copy)
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("glibc 2.28", "", 0),
+        SandboxExecResult("", "", 1),
+    ]
+    with pytest.raises(RuntimeError, match="wheelhouse changed before sandbox upload"):
+        await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)
+    portable_download.assert_not_awaited()
+    sandbox.upload.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -438,3 +716,105 @@ async def test_runtime_packaging_does_not_block_other_requests(
     finally:
         release.set()
         await preparation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["validate", "snapshot"])
+async def test_bundle_work_keeps_loop_responsive_and_joins_cancelled_workers(
+    monkeypatch: pytest.MonkeyPatch, sandbox: AsyncMock, wheelhouse: Path, stage: str
+) -> None:
+    import threading
+
+    from responses_api_agents.nooa_agent import offline_runtime
+
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    snapshot_paths = []
+    module = offline_runtime if stage == "validate" else sandbox_runtime
+    name = "load_runtime_wheelhouse" if stage == "validate" else "_stage_runtime_artifacts"
+    original = getattr(module, name)
+
+    def blocked(*args, **kwargs):
+        if stage == "snapshot":
+            snapshot_paths.append(args[0])
+        entered.set()
+        assert release.wait(5), "Event loop stalled during bundle work"
+        result = original(*args, **kwargs)
+        completed.set()
+        return result
+
+    monkeypatch.setattr(module, name, blocked)
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("glibc 2.28", "", 0),
+        SandboxExecResult("", "", 1),
+    ]
+    preparation = asyncio.create_task(sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        preparation.cancel()
+        await asyncio.sleep(0.01)
+        assert not preparation.done()
+        assert not completed.is_set()
+        for path in snapshot_paths:
+            assert path.exists()
+        preparation.cancel()  # Repeated cancellation still cannot race the worker's files.
+        await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await preparation
+    assert completed.is_set()
+    assert all(not path.exists() for path in snapshot_paths)
+    assert sandbox.upload.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_runtime_io_bounds_concurrent_bundle_work() -> None:
+    import threading
+
+    lock = threading.Lock()
+    release = threading.Event()
+    two_started = threading.Event()
+    active = 0
+    peak = 0
+
+    def work() -> None:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 2:
+                two_started.set()
+        assert release.wait(5)
+        with lock:
+            active -= 1
+
+    tasks = [asyncio.create_task(sandbox_runtime._runtime_io(work)) for _ in range(6)]
+    try:
+        assert await asyncio.to_thread(two_started.wait, 3)
+        await asyncio.sleep(0.01)
+        assert peak == active == 2
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_glibc_217_bundle_accepts_ubuntu_1804_task_image(
+    sandbox: AsyncMock, wheelhouse: Path, portable_download: AsyncMock
+) -> None:
+    manifest_path = wheelhouse / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["glibc"] = "2.17"
+    manifest_path.write_text(json.dumps(manifest))
+    sandbox.exec.side_effect = [
+        SandboxExecResult("x86_64/gnu", "", 0),
+        SandboxExecResult("glibc 2.27", "", 0),
+        SandboxExecResult("", "", 0),
+        SandboxExecResult("", "", 0),
+    ]
+    assert (await sandbox_runtime.prepare_nooa_runtime(sandbox, wheelhouse_path=wheelhouse)).endswith("/bin/python3")
+    portable_download.assert_not_awaited()

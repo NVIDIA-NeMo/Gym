@@ -12,11 +12,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ast
 import importlib
 import importlib.metadata
 import sys
+from argparse import ArgumentParser
 from contextlib import nullcontext as does_not_raise
 from pathlib import Path
+from typing import Optional
 from unittest.mock import MagicMock, PropertyMock
 
 from omegaconf import DictConfig, OmegaConf
@@ -36,6 +39,7 @@ from nemo_gym.config.config_types import (
     ConfigMissingValuesError,
     ConfigPathNotFoundError,
     HeadServerConfigMalformedError,
+    InheritCycleError,
     MalformedConfigPathsError,
     NoServerInstancesError,
     ServerRefNotFoundError,
@@ -51,18 +55,28 @@ from nemo_gym.config.global_config import (
     ALLOW_UNSUPPORTED_PAIRING_KEY_NAME,
     DEFAULT_HEAD_SERVER_PORT,
     NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME,
+    ROLLOUT_STOP_AGENT_TYPES,
+    STEP_DRIVEN_AGENT_TYPES,
     USE_ABSOLUTE_IP,
+    UV_CACHE_DIR_KEY_NAME,
     UV_LOCK_TIMEOUT_KEY_NAME,
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
     _openai_version_matches_nemo_gym_constraint,
+    environment_servers_by_agent,
     find_open_port,
     get_first_server_config_dict,
     get_global_config_dict,
     resolve_dataset_agent,
 )
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides, recursively_hide_secrets
-from nemo_gym.rollout_collection import _environment_servers_by_agent
+
+
+@fixture(autouse=True)
+def _no_exported_uv_cache_dir(monkeypatch: MonkeyPatch) -> None:
+    # An exported UV_CACHE_DIR (CI runners set one) takes precedence over the default
+    # cache_dir/uv, so the default-config expectations only hold without it.
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
 
 
 class TestGlobalConfig:
@@ -199,6 +213,28 @@ class TestGlobalConfig:
 
         assert config[UV_LOCK_TIMEOUT_KEY_NAME] == expected
         assert nemo_gym.config.global_config.environ["UV_LOCK_TIMEOUT"] == str(expected)
+
+    @mark.parametrize(
+        ("exported", "configured", "expected"),
+        [
+            ("/warm/uv", {"uv_cache_dir": "/configured/uv"}, "/configured/uv"),  # the config key wins over the export
+            ("/warm/uv", {}, "/warm/uv"),  # an exported cache directory survives
+            (None, {}, str(Path("/local/cache") / "uv")),  # otherwise the default under the cache root
+        ],
+    )
+    def test_uv_cache_dir_precedence(
+        self, monkeypatch: MonkeyPatch, exported: Optional[str], configured: dict, expected: str
+    ) -> None:
+        self._mock_versions_for_testing(monkeypatch)
+        monkeypatch.setattr(
+            nemo_gym.config.global_config, "environ", {} if exported is None else {"UV_CACHE_DIR": exported}
+        )
+        self._mock_parse_environment(monkeypatch, DictConfig({"cache_dir": "/local/cache", **configured}))
+
+        config = get_global_config_dict()
+
+        assert config[UV_CACHE_DIR_KEY_NAME] == expected
+        assert nemo_gym.config.global_config.environ["UV_CACHE_DIR"] == expected
 
     def test_null_uv_lock_timeout_leaves_the_environment_alone(self, monkeypatch: MonkeyPatch) -> None:
         self._mock_versions_for_testing(monkeypatch)
@@ -1208,6 +1244,43 @@ contested: second_inner
         parser._recursively_swap_keys(config)
         with raises(ConfigMissingValuesError):
             parser.raise_on_missing_values(config)
+
+    @mark.parametrize("target_first", [False, True])
+    def test_inherit_chain_resolves_every_link(self, target_first: bool) -> None:
+        # target -> profile -> base: the target gets the base's fields, then the profile's overrides,
+        # then its own. Both moved sources are gone, whichever order the entries are listed in.
+        entries = {
+            "base": {"server": {"entrypoint": "app.py", "mode": "embedded"}, "extra": 1},
+            "profile": {"_inherit_from": "base", "_delete_key": "extra", "server": {"mode": "sandboxed"}},
+            "target": {"_inherit_from": "profile", "server": {"datasets": ["rows.jsonl"]}},
+        }
+        order = ["target", "profile", "base"] if target_first else ["base", "profile", "target"]
+        config = DictConfig({name: entries[name] for name in order})
+
+        GlobalConfigDictParser()._recursively_swap_keys(config)
+
+        assert OmegaConf.to_container(config) == {
+            "target": {"server": {"entrypoint": "app.py", "mode": "sandboxed", "datasets": ["rows.jsonl"]}}
+        }
+
+    def test_copy_of_an_inheriting_source_keeps_the_source(self) -> None:
+        config = DictConfig(
+            {
+                "base": {"a": 1},
+                "profile": {"_inherit_from": "base", "b": 2},
+                "clone": {"_copy": "profile", "c": 3},
+            }
+        )
+
+        GlobalConfigDictParser()._recursively_swap_keys(config)
+
+        assert OmegaConf.to_container(config) == {"profile": {"a": 1, "b": 2}, "clone": {"a": 1, "b": 2, "c": 3}}
+
+    def test_inherit_cycle_is_reported(self) -> None:
+        config = DictConfig({"first": {"_inherit_from": "second"}, "second": {"_inherit_from": "first"}})
+
+        with raises(InheritCycleError, match="second -> first -> second"):
+            GlobalConfigDictParser()._recursively_swap_keys(config)
 
     def test_missing_value_in_list_is_reported_not_crash(self) -> None:
         # A '???' as a list element (or inside a dict nested in a list) must not crash the swap; it is
@@ -2281,7 +2354,7 @@ class TestConfigLoadErrors:
                 }
             }
         }
-        assert _environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_environment_server"]}
+        assert environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_environment_server"]}
         assert "DEPRECATED: agents without an environment server: `mcqa_simple_agent`" in caplog.text
         assert "AgentWithoutEnvironmentServerError" in caplog.text
         assert "python scripts/add_legacy_agent_environment_servers.py path/to/config.yaml" in caplog.text
@@ -2323,7 +2396,7 @@ class TestConfigLoadErrors:
             GlobalConfigDictParser()._front_agents_without_environment_server(config)
 
         assert "mcqa_environment_server" not in config
-        assert _environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_served"]}
+        assert environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_served"]}
         assert "DEPRECATED" not in caplog.text
 
     def test_generated_relay_name_avoids_existing_entries(self) -> None:
@@ -2333,7 +2406,7 @@ class TestConfigLoadErrors:
         GlobalConfigDictParser()._front_agents_without_environment_server(config)
 
         assert config["mcqa_environment_server"] == {"note": "an unrelated top-level entry"}
-        assert _environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_simple_agent_environment_server"]}
+        assert environment_servers_by_agent(config) == {"mcqa_simple_agent": ["mcqa_simple_agent_environment_server"]}
 
     def _agent_with_environment_server_config(self, **extra) -> DictConfig:
         return OmegaConf.merge(
@@ -2367,7 +2440,7 @@ class TestConfigLoadErrors:
         )
 
         assert "mcqa_simple_agent" not in resolved
-        assert _environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
+        assert environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
         assert resolved.environment_server_routes == {"mcqa_tasks": "mcqa_environment_server"}
         assert resolved.renamed_agent.responses_api_agents.simple_agent.resources_server.name == "mcqa"
 
@@ -2384,7 +2457,7 @@ class TestConfigLoadErrors:
         )
 
         assert "mcqa_simple_agent" in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "mcqa_simple_agent": ["mcqa_environment_server"],
             "copied_agent": ["copied_environment_server"],
         }
@@ -2405,7 +2478,7 @@ class TestConfigLoadErrors:
 
         assert "mcqa_simple_agent" not in resolved
         assert "responses_api_agents" not in resolved.holder
-        assert _environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
+        assert environment_servers_by_agent(resolved) == {"renamed_agent": ["mcqa_environment_server"]}
 
     def test_agent_rename_preserves_explicit_environment_server_override(self) -> None:
         config = self._agent_with_environment_server_config(renamed_agent={"_inherit_from": "mcqa_simple_agent"})
@@ -2421,7 +2494,7 @@ class TestConfigLoadErrors:
             )
         )
 
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "other_agent": ["mcqa_environment_server"],
             "renamed_agent": ["renamed_environment_server"],
         }
@@ -2531,7 +2604,7 @@ class TestConfigLoadErrors:
         )
 
         assert "mcqa_simple_agent" not in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "renamed_agent": ["mcqa_environment_server"],
             "other_renamed_agent": ["other_environment_server"],
         }
@@ -2556,7 +2629,7 @@ class TestConfigLoadErrors:
 
         assert "mcqa_simple_agent" not in resolved
         assert "mcqa_environment_server" not in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "variant_a": ["variant_a_environment_server"],
             "variant_b": ["variant_b_environment_server"],
         }
@@ -2589,8 +2662,13 @@ class TestConfigLoadErrors:
 
         assert missing_path in str(error.value)
 
-    @mark.parametrize("resources_server", ["reasoning_gym", "tavily_search"])
-    def test_langchain_deepagents_configs_have_environment_servers(self, resources_server: str) -> None:
+    @mark.parametrize(
+        ("resources_server", "resources_instance"),
+        [("reasoning_gym", "reasoning_gym"), ("tavily_search", "tavily_search_resources_server")],
+    )
+    def test_langchain_deepagents_configs_have_environment_servers(
+        self, resources_server: str, resources_instance: str
+    ) -> None:
         agent_name = f"{resources_server}_langchain_deepagents_agent_model_server"
         config_path = (
             Path(__file__).resolve().parents[3]
@@ -2620,9 +2698,13 @@ class TestConfigLoadErrors:
             )
         )
 
-        environment = resolved[f"{agent_name}_environment_server"]["environment_servers"]["legacy_agent"]
+        environment = resolved[f"{agent_name}_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
         assert environment["entrypoint"] == "app.py"
         assert environment["agent_server"] == {"type": "responses_api_agents", "name": agent_name}
+        # single_agent_turn_legacy requires the Resources Server it seeds and verifies against.
+        assert environment["resources_server"] == {"type": "resources_servers", "name": resources_instance}
+        # The deepagents graph runs only its own tools, so the session sends it no grant.
+        assert environment["resources_tool_transports"] == []
 
     def test_multi_agent_environment_server_satisfies_agent_routing(self) -> None:
         parser = GlobalConfigDictParser()
@@ -2630,7 +2712,7 @@ class TestConfigLoadErrors:
 
         parser._front_agents_without_environment_server(config)
 
-        assert _environment_servers_by_agent(config) == {
+        assert environment_servers_by_agent(config) == {
             "participant_a": ["multi_agent_environment"],
             "participant_b": ["multi_agent_environment"],
         }
@@ -2672,7 +2754,7 @@ class TestConfigLoadErrors:
         )
 
         assert "participant_b" not in resolved
-        assert _environment_servers_by_agent(resolved) == {
+        assert environment_servers_by_agent(resolved) == {
             "participant_a": ["multi_agent_environment"],
             "renamed_b": ["multi_agent_environment"],
         }
@@ -2896,6 +2978,164 @@ class TestModelServerPairing:
         assert "vllm_model" in resolved["policy_model"]["responses_api_models"]
 
 
+# Agent apps that inherit `_seed_agent_session_state` from a session agent but do not serve agent sessions, so an
+# --agent-type swap must relay them through legacy_agent. Remove an entry, and list the agent in
+# AGENT_SESSION_AGENT_TYPES, once its session path does what its /run does.
+INHERITED_SESSIONS_NOT_SERVED = {
+    "agentic_turn_simulation_agent": "refuses an agent session: every episode needs the seed its /run opens",
+    "gdp_pdf_agent": "delivers the task's document only in its run()",
+    "labbench2_vlm_agent": "embeds the task's media only in its run()",
+    "pi_sandboxed_agent": "deprecated; routes the model only through its own seeded /run",
+    "vision2code_agent": "runs its verifier-guided revision passes (num_passes > 1) only in its run()",
+}
+
+
+def _agent_apps_with_sessions(agents_root: Path) -> tuple[set[str], set[str]]:
+    """Return the apps that define a session seed hook and those that inherit session support.
+
+    Read from source, since config composition never imports agent apps: a class inherits sessions when one of its
+    bases is a session class of its own app or one it imports from another agent's app.
+    """
+    trees = {app.parent.name: ast.parse(app.read_text(encoding="utf-8")) for app in agents_root.glob("*/app.py")}
+    seed_hooks = {"_seed_agent_session_state", "_new_session_state"}
+    session_classes = {
+        name: {
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ClassDef)
+            and any(
+                isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in seed_hooks
+                for item in node.body
+            )
+        }
+        for name, tree in trees.items()
+    }
+    implementing = {name for name, classes in session_classes.items() if classes}
+    imports = {
+        name: {
+            alias.asname or alias.name: (node.module.split(".")[1], alias.name)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.startswith("responses_api_agents.")
+            and node.module.endswith(".app")
+            for alias in node.names
+        }
+        for name, tree in trees.items()
+    }
+    changed = True
+    while changed:
+        changed = False
+        for name, tree in trees.items():
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef) or node.name in session_classes[name]:
+                    continue
+                for base in node.bases:
+                    if not isinstance(base, ast.Name):
+                        continue
+                    source_app, source_class = imports[name].get(base.id, (name, base.id))
+                    if source_class in session_classes.get(source_app, set()):
+                        session_classes[name].add(node.name)
+                        changed = True
+                        break
+    return implementing, {name for name, classes in session_classes.items() if classes} - implementing
+
+
+class TestIgnoredAgentTypeSelection:
+    """`--agent-type` must select an agent the composed config runs the run's tasks on."""
+
+    CODEX = DictConfig({"codex_agent": {"responses_api_agents": {"codex_agent": {"resources_server": None}}}})
+
+    @staticmethod
+    def _bound_agent(agent_type: str, resources_server: str) -> dict:
+        return {
+            "responses_api_agents": {
+                agent_type: {"resources_server": {"type": "resources_servers", "name": resources_server}}
+            }
+        }
+
+    def _flat_config(self, **extra) -> DictConfig:
+        """A benchmark split that runs on Codex, composed with a train split that runs on simple_agent."""
+        return DictConfig(
+            {
+                "bench_resources_server": {
+                    "resources_servers": {"bench": {"datasets": [{"name": "bench", "type": "benchmark"}]}}
+                },
+                "train_resources_server": {
+                    "resources_servers": {"train": {"datasets": [{"name": "train", "type": "train"}]}}
+                },
+                "bench_agent": self._bound_agent("codex_agent", "bench_resources_server"),
+                "train_agent": self._bound_agent("simple_agent", "train_resources_server"),
+                **extra,
+            }
+        )
+
+    def _taskset_config(self) -> DictConfig:
+        """A taskset routed to a single_agent_turn server that binds OpenCode, plus a loaded Codex instance."""
+        return DictConfig(
+            {
+                "environment_server_routes": {"pro:benchmark": "pro_episode"},
+                "pro_resources_server": {
+                    "resources_servers": {
+                        "pro": {
+                            "datasets": [
+                                {"name": "pro", "type": "benchmark", "taskset": "pro:benchmark"},
+                                # No route: data preparation reports it, not this check.
+                                {"name": "unrouted", "type": "benchmark", "taskset": "pro:unrouted"},
+                            ]
+                        }
+                    }
+                },
+                "pro_episode": {
+                    "environment_servers": {
+                        "single_agent_turn": {
+                            "resources_server": {"type": "resources_servers", "name": "pro_resources_server"},
+                            "agent_server": {"type": "responses_api_agents", "name": "pro_agent"},
+                        }
+                    }
+                },
+                "pro_agent": {"responses_api_agents": {"opencode_agent": {"resources_server": None}}},
+                **self.CODEX,
+            }
+        )
+
+    def _check(self, config: DictConfig, selected: DictConfig = CODEX) -> None:
+        parser = GlobalConfigDictParser()
+        parser._raise_on_ignored_agent_type(config, parser._agent_instances(selected))
+
+    def test_only_the_split_the_run_collects_is_checked(self) -> None:
+        self._check(self._flat_config(split="benchmark"))
+        with raises(AgentCompositionError) as error:
+            self._check(self._flat_config(split="train"))
+        assert "  - dataset 'train' of train_resources_server runs on train_agent (simple_agent)" in str(error.value)
+
+    def test_without_a_split_every_mismatched_dataset_is_listed(self) -> None:
+        with raises(AgentCompositionError) as error:
+            self._check(self._flat_config())
+        listing = [line for line in str(error.value).splitlines() if line.startswith("  - ")]
+        assert listing == ["  - dataset 'train' of train_resources_server runs on train_agent (simple_agent)"]
+
+    def test_taskset_mismatch_names_the_route_and_its_rebinding(self) -> None:
+        with raises(AgentCompositionError) as error:
+            self._check(self._taskset_config())
+        message = str(error.value)
+        assert message.startswith("--agent-type loaded codex_agent (codex_agent), but these tasks")
+        listing = [line for line in message.splitlines() if line.startswith("  - ")]
+        assert listing == [
+            "  - taskset 'pro:benchmark' of pro_resources_server routes to pro_episode, which runs pro_agent "
+            "(opencode_agent)"
+        ]
+        assert "  ++pro_episode.environment_servers.single_agent_turn.agent_server.name=codex_agent" in message
+
+    def test_rebinding_the_route_satisfies_the_selection(self) -> None:
+        config = self._taskset_config()
+        config.pro_episode.environment_servers.single_agent_turn.agent_server.name = "codex_agent"
+        self._check(config)
+
+    def test_a_config_that_declares_no_agent_selects_nothing_to_check(self) -> None:
+        self._check(self._taskset_config(), DictConfig({"overlay": {"timeout": 60}}))
+
+
 class TestComposeUnboundAgent:
     """Composition of a standalone agent config onto the environment's agent instances."""
 
@@ -2987,9 +3227,9 @@ class TestComposeUnboundAgent:
         return self._parse(DictConfig({"config_paths": list(paths)}))
 
     def test_shipped_terminus_template_replaces_a_benchmarks_agent(self) -> None:
-        """`--benchmark terminal_bench_2_1/opencode --agent-type terminus_2_sandboxed_agent` swaps the harness."""
+        """`--benchmark terminal_bench_2_1/opencode_legacy_agent --agent-type terminus_2_sandboxed_agent` swaps the harness."""
         config = self._parse_config_paths(
-            "benchmarks/terminal_bench_2_1/opencode.yaml",
+            "benchmarks/terminal_bench_2_1/opencode_legacy_agent.yaml",
             "responses_api_agents/terminus_2_sandboxed_agent/configs/terminus_2_sandboxed_agent.yaml",
         )
         agents = {
@@ -3472,11 +3712,82 @@ class TestComposeUnboundAgent:
         assert OmegaConf.to_container(servers["legacy_agent"]) == {
             "entrypoint": "app.py",
             "agent_server": {"type": "responses_api_agents", "name": f"gpqa_mcqa_{harness_type}"},
+            "default_episode_timeout_seconds": 600,
         }
 
-    @mark.parametrize("harness_type", ["hermes_agent", "opencode_agent", "pool_agent"])
-    def test_swap_to_agent_with_sessions_keeps_single_agent_turn_legacy(self, harness_type: str) -> None:
+    @mark.parametrize("harness_type", ["opencode_sandboxed_agent", "prime_agent"])
+    def test_swap_rejects_a_legacy_relay_that_would_drop_the_attempt_sandbox(self, harness_type: str) -> None:
         config = self._session_environment_config(harness_type)
+        server = config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        server["sandbox_provider"] = "attempt_sandboxes"
+        server["sandbox_config"] = {"image": "python", "workdir": "/workspace", "network": "inherit", "ttl_s": 3600}
+
+        with raises(ConfigError, match="legacy_agent relay.*cannot lend"):
+            GlobalConfigDictParser().compose_unbound_agent(config)
+
+    @mark.parametrize("configured", [None, 600, 43200])
+    def test_legacy_relay_keeps_an_explicit_episode_deadline(self, configured: object) -> None:
+        config = self._session_environment_config("opencode_sandboxed_agent")
+        server = config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        server["default_episode_timeout_seconds"] = configured
+
+        GlobalConfigDictParser().compose_unbound_agent(config)
+
+        relay = config["gpqa_mcqa_environment_server"]["environment_servers"]["legacy_agent"]
+        assert "default_episode_timeout_seconds" in relay
+        assert relay["default_episode_timeout_seconds"] == configured
+
+    def test_legacy_relay_leaves_an_omitted_episode_deadline_to_the_relays_default(self) -> None:
+        config = self._session_environment_config("opencode_sandboxed_agent")
+        server = config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        del server["default_episode_timeout_seconds"]
+
+        GlobalConfigDictParser().compose_unbound_agent(config)
+
+        relay = config["gpqa_mcqa_environment_server"]["environment_servers"]["legacy_agent"]
+        assert "default_episode_timeout_seconds" not in relay
+
+    @mark.parametrize("harness_type", sorted(nemo_gym.config.global_config.HOST_RUN_SWAP_AGENT_TYPES))
+    def test_swap_to_host_run_template_keeps_legacy_relay(self, harness_type: str) -> None:
+        """A session agent whose swap template runs on the host, with no model_server as shipped, keeps the relay."""
+        config = self._session_environment_config(harness_type)
+        config[harness_type].responses_api_agents[harness_type].pop("model_server")
+
+        GlobalConfigDictParser().compose_unbound_agent(config)
+
+        servers = config["gpqa_mcqa_environment_server"]["environment_servers"]
+        assert harness_type in AGENT_SESSION_AGENT_TYPES
+        assert list(servers) == ["legacy_agent"]
+
+    def test_legacy_relay_keeps_the_servers_own_worker_settings(self) -> None:
+        config = self._session_environment_config("opencode_sandboxed_agent")
+        server = config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
+        server["num_workers"] = 4
+        server["uvicorn_reuse_port"] = True
+
+        GlobalConfigDictParser().compose_unbound_agent(config)
+
+        relay = config["gpqa_mcqa_environment_server"]["environment_servers"]["legacy_agent"]
+        assert relay["num_workers"] == 4
+        assert relay["uvicorn_reuse_port"] is True
+
+    @mark.parametrize(
+        ("harness_type", "transports"),
+        [
+            ("hermes_agent", ["mcp"]),
+            ("opencode_agent", ["mcp"]),
+            ("pool_agent", ["mcp"]),
+            ("legal_agent_bench_native", ["mcp"]),
+            ("langchain_deepagents_agent", ["direct_http"]),
+        ],
+    )
+    def test_swap_to_agent_with_sessions_keeps_single_agent_turn_legacy(
+        self, harness_type: str, transports: list[str]
+    ) -> None:
+        config = self._session_environment_config(harness_type)
+        config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"][
+            "resources_tool_transports"
+        ] = transports
         server_before = OmegaConf.to_container(
             config["gpqa_mcqa_environment_server"]["environment_servers"]["single_agent_turn_legacy"]
         )
@@ -3486,18 +3797,109 @@ class TestComposeUnboundAgent:
         servers = config["gpqa_mcqa_environment_server"]["environment_servers"]
         assert list(servers) == ["single_agent_turn_legacy"]
         server_before["agent_server"]["name"] = f"gpqa_mcqa_{harness_type}"
+        if harness_type == "langchain_deepagents_agent":
+            server_before["resources_tool_transports"] = []
         assert OmegaConf.to_container(servers["single_agent_turn_legacy"]) == server_before
 
     def test_agent_session_agent_types_match_the_agent_apps(self) -> None:
-        """Every agent app that seeds agent sessions is listed, and nothing else is."""
+        """Every agent app that seeds agent sessions, itself or by inheriting them, is listed, and nothing else is.
+
+        A subclass of a session agent is listed so its --agent-type swaps keep agent sessions, unless
+        INHERITED_SESSIONS_NOT_SERVED names it with the reason its session path does not serve it.
+        """
         agents_root = Path(nemo_gym.config.global_config.__file__).parents[2] / "responses_api_agents"
-        implementing = {
+        implementing, inheriting = _agent_apps_with_sessions(agents_root)
+        not_served = set(INHERITED_SESSIONS_NOT_SERVED)
+
+        assert not_served <= inheriting, (
+            f"stale INHERITED_SESSIONS_NOT_SERVED entries: {sorted(not_served - inheriting)}"
+        )
+        expected = implementing | (inheriting - not_served)
+        assert AGENT_SESSION_AGENT_TYPES == expected, (
+            f"missing: {sorted(expected - AGENT_SESSION_AGENT_TYPES)}, "
+            f"not session agents: {sorted(AGENT_SESSION_AGENT_TYPES - expected)}"
+        )
+
+    def test_agent_apps_that_inherit_sessions_are_found(self, tmp_path: Path) -> None:
+        apps = {
+            "base_agent": "class BaseAgent:\n    async def _seed_agent_session_state(self, body): ...\n",
+            "custom_seed_agent": (
+                "from responses_api_agents.base_agent.app import BaseAgent\n"
+                "class CustomAgent(BaseAgent):\n    def _new_session_state(self, body): ...\n"
+            ),
+            "comment_only_agent": "# def _seed_agent_session_state(self, body): ...\n",
+            "child_agent": (
+                "from responses_api_agents.base_agent.app import BaseAgent as Parent\n"
+                "class ChildAgent(Parent):\n    pass\n"
+            ),
+            "grandchild_agent": (
+                "from responses_api_agents.child_agent.app import ChildAgent\nclass GrandchildAgent(ChildAgent): ...\n"
+            ),
+            # Importing a session agent's module, or subclassing another class from it, is not inheriting sessions.
+            "config_only_agent": (
+                "from responses_api_agents.base_agent.app import BaseAgent, BaseConfig\n"
+                "class OtherConfig(BaseConfig): ...\nclass OtherAgent: ...\n"
+            ),
+        }
+        for name, source in apps.items():
+            (tmp_path / name).mkdir()
+            (tmp_path / name / "app.py").write_text(source)
+
+        assert _agent_apps_with_sessions(tmp_path) == (
+            {"base_agent", "custom_seed_agent"},
+            {"child_agent", "grandchild_agent"},
+        )
+
+    def test_step_driven_agent_types_match_the_agent_apps(self) -> None:
+        """Every agent app that reads the episode's step limit, and so takes one step per activation that names it, is
+        listed, and nothing else is; each keeps agent sessions. A subclass that inherits the reading is not listed
+        until it is checked to take one step."""
+        agents_root = Path(nemo_gym.config.global_config.__file__).parents[2] / "responses_api_agents"
+        reading = {
             app.parent.name
             for app in agents_root.glob("*/app.py")
-            if "def _seed_agent_session_state(" in app.read_text(encoding="utf-8")
+            if "AGENT_EPISODE_STEP_LIMIT_HEADER" in app.read_text(encoding="utf-8")
         }
 
-        assert implementing == AGENT_SESSION_AGENT_TYPES
+        assert reading == STEP_DRIVEN_AGENT_TYPES
+        assert STEP_DRIVEN_AGENT_TYPES <= AGENT_SESSION_AGENT_TYPES
+
+    def test_rollout_stop_agent_types_match_the_agent_apps(self) -> None:
+        """Every agent app that returns its sandbox session for a rollout stop is listed, and nothing else is; each
+        keeps agent sessions."""
+        agents_root = Path(nemo_gym.config.global_config.__file__).parents[2] / "responses_api_agents"
+        stopping = {
+            app.parent.name
+            for app in agents_root.glob("*/app.py")
+            if "def _rollout_sandbox_session(" in app.read_text(encoding="utf-8")
+        }
+
+        assert stopping == ROLLOUT_STOP_AGENT_TYPES
+        assert ROLLOUT_STOP_AGENT_TYPES <= AGENT_SESSION_AGENT_TYPES
+
+    def test_langgraph_swap_keeps_unrelated_session_tool_grants(self) -> None:
+        config = self._session_environment_config("langgraph_agent")
+        config.langgraph_agent.responses_api_agents.langgraph_agent.resources_server = None
+        config["independent_agent"] = {
+            "responses_api_agents": {"hermes_agent": {"entrypoint": "app.py", "resources_server": None}}
+        }
+        config["independent_environment"] = {
+            "environment_servers": {
+                "single_agent_turn_legacy": {
+                    "agent_server": {"type": "responses_api_agents", "name": "independent_agent"},
+                    "resources_tool_transports": ["mcp"],
+                }
+            }
+        }
+        independent_before = OmegaConf.to_container(config.independent_environment)
+
+        GlobalConfigDictParser().compose_unbound_agent(config, selected_agent="langgraph_agent")
+
+        environment = config.gpqa_mcqa_environment_server.environment_servers.single_agent_turn_legacy
+        assert environment.agent_server.name == "gpqa_mcqa_langgraph_agent"
+        assert environment.resources_tool_transports == []
+        assert OmegaConf.to_container(config.independent_environment) == independent_before
+        assert config.independent_agent.responses_api_agents.hermes_agent.resources_server is None
 
     def _cli_dict(self, config: dict) -> DictConfig:
         """A command line dict as Hydra hands it over: struct, so an undeclared key is an error."""
@@ -3718,8 +4120,20 @@ def test_explicit_default_host_skips_hostname_resolution(monkeypatch):
     resolver.assert_not_called()
 
 
+# The fallback key without a scope, a scope without the key (a benchmark config), and neither.
+NO_ROUTE_FALLBACK = [
+    {},
+    {"absolute_ip_server_types": ["responses_api_models"]},
+    {"absolute_ip_route_fallback": True},
+]
+# What a task-folder run sets: only it falls back to the default route's address.
+ROUTE_FALLBACK = {"absolute_ip_server_types": ["responses_api_models"], "absolute_ip_route_fallback": True}
+
+
+@mark.parametrize("settings", NO_ROUTE_FALLBACK, ids=["unscoped", "scoped", "fallback-unscoped"])
+@mark.parametrize("route", [None, "192.168.1.23"])
 @mark.parametrize("resolved", [None, "127.0.1.1", "0.0.0.0"])
-def test_absolute_ip_reports_unusable_hostname(monkeypatch, resolved):
+def test_absolute_ip_reports_unusable_hostname(monkeypatch, resolved, route, settings):
     from socket import gaierror
 
     from nemo_gym.config.config_types import ConfigError
@@ -3730,8 +4144,88 @@ def test_absolute_ip_reports_unusable_hostname(monkeypatch, resolved):
         else MagicMock(return_value=resolved)
     )
     monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", resolver)
-    with raises(ConfigError, match="default_host=.*reachable from the sandbox"):
-        GlobalConfigDictParser().parse(_absolute_ip_parse_config({}))
+    monkeypatch.setattr(nemo_gym.config.global_config, "_default_route_address", lambda: route)
+    # Only a task-folder run falls back, and only scoped: unscoped, the fallback would reach every server.
+    expected = "Cannot resolve host" if resolved is None else f"resolves to {resolved}, which cannot advertise"
+    with raises(ConfigError, match=f"{expected}.*default_host=.*reachable from the sandbox"):
+        GlobalConfigDictParser().parse(_absolute_ip_parse_config(settings))
+
+
+@mark.parametrize("resolved", [None, "127.0.1.1", "127.0.0.1"])
+def test_absolute_ip_falls_back_to_the_default_route_address_for_the_scoped_servers(monkeypatch, caplog, resolved):
+    from socket import gaierror
+
+    # A laptop: the hostname has no DNS entry (macOS `*.local`) or maps to loopback (Debian/Ubuntu's 127.0.1.1).
+    resolver = (
+        MagicMock(side_effect=gaierror("hostname does not resolve"))
+        if resolved is None
+        else MagicMock(return_value=resolved)
+    )
+    monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", resolver)
+    monkeypatch.setattr(nemo_gym.config.global_config, "_default_route_address", lambda: "192.168.1.23")
+    monkeypatch.setattr(nemo_gym.config.global_config, "_find_open_port_using_range", MagicMock(return_value=12345))
+    with caplog.at_level("WARNING", logger="nemo_gym.config.global_config"):
+        config = GlobalConfigDictParser().parse(
+            _absolute_ip_parse_config(
+                {**ROUTE_FALLBACK, "model": {"responses_api_models": {"m": {"entrypoint": "app.py"}}}}
+            )
+        )
+    assert config.model.responses_api_models.m.host == "192.168.1.23"
+    assert config.head_server.host == "127.0.0.1"
+    assert "advertising 192.168.1.23" in caplog.text and "+default_host" in caplog.text
+
+
+def test_absolute_ip_reports_a_scoped_run_without_a_default_route(monkeypatch):
+    from socket import gaierror
+
+    from nemo_gym.config.config_types import ConfigError
+
+    monkeypatch.setattr(
+        nemo_gym.config.global_config, "gethostbyname", MagicMock(side_effect=gaierror("hostname does not resolve"))
+    )
+    monkeypatch.setattr(nemo_gym.config.global_config, "_default_route_address", lambda: None)
+    with raises(ConfigError, match="no non-loopback address was found on the default route"):
+        GlobalConfigDictParser().parse(_absolute_ip_parse_config(ROUTE_FALLBACK))
+
+
+def test_absolute_ip_prefers_a_resolvable_hostname_over_the_default_route(monkeypatch):
+    monkeypatch.setattr(nemo_gym.config.global_config, "gethostbyname", MagicMock(return_value="10.1.2.3"))
+    route = MagicMock(return_value="192.168.1.23")
+    monkeypatch.setattr(nemo_gym.config.global_config, "_default_route_address", route)
+    config = GlobalConfigDictParser().parse(_absolute_ip_parse_config({}))
+    assert config.head_server.host == "10.1.2.3"
+    route.assert_not_called()
+
+
+class TestDefaultRouteAddress:
+    class _Probe:
+        def __init__(self, local=None, error=None):
+            self.local, self.error, self.connected = local, error, None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def connect(self, address):
+            if self.error is not None:
+                raise self.error
+            self.connected = address
+
+        def getsockname(self):
+            return (self.local, 40000)
+
+    def test_returns_the_routed_local_address(self, monkeypatch):
+        probe = self._Probe(local="192.168.1.23")
+        monkeypatch.setattr(nemo_gym.config.global_config, "socket", lambda *_: probe)
+        assert nemo_gym.config.global_config._default_route_address() == "192.168.1.23"
+        assert probe.connected == ("192.0.2.1", 9)
+
+    @mark.parametrize("probe", [_Probe(error=OSError("Network is unreachable")), _Probe(local="127.0.0.1")])
+    def test_returns_none_without_a_usable_route(self, monkeypatch, probe):
+        monkeypatch.setattr(nemo_gym.config.global_config, "socket", lambda *_: probe)
+        assert nemo_gym.config.global_config._default_route_address() is None
 
 
 class TestAbsoluteIpServerTypes:
@@ -3822,3 +4316,58 @@ def test_the_cli_parse_leaves_hydras_argument_parser_as_it_found_it(monkeypatch:
         GlobalConfigDictParser().parse_global_config_dict_from_cli()
 
     assert hydra_main_module.get_args_parser is original
+
+
+def test_the_cli_parse_survives_argparses_strict_help_check(monkeypatch: MonkeyPatch) -> None:
+    """Python 3.14 argparse rejects a help value that is not a str when the argument is added; hydra-core 1.3.x passes
+    one for `--shell-completion`. The check is installed here as 3.14 does, so the test runs on any Python."""
+
+    def strict_check_help(self, action) -> None:
+        if action.help is not None and not isinstance(action.help, str):
+            raise ValueError("badly formed help string")
+
+    original_add_argument = ArgumentParser.add_argument
+
+    def add_argument_with_help_check(self, *args, **kwargs):
+        action = original_add_argument(self, *args, **kwargs)
+        self._check_help(action)
+        return action
+
+    monkeypatch.setattr(ArgumentParser, "_check_help", strict_check_help, raising=False)
+    monkeypatch.setattr(ArgumentParser, "add_argument", add_argument_with_help_check)
+    monkeypatch.setattr(sys, "argv", ["gym", "+probe=1"])
+
+    config = GlobalConfigDictParser().parse_global_config_dict_from_cli()
+
+    assert config.probe == 1
+    assert ArgumentParser._check_help is strict_check_help
+
+
+class TestEnvironmentServerForRow:
+    ROUTES = {"math": "math_environment"}
+
+    def _route(self, taskset: Optional[str], routing_mode: str, environment_server_name: Optional[str] = None):
+        from nemo_gym.config.global_config import environment_server_for_row
+
+        return environment_server_for_row(
+            taskset, routing_mode=routing_mode, environment_server_name=environment_server_name, routes=self.ROUTES
+        )
+
+    def test_a_task_row_routes_by_its_taskset_in_every_mode(self):
+        for routing_mode in ("agent", "legacy", "taskset"):
+            assert self._route("math", routing_mode) == "math_environment"
+        with raises(ValueError, match="No environment server route is configured for taskset 'code'"):
+            self._route("code", "agent")
+
+    def test_a_flat_row_follows_the_routing_mode(self):
+        assert self._route(None, "agent") is None
+        assert self._route(None, "legacy", "legacy_environment") == "legacy_environment"
+        with raises(ValueError, match="taskset routing requires rows containing task_id.taskset"):
+            self._route(None, "taskset")
+
+    def test_a_flat_row_under_a_mode_it_cannot_apply_is_refused(self):
+        # Rollout collection's config validation refuses these first; other callers pass raw config values.
+        with raises(ValueError, match="environment_server_name is required when environment_routing_mode=legacy"):
+            self._route(None, "legacy")
+        with raises(ValueError, match="Unknown environment_routing_mode 'Legacy'"):
+            self._route(None, "Legacy", "legacy_environment")

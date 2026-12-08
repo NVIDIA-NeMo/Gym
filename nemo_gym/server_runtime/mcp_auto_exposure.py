@@ -26,7 +26,14 @@ override may filter them (exclude a route), append catch-all-backed tools (dispa
 per-tool schemas live in data: ``harvested + [catchall.tool(name, input_schema, description)]``), or
 return ``None``/``[]`` to expose nothing. A server can narrow one rollout's token to a subset of
 tools by overriding ``mcp_allowed_tools_for_session(seed_body)``; the token minted by that
-/seed_session response then lists and calls only those tools.
+/seed_session response then lists and calls only those tools. For an endpoint that code a model can
+read calls (a harness in a sandbox), two config options make it an ordinary one: ``mcp_server_name``
+is the name clients list it under, and ``mcp_bearer_token`` hands out the token as ``Authorization:
+Bearer``, requires it for tools/list, answers a tool outside the token's grant as an unknown tool,
+and words its errors without naming the framework or the tool's route. With ``mcp_bearer_token``
+the server signs its sessions with a secret made for the run (``SimpleServer.get_session_secret``),
+since code that reads one token could otherwise sign another session's with the public default key;
+exposure refuses to start if an override of ``get_session_secret()`` returns that public key.
 
 Dispatch is direct: the route's handler runs exactly once per MCP call, invoked with a fabricated
 ``Request`` whose ``.session`` is materialized directly — no middleware, no routing, no second app
@@ -75,7 +82,7 @@ from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from types import UnionType
-from typing import Any, Callable, Optional, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, Optional, Union, get_args, get_origin, get_type_hints
 from uuid import uuid4
 
 import jsonschema
@@ -95,7 +102,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
 
 from nemo_gym.client.server_client import SESSION_ID_KEY
-from nemo_gym.core.episode import current_episode_id
+from nemo_gym.core.episode_context import current_episode_id
+from nemo_gym.core.tool_output_images import split_tool_output_images
 from nemo_gym.server_runtime._checkpoint.errors import RolloutIdRequiredError
 from nemo_gym.server_runtime.base_resources_server import (
     MCP_TOKEN_EPISODE_CLAIM,
@@ -107,6 +115,7 @@ from nemo_gym.server_runtime.base_resources_server import (
     mcp_session_token_payload,
     mcp_session_token_serializer,
 )
+from nemo_gym.server_runtime.request_handling.session_routing import mcp_session_token
 
 
 LOG = logging.getLogger(__name__)
@@ -118,6 +127,18 @@ TOKEN_HEADER = NEMO_GYM_MCP_SESSION_TOKEN_HEADER
 MCP_URL_PATH = "/mcp"
 CONTROL_ROUTE_PREFIX = "/ng-control/"
 
+
+def advertised_name(server: Any) -> str:
+    """The name the MCP endpoint lists itself under: the config's ``mcp_server_name``, else the server's own."""
+    return getattr(server.config, "mcp_server_name", None) or server.config.name or type(server).__name__
+
+
+def session_token_header(server: Any) -> str:
+    """The header a session token rides in: ``Authorization``, as a bearer token, with ``mcp_bearer_token``;
+    else TOKEN_HEADER."""
+    return "Authorization" if getattr(server.config, "mcp_bearer_token", False) else TOKEN_HEADER
+
+
 PERMISSIVE_SCHEMA: dict = {"type": "object", "additionalProperties": True}
 
 # MCP clients reject tool names outside this alphabet, and verify-time name normalization
@@ -127,7 +148,7 @@ _MCP_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 # Path-template params from the public route.path string ("/{tool_name}", "/items/{id:int}").
 _PATH_PARAM_RE = re.compile(r"{([^}:]+)(?::[^}]*)?}")
 
-# Set to True on Gym middleware, a class or a function, that direct MCP dispatch may skip.
+# Set to True on a Gym middleware class that direct MCP dispatch may skip.
 # Matching by attribute rather than by module name keeps the check right when the middleware moves to another module.
 # A server's own middleware must not set it.
 SKIPPED_ON_DIRECT_MCP_DISPATCH = "skipped_on_direct_mcp_dispatch"
@@ -168,6 +189,17 @@ class BindResult:
     body_model: Optional[type[BaseModel]]
 
 
+def _resolve_annotation(name: str, annotation: Any, hints: dict[str, Any]) -> Any:
+    """Resolve deferred hints while honoring concrete annotations on a factory-set signature."""
+    return hints.get(name, annotation) if isinstance(annotation, str) else annotation
+
+
+def _is_request(annotation: Any) -> bool:
+    """Recognize the Request annotations for which FastAPI injects the live request."""
+    base = get_args(annotation)[0] if get_origin(annotation) is Annotated else annotation
+    return isinstance(base, type) and issubclass(base, Request)
+
+
 def bind_route(route: APIRoute) -> BindResult:
     """Classify one route's handler signature for direct dispatch (see :class:`BindResult`).
     Public introspection only.
@@ -187,16 +219,11 @@ def bind_route(route: APIRoute) -> BindResult:
     endpoint = route.endpoint
     reasons: list[str] = []
     try:
-        hints = get_type_hints(endpoint)
+        hints = get_type_hints(endpoint, include_extras=True)
     except Exception:  # unresolvable forward refs; only fatal if a needed annotation is a string
         hints = {}
     signature = inspect.signature(endpoint)
     path_params = set(_PATH_PARAM_RE.findall(route.path))
-
-    def resolve(name: str, raw: Any) -> Any:
-        if isinstance(raw, str):  # deferred annotation — get_type_hints is the resolver
-            return hints.get(name, raw)
-        return raw  # concrete object on the signature wins (FastAPI reads the signature too)
 
     request_params: list[str] = []
     body_param: Optional[str] = None
@@ -205,14 +232,14 @@ def bind_route(route: APIRoute) -> BindResult:
     path_param: Optional[str] = None
 
     for name, param in signature.parameters.items():
-        annotation = resolve(name, param.annotation)
+        annotation = _resolve_annotation(name, param.annotation, hints)
         if isinstance(annotation, str):
             reasons.append(f"unresolvable string annotation on {name!r}: {annotation!r}")
             continue
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             reasons.append(f"*args/**kwargs parameter {name!r}")
             continue
-        if annotation is Request:
+        if _is_request(annotation):
             request_params.append(name)
             continue
         if isinstance(annotation, type) and issubclass(annotation, BaseModel):
@@ -256,8 +283,10 @@ def bind_route(route: APIRoute) -> BindResult:
     if isinstance(route.response_model, type) and issubclass(route.response_model, BaseModel):
         return_model = route.response_model
     else:
-        ret = resolve("return", signature.return_annotation)
+        ret = _resolve_annotation("return", signature.return_annotation, hints)
         return_model = ret if isinstance(ret, type) and issubclass(ret, BaseModel) else None
+        if get_origin(route.response_model) is Annotated or get_origin(ret) is Annotated:
+            reasons.append("Annotated response models are not supported over MCP")
 
     if reasons:
         return BindResult(binding=None, reasons=reasons, body_model=body_model)
@@ -298,7 +327,7 @@ async def call_direct(
 ) -> Any:
     """Invoke the handler resolved at startup once and return its JSON-able payload.
 
-    Replicates what skipping Gym's own stack would otherwise lose: SessionMiddleware + add_session_id
+    Replicates what skipping Gym's own stack would otherwise lose: SessionMiddleware + SessionIDMiddleware
     become ``scope["session"] = {SESSION_ID_KEY: sid}`` (handlers only read request.session); the
     exception middleware's status-carrying text is reproduced by pre-formatting HTTPException /
     ValidationError / ClientResponseError into DirectDispatchError.
@@ -453,12 +482,9 @@ def harvest_tools(app: FastAPI, server: Any) -> dict[str, MCPTool]:
             continue  # Gym's SessionMiddleware — replaced by a materialized session on direct dispatch
         # Only the class's own marker counts: a subclass that overrides __call__ adds behaviour dispatch would skip.
         if vars(cls).get(SKIPPED_ON_DIRECT_MCP_DISPATCH, False):
-            continue  # Gym's rollout prefix and client disconnect middleware; see their definitions.
+            continue  # Gym's session ID, exception, rollout prefix and client disconnect middleware.
         if getattr(cls, "applies_to_mcp_requests", False):
             continue  # It does its job on the /mcp request as a whole (for example, checkpoint admission).
-        dispatch = m.kwargs.get("dispatch")
-        if dispatch is not None and getattr(dispatch, SKIPPED_ON_DIRECT_MCP_DISPATCH, False):
-            continue  # Gym's add_session_id / exception middleware
         custom_middleware.append(f"{cls.__module__}.{cls.__name__}")
     if custom_middleware:
         raise ValueError(
@@ -594,14 +620,19 @@ def _wrap_seed_session(app: FastAPI, mint_metadata: Callable[[Request, dict], di
     idx, route = _take_route(app, "/seed_session", "its response carries the MCP session token to the agent")
     method = route.endpoint
     signature = inspect.signature(method)
-    hints = get_type_hints(method)
+    # FastAPI reads validators and Body/Header/Depends markers from Annotated metadata;
+    # preserving it keeps the wrapped route's validation and dependency injection intact.
+    hints = get_type_hints(method, include_extras=True)
     # Does the original handler already declare a Request param? If so, reuse it; the wrapper reads
     # the Request out of that same name instead of injecting a second one.
     request_param_name = next(
-        (n for n, p in signature.parameters.items() if hints.get(n, p.annotation) is Request), None
+        (n for n, p in signature.parameters.items() if _is_request(_resolve_annotation(n, p.annotation, hints))),
+        None,
     )
     # The handler's own params, with deferred string annotations resolved so FastAPI sees real types.
-    params = [p.replace(annotation=hints.get(n, p.annotation)) for n, p in signature.parameters.items()]
+    params = [
+        p.replace(annotation=_resolve_annotation(n, p.annotation, hints)) for n, p in signature.parameters.items()
+    ]
     passthrough = tuple(signature.parameters)  # names to forward verbatim to the original handler
     if request_param_name is None:
         # No Request declared: prepend one, under a name no real handler param can collide with.
@@ -729,39 +760,57 @@ def _mint_session_metadata(server: Any, serializer: URLSafeSerializer, request: 
                 "with checkpointing on, a seed that mints an MCP token needs a rollout prefix"
             )
         payload[MCP_TOKEN_EPISODE_CLAIM] = episode_id.capture_key
+    token = serializer.dumps(payload)
+    header = session_token_header(server)
     return MCPServerMetadata(
-        server_name=server.config.name or type(server).__name__,
+        server_name=advertised_name(server),
         url_path=MCP_URL_PATH,
         transport="http",
-        headers={NEMO_GYM_MCP_SESSION_TOKEN_HEADER: serializer.dumps(payload)},
+        headers={header: f"Bearer {token}" if header == "Authorization" else token},
     ).model_dump()
 
 
 def _parse_session_token(
-    serializer: URLSafeSerializer, token: Optional[str], required: bool
+    serializer: URLSafeSerializer, token: Optional[str], required: bool, *, bearer: bool = False
 ) -> tuple[Optional[str], Optional[frozenset]]:
     """Decode a Gym MCP session token into ``(session id, token allow-list)``.
 
     ``required`` callers (tools/call) raise on a missing/forged token; optional callers (tools/list)
-    fall back to ``(None, None)``. A ``tools`` of None means the session is unrestricted.
+    fall back to ``(None, None)``. A ``tools`` of None means the session is unrestricted. With ``bearer``
+    (``mcp_bearer_token``) the errors name the ``Authorization`` header and no framework.
     """
     if not token:
         if required:
-            raise ValueError(f"Missing {NEMO_GYM_MCP_SESSION_TOKEN_HEADER} for Gym MCP tool call.")
+            raise ValueError(
+                "Missing session token (Authorization header)."
+                if bearer
+                else f"Missing {NEMO_GYM_MCP_SESSION_TOKEN_HEADER} for Gym MCP tool call."
+            )
         return None, None
     # Verified per call: caching claims per token would grow one entry per rollout with nothing to evict it.
     payload = mcp_session_token_payload(serializer, token)
     if payload is None:
         if required:
-            raise ValueError("Invalid Gym MCP session token.")
+            raise ValueError("Invalid session token." if bearer else "Invalid Gym MCP session token.")
         return None, None
     allowed = payload.get("tools")
     return payload["sid"], None if allowed is None else frozenset(allowed)
 
 
-def _to_result(payload: Any, *, output_schema: Optional[dict] = None) -> types.CallToolResult:
-    """Preserve text content and object-only structured content on both SDK versions."""
-    structured = payload if isinstance(payload, dict) else None
+def to_call_tool_result(
+    payload: Any, *, output_schema: Optional[dict] = None, is_error: bool = False
+) -> types.CallToolResult:
+    """Preserve text content and object-only structured content on both SDK versions.
+
+    ``is_error`` marks a result the agent should see as a failed call.
+
+    Images a tool lists under ``tool_output_images`` leave the text and structured content and follow it as MCP
+    image content, each after its label. A result with images carries no structured content unless the tool declares
+    an output schema: some clients, such as OpenCode, replace the content with the structured content when it is
+    present, which would drop the images.
+    """
+    payload, images = split_tool_output_images(payload)
+    structured = payload if isinstance(payload, dict) and (not images or output_schema is not None) else None
     if output_schema is not None:
         if structured is None:
             raise ValueError("Output validation error: outputSchema defined but no structured output returned")
@@ -770,9 +819,12 @@ def _to_result(payload: Any, *, output_schema: Optional[dict] = None) -> types.C
         except jsonschema.ValidationError as exc:
             raise ValueError(f"Output validation error: {exc.message}") from exc
     text = payload if isinstance(payload, str) else JSONResponse(payload).body.decode("utf-8")
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=text)], structuredContent=structured, isError=False
-    )
+    content: list[types.TextContent | types.ImageContent] = [types.TextContent(type="text", text=text)]
+    for image in images:
+        if image.label:
+            content.append(types.TextContent(type="text", text=image.label))
+        content.append(types.ImageContent(type="image", data=image.data, mimeType=image.media_type))
+    return types.CallToolResult(content=content, structuredContent=structured, isError=is_error)
 
 
 def _make_mcp_server(
@@ -814,7 +866,7 @@ def _make_mcp_server(
 
 def session_token_serializer(server: Any) -> URLSafeSerializer:
     """The serializer that signs and verifies this server's MCP session tokens."""
-    return mcp_session_token_serializer(server.get_session_middleware_key())
+    return mcp_session_token_serializer(server.session_secret)
 
 
 def maybe_auto_expose(server: Any, app: FastAPI) -> Optional[dict[str, MCPTool]]:
@@ -845,6 +897,18 @@ def install_auto_exposure(server: Any, app: FastAPI) -> dict[str, MCPTool]:
             "on the same server. Remove the hand-rolled /mcp mount and rely on expose_tools_over_mcp."
         )
 
+    token_header = session_token_header(server)
+    # With bearer tokens, only a session learns which tools exist, and only its own, and errors name no framework.
+    bearer = token_header == "Authorization"
+    if bearer and server.session_secret == server.get_session_middleware_key():
+        # Bearer tokens go to code that can read them. Anyone can compute the session middleware key from the
+        # server's class and name, and the default cookie name shows it, so that code could sign any session's token.
+        raise ValueError(
+            f"{server.config.name!r} sets mcp_bearer_token but signs its MCP session tokens with its public session "
+            f"middleware key: {type(server).__name__}.get_session_secret() must return a secret, as its default does "
+            "with mcp_bearer_token."
+        )
+
     serializer = session_token_serializer(server)
     tools = harvest_tools(app, server)
 
@@ -853,41 +917,61 @@ def install_auto_exposure(server: Any, app: FastAPI) -> dict[str, MCPTool]:
     _wrap_verify(app, server)
 
     def session_claims(ctx_request: Optional[Request], *, required: bool) -> tuple[Optional[str], Optional[frozenset]]:
-        token = ctx_request.headers.get(NEMO_GYM_MCP_SESSION_TOKEN_HEADER) if ctx_request is not None else None
-        return _parse_session_token(serializer, token, required)
+        token = mcp_session_token(ctx_request.headers, token_header) if ctx_request is not None else None
+        return _parse_session_token(serializer, token, required, bearer=bearer)
+
+    def unknown_tool(name: str, allowed: Optional[frozenset]) -> types.CallToolResult:
+        # Models hallucinate tool names, so answer the miss cheaply with a plain isError result
+        # instead of raising. The SDK still refreshes its tool cache and logs one warning per
+        # unknown name before this handler runs; that happens in its wrapper, out of our reach.
+        known = sorted(n for n in tools if allowed is None or n in allowed)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Unknown tool: {name!r}. Available tools: {known}")],
+            isError=True,
+        )
 
     async def list_tools(ctx_request: Optional[Request]) -> list[types.Tool]:
-        _, allowed = session_claims(ctx_request, required=False)
+        _, allowed = session_claims(ctx_request, required=bearer)
         return [t.tool for t in tools.values() if allowed is None or t.name in allowed]
 
     async def call_tool(ctx_request: Optional[Request], name: str, arguments: dict) -> types.CallToolResult:
         tool = tools.get(name)
         if tool is None:
-            # Models hallucinate tool names, so answer the miss cheaply with a plain isError result
-            # instead of raising. The SDK still refreshes its tool cache and logs one warning per
-            # unknown name before this handler runs; that happens in its wrapper, out of our reach.
-            return types.CallToolResult(
-                content=[
-                    types.TextContent(type="text", text=f"Unknown tool: {name!r}. Available tools: {sorted(tools)}")
-                ],
-                isError=True,
-            )
+            return unknown_tool(name, session_claims(ctx_request, required=True)[1] if bearer else None)
         session_id, allowed = session_claims(ctx_request, required=True)
         if allowed is not None and name not in allowed:
+            if bearer:
+                return unknown_tool(name, allowed)
             raise ValueError(f"Tool {name!r} is not allowed for this session.")
         try:
             payload = await call_direct(app, tool.binding, session_id, arguments, path_value=tool.path_value)
         except DirectDispatchError as exc:
-            raise ValueError(f"HTTP {exc.status} from POST /{name}: {exc.detail}")
-        return _to_result(payload, output_schema=tool.tool.model_dump(by_alias=True).get("outputSchema"))
+            raise ValueError(f"HTTP {exc.status} from {name if bearer else f'POST /{name}'}: {exc.detail}")
+        return to_call_tool_result(payload, output_schema=tool.tool.model_dump(by_alias=True).get("outputSchema"))
 
-    mcp_server = _make_mcp_server(server.config.name or type(server).__name__, list_tools, call_tool)
+    mount_mcp_endpoint(app, advertised_name(server), list_tools, call_tool)
+    return tools
+
+
+def mount_mcp_endpoint(
+    app: FastAPI,
+    server_name: str,
+    list_tools: Callable[[Optional[Request]], Awaitable[list[types.Tool]]],
+    call_tool: Callable[[Optional[Request], str, dict], Awaitable[types.CallToolResult]],
+) -> None:
+    """Serve ``list_tools`` and ``call_tool`` at ``/mcp`` on ``app``.
+
+    The endpoint is stateless Streamable HTTP with JSON responses, and runs within the app's lifespan. Each
+    handler receives the HTTP request that carried the MCP message (``None`` outside a request), so it can read
+    the caller's headers, such as a session token.
+    """
+    mcp_server = _make_mcp_server(server_name, list_tools, call_tool)
     manager = StreamableHTTPSessionManager(
         app=mcp_server,
         event_store=None,
         json_response=True,
         stateless=True,
-        # The agent reaches this endpoint server-to-server via the resources server's resolved host
+        # The agent reaches this endpoint server-to-server via the server's resolved host
         # (a routable IP/hostname on multi-node runs); enabling the SDK's Host/Origin allowlist would
         # mean enumerating every such host. DNS-rebinding protection defends browsers, which never
         # talk to this endpoint; disabling it is not what makes the endpoint safe.
@@ -919,4 +1003,10 @@ def install_auto_exposure(server: Any, app: FastAPI) -> dict[str, MCPTool]:
                 yield state
 
     app.router.lifespan_context = lifespan_wrapper
-    return tools
+
+
+# Serves the names this module had before a rename, such as _to_result, with a warning.
+from nemo_gym._moved_paths import moved_names_getattr  # noqa: E402
+
+
+__getattr__ = moved_names_getattr(__name__)
