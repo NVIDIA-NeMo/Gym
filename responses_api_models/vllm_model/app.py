@@ -705,7 +705,9 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "when the prompt and that budget together overflow, the call keeps the `context_length_exceeded` refusal "
             "(or empty completion), so a harness that compacts its history still gets the cue; "
             "`refit_output_budget_to_prompt` opts in to lowering that budget too. A prompt that leaves "
-            "no output token keeps the refusal too. Turn it off to keep every length refusal."
+            "no output token keeps the refusal too. Turn it off to keep every length refusal. vLLM 0.33 and later lower "
+            "an oversized budget themselves and do not refuse, so this setting applies only to engines that still "
+            "refuse, such as earlier vLLM releases."
         ),
     )
     refit_output_budget_to_prompt: bool = Field(
@@ -720,7 +722,10 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
             "window leaves no output token and keeps the `context_length_exceeded` refusal, as does any refusal that "
             "names no window. Off by default: with it off a prompt and budget that overflow together always keep the "
             "refusal, which is the cue a harness that compacts its history relies on. Enable it for a benchmark whose "
-            "agent does not compact and whose output budget is large against the window."
+            "agent does not compact and whose output budget is large against the window. vLLM 0.33 and later lower the "
+            "budget to what the window leaves themselves, whatever this setting says, and refuse only a prompt that "
+            "fills the window by itself. Against those releases, leaving this setting off does not keep the refusal: "
+            "the call returns a shorter answer, and a harness that compacts on the refusal does not get its cue."
         ),
     )
 
