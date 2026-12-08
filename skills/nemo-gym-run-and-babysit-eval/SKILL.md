@@ -30,7 +30,7 @@ Finish direct runs with the [saved-result checks](references/local-results.md): 
 read health and grading evidence, and reconcile the reported score with the saved benchmark aggregate.
 Evaluation against Gym servers already started with `gym env start` follows [supported agents](references/supported-agents.md);
 the authoring links below apply when building a benchmark or harness.
-The remaining sections describe submitted Slurm evaluations; direct runs use the references above.
+The numbered sections below describe submitted Slurm evaluations.
 
 The Gym pages are the reference; when they and this skill disagree, the pages win:
 [Configuration](https://github.com/NVIDIA-NeMo/Gym/blob/main/fern/versions/latest/pages/orchestration/configuration.mdx),
@@ -41,6 +41,25 @@ The Gym pages are the reference; when they and this skill disagree, the pages wi
 a harness, follow [add-benchmark](https://github.com/NVIDIA-NeMo/Gym/blob/main/.agents/skills/add-benchmark/SKILL.md) and [add-harness](https://github.com/NVIDIA-NeMo/Gym/blob/main/.agents/skills/add-harness/SKILL.md).
 The page links point into a full Gym checkout (`fern/...`); a copy of this skill installed on its own does not
 contain those pages, so read them in the Gym repository.
+
+### Resolve stale dataset metrics
+
+If `gym eval run` stops with `Found conflicting aggregate metrics`, inspect the reported
+`*_metrics_conflict.json` and confirm the dataset revision, split, and repeat count match the intended run.
+When the existing metrics file is stale, use `overwrite_metrics_conflicts` for that run to replace it with
+the recomputed values.
+
+- For a direct run, append the top-level override `++overwrite_metrics_conflicts=true` to `gym eval run`.
+- For a Slurm submission, add the setting under the benchmark's `run` block. The `prepare` block supplies
+  arguments to `gym eval prepare` only.
+
+  ```yaml
+  driver:
+    benchmarks:
+      my_benchmark:
+        run:
+          overwrite_metrics_conflicts: true
+  ```
 
 ## How to act
 
