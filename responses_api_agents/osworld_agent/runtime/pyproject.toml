@@ -16,7 +16,7 @@ dependencies = [
 [tool.uv]
 package = false
 # This layer shares the agent venv; retain the agent's existing Pillow contract.
-constraint-dependencies = ["pillow==12.3.0"]
+constraint-dependencies = ["pillow==13.0.0"]
 
 [tool.uv.workspace]
 members = []
