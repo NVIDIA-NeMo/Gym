@@ -58,6 +58,7 @@ from nemo_gym.client import trace_context_path_segment
 from nemo_gym.config_types import ModelServerRef, ResourcesServerRef
 from nemo_gym.core.correlation import TOKEN_CAPTURE_PATH_SEGMENT
 from nemo_gym.core.failure_kinds import MODEL_REQUEST_ERROR
+from nemo_gym.core.media import MediaFile, UnsupportedContentError, split_text_and_media
 from nemo_gym.global_config import get_global_config_dict
 from nemo_gym.models.token_capture.records import TOKEN_FIELDS
 from nemo_gym.openai_utils import (
@@ -80,7 +81,7 @@ from nemo_gym.rollout_observability import (
 from nemo_gym.sandbox import AsyncSandbox, SandboxSpec, create_provider
 from nemo_gym.sandbox.access import DirectSandboxConnection
 from nemo_gym.sandbox.config import resolve_provider_config
-from nemo_gym.sandbox.utils import read_text, upload_text
+from nemo_gym.sandbox.utils import read_text, stage_media, upload_text
 from nemo_gym.tool_access import DirectHTTPToolAccess, MCPToolAccess
 
 
@@ -132,6 +133,8 @@ class NOOAThinSession(AgentSessionState):
     owns_sandbox: bool = False
     workdir: str = "/app"
     tool_access: DirectHTTPToolAccess | None = None
+    # The media of the activation's task (its images), decoded; staged where the worker can read them.
+    task_media: list[MediaFile] = field(default_factory=list)
     # MCP servers granted to the rollout, in the worker's format: name -> definition.
     mcp_servers: dict[str, dict[str, Any]] = field(default_factory=dict)
     runtime_python: str | None = None
@@ -184,26 +187,28 @@ def _mcp_grants(accesses: list[MCPToolAccess]) -> dict[str, dict[str, Any]]:
 
 
 def _text(content: Any, role: str) -> str:
-    if isinstance(content, str):
-        return content
-    parts = []
-    for part in content or []:
-        part = part if isinstance(part, dict) else part.model_dump()
-        if part.get("type") != "input_text":
-            raise HTTPException(422, f"NOOA accepts text content only; {role} message carries {part.get('type')!r}")
-        parts.append(part.get("text", ""))
-    return "\n".join(parts)
+    """The text of a system or developer message; anything else in it is a 422."""
+    try:
+        text, media = split_text_and_media(content or [])
+    except UnsupportedContentError as error:
+        raise HTTPException(422, f"NOOA cannot take this {role} message: {error}") from error
+    if media:
+        raise HTTPException(422, f"NOOA accepts media only in user messages; a {role} message carries some")
+    return text
 
 
-def _task_text(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
-    """One task string from the request: instructions, system/developer preamble, then the user turn(s).
+def _task(body: NeMoGymResponseCreateParamsNonStreaming) -> tuple[str, list[MediaFile]]:
+    """The task from the request: one text, and the media of its user turn(s) in order.
 
-    NOOA's ``solve`` takes a single prompt, so nothing is dropped silently: the preamble is prepended
-    in order and any item NOOA cannot represent (assistant history, tool items) is a 422.
+    NOOA's ``solve`` takes a single prompt, so nothing is dropped silently: the instructions and the
+    system/developer preamble are prepended in order, the user turns' media are handed to the agent with
+    the text, and any item NOOA cannot represent (assistant history, tool items, media that is not an
+    inline base64 file) is a 422.
     """
     items = [{"type": "message", "role": "user", "content": body.input}] if isinstance(body.input, str) else body.input
     sections: list[str] = [body.instructions] if body.instructions else []
     users: list[str] = []
+    media: list[MediaFile] = []
     for index, item in enumerate(items):
         data = item if isinstance(item, dict) else item.model_dump()
         kind, role = data.get("type", "message"), data.get("role")
@@ -214,12 +219,17 @@ def _task_text(body: NeMoGymResponseCreateParamsNonStreaming) -> str:
                 raise HTTPException(422, f"NOOA expects {role} messages before the first user message")
             sections.append(_text(data.get("content"), role))
         elif role == "user":
-            users.append(_text(data.get("content"), role))
+            try:
+                text, attached = split_text_and_media(data.get("content") or [])
+            except UnsupportedContentError as error:
+                raise HTTPException(422, f"NOOA cannot take input[{index}]: {error}") from error
+            users.append(text)
+            media.extend(attached)
         else:
             raise HTTPException(422, f"NOOA cannot replay {role!r} messages; input[{index}] is unsupported")
     if not users:
         raise HTTPException(422, "NOOA task input must contain a user message")
-    return "\n\n".join(section for section in [*sections, *users] if section)
+    return "\n\n".join(section for section in [*sections, *users] if section), media
 
 
 # Stops that leave a gradable sandbox: the policy ran out of budget, or the supervisor stopped
@@ -369,7 +379,9 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             raise HTTPException(409, "Agent session does not match the rollout route")
         if body.tools and state.tool_access is None:
             raise HTTPException(422, "Resource tools require a direct HTTP grant")
-        task = _task_text(body)  # a request NOOA cannot run is a terminal 422, never a cached activation
+        # A request NOOA cannot run is a terminal 422, never a cached activation.
+        task, media = _task(body)
+        self._check_media(media)
         route = self.url_path_for_request("/v1/responses", request)
         async with state.lock:
             if state.closing:
@@ -379,6 +391,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
                 raise HTTPException(409, "Session already has another activation")
             if state.execution is None:
                 state.activation_key = key
+                state.task_media = media
                 state.execution = asyncio.create_task(self._execute(state, task, body, route))
             execution = state.execution
         return await asyncio.shield(execution)
@@ -427,11 +440,28 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
 
         # The same payload and the same NOOA code as the sandboxed worker; only the shell differs.
         with tempfile.TemporaryDirectory(prefix="nemo-gym-nooa-") as directory:
+            payload = self._payload(state, task, model_url, body)
+            # The worker runs in this process: the task's media go into its own temporary directory.
+            staged = []
+            for index, file in enumerate(state.task_media, start=1):
+                path = Path(directory) / f"task-media-{index}.{file.extension}"
+                path.write_bytes(file.data)
+                staged.append({"path": str(path), "media_type": file.media_type})
+            payload["task_media"] = staged
             return await run_payload(
-                self._payload(state, task, model_url, body),
+                payload,
                 Path(directory) / "result.json",
                 run_command=run_command,
                 handle_sigterm=False,
+            )
+
+    def _check_media(self, media: list[MediaFile]) -> None:
+        """Refuse a task with images for a model that was not declared to take them: it would be a different task."""
+        if media and "image" not in self.config.media_inputs:
+            raise HTTPException(
+                422,
+                f"The task carries {len(media)} image(s), but this run declares media_inputs="
+                f"{list(self.config.media_inputs)}; add `image` for a model that takes images",
             )
 
     def _sampling(self, body: NeMoGymResponseCreateParamsNonStreaming) -> dict[str, Any]:
@@ -494,6 +524,12 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
 
         async def stage() -> SandboxCommand:
             payload = self._payload(state, task, model_url, body)
+            # The task's media, written into the sandbox the way every Gym harness gets them.
+            paths = await stage_media(state.sandbox, state.task_media)
+            payload["task_media"] = [
+                {"path": path, "media_type": file.media_type}
+                for path, file in zip(paths, state.task_media, strict=True)
+            ]
             if artifacts:
                 payload.update(
                     artifacts_dir=artifacts,

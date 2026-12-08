@@ -275,3 +275,43 @@ def test_atom_show_images_downconvert_to_chat_completions(tmp_path, monkeypatch,
     else:
         assert not images and not _image_parts(converted[1])
         assert any("image" in json.dumps(item).lower() for item in second["input"] if item.get("role") == "user")
+
+
+def test_a_tasks_image_reaches_the_model_in_the_first_request(tmp_path):
+    """End to end in embedded mode: the request's image is decoded, handed to NOOA's worker as a file, and
+    arrives at the model server as an input_image part of the first request, with the task's text."""
+    from test_app import _agent, _image_part, _params, _Sandbox, _seed_request
+
+    from responses_api_agents.nooa_thin_agent.app import NOOAThinSession, _task
+
+    agent = _agent()
+    agent.config.execution_mode = "embedded"
+    agent.config.media_inputs = ("image",)
+    body = _params(
+        input=[{"role": "user", "content": [{"type": "input_text", "text": "What is in the picture?"}, _image_part()]}]
+    )
+    task, media = _task(body)
+    agent._check_media(media)
+    state = NOOAThinSession(request=_seed_request(), sandbox=_Sandbox(), workdir=str(tmp_path), task_media=media)
+
+    async def run() -> tuple[list[dict], object]:
+        bodies: list[dict] = []
+        server, serving, port = await _serve(_policy_app(bodies, SHELL_SCRIPT))
+        try:
+            episode = await agent._run_embedded(state, task, f"http://127.0.0.1:{port}/ng-rollout/r1/v1", body)
+        finally:
+            server.should_exit = True
+            await serving
+        return bodies, episode
+
+    bodies, episode = asyncio.run(run())
+    assert episode.stop_reason == "completed", episode.error
+    images = [
+        part
+        for item in bodies[0]["input"]
+        if isinstance(item.get("content"), list)
+        for part in item["content"]
+        if part["type"] == "input_image"
+    ]
+    assert len(images) == 1 and images[0]["image_url"] == _image_part()["image_url"]
+    assert "What is in the picture?" in json.dumps(bodies[0]["input"])

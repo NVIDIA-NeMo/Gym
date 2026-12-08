@@ -20,7 +20,7 @@ from responses_api_agents.nooa_thin_agent.app import (
     NOOAThinAgent,
     NOOAThinAgentConfig,
     NOOAThinSession,
-    _task_text,
+    _task,
 )
 
 
@@ -214,8 +214,78 @@ def test_task_text_keeps_instructions_and_preamble_in_order():
             {"role": "user", "content": [{"type": "input_text", "text": "Then stop."}]},
         ],
     )
-    assert _task_text(body) == "Be brief.\n\nYou fix bugs.\n\nUse pytest.\n\nFix the failing test.\n\nThen stop."
-    assert _task_text(_params(input="plain")) == "plain"
+    assert _task(body) == ("Be brief.\n\nYou fix bugs.\n\nUse pytest.\n\nFix the failing test.\n\nThen stop.", [])
+    assert _task(_params(input="plain")) == ("plain", [])
+
+
+_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d49444154789c6360f8cfc0f01f00050001ff8d4d9d0000000049454e44ae426082"
+)
+
+
+def _image_part(data: bytes = _PNG, label: str = "image/png") -> dict:
+    import base64
+
+    return {
+        "type": "input_image",
+        "image_url": f"data:{label};base64,{base64.b64encode(data).decode()}",
+        "detail": "auto",
+    }
+
+
+def test_task_keeps_the_user_turns_images_in_order():
+    body = _params(
+        input=[
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Fix what the screenshot shows."}, _image_part()],
+            },
+            {"role": "user", "content": [_image_part(), {"type": "input_text", "text": "And this one."}]},
+        ]
+    )
+    text, media = _task(body)
+    assert text == "Fix what the screenshot shows.\n\nAnd this one."
+    assert [(file.media_type, file.data) for file in media] == [("image/png", _PNG), ("image/png", _PNG)]
+
+
+@pytest.mark.parametrize(
+    ("input", "reason"),
+    [
+        # An image the sandbox would have to fetch: there is no network to fetch it with.
+        (
+            [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_image", "image_url": "https://example.com/a.png", "detail": "auto"}],
+                }
+            ],
+            "base64 data URI",
+        ),
+        # Media outside the user turn.
+        ([{"role": "system", "content": [_image_part()]}, {"role": "user", "content": "go"}], "only in user messages"),
+        # Data that is not an image the agent can be shown.
+        ([{"role": "user", "content": [_image_part(b"not an image")]}], "supported media type"),
+    ],
+    ids=["remote-url", "system-message", "not-an-image"],
+)
+def test_task_refuses_media_it_cannot_hand_to_the_agent(input, reason):
+    with pytest.raises(HTTPException) as info:
+        _task(_params(input=input))
+    assert info.value.status_code == 422 and reason in info.value.detail
+
+
+def test_a_task_with_images_is_refused_for_a_run_that_declares_no_image_input():
+    agent = _agent()
+    _, media = _task(
+        _params(input=[{"role": "user", "content": [{"type": "input_text", "text": "look"}, _image_part()]}])
+    )
+    with pytest.raises(HTTPException) as info:
+        agent._check_media(media)
+    assert info.value.status_code == 422 and "media_inputs" in info.value.detail
+    agent.config.media_inputs = ("image",)
+    agent._check_media(media)  # declared: accepted
+    _agent()._check_media([])  # no media: nothing to declare
 
 
 @pytest.mark.parametrize(
@@ -229,7 +299,7 @@ def test_task_text_keeps_instructions_and_preamble_in_order():
 )
 def test_task_text_refuses_what_nooa_cannot_replay(input):
     with pytest.raises(HTTPException) as info:
-        _task_text(_params(input=input))
+        _task(_params(input=input))
     assert info.value.status_code == 422
 
 

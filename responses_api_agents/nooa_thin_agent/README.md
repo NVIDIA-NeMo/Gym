@@ -52,9 +52,19 @@ needs them, `gym eval prepare` included.
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high` or `max` | sent as `reasoning.effort`, unless the request sets `reasoning`; `none` sends nothing |
 | `media_inputs` | media the model accepts: `image`, `audio`, `video`, `pdf`; `[]` is text only | NOOA replaces other media with a short note |
 
-An image the agent looks at itself (Atom's `show()`) reaches the model as an `input_image` part when `media_inputs`
-lists `image`. A task whose own message carries an image is refused with a 422: NOOA's entry point takes the task
-as text.
+### Images
+
+- **An image the agent looks at itself** (Atom's `show()`) reaches the model as an `input_image` part when
+  `media_inputs` lists `image`; otherwise NOOA replaces it with a short note.
+- **An image in the task's own user message** is decoded with Gym's shared helper
+  (`nemo_gym.core.split_text_and_media`), written into the sandbox (`stage_media`) and handed to NOOA's worker, which
+  passes it to the agent's entry point as an `attachments` argument. The model sees it in the first request, with
+  the task: the shell agent attaches it to its first message, Atom's harnesses place it just before the task.
+- **Refused with a 422, never dropped:** an image when the run does not declare `image` in `media_inputs`; a remote
+  URL or file id (only inline base64 data is taken, as for every Gym harness); media in a system or developer
+  message; data that is not PNG, JPEG, GIF or WebP. An agent class whose entry point has no `attachments`
+  parameter fails the rollout for a task with images.
+- Audio, video and documents in the task are not supported.
 
 ## Execution modes
 
@@ -186,8 +196,13 @@ sandbox is Gym's local provider, so sandboxed mode there uses the host's Python 
 
 ## Not done yet
 
-- A run in a remote sandbox: the runtime is built and installed locally, but not yet in a cluster pod.
+- A task image has reached a scripted model server in embedded mode. It has not yet run in a remote sandbox or
+  against a real model that has to read the image.
+- The comparison against `nooa_agent` is 20 rollouts per side on ten Terminal-Bench 2.1 tasks; the full
+  qualification has not been run.
+- On Gym main the OpenSandbox provider denies outbound network by default. The Terminal-Bench verifiers install
+  their tools from the network, so a run needs `sandbox.opensandbox.create.network_rule: inherit` or an allowed-hosts
+  list until the benchmark's config provides one.
 - The result file stores every request body, so it grows with the square of the rollout's length.
-- A cluster comparison against `nooa_agent`.
 - Training capture has run against one real model (Nemotron 3.5 Lightning 30B on vLLM 0.26). Each other
   model's chat template has to be checked the same way before training on it.
