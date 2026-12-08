@@ -111,3 +111,107 @@ def test_projected_reader_rejects_malformed_records(
     path.write_bytes(b"{}\n" + raw)
     with pytest.raises(ValueError, match=f"run.jsonl:2: {error}"):
         list(profiling._read_rollout_fields(path))
+
+
+@pytest.mark.parametrize(("limit", "expected_zero_tasks"), [(None, 4), (0, 0), (2, 2), (20, 4)])
+def test_zero_reward_cap_preserves_nonzero_tasks_order_and_reports(
+    profiling: ModuleType, tmp_path: Path, limit: int | None, expected_zero_tasks: int
+) -> None:
+    inputs, rollouts = tmp_path / "inputs.jsonl", tmp_path / "run.jsonl"
+    rewards = {40: 0, 10: 0, 80: 0.125, 20: 0, 70: 0.5, 90: 0, 60: 1, 30: 0}
+    # A duplicate source row still represents only one task for the cap.
+    _write_rows(inputs, [{"_ng_task_index": task} for task in [*rewards, 40]])
+    results = [
+        {"_ng_task_index": task, "_ng_rollout_index": repeat, "reward": reward, "mask_sample": task == 30}
+        for task, reward in rewards.items()
+        for repeat in range(2)
+    ]
+    _write_rows(rollouts, results)
+    options = dict(num_repeats=2, low_threshold=-0.01, max_zero_reward_tasks=limit, zero_reward_seed=42)
+    output = tmp_path / "filtered"
+    summary = profiling.filter_inputs(inputs, rollouts, output, **options)
+    profiles = [json.loads(line) for line in (output / "reward_profile.jsonl").read_text().splitlines()]
+    selected = {row["_ng_task_index"] for row in profiles if row["decision"] == "kept"}
+    assert selected - {40, 10, 20, 90} == {80, 70}
+    assert len(selected & {40, 10, 20, 90}) == expected_zero_tasks
+    assert summary["max_zero_reward_tasks"] == limit
+    assert summary["zero_reward_seed"] == 42
+    assert summary["eligible_zero_reward_tasks"] == 4
+    assert summary["kept_zero_reward_tasks"] == expected_zero_tasks
+    assert summary["rejected_zero_reward_limit_tasks"] == 4 - expected_zero_tasks
+    assert summary["kept_tasks"] == expected_zero_tasks + 2
+    assert summary["kept_rows"] == expected_zero_tasks + 2 + (40 in selected)
+    assert summary["no_measured_reward_tasks"] == summary["rejected_high_tasks"] == 1
+    assert summary["filtered_mean_reward"] == pytest.approx(0.625 / (expected_zero_tasks + 2))
+    expected_lines = [
+        line
+        for line in inputs.read_bytes().splitlines(keepends=True)
+        if json.loads(line)["_ng_task_index"] in selected
+    ]
+    assert (output / "filtered_inputs.jsonl").read_bytes() == b"".join(expected_lines)
+    assert sum(row["decision"] == "rejected_zero_reward_limit" for row in profiles) == 4 - expected_zero_tasks
+    assert json.loads((output / "summary.json").read_text()) == summary
+
+    # Sampling is repeatable and independent of the order rollouts completed.
+    _write_rows(rollouts, list(reversed(results)))
+    reordered_output = tmp_path / "reordered"
+    profiling.filter_inputs(inputs, rollouts, reordered_output, **options)
+    assert (reordered_output / "filtered_inputs.jsonl").read_bytes() == (output / "filtered_inputs.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("limit", [-1, 1.5, True])
+def test_invalid_zero_reward_cap_fails_before_writing(profiling: ModuleType, tmp_path: Path, limit: object) -> None:
+    output = tmp_path / "filtered"
+    with pytest.raises(ValueError, match="max_zero_reward_tasks must be a nonnegative integer"):
+        profiling.filter_inputs(tmp_path / "inputs.jsonl", tmp_path / "run.jsonl", output, max_zero_reward_tasks=limit)
+    assert not output.exists()
+
+
+def test_zero_reward_cap_respects_thresholds_and_unmeasured_tasks(profiling: ModuleType, tmp_path: Path) -> None:
+    inputs, rollouts, output = tmp_path / "inputs.jsonl", tmp_path / "run.jsonl", tmp_path / "filtered"
+    _write_rows(inputs, [{"_ng_task_index": task} for task in range(3)])
+    _write_rows(
+        rollouts,
+        [
+            {"_ng_task_index": 0, "_ng_rollout_index": 0, "reward": 0},
+            {"_ng_task_index": 1, "_ng_rollout_index": 0, "reward": 0.5},
+        ],
+    )
+    summary = profiling.filter_inputs(
+        inputs, rollouts, output, num_repeats=1, allow_partial_rollouts=True, max_zero_reward_tasks=10
+    )
+    assert summary["kept_tasks"] == summary["rejected_low_tasks"] == summary["no_measured_reward_tasks"] == 1
+    assert summary["eligible_zero_reward_tasks"] == summary["kept_zero_reward_tasks"] == 0
+    assert summary["rejected_zero_reward_limit_tasks"] == 0
+    assert json.loads((output / "filtered_inputs.jsonl").read_text()) == {"_ng_task_index": 1}
+
+
+def test_cli_zero_reward_cap(profiling: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs, rollouts, output = tmp_path / "inputs.jsonl", tmp_path / "run.jsonl", tmp_path / "filtered"
+    _write_rows(inputs, [{"_ng_task_index": 0}, {"_ng_task_index": 1}])
+    _write_rows(rollouts, [{"_ng_task_index": task, "_ng_rollout_index": 0, "reward": 0} for task in range(2)])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "reward_profiling.py",
+            "--input-jsonl",
+            str(inputs),
+            "--rollouts-jsonl",
+            str(rollouts),
+            "--output-dir",
+            str(output),
+            "--num-repeats",
+            "1",
+            "--low-threshold",
+            "-0.01",
+            "--max-zero-reward-tasks",
+            "1",
+            "--zero-reward-seed",
+            "7",
+        ],
+    )
+    profiling.main()
+    summary = json.loads((output / "summary.json").read_text())
+    assert summary["kept_tasks"] == summary["kept_zero_reward_tasks"] == summary["max_zero_reward_tasks"] == 1
+    assert summary["zero_reward_seed"] == 7

@@ -19,12 +19,18 @@ Completeness is checked against the adjacent *_materialized_inputs.jsonl when
 available, otherwise --num-repeats is required. --allow-partial-rollouts opts
 into means over available measured results, which can bias task selection.
 Masked or evaluation_completed=false results never contribute rewards.
+
+--max-zero-reward-tasks caps retained tasks whose measured mean reward is exactly
+zero, sampling reproducibly with --zero-reward-seed (default: 0). Thresholds still
+apply: use a negative --low-threshold to make zero-reward tasks eligible. The cap
+counts distinct tasks, not duplicate input rows or individual rollouts.
 """
 
 from __future__ import annotations
 
 import argparse
 import math
+import random
 import sys
 from bisect import bisect_right
 from collections import Counter
@@ -161,6 +167,8 @@ def filter_inputs(
     high_threshold: float = 0.8,
     num_repeats: int | None = None,
     allow_partial_rollouts: bool = False,
+    max_zero_reward_tasks: int | None = None,
+    zero_reward_seed: int = 0,
 ) -> dict[str, object]:
     """Write a filtered dataset and audit reports, returning counts and mean reward.
 
@@ -168,11 +176,15 @@ def filter_inputs(
     Duplicate rollout identities, invalid rewards, and unknown tasks are errors.
     The rollout file is streamed; full trajectories are not retained in memory.
     The filtered mean weights each measured rollout from retained tasks equally.
+    An optional cap samples eligible zero-mean tasks with the given seed; output
+    order and the eligibility of nonzero-mean tasks are unchanged.
     """
     if not math.isfinite(low_threshold) or not math.isfinite(high_threshold) or low_threshold >= high_threshold:
         raise ValueError("thresholds must be finite and low_threshold < high_threshold")
     if num_repeats is not None and num_repeats < 1:
         raise ValueError("num_repeats must be positive")
+    if max_zero_reward_tasks is not None and (type(max_zero_reward_tasks) is not int or max_zero_reward_tasks < 0):
+        raise ValueError("max_zero_reward_tasks must be a nonnegative integer")
     materialized = rollouts_jsonl.with_name(f"{rollouts_jsonl.stem}_materialized_inputs.jsonl")
     outputs = [output_dir / name for name in ("filtered_inputs.jsonl", "reward_profile.jsonl", "summary.json")]
     sources = {path.resolve() for path in (input_jsonl, rollouts_jsonl, materialized)}
@@ -209,7 +221,8 @@ def filter_inputs(
     expected_total = sum(len(task.expected) for task in tasks.values()) if expected_known else None
     print(f"[3/5] Reading rewards from {rollouts_jsonl}", file=sys.stderr, flush=True)
     print(
-        "kept_tasks_provisional counts tasks within the reward bounds so far; remaining repeats can change it.",
+        "kept_tasks_provisional counts tasks within the reward bounds so far, before any zero-reward cap; "
+        "remaining repeats can change it.",
         file=sys.stderr,
         flush=True,
     )
@@ -258,6 +271,23 @@ def filter_inputs(
             "Use --allow-partial-rollouts to filter using available measured rewards."
         )
 
+    task_means = {task_index: _mean_reward(task) for task_index, task in tasks.items()}
+    zero_reward_tasks = [
+        task_index for task_index, mean in task_means.items() if mean == 0 and low_threshold < mean < high_threshold
+    ]
+    selected_zero_reward_tasks = set(zero_reward_tasks)
+    if max_zero_reward_tasks is not None:
+        if len(zero_reward_tasks) > max_zero_reward_tasks:
+            selected_zero_reward_tasks = set(
+                random.Random(zero_reward_seed).sample(zero_reward_tasks, max_zero_reward_tasks)
+            )
+        print(
+            f"Zero-reward tasks: retaining {len(selected_zero_reward_tasks):,}/{len(zero_reward_tasks):,} "
+            f"eligible tasks (limit={max_zero_reward_tasks:,}, seed={zero_reward_seed})",
+            file=sys.stderr,
+            flush=True,
+        )
+
     profiles: list[dict[str, object]] = []
     kept: set[int] = set()
     decisions: Counter[str] = Counter()
@@ -266,13 +296,15 @@ def filter_inputs(
     kept_reward_buckets: Counter[int] = Counter()
     progress = tqdm(tasks.items(), desc="Filtering tasks", unit="tasks")
     for task_index, task in progress:
-        mean = _mean_reward(task)
+        mean = task_means[task_index]
         if mean is None:
             decision = "no_measured_rewards"
         elif mean <= low_threshold:
             decision = "rejected_low"
         elif mean >= high_threshold:
             decision = "rejected_high"
+        elif mean == 0 and task_index not in selected_zero_reward_tasks:
+            decision = "rejected_zero_reward_limit"
         else:
             decision = "kept"
         decisions[decision] += 1
@@ -288,6 +320,7 @@ def filter_inputs(
             kept_tasks=len(kept),
             rejected_low=decisions["rejected_low"],
             rejected_high=decisions["rejected_high"],
+            rejected_zero_reward_limit=decisions["rejected_zero_reward_limit"],
             no_measured_rewards=decisions["no_measured_rewards"],
             refresh=False,
         )
@@ -319,6 +352,11 @@ def filter_inputs(
         "high_threshold": high_threshold,
         "num_repeats": num_repeats,
         "allow_partial_rollouts": allow_partial_rollouts,
+        "max_zero_reward_tasks": max_zero_reward_tasks,
+        "zero_reward_seed": zero_reward_seed,
+        "eligible_zero_reward_tasks": len(zero_reward_tasks),
+        "kept_zero_reward_tasks": len(selected_zero_reward_tasks),
+        "rejected_zero_reward_limit_tasks": decisions["rejected_zero_reward_limit"],
         "input_rows": len(inputs),
         "input_tasks": len(tasks),
         "kept_rows": sum(task_index in kept for task_index, _ in inputs),
@@ -389,6 +427,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--allow-partial-rollouts", action="store_true", help="Allow missing results; omit unscored tasks"
+    )
+    parser.add_argument(
+        "--max-zero-reward-tasks",
+        type=int,
+        help="Cap retained zero-mean-reward tasks after threshold filtering (default: no cap; 0 drops all)",
+    )
+    parser.add_argument(
+        "--zero-reward-seed", type=int, default=0, help="Random seed for zero-reward task selection (default: 0)"
     )
     args = parser.parse_args()
     try:
