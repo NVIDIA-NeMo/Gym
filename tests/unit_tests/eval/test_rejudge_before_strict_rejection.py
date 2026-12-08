@@ -281,17 +281,25 @@ def test_a_rejected_run_recomputes_its_aggregate_and_keeps_its_batch_status_in_l
     assert bool(exported) is (outcome == "complete")
 
 
-@pytest.mark.parametrize("graded", [0, 2, 3], ids=["still-refused", "mixed", "provider-back"])
+@pytest.mark.parametrize(
+    ("graded", "now_quota"),
+    [(0, False), (2, False), (3, False), (0, True)],
+    ids=["still-refused", "mixed", "provider-back", "refused-then-spent"],
+)
 def test_a_strict_run_keeps_the_judge_access_stop_only_while_the_judge_still_refuses(
-    tmp_path, monkeypatch, graded
+    tmp_path, monkeypatch, graded, now_quota
 ) -> None:
     """The stop stands (exit 76, its diagnosis, its kind for the chain guard) only while the saved-answer pass grades
-    nothing; one grade shows the judge answers again, and the tasks the stop never started stay retryable."""
+    nothing; one grade shows the judge answers again, and the tasks the stop never started stay retryable. A pass that
+    meets a spent quota instead ends the run with the quota stop."""
+    from datetime import datetime, timedelta, timezone
+
     import orjson
 
     import nemo_gym.rollouts.rollout_collection as collection
     from nemo_gym.eval.recovery.markers import DRIVER_FAILURE_ENV, GUARDED_DRIVER_FAILURE_KINDS, record_failure_kind
     from nemo_gym.rollouts.rollout_collection import RolloutCollectionConfig
+    from nemo_gym.rollouts.rollout_records import logical_rollout_id
     from tests.unit_tests.rollouts.test_rollout_collection import AsyncMock, FakeResponse, install_fake_server_client
     from tests.unit_tests.rollouts.test_rollout_recovery import _judge_failed_row
 
@@ -325,9 +333,32 @@ def test_a_strict_run_keeps_the_judge_access_stop_only_while_the_judge_still_ref
     denied = AsyncMock(side_effect=lambda **kwargs: FakeResponse(200, _judge_failed_row(403) | {"response": ANSWER}))
     install_fake_server_client(monkeypatch, denied)
 
+    reset = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M UTC")
+
+    def spent(failure: dict) -> None:
+        """What the pass saves when the judge answers a spent quota: the re-judgment's own judge failure."""
+        with RolloutStore.open_for_rejudgment(output) as store:
+            pending = store.admit_rejudgment(failure)
+            result = {k: v for k, v in failure.items() if not k.startswith("_ng_failure")} | {
+                "_ng_failure_class": "judge_failed",
+                "_ng_failure_id": f"quota-{failure['_ng_failure_id']}",
+                "failure_kind": "provider_quota_exhausted",
+                "failure_reason": f"grading quota exhausted, resets at {reset}",
+                "mask_sample": True,
+                "reward": 0.0,
+                "_ng_rejudged_failure_id": failure["_ng_failure_id"],
+                "_ng_rejudge_operation_id": pending.operation_id,
+                "_ng_rejudge_admitted_at": pending.admitted_at,
+            }
+            assert store.record_rejudgment(failure, result)
+            store.close_rejudgment(logical_rollout_id(failure), pending.operation_id)
+
     async def regrade(self, config):
-        for failure in RolloutStore.read(output, import_legacy=False).failures()[:graded]:
+        failures = RolloutStore.read(output, import_legacy=False).failures()
+        for failure in failures[:graded]:
             _settle(output, failure, 1.0)
+        for failure in failures if now_quota else ():
+            spent(failure)
 
     monkeypatch.setattr(rollout_reverification.RolloutReverificationHelper, "run_from_config", regrade)
     marker = tmp_path / ".gym_driver_failure.1"
@@ -338,7 +369,12 @@ def test_a_strict_run_keeps_the_judge_access_stop_only_while_the_judge_still_ref
     record_failure_kind(raised.value)  # what the CLI's exit handler leaves for the next segment's guard
 
     assert denied.await_count == 3 and RolloutStore.read(output, import_legacy=False).coverage()["retryable"] > 0
-    if graded:
+    if now_quota:
+        assert raised.value.exit_code == 76 and "quota is exhausted (provider_quota_exhausted)" in str(raised.value)
+        assert f"resets at {reset}" in str(raised.value)
+        assert marker.read_text() == "provider_quota_exhausted\n"
+        assert "provider_quota_exhausted" in GUARDED_DRIVER_FAILURE_KINDS
+    elif graded:
         # No guarded kind is left, so the chain's next segment runs the remaining tasks.
         assert raised.value.exit_code == 75 and "Resume unfinished work" in str(raised.value)
         assert raised.value.failure_kind is None and not marker.exists()
