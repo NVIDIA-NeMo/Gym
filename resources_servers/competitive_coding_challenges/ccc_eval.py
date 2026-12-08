@@ -448,6 +448,16 @@ def extract_task_config(problem_metadata: dict) -> dict:
     return {}
 
 
+def extract_graded_answer(generation: str, problem_metadata: dict) -> tuple[str, str]:
+    """The problem's task type and the answer graded from the generation.
+
+    The answer is the last C++ block, or for a SIMULATION problem the last text block.
+    """
+    task_type = str(extract_task_config(problem_metadata).get("task_type", "Batch"))
+    langs = ("txt", "text", "plain") if task_type == "SIMULATION" else ("cpp",)
+    return task_type, extract_final_code_block(generation, langs)
+
+
 def add_includes(code: str, problem_header_include: str | None = None, problem_id: str | None = None) -> str:
     if not code:
         return code
@@ -700,10 +710,7 @@ class CCCEvaluator(BaseEvaluator):
 
         competition_id = self._get_competition_id(entry)
         problem_metadata = self.get_problem_metadata(problem_id, competition_id)
-        task_config = extract_task_config(problem_metadata)
-        task_type = str(task_config.get("task_type", "Batch"))
-        langs = ("txt", "text", "plain") if task_type == "SIMULATION" else ("cpp",)
-        answer = extract_final_code_block((entry.get("generation") or ""), langs)
+        task_type, answer = extract_graded_answer(entry.get("generation") or "", problem_metadata)
         if task_type in ("SIMULATION", "MULTIFILE"):
             completion = answer
         else:

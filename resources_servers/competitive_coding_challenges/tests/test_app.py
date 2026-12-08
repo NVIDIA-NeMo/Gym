@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 import sys
 import types
 from pathlib import Path
@@ -51,7 +52,14 @@ from resources_servers.competitive_coding_challenges.app import (
     CompetitiveCodingChallengesResourcesServerConfig,
     CompetitiveCodingChallengesVerifyRequest,
 )
-from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY
+from resources_servers.competitive_coding_challenges.ccc_eval import GRADED_ANSWER_KEY, CCCEvaluator
+from resources_servers.competitive_coding_challenges.sandbox_evaluator import evaluate_in_sandbox
+from resources_servers.competitive_coding_challenges.split_problem_metadata import split_problem_metadata
+from resources_servers.competitive_coding_challenges.tests.test_sandbox_evaluator import (
+    _TOY_COMPILE,
+    _TOY_RUN,
+    _toy_metadata,
+)
 
 
 SANDBOX_TARGET = ({"docker": {}}, {"nemo_gym_server": "competitive_coding_challenges"})
@@ -428,20 +436,76 @@ async def test_verify_votes_on_the_answer_the_evaluator_graded() -> None:
     assert all(GRADED_ANSWER_KEY not in r["details"] for r in responses)
 
 
-@pytest.mark.asyncio
-async def test_verify_scores_generated_text_that_cannot_be_encoded() -> None:
-    # A lone surrogate in the model's code comes from the model, so masking it would remove its penalty.
-    server = _make_server()
-    evaluator = MagicMock()
-    server._evaluate_in_sandbox = AsyncMock(side_effect=lambda _entry: "\ud800".encode("utf-8"))
-    server._evaluator = evaluator
+def _make_local_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[CompetitiveCodingChallengesResourcesServer, AsyncMock]:
+    """A server that grades the toy problem with the real runner and evaluator in the unisolated `local` provider.
 
-    response = await server.verify(_make_verify_request())
+    Also returns the sandbox dispatch, which records each verification that started a sandbox.
+    """
+    test_file = tmp_path / "metadata.json"
+    test_file.write_text(json.dumps(_toy_metadata(_TOY_COMPILE, _TOY_RUN)))
+    split_problem_metadata(str(test_file), tmp_path / "problems")
+    server = _make_server(
+        sandbox_config={
+            "image": "ccc-verifier:test",
+            "resources": {"cpu": 8},
+            "python": sys.executable,
+            "problem_data_dir": str(tmp_path / "problems"),
+        }
+    )
+    server._sandbox_target = ({"local": {}}, {})
+    server._evaluator = CCCEvaluator(
+        config={
+            "test_file": str(test_file),
+            "test_batch_size": 2,
+            "time_scale": 1.0,
+            "run_all_tests": False,
+            "grade_all_subtasks": False,
+            "partial_credit": False,
+        }
+    )
+
+    async def _grade_in_tmp_path(entry: dict, **kwargs) -> dict:
+        return await evaluate_in_sandbox(entry, **kwargs, work_dir=str(tmp_path / "work"))
+
+    dispatch = AsyncMock(side_effect=_grade_in_tmp_path)
+    monkeypatch.setattr(ccc_app, "evaluate_in_sandbox", dispatch)
+    return server, dispatch
+
+
+def _make_toy_request(text: str) -> CompetitiveCodingChallengesVerifyRequest:
+    return _make_verify_request(text=text, competition_id="comp", problem_id="toy", subtask="01-a", subtask_score=5.0)
+
+
+@pytest.mark.asyncio
+async def test_verify_scores_code_that_cannot_be_encoded_as_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A lone surrogate in the model's code comes from the model, so masking it would remove its penalty.
+    server, dispatch = _make_local_server(tmp_path, monkeypatch)
+
+    response = await server.verify(_make_toy_request("```cpp\n// answer=5 answer=30 \ud800\n```"))
 
     assert response.reward == 0.0
     assert response.mask_sample is False
     assert response.failure_kind is None
     assert "surrogates not allowed" in response.details["error"]
+    dispatch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_verify_grades_the_code_when_only_text_outside_it_cannot_be_encoded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, dispatch = _make_local_server(tmp_path, monkeypatch)
+
+    response = await server.verify(_make_toy_request("Pl\ud800an:\n```cpp\n// answer=5 answer=30\n```"))
+
+    assert response.reward == 1.0
+    assert response.mask_sample is False
+    assert response.details["test_case_results"]["01-a"]["score"] == 5.0
+    dispatch.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

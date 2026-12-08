@@ -40,6 +40,7 @@ from resources_servers.competitive_coding_challenges.ccc_eval import (
     GRADED_ANSWER_KEY,
     CCCEvaluator,
     extract_final_code_block,
+    extract_graded_answer,
 )
 from resources_servers.competitive_coding_challenges.sandbox_evaluator import CCCSandboxConfig, evaluate_in_sandbox
 
@@ -481,7 +482,12 @@ class CompetitiveCodingChallengesResourcesServer(SimpleResourcesServer):
     async def _evaluate_in_sandbox(self, entry: dict[str, Any]) -> dict[str, Any]:
         await self._evaluator.load_metadata()
         # An unknown problem fails here, before a sandbox exists.
-        self._evaluator.get_problem_metadata(entry["problem_id"], entry["competition_id"])
+        problem_metadata = self._evaluator.get_problem_metadata(entry["problem_id"], entry["competition_id"])
+        # The sandbox writes the graded answer to a file as UTF-8. An answer that cannot be encoded (a lone
+        # surrogate) is the model's error: raised here, verify() scores it as zero; raised in the sandbox, it
+        # would fail the runner and mask the sample.
+        _, answer = extract_graded_answer(entry["generation"], problem_metadata)
+        answer.encode("utf-8")
         if not entry["competition_id"]:
             # The row may omit its competition when the problem id is unique, but the problem's file in
             # problem_data_dir sits under the competition it belongs to.
