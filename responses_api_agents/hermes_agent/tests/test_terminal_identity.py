@@ -6,11 +6,14 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from responses_api_agents.hermes_agent.runtime import host_python
 from responses_api_agents.hermes_agent.tests.test_sandbox_runner import _completion, _ModelServer, _payload, _run
 from responses_api_agents.hermes_agent.tests.test_tool_name_replay import _export_response, _run_vanilla
 
 
+@pytest.mark.usefixtures("isolated_working_directory")
 def test_inline_thinking_final_exports_its_served_identity_without_changing_native_history(tmp_path):
     answer = _completion({"content": "<think>Careful reasoning.</think>Final answer."}) | {
         "id": "served-thinking-final"
