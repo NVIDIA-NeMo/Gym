@@ -43,6 +43,7 @@ finance_agent_v2_benchmark_agent:
       datasets:
       - name: finance_agent_v2
         type: benchmark
+        taskset: finance_agent_v2
         jsonl_fpath: benchmarks/finance_agent_v2/data/vals_v2_public_27q.jsonl
         # prepare.py bakes the upstream v2 system/question prompts into each
         # sample's responses_create_params (from benchmarks/finance_agent_v2/

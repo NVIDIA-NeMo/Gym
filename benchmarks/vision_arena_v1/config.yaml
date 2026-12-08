@@ -26,6 +26,7 @@ vision_arena_v1_benchmark_agent:
       datasets:
       - name: vision_arena_v1
         type: benchmark
+        taskset: vision_arena_v1
         jsonl_fpath: benchmarks/vision_arena_v1/data/vision_arena_v1_validation.jsonl
         prompt_config: null
         prepare_script: benchmarks/vision_arena_v1/prepare.py

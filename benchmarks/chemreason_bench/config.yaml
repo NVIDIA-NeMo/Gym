@@ -16,6 +16,7 @@ chemreason_bench_chemreason_bench_simple_agent:
       datasets:
       - name: chemreason_bench
         type: benchmark
+        taskset: chemreason_bench
         jsonl_fpath: benchmarks/chemreason_bench/data/chemreason_bench_benchmark.jsonl
         prepare_script: benchmarks/chemreason_bench/prepare.py
         license: Creative Commons Attribution 4.0 International

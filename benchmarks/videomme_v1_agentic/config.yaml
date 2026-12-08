@@ -37,6 +37,7 @@ videomme_v1_agentic_opencode:
       datasets:
       - name: videomme_v1_agentic
         type: benchmark
+        taskset: videomme_v1_agentic
         jsonl_fpath: benchmarks/videomme_v1_agentic/data/videomme_v1_agentic_benchmark.jsonl
         prepare_script: benchmarks/videomme_v1_agentic/prepare.py
         num_repeats: 1

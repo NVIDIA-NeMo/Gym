@@ -11,6 +11,7 @@ genrm_mmrb2_benchmark_agent:
       datasets:
         - name: genrm_mmrb2_reasoning_text_only
           type: benchmark
+          taskset: genrm_mmrb2/genrm
           jsonl_fpath: benchmarks/genrm_mmrb2/data/genrm_mmrb2_reasoning_text_only_llm_as_a_judge_validation.jsonl
           prepare_script: benchmarks/genrm_mmrb2/prepare.py
           prepare_dependencies: [Pillow]

@@ -18,6 +18,7 @@ genrm_rmbench_benchmark_agent:
       datasets:
         - name: genrm_rmbench
           type: benchmark
+          taskset: genrm_rmbench
           jsonl_fpath: benchmarks/genrm_rmbench/data/rmbench_validation.jsonl
           prepare_script: benchmarks/genrm_rmbench/prepare.py
           prompt_config: null

@@ -8,6 +8,7 @@ indic_frontiermath_simple_agent:
       datasets:
         - name: indic_frontiermath
           type: benchmark
+          taskset: indic/frontier_math
           jsonl_fpath: benchmarks/indic/frontier_math/data/indic_frontiermath_raw.jsonl
           prepare_script: benchmarks/indic/frontier_math/prepare.py
           prepare_project: benchmarks/indic/frontier_math

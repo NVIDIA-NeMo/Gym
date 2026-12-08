@@ -39,6 +39,7 @@ terminal_bench_science_codex_resources_server:
       datasets:
         - name: terminal_bench_science
           type: benchmark
+          taskset: terminal_bench_science/resources_server
           jsonl_fpath: benchmarks/terminal_bench_science/data/benchmark_codex.jsonl
           prepare_script: benchmarks/terminal_bench_science/prepare_codex.py
           # One trial per task, as the mini-SWE profile. The leaderboard's protocol is three trials

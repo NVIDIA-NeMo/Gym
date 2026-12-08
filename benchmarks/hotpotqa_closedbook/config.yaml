@@ -8,6 +8,7 @@ hotpotqa_closedbook_simple_agent:
       datasets:
         - name: hotpotqa_closedbook
           type: benchmark
+          taskset: hotpotqa_closedbook
           jsonl_fpath: benchmarks/hotpotqa_closedbook/data/hotpotqa_closedbook_benchmark.jsonl
           prompt_config: benchmarks/hotpotqa_closedbook/prompts/default.yaml
           prepare_script: benchmarks/hotpotqa_closedbook/prepare.py

@@ -17,6 +17,7 @@ rna_design_generator:
       datasets:
       - name: example
         type: example
+        taskset: rna_design:example
         jsonl_fpath: resources_servers/rna_design/data/example.jsonl
 
 rna_design_generator_environment_server:

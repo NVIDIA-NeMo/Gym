@@ -52,7 +52,7 @@ async def test_identity_reward_and_masking(monkeypatch, judgment, reward, masked
     monkeypatch.setattr(identity_app, "_ResourcesModelFacade", lambda *_args: SimpleNamespace())
     request = SimpleNamespace(session={SESSION_ID_KEY: "identity-test"})
     episode_id = EpisodeId(rollout_id="0-0", attempt=0)
-    task_id = TaskId(taskset="model_identity:benchmark", task_id="one")
+    task_id = TaskId(taskset="model_identity", task_id="one")
     await server.seed_session(
         request,
         ResourcesSeedSessionRequest(

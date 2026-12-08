@@ -30,6 +30,7 @@ job_bench_codex_agent:
       datasets:
         - name: job_bench
           type: benchmark
+          taskset: job_bench
           jsonl_fpath: benchmarks/job_bench/data/job_bench.jsonl
           prepare_script: benchmarks/job_bench/prepare.py
           num_repeats: 1

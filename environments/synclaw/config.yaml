@@ -11,4 +11,5 @@ synclaw_agent:
       datasets:
       - name: example
         type: example
+        taskset: synclaw:example
         jsonl_fpath: environments/synclaw/data/example.jsonl

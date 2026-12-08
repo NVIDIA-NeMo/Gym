@@ -51,6 +51,7 @@ deepsearchqa_agent:
       datasets:
         - name: deepsearchqa
           type: benchmark
+          taskset: deepsearchqa/long_run
           jsonl_fpath: benchmarks/deepsearchqa/data/deepsearchqa_benchmark.jsonl
           prepare_script: benchmarks/deepsearchqa/prepare.py
 

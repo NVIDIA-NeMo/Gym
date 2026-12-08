@@ -20,6 +20,7 @@ finance_sec_search_benchmark_agent:
       datasets:
       - name: finance_sec_search
         type: benchmark
+        taskset: finance_sec_search/config_no_web_search
         jsonl_fpath: benchmarks/finance_sec_search/data/finance_sec_search_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/finance_sec_search/prepare.py

@@ -232,6 +232,7 @@ gdpval_stirrup_agent:
       datasets:
         - name: gdpval
           type: benchmark
+          taskset: gdpval
           jsonl_fpath: benchmarks/gdpval/data/gdpval_benchmark.jsonl
           prompt_config: benchmarks/gdpval/prompts/default-stirrup.yaml
           prepare_script: benchmarks/gdpval/prepare.py

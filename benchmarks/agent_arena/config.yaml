@@ -14,6 +14,7 @@ agent_arena_benchmark_agent:
       datasets:
       - name: agent_arena
         type: benchmark
+        taskset: agent_arena
         jsonl_fpath: benchmarks/agent_arena/data/agent_arena_benchmark.jsonl
         prepare_script: benchmarks/agent_arena/prepare.py
         # Rows carry the harness's system prompt and history already.

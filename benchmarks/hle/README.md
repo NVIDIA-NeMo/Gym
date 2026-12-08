@@ -119,6 +119,16 @@ These text-only presets preserve standard preparation and grading, with the
 Explanation/Answer/Confidence instructions in a single user message and one repeat.
 Keep collection repeats at one.
 
+Results under one taskset are compared as one measurement. HLE gives the model no tools, so the sandboxed presets
+have tasksets of their own: `hle/opencode` and `hle/pi`, where the model can run code in the harness's sandbox, run
+the catalog entry `hle/code_execution` ([`code_execution/manifest.yaml`](code_execution/manifest.yaml), whose config
+is `opencode.yaml`), and `hle/opencode_search` and `hle/pi_search`, which add Tavily search, run `hle/tavily_search`
+([`tavily_search/manifest.yaml`](tavily_search/manifest.yaml), whose config is `opencode_search.yaml`). OpenCode and
+Pi share each of these tasksets although their built-in tools differ, and the 14,400 s budget, which HLE does not
+set, goes with the harness. `gym list benchmarks` lists `opencode.yaml` as `hle/code_execution` and
+`opencode_search.yaml` as `hle/tavily_search`; `--benchmark hle/opencode` and `hle/opencode_search` still select
+them. Each deprecated `*_legacy_agent` preset takes the taskset of the session preset it copies.
+
 `hle/opencode` and `hle/opencode_search` run `opencode_agent` through this benchmark's `single_agent_turn_legacy`
 Environment Server. Each session creates its own sandbox from `OPENCODE_SANDBOX_IMAGE`, the offline science image
 built from [`offline_science_image`](../../responses_api_agents/opencode_sandboxed_agent/offline_science_image), which

@@ -54,6 +54,7 @@ video_qa_rubric_agentic_opencode:
       datasets:
       - name: mm_lifelong_v1_1_agentic
         type: benchmark
+        taskset: mm_lifelong_v1_1_agentic
         jsonl_fpath: benchmarks/mm_lifelong_v1_1_agentic/data/mm_lifelong_v1_1_agentic_benchmark.jsonl
         prepare_script: benchmarks/mm_lifelong_v1_1_agentic/prepare.py
         num_repeats: 1

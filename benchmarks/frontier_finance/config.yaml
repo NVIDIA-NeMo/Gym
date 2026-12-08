@@ -21,6 +21,7 @@ frontier_finance_benchmark_agent:
       datasets:
       - name: frontier_finance
         type: benchmark
+        taskset: frontier_finance
         jsonl_fpath: benchmarks/frontier_finance/data/frontier_finance_220q.jsonl
         prompt_config: null
         prepare_script: benchmarks/frontier_finance/prepare.py

@@ -97,6 +97,7 @@ prefix_pass_k_agent_automationbench:
       datasets:
         - name: prefix_pass_k_automationbench
           type: benchmark
+          taskset: prefix_pass_k/automationbench
           jsonl_fpath: benchmarks/prefix_pass_k/data/prefix_pass_k_automationbench_benchmark.jsonl
           prepare_script: benchmarks/prefix_pass_k/prepare_automationbench.py
           num_repeats: 32

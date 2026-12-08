@@ -49,6 +49,7 @@ hle_diamond_equivalence_llm_judge_simple_agent:
       datasets:
       - name: hle_diamond
         type: benchmark
+        taskset: hle_diamond
         jsonl_fpath: benchmarks/hle_diamond/data/hle_diamond_benchmark.jsonl
         prompt_config: null
         prepare_script: benchmarks/hle_diamond/prepare.py

@@ -17,6 +17,7 @@ genrm_judgebench_benchmark_agent:
       datasets:
         - name: genrm_judgebench
           type: benchmark
+          taskset: genrm_judgebench
           jsonl_fpath: benchmarks/genrm_judgebench/data/judgebench_validation.jsonl
           prepare_script: benchmarks/genrm_judgebench/prepare.py
           prompt_config: null

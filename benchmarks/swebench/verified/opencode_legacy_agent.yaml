@@ -25,6 +25,7 @@ swebench_verified_opencode_sandboxed_agent:
       datasets:
         - name: swebench_verified
           type: benchmark
+          taskset: swebench/verified
           jsonl_fpath: benchmarks/swebench/data/swebench_verified_benchmark.jsonl
           prepare_script: benchmarks/swebench/verified/prepare.py
           num_repeats: 3
