@@ -1074,6 +1074,21 @@ def _last_assistant_text(response) -> str:
     return text
 
 
+def _final_assistant_message_text(response) -> str:
+    """Text of the FINAL assistant message item in response.output, empty when that message has no text.
+
+    The judge's verdict is its final message. Unlike _last_assistant_text, this does not skip an empty final message
+    to reach an earlier one, so an empty final message cannot pass off an earlier message's verdict."""
+    for item in reversed(response.output):
+        if getattr(item, "type", None) == "message" and getattr(item, "role", None) == "assistant":
+            return "".join(
+                getattr(p, "text", "")
+                for p in (getattr(item, "content", None) or [])
+                if getattr(p, "type", None) == "output_text"
+            )
+    return ""
+
+
 class TavilySearchResourcesServer(SimpleResourcesServer):
     config: TavilySearchResourcesServerConfig
 
@@ -2208,10 +2223,10 @@ class TavilySearchResourcesServer(SimpleResourcesServer):
         )
         if not judge_response.output:
             raise JudgeError("empty judge response")
-        text = _last_assistant_text(judge_response)
+        text = _final_assistant_message_text(judge_response)
         if not text:
-            # A reply that ends on a reasoning item, or whose message is empty, has no verdict to parse: a judge
-            # failure like an empty reply, so the loop retries it and an exhausted judge masks the row.
+            # A reply with no message (only reasoning), or whose final message is empty, has no verdict to parse: a
+            # judge failure like an empty reply, so the loop retries it and an exhausted judge masks the row.
             raise JudgeError("judge reply has no message text")
         return judge_response, text
 
