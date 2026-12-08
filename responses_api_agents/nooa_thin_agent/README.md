@@ -13,28 +13,16 @@ The agent is configuration. `agent` is `module:Class` of a NOOA agent; `agent_kw
 ```yaml
 agent: nooa_bench.gym:ShellAgent          # a plain NOOA agent with one shell tool
 agent: nooa_atom.gym:AtomHarness          # Atom, one session per rollout
-agent: nooa_atom.gym:AtomPhases           # Atom, one fresh session per phase of the task, on one workspace
 agent_kwargs: {turn_method: handle_batch}
 ```
 
-An agent needs a constructor that takes `llm`, and an `async def solve(self, task: str)` method. The constructor also
+An agent needs a constructor that takes `llm`, and an `async def solve(self, task: str)` method; to take a task's
+images as well, `solve(self, task: str, attachments=None)`. The constructor also
 receives `run_command` (a shell into the task workspace) and `workdir` when it names them.
 
 - **`AtomHarness`** runs under Atom's benchmark policy when `agent_kwargs` carries `benchmark_policy`,
   `experimental_done_reflection` and `benchmark_allow_session_titles`. The policy receipt is written next to the
   result.
-- **`AtomPhases`** splits the task text at `separator` (default `\n---PHASE---\n`). A later session starts with an
-  empty conversation and sees only what earlier sessions left in the workspace. It runs without a benchmark policy.
-  - Phases are numbered from 0. With `sessions_dir` set, session `k` keeps its records in
-    `<sessions_dir>/phase-<k>`; without it they go to a temporary folder that is removed after the rollout.
-  - `between_phases_tool: <name>` names an environment tool that the harness itself calls, as
-    `<name>(completed_phase=k)`, after session `k` has closed and before session `k+1` starts. The model never
-    sees that tool. Use it to change the workspace between sessions, for example what the next session finds in
-    `AGENTS.md`. Atom re-reads `AGENTS.md` whenever the file changes, so a change made while a session runs is
-    visible to that session.
-  - Gym's result describes the last session: its response id, output items and conversation.
-  - The response metadata reports `harness_phases_run` and `harness_between_phases_calls`, so the harness's
-    own actions can be checked from Gym's records.
 
 ## Policy model settings
 
@@ -152,7 +140,6 @@ task with a stdio or SSE server is refused by the environment server.
   - A rollout that compacts its history is masked by Gym's local rebuild: after a collapse the next request no
     longer continues the call before it. Training through a collapse needs the framework-owned
     `source_history` mode.
-  - With `AtomPhases`, each session starts its own chain, and Gym delivers the last session's.
 - **Failures:** a run that ends on a refused model request reports `model_request_error` with the upstream status.
 - **NOOA's own trace, for debugging:** with `artifacts_dir` set, a sandboxed rollout's trace files are copied to
   `<artifacts_dir>/<rollout_id>/traces/` (OTLP JSONL; ATIF with `artifact_atif: true`). A failed copy is recorded as
