@@ -175,6 +175,20 @@ inverse_if:
 | `any` | Any criterion passes (binary: 0 or 1) |
 | `weighted` | Weighted average (falls back to mean for this dataset) |
 
+### Judge Replies Without a Verdict
+
+| Setting | Default | Behavior |
+|---------|---------|----------|
+| `fail_on_unparseable_judge_response` | `true` | When enabled, a judge reply without a PASS or FAIL verdict, or a reply cut at the judge's output limit, raises `JudgeError` with failure kind `judge_unparseable`. The row is masked (`mask_sample: true`) and goes to the failures sidecar, so recovery can judge it again. When disabled, such a reply receives `FAIL`. |
+
+A reply without a JSON verdict is read from its last lines. Only the whole word PASS or FAIL in capitals counts
+there. A word such as "passenger" or "passed", a lowercase or mixed-case word ("criteria pass", "Result: Pass"),
+and a line that names both words are not a verdict. The line must also state the verdict: the word alone or after a label such as "Result:" or "Verdict:", with an optional reason after it. A verdict word inside a sentence ("I cannot assign a PASS without further evidence.") is not a verdict.
+
+An empty final answer (no text after reasoning is removed) scores 0 without a judge call. The row stays in training.
+If the judge server refuses the prompt for its length (`max_output_tokens` with zero output tokens), the criterion receives
+`FAIL`.
+
 ## Data Format
 
 ### Raw JSON Format (Input)
