@@ -848,42 +848,51 @@ class E2BProvider:
                     raise
                 # Clean up every matching failure, including the last; another create requires the failed
                 # sandbox to be confirmed gone.
-                cleanup_confirmed = await self._cleanup_failed_restore(cause.sandbox_id, failed_at=monotonic())
-                if attempt == len(_RESTORE_RETRY_DELAYS_S):
+                cleanup_confirmed, delete_status = await self._cleanup_failed_restore(
+                    cause.sandbox_id, failed_at=monotonic()
+                )
+                if attempt == len(_RESTORE_RETRY_DELAYS_S) or not cleanup_confirmed:
+                    # A sandbox not confirmed gone may still run until its timeout.
                     LOGGER.warning(
-                        "Not retrying E2B snapshot restore snapshot=%s: exhausted %d attempts; "
-                        "failed_sandbox=%s cleanup_confirmed=%s",
+                        "Not retrying E2B snapshot restore snapshot=%s attempt=%d/%d: %s; "
+                        "failed_sandbox=%s cleanup_confirmed=%s delete_status=%s",
                         snapshot_id,
                         attempt + 1,
+                        len(_RESTORE_RETRY_DELAYS_S) + 1,
+                        "attempts exhausted"
+                        if attempt == len(_RESTORE_RETRY_DELAYS_S)
+                        else "failed sandbox not confirmed gone",
                         cause.sandbox_id,
-                        cleanup_confirmed,
+                        str(cleanup_confirmed).lower(),
+                        delete_status,
                     )
-                    raise
-                if not cleanup_confirmed:
                     raise
                 delay = _RESTORE_RETRY_DELAYS_S[attempt]
                 LOGGER.warning(
                     "Retrying E2B snapshot restore snapshot=%s attempt=%d/%d delay_s=%g "
-                    "failed_sandbox=%s cleanup_confirmed=true reason=WaitReady_connection_reset",
+                    "failed_sandbox=%s cleanup_confirmed=true delete_status=%s reason=WaitReady_connection_reset",
                     snapshot_id,
                     attempt + 2,
                     len(_RESTORE_RETRY_DELAYS_S) + 1,
                     delay,
                     cause.sandbox_id,
+                    delete_status,
                 )
                 await asyncio.sleep(delay)
         raise AssertionError("unreachable restore retry loop")
 
-    async def _cleanup_failed_restore(self, sandbox_id: str, *, failed_at: float) -> bool:
+    async def _cleanup_failed_restore(self, sandbox_id: str, *, failed_at: float) -> tuple[bool, str]:
         """Whether the failed sandbox is confirmed gone, so another create from the same snapshot may run.
 
         A 204 confirms the kill. A gateway replica can answer 404 for a sandbox that still runs, so a 404 counts only
         when a second delete, sent at least ``operations.new_sandbox_grace_s`` after the failure (``failed_at``), also
         answers 204 or 404: the standard ``_stop`` applies to a kill that finds nothing. 202 only acknowledges
         acceptance, and any other answer leaves the sandbox's state unknown.
+
+        Also returns each delete's status for the log, such as ``"404,204"``; ``none`` marks a delete with no answer.
         """
-        status = await self._delete_failed_restore(sandbox_id)
-        if status == 404:
+        statuses = [await self._delete_failed_restore(sandbox_id)]
+        if statuses[0] == 404:
             recheck_in_s = max(KILL_RECHECK_DELAY_S, failed_at + self._operations.new_sandbox_grace_s - monotonic())
             LOGGER.info(
                 "Deleting failed sandbox %s returned HTTP 404; deleting again in %.1f s to confirm it is gone",
@@ -891,19 +900,9 @@ class E2BProvider:
                 recheck_in_s,
             )
             await asyncio.sleep(recheck_in_s)
-            status = await self._delete_failed_restore(sandbox_id)
-            if status == 404:
-                return True
-        if status == 204:
-            return True
-        if status is not None:
-            LOGGER.warning(
-                "Not retrying E2B snapshot restore: deleting failed sandbox %s returned HTTP %d; "
-                "the sandbox is left to its timeout",
-                sandbox_id,
-                status,
-            )
-        return False
+            statuses.append(await self._delete_failed_restore(sandbox_id))
+        confirmed = statuses[-1] == 204 or statuses == [404, 404]
+        return confirmed, ",".join("none" if status is None else str(status) for status in statuses)
 
     async def _delete_failed_restore(self, sandbox_id: str) -> int | None:
         """Send one bounded delete of the failed sandbox and return its status, or ``None`` when it got no answer."""
@@ -916,12 +915,7 @@ class E2BProvider:
             async with asyncio.timeout(_FAILED_RESTORE_CLEANUP_TIMEOUT_S):
                 response = await client.delete(f"/sandboxes/{sandbox_id}")
         except Exception as error:  # noqa: BLE001 - an unknown cleanup outcome prohibits replay
-            LOGGER.warning(
-                "Not retrying E2B snapshot restore: deleting failed sandbox %s raised %r; "
-                "the sandbox is left to its timeout",
-                sandbox_id,
-                error,
-            )
+            LOGGER.warning("Deleting failed sandbox %s after a snapshot restore raised %r", sandbox_id, error)
             return None
         return response.status_code
 
