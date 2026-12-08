@@ -77,35 +77,46 @@ mmmu_pro_mcqa_simple_agent:
 ## Data and scoring
 
 - Prepare the pinned `test` split of `standard (10 options)` and `vision`,
-  with 1,730 rows per preset. Write stable task identifiers and materialize the
-  question and images in `responses_create_params.input`, following the public
-  [HLE-Diamond preparation pattern](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/hle_diamond/config.yaml).
-  Keep gold answers in grading fields outside the model input.
+  with 1,730 unique upstream `task_id` values per preset. Materialize the model
+  input in `responses_create_params.input`. For scoring, both modes need an
+  `expected_answer` letter and `options` in the MCQA format `[{"A": "text"}, ...]`
+  with non-null values for every valid choice. Match screenshot rows to the
+  standard split by upstream ID and check the gold letter and option count.
+  Keep the choices and gold answer outside the screenshot model input. Cache
+  prepared data by revision and mode so stale data cannot satisfy a new pin.
 - Preserve every `<image N>` occurrence in the standard question and ordered
   options. The same image can occur more than once, and some standard requests
-  need up to 35 image blocks. The vision preset sends the screenshot and the
-  response-format instruction. Both presets request an `Answer: X` final line.
+  need up to 35 image blocks. Reject missing referenced images during
+  preparation. The vision preset sends one screenshot and the response-format
+  instruction. Start with the authors' reasoning-prompt setting for both modes
+  and record the exact prompt and answer format used in the parity check.
   See the [author’s input construction](https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/README.md#L58-L67).
-- Grade each attempt by its extracted choice, with zero for unparseable answers.
-  The existing Gym `mcqa` mode above is a candidate. Compare it on fixed model
-  replies with the authors’ extraction logic and decide any needed scorer
-  changes before activation. The [authors’ evaluator](https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/evaluate.py#L215-L275)
-  falls back to a random guess on parse failures. Report the deterministic
-  protocol explicitly when comparing with published scores.
-- Use three seeded attempts per question, report each preset’s mean pass@1 over
-  the three attempts, and report the equal-weight mean of the two preset scores
-  when both runs are complete. Use `--num-repeats 3` and enable
-  `num_repeats_add_seed` when collecting the reference runs. A full two-preset
-  evaluation has 10,380 attempts.
+- Score a parsed choice against the gold answer and score replies that yield
+  no valid choice as zero. Validate the candidate `mcqa` mode before adoption.
+  It can fall back to an earlier `Answer:` line or extract the leading letter
+  from prose. Replay these cases, ambiguous choices and boxed answers against
+  the [authors' evaluator](https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/evaluate.py#L215-L275),
+  which falls back to a random guess on parse failures. Document differences
+  before using the public preset to compare scores.
+- Run each preset separately with `--num-repeats 3 +num_repeats_add_seed=true`
+  on the reference vLLM route. Record resolved sampling and output limits
+  and use the same setup across modes. Report each mode's
+  `pass@1[avg-of-3]/accuracy` and take the arithmetic mean of those two values.
+  A full two-preset evaluation has 10,380 attempts.
 
 ## Acceptance checks
 
-- Verify discovery and preparation for both presets from a fresh public checkout
-  with no private artifacts or judge credentials.
+- Add one experimental benchmark manifest per preset with canonical split
+  `test`, public data revision, and the per-mode accuracy metric. Validate and
+  prepare both presets from a fresh public checkout with no private artifacts
+  or judge credentials. Keep prepared data out of Git.
 - Check the 1,730-row counts and unique IDs, image ordering and repeats, the
   largest standard request, and the absence of transcribed question text from
   the vision model input.
 - Replay fixed responses covering correct, incorrect, ambiguous, and unparsed
   answers. Document grading differences against the authors’ evaluator.
-- Run a real smoke evaluation in both modes with three seeded attempts, then
-  verify the per-mode scores and combined metric on full runs.
+- Run a real smoke evaluation in both modes, including the 35-image standard
+  request. Make sure the endpoint allows that many image blocks and enough
+  context for the prompt and answer. Track serving failures and truncated or
+  empty replies separately from unparseable answers. Verify per-mode scores
+  and their mean on full runs.
