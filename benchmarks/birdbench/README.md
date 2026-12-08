@@ -17,7 +17,7 @@ plus per-difficulty (simple / moderate / challenging; `train` has no difficulty 
 | Process | Command | Needs a model? | Produces |
 |---|---|---|---|
 | **prepare** | `uv run --project benchmarks/birdbench python -m benchmarks.birdbench.prepare` | no | the questions file: one row per task with `question`, `gt_sql`, and `sql_context` (schema plus example values) |
-| **eval** | `eval.sh --model <name>` | yes | `rollouts.jsonl` (one row per rollout) and `rollouts_aggregate_metrics.json` (pass@1, per-difficulty and failure metrics) |
+| **eval** | `eval.sh --model <name>` | yes | `rollouts.jsonl` (one row per rollout) and `rollouts_aggregate_metrics.json` (pass@1, execution majority vote, per-difficulty and failure metrics) |
 
 - **prepare** runs first and **eval** consumes its output; eval runs it for you if the file is missing.
 - **eval** measures a model through Gym's servers and scores every answer with the `bird_sql` reward.
