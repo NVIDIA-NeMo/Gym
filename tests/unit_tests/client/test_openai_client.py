@@ -585,6 +585,27 @@ class TestOpenAIUtils:
         assert sent == ["Bearer first", "Bearer second", "Bearer second"]
         sleep.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        "status,body",
+        [(429, b'{"error":{"code":"budget_exceeded"}}'), (401, b'{"error":{"code":"invalid_api_key"}}')],
+    )
+    async def test_total_http_attempt_cap_does_not_resend_after_key_switch(self, monkeypatch, status, body):
+        spent = SimpleNamespace(status=status, content=SimpleNamespace(read=AsyncMock(return_value=body)))
+        ok = SimpleNamespace(status=200)
+        request = AsyncMock(side_effect=[spent, ok])
+        monkeypatch.setattr("nemo_gym.client.openai_client.request", request)
+        client = NeMoGymAsyncOpenAI(
+            api_key=["first", "second"], base_url="https://example.com/v1", max_total_http_attempts=1
+        )
+
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is spent
+        request.assert_awaited_once()
+        assert await client._request(method="POST", url="https://example.com/v1/responses") is ok
+        assert [call.kwargs["headers"]["Authorization"] for call in request.await_args_list] == [
+            "Bearer first",
+            "Bearer second",
+        ]
+
     async def test_the_client_trips_once_every_key_is_spent(self, monkeypatch):
         spent = SimpleNamespace(
             status=429, content=SimpleNamespace(read=AsyncMock(return_value=b'{"error":{"code":"budget_exceeded"}}'))
