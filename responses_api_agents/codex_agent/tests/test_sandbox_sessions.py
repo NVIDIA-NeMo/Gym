@@ -37,6 +37,7 @@ from nemo_gym.agents import (
     AgentSessionConflictError,
     OutcomeAction,
     RolloutStopRequest,
+    SandboxSession,
     agent_outcome_policy,
     is_harness_termination_failure,
     parse_cleanup_receipt,
@@ -2452,39 +2453,93 @@ def test_sandbox_prepare_accepts_disjoint_quoted_paths(tmp_path):
     assert not list(repository.iterdir())
 
 
-async def _local_exec(command, **kwargs):
-    process = await asyncio.create_subprocess_exec(
-        "sh", "-c", command, cwd=kwargs.get("cwd"), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-    )
-    stdout, stderr = await process.communicate()
-    return SimpleNamespace(
-        return_code=process.returncode, error_type=None, stdout=stdout.decode(), stderr=stderr.decode()
+ROLLOUT = "rollout-2026-10-16T22-15-00-abc.jsonl"
+
+
+def collecting_session(directory, *, logs_dir, rollout=True):
+    """A session whose directory and commands are local, so that ``collect_artifacts`` copies real files.
+
+    The session directory holds the events and, with ``rollout``, one session rollout. A command runs as a process
+    of ``sandbox.processes``, which goes on when the wait for it is cancelled, as with a provider that ends only its
+    client.
+    """
+    directory.mkdir(parents=True)
+    (directory / "events.jsonl").write_text(events())
+    if rollout:
+        sessions = directory / "home/.codex/sessions/2026/10/16"
+        sessions.mkdir(parents=True)
+        (sessions / ROLLOUT).write_text('{"type":"event_msg","payload":{"type":"token_count"}}\n')
+    commands, processes = [], []
+
+    async def run(command, **kwargs):
+        commands.append(command)
+        process = await asyncio.create_subprocess_exec(
+            "sh", "-c", command, cwd=kwargs.get("cwd"), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        processes.append(process)
+        stdout, stderr = await process.communicate()
+        return SimpleNamespace(
+            return_code=process.returncode, error_type=None, stdout=stdout.decode(), stderr=stderr.decode()
+        )
+
+    async def download(source, target):
+        shutil.copyfile(source, target)
+
+    sandbox = SimpleNamespace(exec=run, download=download, commands=commands, processes=processes)
+    session = SandboxSession(sandbox=sandbox, session_dir=str(directory), workdir="/app", harness="Codex")
+    return CodexSandboxSession(
+        request=seed(), session=session, runtime=str(directory.parent / "runtime"), logs_dir=logs_dir
     )
 
 
+# The copy runs under timeout(1), which the local commands of ``collecting_session`` take from the host.
+requires_timeout = pytest.mark.skipif(shutil.which("timeout") is None, reason="timeout is required")
+
+
+@requires_timeout
 async def test_session_rollouts_are_copied_to_the_logs_dir(tmp_path):
     """Codex's session rollouts (per-call token counts) survive the session directory, as Harbor keeps them."""
-    from nemo_gym.agents import SandboxSession
-    from responses_api_agents.codex_agent.sandbox import CodexSandboxSession
-
-    def state(directory, logs_dir):
-        session = SandboxSession(
-            sandbox=SimpleNamespace(exec=_local_exec), session_dir=str(directory), workdir="/app", harness="Codex"
-        )
-        return CodexSandboxSession(request=seed(), session=session, runtime="/tmp/runtime", logs_dir=logs_dir)
-
-    rollout = tmp_path / "session/home/.codex/sessions/2026/10/16/rollout-2026-10-16T22-15-00-abc.jsonl"
-    rollout.parent.mkdir(parents=True)
-    rollout.write_text('{"type":"event_msg","payload":{"type":"token_count"}}\n')
-    await state(tmp_path / "session", str(tmp_path / "logs/agent")).copy_session_rollouts()
-    copied = tmp_path / "logs/agent/sessions/2026/10/16" / rollout.name
-    assert copied.read_text() == rollout.read_text()
+    state = collecting_session(tmp_path / "session", logs_dir=str(tmp_path / "logs/agent"))
+    assert await state.collect_artifacts() == events()
+    copied = tmp_path / "logs/agent/sessions/2026/10/16" / ROLLOUT
+    assert copied.read_text() == '{"type":"event_msg","payload":{"type":"token_count"}}\n'
+    # The copy is the last command of the collection.
+    assert "cp -R" in state.session.sandbox.commands[-1]
 
     # --ephemeral (no sessions directory) and no logs_dir are both no-ops.
-    (tmp_path / "ephemeral").mkdir()
-    await state(tmp_path / "ephemeral", str(tmp_path / "logs2")).copy_session_rollouts()
+    state = collecting_session(tmp_path / "ephemeral", logs_dir=str(tmp_path / "logs2"), rollout=False)
+    await state.collect_artifacts()
     assert not (tmp_path / "logs2").exists()
-    await state(tmp_path / "session", None).copy_session_rollouts()
+    state = collecting_session(tmp_path / "unset", logs_dir=None)
+    await state.collect_artifacts()
+    assert not any("cp -R" in command for command in state.session.sandbox.commands)
+
+
+@requires_timeout
+async def test_session_rollout_copy_ends_in_the_sandbox_before_the_capture_does(tmp_path, monkeypatch):
+    # A cp that is still running when the capture budget ends, and that would write after it.
+    late, pid = tmp_path / "late", tmp_path / "pid"
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    (tools / "cp").write_text(f'#!/bin/sh\necho $$ > "{pid}"\nsleep 6\ntouch "{late}"\n')
+    (tools / "cp").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    state = collecting_session(tmp_path / "session", logs_dir=str(tmp_path / "logs"))
+    state.capture_budget_s = 5
+    # SandboxSession cancels a collection that outlasts the close timeout, which is the capture budget.
+    async with asyncio.timeout(state.capture_budget_s):
+        assert await state.collect_artifacts() == events()
+    # The copy's command has ended in the sandbox when the capture returns, and it wrote nothing afterwards.
+    assert "cp -R" in state.session.sandbox.commands[-1]
+    assert all(process.returncode is not None for process in state.session.sandbox.processes)
+    # The slow cp ends at the copy's limit, or, when nothing ended it, after its late write.
+    for _ in range(80):
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        await asyncio.sleep(0.05)
+    assert not late.exists()
 
 
 async def test_collect_copies_session_rollouts_after_reading_events(setup):
@@ -2502,16 +2557,20 @@ async def test_collect_copies_session_rollouts_after_reading_events(setup):
     assert "/logs/agent/sessions" in copy.args[0]
 
 
-def test_a_slow_session_rollout_copy_does_not_cost_the_run(setup):
+def test_a_slow_session_rollout_copy_does_not_cost_the_run(setup, caplog):
     """The optional copy ends before the capture budget does, so the run is still returned and graded."""
     agent, sandbox = setup
     agent.config.sandbox_logs_dir = "/logs/agent"
-    agent.config.session_close_timeout_seconds = 3
+    agent.config.session_close_timeout_seconds = 5
     execute = sandbox.exec.side_effect
 
     async def hanging_copy(command, **kwargs):
         if "cp -R" in command:
-            await asyncio.sleep(10)  # Past the capture budget; bounded so a regression fails instead of hanging.
+            try:
+                await asyncio.sleep(10)  # Past the capture budget; bounded so a regression fails instead of hanging.
+            except asyncio.CancelledError:
+                await asyncio.sleep(3)  # A provider can take seconds to end a cancelled command.
+                raise
         return await execute(command, **kwargs)
 
     sandbox.exec.side_effect = hanging_copy
@@ -2528,6 +2587,13 @@ def test_a_slow_session_rollout_copy_does_not_cost_the_run(setup):
     assert invocation["status"] == "completed"
     assert "Fixed" in json.dumps(invocation["conversation"])
     assert any("cp -R" in call.args[0] for call in sandbox.exec.await_args_list)
+    ((level, text, traceback),) = [
+        (record.levelname, record.getMessage(), record.exc_info is not None)
+        for record in caplog.records
+        if "not copied" in record.getMessage()
+    ]
+    assert (level, traceback) == ("WARNING", False)
+    assert text.startswith("Codex session rollouts not copied: no result within ")
 
 
 @pytest.mark.parametrize("value", ["/", "relative", "/logs/../tmp"])

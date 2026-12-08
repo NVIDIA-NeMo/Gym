@@ -2942,7 +2942,7 @@ async def test_steps_may_mix_verifier_modes_and_a_step_may_bring_its_own_verifie
     assert len([e for e in agent.execs if "timeout -s KILL" in e["command"]]) == 2
     assert len(verifiers) == 1 and specs[0].image == "org/step-verifier:1" and specs[0].resources.memory_mib == 4096
     # An explicit step verifier image starts in its own WORKDIR (the step block names none) with no network policy.
-    assert specs[0].workdir is None and "network_policy" not in specs[0].provider_options
+    assert specs[0].workdir is None and specs[0].provider_options["network_policy"]["defaultAction"] == "allow"
     assert len([e for e in verifiers[0].execs if "timeout -s KILL" in e["command"]]) == 1
     # The third turn opened on the same, still running, agent sandbox after the separate verification, and its own
     # shared verification ran there with the sandbox still up.
@@ -3114,7 +3114,10 @@ async def test_separate_verifier_for_artifacts_forces_the_turns_with_artifacts_i
     assert [turn.verifier_mode for turn in response.result.turns] == ["shared", "separate"]
     assert len(created) == 1 and len(verifiers) == 1 and specs[0].image == task.image
     # The task image keeps the task's working directory, as the agent's sandbox had it (no overlay here).
-    assert specs[0].workdir == task.workdir == "/app" and "network_policy" not in specs[0].provider_options
+    assert (
+        specs[0].workdir == task.workdir == "/app"
+        and specs[0].provider_options["network_policy"]["defaultAction"] == "allow"
+    )
     assert response.result.verifier_mode == "mixed"
 
 

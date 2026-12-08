@@ -78,6 +78,7 @@ if TYPE_CHECKING:
         run_with_checkpoint_pauses,
     )
     from nemo_gym.agents.utils.sandbox_env import check_sandbox_access_env
+    from nemo_gym.agents.utils.sandbox_logs import SandboxLogsDir, copy_sandbox_directory
     from nemo_gym.agents.utils.sandbox_network import SandboxNetworkAccess, restrict_sandbox_network
     from nemo_gym.agents.utils.sandbox_observation import lifecycle_observation
     from nemo_gym.agents.utils.sandbox_python import SandboxPlatform, SandboxPythonRuntime, probe_sandbox_platform
@@ -171,6 +172,7 @@ _PUBLIC_API = {
     "SUPERVISOR_FILE": "utils.supervisor_client",
     "SUPERVISOR_SCRIPT": "utils.supervisor_client",
     "SandboxCommand": "utils.sandbox_session",
+    "SandboxLogsDir": "utils.sandbox_logs",
     "SandboxNetworkAccess": "utils.sandbox_network",
     "SandboxPlatform": "utils.sandbox_python",
     "SandboxPythonRuntime": "utils.sandbox_python",
@@ -186,6 +188,7 @@ _PUBLIC_API = {
     "check_restored": "utils.supervisor_client",
     "check_sandbox_access_env": "utils.sandbox_env",
     "confirmed_policy_response_timeout": "agent_outcome",
+    "copy_sandbox_directory": "utils.sandbox_logs",
     "queued_policy_response_timeout": "agent_outcome",
     "report_rejected_request": "agent_outcome",
     "exec_idempotent": "utils.setup_retry",

@@ -305,6 +305,16 @@ observations use the shared
 `FailureStage` vocabulary: execution is `agent`, while OpenCode’s own setup failure events use `seed`.
 An existing failure stage is preserved when forwarded; scoring and retries belong to the caller’s outcome policy.
 
+An `incomplete` response states `incomplete_details.reason: max_output_tokens` when the last reply ended at the
+output-token limit. With `vllm_model`'s defaults, a request over the context window gets such a reply too: the model
+server answers it with an empty `length` reply, unless `propagate_context_overflow_errors` or token-ID capture with
+`parent_resolution: source_history` makes it forward the engine's refusal. The response of a run that ended at its
+time limit, or on a context overflow that OpenCode reported as an error, has no `incomplete_details`; the root
+invocation of the session's observations names that cause in `error_type`, as `timeout` or `context_limit`. A time
+limit takes precedence over a last reply that ended at the output-token limit. OpenCode 1.17.11, 1.19.6, 2.2.7 and
+2.3.2 record a reply that a content filter ended as an error, so that run fails and its response states no
+`content_filter`. OpenCode 2 also fails a run after its third truncated reply in a row (see [OpenCode 2](#opencode-2)).
+
 For local calls, OpenCode is installed on first use in a shared background-thread
 task, without blocking the event loop. Failed installs can be retried. A configured `repo_dir` is
 preserved; otherwise the temporary workspace is removed after the call. A local
