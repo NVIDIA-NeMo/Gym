@@ -305,7 +305,6 @@ class ApexResourcesServer(SimpleResourcesServer):
         app.get("/world")(self.world)
         app.get("/task_files")(self.task_files)
         app.post("/submission")(self.submission)
-        app.router.on_startup.append(self._preflight_world_cache)
         app.router.on_startup.append(self._preflight_document_converter)
         return app
 
@@ -372,6 +371,10 @@ class ApexResourcesServer(SimpleResourcesServer):
                 task_id=body.task_id, world_id=body.world_id, task_input_files=None, revision=revision, prebuilt=True
             )
             return
+        try:
+            await self._preflight_world_cache()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         try:
             async with self._semaphore:
                 await asyncio.to_thread(self._download_world, body.world_id, revision)

@@ -41,8 +41,9 @@ gym eval prepare --benchmark apex_agents
 
 That one preprocessing command downloads the two index files, converts the 480 tasks into Gym rows, and downloads
 all world ZIPs and task attachments. The token is used only by the preprocessing process; it is never passed to the
-resources server, agent, or sandbox. Environment startup fails immediately if the offline cache is missing, and a
-missing individual world reports the same preparation command.
+resources server, agent, or sandbox. Seeding a ZIP-world session fails immediately with HTTP 503 if the offline cache
+or an individual world is missing (reporting the same preparation command), while prebuilt-world installations can
+start and seed sessions directly without either cache directory.
 
 Every download reads one pinned dataset commit, `92c86856cf1b11f9833a8a076b3a45a63afa3929`
 (`DATASET_REVISION` in `prepare.py`), and each prepared row records it as `dataset_revision`. The resources server

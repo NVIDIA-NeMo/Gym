@@ -394,14 +394,36 @@ def test_seed_session_rejects_invalid_task_attachment_id() -> None:
         )
 
 
-async def test_world_cache_preflight_is_registered(tmp_path: Path) -> None:
-    cache_dir = tmp_path / "cache"
-    cache_dir.mkdir()
-    server = _server(world_cache_dir=str(cache_dir))
+async def test_world_cache_preflight_is_scoped_to_zip_worlds(tmp_path: Path) -> None:
+    missing = tmp_path / "missing"
+    server = _server(world_cache_dir=str(missing), task_files_cache_dir=str(missing))
     app = server.setup_webserver()
 
-    assert server._preflight_world_cache in app.router.on_startup
-    await server._preflight_world_cache()
+    # Prebuilt-world installations do not need either offline cache directory to start or seed.
+    assert server._preflight_world_cache not in app.router.on_startup
+    prebuilt_request = Request(scope={"type": "http", "session": {SESSION_ID_KEY: "prebuilt-1"}})
+    await server.seed_session(
+        ApexSeedSessionRequest(
+            task_id="task-1",
+            world_id="world_9797d81fa71c4dbfb192e89a0f2ac811",
+            runtime_mode="prebuilt_world",
+        ),
+        request=prebuilt_request,
+    )
+    assert server.has_session_state("prebuilt-1")
+
+    # ZIP-world seeding still enforces the cache directory preflight with an actionable error.
+    zip_request = Request(scope={"type": "http", "session": {SESSION_ID_KEY: "zip-1"}})
+    with pytest.raises(HTTPException, match="gym eval prepare --benchmark apex_agents") as exc_info:
+        await server.seed_session(
+            ApexSeedSessionRequest(
+                task_id="task-1",
+                world_id="world_9797d81fa71c4dbfb192e89a0f2ac811",
+                runtime_mode="world_zip",
+            ),
+            request=zip_request,
+        )
+    assert exc_info.value.status_code == 503
 
 
 async def test_world_cache_preflight_has_actionable_failure(tmp_path: Path) -> None:
