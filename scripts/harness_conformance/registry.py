@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,6 +83,51 @@ def _hermes_runtime() -> dict[str, str]:
     }
 
 
+def _prepare_opencode() -> None:
+    """Build the plugin bundle once for the CI job's local sandbox."""
+    import subprocess
+    import tarfile
+    from tempfile import TemporaryDirectory
+
+    from responses_api_agents.opencode_agent.runtime import OPENCODE_VERSION
+
+    archive = os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE")
+    if not archive:
+        return
+    with TemporaryDirectory(dir=Path(archive).parent) as temporary:
+        directory = Path(temporary)
+        subprocess.run(
+            [
+                "npm",
+                "install",
+                "--prefix",
+                temporary,
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--save-exact",
+                f"@opencode-ai/plugin@{OPENCODE_VERSION}",
+            ],
+            check=True,
+        )
+        bundle = directory / "plugin.tar.gz"
+        with tarfile.open(bundle, "w:gz") as tar:
+            for member in ("package.json", "package-lock.json", "node_modules"):
+                tar.add(directory / member, arcname=member)
+        bundle.replace(archive)
+
+
+def _opencode_plugin_settings() -> dict[str, str]:
+    from nemo_gym.rollouts.harness_capabilities import digest_file
+
+    if archive := os.environ.get("GYM_OPENCODE_PLUGIN_ARCHIVE"):
+        return {
+            "sandbox_plugin_dependencies_path": archive,
+            "sandbox_plugin_dependencies_sha256": digest_file(Path(archive)),
+        }
+    return {}
+
+
 def _prepare_crewai() -> None:
     from .ci import _build_crewai_sandbox_runtime
 
@@ -123,11 +169,12 @@ HARNESSES = {
     ),
     "opencode": HarnessDefinition(
         agent="OpenCodeAgent",
+        prepare_runtime=_prepare_opencode,
         npm_version_key="opencode_version",
         npm_version_default="responses_api_agents.opencode_agent.runtime:OPENCODE_VERSION",
         base_settings=lambda directory, timeout: {
             "harness_overrides": {"timeout": timeout, "opencode_config": {"permission": {"bash": "allow"}}},
-            "session": {"harness_overrides": {"sandbox_ripgrep_download": True}},
+            "session": {"harness_overrides": {"sandbox_ripgrep_download": True, **_opencode_plugin_settings()}},
             "legacy": {
                 "harness_overrides": {
                     "workspace_root": str(directory / "workspace"),
