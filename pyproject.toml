@@ -25,7 +25,7 @@ dynamic = [
 ]
 description = "NeMo Gym is an open-source library for evaluating and improving AI agents: run agents on tasks, score every attempt, and use the results to optimize the agent or train the model."
 license = {file = "LICENSE"}
-requires-python = ">=3.13.14"
+requires-python = ">=3.13.18"
 authors = [{ name = "NVIDIA" }]
 maintainers = [{ name = "NVIDIA" }]
 

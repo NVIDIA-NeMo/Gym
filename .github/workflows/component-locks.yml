@@ -39,4 +39,4 @@ jobs:
       - name: Check every managed lock and resolver policy
         run: |
           export PATH="$HOME/.local/bin:$PATH"
-          uv run --no-project --python 3.13.14 python scripts/component_locks.py
+          uv run --no-project --python 3.13.18 python scripts/component_locks.py

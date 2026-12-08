@@ -25,7 +25,7 @@ def test_fresh_component_uses_locked_installer(tmp_path, component):
     config = {
         "uv_venv_dir": str(tmp_path),
         "skip_venv_if_present": False,
-        "python_version": "3.13.14",
+        "python_version": "3.13.18",
         "head_server_deps": [],
         "head_server_constraints": [],
         "component_extras": {},
