@@ -59,8 +59,10 @@ import re
 from collections import OrderedDict
 from typing import Any, Literal, Optional
 
+from fastapi import FastAPI, Request
 from pydantic import PrivateAttr
 
+from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.core import SESSION_LOST, VERIFIER_ERROR, NeMoGymResponse
 from nemo_gym.metrics import compute_pass_majority_metrics, compute_subset_metrics, highest_k_metrics
 from nemo_gym.server_runtime import BaseResourcesServerConfig
@@ -116,12 +118,24 @@ class MedXpertQAResourcesServer(GymnasiumServer):
     config: MedXpertQAResourcesServerConfig
     _terminal_results: OrderedDict = PrivateAttr(default_factory=OrderedDict)
 
+    def register_protocol_routes(self, app: FastAPI) -> None:
+        super().register_protocol_routes(app)
+        app.post("/close")(self._close_endpoint)
+
+    async def _close_endpoint(self, request: Request) -> dict:
+        # Ends an episode that had no terminal /step. Terminal results stay, so a late retry of the last /step still
+        # gets its result.
+        await self.close_session(request.session.get(SESSION_ID_KEY))
+        self.checkpoint_session_ended(request)
+        return {"closed": True}
+
     async def reset(self, metadata: dict, session_id: Optional[str] = None) -> tuple[Optional[str], dict]:
         self._cleanup_session(session_id)
         self._terminal_results.pop(session_id, None)
         self.session_state[session_id] = {"turn_statuses": []}
-        # gymnasium_agent then tags each /step, so a transport retry of turn 1 is not graded as turn 2.
-        return None, {"supports_step_idempotency": True}
+        # gymnasium_agent then tags each /step, so a transport retry of turn 1 is not graded as turn 2, and calls
+        # /close after the episode, so one that a model error or a cancellation aborts does not keep its state.
+        return None, {"supports_step_idempotency": True, "supports_explicit_close": True}
 
     async def step(
         self, action: NeMoGymResponse, metadata: dict, session_id: Optional[str] = None

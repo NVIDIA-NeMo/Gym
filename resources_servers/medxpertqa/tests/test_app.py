@@ -15,18 +15,29 @@
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock
+from typing import Awaitable, Callable, Optional
+from unittest.mock import AsyncMock, MagicMock
 
+import anyio
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from benchmarks.medxpertqa_text.prepare import convert
 from nemo_gym.client import ServerClient
+from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse
 from resources_servers.medxpertqa.app import (
     MedXpertQAResourcesServer,
     MedXpertQAResourcesServerConfig,
     answer_trigger,
     extract_answer,
+)
+from responses_api_agents.gymnasium_agent.app import (
+    GymnasiumAgent,
+    GymnasiumAgentConfig,
+    GymnasiumAgentRunRequest,
+    GymnasiumRunResponse,
 )
 
 
@@ -97,6 +108,62 @@ async def _episode(server: MedXpertQAResourcesServer, row: dict, rationale: str,
     await server.reset(row, "sid")
     trigger_step = await server.step(_response(rationale), row, "sid")
     return trigger_step, await server.step(_response(answer), row, "sid")
+
+
+class _Reply:
+    """The parts of an HTTP reply that gymnasium_agent reads."""
+
+    def __init__(self, body: bytes, cookies: dict) -> None:
+        self.ok, self.status, self.cookies, self._body = True, 200, cookies, body
+
+    async def read(self) -> bytes:
+        return self._body
+
+
+async def _post(app: FastAPI, path: str, body: dict, cookies: dict) -> httpx.Response:
+    # In process, through the app's routes and session middleware. The caller carries the session cookie.
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://medxpertqa", cookies=cookies) as client:
+        reply = await client.post(path, json=body)
+    assert reply.status_code == 200, reply.text
+    return reply
+
+
+async def _run_agent(
+    app: FastAPI,
+    row: dict,
+    model: Callable[[], Awaitable[str]],
+    steps: Optional[list] = None,
+    *,
+    resend_steps: bool = False,
+) -> GymnasiumRunResponse:
+    """Run one gymnasium_agent episode against ``app``. ``model`` returns the text of each model reply."""
+    config = GymnasiumAgentConfig(
+        host="",
+        port=0,
+        entrypoint="",
+        name="",
+        resources_server=ResourcesServerRef(type="resources_servers", name="medxpertqa"),
+        model_server=ModelServerRef(type="responses_api_models", name="policy_model"),
+        max_steps=2,
+        text_only_history=True,
+    )
+    agent = GymnasiumAgent(config=config, server_client=MagicMock(spec=ServerClient, global_config_dict={}))
+
+    async def post(server_name: str, url_path: str, **kwargs) -> _Reply:
+        if server_name == "policy_model":
+            return _Reply(_response(await model()).model_dump_json().encode(), {})
+        body, cookies = kwargs["json"], kwargs["cookies"]
+        reply = await _post(app, url_path, body, cookies)
+        if url_path == "/step" and resend_steps:
+            # A transport retry after a lost reply: the same request again.
+            reply = await _post(app, url_path, body, cookies)
+        if url_path == "/step" and steps is not None:
+            steps.append((body, dict(cookies), reply.json()))
+        return _Reply(reply.content, dict(reply.cookies))
+
+    agent.server_client.post = AsyncMock(side_effect=post)
+    return await agent.run(MagicMock(cookies={}), GymnasiumAgentRunRequest.model_validate(row))
 
 
 class TestExtraction:
@@ -172,7 +239,7 @@ class TestEpisode:
     async def test_retried_first_step_resends_the_trigger(self) -> None:
         server, row = _server(), _row()
         _, info = await server.reset(row, "sid")
-        assert info == {"supports_step_idempotency": True}
+        assert info == {"supports_step_idempotency": True, "supports_explicit_close": True}
         first = row | {"_ng_step_request_id": "step-1"}
         assert (await server.step(_response("Thinking."), first, "sid"))[2] is False
         observation, _, terminated, _, _ = await server.step(_response("Thinking."), first, "sid")
@@ -205,6 +272,64 @@ class TestEpisode:
         await server.reset(row, "sid")
         _, reward, terminated, _, info = await server.step(_response("A"), row, "sid")
         assert (reward, terminated, info["mask_sample"], info["failure_kind"]) == (0.0, True, True, "verifier_error")
+
+
+class TestClose:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failing_call", [1, 2])
+    async def test_model_error_releases_the_session(self, failing_call: int) -> None:
+        server, row = _server(), _row()
+        app = server.setup_webserver()
+        sessions_at_call = []
+
+        async def model() -> str:
+            sessions_at_call.append(len(server.session_state))
+            if len(sessions_at_call) == failing_call:
+                raise RuntimeError("model server unavailable")
+            return "Thinking."
+
+        with pytest.raises(RuntimeError, match="model server unavailable"):
+            await _run_agent(app, row, model)
+        assert sessions_at_call == [1] * failing_call
+        assert server.session_state == {}
+
+    @pytest.mark.asyncio
+    async def test_cancelled_episode_releases_the_session(self) -> None:
+        server, row = _server(), _row()
+        app = server.setup_webserver()
+        model_called = anyio.Event()
+
+        async def model() -> str:
+            model_called.set()
+            await anyio.sleep_forever()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as group:
+                group.start_soon(_run_agent, app, row, model)
+                await model_called.wait()
+                assert len(server.session_state) == 1
+                group.cancel_scope.cancel()
+        assert server.session_state == {}
+
+    @pytest.mark.asyncio
+    async def test_retried_steps_grade_once_and_replay_after_close(self) -> None:
+        server, row = _server(), _row()
+        app = server.setup_webserver()
+        replies = iter(["Thinking.", f"Therefore, among A through J, the answer is {row['label']}."])
+        steps = []
+
+        async def model() -> str:
+            return next(replies)
+
+        result = await _run_agent(app, row, model, steps, resend_steps=True)
+        assert (result.reward, result.mask_sample, result.info["turn_statuses"]) == (
+            1.0,
+            False,
+            ["completed", "completed"],
+        )
+        assert server.session_state == {}
+        body, cookies, final = steps[-1]
+        assert (await _post(app, "/step", body, cookies)).json() == final
 
 
 class TestMetrics:
