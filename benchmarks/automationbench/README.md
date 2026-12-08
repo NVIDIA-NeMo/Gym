@@ -159,11 +159,15 @@ gym eval run \
   ```bash
   ++automationbench_pi_agent.responses_api_agents.pi_agent.network_access=inherit \
   ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_runtime_dir=null \
-  ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_config.image=python:3.12
+  ++automationbench_pi_agent.responses_api_agents.pi_agent.sandbox_config.image=python:3.12 \
+  ++sandbox.opensandbox.create.network_rule=inherit
   ```
 
-  Codex takes the same three; OpenCode sets `sandbox_executable_path` and `sandbox_executable_sha256` to `null`
-  instead of `sandbox_runtime_dir`. The harness's shell can then reach the internet, so do not report those scores.
+  Codex takes the same agent overrides; OpenCode sets `sandbox_executable_path` and `sandbox_executable_sha256` to
+  `null` instead of `sandbox_runtime_dir`. On OpenSandbox, the last line is needed too: a sandbox that sends no
+  policy of its own otherwise gets the provider's `create.network_rule`, `model_only` by default, which blocks the
+  download. It applies to every such sandbox in the run. The harness's shell can then reach the internet, so do not
+  report those scores.
 - Each preset runs at most 32 episodes at a time: the environment server admits 32 (`max_concurrent_episodes`; the
   rest wait up to `queue_timeout_seconds`, 86,400 s, before their deadline starts) and the harness runs 32
   (`concurrency`). Change both together: an episode admitted beyond the harness's `concurrency` would wait for it
