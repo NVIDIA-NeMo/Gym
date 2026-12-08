@@ -22,7 +22,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from difflib import get_close_matches
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError
@@ -50,6 +50,7 @@ from nemo_gym.config.config_types import (
     AlmostServerError,
     AmbiguousAgentRenameError,
     AmbiguousResourcesRenameError,
+    BaseRunServerTypeConfig,
     BaseServerConfig,
     ConfigError,
     ConfigInterpolationError,
@@ -70,6 +71,7 @@ from nemo_gym.config.config_types import (
     maybe_get_server_instance_config,
 )
 from nemo_gym.config.secret_utils import recursively_hide_secrets
+from nemo_gym.config.server_metadata import ServerMetadata
 from nemo_gym.sandbox.providers.registry import plugin_distributions
 from nemo_gym.server_runtime._checkpoint.settings import CHECKPOINT_BLOCK
 from nemo_gym.telemetry.setup import (
@@ -356,6 +358,22 @@ SERVER_TYPE_KEYS: Tuple[str, ...] = (
     AGENT_SERVER_TYPE_KEY_NAME,
     MODEL_SERVER_TYPE_KEY_NAME,
     ENVIRONMENT_SERVER_TYPE_KEY_NAME,
+)
+
+# The keys of a server's block that Gym reads and that the server's own config class does not have to declare: the
+# fields Gym validates in every block, the catalog metadata, the bindings of an agent server (resources_server,
+# model_server), the pairing declarations of a resources server, and its grading_mode, which an environment manifest
+# mirrors. A config class or a test that refuses the unknown keys of a block accepts these. A unit test checks the
+# readers that it calls against the list.
+SERVER_BLOCK_RESERVED_KEYS: frozenset[str] = frozenset(
+    {
+        *BaseRunServerTypeConfig.model_fields,
+        *(field.name for field in fields(ServerMetadata)),
+        *_COMPOSED_AGENT_CARRY_OVER_KEYS,
+        ALLOWED_AGENTS_KEY_NAME,
+        ALLOWED_MODEL_TYPES_KEY_NAME,
+        "grading_mode",
+    }
 )
 
 

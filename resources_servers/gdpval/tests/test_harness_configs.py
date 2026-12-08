@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
-from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+from nemo_gym.config import SERVER_BLOCK_RESERVED_KEYS, GlobalConfigDictParser, GlobalConfigDictParserConfig
 from nemo_gym.environment import BenchmarkConfig
 from responses_api_agents.codex_agent.app import CodexAgentConfig
 from responses_api_agents.openclaw_agent.app import OpenClawAgentConfig
@@ -60,8 +60,8 @@ def test_harness_replaces_stirrup_and_reaches_the_task_tools_over_mcp(harness):
     # An episode beyond the agent's concurrency waits with its sandbox started and its deadline running.
     assert agent["concurrency"] >= environment["max_concurrent_episodes"]
     # The agent ignores keys its config class does not define, so a misspelled setting would be dropped silently.
-    # Gym reads datasets and description itself.
-    assert agent.keys() - {"datasets", "description"} - _HARNESS_CONFIGS[harness].model_fields.keys() == set()
+    # Gym reads the reserved keys, such as datasets and description, itself.
+    assert agent.keys() - SERVER_BLOCK_RESERVED_KEYS - _HARNESS_CONFIGS[harness].model_fields.keys() == set()
     # Building the config also runs its validators, such as the limits on timeouts and compaction.
     _HARNESS_CONFIGS[harness].model_validate({**agent, "name": benchmark.agent_name})
     # Only the agent, the agents the resources server allows and the tool transport differ from config.yaml, so the

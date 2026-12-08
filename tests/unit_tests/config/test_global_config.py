@@ -18,6 +18,7 @@ import importlib.metadata
 import sys
 from argparse import ArgumentParser
 from contextlib import nullcontext as does_not_raise
+from dataclasses import fields
 from pathlib import Path
 from typing import Optional
 from unittest.mock import MagicMock, PropertyMock
@@ -35,6 +36,7 @@ from nemo_gym.config.config_types import (
     AgentWithoutEnvironmentServerError,
     AlmostServerError,
     AmbiguousAgentRenameError,
+    BaseRunServerTypeConfig,
     ConfigError,
     ConfigMissingValuesError,
     ConfigPathNotFoundError,
@@ -56,6 +58,7 @@ from nemo_gym.config.global_config import (
     DEFAULT_HEAD_SERVER_PORT,
     NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME,
     ROLLOUT_STOP_AGENT_TYPES,
+    SERVER_BLOCK_RESERVED_KEYS,
     STEP_DRIVEN_AGENT_TYPES,
     USE_ABSOLUTE_IP,
     UV_CACHE_DIR_KEY_NAME,
@@ -63,12 +66,16 @@ from nemo_gym.config.global_config import (
     GlobalConfigDictParser,
     GlobalConfigDictParserConfig,
     _openai_version_matches_nemo_gym_constraint,
+    allowed_agents_for,
+    allowed_model_types_for,
     find_open_port,
     get_first_server_config_dict,
     get_global_config_dict,
     resolve_dataset_agent,
 )
 from nemo_gym.config.secret_utils import hide_secrets_in_overrides, recursively_hide_secrets
+from nemo_gym.config.server_metadata import ServerMetadata, visit_resources_server
+from nemo_gym.environment.validation import _resolve_manifest_composition
 from nemo_gym.rollouts.rollout_collection import _environment_servers_by_agent
 
 
@@ -4341,3 +4348,51 @@ def test_the_cli_parse_survives_argparses_strict_help_check(monkeypatch: MonkeyP
 
     assert config.probe == 1
     assert ArgumentParser._check_help is strict_check_help
+
+
+def test_readers_of_a_server_block_take_their_values_from_reserved_keys(tmp_path: Path) -> None:
+    """Each reader below takes a value from a server's block without asking the server's own config class.
+
+    The blocks of the resources server and of the agent state values under reserved keys only. A reader that takes
+    its value from a key that is not reserved therefore finds none, and its assertion fails.
+    """
+    stated = dict.fromkeys(SERVER_BLOCK_RESERVED_KEYS, "stated")
+    servers = {"server": {"resources_servers": {"implementation": stated}}}
+
+    # The fields that Gym validates in every server's block.
+    assert BaseRunServerTypeConfig.model_fields.keys() <= stated.keys()
+    # The catalog metadata.
+    catalog = visit_resources_server(servers)
+    assert {getattr(catalog, field.name) for field in fields(ServerMetadata)} == {"stated"}
+    # The pairing checks.
+    config = OmegaConf.create(servers)
+    assert allowed_agents_for(config, "server") == allowed_model_types_for(config, "server") == ["stated"]
+
+    # The mirror of an environment manifest reads the agent's bindings and datasets and the resources server's
+    # grading_mode from a run config that parses, so the fields that Gym validates and those bindings hold valid
+    # values there.
+    untyped = {key: value for key, value in stated.items() if key not in BaseRunServerTypeConfig.model_fields}
+    agent = {
+        "entrypoint": "app.py",
+        "resources_server": {"type": "resources_servers", "name": "server"},
+        "model_server": {"type": "responses_api_models", "name": "policy_model"},
+        "datasets": [{"name": "example", "type": "example", "jsonl_fpath": "example.jsonl"}],
+    }
+    assert agent.keys() <= SERVER_BLOCK_RESERVED_KEYS
+    run_config = {
+        "server": {"resources_servers": {"implementation": untyped | {"entrypoint": "app.py", "domain": "other"}}},
+        "agent": {"responses_api_agents": {"simple_agent": agent}},
+        "environment_server": {
+            "environment_servers": {
+                "legacy_agent": {
+                    "entrypoint": "app.py",
+                    "agent_server": {"type": "responses_api_agents", "name": "agent"},
+                }
+            }
+        },
+    }
+    OmegaConf.save(OmegaConf.create(run_config), tmp_path / "config.yaml")
+    composition = _resolve_manifest_composition(tmp_path / "config.yaml")
+    assert (composition.resources_server, composition.model_server) == ("implementation", "policy_model")
+    assert [dataset.name for dataset in composition.datasets] == ["example"]
+    assert composition.grading_mode == "stated"
