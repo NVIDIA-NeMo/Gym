@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/nt4-super-sa-bf16-efb.yaml
+
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa-bf16-efb-exp2.sqsh
+
+# Independent of exp1: retain EFB's kernels, KV precision, and Python frontend.
+# Reuse the BF16 recipe's Mooncake RAM/disk capacities and offload settings.
+shared_run_warmup_env_vars:
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16-efb-exp2.sh
+  ENABLE_MOONCAKE: 1
+  ENABLE_MOONCAKE_DISK_OFFLOAD: 1
+
+run:
+  env:
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-efb-exp2-2xtp4dp2

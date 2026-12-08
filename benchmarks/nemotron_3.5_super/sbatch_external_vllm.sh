@@ -191,10 +191,6 @@ if [[ ! "$MOONCAKE_OFFLOAD_WRITE_WORKERS" =~ ^[1-9][0-9]*$ ]] || \
     echo "ERROR: MOONCAKE_OFFLOAD_WRITE_WORKERS must be a positive 32-bit integer." >&2
     exit 1
 fi
-if [[ "$VLLM_MODE" == aggregated && "$ENABLE_MOONCAKE" != 0 ]]; then
-    echo "ENABLE_MOONCAKE requires VLLM_MODE=pd" >&2
-    exit 1
-fi
 # Aggregated only: VLLM_AGGREGATED_MULTINODE=1 makes the NUM_NODES nodes form ONE
 # multi-node engine (e.g. --tensor-parallel-size 16 across 4 GB200 nodes) for models
 # too big for one node. Node 0 serves the API + router; the rest run --headless.
@@ -1263,21 +1259,38 @@ print(json.dumps(config))
         else
             worker_args=("\${VLLM_COMMON_ARGS[@]}" "\${VLLM_PREFILL_ARGS[@]}")
         fi
-        # A complete replica must not wait for KV transfers from a prefill worker.
-        # Strip both CLI forms, including connectors set in VLLM_COMMON_ARGS.
+        # Combined engines can use a store, but must not wait for a PD producer.
+        # Keep the existing connector stripping when Mooncake is disabled.
         aggregated_args=()
+        aggregated_kv_configs=()
         skip_value=0
         for arg in "\${worker_args[@]}"; do
             if (( skip_value )); then
+                aggregated_kv_configs+=("\$arg")
                 skip_value=0
                 continue
             fi
             if [[ "\$arg" == --kv-transfer-config ]]; then
                 skip_value=1
-            elif [[ "\$arg" != --kv-transfer-config=* ]]; then
+            elif [[ "\$arg" == --kv-transfer-config=* ]]; then
+                aggregated_kv_configs+=("\${arg#*=}")
+            else
                 aggregated_args+=("\$arg")
             fi
         done
+        if (( ENABLE_MOONCAKE )); then
+            if (( skip_value || \${#aggregated_kv_configs[@]} != 1 )); then
+                echo "ERROR: Aggregated Mooncake requires exactly one --kv-transfer-config for MooncakeStoreConnector with kv_role=kv_both." >&2
+                exit 1
+            fi
+            python3 -c '
+import json, sys
+config = json.loads(sys.argv[1])
+if not isinstance(config, dict) or config.get("kv_connector") != "MooncakeStoreConnector" or config.get("kv_role") != "kv_both":
+    sys.exit("ERROR: Aggregated Mooncake requires MooncakeStoreConnector with kv_role=kv_both; PD handoff connectors are not supported.")
+' "\${aggregated_kv_configs[0]}"
+            aggregated_args+=(--kv-transfer-config "\${aggregated_kv_configs[0]}")
+        fi
         if (( $VLLM_ENGINES_PER_NODE > 1 )); then
             serve_independent_engines $PREFILL_VLLM_NIXL_SIDE_CHANNEL_PORT "\${aggregated_args[@]}"
         else

@@ -7,6 +7,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -405,6 +406,12 @@ srun() {
             ),
             ({"ENABLE_MOONCAKE_DISK_OFFLOAD": "1", "MOONCAKE_SSD_PATH": "/ssd"}, True, True, 30000),
             (
+                {"VLLM_MODE": "aggregated", "ENABLE_MOONCAKE_DISK_OFFLOAD": "1", "MOONCAKE_SSD_PATH": "/ssd"},
+                True,
+                True,
+                30000,
+            ),
+            (
                 {
                     "ENABLE_MOONCAKE_DISK_OFFLOAD": "1",
                     "MOONCAKE_SSD_PATH": "/ssd",
@@ -562,7 +569,6 @@ python3() {
             {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "2; false"},
             {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "2147483648"},
             {"MOONCAKE_OFFLOAD_WRITE_WORKERS": "99999999999999999999999"},
-            {"VLLM_MODE": "aggregated"},
         )
         for overrides in cases:
             with self.subTest(overrides=overrides):
@@ -602,7 +608,7 @@ printf '%s\0' "${VLLM_DECODE_ARGS[@]}" ''
         self.assertTrue(recipes)
         for config_path in recipes:
             # Combined BF16 serving has no PD connector; its launch is tested separately.
-            if config_path.name == "nemotron_4_super_bf16-efb.sh":
+            if config_path.name.startswith("nemotron_4_super_bf16-efb"):
                 continue
             # The TP1 Nano recipe refuses to serve unless the job runs four engines per node.
             engines_per_node = 4 if config_path.name == "nemotron_3.5_lightning.sh" else 1
@@ -845,6 +851,8 @@ hostname() { printf 'node%s\n' "$SLURM_PROCID"; }
                 "VLLM_CONFIG": str(config_path or config),
                 "CUDA_VISIBLE_DEVICES": visible_gpus,
                 "TEST_STATE_DIR": directory,
+                "TEST_PYTHON": sys.executable,
+                "MOONCAKE_CONFIG_PATH": str(root / "mooncake.json"),
                 "TEST_EXIT_ROLE": exit_role or f"engine-{gpu_groups[min(1, len(gpu_groups) - 1)]}",
                 "TEST_GPU_GROUPS": " ".join(gpu_groups),
                 "TEST_EXIT_STATUS": str(exit_status),
@@ -899,6 +907,11 @@ vllm() {
 vllm-router() {
     printf '%s\0' "$@" > "$TEST_STATE_DIR/router.args"
     run_service router
+}
+mooncake_master() { run_service mooncake; }
+python3() {
+    if [[ "$1" == -c && "$2" == 'from mooncake.engine'* ]]; then return 0; fi
+    "$TEST_PYTHON" "$@"
 }
 nsys() {
     printf '%s\0' "$@" > "$TEST_STATE_DIR/profile-$CUDA_VISIBLE_DEVICES.args"
@@ -983,6 +996,64 @@ sleep() { "$TEST_SLEEP" 0.01; }
                             self.assertIn("router-stopped", stdout)
                         else:
                             self.assertNotIn("router", recorded)
+
+    def test_nt4_bf16_efb_exp2_keeps_store_connector_in_combined_dp_groups(self) -> None:
+        config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb-exp2.sh"
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                status, _, stderr, recorded = self.run_independent_services(
+                    mode="aggregated",
+                    rank=rank,
+                    engines_per_node=1,
+                    config_path=config,
+                    env_overrides={
+                        "NUM_NODES": "4",
+                        "ALL_NODES": "node0 node1 node2 node3",
+                        "ENABLE_MOONCAKE": "1",
+                    },
+                )
+                self.assertEqual(status, 7, stderr)
+                args = recorded["engine-GPU-d,GPU-b,GPU-a,GPU-c"]
+                self.assertEqual(args[args.index("--data-parallel-start-rank") + 1], str(rank % 2))
+                self.assertEqual(args[args.index("--data-parallel-address") + 1], f"node{rank // 2 * 2}")
+                self.assertEqual(args.count("--kv-transfer-config"), 1)
+                connector = json.loads(args[args.index("--kv-transfer-config") + 1])
+                self.assertEqual(connector["kv_connector"], "MooncakeStoreConnector")
+                self.assertEqual(connector["kv_role"], "kv_both")
+                self.assertTrue(connector["kv_connector_extra_config"]["lookup_newest_state"])
+
+    def test_aggregated_mooncake_accepts_only_a_bidirectional_store(self) -> None:
+        config = Path(self.workdir) / "store.sh"
+        for connector, role, valid in (
+            ("MooncakeStoreConnector", "kv_both", True),
+            ("MooncakeStoreConnector", "kv_producer", False),
+            ("MooncakeStoreConnector", "kv_consumer", False),
+            ("NixlConnector", "kv_both", False),
+            ("MultiConnector", "kv_both", False),
+        ):
+            for equals_form in (False, True):
+                with self.subTest(connector=connector, role=role, equals_form=equals_form):
+                    value = json.dumps({"kv_connector": connector, "kv_role": role})
+                    flag = (
+                        shlex.quote("--kv-transfer-config=" + value)
+                        if equals_form
+                        else ("--kv-transfer-config " + shlex.quote(value))
+                    )
+                    config.write_text(f"VLLM_COMMON_ARGS=({flag})\nVLLM_AGGREGATED_ARGS=(--tensor-parallel-size 4)\n")
+                    status, _, stderr, recorded = self.run_independent_services(
+                        mode="aggregated",
+                        engines_per_node=1,
+                        config_path=config,
+                        env_overrides={"ENABLE_MOONCAKE": "1"},
+                    )
+                    if valid:
+                        self.assertEqual(status, 7, stderr)
+                        args = recorded["engine-GPU-d,GPU-b,GPU-a,GPU-c"]
+                        self.assertEqual(args[args.index("--kv-transfer-config") + 1], value)
+                    else:
+                        self.assertEqual(status, 1, stderr)
+                        self.assertIn("Aggregated Mooncake requires MooncakeStoreConnector", stderr)
+                        self.assertFalse(any(name.startswith("engine-") for name in recorded))
 
     def test_nt4_bf16_efb_aggregated_dp_groups(self) -> None:
         config = SCRIPT.parent / "vllm_configs/nemotron_4_super_bf16-efb.sh"
