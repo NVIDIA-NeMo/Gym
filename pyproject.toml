@@ -127,9 +127,9 @@ dependencies = [
     "fastapi",
 
     # MCP Python SDK: Used by Gym-owned Streamable HTTP MCP resources servers.
-    # Updated Tue Jul 29, 2026 with mcp>=1.28.1,<2
+    # Updated Mon Dec 07, 2026 with mcp>=1.30.0,<2 (security bump)
     # License: MIT https://github.com/modelcontextprotocol/python-sdk/blob/main/LICENSE
-    "mcp>=1.28.1,<2",
+    "mcp>=1.30.0,<2",
 
     # anyio: transitive dependency of mcp/fastapi/starlette; pinned directly since
     # mcp's own floor (>=4.10.0) resolves to a version with a known CVE.
@@ -161,14 +161,11 @@ dependencies = [
     "uvloop",
 
     # Hydra and OmegaConf: CLI Configuration utilities
-    # Updated Wed Sep 02, 2026: re-locked to hydra-core==1.3.6 (security bump, CVE fix landed
-    # in 1.3.5) and omegaconf==2.3.0. Left unpinned rather than adding a >=1.3.5 floor: hydra-core
-    # 1.3.0's looser `omegaconf~=2.2` constraint (vs. 1.3.2+'s `omegaconf<2.4,>=2.2`) is what lets
-    # resources_servers/vlm_eval_kit resolve its own omegaconf>=2.4.0.dev4 pin in its isolated venv;
-    # a floor here forecloses that resolution path and breaks that server's install.
+    # Updated Mon Dec 07, 2026 with hydra-core>=1.3.7 (security bump).
+    # Keep OmegaConf's declaration and root lock version unchanged.
     # hydra-core license: MIT https://github.com/facebookresearch/hydra/blob/737fc3349ef3a4031035645f7e8c80be66a57042/LICENSE
     # omegaconf license: BSD 3-Clause https://github.com/omry/omegaconf/blob/117f7de07285e4d1324b9229eaf873de15279457/LICENSE
-    "hydra-core",
+    "hydra-core>=1.3.7",
     "omegaconf",
 
     # rich: used for nicer terminal content displays
@@ -178,10 +175,10 @@ dependencies = [
 
     # mlflow-skinny: used for interacting with the Gitlab model registry. We use the "skinny" version that does not have unnecessary dependencies.
     # mlflow dependency is necessary for importing. However, all of mlflow's dependencies that don't overlap with mlflow-skinny are excluded below.
-    # Updated Mon Sep 28, 2026 with mlflow>=3.16.1 (security bump)
+    # Updated Mon Dec 07, 2026 with mlflow>=3.17.0 (security bump)
     # License: Apache 2.0 https://github.com/mlflow/mlflow/blob/c6ce84e817897e1a0461632f8a06d4e5e4ac3726/LICENSE.txt
     "mlflow-skinny>=3.16.1",
-    "mlflow>=3.16.1",
+    "mlflow>=3.17.0",
 
     # scipy: t-distribution confidence intervals for repeat-level reward metrics in
     # nemo_gym/reward_profile.py. Lower bound is the first release with cp313 wheels;
@@ -267,9 +264,9 @@ dependencies = [
     "wandb>=0.30.0",
 
     # GitPython: Git interaction library (transitive dependency of wandb, pinned for security)
-    # Updated: Fri Sep 04, 2026 with GitPython>=3.1.61
+    # Updated: Mon Dec 07, 2026 with GitPython>=3.2.1 (security bump)
     # License: BSD 3-Clause https://github.com/gitpython-developers/GitPython/blob/main/LICENSE
-    "GitPython>=3.1.61",
+    "GitPython>=3.2.1",
 
     # pyasn1: ASN.1 library (transitive dependency via google-auth, pinned for security)
     # Updated: Tue Jul 29, 2026 with pyasn1>=0.6.4

@@ -2,7 +2,7 @@
 setuptools<71
 absl-py
 langdetect
-nltk
+nltk>=3.10.4
 immutabledict
 spacy
 emoji
