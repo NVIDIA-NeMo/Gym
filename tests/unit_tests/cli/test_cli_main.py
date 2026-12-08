@@ -2227,6 +2227,83 @@ class TestAgentSelector:
             self._resolve(monkeypatch, *argv), resolve=False
         )
 
+    @pytest.mark.parametrize(
+        "selection",
+        [
+            # Names the `sandbox` block and loads no provider config.
+            ["--resources-server", "code_gen"],
+            ["--config", "resources_servers/critpt_custom_grader/configs/critpt_custom_grader.yaml"],
+        ],
+    )
+    @pytest.mark.parametrize("provider", ["docker", "opensandbox"])
+    def test_sandbox_selects_the_provider_for_a_resources_server_that_creates_sandboxes(
+        self, monkeypatch: MonkeyPatch, selection: list[str], provider: str
+    ) -> None:
+        """No agent is selected: the resources server's own sandboxes start on the selected provider."""
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["env", "validate", *selection, "--model-type", "vllm_model"]
+        assert "sandbox" not in self._resolve(monkeypatch, *argv)
+        resolved = self._resolve(monkeypatch, *argv, "--sandbox", provider)
+        assert set(resolved.sandbox) - {"default_metadata"} == {provider}
+        assert not [message for message in warnings if message.startswith("--sandbox")]
+
+    def test_sandbox_leaves_a_block_of_another_name_on_the_provider_its_config_sets(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """A provider config binds the `sandbox` block, so a server that names another block is not switched."""
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["env", "validate", "--config", "benchmarks/hle_diamond/sandbox_docker_local.yaml"]
+        argv += ["--model-type", "vllm_model"]
+        with_flag = self._resolve(monkeypatch, *argv, "--sandbox", "opensandbox")
+        (warning,) = [message for message in warnings if message.startswith("--sandbox is ignored")]
+        assert "`sandbox_docker` keep the provider their config sets" in warning
+        assert OmegaConf.to_container(with_flag, resolve=False) == OmegaConf.to_container(
+            self._resolve(monkeypatch, *argv), resolve=False
+        )
+
+    def test_named_sandbox_provider_blocks_reads_names_without_resolving(self) -> None:
+        config = OmegaConf.create(
+            {
+                "a": {"resources_servers": {"x": {"sandbox_provider": "sandbox"}}},
+                "b": {"responses_api_agents": {"y": {"sandbox_provider": "other", "gpu_sandbox_provider": "gpu"}}},
+                "c": {"responses_api_agents": {"z": {"sandbox_provider": None}}},
+                "d": {"servers": [{"sandbox_provider": "${sandbox}"}, {"sandbox_provider": {"docker": {}}}]},
+            }
+        )
+        assert gc.GlobalConfigDictParser._named_sandbox_provider_blocks(config) == {"sandbox", "other", "gpu"}
+
+    def test_sandbox_says_what_to_set_for_a_server_that_names_the_block_only_by_default(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        """The config layer cannot read a server class's defaults, so the warning names the setting to add, and
+        adding it on the command line applies the flag."""
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        argv = ["env", "validate", "--resources-server", "officeqa", "--model-type", "vllm_model"]
+        argv += ["+officeqa_pro_workspace_root=/tmp/workspace", "--sandbox", "docker"]
+        assert "sandbox" not in self._resolve(monkeypatch, *argv)
+        (warning,) = [message for message in warnings if message.startswith("--sandbox is ignored")]
+        assert "set its `sandbox_provider: sandbox`" in warning
+        named = "++officeqa_pro_resources_server.resources_servers.officeqa.sandbox_provider=sandbox"
+        resolved = self._resolve(monkeypatch, *argv, named)
+        assert set(resolved.sandbox) - set(gc.SANDBOX_BLOCK_SETTINGS_KEYS) == {"docker"}
+
+    def test_sandbox_reports_a_second_provider_field_that_names_another_block(self, monkeypatch: MonkeyPatch) -> None:
+        warnings: list[str] = []
+        monkeypatch.setattr(gc.logger, "warning", lambda message, *args: warnings.append(message))
+        monkeypatch.setenv("OPENSANDBOX_API_KEY", "unused")
+        argv = ["env", "validate", "--config", "resources_servers/deepcad/configs/opencode.yaml"]
+        argv += ["--model-type", "vllm_model", "+default_host=192.0.2.1", "--sandbox", "opensandbox"]
+        resolved = self._resolve(monkeypatch, *argv)
+        assert set(resolved.sandbox) - set(gc.SANDBOX_BLOCK_SETTINGS_KEYS) == {"opensandbox"}
+        assert set(resolved.agent_sandbox) - set(gc.SANDBOX_BLOCK_SETTINGS_KEYS) == {"docker"}
+        (kept,) = [message for message in warnings if message.startswith("--sandbox chooses the provider")]
+        assert "`agent_sandbox` keep the provider their config sets" in kept
+        (replaced,) = [message for message in warnings if message.startswith("--sandbox replaced")]
+        assert replaced.endswith("no longer apply: sandbox.docker")
+
     def test_sandbox_wins_over_another_provider_set_on_the_command_line(self, monkeypatch: MonkeyPatch) -> None:
         composed = "gpqa_mcqa_claude_code_agent"
         warnings: list[str] = []
