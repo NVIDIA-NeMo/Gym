@@ -31,13 +31,32 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
+from typing import TypedDict
 
 import orjson
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from tqdm import tqdm
 
 
 TASK_INDEX = "_ng_task_index"
 ROLLOUT_INDEX = "_ng_rollout_index"
+
+
+class _RolloutFields(TypedDict, total=False):
+    # Keep the original scalar types: the filtering code validates identities,
+    # rewards, and flags. Unknown fields (including trajectories) are skipped.
+    __pydantic_config__ = ConfigDict(cache_strings=False)
+
+    _ng_task_index: object
+    _ng_rollout_index: object
+    agent_ref: object
+    reward: object
+    mask_sample: object
+    evaluation_completed: object
+
+
+_ROLLOUT_FIELDS = TypeAdapter(_RolloutFields)
 
 
 @dataclass
@@ -62,6 +81,24 @@ def _read_jsonl(path: Path) -> Iterator[tuple[int, str, dict[str, object]]]:
             if not isinstance(row, dict):
                 raise ValueError(f"{path}:{line_number}: expected a JSON object")
             yield line_number, line, row
+
+
+def _read_rollout_fields(path: Path) -> Iterator[tuple[int, dict[str, object]]]:
+    """Read only profiling fields without materializing the trajectory payload."""
+    with path.open("rb", buffering=8 * 1024 * 1024) as handle:
+        for line_number, line in enumerate(handle, 1):
+            try:
+                row = _ROLLOUT_FIELDS.validate_json(line)
+            except ValidationError:
+                # Preserve useful file/line diagnostics and the full-parser
+                # fallback for records the projection cannot represent.
+                try:
+                    row = orjson.loads(line)
+                except orjson.JSONDecodeError as error:
+                    raise ValueError(f"{path}:{line_number}: invalid JSON: {error}") from error
+                if not isinstance(row, dict):
+                    raise ValueError(f"{path}:{line_number}: expected a JSON object")
+            yield line_number, dict(row)
 
 
 def _index(row: dict[str, object], key: str, location: str) -> int:
@@ -149,7 +186,9 @@ def filter_inputs(
     expected_known = materialized.is_file() or num_repeats is not None
     if materialized.is_file():
         print(f"Using materialized inputs: {materialized}", file=sys.stderr, flush=True)
-        for line_number, _, row in tqdm(_read_jsonl(materialized), desc="Reading expected rollouts", unit="rollouts"):
+        for line_number, row in tqdm(
+            _read_rollout_fields(materialized), desc="Reading expected rollouts", unit="rollouts"
+        ):
             location = f"{materialized}:{line_number}"
             task, rollout_index = _rollout_task(row, tasks, location)
             if rollout_index in task.expected:
@@ -176,8 +215,11 @@ def filter_inputs(
     )
     provisional_kept: set[int] = set()
     excluded_rollouts = 0
-    with tqdm(_read_jsonl(rollouts_jsonl), desc="Reading rollouts", total=expected_total, unit="rollouts") as progress:
-        for line_number, _, row in progress:
+    next_progress_update = monotonic()
+    with tqdm(
+        _read_rollout_fields(rollouts_jsonl), desc="Reading rollouts", total=expected_total, unit="rollouts"
+    ) as progress:
+        for line_number, row in progress:
             location = f"{rollouts_jsonl}:{line_number}"
             task, rollout_index = _rollout_task(row, tasks, location)
             if rollout_index in task.seen:
@@ -201,9 +243,12 @@ def filter_inputs(
                     provisional_kept.add(task_index)
                 else:
                     provisional_kept.discard(task_index)
-            progress.set_postfix(
-                kept_tasks_provisional=len(provisional_kept), excluded_rollouts=excluded_rollouts, refresh=False
-            )
+            now = monotonic()
+            if now >= next_progress_update:
+                progress.set_postfix(
+                    kept_tasks_provisional=len(provisional_kept), excluded_rollouts=excluded_rollouts, refresh=False
+                )
+                next_progress_update = now + 0.2
 
     print("[4/5] Validating completeness and filtering tasks", file=sys.stderr, flush=True)
     missing_tasks = [index for index, task in tasks.items() if not task.seen or task.expected - task.seen]
