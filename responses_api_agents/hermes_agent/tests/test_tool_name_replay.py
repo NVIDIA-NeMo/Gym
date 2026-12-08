@@ -91,7 +91,6 @@ def test_repaired_tool_matches_pinned_history_without_misattributed_tokens(tmp_p
         marker.unlink()
         assert output["result"]["completed"]
         assert len(model.requests) == 2
-        assert all("ng_capture_parent_resolution" not in (request.get("metadata") or {}) for request in model.requests)
         histories.append([request["messages"] for request in model.requests])
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
@@ -107,15 +106,22 @@ def test_repaired_tool_matches_pinned_history_without_misattributed_tokens(tmp_p
     assert all(not item.generation_token_ids for item in response.output if item.type == "message")
 
 
-@pytest.mark.parametrize("source_ids", [("chatcmpl-tool-a", "chatcmpl-tool-b"), ("same", "same")])
-def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(tmp_path, source_ids):
+@pytest.mark.parametrize(
+    "source_ids,first_name",
+    [
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal"),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "termnal"),
+        (("same", "same"), "termnal"),
+    ],
+)
+def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(tmp_path, source_ids, first_name):
     calls = [
         {
             "id": source_id,
             "type": "function",
             "function": {"name": name, "arguments": json.dumps({"command": f"printf {index}"})},
         }
-        for index, (source_id, name) in enumerate(zip(source_ids, ("termnal", "terminal"), strict=True))
+        for index, (source_id, name) in enumerate(zip(source_ids, (first_name, "terminal"), strict=True))
     ]
     first = _completion({"content": None, "tool_calls": calls, "generation_token_ids": [31, 32]})
     first["id"] = "sample-batch"
@@ -127,7 +133,6 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
             output = run(_payload(model.base_url, max_turns=3), tmp_path)
         assert output["result"]["completed"]
         assert len(model.requests) == 2
-        assert all("ng_capture_parent_resolution" not in (request.get("metadata") or {}) for request in model.requests)
         histories.append([request["messages"] for request in model.requests])
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
@@ -140,7 +145,8 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
     response = _export_response(output["result"])
     calls = [item for item in response.output if item.type == "function_call"]
     assert [item.call_id for item in calls] == observed_ids
-    assert all(not item.generation_token_ids for item in response.output if item.type == "message")
+    tool_message = next(item for item in response.output if item.type == "message")
+    assert tool_message.generation_token_ids == ([31, 32] if first_name == "terminal" else [])
 
 
 def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_path):
@@ -166,7 +172,6 @@ def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_p
             output = run(_payload(model.base_url, enabled_toolsets=["delegation", "terminal"], max_turns=4), tmp_path)
         assert output["result"]["completed"]
         assert len(model.requests) == 4
-        assert all("ng_capture_parent_resolution" not in (request.get("metadata") or {}) for request in model.requests)
         histories.append([request["messages"] for request in model.requests[1:3]])
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))

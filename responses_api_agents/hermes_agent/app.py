@@ -29,7 +29,7 @@ from typing import Any, Callable, ClassVar, Optional
 from uuid import uuid4
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field
 
 from nemo_gym.agents import (
     AGENT_TIMEOUT_METADATA_KEY,
@@ -73,7 +73,6 @@ from nemo_gym.core import (
     UnsupportedContentError,
 )
 from nemo_gym.models import ChatCompletionsConverter
-from nemo_gym.models.token_capture import token_capture_config
 from nemo_gym.sandbox import (
     AsyncSandbox,
     DirectSandboxConnection,
@@ -767,33 +766,6 @@ class HermesAgent(SimpleResponsesAPIAgent):
                 )
         return AgentObservationBundle(source="hermes", records=records, gaps=gaps)
 
-    def _validate_inline_token_capture(self, rollout_id: str | None) -> None:
-        global_config = getattr(self.server_client, "global_config_dict", None)
-        if not isinstance(global_config, Mapping):
-            return
-        bound_model = global_config.get(self.config.model_server.name)
-        definitions = bound_model.get("responses_api_models") if isinstance(bound_model, Mapping) else None
-        inline_tokens = isinstance(definitions, Mapping) and any(
-            isinstance(config, Mapping)
-            and TypeAdapter(bool).validate_python(config.get("return_token_id_information", False))
-            for config in definitions.values()
-        )
-        if not inline_tokens:
-            return
-        capture = token_capture_config(global_config)
-        captured = (
-            rollout_id is not None
-            and capture.enabled
-            and (capture.token_id_capture.all_agents or self.config.token_id_capture)
-            and self._token_id_capture_enabled()
-        )
-        if not captured:
-            raise HTTPException(
-                422,
-                "Hermes cannot retain inline model token arrays after rewriting tool history. "
-                "Enable correlated Gym token capture, or disable return_token_id_information for uncaptured inference.",
-            )
-
     def _worker_payload(
         self,
         body: NeMoGymResponseCreateParamsNonStreaming,
@@ -802,7 +774,6 @@ class HermesAgent(SimpleResponsesAPIAgent):
         rollout_id: str | None,
         mcp_accesses: list[MCPToolAccess],
     ) -> dict[str, Any]:
-        self._validate_inline_token_capture(rollout_id)
         params = self._conversation_params(body)
         enabled_toolsets = self.config.enabled_toolsets
         if enabled_toolsets is not None:

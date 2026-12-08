@@ -182,24 +182,9 @@ At seed time the Agent Server stages a standalone Python interpreter, the upstre
 
 Sessions use MCP tool grants and reject other required grants. Each granted MCP server is added to that session's Hermes configuration, so the sandbox must reach it at the granted URL, usually the Resources Server's `/mcp` endpoint. An activation fails before its first model call when a required server does not connect. Hermes v0.23.2 exposes MCP tools as `mcp__<server>__<tool>`, the form Gym strips before verification. Built-in tool names can change between releases (for example, `todo` became `todo_list`). The session token in each grant is readable inside the sandbox and gives access only to that episode's tools.
 
-Hermes repairs tool names, normalizes tool-call IDs and applies its own call filtering before execution and later
-model requests. Gym preserves that actual history. Model-call and token capture retain the original sampled
-response separately. If a tool row's call IDs, names, arguments, or call count changed, Gym does not attach the
-original sample's token arrays to that row.
-Hermes also collapses duplicate calls to one execution. Capture keeps the full original sampled batch; its token
-arrays are not attached to the shortened history row.
+Hermes repairs tool names, normalizes tool-call IDs and can collapse duplicate calls before execution. Gym keeps the original response in model-server capture when capture is enabled. For inline tokens, Gym compares the ordered function names and serialized arguments. If either changes, or a call is dropped, the returned tool turn has no token arrays. An ID rename alone preserves the sampled arrays. Use this inline path for rewritten IDs with a template that omits tool-call and tool-result IDs. NeMo-RL skips turns without generated tokens and checks that subsequent training turns extend the previously retained token prefix.
 
-Capture mode is a run-level choice. Gym does not change it for Hermes:
-
-- With `token_id_capture.parent_resolution: fingerprint`, the existing matcher verifies continuations. A rewrite
-  it cannot match can invalidate capture and cause the framework to mask the rollout. Hermes still performs its
-  normal repairs and replay; permitting the mode does not relax its matching checks.
-- To retain rewritten contexts with the existing forest training integration, explicitly configure
-  `forest_training: true` and `token_id_capture.parent_resolution: source_history`. Choose the training selection
-  policy explicitly. `all_captured` includes eligible original responses even when Hermes discards them, including
-  retries and captured compression calls; those generations share the rollout's advantage. The default strict
-  `returned_history` policy instead requires correspondence with the returned output and can reject a rewritten
-  turn. The adapter does not select either policy or add retained-only selection that tolerates rewrites.
+With NeMo-RL token capture enabled, fingerprint matching can mask a rollout if it cannot match the rewritten history. To keep changed contexts in separate training rows, set `token_capture.forest.enabled: true`. RL sets Gym's parent resolution to `source_history` automatically. The default `token_capture.forest.selection_policy: returned_history` can reject rewritten output. Choosing `all_captured` includes eligible original calls, including discarded retries and captured compression calls, and separate rows can repeat the same prompt history.
 
 The worker exports a genuine `terminal_response_id`, used as the agent response's existing `id`, only when it
 witnesses the actual
@@ -208,14 +193,6 @@ separates into reasoning and visible answer. Unknown, copied, synthesized or lat
 response ID; selection can then fail closed unless a genuine explicit terminal identity is available. Delegated
 calls never supply their parent's terminal identity. Later rewritten prompts remain separate text roots; they
 do not reuse sampled tokens for different model-visible text.
-
-Hermes does not inject a capture-mode requirement into policy or compression requests. A bound model that returns
-inline training-token arrays requires actual correlated Gym token capture, in either configured capture mode;
-otherwise the adapter rejects the activation before launching the worker. That preserves the original sampled
-tool turns even when their rewritten history rows cannot carry the arrays. For inference without capture, set
-`return_token_id_information: false`. Other multi-row capture integrations require their own qualification for
-Hermes rewrites. The forest path is verified with scripted sampled calls and the local training planner/finalizer;
-real-model and external-worker qualification remain pending.
 
 The Hermes runner and the model's terminal tool execute as the same user in the same sandbox. The host reads the final result, including token IDs, from `/tmp/nemo-gym-hermes-sessions/<session-id>/output.json`; commands issued by the model can also write that file. Sandbox mode is suitable for evaluation, but it must not be used to produce RL training data until results are returned through a channel the model cannot modify.
 

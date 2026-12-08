@@ -170,13 +170,10 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             normalized.provider_data = {
                 **(normalized.provider_data or {}),
                 "gym_training": bundle,
-                "gym_sampled_tool_calls": [
-                    {
-                        "id": getattr(call, "id", None),
-                        "function": {"name": call.function.name, "arguments": call.function.arguments}
-                        if getattr(call, "function", None) is not None
-                        else None,
-                    }
+                "gym_sampled_functions": [
+                    {"name": call.function.name, "arguments": call.function.arguments}
+                    if getattr(call, "function", None) is not None
+                    else None
                     for call in getattr(raw, "tool_calls", None) or []
                 ],
             }
@@ -205,11 +202,9 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
     def build_message(assistant_message: Any, finish_reason: str) -> dict[str, Any]:
         message = original_build_message(assistant_message, finish_reason)
         provider_data = assistant_message.provider_data or {}
-        calls = [{"id": call.get("id"), "function": call.get("function")} for call in message.get("tool_calls") or []]
-        # Hermes may repair names/IDs or collapse calls before writing history. Those rows are
-        # real harness context, but their text was not the sampled sequence the token arrays describe.
-        # Authoritative raw samples stay in Model Server capture; never rewrite replay to match them.
-        if calls == provider_data.get("gym_sampled_tool_calls", []):
+        # Compare functions in emission order. Hermes can rename the call IDs it uses to pair tool results.
+        functions = [call.get("function") for call in message.get("tool_calls") or []]
+        if functions == provider_data.get("gym_sampled_functions", []):
             message.update(provider_data.get("gym_training", {}))
         remember_message(message, provider_data.get("gym_response_id"))
         return message

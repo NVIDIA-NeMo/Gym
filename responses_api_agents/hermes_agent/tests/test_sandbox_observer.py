@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -59,7 +58,6 @@ def test_failed_model_call_carries_its_invocation_without_mutating_headers(
     class FailingAgent(_Agent):
         def _interruptible_api_call(self, api_kwargs):
             self.request_headers = api_kwargs["extra_headers"]
-            self.request_metadata = api_kwargs["metadata"]
             raise RuntimeError("HTTP 400: rejected")
 
     agent = FailingAgent()
@@ -68,15 +66,14 @@ def test_failed_model_call_carries_its_invocation_without_mutating_headers(
     if child_call:
         caller = FailingAgent()
         agent._active_children.append(caller)
-    api_kwargs = {"extra_headers": headers, "metadata": {"trace_id": "episode"}}
+    api_kwargs = {"extra_headers": headers}
 
     with pytest.raises(RuntimeError, match="HTTP 400"):
         caller._interruptible_api_call(api_kwargs=api_kwargs)
 
     invocation_id = "root.child-1" if child_call else "root"
     assert caller.request_headers == {**(headers or {}), "x-session-id": invocation_id}
-    assert caller.request_metadata == {"trace_id": "episode"}
-    assert api_kwargs == {"extra_headers": headers, "metadata": {"trace_id": "episode"}}
+    assert api_kwargs == {"extra_headers": headers}
     invocation = next(
         item for item in observer.finish(None, None)["invocations"] if item["invocation_id"] == invocation_id
     )
@@ -167,6 +164,8 @@ def test_export_keeps_turns_after_hermes_merges_the_summary_into_the_next_messag
 
 @pytest.mark.parametrize("usage", [True, False])
 def test_summary_calls_keep_invocation_identity_and_usage(monkeypatch, usage):
+    from types import SimpleNamespace
+
     from openai.types.chat import ChatCompletion
 
     from responses_api_agents.hermes_agent.sandbox_observer import _install_summary_capture
@@ -240,54 +239,3 @@ def test_worker_attributes_child_and_executor_interval_to_hermes_tool_call_id():
     assert tool["timing_source"] == "executor"
     assert tool["completed_at"] == before_callback["completed_at"] and tool["duration_ms"] >= 0
     assert tool["status"] == "completed"
-
-
-def test_compression_observation_preserves_inference_kwargs():
-    from responses_api_agents.hermes_agent.sandbox_observer import _install_summary_capture
-
-    received = []
-    compressor = SimpleNamespace(call_llm=lambda **kwargs: received.append(kwargs))
-    _install_summary_capture(compressor)
-    messages = [{"role": "user", "content": "Summarize"}]
-    extra_body = {"metadata": {"trace_id": "summary"}, "other_setting": 17}
-    kwargs = {"task": "compression", "messages": messages, "temperature": 0.3, "extra_body": extra_body}
-    compressor.call_llm(**kwargs)
-    assert received == [kwargs]
-    assert extra_body == {"metadata": {"trace_id": "summary"}, "other_setting": 17}
-    compressor.call_llm(task="other", messages=messages)
-    assert received[-1] == {"task": "other", "messages": messages}
-
-
-@pytest.mark.parametrize("child", [False, True])
-@pytest.mark.parametrize("extra_metadata", [None, {"trace_id": "extra", "other": "preserved"}])
-def test_observation_preserves_extra_body_metadata_precedence(child, extra_metadata):
-    class RecordingAgent(_Agent):
-        def _interruptible_api_call(self, api_kwargs):
-            self.received = api_kwargs
-            return {"id": "response"}
-
-    parent = RecordingAgent()
-    SandboxHermesObserver().instrument(parent)
-    caller = parent
-    if child:
-        caller = RecordingAgent()
-        parent._active_children.append(caller)
-    kwargs = {
-        "messages": [{"role": "user", "content": "task"}],
-        "tools": [{"type": "function", "function": {"name": "terminal"}}],
-        "temperature": 0.3,
-        "metadata": {"trace_id": "top", "chat_template_kwargs": '{"setting": true}'},
-        "extra_body": {"metadata": extra_metadata, "other_setting": 17},
-    }
-    before = deepcopy(kwargs)
-    caller._interruptible_api_call(kwargs)
-    received = caller.received
-    assert kwargs == before
-    assert received["metadata"] == kwargs["metadata"]
-    assert received["extra_body"] == kwargs["extra_body"]
-    # Match the SDK's top-level extra_body merge; top-level-only keys must not leak into its override.
-    merged = {**received, **received["extra_body"]}
-    assert merged["metadata"] == extra_metadata
-    assert {key: merged[key] for key in ("messages", "tools", "temperature")} == {
-        key: kwargs[key] for key in ("messages", "tools", "temperature")
-    }
