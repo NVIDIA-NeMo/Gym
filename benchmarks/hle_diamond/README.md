@@ -1790,7 +1790,9 @@ What differs:
   tool server allows each of its
   backend requests 60 s (`http_timeout_s`), so a slow `web_search` or `web_fetch` can be cut on OpenClaw
   and not on the others; how often that happens was not measured.
-  The cause is a defect in `openclaw_agent`, which this change does not fix and which is not reported yet.
+  The cause is a defect in `openclaw_agent`, which this change does not fix. It is reported as
+  [#7099](https://github.com/NVIDIA-NeMo/Gym/issues/7099), which reproduces the rejection with the OpenClaw
+  binary.
   The adapter writes the setting as a `timeout` key, and the `mcp.servers` schema of OpenClaw 2026.11.5
   rejects that key (`Unrecognized key: "timeout"`); its key is `requestTimeoutMs`, in milliseconds. The
   rejection is confirmed in the package's config schema, read from the 2026.11.5 package and not run:

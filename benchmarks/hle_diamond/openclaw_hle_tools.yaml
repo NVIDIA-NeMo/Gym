@@ -64,7 +64,8 @@ hle_diamond_openclaw_reference_agent:
       sandbox_install_timeout_seconds: 1800
       # Unset, so OpenClaw's own limit of 60 s per MCP request applies to the granted tools (300 s per call on
       # the other presets). A workaround: openclaw_agent writes the setting as a `timeout` key, which OpenClaw
-      # 2026.11.5 rejects (its key is requestTimeoutMs). Set 300 once the adapter is fixed.
+      # 2026.11.5 rejects (its key is requestTimeoutMs). Reported as
+      # NVIDIA-NeMo/Gym#7099; set 300 once the adapter is fixed.
       mcp_tool_timeout_seconds: null
       # The served window of the Pi and Hermes presets.
       context_window: 262144
