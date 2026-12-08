@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         TaskId,
         is_materialized_task_row,
     )
+    from nemo_gym.core.evaluation_exclusion import EvaluationExclusion, accepted_evaluation_exclusion
     from nemo_gym.core.failure_kinds import (
         AGENT_COMMAND_NOT_ALLOWED,
         AGENT_INVALID_OUTPUT,
@@ -191,6 +192,8 @@ if TYPE_CHECKING:
 # What code outside the library, such as servers, imports from this package. Each name's submodule loads
 # on first use. Code inside nemo_gym imports the submodules directly.
 _PUBLIC_API = {
+    "EvaluationExclusion": "evaluation_exclusion",
+    "accepted_evaluation_exclusion": "evaluation_exclusion",
     "AGENT_COMMAND_NOT_ALLOWED": "failure_kinds",
     "MediaFile": "media",
     "UnsupportedContentError": "media",

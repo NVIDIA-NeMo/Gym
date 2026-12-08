@@ -162,6 +162,24 @@ class RuntimeProvisioner:
         """Copy the candidate archive into a separate read-only judge mount and verify its digest."""
         await self._exec("seal", STORAGE_ROOT + "/" + self._bundles[session_id], json.dumps(manifest))
 
+    async def retain_submission(self, session_id: str, artifact_dir: Path) -> dict:
+        """Keep the sealed submission on durable host storage before session cleanup."""
+        manifest = json.loads((artifact_dir / "manifest.json").read_text())
+        archive = artifact_dir / "state.tar.gz"
+        partial = archive.with_suffix(".gz.partial")
+        remote = STORAGE_ROOT + "/" + self._bundles[session_id] + "/submission-judge/state.tar.gz"
+        await self.helper.download(remote, partial)
+
+        def verify() -> None:
+            with partial.open("rb") as source:
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+            if partial.stat().st_size != manifest["bytes"] or digest != manifest["archive_sha256"]:
+                raise ValueError("Retained submission checksum or size differs from the sealed submission")
+            partial.replace(archive)
+
+        await asyncio.to_thread(verify)
+        return {**manifest, "archive": "submission/state.tar.gz"}
+
     def metadata(self, overrides: dict[str, str] | None = None) -> dict[str, str]:
         """Keep every consumer on the cell owning this helper's cache and submissions."""
         return (

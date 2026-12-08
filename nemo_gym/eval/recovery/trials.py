@@ -228,7 +228,10 @@ def _observed_trial_operations(
         != trial_population(decision)
     ):
         return False
-    rows = collected.results
+    excluded = set(decision.identities.get(IdentityState.EXCLUDED.value, []))
+    rows = (
+        [row for row in collected.results if _identity(row) not in excluded] if collected.results is not None else None
+    )
     expected = set(decision.identities.get(IdentityState.SCORED.value, []))
     if rows is None or len(rows) != len(expected) or {_identity(row) for row in rows} != expected:
         return False
@@ -1523,8 +1526,12 @@ def _health_view(decision: RecoveryDecision) -> RecoveryDecision:
 
 def trial_population(decision: RecoveryDecision) -> int:
     """The trial denominator: every expected trial, including repeats, failed and missing ones, less the rows an
-    accepted partial stage omitted (no trial: reported separately, never in a numerator or denominator)."""
-    return decision.expected - decision.counts.get(IdentityState.OMITTED, 0)
+    accepted partial stage omitted and results explicitly excluded by benchmark policy. Both are reported separately."""
+    return (
+        decision.expected
+        - decision.counts.get(IdentityState.OMITTED, 0)
+        - decision.counts.get(IdentityState.EXCLUDED, 0)
+    )
 
 
 def trial_counts(

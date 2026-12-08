@@ -30,6 +30,7 @@ def aggregate(records: list[dict], *, planned: int, repeats: int = 2) -> dict:
         "returned": len(records),
         "graded": len(graded),
         "masked": sum(bool(r.get("mask_sample")) for r in records),
+        "excluded": sum(bool(r.get("evaluation_exclusion")) for r in records),
         "missing": max(0, planned - len(records)),
         "MeanJudge": mean(graded) if graded else None,
         "pass@1": mean(mean(s >= PASS_THRESHOLD for s in scores) for scores in by_task.values()) if by_task else None,

@@ -92,3 +92,22 @@ def test_negative_judge_close_fails_even_with_sandbox_stop(tmp_path):
     row = healthy(tmp_path)
     row["judge_close"]["cleanup_confirmed"] = False
     assert "unconfirmed_judge_close" in inspect_row(row, asset_root=tmp_path)
+
+
+@pytest.mark.parametrize("missing", [None, "retained_submission", "judge_close", "ng_agent_close"])
+def test_accepted_refusal_qualifies_only_with_retention_and_cleanup(tmp_path, missing):
+    row = healthy(tmp_path)
+    row.update(
+        judge_score=None,
+        verdict=None,
+        reward=0.0,
+        mask_sample=True,
+        evaluation_completed=False,
+        judge_failure_cause="judge_refused",
+        evaluation_exclusion={"reason": "judge_refused", "policy": "swe_together.accept_judge_refusals"},
+        retained_submission={"archive": "submission/state.tar.gz", "archive_sha256": "digest"},
+    )
+    if missing:
+        del row[missing]
+    errors = inspect_row(row, asset_root=tmp_path)
+    assert bool(errors) == (missing is not None)

@@ -86,6 +86,9 @@ def provisioner(tmp_path, monkeypatch):
             self.uploads += 1
             shutil.copyfile(source, target)
 
+        async def download(self, source, target):
+            shutil.copyfile(source, target)
+
         async def stop(self):
             self.stopped = True
 
@@ -323,4 +326,29 @@ async def test_failed_release_retains_bundle_for_retry(provisioner, monkeypatch)
         await provisioner.close()
     monkeypatch.setattr(provisioner, "_exec", execute)
     await provisioner.release("one")
+    await provisioner.close()
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+async def test_retained_submission_survives_cleanup_and_requires_verified_bytes(provisioner, tmp_path, corrupt):
+    relative = await provisioner.prepare("retained")
+    source = Path(runtime.STORAGE_ROOT) / relative / "submission-candidate"
+    content = b"frozen task state including ignored and binary files\x00"
+    (source / "state.tar.gz").write_bytes(content)
+    manifest = {"roots": ["/app"], "archive_sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)}
+    await provisioner.seal_submission("retained", manifest)
+    artifacts = tmp_path / "durable" / "submission"
+    artifacts.mkdir(parents=True)
+    (artifacts / "manifest.json").write_text(json.dumps(manifest | ({"archive_sha256": "0" * 64} if corrupt else {})))
+    if corrupt:
+        with pytest.raises(ValueError, match="checksum or size"):
+            await provisioner.retain_submission("retained", artifacts)
+        assert not (artifacts / "state.tar.gz").exists()
+    else:
+        receipt = await provisioner.retain_submission("retained", artifacts)
+        assert receipt == manifest | {"archive": "submission/state.tar.gz"}
+    await provisioner.release("retained")
+    assert not source.exists()
+    if not corrupt:
+        assert (artifacts / "state.tar.gz").read_bytes() == content
     await provisioner.close()
