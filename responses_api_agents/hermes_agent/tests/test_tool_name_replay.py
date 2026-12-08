@@ -107,14 +107,17 @@ def test_repaired_tool_matches_pinned_history_without_misattributed_tokens(tmp_p
 
 
 @pytest.mark.parametrize(
-    "source_ids,first_name",
+    "source_ids,first_name,retain_tokens",
     [
-        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal"),
-        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "termnal"),
-        (("same", "same"), "termnal"),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", False),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "terminal", True),
+        (("chatcmpl-tool-a", "chatcmpl-tool-b"), "termnal", True),
+        (("same", "same"), "termnal", True),
     ],
 )
-def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(tmp_path, source_ids, first_name):
+def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(
+    tmp_path, source_ids, first_name, retain_tokens
+):
     calls = [
         {
             "id": source_id,
@@ -130,11 +133,13 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
     histories = []
     for run in (_run_vanilla, _run):
         with _ModelServer([first, final]) as model:
-            output = run(_payload(model.base_url, max_turns=3), tmp_path)
+            output = run(
+                _payload(model.base_url, max_turns=3, retain_inline_tokens_on_tool_id_change=retain_tokens), tmp_path
+            )
         assert output["result"]["completed"]
         assert len(model.requests) == 2
         histories.append([request["messages"] for request in model.requests])
-    if first_name == "terminal":
+    if first_name == "terminal" and retain_tokens:
         # Gym echoes the original model tokens alongside the retained tool calls for inline training.
         expected = next(message for message in histories[0][1] if message.get("tool_calls"))
         expected["generation_token_ids"] = [31, 32]
@@ -150,7 +155,7 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
     calls = [item for item in response.output if item.type == "function_call"]
     assert [item.call_id for item in calls] == observed_ids
     tool_message = next(item for item in response.output if item.type == "message")
-    assert tool_message.generation_token_ids == ([31, 32] if first_name == "terminal" else [])
+    assert tool_message.generation_token_ids == ([31, 32] if first_name == "terminal" and retain_tokens else [])
 
 
 def test_delegated_tool_repair_keeps_child_history_and_observations_scoped(tmp_path):

@@ -139,7 +139,7 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps({'message': message, 'raw': resp
     raw = result["raw"]["choices"][0]["message"]
     assert raw["tool_calls"] == completion["choices"][0]["message"]["tool_calls"]
     assert raw["generation_token_ids"] == [5]
-    if rewrite in (None, "id"):
+    if rewrite is None:
         assert result["message"]["generation_token_ids"] == [5]
         assert result["message"]["generation_log_probs"] == [-0.1]
     else:

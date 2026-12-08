@@ -116,7 +116,9 @@ def _install_continuation_fragment_capture() -> None:
         )
 
 
-def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> None:
+def configure_model_calls(
+    agent: Any, *, preserve_reasoning_history: bool, retain_inline_tokens_on_tool_id_change: bool = False
+) -> None:
     """Adapt primary and delegated Hermes calls to Gym's model and training contracts."""
     if getattr(agent, "_gym_model_calls_configured", False):
         return
@@ -170,6 +172,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             normalized.provider_data = {
                 **(normalized.provider_data or {}),
                 "gym_training": bundle,
+                "gym_sampled_tool_ids": [call.id for call in getattr(raw, "tool_calls", None) or []],
                 "gym_sampled_functions": [
                     {"name": call.function.name, "arguments": call.function.arguments}
                     if getattr(call, "function", None) is not None
@@ -203,8 +206,12 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
         message = original_build_message(assistant_message, finish_reason)
         provider_data = assistant_message.provider_data or {}
         # Compare functions in emission order. Hermes can rename the call IDs it uses to pair tool results.
-        functions = [call.get("function") for call in message.get("tool_calls") or []]
-        if functions == provider_data.get("gym_sampled_functions", []):
+        calls = message.get("tool_calls") or []
+        functions = [call.get("function") for call in calls]
+        ids_match = [call.get("id") for call in calls] == provider_data.get("gym_sampled_tool_ids", [])
+        if (ids_match or retain_inline_tokens_on_tool_id_change) and functions == provider_data.get(
+            "gym_sampled_functions", []
+        ):
             message.update(provider_data.get("gym_training", {}))
         remember_message(message, provider_data.get("gym_response_id"))
         return message
@@ -242,5 +249,7 @@ def configure_model_calls(agent: Any, *, preserve_reasoning_history: bool) -> No
             children = _SummaryCompatChildren(children)
             agent._active_children = children
         children._gym_prepare_child = lambda child: configure_model_calls(
-            child, preserve_reasoning_history=preserve_reasoning_history
+            child,
+            preserve_reasoning_history=preserve_reasoning_history,
+            retain_inline_tokens_on_tool_id_change=retain_inline_tokens_on_tool_id_change,
         )

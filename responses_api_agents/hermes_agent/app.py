@@ -402,6 +402,10 @@ class HermesAgentConfig(BaseResponsesAPIAgentConfig):
     # windows under 64,000 tokens.
     context_length: Optional[int] = Field(default=None, ge=64_000)
     chat_template_kwargs_enabled: bool = True
+    retain_inline_tokens_on_tool_id_change: bool = Field(
+        default=False,
+        description="Keep inline token arrays across tool ID changes when the template omits call and result IDs.",
+    )
     api_key: Optional[str] = None
     delegation_max_iterations: int = 50
     checkpoints_enabled: bool = False
@@ -783,6 +787,7 @@ class HermesAgent(SimpleResponsesAPIAgent):
             "gzip_requests_enabled": self.config.gzip_requests_enabled,
             "agent_session_id": agent_session_id,
             "chat_template_kwargs_enabled": self.config.chat_template_kwargs_enabled,
+            "retain_inline_tokens_on_tool_id_change": self.config.retain_inline_tokens_on_tool_id_change,
             "config_yaml": self._build_config(mcp_accesses),
             "disabled_toolsets": self.config.disabled_toolsets,
             "enabled_toolsets": enabled_toolsets,

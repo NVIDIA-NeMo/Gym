@@ -124,7 +124,11 @@ def _run(payload: dict[str, Any], session_dir: Path, *, output_path: Path | None
             skip_memory=True,
             save_trajectories=False,
         )
-    configure_model_calls(agent, preserve_reasoning_history=payload["chat_template_kwargs_enabled"])
+    configure_model_calls(
+        agent,
+        preserve_reasoning_history=payload["chat_template_kwargs_enabled"],
+        retain_inline_tokens_on_tool_id_change=payload.get("retain_inline_tokens_on_tool_id_change", False),
+    )
     observer = SandboxHermesObserver().instrument(agent, capture_summaries=True)
     result = None
     error = None
