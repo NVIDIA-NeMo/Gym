@@ -396,7 +396,7 @@ def test_named_flat_output_collates_again_under_a_strict_schema(tmp_path, monkey
         TrainDataProcessor,
         "_task_data_validator_for",
         classmethod(
-            lambda cls, c, d, configs, task_data_validation="warn": TaskDataValidator(
+            lambda cls, c, d, configs, task_data_validation="warn", routed_instance=None: TaskDataValidator(
                 "strict", TypeAdapter(StrictAnswer), str(d.jsonl_fpath)
             )
         ),
