@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -166,7 +167,18 @@ def test_install_combines_roles_and_preserves_complete_files(helper: ModuleType,
     assert (tmp_path / ".baked").is_file()
 
 
-@pytest.mark.parametrize("contents", ["{}", '{"_metadata": {}}', "[]", "invalid json"])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "{}",
+        '{"_metadata": {}}',
+        "[]",
+        "invalid json",
+        '{"_metadata": [], "op": 1}',
+        '{"_records": [], "op": 1}',
+        '{"_records": {"moe": []}, "op": 1}',
+    ],
+)
 def test_rejects_invalid_cache(helper: ModuleType, tmp_path: Path, contents: str) -> None:
     with pytest.raises(ValueError):
         helper.install_caches(tmp_path, [json.dumps({"a" * 64: contents})])
@@ -180,10 +192,88 @@ def test_rejects_path_traversal_and_empty_collection(helper: ModuleType, tmp_pat
         helper.install_caches(tmp_path, ["{}"])
 
 
-def test_rejects_incompatible_replica_entries(helper: ModuleType, tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="incompatible cache entry sets"):
-        helper.install_caches(tmp_path, [json.dumps({"a" * 64: '{"op1": 1}'}), json.dumps({"a" * 64: '{"op2": 2}'})])
+@pytest.mark.parametrize("ranked", [False, True])
+def test_archive_merges_prefill_and_decode_entries_for_same_config(
+    helper: ModuleType, tmp_path: Path, ranked: bool
+) -> None:
+    stream = io.BytesIO()
+    filename = "autotune_configs_dp0_rank0.json" if ranked else "autotune_configs.json"
+    metadata = {"gpu": "GB300", "flashinfer_version": "0.7.0.post1", "cuda_version": "13.0"}
+    for role, tactic in (("prefill", 1), ("decode", 2)):
+        root = tmp_path / role
+        cache = root / "autotune"
+        config = cache / ("a" * 64)
+        config.mkdir(parents=True)
+        (cache / ".warmup-start").touch()
+        data = {
+            "_metadata": metadata,
+            "shared|shape": ["runner", tactic, {"cold_l2": True}],
+            f"{role}|shape": ["runner", tactic],
+            "_records": {"moe": {role: {"tactic": tactic}, "shared": {"tactic": tactic}}},
+        }
+        data["_generation"] = hashlib.sha256(
+            json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        (config / filename).write_text(json.dumps(data))
+        helper.dump_warmup(cache, root / "jit", root / "startup", stream, allow_empty=False)
+    stream.seek(0)
+    target, aot, startup = (tmp_path / name for name in ("target", "aot", "startup"))
+    assert helper.install_warmup(target, aot, startup, stream) == []
+    merged = json.loads((target / ("a" * 64) / filename).read_text())
+    assert merged["_metadata"] == metadata
+    assert merged["prefill|shape"] == ["runner", 1]
+    assert merged["decode|shape"] == ["runner", 2]
+    assert merged["shared|shape"] == ["runner", 1, {"cold_l2": True}]
+    assert merged["_records"] == {"moe": {"prefill": {"tactic": 1}, "decode": {"tactic": 2}, "shared": {"tactic": 1}}}
+    generation = merged.pop("_generation")
+    assert generation == hashlib.sha256(json.dumps(merged, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert (target / ".baked").is_file()
+    helper.write_manifest(target, aot, startup, [])
+    assert helper.inspect_manifest(target, aot, startup) == []
+
+
+def test_merge_preserves_legacy_format_and_first_tactic(helper: ModuleType, tmp_path: Path) -> None:
+    helper.install_caches(
+        tmp_path,
+        [json.dumps({"a" * 64: '{"op1": 1}'}), json.dumps({"a" * 64: '{"op1": 2, "op2": 2}'})],
+    )
+    assert json.loads((tmp_path / ("a" * 64) / "autotune_configs.json").read_text()) == {"op1": 1, "op2": 2}
+
+
+def test_merge_includes_namespaced_records_when_tactic_keys_match(helper: ModuleType, tmp_path: Path) -> None:
+    helper.install_caches(
+        tmp_path,
+        [
+            json.dumps({"a" * 64: json.dumps({"op": 1, "_records": records})})
+            for records in ({"moe": {"prefill": 1}}, {"moe": {"decode": 2}, "gemm": {"decode": 3}})
+        ],
+    )
+    merged = json.loads((tmp_path / ("a" * 64) / "autotune_configs.json").read_text())
+    assert merged == {"op": 1, "_records": {"moe": {"prefill": 1, "decode": 2}, "gemm": {"decode": 3}}}
+
+
+@pytest.mark.parametrize(
+    ("existing_metadata", "incoming_metadata"),
+    [
+        ({"_metadata": {"gpu": "GB200"}}, {"_metadata": {"gpu": "GB300"}}),
+        ({"_metadata": {"flashinfer_version": "0.7.0"}}, {"_metadata": {"flashinfer_version": "0.7.5"}}),
+        ({"_metadata": {"gpu": "GB200"}}, {}),
+        ({"_schema": 1}, {"_schema": 2}),
+    ],
+)
+def test_rejects_incompatible_replica_metadata(
+    helper: ModuleType, tmp_path: Path, existing_metadata: dict, incoming_metadata: dict
+) -> None:
+    (tmp_path / ".warmup-start").touch()
+    payloads = [
+        json.dumps({"a" * 64: json.dumps({**metadata, "op": 1})})
+        for metadata in (existing_metadata, incoming_metadata)
+    ]
+    with pytest.raises(ValueError, match="incompatible cache metadata"):
+        helper.install_caches(tmp_path, payloads)
+    assert (tmp_path / ".warmup-start").is_file()
     assert not (tmp_path / ".baked").exists()
+    assert not (tmp_path / ("a" * 64)).exists()
 
 
 def test_warmup_archive_merges_kernels_and_startup_plans_from_all_nodes(helper: ModuleType, tmp_path: Path) -> None:

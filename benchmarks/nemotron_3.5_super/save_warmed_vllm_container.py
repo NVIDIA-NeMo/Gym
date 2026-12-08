@@ -75,6 +75,52 @@ def validate_cache(config_hash: str, contents: str) -> None:
     data = json.loads(contents)
     if not isinstance(data, dict) or not any(not key.startswith("_") for key in data):
         raise ValueError(f"No autotuning entries in cache {config_hash}")
+    if "_metadata" in data and not isinstance(data["_metadata"], dict):
+        raise ValueError(f"Invalid autotuning metadata in cache {config_hash}")
+    records = data.get("_records", {})
+    if not isinstance(records, dict) or any(not isinstance(entries, dict) for entries in records.values()):
+        raise ValueError(f"Invalid namespaced autotuning records in cache {config_hash}")
+
+
+def merge_cache(config_hash: str, existing: str, incoming: str) -> str:
+    """Combine validated same-rank caches, retaining the first tactic for shared keys."""
+    merged = json.loads(existing)
+    incoming_data = json.loads(incoming)
+    # P/D roles can share a vLLM config hash while warming different shapes.
+    # Only combine tactics from the same environment. Unknown reserved fields
+    # must also agree so a future format cannot silently lose its invariants.
+    for key in merged.keys() | incoming_data.keys():
+        if key.startswith("_") and key not in ("_generation", "_records"):
+            if (key in merged) != (key in incoming_data) or merged.get(key) != incoming_data.get(key):
+                raise ValueError(f"Replicas produced incompatible cache metadata {key!r} for {config_hash}")
+
+    entries_added = records_added = 0
+    for key, value in incoming_data.items():
+        if not key.startswith("_") and key not in merged:
+            merged[key] = value
+            entries_added += 1
+    for namespace, records in incoming_data.get("_records", {}).items():
+        target = merged.setdefault("_records", {}).setdefault(namespace, {})
+        for key, value in records.items():
+            if key not in target:
+                target[key] = value
+                records_added += 1
+    if not entries_added and not records_added:
+        return existing
+
+    # FlashInfer fingerprints the full JSON document, excluding _generation,
+    # using sorted keys and compact separators. Preserve older hash-free files.
+    if "_generation" in merged or "_generation" in incoming_data:
+        merged.pop("_generation", None)
+        merged["_generation"] = hashlib.sha256(
+            json.dumps(merged, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    print(
+        f"Merged autotuning cache {config_hash}: added {entries_added} tactics and {records_added} namespaced records; "
+        "kept first replica's selections for shared keys",
+        flush=True,
+    )
+    return json.dumps(merged, indent=2)
 
 
 def collect_caches(root: Path, *, allow_empty: bool) -> dict[str, str]:
@@ -107,16 +153,8 @@ def install_caches(root: Path, payloads: list[str]) -> None:
             if not isinstance(contents, str):
                 raise ValueError(f"Invalid cache contents for {config_hash!r}")
             validate_cache(config_hash, contents)
-            # Replicas of the same configuration may pick different tactics.
-            # Keep one complete file, including its metadata and generation hash,
-            # rather than hand-merging FlashInfer's internal serialization.
             if config_hash in caches:
-                existing_keys = set(json.loads(caches[config_hash]))
-                incoming_keys = set(json.loads(contents))
-                if existing_keys < incoming_keys:
-                    caches[config_hash] = contents
-                elif not incoming_keys <= existing_keys:
-                    raise ValueError(f"Replicas produced incompatible cache entry sets for {config_hash}")
+                caches[config_hash] = merge_cache(config_hash, caches[config_hash], contents)
             else:
                 caches[config_hash] = contents
     if not caches:
