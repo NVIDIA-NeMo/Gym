@@ -76,7 +76,7 @@
     ],
     "override-dependencies": [
       "opencv-python-headless~=4.10.0.84",
-      "Pillow>=12,<13",
+      "Pillow>=12,<14",
       "matplotlib>=3.10,<3.11",
       "torch>=2.11,<2.12",
       "pathspec",
@@ -175,7 +175,7 @@
       "protobuf==5.29.6",
       "torch==2.11.0",
       "matplotlib==3.10.6",
-      "pillow==12.3.0",
+      "pillow==13.0.0",
       "opencv-python; sys_platform == 'never'",
       "opencv-contrib-python; sys_platform == 'never'",
       "transformers>=5.17.0,<6"
@@ -190,7 +190,7 @@
   },
   "responses_api_agents/stirrup_agent": {
     "override-dependencies": [
-      "pillow==12.3.0"
+      "pillow==13.0.0"
     ]
   },
   "responses_api_agents/swe_agents": {
