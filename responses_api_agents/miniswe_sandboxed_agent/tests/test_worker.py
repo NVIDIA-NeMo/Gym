@@ -6,11 +6,13 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from nemo_gym.core import NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming
 from responses_api_agents.miniswe_sandboxed_agent.harness import HarnessContext, MiniSWEConfig
+from responses_api_agents.miniswe_sandboxed_agent.timed_environment import CheckpointedAgent
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel", "model_failure", "step_limit", "tool_cancel"])
@@ -82,20 +84,19 @@ async def test_runner_stops_before_verification_and_retains_partial_trajectory(t
             "tool_cancel": "cancelled",
         }[stop]
     ), outcome
-    assert len(response.output) == (0 if stop == "tool_cancel" else 2)
+    assert len(response.output) == (1 if stop == "tool_cancel" else 2)
     if stop == "model_failure":
         assert exited.is_set()
-    if stop != "tool_cancel":
-        assert extra["mini_swe_trajectory"]["messages"]
-        assert (harness.directory / "trajectory.json").exists()
-    else:
-        assert "mini_swe_trajectory" not in extra
+    assert extra["mini_swe_trajectory"]["messages"]
+    assert (harness.directory / "trajectory.json").exists()
     await asyncio.wait_for(harness.sandbox.runners[0].wait(), 2)
     if stop == "tool_cancel":
         pid = int(Path(harness.context.workdir, "tool.pid").read_text())
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
-        assert len(extra["ng_agent_observations"]["records"]) == 1
+        tools = [record for record in extra["ng_agent_observations"]["records"] if record["kind"] == "tool_call"]
+        assert len(tools) == 1
+        assert tools[0]["status"] == "cancelled"
 
 
 async def test_cleanup_transport_failure_keeps_captured_response(tmp_path, runner_factory, monkeypatch):
@@ -227,3 +228,96 @@ async def test_cleanup_tolerates_a_missing_interpreter_when_setup_never_installe
     Path(harness.remote_directory, "venv/bin/python").unlink()
     harness._runtime_installed = False
     await harness.close()
+
+
+@pytest.mark.parametrize("signal", ["TERM", "KILL"])
+@pytest.mark.parametrize("completed_tool", [False, True])
+async def test_command_killing_agent_keeps_response_and_completed_observations(
+    tmp_path, runner_factory, signal, completed_tool
+):
+    commands = (["printf 'completed observation'"] if completed_tool else []) + [f'kill -{signal} "$PPID"']
+
+    async def query(params):
+        return NeMoGymResponse(
+            id="last-response",
+            created_at=0,
+            object="response",
+            model="model",
+            parallel_tool_calls=True,
+            tools=[],
+            tool_choice="auto",
+            output=[
+                {
+                    "type": "function_call",
+                    "call_id": f"call_{index}",
+                    "name": "bash",
+                    "arguments": json.dumps({"command": command}),
+                }
+                for index, command in enumerate(commands)
+            ],
+            usage={
+                "input_tokens": 17,
+                "output_tokens": 9,
+                "total_tokens": 26,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 0},
+            },
+        )
+
+    harness = await runner_factory(
+        context=HarnessContext(session_id="self-kill", instruction="inspect"),
+        config=MiniSWEConfig(),
+        params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        query=query,
+        model_name="model",
+        directory=tmp_path / "artifacts",
+        observability_enabled=True,
+    )
+    response, outcome, extra = await harness.execute(15)
+    assert outcome.reason == "killed", outcome
+    assert response.usage.input_tokens == 17
+    assert response.usage.output_tokens == 9
+    trajectory = extra["mini_swe_trajectory"]
+    assert trajectory["info"]["model_stats"]["api_calls"] == 1
+    assert trajectory["info"]["exit_status"] == ""
+    outputs = [item for item in response.output if item.type == "function_call_output"]
+    assert len(outputs) == int(completed_tool)
+    if completed_tool:
+        assert outputs[0].call_id == "call_0"
+        assert "completed observation" in outputs[0].output
+    tools = [item for item in extra["ng_agent_observations"]["records"] if item["kind"] == "tool_call"]
+    assert [tool["status"] for tool in tools] == (["completed"] if completed_tool else []) + ["incomplete"]
+
+
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_interrupted_checkpoint_preserves_previous_complete_trajectory(tmp_path, monkeypatch, failure):
+    agent = CheckpointedAgent(
+        model=SimpleNamespace(serialize=lambda: {}),
+        env=SimpleNamespace(serialize=lambda: {}),
+        system_template="",
+        instance_template="",
+    )
+    path = tmp_path / "trajectory.json"
+    agent.messages = [{"role": "assistant", "content": "previous response"}]
+    agent.save(path)
+    previous = json.loads(path.read_text())
+    agent.messages.append({"role": "tool", "content": "completed observation"})
+
+    def partial_write(data, handle, **kwargs):
+        handle.write('{"info":')
+        raise OSError("interrupted checkpoint write")
+
+    def failed_replace(source, target):
+        raise OSError("interrupted checkpoint replace")
+
+    with monkeypatch.context() as patch:
+        if failure == "write":
+            patch.setattr(json, "dump", partial_write)
+        else:
+            patch.setattr(Path, "replace", failed_replace)
+        with pytest.raises(OSError, match="interrupted checkpoint"):
+            agent.save(path)
+    assert json.loads(path.read_text()) == previous
+    current = agent.save(path)
+    assert json.loads(path.read_text()) == current
+    assert current["messages"][-1]["content"] == "completed observation"

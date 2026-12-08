@@ -155,8 +155,7 @@ async def test_context_overflow_stops_without_format_retries(
 @pytest.mark.parametrize("saved_steps", [1, 0])
 async def test_a_runner_killed_mid_run_is_reported_only_from_a_saved_trajectory(tmp_path, runner_factory, saved_steps):
     """mini-SWE records an exit status whenever its loop ends, so a saved trajectory without one means the process
-    was killed. Without a saved step there is no evidence that the run got going, and the failure stays
-    infrastructure."""
+    was killed. The response is evidence even when its first action kills the process."""
     commands = ["echo working"] * saved_steps + ["kill -9 $PPID"]
 
     async def query(params):
@@ -181,10 +180,7 @@ async def test_a_runner_killed_mid_run_is_reported_only_from_a_saved_trajectory(
     harness = await make_harness(tmp_path, query, runner_factory)
     _, outcome, extra = await harness.execute(15)
     assert commands == []
-    if saved_steps:
-        assert (outcome.reason, outcome.exit_code) == ("killed", -9)
-        assert outcome.detail.startswith("mini-SWE command exited -9")
-        assert extra["mini_swe_trajectory"]["info"]["exit_status"] == ""
-    else:
-        assert (outcome.reason, outcome.detail) == ("infrastructure_error", "mini-SWE produced no trajectory")
-        assert "mini_swe_trajectory" not in extra
+    assert (outcome.reason, outcome.exit_code) == ("killed", -9)
+    assert outcome.detail.startswith("mini-SWE command exited -9")
+    assert extra["mini_swe_trajectory"]["info"]["exit_status"] == ""
+    assert extra["mini_swe_trajectory"]["info"]["model_stats"]["api_calls"] == saved_steps + 1
