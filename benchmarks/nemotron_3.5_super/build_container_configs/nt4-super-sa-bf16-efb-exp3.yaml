@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+config_paths:
+- benchmarks/nemotron_3.5_super/build_container_configs/nt4-super-sa-bf16-efb.yaml
+
+output_container_fpath: results/vllm/vllm-openai:v0.32.0___with_gym___nt4-super-sa-bf16-efb-exp3.sqsh
+
+# EFB baseline with ReplaySSM and the Rust frontend; preserve the baseline's
+# MoE/linear backends, KV precision, and disabled Mooncake setting.
+shared_run_warmup_env_vars:
+  VLLM_CONFIG: benchmarks/nemotron_3.5_super/vllm_configs/nemotron_4_super_bf16-efb-exp3.sh
+
+run:
+  env:
+    EXPERIMENT_NAME: opencode_swe_verified/nt4-super-sa-bf16-efb-exp3-2xtp4dp2
