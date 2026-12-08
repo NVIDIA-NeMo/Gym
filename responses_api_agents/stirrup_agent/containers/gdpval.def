@@ -85,6 +85,7 @@ From: debian:trixie
     gdpval_aa_v2_apt_closure.txt /opt/gdpval/aa_v2_apt_closure.txt
     gdpval_aa_v2_arm64_exclusions.txt /opt/gdpval/aa_v2_arm64_exclusions.txt
     verify_gdpval_sandbox.py /opt/gdpval/verify_gdpval_sandbox.py
+    gdpval_python_overrides.txt /opt/gdpval/python_overrides.txt
 
 %post
     set -ex
@@ -238,21 +239,9 @@ From: debian:trixie
     # a single-purpose image whose entire point is this dependency set, so
     # installing into the system interpreter is correct here; there is no other
     # Python on the image to protect.
-    # Deliberately NOT upgrading pip. Debian installs pip without a RECORD
-    # file, so `pip install --upgrade pip` fails at the uninstall step with
-    # `uninstall-no-record-file` and takes the whole build down. Debian's pip
-    # resolves the pinned manifest fine, and pinning the resolver to whatever
-    # trixie ships is one less thing drifting between builds.
-    # --ignore-installed is load-bearing, not defensive. Several pins are also
-    # shipped as dpkg-managed python3-* packages pulled in by gdal-bin and yq
-    # (tomlkit, xmltodict, yaml, numpy, argcomplete). Those have no RECORD
-    # file, so pip cannot uninstall them to put its own version on top and
-    # aborts the whole install with uninstall-no-record-file. Installing over
-    # them puts the pinned copy in /usr/local/lib/python3/dist-packages, which
-    # Debian places ahead of /usr/lib/python3/dist-packages on sys.path, so the
-    # pinned version is the one that imports. The published closure has the
-    # same overlap (python3-numpy 2.2.4 alongside the numpy 2.4.4 pin), so this
-    # reproduces the reference layout rather than working around it.
+    # Keep Debian's pip unchanged; use it only to install the pinned resolver.
+    # uv supports the Pillow override needed by MoviePy's stale upper bound
+    # and can replace dpkg-managed distributions that have no RECORD file.
     PIP="python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed"
     python3 -m pip --version
 
@@ -286,7 +275,9 @@ From: debian:trixie
     # This MUST fully succeed: a pin that will not install means this sif is not
     # the advertised sandbox, and shipping it anyway would silently invalidate
     # every rollout run in it.
-    $PIP -r "$EFFECTIVE"
+    $PIP uv==0.11.29
+    uv --no-config pip install --system --break-system-packages --reinstall \
+        --overrides /opt/gdpval/python_overrides.txt -r "$EFFECTIVE"
 
     # Fail loud if the pinned install did not land what the prompt advertises.
     # Import names differ from distribution names, hence the explicit mapping.

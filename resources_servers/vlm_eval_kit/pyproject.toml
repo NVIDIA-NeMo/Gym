@@ -52,7 +52,8 @@ dependencies = [
     "nltk>=3.10.4",
     "num2words",
     "numpy",
-    "omegaconf>=2.4.0.dev4",
+    # Match the patched Hydra versions required by nemo-gym.
+    "omegaconf>=2.2,<2.4",
     "openai",
     "openai-clip",
     "opencv-python>=4.7.0.72",

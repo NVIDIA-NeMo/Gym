@@ -24,7 +24,7 @@ dependencies = [
     "pynput",
     "ag2",
     "opencv-python-headless~=4.10.0.84",
-    "Pillow>=13,<14",
+    "Pillow>=12,<14",
     "scikit-learn",
     "matplotlib>=3.10,<3.11",
     "flask~=3.0.0",
@@ -49,7 +49,7 @@ nemo-gym = { path = "../..", editable = true }
 # versions selected by uv for a particular platform.
 override-dependencies = [
     "opencv-python-headless~=4.10.0.84",
-    "Pillow>=13,<14",
+    "Pillow>=12,<14",
     "matplotlib>=3.10,<3.11",
     "torch>=2.11,<2.12",
     # OSWorld's EasyOCR dependency asks for an unconstrained torchvision. The
