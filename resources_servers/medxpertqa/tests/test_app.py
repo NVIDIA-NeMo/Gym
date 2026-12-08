@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
+import string
 from pathlib import Path
 from typing import Awaitable, Callable, Optional
 from unittest.mock import AsyncMock, MagicMock
@@ -22,17 +24,20 @@ import anyio
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import ValidationError
 
-from benchmarks.medxpertqa_text.prepare import convert
+from benchmarks.medxpertqa_text.prepare import FIELDS, convert
 from nemo_gym.client import ServerClient
 from nemo_gym.config import ModelServerRef, ResourcesServerRef
 from nemo_gym.core import NeMoGymResponse
+from nemo_gym.data.prompt import load_prompt_config
 from resources_servers.medxpertqa.app import (
     MedXpertQAResourcesServer,
     MedXpertQAResourcesServerConfig,
     answer_trigger,
     extract_answer,
 )
+from resources_servers.medxpertqa.task_data import TaskData
 from responses_api_agents.gymnasium_agent.app import (
     GymnasiumAgent,
     GymnasiumAgentConfig,
@@ -43,6 +48,7 @@ from responses_api_agents.gymnasium_agent.app import (
 
 LETTERS = list("ABCDEFGHIJ")
 EXAMPLE_FPATH = Path(__file__).parents[1] / "data" / "example.jsonl"
+PROMPT_FPATHS = sorted((Path(__file__).parents[3] / "benchmarks" / "prompts" / "eval" / "medxpertqa").glob("*.yaml"))
 
 # Replies and the letter TsinghuaC3I/MedXpertQA@5f1db162 eval/utils.py answer_cleansing
 # ("zero_shot", the CoT trigger, options A-J) returns for them, recorded by running it.
@@ -164,6 +170,38 @@ async def _run_agent(
 
     agent.server_client.post = AsyncMock(side_effect=post)
     return await agent.run(MagicMock(cookies={}), GymnasiumAgentRunRequest.model_validate(row))
+
+
+class _ReadRecordingRow(dict):
+    """A task row that records the fields read from it."""
+
+    def __init__(self, row: dict) -> None:
+        super().__init__(row)
+        self.read: set[str] = set()
+
+    def get(self, key: str, default: object = None) -> object:
+        self.read.add(key)
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> object:
+        self.read.add(key)
+        return super().__getitem__(key)
+
+
+def _fields_consumed_by(*consumers: str) -> set[str]:
+    return {
+        name
+        for name, field in TaskData.model_fields.items()
+        if set(field.json_schema_extra["consumed_by"]) & set(consumers)
+    }
+
+
+def _convert_one(row: dict, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    # convert() pins the released file's hash and size; pin them to this one row instead.
+    raw = (json.dumps(row) + "\n").encode()
+    monkeypatch.setattr("benchmarks.medxpertqa_text.prepare.EXPECTED_SHA256", hashlib.sha256(raw).hexdigest())
+    monkeypatch.setattr("benchmarks.medxpertqa_text.prepare.EXPECTED_NUM_ROWS", 1)
+    return convert(raw)
 
 
 class TestExtraction:
@@ -371,3 +409,52 @@ class TestPrepare:
     def test_rejects_other_content(self) -> None:
         with pytest.raises(ValueError, match="SHA-256"):
             convert(b'{"id": "Text-0"}\n')
+
+    @pytest.mark.parametrize(
+        ("dropped", "added"),
+        [(None, {"source": "x"}), ("label", {}), (None, {"label": "K"})],
+        ids=["unknown_field", "missing_field", "label_not_an_option"],
+    )
+    def test_rejects_rows_unlike_the_schema(
+        self, dropped: Optional[str], added: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        row = {field: value for field, value in _row().items() if field in FIELDS and field != dropped} | added
+        with pytest.raises(ValueError, match="Unexpected row"):
+            _convert_one(row, monkeypatch)
+
+    def test_writes_rows_the_schema_accepts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        row = {field: _row()[field] for field in FIELDS}
+        (written,) = _convert_one(row, monkeypatch)
+        assert TaskData.model_validate(written).model_dump() == written == row
+
+
+class TestTaskData:
+    def test_schema_requires_exactly_the_prepared_fields(self) -> None:
+        required = {name for name, field in TaskData.model_fields.items() if field.is_required()}
+        assert required == set(TaskData.model_fields) == set(FIELDS)
+        assert _fields_consumed_by("verify", "metrics", "provenance", "prompt") == set(FIELDS)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", sorted(_fields_consumed_by("verify")))
+    async def test_a_row_without_a_graded_field_is_refused_by_schema_and_server(self, field: str) -> None:
+        server, row = _server(), {key: value for key, value in _row().items() if key != field}
+        with pytest.raises(ValidationError, match=field):
+            TaskData.model_validate(row)
+        await server.reset(row, "sid")
+        _, _, _, _, info = await server.step(_response("A"), row, "sid")
+        assert info["failure_kind"] == "verifier_error"
+
+    @pytest.mark.asyncio
+    async def test_the_server_reads_the_fields_the_schema_assigns_it(self) -> None:
+        task = {field: _row()[field] for field in FIELDS}
+        row = _ReadRecordingRow(task)
+        await _episode(_server(), row, "Thinking.", task["label"])
+        assert row.read - {"_ng_step_request_id"} == _fields_consumed_by("verify", "metrics", "provenance")
+
+    def test_the_prompts_read_the_fields_the_schema_assigns_them(self) -> None:
+        assert PROMPT_FPATHS
+        for path in PROMPT_FPATHS:
+            config = load_prompt_config(str(path))
+            texts = [config.user] + ([config.system] if config.system else [])
+            placeholders = {name for text in texts for _, name, _, _ in string.Formatter().parse(text) if name}
+            assert placeholders == _fields_consumed_by("prompt"), path
