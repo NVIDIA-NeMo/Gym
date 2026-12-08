@@ -884,9 +884,10 @@ class TestEvalSubmitHostResolvedValues:
         with pytest.raises(SystemExit):
             _eval_submit(_args(config_path, resolve_only=resolve_only), overrides=[])
 
-        out = " ".join(capsys.readouterr().out.split())
+        streams = capsys.readouterr()
+        out = " ".join(streams.out.split())
         assert "reads secrets from this machine's environment" in out and "host:VAR" in out
-        assert "${oc.env:GYM_TEST_" in out and self.SECRET not in out
+        assert "${oc.env:GYM_TEST_" in out and self.SECRET not in streams.out + streams.err
         assert captured == {}
 
     @pytest.mark.parametrize(
@@ -894,19 +895,27 @@ class TestEvalSubmitHostResolvedValues:
         [
             pytest.param({"judge": "${oc.select:${oc.env:GYM_TEST_UNSET,_judge},null}"}, id="mapping-chosen-by-it"),
             pytest.param({"limit": "${oc.decode:${oc.env:GYM_TEST_UNSET,'4'}}"}, id="decoded-by-a-resolver"),
+            pytest.param(
+                {"judge.label": "${oc.select:_choice.${oc.env:GYM_TEST_UNSET,first},none}:${oc.env:GYM_TEST_UNSET,x}"},
+                id="also-shown-elsewhere-in-the-value",
+            ),
         ],
     )
     def test_a_variable_used_where_submit_cannot_follow_it_is_refused(self, tmp_path, monkeypatch, capsys, run):
         captured = _capture_submit(monkeypatch)
         config_path = _config_with(tmp_path, run=run)
-        config_path.write_text(config_path.read_text() + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n")
+        config_path.write_text(
+            config_path.read_text()
+            + "_judge:\n  key: ${oc.env:GYM_TEST_VALUE}\n_choice:\n  first: ${oc.env:GYM_TEST_VALUE}\n"
+        )
 
         with pytest.raises(SystemExit):
             _eval_submit(_args(config_path), overrides=[])
 
-        out = " ".join(capsys.readouterr().out.split())
+        streams = capsys.readouterr()
+        out = " ".join(streams.out.split())
         assert "submit cannot tell what it writes" in out and "(${oc.env:GYM_TEST_UNSET})" in out
-        assert self.SECRET not in out
+        assert self.SECRET not in streams.out + streams.err
         assert captured == {}
 
     def test_a_secret_given_as_an_override_is_refused(self, tmp_path, monkeypatch, capsys):

@@ -82,10 +82,11 @@ _EXECUTORS_BY_NAME = {executor.name: executor for executor in _EXECUTORS.values(
 
 # A variable named like a secret: KEY, TOKEN, SECRET or PASSWORD as a word of its name.
 _SECRET_VARIABLE = re.compile(r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD)(?:_|$)")
-# While the check resolves a config, `oc.env` returns a mark naming its variable and every variable nested in its name
-# or default, instead of reading the environment.
+# While the check resolves a config, each `oc.env` call returns a mark naming its variable and every variable nested in
+# its name or default, with the ids of the calls it carries, instead of reading the environment.
 _ENV_MARK = re.compile("\x1fenv:([^\x1f]*)\x1f")
-_MARK_NAMES = "\x1e"
+_MARK_PARTS = "\x1d"
+_MARK_ITEMS = "\x1e"
 _UNRESOLVED = object()
 
 
@@ -103,28 +104,38 @@ class HostResolvedValue(NamedTuple):
     followed: bool = True
 
 
-def _marked_names(node: object) -> list[str]:
-    if isinstance(node, dict):
-        return [name for item in node.items() for name in _marked_names(item)]
-    if isinstance(node, (list, tuple)):
-        return [name for item in node for name in _marked_names(item)]
+def _marked(node: object) -> tuple[list[str], list[str]]:
+    """The variable names and the `oc.env` call ids of the marks in `node`."""
     if isinstance(node, str):
-        return [name for mark in _ENV_MARK.findall(node) for name in mark.split(_MARK_NAMES)]
-    return []
+        names: list[str] = []
+        calls: list[str] = []
+        for mark in _ENV_MARK.findall(node):
+            mark_names, mark_calls = mark.split(_MARK_PARTS)
+            names += mark_names.split(_MARK_ITEMS)
+            calls += mark_calls.split(_MARK_ITEMS)
+        return names, calls
+    items = [part for item in node.items() for part in item] if isinstance(node, dict) else node
+    if not isinstance(items, (list, tuple)):
+        return [], []
+    marked = [_marked(item) for item in items]
+    return [name for names, _ in marked for name in names], [call for _, calls in marked for call in calls]
 
 
-def _env_mark(key: object, default: object = None) -> str:
+def _env_mark(call: int, key: object, default: object) -> str:
     # A variable whose name is itself read from the environment is named `${oc.env:NAME}`.
-    variable = _ENV_MARK.sub(lambda mark: f"${{oc.env:{mark[1].split(_MARK_NAMES)[0]}}}", str(key))
-    names = [variable, *_marked_names(key), *_marked_names(default)]
-    return f"\x1fenv:{_MARK_NAMES.join(names)}\x1f"
+    variable = _ENV_MARK.sub(lambda mark: f"${{oc.env:{_marked(mark[0])[0][0]}}}", str(key))
+    key_names, key_calls = _marked(key)
+    default_names, default_calls = _marked(default)
+    names = _MARK_ITEMS.join([variable, *key_names, *default_names])
+    calls = _MARK_ITEMS.join([str(call), *key_calls, *default_calls])
+    return f"\x1fenv:{names}{_MARK_PARTS}{calls}\x1f"
 
 
 def _resolved_values(
-    node: DictConfig | ListConfig, path: tuple[str, ...], ancestors: frozenset[int], reads: list[str]
-) -> Iterator[tuple[tuple[str, ...], object, set[str]]]:
-    # Each value resolves on its own, with the variables its resolution read, so one that does not resolve (a cycle,
-    # or a resolver that cannot take a mark) does not hide the rest.
+    node: DictConfig | ListConfig, path: tuple[str, ...], ancestors: frozenset[int], reads: list[int]
+) -> Iterator[tuple[tuple[str, ...], object, set[int]]]:
+    # Each value resolves on its own, with the `oc.env` calls its resolution made, so one that does not resolve (a
+    # cycle, or a resolver that cannot take a mark) does not hide the rest.
     for key in node.keys() if isinstance(node, DictConfig) else range(len(node)):
         reads.clear()
         try:
@@ -149,11 +160,13 @@ def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> li
     reported when it may be a secret, or when the check cannot follow the use. Scratch namespaces (root keys starting
     with `_`) and benchmarks left out by `selected` are not submitted.
     """
-    reads: list[str] = []
+    calls: list[list[str]] = []  # the names each `oc.env` call's mark carries, by call id
+    reads: list[int] = []  # the calls made while one value resolves
 
     def traced_env(key: object, default: object = None) -> str:
-        mark = _env_mark(key, default)
-        reads.extend(_marked_names(mark))
+        mark = _env_mark(len(calls), key, default)
+        reads.append(len(calls))
+        calls.append(_marked(mark)[0])
         return mark
 
     OmegaConf.register_resolver("oc.env", traced_env, replace=True, annotation_validation="off")
@@ -166,17 +179,16 @@ def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> li
             )
             if not read or path[0].startswith("_") or left_out:
                 continue
-            shown = _marked_names(value) if isinstance(value, str) else []
-            consumed = sorted(read.difference(shown))
+            shown_names, shown_calls = _marked(value) if isinstance(value, str) else ([], [])
+            # A call whose mark is not in the value was used for something else, such as a reference path.
+            consumed = sorted({calls[call][0] for call in read.difference(map(int, shown_calls))})
             secret = _named_like_credential(path) or any(
-                "${oc.env:" in name or _SECRET_VARIABLE.search(name) for name in read
+                "${oc.env:" in name or _SECRET_VARIABLE.search(name) for call in read for name in calls[call]
             )
             if consumed:
                 found.append(HostResolvedValue(path, consumed[0], secret, followed=False))
-            elif mark := _ENV_MARK.fullmatch(value):
-                found.append(HostResolvedValue(path, mark[1].split(_MARK_NAMES)[0], secret))
-            elif secret:
-                found.append(HostResolvedValue(path, shown[0], secret))
+            elif secret or _ENV_MARK.fullmatch(value):
+                found.append(HostResolvedValue(path, shown_names[0], secret))
         return found
     finally:
         OmegaConf.register_resolver("oc.env", _oc_env, replace=True, annotation_validation="off")

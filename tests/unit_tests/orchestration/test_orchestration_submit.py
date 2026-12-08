@@ -248,6 +248,12 @@ def test_a_resolver_name_built_by_interpolation_is_traced_without_reading_the_en
             {"judge": "${oc.select:${oc.env:CHOICE,_judge},null}"}, "CHOICE", False, id="mapping-chosen-by-it"
         ),
         pytest.param({"limit": "${oc.coerce:int,${oc.env:COUNT,4}}"}, "COUNT", False, id="converted-by-a-resolver"),
+        pytest.param(
+            {"payload": "${oc.select:_values.${oc.env:CHOICE,first},fallback}:${oc.env:CHOICE,first}"},
+            "CHOICE",
+            False,
+            id="also-shown-elsewhere-in-the-value",
+        ),
     ],
 )
 def test_a_variable_used_where_the_check_cannot_follow_it_is_reported_as_not_followed(run, variable, secret):

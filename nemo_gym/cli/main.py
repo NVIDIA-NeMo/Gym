@@ -512,11 +512,11 @@ def _check_host_resolved_values(raw: object, select: str | None, config_path: Pa
             f"Submit config '{config_path}' {'; it also '.join(problems)}. "
             "Submit would write their values into the run's shareable record. Pass each one by reference instead. "
             "In an `env` mapping, write `host:VAR`. In a benchmark's `run`, `prepare` or reverify `overrides`, add "
-            "`VAR: host:VAR` to `driver.env` and write `\\${oc.env:VAR}`, which the job resolves; escape a longer "
-            "expression the same way, as `\\${...}`. Anywhere else, such "
+            "`VAR: host:VAR` to `driver.env` and write `\\${oc.env:VAR}`, which the job resolves. Anywhere else, such "
             "as a service's arguments or an export setting, add `VAR: host:VAR` to the `env` of the service or the "
             "driver that uses it, so its process reads `VAR` from its environment, and leave the value out of the "
-            "field."
+            "field. A value submit cannot follow has no such reference: write the value itself, such as the number "
+            "or the reference it would choose."
         )
     if others := [value for value in found if not value.secret and value.followed]:
         print(
