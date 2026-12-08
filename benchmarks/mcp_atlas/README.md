@@ -117,13 +117,15 @@ policy. Set `MCP_ATLAS_JUDGE_API_KEY` through the runtime's secret configuration
 - **Reachable routes.** The harness calls the resources server's `/mcp` from its sandbox, so the presets set
   `absolute_ip_server_types: [responses_api_models, resources_servers]`, and `model_and_tools` allows the resources
   server's host on every port. That makes every route of the resources server reachable from the sandbox,
-  `/seed_session`, `/verify` and `/close` included, and the server signs its sessions with Gym's default key, which
-  anyone can derive from its class and name. Code the model runs in the harness's shell can therefore act on its own
-  rollout's session, for example verify it early so that it is masked rather than scored. The other benchmarks whose
-  tools a sandboxed harness takes over MCP (gdpval, hle, hle_diamond, agentic_mme) share this. The fix belongs in the
-  resources-server runtime: [#6746](https://github.com/NVIDIA-NeMo/Gym/pull/6746)'s `require_run_token`, once merged,
-  makes the lifecycle routes answer only callers that hold the run's token, while `/mcp` stays open. Until then,
-  inspect masked rollouts before reporting a score.
+  `/seed_session`, `/verify` and `/close` included. The presets therefore set `mcp_bearer_token: true`: the server
+  signs its sessions with a secret made for the run, not with the key anyone can derive from its class and name, so
+  code the model runs in the harness's shell cannot forge its rollout's session cookie and verify it early, which
+  would mask the rollout rather than score it. The harness gets its session token as a standard bearer token. The
+  other benchmarks whose tools a sandboxed harness takes over MCP (gdpval, hle, hle_diamond, agentic_mme) still sign
+  with the public key. The routes themselves still answer the sandbox:
+  [#6746](https://github.com/NVIDIA-NeMo/Gym/pull/6746)'s `require_run_token`, once merged, makes the lifecycle
+  routes answer only callers that hold the run's token, while `/mcp` stays open. Until then, inspect masked rollouts
+  before reporting a score.
 - **One taskset.** The presets reuse `config.yaml`'s manifest and replace its `simple_agent`, so a run selects
   `mcp_atlas` or its presets, not both.
 - These are not `simple_agent`-comparable runs: the harness's own loop, prompt and built-in tools (a shell, file tools,

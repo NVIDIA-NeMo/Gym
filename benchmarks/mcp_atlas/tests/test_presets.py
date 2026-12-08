@@ -137,7 +137,11 @@ def test_the_preset_runs_the_tasks_once_on_its_harness(preset: str, monkeypatch:
     # The resources server (backend, sandbox, limits) and judge are config.yaml's, which also serves its tools over MCP.
     served = _settings(config, "mcp_atlas")
     expected = _settings(base, "mcp_atlas")
-    expected["resources_servers"]["mcp_atlas"] |= {"expose_tools_over_mcp": True, "mcp_server_name": MCP_NAME}
+    expected["resources_servers"]["mcp_atlas"] |= {
+        "expose_tools_over_mcp": True,
+        "mcp_server_name": MCP_NAME,
+        "mcp_bearer_token": True,
+    }
     assert served == expected
     assert _settings(config, "mcp_atlas_judge_model") == _settings(base, "mcp_atlas_judge_model")
     # `--agent-type` accepts it: every row runs on an agent of the selected harness.
@@ -269,6 +273,7 @@ def test_presets_compose_with_each_other_and_another_benchmark(
         assert environment.resources_server.name == "mcp_atlas"
         assert _harness(config, preset).resources_server.name == "mcp_atlas"
     assert config.mcp_atlas.resources_servers.mcp_atlas.mcp_server_name == MCP_NAME
+    assert config.mcp_atlas.resources_servers.mcp_atlas.mcp_bearer_token is True
     # Every environment server the presets add is their own; none is a generated legacy_agent relay.
     added = set(_instances(config, "environment_servers")) - set(_instances(other, "environment_servers"))
     assert added == {f"mcp_atlas_{preset}_environment_server" for preset in presets}

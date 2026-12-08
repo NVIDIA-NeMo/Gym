@@ -185,7 +185,9 @@ development-only override for a deployment without enforcement, whose runs are n
 
 <Warning>
 The harness reaches the resources server from its sandbox, so code the model runs there can also reach the server's
-session routes, including `/verify`, and act on its own rollout. Inspect masked rollouts before reporting a score.
+session routes, including `/verify`. The presets set `mcp_bearer_token: true`, so the server signs its sessions with
+a secret made for the run and that code cannot forge its rollout's session. The routes still answer it until the
+runtime can require the run's token on them; inspect masked rollouts before reporting a score.
 </Warning>
 
 The [benchmark README](https://github.com/NVIDIA-NeMo/Gym/blob/main/benchmarks/mcp_atlas/README.md#session-harnesses)

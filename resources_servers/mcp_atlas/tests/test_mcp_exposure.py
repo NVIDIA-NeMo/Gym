@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The task tools over MCP (expose_tools_over_mcp), for harnesses that take their tools from an MCP grant."""
 
+import base64
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +14,14 @@ from fastapi.testclient import TestClient
 
 from resources_servers.mcp_atlas import app as mcp_atlas_app
 from resources_servers.mcp_atlas.backends.base import ToolOutcome, ToolResult
-from resources_servers.mcp_atlas.tests.test_app import META, TOOLS, judge_client, make_server, typed_seed
+from resources_servers.mcp_atlas.tests.test_app import (
+    META,
+    TOOLS,
+    judge_client,
+    make_server,
+    typed_seed,
+    verify_body,
+)
 
 
 TOKEN_HEADER = "X-NeMo-Gym-Session-Token"
@@ -178,3 +187,51 @@ def test_a_deeply_nested_tool_body_is_not_a_server_error(client) -> None:
         "/calculator_calculate", content=b'{"a":' + b"[" * depth + b"]" * depth + b"}", headers=RPC_HEADERS
     )
     assert 400 <= response.status_code < 500, response.status_code
+
+
+@pytest.mark.parametrize("bearer", [True, False])
+def test_a_cookie_forged_with_the_public_key_reaches_the_rollout_only_without_bearer_tokens(
+    bearer: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The presets set mcp_bearer_token because the harness's sandbox reaches /verify: with the key the server's class
+    and name give, code there could sign its rollout's session cookie and verify it first, masking it."""
+    pytest.importorskip("mcp")
+    from itsdangerous import TimestampSigner
+
+    from nemo_gym.server_runtime import maybe_auto_expose
+    from nemo_gym.server_runtime.base_server import RUN_SESSION_SECRET_ENV_PREFIX
+
+    # A secret of this test's own: an empty variable reads as unset, and monkeypatch restores it.
+    digest = hashlib.sha256(b"mcp_atlas").hexdigest()[:16].upper()
+    monkeypatch.setenv(RUN_SESSION_SECRET_ENV_PREFIX + digest, "")
+    monkeypatch.setattr(mcp_atlas_app, "TOOL_CATALOG", _catalog(tmp_path))
+    server = make_server(
+        "http://127.0.0.1:1",
+        judge_client("fulfilled", "fulfilled"),
+        expose_tools_over_mcp=True,
+        mcp_bearer_token=bearer,
+    )
+    server._backend = FakeBackend()
+    app = server.setup_webserver()
+    maybe_auto_expose(server, app)
+    cookie = server.get_session_cookie_name()
+    with TestClient(app, base_url="http://127.0.0.1:8000") as owner:
+        seeded = owner.post(
+            "/seed_session", json={"responses_create_params": {"input": []}, "verifier_metadata": META}
+        )
+        assert seeded.status_code == 200, seeded.text
+        assert ("Authorization" in seeded.json()["mcp"]["headers"]) is bearer
+        # The session the cookie names, signed with the public key, as code in the sandbox could.
+        session = json.loads(base64.b64decode(owner.cookies[cookie].split(".")[0]))
+        forged = TimestampSigner(server.get_session_middleware_key()).sign(
+            base64.b64encode(json.dumps(session).encode())
+        )
+        sandbox = TestClient(app, base_url="http://127.0.0.1:8000")
+        sandbox.cookies.set(cookie, forged.decode())
+        sandbox.post("/verify", json=verify_body("").model_dump(mode="json"))
+        verified = owner.post(
+            "/verify", json=verify_body("Created in 2013; registered in 2006.").model_dump(mode="json")
+        )
+    assert verified.status_code == 200, verified.text
+    # Without bearer tokens the forged cookie verified the owner's session first, so the owner's verify finds none.
+    assert ("session_lost" in json.dumps(verified.json())) is not bearer
