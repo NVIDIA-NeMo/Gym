@@ -54,6 +54,12 @@ def _latest_user_text(request: NeMoGymResponseCreateParamsNonStreaming) -> str:
                 part = _as_dict(raw_part)
                 if part.get("type") in {"input_text", "text"} and isinstance(part.get("text"), str):
                     parts.append(part["text"])
+                else:
+                    # NOOA's entry point takes the task as text. Running the task without its image or
+                    # file would be a different task, so it is refused, not run with the part left out.
+                    raise ValueError(
+                        f"NOOA task input carries a {part.get('type')!r} part; this agent takes text only"
+                    )
             text = "\n".join(parts).strip()
             if text:
                 return text
