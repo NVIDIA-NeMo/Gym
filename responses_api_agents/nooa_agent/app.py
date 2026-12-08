@@ -34,6 +34,7 @@ from nemo_gym.agents import (
     SimpleResponsesAPIAgent,
     restrict_sandbox_network,
 )
+from nemo_gym.client import trace_context_path_segment
 from nemo_gym.core import (
     MODEL_REQUEST_ERROR,
     NeMoGymResponse,
@@ -221,6 +222,12 @@ class NOOAAgent(SimpleResponsesAPIAgent):
         if body.tools and state.tool_access is None:
             raise HTTPException(422, "Resource tools require a direct HTTP grant")
         route = self.url_path_for_request("/v1/responses", request)
+        model_url_path = route
+        if self.config.nooa.execution_mode != "embedded":
+            # NOOA's client in the sandbox sends no traceparent, so the path names this activation's span instead,
+            # after the rollout prefix and sampling segment as nemo_gym.core.correlation requires. The activation
+            # key keeps the route without it: a retry under another span joins the running activation.
+            model_url_path = self.url_path_for_request(f"{trace_context_path_segment()}/v1/responses", request)
         async with state.lock:
             if state.closing:
                 raise AgentSessionConflictError("Agent session is closing")
@@ -229,7 +236,7 @@ class NOOAAgent(SimpleResponsesAPIAgent):
                 raise AgentSessionConflictError("Session already has another activation")
             if state.execution is None:
                 state.activation_key = key
-                state.execution = asyncio.create_task(self._execute_session(state, body, route))
+                state.execution = asyncio.create_task(self._execute_session(state, body, model_url_path))
             execution = state.execution
         try:
             return await asyncio.shield(execution)
