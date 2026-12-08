@@ -20,9 +20,6 @@ sandbox:
   default_metadata:
     sandbox-api: opensandbox-sdk
   opensandbox:
-    networking:
-      # Opt in only on deployments that enforce allowlists at the packet level.
-      enforces_network_policy: ${oc.decode:${oc.env:OPENSANDBOX_ENFORCES_NETWORK_POLICY,false}}
     connection:
       # May include the scheme (https://host): it then sets `protocol` and takes precedence over it.
       domain: ${oc.env:OPENSANDBOX_DOMAIN,opensandbox-server.opensandbox-system.svc.cluster.local}
@@ -77,9 +74,8 @@ sandbox:
       #   renew_interval_s: 300
       #   renew_timeout_s: 30
     networking:
-      # The deployment enforces egress policies at the packet level (for example dns+nft), so servers may use the
-      # typed network rules that allow hosts. Set false where it does not: Gym then refuses those rules.
-      enforces_network_policy: true
+      # Opt in only on deployments that enforce allowlists at the packet level (for example dns+nft).
+      enforces_network_policy: ${oc.decode:${oc.env:OPENSANDBOX_ENFORCES_NETWORK_POLICY,false}}
     probe:
       timeout_s: 60
       deadline_s: 180

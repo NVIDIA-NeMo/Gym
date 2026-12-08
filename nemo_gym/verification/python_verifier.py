@@ -183,7 +183,7 @@ class PythonVerifier:
                     await self.runtime.archives(platform)
             except SandboxRuntimeInstallError:
                 raise
-            except (RuntimeError, TimeoutError) as error:
+            except (RuntimeError, OSError) as error:
                 raise VerifierRuntimeBuildError(
                     f"building the verifier runtime on this host failed: {error}"
                 ) from error

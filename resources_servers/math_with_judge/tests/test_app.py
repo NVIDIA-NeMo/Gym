@@ -2029,16 +2029,17 @@ class TestLentSandboxCheck:
         assert (response.reward, response.mask_sample, response.failure_kind) == (0.0, True, failure_kind)
         assert sandbox.disconnected == (borrow_error is None)
 
+    @mark.parametrize("error", [RuntimeError("requires uv on the host"), NotADirectoryError("invalid cache path")])
     async def test_a_runtime_this_host_cannot_build_fails_the_request(
-        self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch
+        self, server: LibraryJudgeMathResourcesServer, tmp_path: Path, monkeypatch: MonkeyPatch, error: Exception
     ) -> None:
         # Masking would hide a host problem (no uv, no package index) in every sample.
         sandbox = _FakeLentSandbox(tmp_path)
         monkeypatch.setattr(python_verifier, "borrow", AsyncMock(return_value=sandbox))
-        runtime = _InstalledRuntime(installed=False, build_error=RuntimeError("requires uv on the host"))
+        runtime = _InstalledRuntime(installed=False, build_error=error)
         monkeypatch.setattr(server._python_verifier, "runtime", runtime)
 
-        with raises(RuntimeError, match="requires uv on the host"):
+        with raises(python_verifier.VerifierRuntimeBuildError, match=str(error)):
             await server.verify(self._request("\\boxed{4}"))
         assert not runtime.installed and sandbox.disconnected
 

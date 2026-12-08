@@ -78,6 +78,7 @@ from nemo_gym.core import (
     observe_scored_despite_failure,
     rebuild_failure,
     restore_saved_failure_report,
+    rollout_context,
     with_saved_failure_report,
 )
 from nemo_gym.core.failure_kinds import PROVIDER_CREDENTIALS_REJECTED
@@ -599,32 +600,31 @@ class SingleAgentTurnEnvironmentServer(BaseEnvironmentServer[SingleAgentTurnRequ
 
         handles = SessionHandles.new()
         key = self._attempt_sandbox_key(handles)
-        async with self._admission or nullcontext():
-            cleanup = CleanupContext(
-                episode_id=request.episode_id, cleanup_timeout_seconds=float(self.config.cleanup_timeout_seconds)
-            )
-            cleanup.register_cleanup("verifier sandbox", lambda: self.stop_attempt_sandbox(key))
-            cleanup.register_cleanup("resources session", lambda: self._close_resources(request, handles))
-            try:
-                async with asyncio.timeout(await self.episode_timeout_seconds(request)):
-                    seed = await self._seed_resources(request, handles, checkpoint=False)
-                    if seed.verifier_mode == "shared" or seed.sandbox_access is not None:
-                        raise HTTPException(
-                            422, "This verifier needs the original task workspace to grade a saved response"
+        with rollout_context(request.episode_id.capture_key):
+            async with self._admission or nullcontext():
+                cleanup = self._start_cleanup(request.episode_id)
+                cleanup.register_cleanup("verifier sandbox", lambda: self.stop_attempt_sandbox(key))
+                cleanup.register_cleanup("resources session", lambda: self._close_resources(request, handles))
+                try:
+                    async with asyncio.timeout(await self.episode_timeout_seconds(request)):
+                        seed = await self._seed_resources(request, handles, checkpoint=False)
+                        if seed.verifier_mode == "shared" or seed.sandbox_access is not None:
+                            raise HTTPException(
+                                422, "This verifier needs the original task workspace to grade a saved response"
+                            )
+                        handles.attempt_sandbox = self.plan_attempt_sandbox(
+                            key=key,
+                            group=seed.sandbox_group,
+                            verifier_group=seed.verifier_group,
+                            verifier_mode=seed.verifier_mode,
+                            resources_server=self.config.resources_server.name,
                         )
-                    handles.attempt_sandbox = self.plan_attempt_sandbox(
-                        key=key,
-                        group=seed.sandbox_group,
-                        verifier_group=seed.verifier_group,
-                        verifier_mode=seed.verifier_mode,
-                        resources_server=self.config.resources_server.name,
-                    )
-                    result = await self._verify(request, handles, response, None, saved_body=body)
-            finally:
-                await cleanup.aclose()
-            return FailureReportRow.merged_into(
-                result.model_dump(mode="json", exclude_unset=True), cleanup.failure_report
-            )
+                        result = await self._verify(request, handles, response, None, saved_body=body)
+                finally:
+                    await self._finish_cleanup(cleanup)
+                return FailureReportRow.merged_into(
+                    result.model_dump(mode="json", exclude_unset=True), cleanup.failure_report
+                )
 
     async def aggregate_metrics(self, body: AggregateMetricsRequest = Body()) -> AggregateMetrics:
         """Combine the resources server's benchmark metrics with performance metrics for the whole batch.

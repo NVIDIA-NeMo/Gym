@@ -489,11 +489,7 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                 )
             acquired = True
 
-        cleanup = CleanupContext(
-            episode_id=request.episode_id,
-            cleanup_timeout_seconds=float(self.config.cleanup_timeout_seconds),
-        )
-        self._running_cleanups[id(cleanup)] = cleanup
+        cleanup = self._start_cleanup(request.episode_id)
         response: EpisodeResponseT
         handled: NgFailureEvent | None = None
         cancelled: asyncio.CancelledError | None = None
@@ -553,16 +549,12 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
                     # The shield below holds against anyio cancellation, not a retire's native task.cancel().
                     self._checkpoint.finishing(request.episode_id)
                 try:
-                    with CancelScope(shield=True):
-                        try:
-                            await cleanup.aclose()
-                            # A cleanup that failed, such as a sandbox stop that got a provider error, or that a
-                            # cancellation interrupted, stays tracked, so the shutdown sweep tries it again.
-                            if not any(entry.active for entry in cleanup._cleanups):
-                                self._running_cleanups.pop(id(cleanup), None)
-                        finally:
-                            # Even a native cancel landing in cleanup must not leave the episode tracked.
-                            if begun:
+                    try:
+                        await self._finish_cleanup(cleanup)
+                    finally:
+                        # Even a native cancel landing in cleanup must not leave the episode tracked.
+                        if begun:
+                            with CancelScope(shield=True):
                                 await self._checkpoint.end(request.episode_id)
                 finally:
                     if acquired and self._admission is not None:
@@ -610,6 +602,20 @@ class BaseEnvironmentServer(SimpleServer, Generic[EpisodeRequestT, EpisodeRespon
             lease_grace_seconds=settings.lease_grace_seconds,
             instance_name=self.config.name,
         )
+
+    def _start_cleanup(self, episode_id: EpisodeId) -> CleanupContext:
+        cleanup = CleanupContext(
+            episode_id=episode_id, cleanup_timeout_seconds=float(self.config.cleanup_timeout_seconds)
+        )
+        self._running_cleanups[id(cleanup)] = cleanup
+        return cleanup
+
+    async def _finish_cleanup(self, cleanup: CleanupContext) -> None:
+        with CancelScope(shield=True):
+            await cleanup.aclose()
+            # Failed or interrupted callbacks remain tracked so shutdown can retry them.
+            if not any(entry.active for entry in cleanup._cleanups):
+                self._running_cleanups.pop(id(cleanup), None)
 
     def setup_shutdown_sweep(self, app: FastAPI) -> None:
         """Finish the cleanups of every episode still running when ``app`` shuts down.

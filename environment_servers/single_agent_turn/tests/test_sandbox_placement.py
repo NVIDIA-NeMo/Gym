@@ -3,10 +3,12 @@
 """Agent placement under the attempt sandbox configuration and verifier placement under verifier_mode."""
 
 import asyncio
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from starlette.types import Message, Scope
 
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import MODEL_HOST, _lending_server
 from environment_servers.single_agent_turn.tests.test_attempt_sandbox import _Provider as _ModelOnlyProvider
@@ -15,6 +17,7 @@ from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
 from nemo_gym.core.failure_kinds import PROVIDER_SETUP_FAILED
 from nemo_gym.sandbox import SandboxAccess, SandboxCapabilities, SandboxCreateError, SandboxHandle, SandboxSpec
 from nemo_gym.server_runtime import NG_SANDBOX_ACCESS_KEY, PREPARE_SANDBOX_PATH, ResourcesPrepareSandboxRequest
+from nemo_gym.server_runtime.request_handling.disconnect import ClientDisconnectCancellationMiddleware
 from tests.helpers.single_agent_turn import _agent_response, _environment_server, _request, _Response, _sandbox_access
 
 
@@ -119,6 +122,7 @@ async def test_reverify_grades_the_saved_response_with_the_online_verifier(max_u
     assert online.result.reward == 1
     live_access = _verify_body(client)[NG_SANDBOX_ACCESS_KEY]
     client.calls.clear()
+    client.rollout_ids.clear()
     client.responses = [seed, *replies[-2:]]
     row = {
         "response": _agent_response().model_dump(mode="json"),
@@ -130,6 +134,9 @@ async def test_reverify_grades_the_saved_response_with_the_online_verifier(max_u
     result = await server.reverify(row)
     assert result["reward"] == 1 and result["benchmark_field"] == "preserved"
     assert _paths(client) == ["/seed_session", "/verify", "/close_session"]
+    replay_id = client.rollout_ids[0]
+    assert replay_id and replay_id.startswith("reverify-")
+    assert client.rollout_ids == [replay_id] * 3
     verify = client.calls[1][2]
     assert verify["json"]["response"] == row["response"]
     assert verify["json"]["verifier_metadata"] == row["verifier_metadata"]
@@ -141,6 +148,35 @@ async def test_reverify_grades_the_saved_response_with_the_online_verifier(max_u
     assert (live_access == loan) == (max_uses == 16)
     assert provider.running() == (["sb-1"] if max_uses == 16 else [])
     await server.aclose_sandboxes()
+    assert provider.running() == []
+
+
+async def test_disconnect_during_reverification_releases_the_resources_session_and_sandbox() -> None:
+    provider = _Provider()
+    server, client = _verifier_only_server(provider)
+    seed = _seed_reply(verifier_mode="separate", verifier_group={"image": "grader:1", "workdir": "/grade"})
+    client.responses = [seed, client.responses[-1]]
+    client.slow_path = "/verify"
+    app = ClientDisconnectCancellationMiddleware(server.setup_webserver())
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/reverify",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+    incoming: asyncio.Queue[Message] = asyncio.Queue()
+    row = {"response": _agent_response().model_dump(mode="json"), "responses_create_params": {"input": "saved"}}
+    incoming.put_nowait({"type": "http.request", "body": json.dumps(row).encode()})
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(app(scope, incoming.get, AsyncMock()))
+        while "/verify" not in _paths(client):
+            await asyncio.sleep(0)
+        assert provider.running() == ["sb-1"]
+        incoming.put_nowait({"type": "http.disconnect"})
+
+    assert _paths(client) == ["/seed_session", "/verify", "/close_session"]
     assert provider.running() == []
 
 
