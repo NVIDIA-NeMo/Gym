@@ -95,7 +95,8 @@ from responses_api_agents.osworld_agent.trajectory import (
 
 LOG = logging.getLogger("nemo_gym.osworld_agent")
 
-# Snapshots never expire on their own; this name prefix lists any a crashed agent left behind.
+# Used for provider cleanup after a failed or cancelled snapshot request.
+# AgentENV does not support listing snapshots by this prefix.
 OSWORLD_GROUP_SNAPSHOT_PREFIX = "osworld-group-"
 
 POINTER_PARALLEL_DISABLED_SENTINEL = "__nemo_gym_parallel_tools_disabled__"

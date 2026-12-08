@@ -20,6 +20,13 @@ config_paths:
   - benchmarks/osworld/configs/osworld_agent_nano_omni_agentenv.yaml
   - benchmarks/osworld/configs/osworld_agentenv.yaml
 
+osworld_agentenv:
+  e2b:
+    snapshots:
+      # Let the provider clean up a failed or cancelled request by name.
+      # AgentENV listing stays disabled.
+      send_names: true
+
 policy_model:
   responses_api_models:
     vllm_model:
