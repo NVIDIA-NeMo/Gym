@@ -3,20 +3,25 @@
 """The resources server's session lifecycle, tools and scoring, on a real AutomationBench example task."""
 
 import json
+import tomllib
 from http.cookiejar import CookieJar
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from packaging.requirements import Requirement
 from pydantic import ValidationError
 
 from nemo_gym.client import ServerClient
 from nemo_gym.core import EpisodeId, NeMoGymResponse, NeMoGymResponseCreateParamsNonStreaming, TaskId
+from nemo_gym.sandbox import SandboxAccess
 from nemo_gym.server_runtime import (
     NEMO_GYM_MCP_SESSION_TOKEN_HEADER,
     ResourcesCloseSessionRequest,
+    ResourcesPrepareSandboxRequest,
     ResourcesSeedSessionRequest,
     check_resources_session_contract,
     maybe_auto_expose,
@@ -28,6 +33,7 @@ from resources_servers.automationbench.app import (
     AutomationBenchResourcesServerConfig,
 )
 from resources_servers.automationbench.task_data import TaskData
+from tests.helpers.local_tool_sidecar import local_sidecar as local_sidecar
 
 
 EXAMPLE_FPATH = Path(__file__).parents[3] / "benchmarks" / "automationbench" / "data" / "example.jsonl"
@@ -88,7 +94,7 @@ def _verify(client: TestClient) -> dict[str, Any]:
     return client.post("/verify", json=_verify_body()).json()
 
 
-def _win_the_deal(client: TestClient) -> str:
+def _win_the_deal(client: TestClient | httpx.Client) -> str:
     response = client.post(
         "/api_fetch",
         json={"method": "PATCH", "url": OPPORTUNITY_URL, "params": {}, "body": {"StageName": "Closed Won"}},
@@ -450,3 +456,68 @@ def test_a_body_of_another_media_type_reaches_the_tool_argument_check_as_bytes(c
 
     assert response.text.startswith("Expected tool arguments to be a dict, got bytes")
     assert client.post("/base64_encode", content=b'{"text": "hi"}').text == "aGk="
+
+
+def test_the_world_a_tool_sidecar_hands_back_is_what_verify_scores(
+    local_sidecar: SandboxAccess, unused_tcp_port: int
+) -> None:
+    server = _server(tool_sidecar={"image": "python:3.13-slim", "port": unused_tcp_port})
+    seed = _seed()
+    prepare = ResourcesPrepareSandboxRequest(
+        resources_session_id=seed.resources_session_id,
+        task_id=seed.task_id,
+        episode_id=seed.episode_id,
+        task_data=seed.task_data,
+        sandbox_access=local_sidecar,
+    )
+    with TestClient(server.setup_webserver()) as host:
+        assert _post_seed(host, seed).status_code == 200
+        assert host.post("/prepare_sandbox", json=prepare.model_dump(mode="json")).status_code == 200
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{unused_tcp_port}", cookies=dict(host.cookies), trust_env=False
+        ) as tools:
+            record = tools.post("/api_fetch", json={"method": "GET", "url": OPPORTUNITY_URL, "params": {}, "body": {}})
+            assert record.status_code == 200
+            assert record.json()["StageName"] == "Negotiation"
+            _win_the_deal(tools)
+
+        assert host.post("/verify", json=_verify_body()).status_code == 409
+        access = {"sandbox_access": local_sidecar.model_dump(mode="json")}
+        for _ in range(2):  # A lost import acknowledgement can be retried after the tool process has exited.
+            assert host.post("/tool_sidecar/import_state", json=access).json() == {"imported": True}
+        result = _verify(host)
+        assert result["objectives_passed"] == 1
+        assert result["objectives_total"] == 3
+        assert result["guardrails_violated"] == 0
+        assert result["reward"] == result["aa_headline"] == result["partial_credit"] == pytest.approx(1 / 3)
+        assert _verify(host) == result
+
+
+def test_tool_sidecar_dependencies_match_the_sources_of_the_server_and_benchmark():
+    root = Path(__file__).resolve().parents[3]
+    declared = {}
+    for directory in ("resources_servers/automationbench", "benchmarks/automationbench"):
+        project = tomllib.loads((root / directory / "pyproject.toml").read_text())["project"]
+        declared.update({req.name: req for req in map(Requirement, project["dependencies"])})
+    sidecar = {req.name: req for req in map(Requirement, AutomationBenchResourcesServer.tool_sidecar_requirements)}
+    assert sidecar == {name: declared[name] for name in ("verifiers", "automation-bench", "datasets")}
+
+
+def test_the_tool_sidecar_gets_no_answer_key():
+    task_data = _seed().task_data
+    task_data["verifier_metadata"] = {"expected": "private"}
+    task_data["info"]["future_grader_field"] = "private"
+    handed = _server(tool_sidecar={"image": "python:3.13-slim"}).tool_host_task_data(task_data)
+
+    assert handed["info"]["assertions"] == [{"type": a["type"]} for a in task_data["info"]["assertions"]]
+    assert set(handed) == {"task_id", "info"}
+    assert set(handed["info"]) == {"task_name", "initial_state", "zapier_tools", "assertions"}
+    assert handed["info"]["initial_state"] == task_data["info"]["initial_state"]
+    # The services in scope, which the tools enforce, are the same as with the full assertions.
+    full, redacted = app_module.new_world_state(task_data["info"]), app_module.new_world_state(handed["info"])
+    assert full["world"].meta.allowed_services == redacted["world"].meta.allowed_services
+
+
+def test_a_session_the_sidecar_lost_is_never_exported_as_an_empty_world():
+    with pytest.raises(app_module.ResourcesSessionLostError):
+        _server(tool_sidecar={"image": "python:3.13-slim"}).export_tool_state("never-seeded")

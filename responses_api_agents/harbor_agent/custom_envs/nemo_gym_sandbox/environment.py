@@ -47,6 +47,7 @@ from nemo_gym.sandbox import (
     resolve_provider_metadata,
     rewrite_image,
 )
+from nemo_gym.utils import public_network_options
 
 
 # The sandbox-side scratch directory used for tar-based directory transfer.
@@ -217,6 +218,11 @@ class NemoGymSandboxEnvironment(BaseEnvironment):
         if config.gpus:
             resources["gpu"] = int(config.gpus)
 
+        provider_options = dict(self._sandbox_provider_options)
+        if self.task_env_config.allow_internet is not False:
+            # A task that allows internet access keeps it where the provider would deny egress by default.
+            provider_options = public_network_options(self._provider_config(), provider_options)
+
         metadata = {
             "harbor-session": self.session_id,
             "harbor-task": self.environment_name,
@@ -232,7 +238,7 @@ class NemoGymSandboxEnvironment(BaseEnvironment):
             env=self._sandbox_env,
             metadata=metadata,
             resources=resources,
-            provider_options=dict(self._sandbox_provider_options),
+            provider_options=provider_options,
         )
 
     async def start(self, force_build: bool) -> None:

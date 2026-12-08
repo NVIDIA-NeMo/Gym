@@ -20,6 +20,10 @@ reproduce existing results; the relay will be removed after the Environment
 Server migration. The two manifests carry different versions because a
 different agent loop is a different measurement, even where the scores agree.
 
+To run the Simple Agent recipe with its tools and task state in an OpenSandbox
+sidecar, select `--benchmark automationbench/tool_sidecar`. The
+[benchmark preset](tool_sidecar.yaml) includes the provider settings.
+
 Sampling: both recipes send `temperature` and `top_p` 1.0.
 `config_legacy_agent.yaml` sends them from its agent config; `config.yaml` sets
 them as the run's `responses_create_params`, which applies to every row of a run
