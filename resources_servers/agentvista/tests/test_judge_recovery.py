@@ -28,7 +28,7 @@ def server(tmp_path):
             dataset="unused",
             image_folder=str(tmp_path),
             output_root=str(tmp_path),
-            verifier_timeout=1,
+            verifier_timeout=30,
         ),
         server_client=MagicMock(spec=ServerClient),
     )
@@ -74,6 +74,8 @@ async def test_same_saved_answer_recovers_then_survives_restart(server, monkeypa
         assert config["result"]["judge_responses"] == ["unchanged saved answer"]
         if len(calls) == 1:
             if failure in {"timeout", "cancel"}:
+                # Shorten only the injected hang, after capturing the receipt's config.
+                server.config.verifier_timeout = 1
                 script = "import time; time.sleep(60)"
             elif failure == "exit":
                 script = "raise SystemExit(7)"
@@ -118,6 +120,7 @@ async def test_same_saved_answer_recovers_then_survives_restart(server, monkeypa
     assert len(archives) == 1 and (archives[0] / "input.json").exists()
 
     # Regrade the identical body concurrently: no new rollout ID or agent episode.
+    server.config.verifier_timeout = 30
     recovered, duplicate = await asyncio.gather(verify(body), verify(body))
     assert not recovered.mask_sample and recovered.reward == duplicate.reward == reward
     assert recovered.verify_status == status
