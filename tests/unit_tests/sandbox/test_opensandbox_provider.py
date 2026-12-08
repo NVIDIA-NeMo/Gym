@@ -6210,7 +6210,7 @@ async def test_bounded_download_publishes_only_the_complete_file(monkeypatch, tm
 
 @pytest.mark.parametrize("failure", ["limit", "cancel", "connection"])
 async def test_bounded_download_keeps_destination_and_cleans_partial(monkeypatch, tmp_path, failure):
-    from nemo_gym.sandbox import SandboxDownloadLimitError
+    from nemo_gym.sandbox.providers.base import SandboxDownloadLimitError
 
     error = {"limit": b"oversized", "cancel": asyncio.CancelledError(), "connection": ConnectionError("lost")}[failure]
     provider, handle = _download_provider(monkeypatch, [[b"ok", error]])

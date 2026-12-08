@@ -222,7 +222,9 @@ def test_each_root_lazy_export_names_the_module_that_defines_it() -> None:
 
 
 def test_simple_agent_sidecar_validation_is_exported():
-    from nemo_gym.server_runtime import checked_tool_sidecar_host
-    from nemo_gym.server_runtime.tool_sidecar import checked_tool_sidecar_host as implementation
+    from nemo_gym.server_runtime.tool_sidecar import checked_tool_sidecar_host
 
-    assert checked_tool_sidecar_host is implementation
+    assert (
+        getattr(importlib.import_module("nemo_gym.server_runtime"), "checked_tool_sidecar_host")
+        is checked_tool_sidecar_host
+    )
