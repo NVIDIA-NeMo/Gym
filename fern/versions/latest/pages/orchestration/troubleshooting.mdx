@@ -48,6 +48,7 @@ An unescaped `${oc.env:VAR}` resolves on the machine running `gym eval submit`, 
 - In a benchmark's `run`, `prepare` or reverify `overrides`, add `VAR: host:VAR` to `driver.env` and write `\${oc.env:VAR}` in the field.
 - Anywhere else, such as a service's arguments or an export setting, add `VAR: host:VAR` to that service's `env` or to `driver.env`, and leave the value out of the field. The process reads `VAR` from its environment.
 - For a value submit cannot follow, write the value itself, such as the number or the reference it would choose.
+- A run's record or `--resolve-only` output keeps the job's references with their escape removed. Escape them again, or queue the saved submission with `gym job resubmit <id> <benchmark>`.
 
 See [env values](/orchestration/configuration#env-values).
 

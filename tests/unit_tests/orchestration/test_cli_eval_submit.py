@@ -867,6 +867,11 @@ class TestEvalSubmitHostResolvedValues:
                 {"judge.api_key": "${_choice.${oc.env:GYM_TEST_UNSET,first}}"}, None, id="variable-in-a-reference-path"
             ),
             pytest.param({"judge.api_key": "Bearer ${oc.env:GYM_TEST_VALUE}"}, None, id="inside-a-longer-value"),
+            pytest.param(
+                {"code_interpreter": {"domain_secrets": [{"name": "AUTH", "value": "${oc.env:GYM_TEST_VALUE}"}]}},
+                None,
+                id="mapping-in-a-credential-list",
+            ),
         ],
     )
     @pytest.mark.parametrize("resolve_only", [False, True])
@@ -887,6 +892,7 @@ class TestEvalSubmitHostResolvedValues:
         streams = capsys.readouterr()
         out = " ".join(streams.out.split())
         assert "reads secrets from this machine's environment" in out and "host:VAR" in out
+        assert "gym job resubmit <id> <benchmark>" in out
         assert "${oc.env:GYM_TEST_" in out and self.SECRET not in streams.out + streams.err
         assert captured == {}
 

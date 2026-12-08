@@ -96,8 +96,8 @@ class HostResolvedValue(NamedTuple):
     # Where the value lands in the submitted config.
     path: tuple[str, ...]
     variable: str
-    # Its key, its parent's key, or a variable it reads is named like a credential, or a variable's name is itself
-    # read from the environment, so it could be any variable.
+    # Its key, its parent's key (list positions skipped), or a variable it reads is named like a credential, or a
+    # variable's name is itself read from the environment, so it could be any variable.
     secret: bool
     # False when the value uses the variable in a way the check cannot follow, such as in a reference path or through
     # a resolver like `oc.decode`, so what lands there is unknown.
@@ -132,23 +132,29 @@ def _env_mark(call: int, key: object, default: object) -> str:
 
 
 def _resolved_values(
-    node: DictConfig | ListConfig, path: tuple[str, ...], ancestors: frozenset[int], reads: list[int]
-) -> Iterator[tuple[tuple[str, ...], object, set[int]]]:
+    node: DictConfig | ListConfig,
+    path: tuple[str, ...],
+    keys: tuple[str, ...],
+    ancestors: frozenset[int],
+    reads: list[int],
+) -> Iterator[tuple[tuple[str, ...], tuple[str, ...], object, set[int]]]:
     # Each value resolves on its own, with the `oc.env` calls its resolution made, so one that does not resolve (a
-    # cycle, or a resolver that cannot take a mark) does not hide the rest.
-    for key in node.keys() if isinstance(node, DictConfig) else range(len(node)):
+    # cycle, or a resolver that cannot take a mark) does not hide the rest. `keys` is the path without list positions.
+    mapping = isinstance(node, DictConfig)
+    for key in node.keys() if mapping else range(len(node)):
         reads.clear()
         try:
             value = node[key]
         except (OmegaConfBaseException, RecursionError):
             value = _UNRESOLVED
-        yield (*path, str(key)), value, set(reads)
+        here, here_keys = (*path, str(key)), (*keys, str(key)) if mapping else keys
+        yield here, here_keys, value, set(reads)
         if isinstance(value, (DictConfig, ListConfig)) and id(value) not in ancestors:
-            yield from _resolved_values(value, (*path, str(key)), ancestors | {id(value)}, reads)
+            yield from _resolved_values(value, here, here_keys, ancestors | {id(value)}, reads)
 
 
-def _named_like_credential(path: tuple[str, ...]) -> bool:
-    return any(looks_like_credential_key(part) for key in path[-2:] for part in key.split("."))
+def _named_like_credential(keys: tuple[str, ...]) -> bool:
+    return any(looks_like_credential_key(part) for key in keys[-2:] for part in key.split("."))
 
 
 def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> list[HostResolvedValue]:
@@ -173,7 +179,7 @@ def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> li
     try:
         traced = OmegaConf.create(raw)
         found = []
-        for path, value, read in _resolved_values(traced, (), frozenset({id(traced)}), reads):
+        for path, keys, value, read in _resolved_values(traced, (), (), frozenset({id(traced)}), reads):
             left_out = (
                 selected is not None and path[:2] == ("driver", "benchmarks") and path[2:3] and path[2] not in selected
             )
@@ -182,7 +188,7 @@ def host_resolved_values(raw: object, *, selected: set[str] | None = None) -> li
             shown_names, shown_calls = _marked(value) if isinstance(value, str) else ([], [])
             # A call whose mark is not in the value was used for something else, such as a reference path.
             consumed = sorted({calls[call][0] for call in read.difference(map(int, shown_calls))})
-            secret = _named_like_credential(path) or any(
+            secret = _named_like_credential(keys) or any(
                 "${oc.env:" in name or _SECRET_VARIABLE.search(name) for call in read for name in calls[call]
             )
             if consumed:

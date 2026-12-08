@@ -133,6 +133,21 @@ def test_a_host_resolved_value_is_secret_by_its_key_or_its_variable(key, variabl
     assert value.secret is secret
 
 
+@pytest.mark.parametrize(
+    "run",
+    [
+        pytest.param(
+            {"tool": {"domain_secrets": [{"name": "AUTH", "value": "${oc.env:NEUTRAL}"}]}}, id="list-of-mappings"
+        ),
+        pytest.param({"cookies": [["${oc.env:NEUTRAL}"]]}, id="nested-lists"),
+    ],
+)
+def test_a_credential_key_reaches_values_inside_its_lists(run):
+    [value] = submit_module.host_resolved_values({"run": run})
+
+    assert (value.variable, value.secret) == ("NEUTRAL", True)
+
+
 def test_a_value_counts_when_the_submitted_config_uses_it():
     raw = {
         "_judge": {"key": "${oc.env:JUDGE}", "unused": "${oc.env:UNUSED_KEY}"},

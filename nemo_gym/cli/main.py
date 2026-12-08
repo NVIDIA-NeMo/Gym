@@ -516,7 +516,9 @@ def _check_host_resolved_values(raw: object, select: str | None, config_path: Pa
             "as a service's arguments or an export setting, add `VAR: host:VAR` to the `env` of the service or the "
             "driver that uses it, so its process reads `VAR` from its environment, and leave the value out of the "
             "field. A value submit cannot follow has no such reference: write the value itself, such as the number "
-            "or the reference it would choose."
+            "or the reference it would choose. A run's record or `--resolve-only` output keeps the job's references "
+            "with their escape removed: escape them again, or queue the saved submission with "
+            "`gym job resubmit <id> <benchmark>`."
         )
     if others := [value for value in found if not value.secret and value.followed]:
         print(
