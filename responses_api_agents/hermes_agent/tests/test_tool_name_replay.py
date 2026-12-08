@@ -134,6 +134,10 @@ def test_repaired_parallel_calls_keep_upstream_aliases_and_duplicate_id_repair(t
         assert output["result"]["completed"]
         assert len(model.requests) == 2
         histories.append([request["messages"] for request in model.requests])
+    if first_name == "terminal":
+        # Gym echoes the original model tokens alongside the retained tool calls for inline training.
+        expected = next(message for message in histories[0][1] if message.get("tool_calls"))
+        expected["generation_token_ids"] = [31, 32]
     assert histories[0] == histories[1]
     assistant = next(row for row in histories[1][1] if row.get("tool_calls"))
     observed_ids = [call["id"] for call in assistant["tool_calls"]]

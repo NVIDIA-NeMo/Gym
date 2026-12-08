@@ -95,7 +95,7 @@ from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
 from openai.types.chat import ChatCompletion
 from run_agent import AIAgent
-from model_kwargs import configure_model_calls, retained_terminal_response_id
+from model_kwargs import configure_model_calls
 agent = AIAgent(base_url='http://127.0.0.1:9/v1', api_key='gym', model='policy_model', provider='custom',
     api_mode='chat_completions', quiet_mode=True, enabled_toolsets=[], skip_memory=True,
     skip_context_files=True, skip_background_review=True, max_iterations=1)
