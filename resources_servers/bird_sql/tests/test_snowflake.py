@@ -102,6 +102,28 @@ def test_snowflake_engine_selects_a_real_account(tmp_path, monkeypatch):
     assert server._snowflake == "account"
 
 
+@pytest.mark.parametrize("snowflake_engine", ["fakesnow", "snowflake"])
+def test_snowflake_dialect_refuses_a_sandbox(tmp_path, monkeypatch, snowflake_engine):
+    # Snowflake SQL runs on fakesnow on this host or on an account, and a sandbox image has neither: startup refuses
+    # before it downloads, builds or connects to anything.
+    def nothing_at_startup(*_a):
+        raise AssertionError("a refused server must not download, build or connect")
+
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_sql", nothing_at_startup)
+    monkeypatch.setattr("resources_servers.bird_sql.app.ensure_bird_train", nothing_at_startup)
+    config = BirdSqlResourcesServerConfig(
+        host="127.0.0.1",
+        port=20099,
+        entrypoint="",
+        bird_sql_dir=str(tmp_path),
+        dialect="snowflake",
+        snowflake_engine=snowflake_engine,
+        sandbox_provider={"local": {}},
+    )
+    with pytest.raises(ValueError, match="dialect: snowflake cannot use sandbox_provider"):
+        BirdSqlResourcesServer(config=config, server_client=MagicMock(spec=ServerClient))
+
+
 class _FakeAccountConnection:
     """Records what the account engine runs on a new connection; ``fail``: every statement raises."""
 

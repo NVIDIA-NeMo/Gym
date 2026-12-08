@@ -39,6 +39,7 @@ if TYPE_CHECKING:
         EpisodeId,
         MaterializedTask,
         TaskId,
+        is_materialized_task_row,
     )
     from nemo_gym.core.failure_kinds import (
         AGENT_COMMAND_NOT_ALLOWED,
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
         AGENT_LIMIT,
         AGENT_ROUTE_FAILED,
         AGENT_RUN_ERROR,
+        AGENT_RUNTIME_UNSUPPORTED,
         AGENT_TIMEOUT,
         ENVIRONMENT_SERVER_FAILED,
         EPISODE_FAILED,
@@ -199,6 +201,7 @@ _PUBLIC_API = {
     "AGENT_LIMIT": "failure_kinds",
     "AGENT_ROUTE_FAILED": "failure_kinds",
     "AGENT_RUN_ERROR": "failure_kinds",
+    "AGENT_RUNTIME_UNSUPPORTED": "failure_kinds",
     "AGENT_TIMEOUT": "failure_kinds",
     "BaseEpisodeRequest": "episode_types",
     "BaseEpisodeResponse": "episode_types",
@@ -317,6 +320,7 @@ _PUBLIC_API = {
     "current_verifier_invocation_id": "episode_context",
     "encode_model_sampling": "model_call_sampling",
     "failure_report_for": "typed_exceptions",
+    "is_materialized_task_row": "episode_types",
     "is_namespaced": "failure_kinds",
     "is_registered": "failure_kinds",
     "maybe_rollout_id_from_run_body": "episode_context",

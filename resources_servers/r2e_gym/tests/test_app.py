@@ -517,7 +517,7 @@ class TestAgentSandbox:
     def test_a_failed_scrub_refuses_the_rollout(self) -> None:
         source = self._source()
         hide = source[
-            source.index("async def _hide_tests_from_agent") : source.index("async def _pristine_untracked_files")
+            source.index("async def _hide_tests_from_agent") : source.index("async def _extract_model_patch")
         ]
         assert "raise RuntimeError" in hide
 

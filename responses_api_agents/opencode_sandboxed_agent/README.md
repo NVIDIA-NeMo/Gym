@@ -122,6 +122,11 @@ opencode_sandboxed_agent:
   them before OpenCode starts, so enable it only for benchmarks whose agent commands have no internet anyway.
 - **`require_opencode_runtime`.** Refuses to start when no OpenCode runtime is configured, instead of failing at the
   installer's download after the sandbox is seeded.
+- **`report_agent_sandbox_oom`.** Runs setup and OpenCode as two commands, each with its own `sandbox_timeout` budget.
+  When the provider reports the whole sandbox killed at its memory limit during the second command, the run returns a
+  `failed` response of the failure kind `provider_oom_killed`, and `/run` passes it to the verifier without an OpenCode
+  export. The response has the fields of
+  [Report a sandbox killed at its memory limit](../../fern/versions/latest/pages/agent-server/add-or-update-a-harness.mdx#report-a-sandbox-killed-at-its-memory-limit).
 
 ## Offline scientific evaluation with OpenCode or Pi
 

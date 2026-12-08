@@ -36,7 +36,12 @@ from pydantic import BaseModel, Field, PositiveFloat, TypeAdapter, ValidationErr
 from nemo_gym import _resolve_under_cwd_or_install
 from nemo_gym.artifacts.exporters import export_metrics, export_rollouts, get_exporters
 from nemo_gym.artifacts.exporters.metrics import flatten_aggregate_metrics
-from nemo_gym.artifacts.rollout_rows import NG_FAILURE_CLASS_KEY, NG_NO_PERSIST_KEY, _rollout_for_export
+from nemo_gym.artifacts.rollout_rows import (
+    NG_FAILURE_CLASS_KEY,
+    NG_NO_PERSIST_KEY,
+    _rollout_for_export,
+    _without_inline_media,
+)
 from nemo_gym.client.http_client import (
     get_response_json,
     is_global_aiohttp_client_request_debug_enabled,
@@ -63,6 +68,7 @@ from nemo_gym.config.global_config import (
 )
 from nemo_gym.core import VERIFIER_ERROR
 from nemo_gym.core.failure_transport import FailureHeader, FailureReportRow
+from nemo_gym.metrics.looping import looping_metrics
 from nemo_gym.rollouts.rollout_collection import (
     NG_RESULT_TYPE_KEY,
     _coverage_report,
@@ -95,6 +101,13 @@ from nemo_gym.trajectory.atif_reverification import (
     index_materialized_inputs,
     load_atif_manifest,
     project_atif_manifest_entries,
+)
+from nemo_gym.trajectory.row_media import (
+    NG_ROW_MEDIA_KEY,
+    link_row_media,
+    referenced_paths,
+    restore_row_media,
+    row_media_dirs,
 )
 from nemo_gym.utils.path_utils import (
     aggregate_metrics_path_for,
@@ -655,6 +668,10 @@ def _seed_output_with_successes(
             if seeded == 0:
                 # Seeded rows are not the merged ones an aggregation's shard list names.
                 aggregation_sources_path_for(output_fpath).unlink(missing_ok=True)
+            if NG_ROW_MEDIA_KEY.encode() in line:
+                # A row that keeps its media beside the source (row_media: reference) names it relative to the
+                # source's directory, so its blobs are linked beside the output first.
+                link_row_media(orjson.loads(line), successes_fpath.parent, output_fpath.parent)
             dst.write(line if line.endswith(b"\n") else line + b"\n")
             seeded += 1
     print(f"Recovery mode: seeded {seeded} successful rollout(s) into {output_fpath}")
@@ -747,7 +764,34 @@ def check_saved_patch_replay(
 _IDENTITY_KEYS = (ENVIRONMENT_SERVER_STAMP_KEY_NAME, NG_RESULT_TYPE_KEY, RUN_ID_KEY, ATTEMPT_INDEX_KEY_NAME)
 
 
-def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: bool = False) -> Dict:
+# The saved agent evidence ``forward_agent_evidence`` sends to /verify.
+_FORWARDED_EVIDENCE_KEYS = ("ng_trajectory", "ng_agent_observations")
+
+
+def _forwarded_evidence(row: dict[str, Any], media_dirs: tuple[list[Path], Path] | None) -> dict[str, Any]:
+    """The row's agent evidence for /verify, with the images a ``row_media: reference`` row keeps as blobs put back.
+
+    The verifier grades what the agent saw, not the row's null placeholders. ``media_dirs`` are the row's
+    ``(capture_dirs, rollouts_dir)`` (``row_media_dirs``). Only the containers on a restored path are copied, so the
+    saved row, which a settlement is bound to, is unchanged. Raises ``RowMediaUnavailable`` when a blob is missing.
+    """
+    evidence = {key: row[key] for key in _FORWARDED_EVIDENCE_KEYS if key in row}
+    if not referenced_paths(row, evidence):
+        return evidence
+    capture_dirs, rollouts_dir = media_dirs or ([], None)
+    listing = row[NG_ROW_MEDIA_KEY]
+    blobs = [entry for entry in listing["blobs"] if entry[0][0] in evidence]
+    return restore_row_media(
+        evidence | {NG_ROW_MEDIA_KEY: listing | {"blobs": blobs}}, capture_dirs=capture_dirs, rollouts_dir=rollouts_dir
+    )
+
+
+def _build_verify_payload(
+    pair: InputRolloutPair,
+    *,
+    forward_agent_evidence: bool = False,
+    media_dirs: tuple[list[Path], Path] | None = None,
+) -> dict[str, Any]:
     saved_patch_failure = _is_judge_failure(pair.rollout) or (
         pair.rollout.get("failure_kind") == VERIFIER_ERROR and pair.rollout.get("evaluation_completed") is False
     )
@@ -787,12 +831,14 @@ def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: boo
     # Preserve only verifier inputs, not rewards or failure bookkeeping. SciCode's /verify grades the accumulated
     # per-sub-step solutions an agent sent, which a masked row keeps (the response holds only the last step), with the
     # usage accounting that travels through the verifier.
+    # MCP-Atlas judges the saved answer again under the rollout's own environment record.
     for key in (
         "deliverables_dir",
         "reference_ids",
         "solutions",
         "token_usage_version",
         "step_usage",
+        "mcp_atlas_environment",
         # A verifier that grades a saved source again needs the source, its SHA256 and its binding.
         "source_artifact",
         "source_sha256",
@@ -801,15 +847,13 @@ def _build_verify_payload(pair: InputRolloutPair, *, forward_agent_evidence: boo
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
     if forward_agent_evidence:
-        for key in ("ng_trajectory", "ng_agent_observations"):
-            if key in pair.rollout:
-                payload[key] = pair.rollout[key]
+        payload.update(_forwarded_evidence(pair.rollout, media_dirs))
     if replay_patch:
         payload["saved_model_patch"] = saved_patch
         payload["saved_model_patch_sha256"] = pair.rollout["model_patch_sha256"]
     # Outcome identity belongs to the collected attempt, not the materialized input.
     # Keep it for aggregation and resume without sending it to /verify (see _IDENTITY_KEYS).
-    for key in (*_IDENTITY_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY):
+    for key in (*_IDENTITY_KEYS, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, "is_looping"):
         if key in pair.rollout:
             payload[key] = pair.rollout[key]
     return payload
@@ -891,8 +935,10 @@ def _prepare_payloads(
     selected_rollouts: Optional[Iterable[Dict]] = None,
     forward_agent_evidence: bool = False,
 ) -> List[Dict]:
+    # Forwarded evidence of a row_media: reference row reads its images from the directories its run wrote them to.
+    media_dirs = row_media_dirs(rollouts_jsonl_fpath) if forward_agent_evidence else None
     all_payloads = [
-        _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence)
+        _build_verify_payload(pair, forward_agent_evidence=forward_agent_evidence, media_dirs=media_dirs)
         for pair in _yield_inputs_and_rollouts_paired(
             materialized_inputs_jsonl_fpath,
             rollouts_jsonl_fpath,
@@ -983,7 +1029,7 @@ def _run_verification_payloads(
                 key: value
                 for key, value in row.items()
                 if key not in (ATIF_PROVENANCE_KEY, _SOURCE_RUN_ID_KEY, _SOURCE_ANSWER_KEY, AGENT_CONTEXT_KEY_NAME)
-                and key not in _IDENTITY_KEYS
+                and key not in (*_IDENTITY_KEYS, "is_looping")
             }
             # Agent context belongs only to the agent, including when a flat row keeps it in task_data.
             # Filter at the shared HTTP boundary so native and ATIF inputs preserve the same separation.
@@ -1188,6 +1234,9 @@ async def _call_aggregate_metrics(
 
                 await raise_for_status(agg_response)
                 agg_result = AggregateMetrics.model_validate(await get_response_json(agg_response))
+                looping = looping_metrics(agent_result_list)
+                agg_result.agent_metrics.update(looping)
+                agg_result.key_metrics.update(looping)
         except TimeoutError as error:
             if not deadline.expired():
                 raise  # Not this limit: a transport error keeps its own type and message.
@@ -2049,7 +2098,7 @@ class RolloutReverificationHelper(BaseModel):
                 if "instance_config" in row:
                     # Preserve the materialized task's training mask when the verifier omits this field.
                     result.setdefault("instance_config", row["instance_config"])
-                for key in (AGENT_REF_KEY_NAME, *_IDENTITY_KEYS):
+                for key in (AGENT_REF_KEY_NAME, *_IDENTITY_KEYS, "is_looping"):
                     if key in row:
                         result[key] = row[key]
                 # Keep task_source alongside agent_ref: aggregation routes with the same resolver
@@ -2089,7 +2138,7 @@ class RolloutReverificationHelper(BaseModel):
                     # contaminates the score.
                     failure_class = failure_class or ATIF_NO_PERSIST_FAILURE_CLASS
                     result[NG_FAILURE_CLASS_KEY] = failure_class
-                    serialized = orjson.dumps(result)
+                    serialized = orjson.dumps(_without_inline_media(result))
                     failure_counts[failure_class] += 1
                     # Every dropped rollout says so as it happens, as in rollout collection.
                     detail = str(result.get("_ng_failure_message") or result.get("error") or "")[:200]
