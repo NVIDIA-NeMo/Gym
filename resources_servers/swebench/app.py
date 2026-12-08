@@ -13,11 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import hashlib
+import logging
 import re
 import sys
 from glob import glob
 from pathlib import Path
+from random import uniform
+from shlex import join as shlex_join
 from shlex import quote
 from shutil import rmtree
 from tempfile import TemporaryDirectory
@@ -35,6 +39,7 @@ from docker.models.containers import ExecResult
 from nemo_gym.client import SESSION_ID_KEY
 from nemo_gym.config import get_global_config_dict
 from nemo_gym.core import (
+    PROVIDER_IO_TIMEOUT,
     SESSION_LOST,
     VERIFIER_ERROR,
     FailureBoundary,
@@ -65,6 +70,7 @@ from nemo_gym.server_runtime import (
 )
 from nemo_gym.trajectory import SandboxObservation
 from nemo_gym.utils import bounded_text, is_nemo_gym_fastapi_entrypoint
+from resources_servers.swebench.ripgrep import AGENT_RIPGREP, AGENT_RUNTIME_DIR, resolve_repo_path
 from resources_servers.swebench.row_evaluation import RowTestSpec, insert_test_asset_restore, make_row_test_spec
 from resources_servers.swebench.sandbox_session_checkpoints import (
     CheckpointedSandboxSessionResourcesServer,
@@ -86,6 +92,8 @@ from resources_servers.swebench.task_data import SWEBenchImageAssets, SWEBenchTe
 
 # The longest failure_reason a failure event accepts.
 _MAX_FAILURE_REASON_CHARS = 2000
+_RIPGREP_UPLOAD_MAX_ATTEMPTS = 2
+LOGGER = logging.getLogger(__name__)
 
 
 def staged_test_asset_path(index: int) -> str:
@@ -127,6 +135,10 @@ class SwebenchResourcesServerConfig(SandboxCheckpointFields, BaseResourcesServer
     # Sandbox config
     sandbox_provider: str
     sandbox_config: Dict[str, Any]
+    # A host ripgrep copied into the agent's task sandbox as AGENT_RIPGREP (resources_servers/swebench/ripgrep.py); a
+    # relative path is under the Gym root. OpenCode's grep and glob tools need rg, which the SWE-bench images lack and
+    # an agent sandbox without network cannot install; the benchmark's prepare script downloads this pinned build.
+    agent_ripgrep_path: Path | None = None
 
     clear_swebench_debug_logs: bool = True
 
@@ -407,6 +419,15 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
         super().model_post_init(context)
 
         self._session_id_to_seed_head: Dict[str, str] = dict()
+        self._ripgrep_upload_sem = asyncio.Semaphore(2)
+        self._agent_ripgrep = (
+            resolve_repo_path(self.config.agent_ripgrep_path) if self.config.agent_ripgrep_path else None
+        )
+        if self._agent_ripgrep is not None and not self._agent_ripgrep.is_file():
+            raise ValueError(
+                f"agent_ripgrep_path is missing: {self._agent_ripgrep}; run the benchmark's prepare step "
+                "(`gym eval prepare`), which downloads the pinned ripgrep"
+            )
 
     def compute_metrics(self, tasks: list[list[dict[str, Any]]]) -> dict[str, Any]:
         return resolved_without_openlayers_rendering_only(tasks)
@@ -477,10 +498,56 @@ class SwebenchResourcesServer(CheckpointedSandboxSessionResourcesServer):
                         local_path = Path(staging_dir) / str(index)
                         local_path.write_bytes(asset.content)
                         await sandbox.upload(local_path, staged_test_asset_path(index))
+            # Only the agent's task sandbox gets ripgrep; verification runs the evaluation script alone.
+            if task_session_id is not None and self._agent_ripgrep is not None:
+                await self._stage_agent_ripgrep(sandbox, self._agent_ripgrep)
 
         await eval_sandbox.start_with_setup(eval_sandbox_spec, _run_setup)
 
         return eval_sandbox
+
+    async def _stage_agent_ripgrep(self, sandbox: AsyncSandbox, ripgrep: Path) -> None:
+        """Publish ripgrep at AGENT_RIPGREP after a bounded upload; a timed-out upload is never published."""
+        mkdir_result = await sandbox.exec(shlex_join(["mkdir", "-p", AGENT_RUNTIME_DIR]), timeout_s=60)
+        if mkdir_result.return_code != 0 or mkdir_result.error_type is not None:
+            raise RuntimeError(
+                f"SWE-bench could not create {AGENT_RUNTIME_DIR}: return_code={mkdir_result.return_code}, "
+                f"error_type={mkdir_result.error_type!r}: {mkdir_result.stderr or ''}"
+            )
+        for attempt in range(1, _RIPGREP_UPLOAD_MAX_ATTEMPTS + 1):
+            remote_path = f"{AGENT_RUNTIME_DIR}/.rg-{uuid4().hex}"
+            started = monotonic()
+            try:
+                async with self._ripgrep_upload_sem:
+                    await sandbox.upload(ripgrep, remote_path)
+            except (TimeoutError, NgFailureEvent) as error:
+                if isinstance(error, NgFailureEvent):
+                    if error.boundary != FailureBoundary.SANDBOX or error.failure_kind != PROVIDER_IO_TIMEOUT:
+                        raise
+                    observe_failure(error)
+                LOGGER.warning(
+                    "SWE-bench ripgrep upload timed out; remote_path=%s attempt=%d/%d duration_s=%.1f",
+                    remote_path,
+                    attempt,
+                    _RIPGREP_UPLOAD_MAX_ATTEMPTS,
+                    monotonic() - started,
+                )
+                if attempt == _RIPGREP_UPLOAD_MAX_ATTEMPTS:
+                    raise
+                await asyncio.sleep(uniform(15.0, 30.0))
+            else:
+                promote_result = await sandbox.exec(
+                    shlex_join(["chmod", "0755", AGENT_RUNTIME_DIR, remote_path])
+                    + " && "
+                    + shlex_join(["mv", "-f", "--", remote_path, AGENT_RIPGREP]),
+                    timeout_s=60,
+                )
+                if promote_result.return_code != 0 or promote_result.error_type is not None:
+                    raise RuntimeError(
+                        f"SWE-bench could not stage ripgrep: return_code={promote_result.return_code}, "
+                        f"error_type={promote_result.error_type!r}: {promote_result.stderr or ''}"
+                    )
+                return
 
     def _make_test_spec(self, body: SWEBenchInstanceRequest) -> TestSpec | RowTestSpec:
         if self.config.evaluation_spec_source == "row":

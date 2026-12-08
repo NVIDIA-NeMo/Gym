@@ -21,6 +21,9 @@ swebench_multimodal_test_opencode_agent_resources_server:
     swebench:
       allowed_agents: [opencode_agent]
       num_workers: 1
+      # The agent sandbox may have no network: stage the ripgrep that prepare.py downloads, for OpenCode's grep and
+      # glob tools (pinned on the agent below).
+      agent_ripgrep_path: resources_servers/swebench/data/cache/opencode-runtime/rg
       evaluation_spec_source: row
       sandbox_config:
         # Outlive the episode (default_episode_timeout_seconds, 21600), patch extraction, and final cleanup. The
@@ -39,6 +42,11 @@ swebench_multimodal_test_opencode_agent:
   responses_api_agents:
     opencode_agent:
       resources_server: null
+      # ripgrep 15.1.0 (x86_64 musl), the build OpenCode 1.17.11 downloads, staged by the resources server above.
+      # On the PATH of OpenCode's tool subprocesses too, so `rg` also works in the shell.
+      sandbox_path_prefix: [/tmp/nemo-gym-swebench]
+      sandbox_ripgrep_path: /tmp/nemo-gym-swebench/rg
+      sandbox_ripgrep_sha256: ebeaf56f8a25e102e9419933423738b3a2a613a444fd749d695e15eba53f71f2  # pragma: allowlist secret
 
 swebench_multimodal_test_opencode_single_agent_turn:
   _inherit_from: single_agent_turn

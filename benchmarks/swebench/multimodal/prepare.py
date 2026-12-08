@@ -41,6 +41,7 @@ from typing import Callable, Optional
 from datasets import load_dataset
 
 from nemo_gym.config import get_hf_token
+from resources_servers.swebench.ripgrep import ensure_ripgrep
 
 
 BENCHMARK_DIR = Path(__file__).parent.parent
@@ -170,6 +171,8 @@ def prepare(
     skip_unreachable_issue_images: bool = False,
 ) -> Path:
     """Write ``split`` of the dataset, at ``revision`` if given, to ``output_fpath``."""
+    # The OpenCode configs copy this pinned ripgrep into each agent sandbox (agent_ripgrep_path).
+    ensure_ripgrep()
     ds = load_dataset(DATASET_NAME, split=split, revision=revision, token=get_hf_token())
 
     prompt_template = Path("benchmarks/swebench/minimax_prompt.txt").read_text()
@@ -183,6 +186,17 @@ def prepare(
 
     print(f"Wrote {len(ds)} problems to {output_fpath}")
     return output_fpath
+
+
+def is_prepared_data_current(fpath: str | Path) -> bool:
+    """Whether a cached JSONL can be reused: it exists and the pinned ripgrep the agent needs is in place."""
+    if not Path(fpath).is_file():
+        return False
+    try:
+        ensure_ripgrep(allow_download=False)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 if __name__ == "__main__":

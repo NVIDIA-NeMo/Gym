@@ -57,6 +57,11 @@ SWE Bench Pro
   summary showing that its suite ran to completion (`failure_only_grading.py`): Chrome's Karma run executed every
   planned test, Jasmine ran its specs without an "Incomplete" report, or every p5.js browser suite printed passing
   tests. Without it the evaluation is reported as not completed, and the sample is masked as a verifier error.
+- **ripgrep for OpenCode.** OpenCode's grep and glob tools run `rg`, and `opencode_agent` fails session setup
+  without one. The SWE-bench images ship none, and the agent's sandbox may have no network to install it. The
+  multimodal `prepare.py` downloads a pinned static ripgrep (`ripgrep.py`), the server copies it into each agent
+  sandbox at `/tmp/nemo-gym-swebench/rg` when `agent_ripgrep_path` is set (never into the verification sandbox),
+  and the OpenCode configs pin that path and digest (`sandbox_ripgrep_path`, `sandbox_ripgrep_sha256`).
 
 ## Rows that define their evaluation
 Since swebench 5.0, a SWE-bench row carries its own evaluation: the prebuilt image (`image`), the full evaluation
