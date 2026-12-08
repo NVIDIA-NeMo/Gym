@@ -152,6 +152,18 @@ class NOOAThinSession(AgentSessionState):
 # Request fields a benchmark's own `responses_create_params` may set; they win over the declared settings.
 _REQUEST_SAMPLING_FIELDS = ("temperature", "top_p", "max_output_tokens", "reasoning")
 
+
+def _final_text(value: Any) -> str:
+    """The agent's answer as the rollout's last assistant text, which text verifiers grade.
+
+    NOOA's task agents return a structured result whose ``report`` field is what the requester reads; a
+    verifier that looks for an answer in the final text (a tag, a number) finds it there, not in a dump of
+    the whole structure. Any other return value is given as it is.
+    """
+    report = value.get("report") if isinstance(value, dict) else getattr(value, "report", None)
+    return report if isinstance(report, str) and report.strip() else str(value)
+
+
 _MCP_ATTRIBUTE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 
 
@@ -610,7 +622,7 @@ class NOOAThinAgent(SimpleResponsesAPIAgent):
             output.append(
                 NeMoGymResponseOutputMessage(
                     id="nooa_fallback",
-                    content=[NeMoGymResponseOutputText(annotations=[], text=str(episode.return_value))],
+                    content=[NeMoGymResponseOutputText(annotations=[], text=_final_text(episode.return_value))],
                 ).model_dump(mode="json")
             )
         completed = [c for c in episode.model_calls if c.response and (c.status_code or 500) < 400]

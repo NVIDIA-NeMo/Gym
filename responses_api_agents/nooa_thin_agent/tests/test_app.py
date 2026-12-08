@@ -804,3 +804,21 @@ def test_the_runtime_cache_key_follows_a_local_nooa_checkout(tmp_path, monkeypat
     # A NOOA pinned to a commit or an archive needs no such key: the requirement already names the code.
     monkeypatch.setattr(app_module.importlib.metadata, "distribution", lambda package: Pinned())
     assert app_module._local_source_state() is None
+
+
+def test_the_final_text_is_the_agents_report_not_a_dump_of_its_result():
+    """A verifier that grades the last assistant text (an answer tag, a number) must find the answer there."""
+    from responses_api_agents.nooa_thin_agent.app import _final_text
+
+    result = {
+        "solution_description": "Read the filings and added the two figures.",
+        "evidence": "Both tables agree.",
+        "how_to_verify": "Recompute from table 3.",
+        "report": "<REASONING>12 + 30</REASONING><FINAL_ANSWER>42</FINAL_ANSWER>",
+    }
+    assert _final_text(result) == "<REASONING>12 + 30</REASONING><FINAL_ANSWER>42</FINAL_ANSWER>"
+    assert _final_text(type("Result", (), {"report": "done: 42"})()) == "done: 42"
+    # Anything without a report is given as it is: a plain agent's text answer, or another structure.
+    assert _final_text("DONE") == "DONE"
+    assert _final_text({"answer": 42}) == "{'answer': 42}"
+    assert _final_text({"report": "  "}) == "{'report': '  '}"
