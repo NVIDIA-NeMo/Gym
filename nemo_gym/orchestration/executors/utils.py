@@ -18,13 +18,20 @@ import shlex
 from collections.abc import Mapping
 from typing import Any
 
+from hydra.core.override_parser.overrides_parser import OverridesParser
+from hydra.errors import HydraException
+
 from nemo_gym.config.global_config import ABSOLUTE_IP_ROUTE_FALLBACK_KEY_NAME, FORWARD_CONFIGURATION_REFUSALS_KEY_NAME
 from nemo_gym.data.tasks.harbor.prepare import HARBOR_OUTPUT_ROOT_KEY
-from nemo_gym.utils.text import hydra_literal
+from nemo_gym.utils.text import hydra_literal, hydra_quote
 
 
 def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
-    """Flatten a nested run config dict into shell-quoted ++key.path=value Hydra override tokens."""
+    """Flatten a nested run config into shell-quoted ``+key.path=value`` Hydra overrides.
+
+    String values that Hydra already accepts retain their override syntax. Strings Hydra rejects, such as
+    regexes with unescaped groups, are quoted for Hydra before shell quoting.
+    """
     args = []
     for key, value in run.items():
         full_key = f"{prefix}.{key}" if prefix else key
@@ -39,6 +46,13 @@ def flatten_run_args(run: dict[str, Any], prefix: str = "") -> list[str]:
         elif isinstance(value, list):
             items = ",".join(str(v) for v in value)
             args.append(shlex.quote(f"+{full_key}=[{items}]"))
+        elif isinstance(value, str):
+            try:
+                # Check the value using a fixed key so the real key is still validated by the worker.
+                OverridesParser.create().parse_override(f"+setting={value}")
+            except HydraException:
+                value = hydra_quote(value)
+            args.append(shlex.quote(f"+{full_key}={value}"))
         else:
             # None is Hydra's null: str(None) is the string "None", which a typed field such as an output cap rejects.
             rendered = hydra_literal(value) if value is None else value
@@ -92,9 +106,8 @@ _EXPORT_SETTING_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_\-]*")
 def flatten_export_args(settings: dict[str, Any], prefix: str = "") -> list[str]:
     """Flatten export settings into shell-quoted `+key.path=value` tokens that Hydra reads back unchanged.
 
-    Unlike `flatten_run_args`, which shell-quotes scalars and flat lists as they are, each value is encoded for
-    Hydra first, so a string keeps its type and its characters, and numbers, booleans and null keep theirs. The
-    shell quotes are gone by the time Hydra parses the argument, which is why shell quoting alone is not enough.
+    Each export value is encoded for Hydra before shell quoting so it keeps its type and characters. Run configs
+    use `flatten_run_args`, which also accepts strings containing Hydra override syntax.
     """
     args = []
     for key, value in settings.items():

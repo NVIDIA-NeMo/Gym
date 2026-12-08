@@ -1252,6 +1252,33 @@ def test_build_sbatch_script_nested_list_of_mappings_reaches_hydra_intact(bench_
     assert OverridesParser.create().parse_overrides([override])[0].value() == stages
 
 
+def test_build_sbatch_script_passes_regex_and_existing_hydra_expressions_to_driver(submit_config, bench_dir):
+    regex = r"(?s)\A(?:(.{1,8})\Z|(?=.{9,}\Z))"
+    benchmark = submit_config.driver.benchmarks["gsm8k"]
+    benchmark.run.update(
+        {
+            "verifier": {"response_extract_regex": regex},
+            "datasets": "[{name: sample, type: benchmark}]",
+            "max_output_tokens": "null",
+            "judge_base_url": "http://${oc.env:JUDGE_HOST}:8000/v1",
+        }
+    )
+    compute = next(iter(submit_config.compute.values()))
+    script = build_sbatch_script(submit_config, "gsm8k", benchmark, compute, bench_dir)
+    array = script[script.index("GYM_CMD=(") :].split("\n)\n", 1)[0] + "\n)"
+    words = subprocess.run(
+        ["bash", "-c", array + '\nprintf "%s\\n" "${GYM_CMD[@]}"'], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    keys = {"verifier.response_extract_regex", "datasets", "max_output_tokens", "judge_base_url"}
+    overrides = OverridesParser.create().parse_overrides([word for word in words if word.split("=", 1)[0][1:] in keys])
+    assert {override.key_or_group: override.value() for override in overrides} == {
+        "verifier.response_extract_regex": regex,
+        "datasets": [{"name": "sample", "type": "benchmark"}],
+        "max_output_tokens": None,
+        "judge_base_url": "http://${oc.env:JUDGE_HOST}:8000/v1",
+    }
+
+
 def test_build_sbatch_script_auto_default_capture_dir(bench_dir):
     config = SubmitConfig.model_validate(
         {
