@@ -826,8 +826,9 @@ class E2BProvider:
         clock too. Raises ``SandboxSnapshotNotFoundError`` when the service has no such snapshot.
 
         A matching WaitReady failure on the direct REST path permits up to four creates, each with its own
-        ready timeout. Cleanup runs after every matching failure, including the last: up to 40 seconds of cleanup
-        plus 50 seconds of backoff, in addition to the creates. Another create requires a DELETE 204 acknowledgment.
+        ready timeout. Cleanup runs after every matching failure, including the last, and another create requires
+        the failed sandbox to be confirmed gone. With the default 15 s ``operations.new_sandbox_grace_s``, that is
+        up to 100 seconds of cleanup plus 50 seconds of backoff, in addition to the creates.
         """
         self._provider_options(spec)
         extension_params = self._create.custom_extension_params
@@ -845,9 +846,9 @@ class E2BProvider:
                     ) from error
                 if not isinstance(cause, _E2BWaitReadyError):
                     raise
-                # A stale gateway can report 404 for a running sandbox. Clean up every matching failure,
-                # including the last; another create requires a delete acknowledgment, not a not-found lookup.
-                cleanup_confirmed = await self._cleanup_failed_restore(cause.sandbox_id)
+                # Clean up every matching failure, including the last; another create requires the failed
+                # sandbox to be confirmed gone.
+                cleanup_confirmed = await self._cleanup_failed_restore(cause.sandbox_id, failed_at=monotonic())
                 if attempt == len(_RESTORE_RETRY_DELAYS_S):
                     LOGGER.warning(
                         "Not retrying E2B snapshot restore snapshot=%s: exhausted %d attempts; "
@@ -873,8 +874,39 @@ class E2BProvider:
                 await asyncio.sleep(delay)
         raise AssertionError("unreachable restore retry loop")
 
-    async def _cleanup_failed_restore(self, sandbox_id: str) -> bool:
-        """Require a DELETE acknowledgment before creating another sandbox from the same snapshot."""
+    async def _cleanup_failed_restore(self, sandbox_id: str, *, failed_at: float) -> bool:
+        """Whether the failed sandbox is confirmed gone, so another create from the same snapshot may run.
+
+        A 204 confirms the kill. A gateway replica can answer 404 for a sandbox that still runs, so a 404 counts only
+        when a second delete, sent at least ``operations.new_sandbox_grace_s`` after the failure (``failed_at``), also
+        answers 204 or 404: the standard ``_stop`` applies to a kill that finds nothing. 202 only acknowledges
+        acceptance, and any other answer leaves the sandbox's state unknown.
+        """
+        status = await self._delete_failed_restore(sandbox_id)
+        if status == 404:
+            recheck_in_s = max(KILL_RECHECK_DELAY_S, failed_at + self._operations.new_sandbox_grace_s - monotonic())
+            LOGGER.info(
+                "Deleting failed sandbox %s returned HTTP 404; deleting again in %.1f s to confirm it is gone",
+                sandbox_id,
+                recheck_in_s,
+            )
+            await asyncio.sleep(recheck_in_s)
+            status = await self._delete_failed_restore(sandbox_id)
+            if status == 404:
+                return True
+        if status == 204:
+            return True
+        if status is not None:
+            LOGGER.warning(
+                "Not retrying E2B snapshot restore: deleting failed sandbox %s returned HTTP %d; "
+                "the sandbox is left to its timeout",
+                sandbox_id,
+                status,
+            )
+        return False
+
+    async def _delete_failed_restore(self, sandbox_id: str) -> int | None:
+        """Send one bounded delete of the failed sandbox and return its status, or ``None`` when it got no answer."""
         try:
             e2b = _require_e2b_sdk()
             config = e2b.ConnectionConfig(
@@ -890,17 +922,8 @@ class E2BProvider:
                 sandbox_id,
                 error,
             )
-            return False
-        # Require the provider's 204 kill acknowledgment. A 404 may come from a stale replica, and 202 only
-        # acknowledges acceptance, so neither authorizes another create.
-        if response.status_code != 204:
-            LOGGER.warning(
-                "Not retrying E2B snapshot restore: deleting failed sandbox %s returned HTTP %d; "
-                "the sandbox is left to its timeout",
-                sandbox_id,
-                response.status_code,
-            )
-        return response.status_code == 204
+            return None
+        return response.status_code
 
     async def _create_sandbox(
         self, spec: SandboxSpec, template: str, extension_params: Mapping[str, Any] | None = None
@@ -1083,7 +1106,7 @@ class E2BProvider:
         if response.status_code >= 300:
             message = f"POST /sandboxes returned HTTP {response.status_code}: {response.text[:500]}"
             # Classify the full response before truncating its display text. Only snapshot restores consume this
-            # refusal; ordinary creates and ambiguous transport failures are still never replayed.
+            # WaitReady failure; ordinary creates and ambiguous transport failures are still never replayed.
             failed_sandbox = _WAIT_READY_SANDBOX_RE.search(response.text)
             if response.status_code == 500 and failed_sandbox and "Connection reset by peer" in response.text:
                 raise _E2BWaitReadyError(message, sandbox_id=failed_sandbox.group(1))

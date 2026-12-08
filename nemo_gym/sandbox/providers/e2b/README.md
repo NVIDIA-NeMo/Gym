@@ -142,12 +142,14 @@ metadata.
 - A snapshot restore has one narrow retry: an AgentENV HTTP 500 that names the failed sandbox
   in `operation WaitReady failed` and reports `Connection reset by peer`. NeMo Gym attempts to delete
   the named failed sandbox after every matching failure, including the final attempt. Another create
-  requires HTTP 204 as the deletion acknowledgment. A 404 can come from a stale gateway replica and
-  does not permit a retry; neither does an accepted-but-pending deletion or another uncertain result.
-  Cleanup failures and non-204 responses are logged with the failed sandbox ID.
+  requires the failed sandbox to be confirmed gone: the delete returns HTTP 204, or it returns 404 and a
+  second delete, sent at least `operations.new_sandbox_grace_s` after the failure, returns 204 or 404.
+  A single 404 can come from a stale gateway replica, as in `close`. An accepted-but-pending deletion
+  (202) or another uncertain result does not permit a retry; it is logged with the failed sandbox ID.
   There are at most four restore attempts, with 5, 15 and 30 seconds of backoff (50 seconds total), plus
-  up to four cleanup requests of 10 seconds each. Each create has its own `ready_timeout_s` budget;
-  the complete restore can therefore take four such budgets plus 90 seconds. The snapshot ID,
+  up to four cleanups of at most 25 seconds each with the default 15-second grace period (two deletes of
+  up to 10 seconds each and the wait between them). Each create has its own `ready_timeout_s` budget;
+  the complete restore can therefore take four such budgets plus 150 seconds. The snapshot ID,
   guest-clock setting and sandbox specification are preserved. Other failures, missing snapshots
   and ambiguous create transport failures are not replayed. This rule applies to the direct REST
   create path used by `create.custom_extension_params` or `snapshots.keep_guest_clock`, not ordinary
